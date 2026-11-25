@@ -130,6 +130,9 @@ struct ComputationInput {
     /// The UA `unicode-bidi` its tag, `dir` attribute, input type and
     /// document encoding select (`ComputeView::ua_unicode_bidi`).
     bidi: Option<&'static str>,
+    /// HTML Rendering #phrasing-content-3 applies a UA outline to
+    /// `:focus-visible`, independently of the matched author rules.
+    focus_visible: bool,
 }
 
 /// HTML Rendering, Phrasing content / Lists / Tables / Form controls / Details
@@ -507,6 +510,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             ua: UaContext::of(self, id, tag),
             direction: self.ua_direction(id, tag),
             bidi: self.ua_unicode_bidi(id, tag),
+            focus_visible: self.style_view().matches_focus_visible(id),
         };
         // Cascading/parent preparation may settle a lazy dependency or observe
         // a newly installed font set. It can retire the provisional row. Only

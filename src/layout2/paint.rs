@@ -35,7 +35,7 @@ use crate::doc::Link;
 use crate::dom::{Dom, NodeId};
 use crate::layout2::{
     Carousel, CompositeLayer, Emphasis, FixedItem, HitBox, ImageClip, Item, ItemKind, NO_NODE,
-    Region, Row, display_width, truncate_to_width,
+    RangeTrack, Region, Row, display_width, truncate_to_width,
 };
 
 /// The overlap-composite side-table produced by a paint pass (P8): a synthetic
@@ -2019,6 +2019,11 @@ fn terminal_piece_row_extent(piece: &super::inline::Piece, cell_h: f32) -> i64 {
 /// Graphical paint and CSSOM continue to consume `item.text`; this adapter may
 /// add character-cell widget punctuation without feeding it back into either.
 fn terminal_piece_text(piece: &super::inline::Piece) -> &str {
+    if piece.control_range.is_some() {
+        // The slider is a quantized box. Its value is not a text run and
+        // cannot change the size or cause a wrap as the thumb moves.
+        return "";
+    }
     piece
         .item
         .terminal_text
@@ -2893,14 +2898,18 @@ fn inflow_content(
                     {
                         item_clip.c1 = item_clip.c1.min(right);
                     }
-                    ops.push(Op::Item {
-                        row,
-                        col,
-                        item,
-                        clip: item_clip,
-                        bounds,
-                        text_clip_resolved,
-                    });
+                    if let Some(range) = &p.control_range {
+                        paint_range(ops, item, row, col, item_clip, bounds, range);
+                    } else {
+                        ops.push(Op::Item {
+                            row,
+                            col,
+                            item,
+                            clip: item_clip,
+                            bounds,
+                            text_clip_resolved,
+                        });
+                    }
                     if p.item.kind == ItemKind::Form && p.item.style_node != NO_NODE {
                         push_outline_cells(
                             ops,
@@ -2923,6 +2932,72 @@ fn inflow_content(
             previous_line = None;
         }
         inflow_content(dom, c, ops, cw, ch, ox, oy, links, line_rows);
+    }
+}
+
+/// HTML rendering #the-input-element-as-a-range-control, adapted to cells.
+/// The endpoints are the centers of the first and last track cells.
+fn paint_range(
+    ops: &mut Vec<Op>,
+    mut item: Item,
+    row: i64,
+    col: i64,
+    clip: ClipCells,
+    bounds: Option<Clip>,
+    range: &super::inline::ControlRange,
+) {
+    let length = if range.vertical {
+        item.height
+    } else {
+        item.width
+    }
+    .max(1);
+    let mut thumb = (range.fraction * f32::from(length - 1)).round() as u16;
+    if range.reversed {
+        thumb = length - 1 - thumb;
+    }
+    let track = RangeTrack {
+        vertical: range.vertical,
+        reversed: range.reversed,
+        length,
+        offset: 0,
+        thumb,
+    };
+    let center_row = row + i64::from((item.height - 1) / 2);
+    item.height = 1;
+    if range.vertical {
+        let col = col + i64::from((item.width - 1) / 2);
+        item.width = 1;
+        for r in row.max(clip.r0).max(0)..(row + i64::from(length)).min(clip.r1) {
+            let offset = (r - row) as u16;
+            let kind = ItemKind::Range(RangeTrack { offset, ..track });
+            let text = String::from(if offset == thumb { "●" } else { "│" });
+            ops.push(Op::Item {
+                row: r,
+                col,
+                item: Item {
+                    kind,
+                    text,
+                    ..item.clone()
+                },
+                clip,
+                bounds,
+                text_clip_resolved: false,
+            });
+        }
+    } else {
+        item.kind = ItemKind::Range(track);
+        item.text = (0..length)
+            .map(|cell| if cell == thumb { '●' } else { '─' })
+            .collect();
+        ops.push(Op::Item {
+            row: center_row,
+            col,
+            item,
+            clip,
+            bounds,
+            text_clip_resolved: false,
+        });
     }
 }
 
@@ -3529,7 +3604,9 @@ impl RowSpans {
 }
 
 fn is_terminal_text_run(item: &Item) -> bool {
-    item.image.is_none() && !item.text.is_empty() && item.kind != ItemKind::Border
+    item.image.is_none()
+        && !item.text.is_empty()
+        && !matches!(item.kind, ItemKind::Border | ItemKind::Range(_))
 }
 
 fn op_paint_bounds(op: &Op) -> Option<Clip> {
@@ -3697,6 +3774,7 @@ fn composite(
                         }
                         item.width = display_width(&keep) as u16;
                         item.text = keep;
+                        item.clip_range_columns(cut);
                     }
                     col = lo;
                 }
@@ -3933,6 +4011,7 @@ fn composite(
                     continue;
                 }
                 item.width = display_width(&item.text) as u16;
+                item.clip_range_columns(skip);
             } else {
                 item.width = (e - s) as u16;
             }

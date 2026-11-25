@@ -148,6 +148,28 @@ pub enum TextOverflowWrap {
     BreakWord,
 }
 
+impl TextBreakStyle {
+    fn parley_properties<B: parley::Brush>(self) -> [StyleProperty<'static, B>; 3] {
+        [
+            StyleProperty::WordBreak(match self.word_break {
+                TextWordBreak::Normal => WordBreak::Normal,
+                TextWordBreak::BreakAll => WordBreak::BreakAll,
+                TextWordBreak::KeepAll => WordBreak::KeepAll,
+            }),
+            StyleProperty::OverflowWrap(match self.overflow_wrap {
+                TextOverflowWrap::Normal => OverflowWrap::Normal,
+                TextOverflowWrap::Anywhere => OverflowWrap::Anywhere,
+                TextOverflowWrap::BreakWord => OverflowWrap::BreakWord,
+            }),
+            StyleProperty::TextWrapMode(if self.wrap {
+                TextWrapMode::Wrap
+            } else {
+                TextWrapMode::NoWrap
+            }),
+        ]
+    }
+}
+
 /// Renderer-neutral reference to immutable font bytes. The inner resource is
 /// intentionally private; the Vello adapter can borrow it inside the crate,
 /// while browser/layout public APIs do not expose Parley or Vello types.
@@ -593,6 +615,7 @@ pub struct TextEditor {
     style: TextStyle,
     multiline: bool,
     width: Option<f32>,
+    breaks: Option<TextBreakStyle>,
     quantized: bool,
     line_cache: Option<(parley::editing::Generation, bool, u64, Arc<EditorLine>)>,
 }
@@ -623,6 +646,7 @@ impl TextEditor {
             style: style.clone(),
             multiline,
             width,
+            breaks: None,
             quantized: false,
             line_cache: None,
         };
@@ -636,6 +660,7 @@ impl TextEditor {
     pub fn set_style(&mut self, style: &TextStyle) {
         if self.style != *style {
             Self::apply_style(&mut self.editor, style);
+            self.apply_break_style();
             self.font_set = style.font_set.clone();
             self.font_revisions = Self::font_revisions(self.font_set.as_ref());
             self.style = style.clone();
@@ -720,10 +745,32 @@ impl TextEditor {
     }
 
     pub fn set_width(&mut self, width: f32) {
+        self.set_wrap_width(Some(width));
+    }
+
+    /// Use the same CSS line-breaking settings as the painted textarea value.
+    pub fn set_line_breaks(&mut self, width: f32, breaks: TextBreakStyle) {
+        self.set_wrap_width(breaks.wrap.then_some(width));
+        if self.breaks != Some(breaks) {
+            self.breaks = Some(breaks);
+            self.apply_break_style();
+        }
+    }
+
+    fn apply_break_style(&mut self) {
+        if let Some(breaks) = self.breaks {
+            let styles = self.editor.edit_styles();
+            for property in breaks.parley_properties() {
+                styles.insert(property);
+            }
+        }
+    }
+
+    fn set_wrap_width(&mut self, width: Option<f32>) {
         // Single-line fields scroll their presentation; setting an unused
         // width on every frame would needlessly invalidate Parley's layout.
         if self.multiline {
-            let width = Some(width.max(1.0));
+            let width = width.map(|w| w.max(1.0));
             if self.width != width {
                 self.width = width;
                 self.editor.set_width(width);
@@ -945,6 +992,11 @@ impl TextEditor {
         })
     }
 
+    /// The editor state last shaped by `geometry` or `line_layout`.
+    pub fn generation(&self) -> parley::editing::Generation {
+        self.editor.generation()
+    }
+
     /// Retain the actual editor layout, including preedit and trailing spaces.
     /// Masked fields use one bullet per extended grapheme (UAX #29 §3); their
     /// selection and caret are measured against those bullets, never secrets.
@@ -1005,6 +1057,7 @@ impl TextEditor {
             style: self.style.clone(),
             multiline: false,
             width: self.width,
+            breaks: self.breaks,
             quantized: self.quantized,
             line_cache: None,
         };
@@ -2317,21 +2370,9 @@ fn configure_layout<B: parley::Brush>(
     builder.push_default(StyleProperty::Underline(style.underline));
     builder.push_default(StyleProperty::Strikethrough(style.strikethrough));
     if let Some(breaks) = breaks {
-        builder.push_default(StyleProperty::WordBreak(match breaks.word_break {
-            TextWordBreak::Normal => WordBreak::Normal,
-            TextWordBreak::BreakAll => WordBreak::BreakAll,
-            TextWordBreak::KeepAll => WordBreak::KeepAll,
-        }));
-        builder.push_default(StyleProperty::OverflowWrap(match breaks.overflow_wrap {
-            TextOverflowWrap::Normal => OverflowWrap::Normal,
-            TextOverflowWrap::Anywhere => OverflowWrap::Anywhere,
-            TextOverflowWrap::BreakWord => OverflowWrap::BreakWord,
-        }));
-        builder.push_default(StyleProperty::TextWrapMode(if breaks.wrap {
-            TextWrapMode::Wrap
-        } else {
-            TextWrapMode::NoWrap
-        }));
+        for property in breaks.parley_properties() {
+            builder.push_default(property);
+        }
     }
 }
 

@@ -44,6 +44,8 @@ use trust::core::{
     UserAction,
 };
 use trust::doc::{Doc, Link};
+use trust::dom::PseudoEl;
+use trust::js::{PointerMetadata, RangePointer};
 use trust::render::{DisplayCommand, PagePaint};
 
 /// One positioned text run lifted out of the display list.
@@ -367,26 +369,56 @@ async fn settle_page(
 /// delivers it: pointer motion and hover, press and release to the page
 /// actor and the browser, then activation of the hit target. Describes the
 /// hit for the log.
-fn replay_click(controller: &mut BrowserController, options: &Options, point: CssPoint) -> String {
+fn replay_click(
+    controller: &mut BrowserController,
+    options: &Options,
+    point: CssPoint,
+    serial: u32,
+) -> String {
     let viewport = CssSize::new(options.width, options.height);
-    let hit = controller
+    let scene = controller
         .current_page()
         .and_then(BrowserPage::rendered_page)
-        .and_then(|rendered| {
-            trust::render::page_activation_hit_at(
+        .map(|rendered| {
+            trust::render::chromeless_scene(
                 &rendered.layout.paint,
                 viewport,
-                CssPoint::default(),
-                point,
+                controller.interaction().scroll,
             )
         });
+    let hit = scene.as_ref().and_then(|scene| scene.page_hit_at(point));
     let actor = hit.as_ref().and_then(|hit| {
         hit.actor.or(match &hit.link {
             Some(Link::JsClick { node, .. }) => Some(*node),
             _ => None,
         })
     });
-    let metadata = trust::js::PointerMetadata::default();
+    let geometry = hit
+        .as_ref()
+        .and_then(|hit| scene.as_ref()?.range_control(hit.node));
+    let slider_part = geometry.and_then(|geometry| {
+        if geometry.is_on_thumb(point) {
+            Some(PseudoEl::SliderThumb)
+        } else if geometry.is_on_fill(point) {
+            Some(PseudoEl::SliderFill)
+        } else if geometry.is_on_track(point) {
+            Some(PseudoEl::SliderTrack)
+        } else {
+            None
+        }
+    });
+    let metadata = PointerMetadata {
+        slider_part,
+        ..PointerMetadata::default()
+    };
+    let range = geometry.and_then(|geometry| {
+        let node = actor?;
+        let fraction = geometry.unit_at(point)?.clamp(0.0, 1.0);
+        Some((
+            node,
+            (slider_part != Some(PseudoEl::SliderThumb)).then_some(fraction),
+        ))
+    });
     controller.handle_action(UserAction::PointerMove(point));
     controller.handle_action(UserAction::PageHover {
         actor,
@@ -394,12 +426,27 @@ fn replay_click(controller: &mut BrowserController, options: &Options, point: Cs
         metadata,
     });
     for pressed in [true, false] {
+        let range = range.map(|(node, fraction)| {
+            if pressed {
+                RangePointer::Begin {
+                    node,
+                    serial,
+                    fraction,
+                }
+            } else {
+                RangePointer::End {
+                    node,
+                    serial,
+                    fraction,
+                }
+            }
+        });
         controller.handle_action(UserAction::PagePointerButton {
             actor,
             position: point,
             pressed,
             button: 0,
-            metadata,
+            metadata: PointerMetadata { range, ..metadata },
         });
         controller.handle_action(UserAction::PointerButton {
             position: point,
@@ -454,8 +501,8 @@ async fn navigate_and_settle(
     // timeline starts once the navigation has produced its document.
     let mut timeline_origin: Option<Instant> = None;
     let mut settled = settle_page(controller, options, started, &mut timeline_origin).await;
-    for &point in &options.clicks {
-        let target = replay_click(controller, options, point);
+    for (index, &point) in options.clicks.iter().enumerate() {
+        let target = replay_click(controller, options, point, (index as u32).wrapping_add(1));
         eprintln!("[click] {},{} hit {target}", point.x, point.y);
         let clicked = Instant::now();
         let after = Options {
@@ -1217,6 +1264,65 @@ mod tests {
         resolve_reference, settle_page, snapshot_image_sources,
     };
     use trust::core::FetchedDocument;
+
+    #[tokio::test]
+    async fn headless_click_adjusts_a_live_range_in_painted_coordinates() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("range.html");
+        std::fs::write(
+            &path,
+            r#"<!doctype html><style>
+            html,body{margin:0}
+            input{display:block;margin:0;padding:0;border:0;width:160px;height:24px;transform:translateX(40px)}
+            </style><input id=slider type=range min=0 max=8 step=2 value=2><p id=events></p>
+            <script>
+            const slider = document.getElementById('slider');
+            const events = document.getElementById('events');
+            for (const type of ['input', 'change']) {
+                slider.addEventListener(type, e => events.textContent += ' ' + e.type + slider.value + e.isTrusted);
+            }
+            </script>"#,
+        ).unwrap();
+        let options = Options {
+            address: url::Url::from_file_path(path).unwrap().to_string(),
+            width: 240.0,
+            height: 120.0,
+            timeout: Duration::from_secs(10),
+            settle: Duration::from_millis(150),
+            format: Format::Text,
+            list_links: false,
+            max_chars: 0,
+            js_diagnostics: false,
+            site_data: false,
+            clicks: Vec::new(),
+            click_settle: None,
+        };
+        let mut controller = BrowserController::new(
+            tokio::runtime::Handle::current(),
+            || {},
+            CssSize::new(options.width, options.height),
+        );
+        controller.handle_action(UserAction::Navigate(options.address.clone()));
+        let mut timeline = None;
+        settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+        assert!(controller.page_is_live());
+        let hit = super::replay_click(
+            &mut controller,
+            &options,
+            super::CssPoint::new(195.0, 12.0),
+            1,
+        );
+        assert!(hit.contains("Form"), "{hit}");
+        settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+        let page = controller.current_page().unwrap().rendered_page().unwrap();
+        assert_eq!(page.forms[0].fields[0].value, "8");
+        let runs = collect_runs(&page.layout.paint, None);
+        assert!(
+            lines_of_runs(&runs)
+                .join("\n")
+                .contains("input8true change8true")
+        );
+    }
 
     #[tokio::test]
     async fn headless_quiet_period_waits_for_deferred_script() {

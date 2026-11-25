@@ -588,6 +588,10 @@ pub enum PageCmd {
         direction: i8,
         click: bool,
     },
+    EditRange {
+        node: usize,
+        edit: crate::doc::RangeEdit,
+    },
     /// HTML #selector-open: the frontend showed (`open`) or closed a
     /// select's drop-down box or an input's picker.
     PickerOpen {
@@ -684,6 +688,7 @@ impl PageCmd {
                 | Self::SetValue { .. }
                 | Self::EditText { .. }
                 | Self::StepNumber { .. }
+                | Self::EditRange { .. }
                 | Self::Submit { .. }
                 | Self::Scroll { .. }
                 | Self::Hover { .. }
@@ -778,6 +783,60 @@ pub struct PointerMetadata {
     /// desktop's Shift+secondary button): the user agent shows its own menu
     /// without firing `contextmenu`, which the page could cancel.
     pub bypass_context_menu: bool,
+    /// The painted part under this native hover sample. CSS uses the part
+    /// while DOM pointer events target its originating input.
+    pub slider_part: Option<crate::dom::PseudoEl>,
+    /// Hit testing repeated after a scene change without real pointer motion.
+    pub hover_rehit: bool,
+    /// A native range gesture mapped to a fraction of its painted track.
+    /// The page applies these as default actions of uncanceled input events.
+    pub range: Option<RangePointer>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangePointer {
+    Begin {
+        node: usize,
+        serial: u32,
+        fraction: Option<f64>,
+    },
+    Move {
+        node: usize,
+        serial: u32,
+        fraction: f64,
+    },
+    End {
+        node: usize,
+        serial: u32,
+        fraction: Option<f64>,
+    },
+    Cancel {
+        node: usize,
+        serial: u32,
+    },
+}
+
+impl RangePointer {
+    pub(crate) fn sample(self) -> (&'static str, usize, u32, Option<f64>) {
+        match self {
+            Self::Begin {
+                node,
+                serial,
+                fraction,
+            } => ("begin", node, serial, fraction),
+            Self::Move {
+                node,
+                serial,
+                fraction,
+            } => ("move", node, serial, Some(fraction)),
+            Self::End {
+                node,
+                serial,
+                fraction,
+            } => ("end", node, serial, fraction),
+            Self::Cancel { node, serial } => ("cancel", node, serial, None),
+        }
+    }
 }
 
 /// The boundary point the frontend's layout paints nearest the pointer

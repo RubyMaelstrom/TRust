@@ -941,6 +941,10 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         // CSS Display 4 #visibility.
         "visibility" => one_of("visible hidden force-hidden collapse"),
         "box-sizing" => one_of("content-box border-box"),
+        // CSS UI 4 #appearance-switching, including the compatibility values.
+        "appearance" => one_of(
+            "none auto base base-select searchfield textarea checkbox radio menulist listbox meter progress-bar button textfield menulist-button",
+        ),
         // CSS Logical 1 #float-clear adds the flow-relative values.
         "float" => one_of("none left right inline-start inline-end"),
         "clear" => one_of("none left right both inline-start inline-end"),

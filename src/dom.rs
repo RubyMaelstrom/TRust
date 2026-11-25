@@ -1014,6 +1014,9 @@ pub struct Dom {
     /// (`Compound.hover`); moved by `set_hover_chain`, which bumps the epoch
     /// only when the move can change the render (see the hover probes).
     hover_chain: FxHashSet<NodeId>,
+    /// The native hit target within a range control, independently of the
+    /// originating input's hover chain (Selectors 4 #pseudo-element-states).
+    slider_hover: Option<(NodeId, PseudoEl)>,
     /// Elements whose POPOVER is currently SHOWING (HTML §the popover
     /// attribute — the "popover visibility state"). Written by the
     /// `__dom_popover` syscall as page JS calls `showPopover`/`hidePopover`;
@@ -1170,10 +1173,8 @@ impl<T> NodeCache<T> {
     }
 }
 
-/// One element's author-cascade winners, per target box: the element itself
-/// plus its `::before`/`::after`/`::first-letter`/`::marker`/`::placeholder`
-/// boxes (their rules ride the same matched list, bucketed by the rule's
-/// pseudo target).
+/// One element's author-cascade winners, per target box. Part rules ride
+/// the same matched list, bucketed by the rule's pseudo target.
 /// An absent key = no author declaration for that property (the cascade's
 /// `None`).
 #[derive(Clone, Default)]
@@ -1186,7 +1187,15 @@ struct CascadedMaps {
     placeholder: FxHashMap<String, String>,
     backdrop: FxHashMap<String, String>,
     selection: FxHashMap<String, String>,
+    slider: Option<Box<SliderMaps>>,
     custom_bases: FxHashMap<(Option<PseudoEl>, String), std::sync::Arc<url::Url>>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct SliderMaps {
+    thumb: FxHashMap<String, String>,
+    track: FxHashMap<String, String>,
+    fill: FxHashMap<String, String>,
 }
 
 impl CascadedMaps {
@@ -1200,6 +1209,7 @@ impl CascadedMaps {
             && self.placeholder == other.placeholder
             && self.backdrop == other.backdrop
             && self.selection == other.selection
+            && self.slider == other.slider
             && self.custom_bases.len() == other.custom_bases.len()
             && self
                 .custom_bases
@@ -1207,8 +1217,8 @@ impl CascadedMaps {
                 .all(|(key, base)| other.custom_bases.get(key) == Some(base))
     }
 
-    fn pseudo(&self, which: PseudoEl) -> &FxHashMap<String, String> {
-        match which {
+    fn pseudo(&self, which: PseudoEl) -> Option<&FxHashMap<String, String>> {
+        Some(match which {
             PseudoEl::Before => &self.before,
             PseudoEl::After => &self.after,
             PseudoEl::FirstLetter => &self.first_letter,
@@ -1216,7 +1226,10 @@ impl CascadedMaps {
             PseudoEl::Placeholder => &self.placeholder,
             PseudoEl::Backdrop => &self.backdrop,
             PseudoEl::Selection => &self.selection,
-        }
+            PseudoEl::SliderThumb => &self.slider.as_ref()?.thumb,
+            PseudoEl::SliderTrack => &self.slider.as_ref()?.track,
+            PseudoEl::SliderFill => &self.slider.as_ref()?.fill,
+        })
     }
 
     fn target_mut(&mut self, pseudo: Option<PseudoEl>) -> &mut FxHashMap<String, String> {
@@ -1229,6 +1242,9 @@ impl CascadedMaps {
             Some(PseudoEl::Placeholder) => &mut self.placeholder,
             Some(PseudoEl::Backdrop) => &mut self.backdrop,
             Some(PseudoEl::Selection) => &mut self.selection,
+            Some(PseudoEl::SliderThumb) => &mut self.slider.get_or_insert_default().thumb,
+            Some(PseudoEl::SliderTrack) => &mut self.slider.get_or_insert_default().track,
+            Some(PseudoEl::SliderFill) => &mut self.slider.get_or_insert_default().fill,
         }
     }
 }
@@ -1251,12 +1267,18 @@ pub struct Descendants<'a> {
     next: Option<NodeId>,
 }
 
-impl Iterator for Descendants<'_> {
-    type Item = NodeId;
-
-    fn next(&mut self) -> Option<NodeId> {
+impl Descendants<'_> {
+    /// Yield the next node and let the caller prune its descendants.
+    pub(crate) fn next_skipping_children(
+        &mut self,
+        skip: impl FnOnce(NodeId) -> bool,
+    ) -> Option<NodeId> {
         let cur = self.next?;
-        let mut n = self.nodes.first_child(cur);
+        let mut n = if skip(cur) {
+            None
+        } else {
+            self.nodes.first_child(cur)
+        };
         if n.is_none() {
             let mut up = cur;
             while up != self.root {
@@ -1274,6 +1296,14 @@ impl Iterator for Descendants<'_> {
         }
         self.next = n;
         Some(cur)
+    }
+}
+
+impl Iterator for Descendants<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        self.next_skipping_children(|_| false)
     }
 }
 
@@ -1398,6 +1428,7 @@ impl Dom {
             layout_paint_epoch,
             scroll_epoch,
             hover_chain,
+            slider_hover: _,
             popover_open,
             marquee_pauses,
             top_layer,
@@ -1799,6 +1830,9 @@ impl Dom {
                         continue;
                     }
                     bytes = bytes.saturating_add(std::mem::size_of::<CascadedMaps>());
+                    if value.slider.is_some() {
+                        bytes = bytes.saturating_add(std::mem::size_of::<SliderMaps>());
+                    }
                     for map in [
                         &value.elem,
                         &value.before,
@@ -1806,7 +1840,14 @@ impl Dom {
                         &value.first_letter,
                         &value.marker,
                         &value.placeholder,
-                    ] {
+                    ]
+                    .into_iter()
+                    .chain(
+                        value
+                            .slider
+                            .iter()
+                            .flat_map(|slider| [&slider.thumb, &slider.track, &slider.fill]),
+                    ) {
                         fixed_map!(map, (String, String));
                         for (name, value) in map {
                             bytes = bytes
@@ -2056,6 +2097,7 @@ impl Dom {
             layout_paint_epoch: 0,
             scroll_epoch: 0,
             hover_chain: FxHashSet::default(),
+            slider_hover: None,
             popover_open: FxHashSet::default(),
             marquee_pauses: FxHashMap::default(),
             top_layer: Vec::new(),
@@ -2707,6 +2749,23 @@ impl Dom {
     /// every changed subject is recorded as an attributed style/box mutation;
     /// the existing safe-boundary logic remains the patch-vs-full authority.
     pub fn set_hover_chain(&mut self, target: Option<NodeId>) -> bool {
+        self.set_hover_with_slider_part(target, None)
+    }
+
+    pub(crate) fn slider_hover_part(&self, target: Option<NodeId>) -> Option<PseudoEl> {
+        self.slider_hover
+            .filter(|&(node, _)| Some(node) == target)
+            .map(|(_, part)| part)
+    }
+
+    pub(crate) fn set_hover_with_slider_part(
+        &mut self,
+        target: Option<NodeId>,
+        part: Option<PseudoEl>,
+    ) -> bool {
+        let slider = target
+            .zip(part)
+            .filter(|&(node, part)| part.is_slider() && self.style_view().is_range_control(node));
         let mut chain: FxHashSet<NodeId> = FxHashSet::default();
         let mut cur = target.filter(|&t| self.is_valid(t));
         while let Some(c) = cur {
@@ -2724,27 +2783,33 @@ impl Dom {
             .filter_map(|label| self.labeled_control(label))
             .collect();
         chain.extend(labeled_controls);
-        if chain == self.hover_chain {
+        let chain_changed = chain != self.hover_chain;
+        let slider_changed = slider != self.slider_hover;
+        if !chain_changed && !slider_changed {
             return false;
         }
         let index = self.style_index();
         if index.hover_probes.is_empty() {
             self.hover_chain = chain;
+            self.slider_hover = slider;
             return false;
         }
-        if !chain
-            .symmetric_difference(&self.hover_chain)
-            .any(|&element| {
-                index
-                    .hover_probes
-                    .iter()
-                    .any(|probe| probe.could_match(self, element))
-            })
+        let slider_affects_render = slider_changed && index.has_slider_hover;
+        if !slider_affects_render
+            && !chain
+                .symmetric_difference(&self.hover_chain)
+                .any(|&element| {
+                    index
+                        .hover_probes
+                        .iter()
+                        .any(|probe| probe.could_match(self, element))
+                })
         {
             // The designated element still changes for DOM `matches(:hover)`,
             // but no render-affecting hover-bearing compound can observe this
             // transition. Avoid even the subject-bucket walk.
             self.hover_chain = chain;
+            self.slider_hover = slider;
             return false;
         }
 
@@ -2752,7 +2817,18 @@ impl Dom {
         // proportional to plausible subjects rather than elements × all rules.
         type HoverMatchSnapshot = (NodeId, NodeId, Vec<(u32, bool)>);
         let mut old: Vec<HoverMatchSnapshot> = Vec::new();
-        for id in self.composed_descendants(self.document()) {
+        let subjects = if chain_changed {
+            self.composed_descendants(self.document())
+        } else {
+            let mut nodes: Vec<_> = [self.slider_hover, slider]
+                .into_iter()
+                .flatten()
+                .map(|(node, _)| node)
+                .collect();
+            nodes.dedup();
+            nodes
+        };
+        for id in subjects {
             if self.tag_name(id).is_none() {
                 continue;
             }
@@ -2867,6 +2943,18 @@ impl Dom {
             chain
                 .symmetric_difference(&self.hover_chain)
                 .copied()
+                .chain(
+                    slider_changed
+                        .then_some(self.slider_hover)
+                        .flatten()
+                        .map(|(node, _)| node),
+                )
+                .chain(
+                    slider_changed
+                        .then_some(slider)
+                        .flatten()
+                        .map(|(node, _)| node),
+                )
                 .filter(|&element| {
                     self.shadow_roots.contains_key(&element)
                         || self.attr(element, "part").is_some()
@@ -2877,6 +2965,7 @@ impl Dom {
             Vec::new()
         };
         self.hover_chain = chain;
+        self.slider_hover = slider;
 
         let mut changed: FxHashMap<NodeId, DirtyKind> = FxHashMap::default();
         for element in part_hover {
@@ -2994,6 +3083,17 @@ impl Dom {
     }
 
     fn labeled_control(&self, label: NodeId) -> Option<NodeId> {
+        self.labeled_control_with(label, |scope, target| {
+            self.descendants(scope)
+                .find(|&node| self.attr(node, "id") == Some(target))
+        })
+    }
+
+    pub(crate) fn labeled_control_with(
+        &self,
+        label: NodeId,
+        by_id: impl FnOnce(NodeId, &str) -> Option<NodeId>,
+    ) -> Option<NodeId> {
         let labelable = |node| match self.tag_name(node) {
             Some("button" | "meter" | "output" | "progress" | "select" | "textarea") => true,
             Some("input") => !self
@@ -3002,11 +3102,7 @@ impl Dom {
             _ => false,
         };
         if let Some(target) = self.attr(label, "for") {
-            let scope = self.tree_scope(label);
-            return self
-                .descendants(scope)
-                .find(|&node| self.attr(node, "id") == Some(target))
-                .filter(|&node| labelable(node));
+            return by_id(self.tree_scope(label), target).filter(|&node| labelable(node));
         }
         self.descendants(label).find(|&node| labelable(node))
     }
@@ -3941,7 +4037,7 @@ impl Dom {
                 .collect();
             let proved = self
                 .current_style_index()
-                .is_some_and(|index| self.invalidate_live_state(&index, &changed));
+                .is_some_and(|index| self.invalidate_live_state(&index, &changed, []));
             if !proved {
                 self.touch();
             }
@@ -3976,10 +4072,11 @@ impl Dom {
     /// re-windows the scrolling box cheaply; the frontend write-back passes
     /// `record=false` (it already moved its retained offset). This applies to
     /// BOTH axes: graphical horizontal scrollers do not participate in the
-    /// terminal-only `RegionGeom` round trip. NEVER sets the dirty bit — a
-    /// scroll paints no content of its own; the position rides the next serialize
-    /// (baked) and the `Scrolled` channel. Returns whether the position changed,
-    /// which the CSSOM View binding uses to queue `scroll`/`scrollend`.
+    /// terminal-only `RegionGeom` round trip. Containers that retain all
+    /// their content can move it without layout. Controls that lay just the
+    /// visible value and position-dependent ellipses need new fragments.
+    /// Returns whether the position changed, which the CSSOM View binding
+    /// uses to queue `scroll`/`scrollend`.
     pub fn set_scroll_pos(&mut self, id: NodeId, top: f64, left: f64, record: bool) -> bool {
         if !self.is_valid(id) {
             return false;
@@ -3994,7 +4091,7 @@ impl Dom {
             // CSS Overflow 4 #ellipsis-scrolling: the ellipsis of a scroll
             // container follows its inline-axis scroll position, which
             // layout reads (`layout2::text_overflow::follows_scroll`).
-            if self.ellipsis_follows_scroll(id, moved) {
+            if self.tag_name(id) == Some("textarea") || self.ellipsis_follows_scroll(id, moved) {
                 self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
                 self.invalidate_transition_layout(&[id]);
                 self.dirty_attributed = false;
@@ -4005,6 +4102,16 @@ impl Dom {
             self.scroll_changes.push((id, top, left));
         }
         changed
+    }
+
+    /// Geometry resolved a textarea's current offset against the value it
+    /// actually lays out. A shorter value cannot restore an old offset when
+    /// it later grows. The current fragments already contain this position.
+    pub(crate) fn clamp_textarea_scroll(&mut self, id: NodeId, position: crate::core::CssPoint) {
+        if let Some(scroll) = self.scroll_state.get_mut(&id) {
+            scroll.top = f64::from(position.y);
+            scroll.left = f64::from(position.x);
+        }
     }
 
     /// Whether `id` ellipses its lines at its scrollport, and `moved` (the
@@ -7015,6 +7122,17 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             });
         }
         let value = self.computed_value_unschemed(id, name);
+        // A layout-facing read must distinguish the initial `none` from the
+        // UA `auto` of an HTML control (CSS UI 4 #appearance-switching).
+        // A var() substitution can also leave an invalid computed value.
+        if name == "appearance" {
+            return Some(
+                value
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| cssom::accepts_longhand(name, value))
+                    .unwrap_or_else(|| "none".to_owned()),
+            );
+        }
         if matches!(name, "text-align" | "text-align-last")
             && value.as_deref().is_some_and(is_match_parent)
         {
@@ -7892,6 +8010,9 @@ impl Dom {
         which: PseudoEl,
         name: &str,
     ) -> Option<String> {
+        if let Some(standard) = legacy_name_alias(name) {
+            return self.cssom_pseudo_resolved_value(id, which, standard);
+        }
         if let Some(value) = cssom::resolved_shorthand(name, |longhand| {
             self.cssom_pseudo_resolved_value(id, which, longhand)
         }) {
@@ -7923,6 +8044,9 @@ impl Dom {
         let animated = self.pseudo_origin_value(id, which, name).is_some();
         let declared = direct.is_some() || animated;
         if name == "font-size" {
+            if which.is_slider() {
+                return self.pseudo_layout_value(id, which, name);
+            }
             let parent = self.font_px(id);
             let size = declared
                 .then(|| self.pseudo_layout_value(id, which, name))
@@ -7948,6 +8072,9 @@ impl Dom {
                     None => !declared && inherited && !ua,
                 };
             if inherits {
+                if let Some(parent) = which.style_parent() {
+                    return self.cssom_pseudo_resolved_value(id, parent, name);
+                }
                 return self.cssom_resolved_value(id, name);
             }
         }
@@ -8359,6 +8486,20 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let tag = self.tag_name(id)?;
         let v = match name {
             _ if let Some(value) = self.top_layer_ua_default(id, tag, name) => value,
+            // HTML Rendering #phrasing-content-3 gives focused elements an
+            // automatic outline when the UA indicates focus. As a UA
+            // declaration it participates in the ordinary cascade.
+            "outline-style" if self.style_view().matches_focus_visible(id) => "auto",
+            // HTML Rendering #form-controls, #the-meter-element and
+            // #the-progress-element: these widgets begin with auto appearance.
+            "appearance"
+                if matches!(
+                    tag,
+                    "input" | "select" | "button" | "textarea" | "meter" | "progress"
+                ) && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "auto"
+            }
             // HTML Rendering #tables-2: in quirks mode a table does not
             // inherit these from its context.
             "font-weight"
@@ -8935,6 +9076,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             mut placeholder,
             mut backdrop,
             mut selection,
+            mut slider_thumb,
+            mut slider_track,
+            mut slider_fill,
             conditional: conditional_pseudos,
             ..
         } = winners;
@@ -8957,6 +9101,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     placeholder: Default::default(),
                     backdrop: Default::default(),
                     selection: Default::default(),
+                    slider: None,
                     custom_bases: Default::default(),
                 }),
             );
@@ -8975,6 +9120,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     Some(PseudoEl::Placeholder) => &mut placeholder,
                     Some(PseudoEl::Backdrop) => &mut backdrop,
                     Some(PseudoEl::Selection) => &mut selection,
+                    Some(PseudoEl::SliderThumb) => &mut slider_thumb,
+                    Some(PseudoEl::SliderTrack) => &mut slider_track,
+                    Some(PseudoEl::SliderFill) => &mut slider_fill,
                     _ => &mut after,
                 };
                 for (pk, (imp, value)) in &r.decls {
@@ -9005,6 +9153,16 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             placeholder: strip_winners(&placeholder),
             backdrop: strip_winners(&backdrop),
             selection: strip_winners(&selection),
+            slider: (!slider_thumb.is_empty()
+                || !slider_track.is_empty()
+                || !slider_fill.is_empty())
+            .then(|| {
+                Box::new(SliderMaps {
+                    thumb: strip_winners(&slider_thumb),
+                    track: strip_winners(&slider_track),
+                    fill: strip_winners(&slider_fill),
+                })
+            }),
             custom_bases: Default::default(),
         };
         for (pseudo, name, order) in custom_property_sources([
@@ -9016,6 +9174,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             (Some(PseudoEl::Placeholder), &placeholder),
             (Some(PseudoEl::Backdrop), &backdrop),
             (Some(PseudoEl::Selection), &selection),
+            (Some(PseudoEl::SliderThumb), &slider_thumb),
+            (Some(PseudoEl::SliderTrack), &slider_track),
+            (Some(PseudoEl::SliderFill), &slider_fill),
         ]) {
             if let Some(base) = index.rule_bases.get(&order) {
                 maps.custom_bases.insert((pseudo, name), base.clone());
@@ -9036,7 +9197,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 (Some(PseudoEl::Placeholder), &placeholder),
                 (Some(PseudoEl::Backdrop), &backdrop),
                 (Some(PseudoEl::Selection), &selection),
+                (Some(PseudoEl::SliderThumb), &slider_thumb),
+                (Some(PseudoEl::SliderTrack), &slider_track),
+                (Some(PseudoEl::SliderFill), &slider_fill),
             ] {
+                if winners.is_empty() {
+                    continue;
+                }
                 let custom_count = winners.keys().filter(|k| k.starts_with("--")).count();
                 for pass in 0..=custom_count + 1 {
                     self.cascaded_cache().borrow_mut().put(
@@ -9131,6 +9298,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             &placeholder,
             &backdrop,
             &selection,
+            &slider_thumb,
+            &slider_track,
+            &slider_fill,
         ]
         .iter()
         .any(|map| map.keys().any(|key| logical_to_physical(key).is_some()))
@@ -9149,6 +9319,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 (Some(PseudoEl::Placeholder), &mut placeholder),
                 (Some(PseudoEl::Backdrop), &mut backdrop),
                 (Some(PseudoEl::Selection), &mut selection),
+                (Some(PseudoEl::SliderThumb), &mut slider_thumb),
+                (Some(PseudoEl::SliderTrack), &mut slider_track),
+                (Some(PseudoEl::SliderFill), &mut slider_fill),
             ] {
                 let logical: Vec<_> = winners
                     .keys()
@@ -9724,7 +9897,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if let Some(physical) = self.logical_property(id, Some(which), prop) {
             return self.pseudo_style(id, which, &physical);
         }
-        self.cascaded_maps(id).pseudo(which).get(prop).cloned()
+        self.cascaded_maps(id).pseudo(which)?.get(prop).cloned()
     }
 }
 
@@ -9790,6 +9963,9 @@ impl Dom {
                     && self.attr(id, "placeholder").is_some()
             }
             PseudoEl::Backdrop => self.in_top_layer(id),
+            PseudoEl::SliderThumb | PseudoEl::SliderTrack | PseudoEl::SliderFill => {
+                self.style_view().is_range_control(id)
+            }
             // A highlight pseudo-element generates no box.
             PseudoEl::Selection => false,
         }
@@ -9953,15 +10129,28 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 }
             });
         let inherited = prop_index(prop).is_some_and(|i| PROPS[i].inherited);
-        let inherited_value = || self.computed_value_resolved(id, prop);
-        // The UA origin of `::placeholder` sets its `color`; `revert` rolls
-        // an author declaration back to it (CSS Cascade 5 #default).
+        let inherited_value = || match which.style_parent() {
+            Some(parent) => self.pseudo_layout_value(id, parent, prop),
+            None if which.is_slider() && prop == "font-size" => {
+                Some(cssom::css_px(self.font_px(id)))
+            }
+            None => self.computed_value_resolved(id, prop),
+        };
+        // `revert` rolls the author declaration back to the UA origin
+        // (CSS Cascade 5 #default). CSS Forms 1 #stylesheet-basics gives
+        // the slider parts border-box sizing.
         let ua_value = || {
             if which == PseudoEl::Backdrop {
                 return self.backdrop_ua_value(id, prop);
             }
-            (which == PseudoEl::Placeholder && prop == "color")
-                .then(|| self.placeholder_ua_color(id))
+            match (which, prop) {
+                (PseudoEl::Placeholder, "color") => Some(self.placeholder_ua_color(id)),
+                (
+                    PseudoEl::SliderThumb | PseudoEl::SliderTrack | PseudoEl::SliderFill,
+                    "box-sizing",
+                ) => Some("border-box".into()),
+                _ => None,
+            }
         };
         let value = match direct.as_deref().and_then(wide_keyword) {
             Some(WideKeyword::Inherit) => inherited_value(),
@@ -9979,11 +10168,27 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         } else {
             value
         };
+        if which.is_slider() && prop == "font-size" {
+            let parent = inherited_value()
+                .as_deref()
+                .and_then(|value| value.strip_suffix("px"))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or_else(|| self.font_px(id));
+            let size = value.as_deref().map_or(FONT_SIZE_INITIAL, |value| {
+                font_size_px_at(value, parent, self.root_font_px(), self.viewport_px())
+                    .unwrap_or(parent)
+            });
+            return Some(cssom::css_px(size));
+        }
         if prop == "color" {
-            // The pseudo-element's `currentcolor` is the color it inherits
-            // from its originating element.
+            // `currentColor` on color resolves to the inherited color.
             return value.map(|value| {
-                self.with_current_color(value, || self.inherited_color(Some(id), id))
+                self.with_current_color(value, || {
+                    which
+                        .style_parent()
+                        .and_then(|parent| self.pseudo_layout_value(id, parent, prop))
+                        .unwrap_or_else(|| self.inherited_color(Some(id), id))
+                })
             });
         }
         value
@@ -10104,7 +10309,7 @@ impl Dom {
     /// shadow fragment for shadow content. An element consults only its
     /// own scope's sheets (selector matching can't cross the boundary
     /// either — ancestor walks stop at fragment roots).
-    fn tree_scope(&self, id: NodeId) -> NodeId {
+    pub(crate) fn tree_scope(&self, id: NodeId) -> NodeId {
         self.style_view().tree_scope(id)
     }
 
@@ -10932,6 +11137,9 @@ impl Dom {
             .filter(|r| rule_affects_render(r))
             .flat_map(hover_probes_of)
             .collect();
+        index.has_slider_hover = unique.iter().copied().any(|rule| {
+            rule_affects_render(rule) && rule.selector.0.iter().any(|(_, c)| c.uses_slider_hover())
+        });
         index.hover_buckets = index
             .scopes
             .iter()
@@ -14836,6 +15044,22 @@ impl Dom {
                 out.push('"');
             }
         }
+        if self.style_view().is_range_control(id) {
+            for which in [
+                PseudoEl::SliderTrack,
+                PseudoEl::SliderFill,
+                PseudoEl::SliderThumb,
+            ] {
+                let style = self.baked_pseudo_style(id, which);
+                if !style.is_empty() {
+                    out.push(' ');
+                    out.push_str(which.baked_style_attr());
+                    out.push_str("=\"");
+                    out.push_str(&escape_attr(&style));
+                    out.push('"');
+                }
+            }
+        }
         // CSS Pseudo 4 #highlight-styling: an element's `::selection`
         // declarations ride into the stylesheet-free presentation, whose
         // painting resolves the highlight's inheritance from them.
@@ -14882,7 +15106,9 @@ impl Dom {
         let mut bake = String::new();
         for definition in PROPS.iter().filter(|definition| definition.baked) {
             let prop = definition.name;
-            let value = if materialize_inherited && definition.inherited {
+            let value = if (materialize_inherited && definition.inherited)
+                || (prop == "appearance" && self.cascaded(id, prop).is_some())
+            {
                 self.computed_value_resolved(id, prop)
             } else {
                 self.cascaded(id, prop)
@@ -15797,6 +16023,29 @@ impl<'a> StyleView<'a> {
         if c.slotted.is_some() {
             return false;
         }
+        if c.pseudo.is_some_and(PseudoEl::is_slider) && !self.is_range_control(id) {
+            return false;
+        }
+        if c.uses_slider_hover() {
+            let hit = self
+                .state
+                .slider_hover
+                .filter(|&(node, _)| node == id)
+                .map(|(_, part)| part);
+            let track_hovered = matches!(hit, Some(PseudoEl::SliderTrack | PseudoEl::SliderFill));
+            let hovered = if c.pseudo == Some(PseudoEl::SliderTrack) {
+                track_hovered
+            } else {
+                c.pseudo == hit
+            };
+            if c.slider_hover.is_some_and(|required| hovered != required)
+                || c.slider_track_origin
+                    .and_then(|selector| selector.hover)
+                    .is_some_and(|required| track_hovered != required)
+            {
+                return false;
+            }
+        }
         // `:scope` matches only the query root (None in the cascade → never).
         if c.scope && scope.scope != Some(id) {
             return false;
@@ -16012,6 +16261,14 @@ impl<'a> StyleView<'a> {
         } else {
             "text".into()
         }
+    }
+
+    fn is_range_control(&self, id: NodeId) -> bool {
+        self.tag_name(id) == Some("input")
+            && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+            && self
+                .attr(id, "type")
+                .is_some_and(|value| value.eq_ignore_ascii_case("range"))
     }
 
     /// Whether some radio in `id`'s radio button group is checked (HTML
@@ -16926,6 +17183,11 @@ pub enum PseudoEl {
     /// that a selection highlights. It generates no box; highlight
     /// inheritance and painting live in `layout2::highlight`.
     Selection,
+    /// CSS Forms 1 #slider-pseudos: the adjustment thumb, whole track, and
+    /// the progressed portion of the track.
+    SliderThumb,
+    SliderTrack,
+    SliderFill,
 }
 
 /// A marquee's pause clock (HTML #dom-marquee-stop): when it was stopped, if
@@ -16937,6 +17199,18 @@ pub(crate) struct MarqueePause {
 }
 
 impl PseudoEl {
+    fn is_slider(self) -> bool {
+        matches!(
+            self,
+            Self::SliderThumb | Self::SliderTrack | Self::SliderFill
+        )
+    }
+
+    /// CSS Forms 1 #slider-pseudos places the fill inside the track box.
+    fn style_parent(self) -> Option<Self> {
+        (self == Self::SliderFill).then_some(Self::SliderTrack)
+    }
+
     /// The attribute carrying the pseudo's declarations into a
     /// stylesheet-free presentation snapshot.
     fn baked_style_attr(self) -> &'static str {
@@ -16948,6 +17222,9 @@ impl PseudoEl {
             PseudoEl::Placeholder => "data-trust-placeholder-style",
             PseudoEl::Backdrop => "data-trust-backdrop-style",
             PseudoEl::Selection => "data-trust-selection-style",
+            PseudoEl::SliderThumb => "data-trust-slider-thumb-style",
+            PseudoEl::SliderTrack => "data-trust-slider-track-style",
+            PseudoEl::SliderFill => "data-trust-slider-fill-style",
         }
     }
 
@@ -16965,18 +17242,24 @@ impl PseudoEl {
             PseudoEl::FirstLetter
             | PseudoEl::Placeholder
             | PseudoEl::Backdrop
-            | PseudoEl::Selection => None,
+            | PseudoEl::Selection
+            | PseudoEl::SliderThumb
+            | PseudoEl::SliderTrack
+            | PseudoEl::SliderFill => None,
         }
     }
 
     /// Every pseudo-element TRust generates boxes for.
-    pub(crate) const ALL: [PseudoEl; 6] = [
+    pub(crate) const ALL: [PseudoEl; 9] = [
         PseudoEl::Before,
         PseudoEl::After,
         PseudoEl::FirstLetter,
         PseudoEl::Marker,
         PseudoEl::Placeholder,
         PseudoEl::Backdrop,
+        PseudoEl::SliderThumb,
+        PseudoEl::SliderTrack,
+        PseudoEl::SliderFill,
     ];
 
     /// The pseudo-element's selector, as the `pseudoElement` attribute of
@@ -16992,6 +17275,9 @@ impl PseudoEl {
             PseudoEl::Placeholder => "::placeholder",
             PseudoEl::Backdrop => "::backdrop",
             PseudoEl::Selection => "::selection",
+            PseudoEl::SliderThumb => "::slider-thumb",
+            PseudoEl::SliderTrack => "::slider-track",
+            PseudoEl::SliderFill => "::slider-fill",
         }
     }
 
@@ -17006,6 +17292,9 @@ impl PseudoEl {
             PseudoEl::Placeholder => 4,
             PseudoEl::Backdrop => 5,
             PseudoEl::Selection => 6,
+            PseudoEl::SliderThumb => 7,
+            PseudoEl::SliderTrack => 8,
+            PseudoEl::SliderFill => 9,
         }
     }
 }
@@ -17059,6 +17348,10 @@ struct Compound {
     /// pointer (`Dom.hover_chain` — the committed hover target + its composed
     /// ancestors). Empty chain at rest ⇒ a bare `:hover` compound is inert.
     hover: bool,
+    /// Whether the pointer must be inside this rendered slider part.
+    slider_hover: Option<bool>,
+    /// An explicit track in `::slider-track::slider-fill` and its state.
+    slider_track_origin: Option<SliderTrackSelector>,
     target: bool,
     /// `:popover-open` (live): the element's popover must currently be
     /// showing (`Dom.popover_open`, written by the popover API syscall).
@@ -17111,6 +17404,11 @@ struct Compound {
     part_follows: Option<Box<[String]>>,
     /// Pseudo-class count, for specificity only.
     pseudos: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SliderTrackSelector {
+    hover: Option<bool>,
 }
 
 struct AttrSel {
@@ -17503,6 +17801,13 @@ impl Compound {
             || self.part.is_some()
     }
 
+    fn uses_slider_hover(&self) -> bool {
+        self.slider_hover.is_some()
+            || self
+                .slider_track_origin
+                .is_some_and(|selector| selector.hover.is_some())
+    }
+
     fn is_empty(&self) -> bool {
         self.tag.is_none()
             && self.id.is_none()
@@ -17536,6 +17841,7 @@ impl Compound {
             self.classes.len() as u32 + self.attrs.len() as u32 + self.pseudos,
             u32::from(matches!(&self.tag, Some(t) if t != "*"))
                 + u32::from(self.pseudo.is_some())
+                + u32::from(self.slider_track_origin.is_some())
                 + u32::from(self.inert_pseudo_element)
                 + u32::from(self.part.is_some()),
         );
@@ -18178,9 +18484,25 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                             "before" | "after" | "first-letter" | "first-line"
                         );
                     if !pseudo_element {
-                        let (matches, specificity) =
-                            pseudo_element_state_class(&name, arg.as_deref(), pseudo_tree)?;
-                        compound.never |= !matches;
+                        let (at_rest, specificity) =
+                            pseudo_element_state_class(&name, arg.as_deref(), pseudo_tree, false)?;
+                        if compound.pseudo.is_some_and(PseudoEl::is_slider) {
+                            let (hovered, _) = pseudo_element_state_class(
+                                &name,
+                                arg.as_deref(),
+                                pseudo_tree,
+                                true,
+                            )?;
+                            if at_rest != hovered {
+                                compound.never |=
+                                    compound.slider_hover.is_some_and(|old| old != hovered);
+                                compound.slider_hover = Some(hovered);
+                            } else {
+                                compound.never |= !at_rest;
+                            }
+                        } else {
+                            compound.never |= !at_rest;
+                        }
                         compound.pseudos += specificity;
                         continue;
                     }
@@ -18195,6 +18517,20 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         && compound.pseudo.is_none()
                         && !compound.inert_pseudo_element;
                     if !slotted_only {
+                        // CSS Forms 1 #slider-pseudos defines the fill as
+                        // the track's sub-pseudo-element (Selectors 4
+                        // #sub-pseudo-elements). Record each state separately.
+                        if double_colon
+                            && arg.is_none()
+                            && compound.pseudo == Some(PseudoEl::SliderTrack)
+                            && slider_pseudo_element(&name) == Some(PseudoEl::SliderFill)
+                        {
+                            compound.slider_track_origin = Some(SliderTrackSelector {
+                                hover: compound.slider_hover.take(),
+                            });
+                            compound.pseudo = Some(PseudoEl::SliderFill);
+                            continue;
+                        }
                         if double_colon
                             && name == "marker"
                             && arg.is_none()
@@ -18243,7 +18579,8 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     && !((name == "marker"
                         || name == "backdrop"
                         || name == "selection"
-                        || placeholder_pseudo_element(&name))
+                        || placeholder_pseudo_element(&name)
+                        || slider_pseudo_element(&name).is_some())
                         && compound.slotted.is_none())
                 {
                     if unrendered_pseudo_element(&name, arg.is_some()) {
@@ -18365,7 +18702,8 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         && (name == "marker"
                             || name == "backdrop"
                             || name == "selection"
-                            || placeholder_pseudo_element(&name)))
+                            || placeholder_pseudo_element(&name)
+                            || slider_pseudo_element(&name).is_some()))
                 {
                     // Generated-content pseudo-element: the compound still
                     // matches the element (tag/class parts), but the rule
@@ -18386,7 +18724,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         "backdrop" => PseudoEl::Backdrop,
                         // CSS Pseudo 4 #selectordef-selection.
                         "selection" => PseudoEl::Selection,
-                        _ => PseudoEl::Placeholder,
+                        _ => slider_pseudo_element(&name).unwrap_or(PseudoEl::Placeholder),
                     });
                 } else if name == "scope" {
                     // Matches the query root (set by `query`); inert in the
@@ -18537,25 +18875,25 @@ fn take_pseudo_arg(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<O
 /// Any other combination is an invalid selector (`None`).
 ///
 /// Otherwise returns whether the pseudo-element can match and the
-/// pseudo-class specificity it adds. The engine does not track user action
-/// state on generated boxes, so a pseudo-element is never hovered, active
-/// or focused itself; testing the originating element instead would select
-/// the wrong box. Nor does it build pseudo-element trees.
+/// pseudo-class specificity it adds. For range parts, parse both with and
+/// without a hover hit on that part. Other generated boxes retain no native
+/// hover target, and generated boxes are not directly focusable.
 fn pseudo_element_state_class(
     name: &str,
     arg: Option<&str>,
     pseudo_tree: bool,
+    hovered: bool,
 ) -> Option<(bool, u32)> {
     let Some(arg) = arg else {
         let allowed = matches!(
             name,
             "hover" | "active" | "focus" | "focus-visible" | "focus-within"
         ) || (pseudo_tree && name == "only-child");
-        return allowed.then_some((false, 1));
+        return allowed.then_some((name == "hover" && hovered, 1));
     };
     let arguments = split_top_level(arg, ',')
         .into_iter()
-        .map(|part| pseudo_element_state_compound(part.trim(), pseudo_tree));
+        .map(|part| pseudo_element_state_compound(part.trim(), pseudo_tree, hovered));
     let arguments: Vec<_> = match name {
         "not" => arguments.collect::<Option<_>>()?,
         "is" | "where" | "matches" => arguments.flatten().collect(),
@@ -18572,7 +18910,11 @@ fn pseudo_element_state_class(
 
 /// A compound argument of a logical combination after a pseudo-element: a
 /// sequence of allowed pseudo-classes, all of which must hold.
-fn pseudo_element_state_compound(text: &str, pseudo_tree: bool) -> Option<(bool, u32)> {
+fn pseudo_element_state_compound(
+    text: &str,
+    pseudo_tree: bool,
+    hovered: bool,
+) -> Option<(bool, u32)> {
     let mut chars = text.chars().peekable();
     let (mut matches, mut specificity) = (true, 0);
     chars.peek()?;
@@ -18582,7 +18924,7 @@ fn pseudo_element_state_compound(text: &str, pseudo_tree: bool) -> Option<(bool,
         }
         let name = take_name(&mut chars)?.to_ascii_lowercase();
         let arg = take_pseudo_arg(&mut chars)?;
-        let (m, s) = pseudo_element_state_class(&name, arg.as_deref(), pseudo_tree)?;
+        let (m, s) = pseudo_element_state_class(&name, arg.as_deref(), pseudo_tree, hovered)?;
         matches &= m;
         specificity += s;
     }
@@ -18614,6 +18956,20 @@ fn placeholder_pseudo_element(name: &str) -> bool {
     )
 }
 
+/// CSS Forms 1 #slider-pseudos defines the slider parts. Selectors 4
+/// #legacy-aliasing lets the engine recognize the corresponding legacy
+/// WebKit and Gecko spellings, whose mappings are a compatibility choice.
+pub(crate) fn slider_pseudo_element(name: &str) -> Option<PseudoEl> {
+    match name {
+        "slider-thumb" | "-webkit-slider-thumb" | "-moz-range-thumb" => Some(PseudoEl::SliderThumb),
+        "slider-track" | "-webkit-slider-runnable-track" | "-moz-range-track" => {
+            Some(PseudoEl::SliderTrack)
+        }
+        "slider-fill" | "-moz-range-progress" => Some(PseudoEl::SliderFill),
+        _ => None,
+    }
+}
+
 /// Pseudo-elements defined by CSS Pseudo 4, Shadow Parts, Highlight API,
 /// WebVTT and View Transitions that this engine parses but does not render
 /// (and ::marker, ::placeholder and ::backdrop after ::slotted()).
@@ -18639,6 +18995,12 @@ fn unrendered_pseudo_element(name: &str, functional: bool) -> bool {
                 | "-moz-placeholder"
                 | "marker"
                 | "file-selector-button"
+                | "slider-fill"
+                | "slider-thumb"
+                | "slider-track"
+                | "-moz-range-thumb"
+                | "-moz-range-track"
+                | "-moz-range-progress"
                 | "target-text"
                 | "spelling-error"
                 | "grammar-error"
@@ -19067,6 +19429,8 @@ const PROPS: &[PropDef] = &[
     prop("caret-color", true, true),
     // CSS UI 4 #widget-accent: inherited, used only to paint native widgets.
     prop("accent-color", true, false),
+    // CSS UI 4 #appearance-switching: author rules can restyle a widget.
+    prop("appearance", false, true),
     // SVG 2 §6.6 presentation attributes participate in the CSS cascade.
     // These paint properties are consumed when an inline SVG is serialized
     // into the desktop image pipeline; they are not layout snapshot fields.
@@ -19410,6 +19774,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "text-decoration-line" => Some("none"),
         "text-decoration-style" => Some("solid"),
         "text-decoration-thickness" | "text-underline-offset" | "accent-color" => Some("auto"),
+        "appearance" => Some("none"),
         "text-decoration-color" => Some("currentcolor"),
         "-webkit-text-fill-color" | "-webkit-text-stroke-color" => Some("currentcolor"),
         "-webkit-text-stroke-width" => Some("0px"),
@@ -21114,9 +21479,10 @@ fn background_position_axes(value: &str) -> Vec<(String, String)> {
 }
 
 /// One `<bg-position>` (CSS Backgrounds 3 #background-position) split into
-/// its horizontal and vertical parts.
+/// its horizontal and vertical parts. A math function is one component
+/// even when its arguments contain spaces or commas.
 pub(crate) fn bg_position_layer_axes(layer: &str) -> Option<(String, String)> {
-    let tokens: Vec<&str> = layer.split_whitespace().collect();
+    let tokens = split_top_level_ws(layer);
     let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
     let horizontal = |t: &str| matches!(t, "left" | "right");
     let vertical = |t: &str| matches!(t, "top" | "bottom");
@@ -22037,6 +22403,9 @@ struct CascadeWinners<'r> {
     placeholder: FxHashMap<String, CascadeWinner>,
     backdrop: FxHashMap<String, CascadeWinner>,
     selection: FxHashMap<String, CascadeWinner>,
+    slider_thumb: FxHashMap<String, CascadeWinner>,
+    slider_track: FxHashMap<String, CascadeWinner>,
+    slider_fill: FxHashMap<String, CascadeWinner>,
     /// Pseudo-element rules whose container conditions need layout sizes.
     conditional: Vec<&'r StyleRule>,
     preserve_layers: bool,
@@ -22095,8 +22464,8 @@ fn strip_winners(map: &FxHashMap<String, CascadeWinner>) -> FxHashMap<String, St
 
 /// The source order (`StyleRule::order`) of each custom property's winning
 /// declaration, for resolving its `url()`s against its sheet.
-fn custom_property_sources<'m>(
-    maps: [(Option<PseudoEl>, &'m FxHashMap<String, CascadeWinner>); 8],
+fn custom_property_sources<'m, const N: usize>(
+    maps: [(Option<PseudoEl>, &'m FxHashMap<String, CascadeWinner>); N],
 ) -> impl Iterator<Item = (Option<PseudoEl>, String, usize)> + 'm {
     maps.into_iter().flat_map(|(pseudo, winners)| {
         winners
@@ -22265,6 +22634,9 @@ impl StyleView<'_> {
         let mut placeholder = Winners::default();
         let mut backdrop = Winners::default();
         let mut selection = Winners::default();
+        let mut slider_thumb = Winners::default();
+        let mut slider_track = Winners::default();
+        let mut slider_fill = Winners::default();
         let mut conditional_pseudos = Vec::new();
         // CSS Cascade 5 #cascade-context: the element's own tree context.
         let own = |important: bool| cascade_context(sources.depth, important);
@@ -22331,6 +22703,9 @@ impl StyleView<'_> {
                 Some(PseudoEl::Placeholder) => &mut placeholder,
                 Some(PseudoEl::Backdrop) => &mut backdrop,
                 Some(PseudoEl::Selection) => &mut selection,
+                Some(PseudoEl::SliderThumb) => &mut slider_thumb,
+                Some(PseudoEl::SliderTrack) => &mut slider_track,
+                Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
             for (pk, (imp, v)) in &r.decls {
                 consider_into(
@@ -22385,6 +22760,9 @@ impl StyleView<'_> {
                 Some(PseudoEl::Placeholder) => &mut placeholder,
                 Some(PseudoEl::Backdrop) => &mut backdrop,
                 Some(PseudoEl::Selection) => &mut selection,
+                Some(PseudoEl::SliderThumb) => &mut slider_thumb,
+                Some(PseudoEl::SliderTrack) => &mut slider_track,
+                Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
             let r = part.rule;
             for (pk, (imp, v)) in &r.decls {
@@ -22500,6 +22878,9 @@ impl StyleView<'_> {
             placeholder,
             backdrop,
             selection,
+            slider_thumb,
+            slider_track,
+            slider_fill,
             conditional: conditional_pseudos,
             preserve_layers,
             declarations: declaration_order.get(),
@@ -22704,6 +23085,7 @@ struct StyleIndex {
     /// `set_hover_chain` tests the elements whose hover state flips against
     /// these to decide whether a hover move needs a restyle at all.
     hover_probes: Vec<HoverProbe>,
+    has_slider_hover: bool,
     /// Render-affecting hover rules indexed by their selector subjects
     /// (rightmost compounds). `set_hover_chain` compares their old/new match
     /// state to attribute invalidation to the subjects that actually changed.
@@ -22744,6 +23126,8 @@ impl Compound {
             selects,
             has,
             hover,
+            slider_hover: _,
+            slider_track_origin: _,
             target: _,
             popover_open,
             never,
@@ -22970,6 +23354,7 @@ impl StyleIndex {
             has_selection,
             has_user_select,
             hover_probes,
+            has_slider_hover: _,
             hover_buckets,
             hover_paint_buckets,
             cursor_buckets,
@@ -23265,7 +23650,7 @@ fn rule_uses_hover(rule: &StyleRule) -> bool {
     rule.selector
         .0
         .iter()
-        .any(|(_, c)| c.hover || compound_has_nested_hover(c))
+        .any(|(_, c)| c.hover || c.uses_slider_hover() || compound_has_nested_hover(c))
 }
 
 fn rule_affects_render(rule: &StyleRule) -> bool {
@@ -23305,7 +23690,7 @@ fn rule_is_paint_only(rule: &StyleRule) -> bool {
 fn hover_probes_of(rule: &StyleRule) -> Vec<HoverProbe> {
     let mut probes = Vec::new();
     for (_, c) in &rule.selector.0 {
-        if c.hover {
+        if c.hover || c.uses_slider_hover() {
             probes.push(HoverProbe {
                 tag: c.tag.clone().filter(|t| t != "*"),
                 id: c.id.clone(),
@@ -25179,6 +25564,7 @@ fn legacy_name_alias(name: &str) -> Option<&'static str> {
         "-webkit-align-items" => "align-items",
         "-webkit-align-content" => "align-content",
         "-webkit-align-self" => "align-self",
+        "-webkit-appearance" => "appearance",
         "-webkit-animation-name" => "animation-name",
         "-webkit-animation-duration" => "animation-duration",
         "-webkit-animation-timing-function" => "animation-timing-function",
@@ -32091,6 +32477,145 @@ mod tests {
     }
 
     #[test]
+    fn slider_parts_and_appearance_share_the_cascade_with_legacy_aliases() {
+        // CSS Forms 1 #slider-pseudos and CSS UI 4 #appearance-switching.
+        let mut dom = Dom::parse_document(
+            r#"<style>
+            @layer theme, overrides;
+            @layer theme {
+                input::-webkit-slider-thumb { width: 18px; background: red }
+                input::-moz-range-track { height: 5px }
+            }
+            @layer overrides {
+                input::slider-thumb { width: revert-layer; background: var(--knob); box-sizing: content-box }
+                input::-webkit-slider-runnable-track {
+                    height: 7px; box-sizing: revert; font-size: 2em; --fill: var(--knob); color: purple
+                }
+                input::-moz-range-progress { background-color: var(--fill) }
+                input::slider-track::slider-fill { width: 75% }
+                input::slider-fill { width: 25% }
+            }
+            input { --knob: blue; font-size: 10px }
+            #range { appearance: auto; -webkit-appearance: none }
+            #native { -webkit-appearance: none; appearance: auto }
+            #initial { -webkit-appearance: initial }
+            #invalid { -webkit-appearance: var(--absent) }
+            </style>
+            <input id=range type=RANGE><input id=native type=range><input id=initial type=range>
+            <input id=invalid type=range><input id=text type=text><div id=plain></div>"#,
+        );
+        let check_parts = |dom: &Dom, id| {
+            let thumb = |name| dom.pseudo_layout_value(id, PseudoEl::SliderThumb, name);
+            let track = |name| dom.pseudo_layout_value(id, PseudoEl::SliderTrack, name);
+            let fill = |name| dom.pseudo_layout_value(id, PseudoEl::SliderFill, name);
+            assert_eq!(thumb("width").as_deref(), Some("18px"));
+            assert_eq!(thumb("background-color").as_deref(), Some("blue"));
+            assert_eq!(thumb("box-sizing").as_deref(), Some("content-box"));
+            assert_eq!(track("height").as_deref(), Some("7px"));
+            assert_eq!(track("box-sizing").as_deref(), Some("border-box"));
+            assert_eq!(fill("width").as_deref(), Some("75%"));
+            assert_eq!(fill("background-color").as_deref(), Some("blue"));
+            assert_eq!(fill("color").as_deref(), Some("purple"));
+            assert_eq!(fill("font-size").as_deref(), Some("20px"));
+        };
+        let range = dom.get_by_id("range").unwrap();
+        let text = dom.get_by_id("text").unwrap();
+        check_parts(&dom, range);
+        assert_eq!(
+            dom.pseudo_layout_value(text, PseudoEl::SliderThumb, "width"),
+            None
+        );
+        assert!(!dom.pseudo_generated(text, PseudoEl::SliderThumb));
+        let snapshot =
+            Dom::parse_document(&dom.serialize_live(DOCUMENT, &std::collections::HashSet::new()));
+        check_parts(&snapshot, snapshot.get_by_id("range").unwrap());
+        for arena in [&dom, &snapshot] {
+            for (name, value) in [
+                ("range", "none"),
+                ("native", "auto"),
+                ("initial", "none"),
+                ("invalid", "none"),
+                ("text", "auto"),
+                ("plain", "none"),
+            ] {
+                let id = arena.get_by_id(name).unwrap();
+                assert_eq!(
+                    arena.computed_value_resolved(id, "appearance").as_deref(),
+                    Some(value)
+                );
+                assert_eq!(
+                    arena
+                        .cssom_resolved_value(id, "-webkit-appearance")
+                        .as_deref(),
+                    Some(value)
+                );
+            }
+        }
+        dom.set_attr(text, "type", "range");
+        check_parts(&dom, text);
+        dom.set_attr(range, "type", "text");
+        assert_eq!(
+            dom.pseudo_layout_value(range, PseudoEl::SliderThumb, "width"),
+            None
+        );
+    }
+
+    #[test]
+    fn slider_part_hover_distinguishes_the_thumb_track_and_originating_input() {
+        // Selectors 4 #pseudo-element-states: following :hover tests the
+        // pseudo-element. Preceding :hover tests the originating input.
+        let mut dom = Dom::parse_document(
+            r#"<style>
+            input:hover::slider-thumb { border-color: blue }
+            input::-webkit-slider-thumb:is(:hover, :focus) { background-color: red }
+            input::slider-thumb:not(:hover) { background-color: green }
+            input::-moz-range-track:hover { opacity: .5 }
+            input::slider-track:hover::slider-fill:not(:hover) { background-color: orange }
+            input::slider-fill:hover { background-color: gold }
+            </style><input id=range type=range><input id=other type=range>"#,
+        );
+        let range = dom.get_by_id("range").unwrap();
+        let other = dom.get_by_id("other").unwrap();
+        let thumb =
+            |dom: &Dom, id| dom.pseudo_layout_value(id, PseudoEl::SliderThumb, "background-color");
+        let track = |dom: &Dom| dom.pseudo_layout_value(range, PseudoEl::SliderTrack, "opacity");
+        let fill =
+            |dom: &Dom| dom.pseudo_layout_value(range, PseudoEl::SliderFill, "background-color");
+        let border =
+            |dom: &Dom| dom.pseudo_layout_value(range, PseudoEl::SliderThumb, "border-top-color");
+        assert_eq!(thumb(&dom, range).as_deref(), Some("green"));
+        assert!(dom.set_hover_with_slider_part(Some(range), Some(PseudoEl::SliderTrack)));
+        assert_eq!(thumb(&dom, range).as_deref(), Some("green"));
+        assert_eq!(border(&dom).as_deref(), Some("blue"));
+        assert!(track(&dom).is_some());
+        assert_eq!(fill(&dom).as_deref(), Some("orange"));
+
+        assert!(dom.set_hover_with_slider_part(Some(range), Some(PseudoEl::SliderFill)));
+        assert!(
+            track(&dom).is_some(),
+            "the hovered fill is inside the track"
+        );
+        assert_eq!(fill(&dom).as_deref(), Some("gold"));
+
+        let unrelated = dom.cascaded_maps(other);
+        assert!(dom.set_hover_with_slider_part(Some(range), Some(PseudoEl::SliderThumb)));
+        let hovered = dom.cascaded_maps(range);
+        assert_eq!(thumb(&dom, range).as_deref(), Some("red"));
+        assert_eq!(border(&dom).as_deref(), Some("blue"));
+        assert_eq!(track(&dom), None);
+        assert_eq!(fill(&dom), None);
+        assert!(!dom.set_hover_with_slider_part(Some(range), Some(PseudoEl::SliderThumb)));
+        assert!(std::rc::Rc::ptr_eq(&hovered, &dom.cascaded_maps(range)));
+        assert!(std::rc::Rc::ptr_eq(&unrelated, &dom.cascaded_maps(other)));
+
+        assert!(dom.set_hover_chain(Some(range)));
+        assert_eq!(thumb(&dom, range).as_deref(), Some("green"));
+        assert_eq!(border(&dom).as_deref(), Some("blue"));
+        assert!(dom.set_hover_chain(None));
+        assert_eq!(border(&dom), None);
+    }
+
+    #[test]
     fn placeholder_shown_requires_a_type_the_attribute_applies_to() {
         // HTML #selector-placeholder-shown and #attr-input-placeholder: only
         // the Text, Search, Telephone, URL, Email, Password and Number states
@@ -33613,6 +34138,34 @@ mod tests {
         assert_eq!(
             value("c", "background-position-y").as_deref(),
             Some("bottom, center")
+        );
+    }
+
+    #[test]
+    fn background_position_preserves_math_components_in_every_layer() {
+        let dom = Dom::parse_document(
+            "<style>#a{background-position:calc(100% - 18px) center, \
+             right min(20px, 10%) bottom 12px} \
+             #b{background:url(x.png) no-repeat right calc(10% + 6px) bottom calc(20% - 7px) / 8px 8px} \
+             #b{background-position-y:center}</style><div id=a></div><div id=b></div>",
+        );
+        let value =
+            |id: &str, property: &str| dom.computed_value(dom.get_by_id(id).unwrap(), property);
+        assert_eq!(
+            value("a", "background-position-x").as_deref(),
+            Some("calc(100% - 18px), right min(20px, 10%)"),
+        );
+        assert_eq!(
+            value("a", "background-position-y").as_deref(),
+            Some("center, bottom 12px"),
+        );
+        assert_eq!(
+            value("b", "background-position-x").as_deref(),
+            Some("right calc(10% + 6px)"),
+        );
+        assert_eq!(
+            value("b", "background-position-y").as_deref(),
+            Some("center"),
         );
     }
 

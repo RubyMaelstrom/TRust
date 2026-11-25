@@ -997,6 +997,10 @@ impl DisplayCommand {
             }
             DisplayCommand::PopClip
             | DisplayCommand::TouchScope(_)
+            | DisplayCommand::ControlBorderBox { .. }
+            | DisplayCommand::RangeControl { .. }
+            | DisplayCommand::BeginTextareaText { .. }
+            | DisplayCommand::EndTextareaText(_)
             | DisplayCommand::PushTransform(_)
             | DisplayCommand::PopTransform
             | DisplayCommand::PushLayer(_)
@@ -1417,6 +1421,69 @@ pub struct HitRegion {
     pub cursor: Option<String>,
 }
 
+/// A range control's geometry in the current, composed page scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RangeControl {
+    pub vertical: bool,
+    pub reversed: bool,
+    local_from_window: Affine2d,
+    minimum: CssPoint,
+    maximum: CssPoint,
+    track: Option<(CssRect, Affine2d)>,
+    fill: Option<(CssRect, Affine2d)>,
+    thumb: Option<(CssRect, Affine2d)>,
+}
+
+impl RangeControl {
+    /// The pointer's fraction along the thumb's travel. Pointer capture can
+    /// carry it beyond the track, so the result may fall outside zero to one.
+    pub fn unit_at(self, point: CssPoint) -> Option<f64> {
+        self.unit_at_local(self.local_from_window.map_point(point))
+    }
+
+    /// The value depicted by the laid thumb, independent of its own CSS
+    /// transform. The actor's form value can already be ahead of this scene.
+    pub fn thumb_fraction(self) -> Option<f64> {
+        let (thumb, _) = self.thumb?;
+        self.unit_at_local(CssPoint::new(
+            thumb.x + thumb.width / 2.0,
+            thumb.y + thumb.height / 2.0,
+        ))
+    }
+
+    fn unit_at_local(self, local: CssPoint) -> Option<f64> {
+        let (position, minimum, maximum) = if self.vertical {
+            (local.y, self.minimum.y, self.maximum.y)
+        } else {
+            (local.x, self.minimum.x, self.maximum.x)
+        };
+        let travel = f64::from(maximum) - f64::from(minimum);
+        let position = f64::from(position) - f64::from(minimum);
+        (travel != 0.0 && position.is_finite()).then(|| position / travel)
+    }
+
+    pub fn is_on_thumb(self, point: CssPoint) -> bool {
+        self.part_contains(self.thumb, point)
+    }
+
+    pub fn is_on_track(self, point: CssPoint) -> bool {
+        self.part_contains(self.track, point)
+    }
+
+    pub fn is_on_fill(self, point: CssPoint) -> bool {
+        self.part_contains(self.fill, point)
+    }
+
+    fn part_contains(self, part: Option<(CssRect, Affine2d)>, point: CssPoint) -> bool {
+        let local = self.local_from_window.map_point(point);
+        part.is_some_and(|(rect, transform)| {
+            transform
+                .inverse()
+                .is_some_and(|inverse| rect.contains(inverse.map_point(local)))
+        })
+    }
+}
+
 /// Input policy at an element's painted coordinate space. This metadata is
 /// retained even when pointer-events or visibility suppress its own hit box:
 /// an eligible descendant still uses the ancestor's touch-action.
@@ -1438,6 +1505,9 @@ pub struct ScrollContainer {
     pub actor: Option<usize>,
     pub viewport: CssRect,
     pub content: CssSize,
+    /// A native textarea lays out a window of its value. Its full extent is
+    /// resolved when input needs the bounds of that window.
+    pub textarea: Option<TextareaScrollContent>,
     pub offset: CssPoint,
     /// CSSOM View's physical scroll coordinates can be negative when the
     /// scrolling area's origin is a right or bottom edge.
@@ -1452,7 +1522,37 @@ pub struct ScrollContainer {
     pub contain_overscroll: [bool; 2],
 }
 
+#[derive(Clone, Debug)]
+pub struct TextareaScrollContent {
+    pub(crate) value: Option<std::sync::Arc<crate::layout2::ControlText>>,
+    pub(crate) padding: CssSize,
+}
+
+impl PartialEq for TextareaScrollContent {
+    fn eq(&self, other: &Self) -> bool {
+        self.padding == other.padding
+            && match (&self.value, &other.value) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.same_scroll_extent(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 impl ScrollContainer {
+    pub fn content_size(&self) -> CssSize {
+        self.textarea.as_ref().map_or(self.content, |textarea| {
+            let [width, height] = textarea
+                .value
+                .as_ref()
+                .map_or([0.0; 2], |value| value.extent());
+            CssSize::new(
+                self.content.width.max(width + textarea.padding.width),
+                self.content.height.max(height + textarea.padding.height),
+            )
+        })
+    }
+
     pub fn clamp_offset(&self, offset: CssPoint) -> CssPoint {
         let axis = |value: f32, extent: f32, reverse: bool| {
             let extent = extent.max(0.);
@@ -1463,15 +1563,16 @@ impl ScrollContainer {
                 value.clamp(0., extent)
             }
         };
+        let content = self.content_size();
         CssPoint::new(
             axis(
                 offset.x,
-                self.content.width - self.viewport.width,
+                content.width - self.viewport.width,
                 self.reverse[0],
             ),
             axis(
                 offset.y,
-                self.content.height - self.viewport.height,
+                content.height - self.viewport.height,
                 self.reverse[1],
             ),
         )
@@ -1627,6 +1728,32 @@ pub enum DisplayCommand {
     HitRegion(HitRegion),
     /// Non-raster input metadata, transformed alongside the element's paint.
     TouchScope(TouchScope),
+    /// The principal border box of a select or range in its local paint space,
+    /// including controls whose pointer-events suppress hit regions.
+    ControlBorderBox {
+        node: usize,
+        rect: CssRect,
+    },
+    /// HTML #the-input-element-as-a-range-control. The track endpoints
+    /// follow the thumb's travel in the widget's own paint coordinates.
+    RangeControl {
+        node: usize,
+        minimum: CssPoint,
+        maximum: CssPoint,
+        vertical: bool,
+        reversed: bool,
+        track: Option<(CssRect, Affine2d)>,
+        fill: Option<(CssRect, Affine2d)>,
+        thumb: Option<(CssRect, Affine2d)>,
+    },
+    /// The laid-out value and its placeholder share this textarea paint slot.
+    /// Native editor feedback uses the same local coordinates and scopes.
+    BeginTextareaText {
+        node: usize,
+        origin: CssPoint,
+        clip: CssRect,
+    },
+    EndTextareaText(usize),
     // Compact chrome operations retained as sugar. Page paint uses `Fill` and
     // `Stroke`; backends treat these exactly like their general equivalents.
     FillRect {
@@ -2527,7 +2654,12 @@ fn raster_commands(commands: &[DisplayCommand]) -> Vec<&DisplayCommand> {
         }
         if !matches!(
             command,
-            DisplayCommand::HitRegion(_) | DisplayCommand::TouchScope(_)
+            DisplayCommand::HitRegion(_)
+                | DisplayCommand::TouchScope(_)
+                | DisplayCommand::ControlBorderBox { .. }
+                | DisplayCommand::RangeControl { .. }
+                | DisplayCommand::BeginTextareaText { .. }
+                | DisplayCommand::EndTextareaText(_)
         ) {
             paint.push(command);
         }
@@ -2892,6 +3024,10 @@ fn leaf_command_bounds(command: &DisplayCommand) -> Option<CssRect> {
             .or_else(|| clip.is_none().then_some(*rect)),
         DisplayCommand::HitRegion(_)
         | DisplayCommand::TouchScope(_)
+        | DisplayCommand::ControlBorderBox { .. }
+        | DisplayCommand::RangeControl { .. }
+        | DisplayCommand::BeginTextareaText { .. }
+        | DisplayCommand::EndTextareaText(_)
         | DisplayCommand::PushClip(_)
         | DisplayCommand::PopClip
         | DisplayCommand::PushTransform(_)
@@ -3142,6 +3278,67 @@ impl Scene {
             .rev()
             .find(|control| control.enabled && control.rect.contains(point))
             .map(|control| control.id)
+    }
+
+    fn control_in_paint_space<T>(
+        &self,
+        find: impl Fn(&Primitive, Affine2d) -> Option<T>,
+    ) -> Option<T> {
+        let mut transforms = vec![Affine2d::IDENTITY];
+        for command in &self.primitives {
+            let transform = *transforms.last()?;
+            match command {
+                Primitive::PushTransform(next) => transforms.push(transform.then(*next)),
+                Primitive::PopTransform if transforms.len() > 1 => {
+                    transforms.pop();
+                }
+                Primitive::ControlBorderBox { .. } | Primitive::RangeControl { .. } => {
+                    if let Some(found) = find(command, transform) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// CSS Anchor Positioning 1 #determining: the anchor is the transformed
+    /// principal border box. A label's ink and ancestor clipping do not size it.
+    pub fn control_border_rect(&self, node: usize) -> Option<CssRect> {
+        self.control_in_paint_space(|command, transform| match command {
+            Primitive::ControlBorderBox { node: owner, rect } if *owner == node => {
+                Some(transformed_bounds(*rect, transform))
+            }
+            _ => None,
+        })
+    }
+
+    /// Resolve the same transforms that paint and hit-test the range's parts.
+    /// Capture can continue outside any clip that constrained the press.
+    pub fn range_control(&self, node: usize) -> Option<RangeControl> {
+        self.control_in_paint_space(|command, transform| match command {
+            Primitive::RangeControl {
+                node: owner,
+                minimum,
+                maximum,
+                vertical,
+                reversed,
+                track,
+                fill,
+                thumb,
+            } if *owner == node => Some(RangeControl {
+                vertical: *vertical,
+                reversed: *reversed,
+                local_from_window: transform.inverse()?,
+                minimum: *minimum,
+                maximum: *maximum,
+                track: *track,
+                fill: *fill,
+                thumb: *thumb,
+            }),
+            _ => None,
+        })
     }
 
     /// CSS hit testing is based on retained semantic regions, not rasterized
@@ -3452,8 +3649,25 @@ impl Scene {
     }
 
     pub fn scroll_container_at(&self, point: CssPoint) -> Option<&ScrollContainer> {
+        if !self.content_viewport.contains(point) {
+            return None;
+        }
+        // A replaced control receives wheel input through its painted box,
+        // using the same transforms, stacking and clips as pointer hit tests.
+        if self
+            .page_scroll_containers
+            .iter()
+            .any(|container| container.textarea.is_some())
+            && let Some(hit) = self.page_hit_at(point)
+            && let Some(textarea) = self
+                .page_scroll_containers
+                .iter()
+                .find(|container| container.textarea.is_some() && container.node == hit.node)
+        {
+            return Some(textarea);
+        }
         self.page_scroll_containers.iter().rev().find(|container| {
-            self.content_viewport.contains(point)
+            container.textarea.is_none()
                 && container.viewport.contains(point)
                 && container.ancestors.iter().all(|node| {
                     self.page_scroll_containers
@@ -3820,7 +4034,9 @@ pub fn page_activation_hit_at(
     chromeless_scene(page, viewport, scroll).page_hit_at(point)
 }
 
-fn chromeless_scene(page: &PagePaint, viewport: CssSize, scroll: CssPoint) -> Scene {
+/// Compose the same page coordinates used for rendered layout, without a
+/// native window or browser chrome.
+pub fn chromeless_scene(page: &PagePaint, viewport: CssSize, scroll: CssPoint) -> Scene {
     let physical = PhysicalSize::new(
         viewport.width.ceil().max(1.0) as u32,
         viewport.height.ceil().max(1.0) as u32,
@@ -5210,21 +5426,52 @@ pub fn paint_pending_editor_text(
         Primitive::GlyphRun { node, .. } if pending.nodes.contains(node))
     });
     primitives.push(Primitive::PushClip(PaintShape::Rect(rect)));
-    let mut origin = CssPoint::new(
+    let origin = CssPoint::new(
         rect.x + presentation.origin.x,
         rect.y + presentation.origin.y,
     );
+    paint_pending_editor_runs(
+        primitives,
+        text,
+        origin,
+        None,
+        presentation,
+        pending,
+        crate::text::TextBreakStyle {
+            wrap: true,
+            ..Default::default()
+        },
+    );
+    primitives.push(Primitive::PopClip);
+    true
+}
+
+fn paint_pending_editor_runs(
+    primitives: &mut Vec<Primitive>,
+    text: &str,
+    mut origin: CssPoint,
+    clip: Option<CssRect>,
+    presentation: &crate::layout2::RichEditorPresentation,
+    pending: &crate::layout2::PendingEditorText,
+    breaks: crate::text::TextBreakStyle,
+) {
     for shaped in crate::text::wrapped_lines(
         text,
         &presentation.style,
         presentation.width,
         presentation.width,
-        crate::text::TextBreakStyle {
-            wrap: true,
-            ..Default::default()
-        },
+        breaks,
     ) {
         let height = shaped.line_height;
+        if let Some(clip) = clip {
+            if origin.y >= clip.y + clip.height {
+                break;
+            }
+            if origin.y + height <= clip.y {
+                origin.y += height;
+                continue;
+            }
+        }
         primitives.push(Primitive::GlyphRun {
             origin,
             shaped,
@@ -5243,8 +5490,222 @@ pub fn paint_pending_editor_text(
         });
         origin.y += height;
     }
-    primitives.push(Primitive::PopClip);
-    true
+}
+
+#[derive(Default)]
+struct EditorPaintScopes {
+    transforms: Vec<Affine2d>,
+    clips: Vec<(PaintShape, Affine2d)>,
+    layer_clips: Vec<Option<(PaintShape, Affine2d)>>,
+}
+
+impl EditorPaintScopes {
+    fn advance(&mut self, command: &Primitive) -> Option<()> {
+        let transform = self.transform();
+        match command {
+            Primitive::PushTransform(next) => self.transforms.push(transform.then(*next)),
+            Primitive::PopTransform => {
+                self.transforms.pop()?;
+            }
+            Primitive::PushClip(shape) => self.clips.push((shape.clone(), transform)),
+            Primitive::PopClip => {
+                self.clips.pop()?;
+            }
+            Primitive::PushLayer(layer) => self
+                .layer_clips
+                .push(layer.clip.map(|clip| (PaintShape::Rect(clip), transform))),
+            Primitive::PopLayer => {
+                self.layer_clips.pop()?;
+            }
+            // Layout's transforms must be resolved by scene composition.
+            Primitive::BeginSticky(_)
+            | Primitive::EndSticky
+            | Primitive::BeginScroll(_)
+            | Primitive::EndScroll
+            | Primitive::BeginFixed
+            | Primitive::EndFixed
+            | Primitive::BeginCssAnimation(_)
+            | Primitive::EndCssAnimation
+            | Primitive::BeginMarquee(_)
+            | Primitive::EndMarquee => return None,
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn transform(&self) -> Affine2d {
+        self.transforms.last().copied().unwrap_or_default()
+    }
+
+    fn active_clips(&self) -> Vec<(PaintShape, Affine2d)> {
+        self.clips
+            .iter()
+            .chain(self.layer_clips.iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    fn is_balanced(&self) -> bool {
+        self.transforms.is_empty() && self.clips.is_empty() && self.layer_clips.is_empty()
+    }
+}
+
+/// Map a native caret into window coordinates for the IME. Use conservative
+/// clip bounds for nonrectangular shapes. Rasterization keeps the exact clips.
+fn editor_caret_in_window(
+    caret: CssRect,
+    clip: Option<CssRect>,
+    transform: Affine2d,
+    clips: &[(PaintShape, Affine2d)],
+) -> Option<CssRect> {
+    let caret = if let Some(clip) = clip {
+        intersect_css_rect(caret, clip)?
+    } else {
+        caret
+    };
+    clips.iter().try_fold(
+        transformed_css_bounds(caret, transform),
+        |rect, (shape, transform)| {
+            intersect_css_rect(
+                rect,
+                transformed_css_bounds(shape_css_bounds(shape)?, *transform),
+            )
+        },
+    )
+}
+
+struct TextareaPaintScope {
+    value: std::ops::Range<usize>,
+    origin: CssPoint,
+    clip: CssRect,
+    transform: Affine2d,
+    clips: Vec<(PaintShape, Affine2d)>,
+}
+
+fn textarea_paint_scope(primitives: &[Primitive], node: usize) -> Option<TextareaPaintScope> {
+    let mut scopes = EditorPaintScopes::default();
+    for (index, command) in primitives.iter().enumerate() {
+        if let Primitive::BeginTextareaText {
+            node: owner,
+            origin,
+            clip,
+        } = command
+            && *owner == node
+        {
+            let start = index + 1;
+            let end = start + primitives[start..].iter().position(|command| {
+                matches!(command, Primitive::EndTextareaText(owner) if *owner == node)
+            })?;
+            return Some(TextareaPaintScope {
+                value: start..end,
+                origin: *origin,
+                clip: *clip,
+                transform: scopes.transform(),
+                clips: scopes.active_clips(),
+            });
+        }
+        scopes.advance(command)?;
+    }
+    None
+}
+
+/// Map a window-space pointer to the textarea's unscrolled editor coordinates.
+/// CSS Transforms 1 #current-transformation-matrix-computation includes both
+/// the control's transform and every enclosing transformed or scrolled box.
+pub fn textarea_editor_point(
+    primitives: &[Primitive],
+    node: usize,
+    point: CssPoint,
+) -> Option<CssPoint> {
+    let scope = textarea_paint_scope(primitives, node)?;
+    let point = scope.transform.inverse()?.map_point(point);
+    Some(CssPoint::new(
+        point.x - scope.origin.x,
+        point.y - scope.origin.y,
+    ))
+}
+
+/// Paint native textarea editing feedback inside the laid-out control's text
+/// slot, even if that slot currently contains only a placeholder or no glyphs.
+/// The text, selection and caret inherit its transform and clipping (CSS
+/// Transforms 1 #transform-rendering, CSS Overflow 3 #scrolling).
+pub fn paint_textarea(
+    primitives: &mut Vec<Primitive>,
+    node: usize,
+    editor: &EditorVisual,
+    presentation: &crate::layout2::RichEditorPresentation,
+    replace_text: bool,
+) -> Option<CssRect> {
+    // The actor lays a long value for the scrollport. Avoid a second full
+    // shaping pass during native feedback, and keep its caret with its value.
+    const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+    let replacement = if replace_text {
+        if editor.text.len() > MAX_PREVIEW_BYTES {
+            return None;
+        }
+        Some(presentation.pending_text.as_ref()?)
+    } else {
+        None
+    };
+    let scope = textarea_paint_scope(primitives, node)?;
+    let selection = editor
+        .selection
+        .iter()
+        .map(|selection| Primitive::FillRect {
+            rect: selection.translate(scope.origin.x, scope.origin.y),
+            color: PaintColor::Rgba(88, 148, 255, 90),
+        });
+    let caret = editor
+        .caret
+        .map(|caret| caret.translate(scope.origin.x, scope.origin.y));
+    let caret_command = caret.map(|rect| Primitive::FillRect {
+        rect,
+        color: presentation.caret_color,
+    });
+    let clip = || Primitive::PushClip(PaintShape::Rect(scope.clip));
+    if let Some(pending) = replacement {
+        let mut commands = vec![clip()];
+        commands.extend(selection);
+        if !editor.text.is_empty() {
+            paint_pending_editor_runs(
+                &mut commands,
+                &editor.text,
+                scope.origin,
+                Some(scope.clip),
+                presentation,
+                pending,
+                presentation.textarea.as_ref()?.breaks,
+            );
+        }
+        commands.extend(caret_command);
+        commands.push(Primitive::PopClip);
+        // Keep the canonical control's hit identity even when replacing
+        // placeholder glyphs and their paint effects.
+        commands.extend(
+            primitives[scope.value.clone()]
+                .iter()
+                .filter(|p| matches!(p, Primitive::HitRegion(_)))
+                .cloned(),
+        );
+        primitives.splice(scope.value, commands);
+    } else {
+        let end = scope.value.end;
+        if let Some(caret) = caret_command {
+            primitives.splice(end..end, [clip(), caret, Primitive::PopClip]);
+        }
+        let start = scope.value.start;
+        if !editor.selection.is_empty() {
+            primitives.splice(
+                start..start,
+                std::iter::once(clip())
+                    .chain(selection)
+                    .chain(std::iter::once(Primitive::PopClip)),
+            );
+        }
+    }
+    caret.and_then(|rect| {
+        editor_caret_in_window(rect, Some(scope.clip), scope.transform, &scope.clips)
+    })
 }
 
 /// The caret's composed window coordinates after a scoped editor paint,
@@ -5285,29 +5746,12 @@ fn scoped_editor_anchor(
     {
         return None;
     }
-    let mut transforms = vec![Affine2d::IDENTITY];
-    let mut clips = Vec::<(PaintShape, Affine2d)>::new();
-    let mut layer_clips = Vec::<Option<(PaintShape, Affine2d)>>::new();
+    let mut scopes = EditorPaintScopes::default();
     let mut host = None;
     let mut anchor = None;
     for (index, command) in primitives.iter().enumerate() {
-        let transform = *transforms.last()?;
+        scopes.advance(command)?;
         match command {
-            Primitive::PushTransform(next) => transforms.push(transform.then(*next)),
-            Primitive::PopTransform if transforms.len() > 1 => {
-                transforms.pop();
-            }
-            Primitive::PopTransform => return None,
-            Primitive::PushClip(shape) => clips.push((shape.clone(), transform)),
-            Primitive::PopClip => {
-                clips.pop()?;
-            }
-            Primitive::PushLayer(layer) => {
-                layer_clips.push(layer.clip.map(|clip| (PaintShape::Rect(clip), transform)))
-            }
-            Primitive::PopLayer => {
-                layer_clips.pop()?;
-            }
             Primitive::HitRegion(hit) if hit.node == node => {
                 // A fragmented host needs fragment-aware editing placement.
                 if host
@@ -5344,26 +5788,18 @@ fn scoped_editor_anchor(
                 {
                     return None;
                 }
-                let mut caret_clips = clips.clone();
-                caret_clips.extend(layer_clips.iter().flatten().cloned());
-                anchor = Some((index, *origin, *clip, transform, caret_clips));
+                anchor = Some((
+                    index,
+                    *origin,
+                    *clip,
+                    scopes.transform(),
+                    scopes.active_clips(),
+                ));
             }
-            // These layout-owned scopes must have been resolved by Scene
-            // composition before an editor can be placed within them.
-            Primitive::BeginSticky(_)
-            | Primitive::EndSticky
-            | Primitive::BeginScroll(_)
-            | Primitive::EndScroll
-            | Primitive::BeginFixed
-            | Primitive::EndFixed
-            | Primitive::BeginCssAnimation(_)
-            | Primitive::EndCssAnimation
-            | Primitive::BeginMarquee(_)
-            | Primitive::EndMarquee => return None,
             _ => {}
         }
     }
-    if transforms.len() != 1 || !clips.is_empty() || !layer_clips.is_empty() {
+    if !scopes.is_balanced() {
         return None;
     }
     let host = host?;
@@ -5535,21 +5971,7 @@ pub fn paint_scoped_editor(
         if clip.is_some() {
             commands.push(Primitive::PopClip);
         }
-        let mut visible = Some(transformed_css_bounds(caret, anchor.transform));
-        for (shape, transform) in &anchor.clips {
-            visible = visible.and_then(|rect| {
-                intersect_css_rect(
-                    rect,
-                    transformed_css_bounds(shape_css_bounds(shape)?, *transform),
-                )
-            });
-        }
-        if let Some(clip) = anchor.clip {
-            visible = visible.and_then(|rect| {
-                intersect_css_rect(rect, transformed_css_bounds(clip, anchor.transform))
-            });
-        }
-        caret_window = visible;
+        caret_window = editor_caret_in_window(caret, anchor.clip, anchor.transform, &anchor.clips);
     }
     primitives.splice(anchor.index..=anchor.index, commands);
     Some(ScopedEditorPaint {

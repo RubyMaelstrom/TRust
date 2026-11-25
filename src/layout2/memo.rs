@@ -287,6 +287,9 @@ pub(crate) struct LayoutCache {
     recency: super::cache_order::Recency,
     inputs: inputs::Tracker,
     shared_bytes: SharedBytes,
+    // One live measurement per control, tied to the fragments and paint
+    // that already own its value. A new scroll window can reuse that extent.
+    pub(super) textarea_extents: FxHashMap<NodeId, Weak<super::inline::ControlTextRest>>,
     pub(super) item_hits: usize,
     pub(super) intrinsic_hits: usize,
 }
@@ -297,6 +300,7 @@ impl LayoutCache {
         self.entries.clear();
         self.recency.clear();
         self.inputs.clear_retained();
+        self.textarea_extents.clear();
         self.entry_storage_bytes = 0;
         self.bytes = 0;
         self.count = 0;
@@ -328,6 +332,8 @@ impl LayoutCache {
             + self.recency.retained_bytes()
             + self.inputs.retained_bytes()
             + self.shared_bytes.retained_bytes()
+            + self.textarea_extents.capacity()
+                * size_of::<(NodeId, Weak<super::inline::ControlTextRest>)>()
     }
 
     pub(super) fn prepare(
@@ -342,6 +348,8 @@ impl LayoutCache {
         self.item_hits = 0;
         self.intrinsic_hits = 0;
         self.shared_bytes.prune();
+        self.textarea_extents
+            .retain(|_, extent| extent.strong_count() > 0);
         #[cfg(test)]
         if self.cold {
             self.clear();

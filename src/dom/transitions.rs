@@ -1098,7 +1098,10 @@ impl Dom {
             PseudoEl::Marker if !self.style_index().has_marker => false,
             PseudoEl::Placeholder if !self.style_index().has_placeholder => false,
             PseudoEl::Before | PseudoEl::After
-                if self.cascaded_maps(id).pseudo(which).is_empty()
+                if self
+                    .cascaded_maps(id)
+                    .pseudo(which)
+                    .is_none_or(|map| map.is_empty())
                     && self.internal_marker(id, which.baked_style_attr()).is_none() =>
             {
                 false

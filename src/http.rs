@@ -11485,7 +11485,16 @@ pub fn extract_forms_arena(
                     .all(|(a, b)| a.name == b.name)
             {
                 for (a, b) in new.fields.iter_mut().zip(&old.fields) {
-                    a.value = b.value.clone();
+                    if let Some(select) = &mut a.select {
+                        if let Some(previous) = b.select.as_deref() {
+                            select.restore_static_selection(previous, &b.value);
+                            a.value = select.value().to_owned();
+                        }
+                    } else if let FieldKind::Range(range) = &a.kind {
+                        a.value = range.sanitize(&b.value);
+                    } else {
+                        a.value.clone_from(&b.value);
+                    }
                     if let Some(number) = &mut a.number {
                         number.editing = b.number.as_ref().and_then(|n| n.editing.clone());
                     }
@@ -11810,6 +11819,45 @@ fn strip_and_collapse_ascii_whitespace(text: &str) -> String {
         .join(" ")
 }
 
+/// HTML #get-html-aware-text-content. The label includes image alt text,
+/// while the value and label both skip script subtrees.
+fn select_option_text(dom: &crate::dom::Dom, option: usize) -> (String, String) {
+    use crate::dom::NodeData;
+
+    const HTML: &str = "http://www.w3.org/1999/xhtml";
+    const SVG: &str = "http://www.w3.org/2000/svg";
+    let mut value = String::new();
+    let mut label: Option<String> = None;
+    let mut descendants = dom.descendants(option);
+    while let Some(node) = descendants.next_skipping_children(|node| {
+        matches!(
+            (dom.tag_name(node), dom.namespace_uri(node)),
+            (Some("img"), Some(HTML)) | (Some("script"), Some(HTML | SVG))
+        )
+    }) {
+        match &dom.node(node).data {
+            NodeData::Text(text) | NodeData::CData(text) => {
+                value.push_str(text);
+                if let Some(label) = &mut label {
+                    label.push_str(text);
+                }
+            }
+            NodeData::Element { name, .. } if &*name.local == "img" && &*name.ns == HTML => {
+                if let Some(alt) = dom.attr(node, "alt") {
+                    label.get_or_insert_with(|| value.clone()).push_str(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+    let value = strip_and_collapse_ascii_whitespace(&value);
+    let label = label.map_or_else(
+        || value.clone(),
+        |label| strip_and_collapse_ascii_whitespace(&label),
+    );
+    (label, value)
+}
+
 /// HTML #the-select-element: the select's list of options with each
 /// option's label (#concept-option-label: a non-empty `label` attribute,
 /// else its text), value (#concept-option-value), disabled state, current
@@ -11819,21 +11867,21 @@ fn select_control_from_arena(dom: &crate::dom::Dom, id: usize) -> crate::doc::Se
         .select_options(id)
         .into_iter()
         .map(|option| {
-            // HTML #dom-option-text: the descendant text, stripped and
-            // collapsed.
-            let text = strip_and_collapse_ascii_whitespace(&dom.text_content(option));
-            let label = dom
-                .attr(option, "label")
-                .filter(|label| !label.is_empty())
-                .map_or_else(|| text.clone(), str::to_owned);
+            let label = dom.attr(option, "label").filter(|label| !label.is_empty());
+            let value = dom.attr(option, "value");
+            let (text_label, text_value) = if label.is_none() || value.is_none() {
+                select_option_text(dom, option)
+            } else {
+                (String::new(), String::new())
+            };
             let group = dom
                 .node(option)
                 .parent
                 .filter(|&parent| dom.tag_name(parent) == Some("optgroup"))
                 .map(|parent| dom.attr(parent, "label").unwrap_or("").to_string());
             crate::doc::SelectOption {
-                label,
-                value: dom.attr(option, "value").map_or(text, str::to_owned),
+                label: label.map_or(text_label, str::to_owned),
+                value: value.map_or(text_value, str::to_owned),
                 disabled: dom.option_is_disabled(option),
                 selected: dom.option_selectedness(option),
                 group,
@@ -11879,6 +11927,12 @@ fn field_from_arena(
             match ty.as_str() {
                 "hidden" => FieldKind::Hidden,
                 "number" => FieldKind::Number,
+                "range" => FieldKind::Range(crate::doc::RangeControl::new(
+                    dom.attr(id, "min"),
+                    dom.attr(id, "max"),
+                    dom.attr(id, "step"),
+                    dom.attr(id, "value"),
+                )),
                 "password" => FieldKind::Password,
                 "checkbox" => FieldKind::Checkbox,
                 "radio" => FieldKind::Radio,
@@ -11980,24 +12034,16 @@ fn field_from_arena(
         }
         "select" => {
             // HTML #concept-select-option-list and #concept-option-selectedness.
-            let mut options: Vec<(String, String)> = Vec::new();
-            let mut selected = None;
-            for option in dom.select_options(id) {
-                let text = dom.text_content(option).trim().to_string();
-                let value = dom
-                    .attr(option, "value")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| text.clone());
-                if selected.is_none() && dom.option_selectedness(option) {
-                    selected = Some(options.len());
-                }
-                options.push((text, value));
-            }
-            if options.is_empty() {
+            let select = select_control_from_arena(dom, id);
+            if select.options.is_empty() {
                 return None;
             }
-            let value = options[selected.unwrap_or(0)].1.clone();
-            let select = select_control_from_arena(dom, id);
+            let options = select
+                .options
+                .iter()
+                .map(|option| (option.label.clone(), option.value.clone()))
+                .collect();
+            let value = select.value().to_owned();
             return Some(Field {
                 name,
                 default_value: value.clone(),
@@ -12032,7 +12078,9 @@ fn field_from_arena(
     });
     Some(Field {
         name,
-        default_value: if tag == "input" {
+        default_value: if let FieldKind::Range(range) = &kind {
+            range.sanitize(dom.attr(id, "value").unwrap_or(""))
+        } else if tag == "input" {
             dom.attr(id, "value").unwrap_or("").to_string()
         } else {
             value.clone()
@@ -24242,6 +24290,81 @@ customElements.define('lit-counter', LitCounter);
         assert_eq!(doc.forms[0].encode(None), "m=x&m=y");
         let disabled = fields[2].select.as_deref().unwrap();
         assert_eq!((disabled.disabled, disabled.size), (true, 3));
+    }
+
+    #[test]
+    fn select_captions_and_selectedness_survive_static_reparses() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let html = r#"<form>
+            <select name=single>
+                <option value=same label=First>First text</option>
+                <option value=same label=Second selected>Second text</option>
+                <option value=new>Third</option>
+            </select>
+            <select name=multiple multiple>
+                <option selected>a</option><option>b</option><option>c</option>
+            </select>
+            <select name=unselected size=2><option>Not selected</option></select>
+        </form>"#;
+        let dom = crate::dom::Dom::parse_document(html);
+        let (mut forms, _) = extract_forms_arena(&dom, &base, None);
+        let fields = &mut forms[0].fields;
+        assert_eq!(fields[0].visual_label(), "Second");
+        assert_eq!(fields[0].value, "same");
+        assert_eq!(fields[2].visual_label(), "");
+        assert_eq!(fields[2].value, "");
+        fields[0].select.as_mut().unwrap().pick(0).unwrap();
+        let multiple = fields[1].select.as_mut().unwrap();
+        for option in [0, 1, 2] {
+            multiple.pick(option).unwrap();
+        }
+        fields[1].value = multiple.value().to_owned();
+
+        let reparse = |html: &str, forms: &[Form]| {
+            extract_forms_arena(&crate::dom::Dom::parse_document(html), &base, Some(forms)).0
+        };
+        let mut forms = reparse(html, &forms);
+        assert_eq!(forms[0].fields[0].visual_label(), "First");
+        assert_eq!(forms[0].fields[0].row_label(), "[First ▾]");
+        assert_eq!(
+            forms[0].fields[0].select.as_ref().unwrap().selected_index(),
+            Some(0),
+        );
+        assert_eq!(forms[0].encode(None), "single=same&multiple=b&multiple=c");
+        let changed = reparse(&html.replace("label=First", "label=New"), &forms);
+        assert_eq!(changed[0].fields[0].visual_label(), "Second");
+
+        // The terminal's scalar update is also reflected in the next
+        // presentation's selected option and submitted value.
+        forms[0].fields[0].value = "new".into();
+        let mut forms = reparse(html, &forms);
+        assert_eq!(forms[0].fields[0].visual_label(), "Third");
+        assert_eq!(forms[0].encode(None), "single=new&multiple=b&multiple=c");
+
+        // A static reset discards saved selectedness so it can re-read the
+        // authored defaults, including the second option with value "same".
+        for field in &mut forms[0].fields {
+            field.select = None;
+        }
+        let reset = reparse(html, &forms);
+        assert_eq!(reset[0].fields[0].visual_label(), "Second");
+        assert_eq!(reset[0].encode(None), "single=same&multiple=a");
+    }
+
+    #[test]
+    fn select_option_label_uses_html_aware_text() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let mut dom = crate::dom::Dom::parse_document(
+            "<select><option id=item>  Blue <script>ignored</script> sky  </option></select>",
+        );
+        let option = dom.get_by_id("item").unwrap();
+        let image = dom.create_element("img");
+        dom.set_attr(image, "alt", " and rain ");
+        dom.append(option, image);
+        let (forms, _) = extract_forms_arena(&dom, &base, None);
+        let field = &forms[0].fields[0];
+        assert_eq!(field.visual_label(), "Blue sky and rain");
+        assert_eq!(field.value, "Blue sky");
     }
 
     #[test]

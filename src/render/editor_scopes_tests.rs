@@ -82,6 +82,7 @@ fn fixture() -> (Scene, RichEditorPresentation, EditorVisual) {
             color: PaintColor::Rgba(25, 30, 35, 255),
         }),
         native_input: None,
+        textarea: None,
     };
     let editor = EditorVisual {
         text: "oldz".into(),
@@ -368,6 +369,112 @@ fn scoped_editor_finds_real_dom_text_inside_a_scrolling_transformed_host() {
         command, Primitive::GlyphRun { shaped, color, .. }
             if shaped.text == "oldz" && *color == original_color
     )));
+}
+
+#[test]
+fn textarea_feedback_retains_transform_and_scrollport() {
+    let dom = crate::dom::Dom::parse_document(
+        "<style>body{margin:0;background:white}\
+         #wrap{transform:translate(19px,12px) scale(2);transform-origin:0 0}\
+         #scroll{width:80px;height:28px;overflow:hidden}\
+         #lead{height:22px}#tail{height:80px}\
+         #editor{display:block;width:60px;height:40px;margin:0;border:2px solid black;\
+         padding:2px;font:12px/12px monospace;caret-color:red;background:white}\
+         #editor::placeholder{opacity:.25;background:#aabbcc}</style>\
+         <div id=wrap><div id=scroll><div id=lead></div>\
+         <textarea id=editor placeholder='Old hint'></textarea><div id=tail></div></div></div>",
+    );
+    let base = url::Url::parse("https://example.test/").unwrap();
+    let rendered = crate::http::render_arena(
+        &dom,
+        &base,
+        crate::layout2::Viewport::new(200.0, 140.0),
+        1.0,
+        None,
+        &Default::default(),
+    );
+    let node = dom.get_by_id("editor").unwrap();
+    let scroll = dom.get_by_id("scroll").unwrap();
+    let presentation = &rendered.rich_editors[&node];
+    let (mut scene, _, _) = fixture();
+    scene.primitives.clear();
+    scene.append_page_with_scroll_offsets(
+        &rendered.layout.paint,
+        CssPoint::default(),
+        0.0,
+        &HashMap::from([(scroll, CssPoint::new(0.0, 10.0))]),
+    );
+    let editor = EditorVisual {
+        text: "typed".into(),
+        selection: vec![CssRect::new(12.0, 7.0, 16.0, 14.0)],
+        caret: Some(CssRect::new(4.0, 8.0, 1.0, 12.0)),
+    };
+    let scope = textarea_paint_scope(&scene.primitives, node).unwrap();
+    assert!(scene.primitives[scope.value].iter().any(|command| {
+        matches!(command, Primitive::PushLayer(layer) if layer.opacity == 0.25)
+    }));
+    let hits = scene.interactive_hits();
+    assert_eq!(
+        paint_textarea(&mut scene.primitives, node, &editor, presentation, true),
+        Some(CssRect::new(35.0, 60.0, 2.0, 8.0)),
+    );
+    assert_eq!(
+        textarea_editor_point(&scene.primitives, node, CssPoint::new(35.0, 60.0)),
+        Some(CssPoint::new(4.0, 8.0)),
+    );
+    assert_eq!(scene.interactive_hits(), hits);
+    let scope = textarea_paint_scope(&scene.primitives, node).unwrap();
+    let text: Vec<_> = scene.primitives[scope.value]
+        .iter()
+        .filter_map(|command| match command {
+            Primitive::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, ["typed"]);
+    assert!(!scene.primitives.iter().any(|command| {
+        matches!(command, Primitive::PushLayer(layer) if layer.opacity == 0.25)
+    }));
+
+    let frame = vello_cpu::VelloCpuRenderer::new()
+        .render_rgba(&scene)
+        .unwrap();
+    let pixel = |x: usize, y: usize| &frame.pixels[((y * 200 + x) * 4)..][..4];
+    assert_eq!(pixel(35, 63), &[255, 0, 0, 255]);
+    assert_ne!(pixel(35, 71), &[255, 0, 0, 255]);
+    assert_ne!(pixel(8, 34), &[255, 0, 0, 255]);
+}
+
+#[test]
+fn textarea_feedback_can_clear_a_value_and_defers_large_pending_edits() {
+    let dom = crate::dom::Dom::parse_document("<textarea id=editor>old</textarea>");
+    let base = url::Url::parse("https://example.test/").unwrap();
+    let rendered = crate::http::render_arena(
+        &dom,
+        &base,
+        crate::layout2::Viewport::new(200.0, 140.0),
+        1.0,
+        None,
+        &Default::default(),
+    );
+    let node = dom.get_by_id("editor").unwrap();
+    let presentation = &rendered.rich_editors[&node];
+    let (mut scene, _, _) = fixture();
+    scene.primitives.clear();
+    scene.append_page(&rendered.layout.paint, CssPoint::default());
+    let original = scene.primitives.clone();
+    let mut editor = EditorVisual {
+        text: "x".repeat(16 * 1024 + 1),
+        selection: Vec::new(),
+        caret: Some(CssRect::new(0.0, 0.0, 1.0, 8.0)),
+    };
+    assert!(paint_textarea(&mut scene.primitives, node, &editor, presentation, true).is_none());
+    assert_eq!(scene.primitives, original);
+    editor.text.clear();
+    assert!(paint_textarea(&mut scene.primitives, node, &editor, presentation, true).is_some());
+    assert!(!scene.primitives.iter().any(|command| {
+        matches!(command, Primitive::GlyphRun { node: owner, .. } if *owner == node)
+    }));
 }
 
 #[test]

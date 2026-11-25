@@ -3000,6 +3000,8 @@ impl HostGc for HostState {
 struct RealmClock {
     origin_ms: f64,
     offset_ms: Cell<f64>,
+    #[cfg(test)]
+    manual: bool,
 }
 
 impl RealmClock {
@@ -3007,11 +3009,29 @@ impl RealmClock {
         Self {
             origin_ms: crate::performance::now_ms(),
             offset_ms: Cell::new(0.0),
+            #[cfg(test)]
+            manual: false,
         }
     }
 
+    #[cfg(test)]
+    fn manual() -> Self {
+        Self {
+            manual: true,
+            ..Self::new()
+        }
+    }
+
+    fn source_ms(&self) -> f64 {
+        #[cfg(test)]
+        if self.manual {
+            return self.origin_ms;
+        }
+        crate::performance::now_ms()
+    }
+
     fn now_ms(&self) -> f64 {
-        crate::performance::now_ms() + self.offset_ms.get()
+        self.source_ms() + self.offset_ms.get()
     }
 
     fn set_epoch_ms(&self, epoch_ms: f64) {
@@ -3020,7 +3040,7 @@ impl RealmClock {
         // (including Date's truncated bootstrap value) must never rewind it.
         // Only explicit one-shot fast-forwarding adds a persistent offset.
         if epoch_ms.is_finite() {
-            let offset = epoch_ms - crate::performance::now_ms();
+            let offset = epoch_ms - self.source_ms();
             self.offset_ms.set(self.offset_ms.get().max(offset));
         }
     }
@@ -5221,7 +5241,6 @@ mod desktop {
                     prepare_interaction(page, interrupt);
                     sample_composited_timeline(page);
                     run_pointer_button(page, node, false, x, y, 0, metadata);
-                    checkpoint(page, "pointer button");
                     let mut next = take_interaction(page, index);
                     while let Some(PageCmd::Focus(focus)) = next {
                         run_focus(page, focus);
@@ -7505,6 +7524,11 @@ mod desktop {
         };
         {
             let mut dom = page.dom.borrow_mut();
+            for (&node, editor) in &rendered.rich_editors {
+                if let Some(view) = &editor.textarea {
+                    dom.clamp_textarea_scroll(node, view.scroll);
+                }
+            }
             let _ = dom.take_dirty();
             let _ = dom.take_dirty_targets();
             // The presentation includes the current animation sample.
@@ -8188,6 +8212,14 @@ mod desktop {
         )
         .is_some_and(|value| value.truthy());
         checkpoint(page, if released { "keyup" } else { "keydown" });
+        if !released
+            && prevented
+            && crate::doc::RangeEdit::for_key(&key, false, false).is_some()
+            && call_trust(page, "rangeKeyDefault", &[], "range key default")
+                .is_some_and(|value| value.truthy())
+        {
+            run_range_event_tasks(page);
+        }
         if let Some((url, replace)) = take_navigation(page) {
             return send_navigation(page, events, url, replace);
         }
@@ -8550,6 +8582,14 @@ mod desktop {
                 prepare_interaction(page, interrupt);
                 run_touch_input(page, input);
                 checkpoint(page, "touch input");
+                if input.metadata.range.is_some()
+                    || matches!(
+                        input.phase,
+                        crate::touch::TouchPhase::Up | crate::touch::TouchPhase::Cancel
+                    )
+                {
+                    run_range_event_tasks(page);
+                }
                 if input.phase == crate::touch::TouchPhase::Up {
                     finish_pointer_release(page, events)
                 } else {
@@ -8566,7 +8606,6 @@ mod desktop {
             } => {
                 prepare_interaction(page, interrupt);
                 run_pointer_button(page, node, pressed, x, y, button, metadata);
-                checkpoint(page, "pointer button");
                 if !pressed && button == 0 {
                     finish_pointer_release(page, events)
                 } else {
@@ -8692,6 +8731,31 @@ mod desktop {
                 checkpoint(page, "number step");
                 finish_task(page, events)
             }
+            PageCmd::EditRange { node, edit } => {
+                use crate::doc::RangeEdit;
+
+                prepare_interaction(page, interrupt);
+                let (method, data) = match edit {
+                    RangeEdit::SetFraction(value) => ("fraction", value),
+                    RangeEdit::SetValue(value) => ("value", value),
+                    RangeEdit::Step(count) => ("step", f64::from(count)),
+                    RangeEdit::SetEndpoint { high } => ("endpoint", f64::from(u8::from(high))),
+                    RangeEdit::CancelDrag { serial } => ("cancel", f64::from(serial)),
+                };
+                let _ = call_trust(
+                    page,
+                    "rangeEdit",
+                    &[
+                        TrustValue::Num(node as f64),
+                        TrustValue::from_text(method),
+                        TrustValue::Num(data),
+                    ],
+                    "range edit",
+                );
+                checkpoint(page, "range edit");
+                run_range_event_tasks(page);
+                finish_internal_task(page, events)
+            }
             PageCmd::Submit { form, submitter } => {
                 prepare_interaction(page, interrupt);
                 let prevented = call_trust(
@@ -8763,24 +8827,37 @@ mod desktop {
                     .filter(|node| page.dom.borrow().is_valid(*node))
                     .map_or(TrustValue::Null, |node| TrustValue::Num(node as f64));
                 let (text_node, text_offset) = note_selection_gesture(page, metadata);
-                let _ = call_trust(
-                    page,
-                    "hover",
-                    &[
-                        node,
-                        TrustValue::Num(finite_or_zero(x)),
-                        TrustValue::Num(finite_or_zero(y)),
-                        TrustValue::Num(finite_or_zero(metadata.screen.map_or(x, |p| p.0))),
-                        TrustValue::Num(finite_or_zero(metadata.screen.map_or(y, |p| p.1))),
-                        TrustValue::Num(f64::from(metadata.modifier_bits())),
-                        TrustValue::Bool(false),
-                        TrustValue::Bool(true),
-                        text_node,
-                        text_offset,
-                    ],
-                    "hover",
-                );
+                let range = metadata
+                    .range
+                    .filter(|range| matches!(range, crate::js::RangePointer::Move { .. }));
+                let [range_node, range_serial, range_fraction] = range_pointer_args(range);
+                let slider_part = match metadata.slider_part {
+                    Some(crate::dom::PseudoEl::SliderThumb) => 1.0,
+                    Some(crate::dom::PseudoEl::SliderTrack) => 2.0,
+                    Some(crate::dom::PseudoEl::SliderFill) => 3.0,
+                    _ => 0.0,
+                };
+                let args = [
+                    node,
+                    TrustValue::Num(finite_or_zero(x)),
+                    TrustValue::Num(finite_or_zero(y)),
+                    TrustValue::Num(finite_or_zero(metadata.screen.map_or(x, |p| p.0))),
+                    TrustValue::Num(finite_or_zero(metadata.screen.map_or(y, |p| p.1))),
+                    TrustValue::Num(f64::from(metadata.modifier_bits())),
+                    TrustValue::Bool(false),
+                    TrustValue::Bool(!metadata.hover_rehit),
+                    text_node,
+                    text_offset,
+                    range_node,
+                    range_serial,
+                    range_fraction,
+                    TrustValue::Num(slider_part),
+                ];
+                let _ = call_trust(page, "hover", &args, "hover");
                 checkpoint(page, "hover");
+                if range.is_some() {
+                    run_range_event_tasks(page);
+                }
                 finish_task(page, events)
             }
             PageCmd::PickerOpen { node, open } => {
@@ -8802,13 +8879,48 @@ mod desktop {
             }
             PageCmd::SetScroll { node, top, left } => {
                 prepare_interaction(page, interrupt);
-                if page.dom.borrow().is_valid(node) {
-                    page.dom.borrow_mut().set_scroll_pos(
-                        node,
-                        finite_or_zero(top),
-                        finite_or_zero(left),
-                        false,
-                    );
+                if !page.dom.borrow().is_valid(node) {
+                    return events.blocking_send(PageEvt::Settled).is_ok();
+                }
+                let (top, left) = (finite_or_zero(top), finite_or_zero(left));
+                let (moved, previous_textarea_scroll) = {
+                    let mut dom = page.dom.borrow_mut();
+                    let previous = (dom.tag_name(node) == Some("textarea")).then(|| {
+                        crate::core::CssPoint::new(
+                            dom.scroll_metric(node, 1).unwrap_or(0.0) as f32,
+                            dom.scroll_metric(node, 0).unwrap_or(0.0) as f32,
+                        )
+                    });
+                    (dom.set_scroll_pos(node, top, left, false), previous)
+                };
+                // CSSOM View #scroll-an-element checks the used offset.
+                // A textarea can have changed size or value since the
+                // frontend measured the caret or handled wheel input.
+                let used = if moved && previous_textarea_scroll.is_some() {
+                    page.engine.scope(|ctx| resolve_textarea_scroll(ctx, node))
+                } else {
+                    None
+                };
+                if let Some(used) = used {
+                    let used_top = f64::from(used.y);
+                    let used_left = f64::from(used.x);
+                    if (used_top != top || used_left != left)
+                        && events
+                            .blocking_send(PageEvt::Scrolled {
+                                node,
+                                top: used_top,
+                                left: used_left,
+                            })
+                            .is_err()
+                    {
+                        return false;
+                    }
+                }
+                let moved = moved
+                    && previous_textarea_scroll
+                        .zip(used)
+                        .is_none_or(|(old, used)| old != used);
+                if moved {
                     let _ = call_trust(
                         page,
                         "fireElementScroll",
@@ -8816,10 +8928,8 @@ mod desktop {
                         "element scroll",
                     );
                     checkpoint(page, "element scroll");
-                    finish_internal_task(page, events)
-                } else {
-                    events.blocking_send(PageEvt::Settled).is_ok()
                 }
+                finish_internal_task(page, events)
             }
             PageCmd::Resync => {
                 let (html, rendered, _) = extract_live(page);
@@ -9137,6 +9247,10 @@ mod desktop {
         use crate::touch::TouchPhase;
         let x = finite_or_zero(f64::from(input.position.x));
         let y = finite_or_zero(f64::from(input.position.y));
+        let range = input.metadata.range.map(|range| {
+            let (phase, node, serial, fraction) = range.sample();
+            serde_json::json!({ "phase": phase, "node": node, "serial": serial, "fraction": fraction })
+        });
         let text = serde_json::json!({
             "id": input.id,
             "phase": match input.phase {
@@ -9149,6 +9263,7 @@ mod desktop {
             "modifiers": input.metadata.modifier_bits(),
             "pressure": finite_or_zero(input.pressure).clamp(0.0, 1.0),
             "primary": input.primary, "mouse": input.mouse, "tap": input.tap,
+            "range": range,
         })
         .to_string();
         let argument = TrustValue::from_text(text);
@@ -9175,6 +9290,31 @@ mod desktop {
         let _ = call_trust(page, "touchInput", &[argument], "touch input");
     }
 
+    fn range_pointer_args(range: Option<crate::js::RangePointer>) -> [TrustValue; 3] {
+        range.map_or(
+            [TrustValue::Null, TrustValue::Null, TrustValue::Null],
+            |range| {
+                let (_, node, serial, fraction) = range.sample();
+                [
+                    TrustValue::Num(node as f64),
+                    TrustValue::Num(f64::from(serial)),
+                    fraction.map_or(TrustValue::Null, TrustValue::Num),
+                ]
+            },
+        )
+    }
+
+    // HTML #common-input-element-events queues range notifications on the
+    // user interaction task source. Dispatch them as distinct tasks from
+    // their originating native edit, before advancing that input stream.
+    fn run_range_event_tasks(page: &mut TrustJsPage) {
+        while call_trust(page, "runRangeEventTask", &[], "range event")
+            .is_some_and(|value| value.truthy())
+        {
+            checkpoint(page, "range event");
+        }
+    }
+
     /// UI Events #handle-native-mouse-down / #handle-native-mouse-up for the
     /// frontend's button transition, with their Pointer Events mapping.
     fn run_pointer_button(
@@ -9186,6 +9326,27 @@ mod desktop {
         button: i16,
         metadata: crate::js::PointerMetadata,
     ) {
+        use crate::js::RangePointer;
+        let range = metadata.range.filter(|range| {
+            matches!(
+                (pressed, range),
+                (true, RangePointer::Begin { .. })
+                    | (
+                        false,
+                        RangePointer::End { .. } | RangePointer::Cancel { .. }
+                    )
+            )
+        });
+        // The terminal maps its quantized track cells to an actual DOM hit.
+        // Its painted control may be on another row or column from the same
+        // document's graphical CSS box, which is used for graphical input.
+        let terminal_range = page.terminal_presentation && range.is_some();
+        let node = node.filter(|&id| {
+            !terminal_range || {
+                let dom = page.dom.borrow();
+                dom.is_valid(id) && dom.is_dom_connected(id)
+            }
+        });
         // Selectors 4 #the-focus-visible-pseudo: pointer interaction;
         // HTML #selector-active: the element actively pointed at.
         if button == 0 {
@@ -9197,28 +9358,36 @@ mod desktop {
             dom.set_active_element(target);
         }
         let (text_node, text_offset) = note_selection_gesture(page, metadata);
+        let [range_node, range_serial, range_fraction] = range_pointer_args(range);
+        let args = [
+            node.map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
+            TrustValue::Bool(pressed),
+            TrustValue::Num(finite_or_zero(x)),
+            TrustValue::Num(finite_or_zero(y)),
+            TrustValue::Num(finite_or_zero(metadata.screen.map_or(x, |p| p.0))),
+            TrustValue::Num(finite_or_zero(metadata.screen.map_or(y, |p| p.1))),
+            TrustValue::Num(f64::from(button)),
+            TrustValue::Num(f64::from(metadata.modifier_bits())),
+            TrustValue::Bool(false),
+            text_node,
+            text_offset,
+            TrustValue::Bool(metadata.selection.is_some()),
+            TrustValue::Bool(metadata.bypass_context_menu),
+            TrustValue::Bool(!terminal_range),
+            range_node,
+            range_serial,
+            range_fraction,
+        ];
         let _ = call_trust(
             page,
             "pointerButton",
-            &[
-                node.map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
-                TrustValue::Bool(pressed),
-                TrustValue::Num(finite_or_zero(x)),
-                TrustValue::Num(finite_or_zero(y)),
-                TrustValue::Num(finite_or_zero(metadata.screen.map_or(x, |p| p.0))),
-                TrustValue::Num(finite_or_zero(metadata.screen.map_or(y, |p| p.1))),
-                TrustValue::Num(f64::from(button)),
-                TrustValue::Num(f64::from(metadata.modifier_bits())),
-                TrustValue::Bool(false),
-                text_node,
-                text_offset,
-                TrustValue::Bool(metadata.selection.is_some()),
-                TrustValue::Bool(metadata.bypass_context_menu),
-                // A native button: the actor hit-tests its target.
-                TrustValue::Bool(true),
-            ],
+            if range.is_some() { &args } else { &args[..14] },
             "pointer button",
         );
+        checkpoint(page, "pointer button");
+        if range.is_some() || button == 0 && !pressed {
+            run_range_event_tasks(page);
+        }
     }
 
     /// End the task of a primary release: UI Events #handle-native-mouse-click
@@ -11415,23 +11584,35 @@ mod desktop {
         async fn native_scroll_bursts_coalesce_notifications_before_following_keys() {
             let html = r#"<body style="height:3000px"><input id=editor>
                 <div id=box style="height:50px;overflow:auto"><div style="height:1000px">scroll</div></div>
+                <textarea id=stationary></textarea>
                 <output id=result></output><output id=after></output><script>
-                const box=document.getElementById('box'); let nested=0, viewport=0;
+                const box=document.getElementById('box'); let nested=0, viewport=0, stationary=0;
                 box.onscroll=()=>nested++; document.addEventListener('scroll',()=>viewport++);
+                document.getElementById('stationary').onscroll=()=>stationary++;
                 document.getElementById('editor').onkeydown=()=>{
                     document.getElementById('result').textContent='SCROLLED:'+box.scrollTop+':'+scrollY+':'+nested+':'+viewport;
-                    requestAnimationFrame(()=>document.getElementById('after').textContent='DELIVERED:'+nested+':'+viewport);
+                    requestAnimationFrame(()=>document.getElementById('after').textContent='DELIVERED:'+nested+':'+viewport+':'+stationary);
                 };
                 </script></body>"#;
             let dom = Dom::parse_document(html);
             let node = dom.get_by_id("box").unwrap();
+            let stationary = dom.get_by_id("stationary").unwrap();
             let editor = dom.get_by_id("editor").unwrap();
             let (handle, mut events) = spawn_page(html.into(), PageEnv::bare(DEFAULT_URL));
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {}
+                for top in [0., 1000.] {
+                    handle
+                        .try_send_user(PageCmd::SetScroll {
+                            node: stationary,
+                            top,
+                            left: 0.,
+                        })
+                        .unwrap();
+                }
                 // Fit the whole burst and its following key in the bounded
                 // interaction lane without waiting for author handlers.
-                for i in 1..=7 {
+                for i in 1..=6 {
                     handle
                         .try_send_user(PageCmd::SetScroll {
                             node,
@@ -11460,26 +11641,33 @@ mod desktop {
                         },
                     })
                     .unwrap();
+                let mut clamped = false;
                 loop {
                     match events.recv().await {
+                        Some(PageEvt::Scrolled { node, top, left }) if node == stationary => {
+                            assert_eq!((top, left), (0.0, 0.0));
+                            clamped = true;
+                        }
                         Some(PageEvt::Updated { html, outcome }) => {
                             assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
                             if let Some((_, result)) = html.split_once(">SCROLLED:") {
                                 let parts: Vec<_> =
                                     result.split('<').next().unwrap().split(':').collect();
-                                assert_eq!(&parts[..2], ["70", "70"]);
+                                assert_eq!(&parts[..2], ["60", "60"]);
                                 assert!(
-                                    parts[2].parse::<usize>().unwrap() < 7,
+                                    parts[2].parse::<usize>().unwrap() < 6,
                                     "nested wheel samples forced rendering: {result}"
                                 );
                                 assert!(
-                                    parts[3].parse::<usize>().unwrap() < 7,
+                                    parts[3].parse::<usize>().unwrap() < 6,
                                     "viewport wheel samples forced rendering: {result}"
                                 );
                                 if let Some((_, delivered)) = html.split_once(">DELIVERED:") {
                                     let counts: Vec<usize> = delivered.split('<').next().unwrap()
                                         .split(':').map(|count| count.parse().unwrap()).collect();
-                                    assert!(counts.iter().all(|count| (1..=7).contains(count)),
+                                    assert_eq!(counts[2], 0, "an unchanged textarea did not scroll");
+                                    assert!(clamped, "the frontend received the used offset");
+                                    assert!(counts[..2].iter().all(|count| (1..=6).contains(count)),
                                         "scroll notifications must run before animation callbacks: {delivered}");
                                     break;
                                 }
@@ -12089,14 +12277,35 @@ mod desktop {
 
         #[tokio::test]
         async fn native_text_keys_observe_cancellation_and_canonical_utf16_selection() {
-            let html = r#"<input id=editor value=old><p id=status>ready</p><script>
+            check_native_text_keys("<input id=editor value=old>").await;
+        }
+
+        #[tokio::test]
+        async fn native_textarea_keys_acknowledge_the_dirty_value_and_caret() {
+            // HTML #dom-textarea-value / #textFieldSelection: the native
+            // acknowledgement must pair the API value with its UTF-16 offsets.
+            check_native_text_keys("<textarea id=editor>old</textarea>").await;
+        }
+
+        async fn check_native_text_keys(control: &str) {
+            let script = r#"<p id=status>ready</p><script>
                 const editor=document.getElementById('editor'), status=document.getElementById('status');
                 const events=[], inputs=[];
                 const check=(ok,label)=>{if(!ok)throw Error(label)};
+                const valueIDL=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(editor),'value');
+                const readValue=()=>valueIDL.get.call(editor);
+                let valueReads=0;
+                Object.defineProperty(editor,'value',{
+                    get(){valueReads++; return 'QaZ'},
+                    set(value){valueIDL.set.call(editor,value)}
+                });
+                editor.focus();
                 editor.onkeydown=e=>{
                     events.push('down:'+e.key);
                     if(e.key==='a') queueMicrotask(()=>{
-                        editor.value='Q🙂Z'; editor.setSelectionRange(1,3,'backward');
+                        editor.value='Q🙂Z';
+                        check(editor.selectionStart===4 && editor.selectionEnd===4,'IDL value setter');
+                        editor.setSelectionRange(1,3,'backward');
                     });
                     if(e.key==='x') e.preventDefault();
                     if(e.key==='r') editor.readOnly=true;
@@ -12110,25 +12319,30 @@ mod desktop {
                     check(e.isTrusted && !e.cancelable,'input flags');
                     events.push('input:'+e.data); inputs.push(e.data);
                     if(e.data==='a') queueMicrotask(()=>{
-                        editor.value='['+editor.value+']'; editor.setSelectionRange(2,2);
+                        editor.value='['+readValue()+']'; editor.setSelectionRange(2,2);
+                        editor.defaultValue='new default';
                     });
                 };
                 editor.onkeyup=e=>{
                     events.push('up:'+e.key);
                     if(e.key==='a') {
-                        check(editor.value==='[QaZ]' && editor.selectionStart===2,'input checkpoint');
+                        check(readValue()==='[QaZ]' && editor.selectionStart===2,'input checkpoint');
                         queueMicrotask(()=>editor.setSelectionRange(1,2));
                     }
                     if(e.key==='r') {
-                        check(editor.value==='[b🦀aZ]' && editor.selectionStart===4,'canonical insertion');
+                        check(readValue()==='[b🦀aZ]' && editor.selectionStart===4,'canonical insertion');
+                        check(editor.defaultValue==='new default','default value independent of user value');
+                        if(editor.localName==='textarea')check(editor.textLength===7,'canonical textLength');
+                        check(valueReads===0,'editing must bypass the own value getter');
                         check(inputs.join(',')==='a,b,🦀','canceled input');
                         check(events.join('|')==='down:a|before:a|input:a|up:a|down:b|before:b|input:b|up:b|down:x|up:x|down:q|before:q|up:q|down:🦀|before:🦀|input:🦀|up:🦀|down:r|up:r','event order');
                         status.textContent='KEYS_COMPLETE';
                     }
                 };
             </script>"#;
-            let node = Dom::parse_document(html).get_by_id("editor").unwrap();
-            let (handle, mut events) = spawn_page(html.into(), PageEnv::bare(DEFAULT_URL));
+            let html = format!("{control}{script}");
+            let node = Dom::parse_document(&html).get_by_id("editor").unwrap();
+            let (handle, mut events) = spawn_page(html, PageEnv::bare(DEFAULT_URL));
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {}
                 for key in ["a", "b", "x", "q", "🦀", "r"] {
@@ -15328,7 +15542,7 @@ host_functions! {
     ("__dom_epoch", 0, host_dom_epoch, []),
     ("__dom_install_readonly_indexed", 3, host_install_readonly_indexed, []),
     ("__dom_contains", 2, host_contains, [0, 1]),
-    ("__dom_set_hover", 1, guarded_set_hover, [0]),
+    ("__dom_set_hover", 2, guarded_set_hover, [0]),
     ("__dom_focus", 2, guarded_focus, [0, 1]),
     ("__dom_fragment_target", 2, host_fragment_target, [1]),
     ("__dom_children", 1, host_children, [0]),
@@ -25597,7 +25811,17 @@ fn host_set_hover<'s>(
         .filter(|number| *number >= 0.0)
         .map(|number| number as usize);
     let dom = host_dom(ctx);
-    let affected = dom.borrow_mut().set_hover_chain(target);
+    let mut dom = dom.borrow_mut();
+    let part = match args.get(1).and_then(Value::as_num_opt) {
+        Some(1.0) => Some(crate::dom::PseudoEl::SliderThumb),
+        Some(2.0) => Some(crate::dom::PseudoEl::SliderTrack),
+        Some(3.0) => Some(crate::dom::PseudoEl::SliderFill),
+        Some(_) => None,
+        // Pointer routing also updates the originating element during button
+        // and capture dispatch, where there is no new painted part hit.
+        None => dom.slider_hover_part(target),
+    };
+    let affected = dom.set_hover_with_slider_part(target, part);
     Ok(Value::Bool(affected))
 }
 
@@ -26552,6 +26776,28 @@ fn host_input<'s>(
             Value::Undefined
         }
         "mutable" => Value::Bool(dom.input_mutable(id)),
+        "range-key" | "range-fraction" | "range-value" | "range-step" | "range-endpoint" => {
+            use crate::doc::RangeEdit;
+
+            let number = || arg.as_num_opt().unwrap_or(f64::NAN);
+            let edit = match op.as_str() {
+                "range-key" => {
+                    let key = host_arg_string(ctx, args, 2);
+                    let vertical = dom.computed_style(id, "writing-mode").is_some_and(|mode| {
+                        mode.starts_with("vertical-") || mode.starts_with("sideways-")
+                    });
+                    let reversed = dom.computed_style(id, "direction").as_deref() == Some("rtl");
+                    RangeEdit::for_key(&key, vertical, reversed)
+                }
+                "range-fraction" => Some(RangeEdit::SetFraction(number())),
+                "range-value" => Some(RangeEdit::SetValue(number())),
+                "range-step" => Some(RangeEdit::Step(number() as i32)),
+                _ => Some(RangeEdit::SetEndpoint {
+                    high: number() > 0.0,
+                }),
+            };
+            Value::Bool(edit.is_some_and(|edit| dom.edit_range(id, edit)))
+        }
         "number" => Value::Num(
             dom.numeric_input(id)
                 .and_then(|c| c.kind.parse(&dom.input_value(id)))
@@ -27859,6 +28105,9 @@ fn host_css_style<'s>(
                     // CSS Pseudo 4 #getComputedStyle: as if the highlight
                     // were active.
                     Some("::selection") => Some(crate::dom::PseudoEl::Selection),
+                    Some(name) => name
+                        .strip_prefix("::")
+                        .and_then(crate::dom::slider_pseudo_element),
                     _ => None,
                 };
                 if !dom.is_valid(id) || !dom.is_connected(id) || pseudo.is_some() && which.is_none()
@@ -29131,6 +29380,27 @@ fn host_scroll_get<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let which = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.0) as u8;
+    if which <= 1 {
+        let dom_handle = host_dom(ctx);
+        let scrolled_textarea = {
+            let dom = dom_handle.borrow();
+            host_arg_node(&dom, args, 0).filter(|&id| {
+                dom.tag_name(id) == Some("textarea")
+                    && dom
+                        .scroll_metric(id, which)
+                        .is_some_and(|value| value != 0.0)
+            })
+        };
+        if let Some(id) = scrolled_textarea
+            && let Some(used) = resolve_textarea_scroll(ctx, id)
+        {
+            return Ok(Value::Num(f64::from(if which == 0 {
+                used.y
+            } else {
+                used.x
+            })));
+        }
+    }
     // 4–7: clientHeight/Width/Top/Left; 8/9: the unrounded used top/left
     // border widths that place offsetTop/offsetLeft's padding edge, null
     // for a box without client metrics (a non-replaced inline).
@@ -29205,6 +29475,16 @@ fn host_scroll_get<'s>(
         None if which == 3 => Value::Num(scrolling_area.map_or(0., |rect| rect.width.round())),
         None => Value::Null,
     })
+}
+
+fn resolve_textarea_scroll(
+    ctx: &mut Ctx<'_>,
+    id: crate::dom::NodeId,
+) -> Option<crate::core::CssPoint> {
+    let cache = ensure_host_geometry(ctx, "textarea-scroll-position", Some(id));
+    let used = cache.borrow().fragments.as_ref()?.textarea_scroll(id);
+    host_dom(ctx).borrow_mut().clamp_textarea_scroll(id, used);
+    Some(used)
 }
 
 fn host_scroll_set<'s>(
@@ -32495,7 +32775,9 @@ mod tests {
              @keyframes c{from{color:rgb(0, 0, 0)}to{color:rgb(200, 0, 0)}}</style>
              <div id=box>text</div>",
         )));
-        let clock = Rc::new(RealmClock::new());
+        // Setup and layout can take more than an iteration on a busy runner.
+        // Only the explicit samples advance this realm's underlying clock.
+        let clock = Rc::new(RealmClock::manual());
         let mut engine = configured_engine(HostState::new(dom.clone(), clock.clone()), DEFAULT_URL);
         let color = |engine: &mut trust_js::Engine| {
             string_value(
@@ -32508,7 +32790,7 @@ mod tests {
         let fragments = cache.borrow().fragments.clone().unwrap();
         let _ = dom.borrow_mut().take_dirty();
         let _ = dom.borrow_mut().take_css_animation_updates();
-        clock.set_epoch_ms(clock.now_ms() + 400.);
+        clock.set_epoch_ms(clock.origin_ms + 400.);
         assert_eq!(first, color(&mut engine));
         // CSS Animations 1 #events, HTML #update-the-rendering: animation
         // events dispatch before animation frame callbacks.
@@ -32539,7 +32821,7 @@ mod tests {
             &fragments,
             cache.borrow().fragments.as_ref().unwrap()
         ));
-        clock.set_epoch_ms(clock.now_ms() + 700.);
+        clock.set_epoch_ms(clock.origin_ms + 1_100.);
         assert_eq!(
             string_value(
                 &mut engine,
@@ -32801,6 +33083,48 @@ mod tests {
                 "document.getElementById('w').style.width='400px'; String(s.scrollWidth)"
             ),
             "400"
+        );
+    }
+
+    #[test]
+    fn textarea_scroll_positions_follow_the_value_and_its_direction() {
+        // HTML #the-textarea-element-2 and CSSOM View #scrolling-area: the
+        // widget's own value scrolls with the control box staying fixed.
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><style>textarea {width:100px; height:40px;\
+             padding:4px; border:1px solid; font:16px/20px monospace}</style>\
+             <textarea id=a wrap=off></textarea><textarea id=b wrap=off dir=rtl></textarea>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                var a = document.getElementById('a'), b = document.getElementById('b');
+                var value = 'x'.repeat(80) + '\n2\n3\n4\n5\n6\n';
+                a.value = b.value = value;
+                var originalY = a.getBoundingClientRect().y;
+                a.scrollTop = 1000;
+                a.scrollLeft = 25;
+                b.scrollLeft = -25;
+                var scrolled = [a.scrollTop, a.scrollLeft, b.scrollLeft,
+                                a.getBoundingClientRect().y === originalY];
+                a.value = b.value = 'short';
+                var shrunk = [a.scrollTop, a.scrollLeft, b.scrollLeft];
+                a.value = b.value = value;
+                var regrown = [a.scrollTop, a.scrollLeft, b.scrollLeft];
+                a.style.overflow = 'hidden';
+                a.scrollTop = 45;
+                a.scrollLeft = 25;
+                var hidden = [a.scrollTop, a.scrollLeft];
+                a.style.overflow = 'clip';
+                a.scrollTop = 45;
+                a.scrollLeft = 25;
+                JSON.stringify([scrolled, shrunk, regrown, hidden, [a.scrollTop, a.scrollLeft]])
+                "#,
+            ),
+            "[[100,25,-25,true],[0,0,0],[0,0,0],[45,25],[0,0]]"
         );
     }
 
@@ -33628,6 +33952,48 @@ mod tests {
         )
         .unwrap();
         engine
+    }
+
+    #[test]
+    fn slider_part_hover_commits_once_in_an_embedded_document() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const frame = document.createElement('iframe');
+            frame.id = 'frame';
+            frame.srcdoc = '<style>input::-webkit-slider-thumb:hover { background-color: green }</style>' +
+                '<input id="slider" type="range">';
+            document.body.append(frame);
+            __trust.hydrateFrames();
+            globalThis.slider = frame.contentDocument.getElementById('slider');
+            "#,
+            "slider in a child navigable",
+        )
+        .unwrap();
+        let slider = engine.scope(|cx| {
+            let dom = host_dom(cx);
+            let dom = dom.borrow();
+            let frame = dom.get_by_id("frame").unwrap();
+            dom.descendants(frame)
+                .find(|&id| dom.attr(id, "id") == Some("slider"))
+                .unwrap()
+        });
+        let hover = format!(
+            "__trust.hover({slider}, 20, 20, 20, 20, 0, false, true, null, 0, null, 0, null, 1)"
+        );
+        eval(&mut engine, &hover, "enter the slider thumb").unwrap();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "getComputedStyle(slider, '::slider-thumb').backgroundColor"
+            ),
+            "rgb(0, 128, 0)"
+        );
+        assert_eq!(string_value(&mut engine, "frame.matches(':hover')"), "true");
+        let epoch = engine.scope(|cx| host_dom(cx).borrow().epoch());
+        eval(&mut engine, &hover, "move inside the same slider thumb").unwrap();
+        assert_eq!(engine.scope(|cx| host_dom(cx).borrow().epoch()), epoch);
     }
 
     #[test]
@@ -39048,6 +39414,240 @@ mod tests {
                     None => panic!("touch tap did not activate"),
                 }
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_range_touch_sends_input_tasks_before_the_single_change() {
+        // HTML c4aab9e #common-input-element-events; Pointer Events
+        // #implicit-pointer-capture and #compatibility-mapping-with-mouse-events.
+        use crate::js::{PageCmd, PageEvt, PointerMetadata, RangePointer};
+        use crate::touch::{TouchInput, TouchPhase};
+
+        let html = r#"<style>body{margin:0} input{display:block;margin:0;width:200px;height:28px}</style>
+            <input id=width type=range min=0 max=100 step=10 value=20><output id=trace></output>
+            <script>
+            const control = document.getElementById('width'), trace = document.getElementById('trace');
+            control.addEventListener('input', event => {
+                if (!event.isTrusted || !event.bubbles || !event.composed) throw Error('input flags');
+                trace.textContent += 'input=' + control.value + ';';
+                queueMicrotask(() => trace.textContent += 'after=' + control.value + ';');
+            });
+            control.addEventListener('change', event => {
+                if (!event.isTrusted || !event.bubbles || event.composed) throw Error('change flags');
+                trace.textContent += 'change=' + control.value + ';';
+            });
+            </script>"#;
+        let node = Dom::parse_document(html).get_by_id("width").unwrap();
+        let mut env = crate::js::PageEnv::bare(DEFAULT_URL);
+        env.terminal_presentation = false;
+        let (handle, mut events) = spawn_page(html.into(), env);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Some(PageEvt::Updated { .. }) => break,
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor exited before the slider appeared"),
+                }
+            }
+            let serial = 1;
+            for (phase, range, x) in [
+                (
+                    TouchPhase::Down,
+                    RangePointer::Begin {
+                        node,
+                        serial,
+                        fraction: Some(0.3),
+                    },
+                    60.0,
+                ),
+                (
+                    TouchPhase::Move,
+                    RangePointer::Move {
+                        node,
+                        serial,
+                        fraction: 0.7,
+                    },
+                    140.0,
+                ),
+                (
+                    TouchPhase::Up,
+                    RangePointer::End {
+                        node,
+                        serial,
+                        fraction: Some(0.7),
+                    },
+                    140.0,
+                ),
+            ] {
+                handle
+                    .try_send_user(PageCmd::Touch(TouchInput {
+                        id: 2,
+                        phase,
+                        node: Some(node),
+                        position: crate::core::CssPoint::new(x, 14.0),
+                        metadata: PointerMetadata {
+                            range: Some(range),
+                            ..Default::default()
+                        },
+                        pressure: 0.5,
+                        primary: true,
+                        mouse: true,
+                        tap: false,
+                    }))
+                    .unwrap();
+            }
+            loop {
+                match events.recv().await {
+                    Some(PageEvt::Updated { html, .. }) if html.contains("change=70;") => {
+                        assert!(
+                            html.contains("input=30;after=30;input=70;after=70;change=70;"),
+                            "{html}"
+                        );
+                        break;
+                    }
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor exited before committing the slider gesture"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_range_terminal_uses_its_presented_control_hit() {
+        // The normal actor CSS hit test at (400, 400) lands on the page,
+        // while a terminal track projected there owns this native gesture.
+        use crate::js::{PageCmd, PageEvt, PointerMetadata, RangePointer};
+
+        let html = r#"<input id=width type=range min=0 max=100 step=10 value=20><output id=trace></output>
+            <script>const control = document.getElementById('width');
+            control.addEventListener('change', () => { document.title = 'width ' + control.value; });</script>"#;
+        let node = Dom::parse_document(html).get_by_id("width").unwrap();
+        let (handle, mut events) = spawn_page(html.into(), crate::js::PageEnv::bare(DEFAULT_URL));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await {
+                    Some(PageEvt::Updated { .. }) => break,
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor exited before the terminal slider appeared"),
+                }
+            }
+            for pressed in [true, false] {
+                let serial = 1;
+                let fraction = Some(0.7);
+                let range = if pressed {
+                    RangePointer::Begin {
+                        node,
+                        serial,
+                        fraction,
+                    }
+                } else {
+                    RangePointer::End {
+                        node,
+                        serial,
+                        fraction,
+                    }
+                };
+                handle
+                    .try_send_user(PageCmd::PointerButton {
+                        node: pressed.then_some(node),
+                        pressed,
+                        x: 400.0,
+                        y: 400.0,
+                        button: 0,
+                        metadata: PointerMetadata {
+                            range: Some(range),
+                            ..Default::default()
+                        },
+                    })
+                    .unwrap();
+            }
+            loop {
+                match events.recv().await {
+                    Some(PageEvt::Title(title)) if !title.is_empty() => {
+                        assert_eq!(title, "width 70");
+                        break;
+                    }
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor exited before terminal slider commit"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_range_commits_the_first_terminal_key_after_delayed_system_focus() {
+        // HTML #focus-update-steps: the value when the control first focused
+        // survives a later system focus report for the same focused area.
+        use crate::core::{Key, KeyInput, KeyState};
+        use crate::js::{PageCmd, PageEnv, PageEvt, TraversableState};
+
+        let html = r#"<input id=width type=range min=0 max=10 step=1 value=5><script>
+            const range = document.getElementById('width'), trace = [];
+            range.focus();
+            for (const type of ['input', 'focus', 'change', 'blur']) {
+                range.addEventListener(type, () => {
+                    trace.push(type + '=' + range.value);
+                    document.title = trace.join(' ');
+                });
+            }
+            document.title = 'ready:' + document.hasFocus() + ':' + (document.activeElement === range);
+        </script>"#;
+        let mut env = PageEnv::bare(DEFAULT_URL);
+        env.traversable = TraversableState {
+            focused: false,
+            ..TraversableState::SHOWN
+        };
+        let (handle, mut events) = spawn_page(html.into(), env);
+
+        async fn next_title(events: &mut tokio::sync::mpsc::Receiver<PageEvt>) -> String {
+            loop {
+                match events.recv().await {
+                    Some(PageEvt::Title(title)) if !title.is_empty() => return title,
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor exited before the range reported its title"),
+                }
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            assert_eq!(next_title(&mut events).await, "ready:false:true");
+            handle
+                .try_send_user(PageCmd::Key {
+                    node: None,
+                    input: KeyInput {
+                        key: Key::ArrowRight,
+                        code: String::from("ArrowRight"),
+                        location: 0,
+                        state: KeyState::Pressed,
+                        modifiers: Default::default(),
+                        repeat: false,
+                        composing: false,
+                    },
+                })
+                .unwrap();
+            assert_eq!(next_title(&mut events).await, "input=6");
+
+            // A terminal without focus tracking infers system focus from
+            // that key. Its focus report can arrive after the input task.
+            handle.cmds.try_send(PageCmd::SystemFocus(true)).unwrap();
+            assert_eq!(next_title(&mut events).await, "input=6 focus=6");
+            handle.try_send_user(PageCmd::Focus(None)).unwrap();
+            assert_eq!(
+                next_title(&mut events).await,
+                "input=6 focus=6 change=6 blur=6"
+            );
         })
         .await
         .unwrap();
@@ -53336,6 +53936,78 @@ mod tests {
                 input.type=' NUMBER '; check(input.type==='text' && Number.isNaN(input.valueAsNumber),'invalid type defaults to text');
             "#, "numeric input conformance").unwrap();
         }
+    }
+
+    #[test]
+    fn native_range_uses_live_value_and_honors_pointer_and_keyboard_cancellation() {
+        // HTML c4aab9e #range-state-(type=range) and #unfocus-causes-change-event.
+        let mut engine = configured_engine(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::parse_document(
+                    "<!doctype html><body></body>",
+                ))),
+                Rc::new(RealmClock::new()),
+            ),
+            DEFAULT_URL,
+        );
+        eval(&mut engine, r#"
+            const check = (condition, message) => { if (!condition) throw Error(message); };
+            const slider = document.createElement('input'), outside = document.createElement('button');
+            slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.step = '10'; slider.value = '20';
+            document.body.append(slider, outside);
+            Object.defineProperty(slider, 'value', { get() { return 'authored'; } });
+            let trace = [];
+            slider.addEventListener('input', () => {
+                trace.push('input=' + slider.valueAsNumber);
+                if (slider.valueAsNumber === 40) slider.valueAsNumber = 50;
+            });
+            slider.addEventListener('change', () => trace.push('change=' + slider.valueAsNumber));
+            const drain = () => { while (__trust.runRangeEventTask()) {} };
+            const button = (pressed, serial, fraction) => {
+                __trust.pointerButton(pressed ? slider.__id : outside.__id, pressed, 10, 10, 10, 10,
+                    0, 0, false, null, 0, false, false, false, slider.__id, serial, fraction);
+                drain();
+            };
+            const move = (serial, fraction) => {
+                __trust.hover(slider.__id, 20, 10, 20, 10, 0, false, true, null, 0, slider.__id, serial, fraction);
+                drain();
+            };
+            const key = name => {
+                __trust.key(null, name, name, false, false, false, false, false, false);
+                __trust.rangeKeyDefault(); drain();
+            };
+            const cancel = event => event.preventDefault();
+            button(true, 1, 0.2); move(1, 0.4); button(false, 1, 0.4);
+            check(trace.join() === 'input=40,change=50', 'release must not replay the last sample');
+
+            trace = [];
+            slider.addEventListener('mousedown', cancel, {once:true});
+            button(true, 2, 0.7); move(2, 0.8); button(false, 2, 0.8);
+            check(trace.length === 0 && slider.valueAsNumber === 50, 'cancel the drag at press');
+            button(true, 3, 0.6); move(2, 0.7);
+            slider.addEventListener('pointermove', cancel, {once:true});
+            move(3, 0.9); button(false, 3, 0.9);
+            check(trace.join() === 'input=60,change=60', 'discard stale and canceled samples');
+
+            outside.focus(); slider.style.direction = 'rtl'; slider.valueAsNumber = 20; slider.focus();
+            trace = []; key('ArrowRight');
+            slider.addEventListener('keydown', cancel, {once:true}); key('ArrowLeft');
+            slider.addEventListener('keydown', () => { slider.step = '5'; slider.valueAsNumber = 20; }, {once:true});
+            key('ArrowLeft');
+            check(trace.join() === 'input=10,input=25', 'keyboard defaults use current direction and attributes');
+            outside.focus();
+            check(trace.join() === 'input=10,input=25,change=25', 'keyboard edits commit on blur');
+
+            trace = []; slider.disabled = true; __trust.rangeEdit(slider.__id, 'value', 45); drain();
+            check(trace.length === 0 && slider.valueAsNumber === 25, 'disabled native slider');
+            slider.disabled = false; __trust.rangeEdit(slider.__id, 'value', 42.5); drain();
+            check(trace.join() === 'input=45,change=45', 'direct numeric assignment has step ties toward positive infinity');
+
+            trace = []; slider.focus(); key('ArrowLeft');
+            slider.addEventListener('input', () => outside.focus(), {once:true});
+            __trust.rangeEdit(slider.__id, 'value', 55); drain();
+            check(trace.join() === 'input=50,input=55,change=55', 'an explicit edit takes over the pending keyboard commit');
+        "#, "native range input events and default actions").unwrap();
     }
 
     #[test]

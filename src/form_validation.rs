@@ -74,25 +74,14 @@ fn apply_field_state(dom: &mut Dom, node: usize, field: &crate::doc::Field) {
             dom.set_textarea_raw_value(node, Some(&field.value));
         }
         FieldKind::Select(_) => {
-            let options = dom.select_options(node);
-            let multiple = field.select.as_ref().filter(|select| select.multiple);
-            let mut chosen = false;
-            for (index, option) in options.into_iter().enumerate() {
-                let selected = match multiple {
-                    Some(select) => select.options.get(index).is_some_and(|o| o.selected),
-                    // A single select's selection is its value: the first
-                    // option with that value.
-                    None => {
-                        let value = field
-                            .select
-                            .as_ref()
-                            .and_then(|select| select.options.get(index))
-                            .map(|o| o.value.as_str());
-                        let pick = !chosen && value == Some(field.value.as_str());
-                        chosen |= pick;
-                        pick
-                    }
-                };
+            let mut selected = field
+                .select
+                .iter()
+                .flat_map(|select| select.selected_options(&field.value))
+                .map(|(index, _)| index)
+                .peekable();
+            for (index, option) in dom.select_options(node).into_iter().enumerate() {
+                let selected = selected.next_if_eq(&index).is_some();
                 dom.set_option_selectedness(option, Some(selected), Some(true));
             }
         }
@@ -102,7 +91,7 @@ fn apply_field_state(dom: &mut Dom, node: usize, field: &crate::doc::Field) {
                 control.files.iter().map(|file| file.name.clone()).collect(),
             );
         }
-        FieldKind::Text | FieldKind::Number | FieldKind::Password => {
+        FieldKind::Text | FieldKind::Number | FieldKind::Range(_) | FieldKind::Password => {
             dom.set_input_value(node, field.editing_value(), true);
         }
         FieldKind::Hidden | FieldKind::Submit | FieldKind::Button | FieldKind::Reset => {}
@@ -218,5 +207,22 @@ mod tests {
         );
         forms[0].fields[s].value = String::from("a");
         assert_eq!(check(&forms), None);
+    }
+
+    #[test]
+    fn static_select_validates_the_chosen_option_when_values_match() {
+        let url = url::Url::parse("https://example.com/").unwrap();
+        let html = br#"<form><select name=s required>
+            <option value="" selected disabled>Pick</option>
+            <option value="">An empty value</option>
+        </select></form>"#;
+        let doc = crate::http::parse(&url, "text/html", html, 80, 0, &Default::default());
+        let mut forms = doc.forms;
+        let check = |forms: &[Form]| first_invalid_control(&url, "text/html", html, forms, 0);
+        assert!(check(&forms).is_some());
+        assert_eq!(forms[0].encode(None), "");
+        forms[0].fields[0].select.as_mut().unwrap().pick(1).unwrap();
+        assert_eq!(check(&forms), None);
+        assert_eq!(forms[0].encode(None), "s=");
     }
 }

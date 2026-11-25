@@ -4,6 +4,7 @@
 use super::flow::{Frag, FragKind};
 use super::inline::Piece;
 use super::{Dom, ItemKind, NO_NODE, NodeId, PxRect};
+use crate::render::CssRect;
 use std::collections::HashMap;
 
 /// Computed overflow eligibility, independent of whether a frontend offers a
@@ -92,6 +93,15 @@ pub(super) fn overflow_axes(dom: &Dom, node: NodeId) -> [Overflow; 2] {
         return [Overflow::Visible; 2];
     }
     dom.overflow_axes(node)
+}
+
+/// HTML Rendering #the-textarea-element-2: the multiline widget scrolls its
+/// value even when the surrounding CSS box uses the default visible overflow.
+pub(super) fn textarea_overflow(dom: &Dom, node: NodeId) -> [Overflow; 2] {
+    dom.overflow_axes(node).map(|overflow| match overflow {
+        Overflow::Visible => Overflow::Auto,
+        other => other,
+    })
 }
 
 pub(super) fn viewport_overflow_source(dom: &Dom) -> Option<NodeId> {
@@ -399,6 +409,18 @@ fn merge_area(nodes: &mut HashMap<NodeId, PxRect>, node: NodeId, rect: PxRect) {
         .or_insert(rect);
 }
 
+/// An inline replaced control's piece holds the border box. Its scrollport
+/// is the padding box (CSS Overflow 3 #scrolling).
+pub(super) fn inline_textarea_scrollport(f: &Frag, piece: &Piece) -> Option<CssRect> {
+    let [top, right, bottom, left] = piece.replaced_box?.border();
+    Some(CssRect::new(
+        f.x + piece.x + left,
+        f.y + piece.y + top,
+        (piece.box_width - left - right).max(0.0),
+        (piece.box_height - top - bottom).max(0.0),
+    ))
+}
+
 /// HTML Rendering #the-textarea-element-2: a textarea depicts a multiline
 /// text control whose value scrolls inside the control. Its lines are laid
 /// within the control's piece rather than as child fragments, so its
@@ -417,33 +439,28 @@ fn textarea_scrolling_area(dom: &Dom, f: &Frag, piece: &Piece) -> Option<PxRect>
     // An inline-level control's piece is its border box. A blockified
     // control's piece is its content box inside the block fragment, whose
     // padding box that fragment already contributes.
-    let [mut x0, mut y0, mut x1, mut y1] = match (piece.replaced_box, text) {
-        (Some(replaced), _) => {
-            let [top, right, bottom, left] = replaced.border();
-            [
-                f.x + piece.x + left,
-                f.y + piece.y + top,
-                f.x + piece.x + piece.box_width - right,
-                f.y + piece.y + piece.box_height - bottom,
-            ]
-        }
-        (None, Some(text)) => {
-            let [top, right, bottom, left] = text.scrollport;
-            [
-                content.0 - left,
-                content.1 - top,
-                content.0 + piece.paint_width + right,
-                content.1 + piece.paint_height + bottom,
-            ]
-        }
-        (None, None) => return None,
+    let [mut x0, mut y0, mut x1, mut y1] = if let Some(port) = inline_textarea_scrollport(f, piece)
+    {
+        [port.x, port.y, port.x + port.width, port.y + port.height]
+    } else {
+        let [top, right, bottom, left] = text?.scrollport;
+        [
+            content.0 - left,
+            content.1 - top,
+            content.0 + piece.paint_width + right,
+            content.1 + piece.paint_height + bottom,
+        ]
     };
     if let Some(text) = text {
-        let [width, height] = text.extent(dom);
+        let [width, height] = text.extent();
         let [top, right, bottom, left] = text.scrollport;
         x0 = x0.min(content.0 - left);
         y0 = y0.min(content.1 - top);
-        x1 = x1.max(content.0 + width + right);
+        if scroll_reverse(dom, piece.item.node)[0] {
+            x0 = x0.min(content.0 + piece.paint_width - width - left);
+        } else {
+            x1 = x1.max(content.0 + width + right);
+        }
         y1 = y1.max(content.1 + height + bottom);
     }
     Some(PxRect {

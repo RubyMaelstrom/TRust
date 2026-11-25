@@ -24,6 +24,7 @@ enum Route {
         chain: Vec<usize>,
         transforms: HashMap<usize, Affine2d>,
         activation: Option<Box<PageHit>>,
+        range: Option<range::RangeDrag>,
         delivering: bool,
     },
     Browser {
@@ -190,6 +191,17 @@ impl DesktopWindow {
                     self.tab.keyboard_target = None;
                     self.set_focus(FocusTarget::Page);
                 }
+                let range = if primary && self.range_drag.is_none() {
+                    activation
+                        .as_ref()
+                        .and_then(|hit| self.begin_range_drag(hit, point))
+                        .map(|(drag, edit)| {
+                            input.metadata.range = edit;
+                            drag
+                        })
+                } else {
+                    None
+                };
                 let delivering = self.tab.browser.page_is_live();
                 if delivering {
                     self.dispatch(UserAction::PageTouch(input));
@@ -198,12 +210,13 @@ impl DesktopWindow {
                     gesture: PanGesture::new(
                         point,
                         basis,
-                        axes.map(|available| available && primary),
+                        axes.map(|available| available && primary && range.is_none()),
                         constraints,
                     ),
                     chain,
                     transforms,
                     activation: activation.map(Box::new),
+                    range,
                     delivering,
                 }
             };
@@ -245,6 +258,7 @@ impl DesktopWindow {
                 chain,
                 transforms,
                 activation,
+                range,
                 delivering,
             } => {
                 let update = gesture.update(point);
@@ -263,6 +277,9 @@ impl DesktopWindow {
                         // current tree (or uses its captured target).
                         input.tap = ended && gesture.is_tap();
                         input.mouse = !gesture.is_tap();
+                        if let Some(drag) = range {
+                            input.metadata.range = self.range_drag_sample(drag, point, ended);
+                        }
                         if *delivering {
                             self.dispatch(UserAction::PageTouch(input));
                         }
@@ -335,16 +352,16 @@ impl DesktopWindow {
     }
 
     fn cancel_touch(&mut self, contact: &mut Contact) {
-        if matches!(
-            contact.route,
-            Route::Page {
-                delivering: true,
-                ..
-            }
-        ) && contact.generation == self.tab.browser.document_generation()
+        if let Route::Page {
+            delivering: true,
+            range,
+            ..
+        } = &contact.route
+            && contact.generation == self.tab.browser.document_generation()
         {
             let mut input = contact.input;
             input.phase = Phase::Cancel;
+            input.metadata.range = range.as_ref().and_then(range::RangeDrag::cancel);
             self.dispatch(UserAction::PageTouch(input));
         }
         contact.route = Route::Suppressed;
@@ -579,9 +596,10 @@ fn pan_scroll_space(
 }
 
 fn scroll_range(container: &ScrollContainer) -> [bool; 2] {
+    let content = container.content_size();
     [
-        container.horizontal && container.content.width > container.viewport.width + f32::EPSILON,
-        container.vertical && container.content.height > container.viewport.height + f32::EPSILON,
+        container.horizontal && content.width > container.viewport.width + f32::EPSILON,
+        container.vertical && content.height > container.viewport.height + f32::EPSILON,
     ]
 }
 

@@ -214,7 +214,7 @@ pub(crate) fn display_of(dom: &Dom, id: NodeId) -> Disp {
 /// element's (as `with_pseudo` does for its text).
 pub(crate) fn pseudo_units(dom: &Dom, id: NodeId, which: PseudoEl) -> Units {
     let mut u = Units::of(dom, id);
-    if dom.pseudo_declares(id, which, "font-size") {
+    if dom.pseudo_declares(id, which, "font-size") || which == PseudoEl::SliderFill {
         let fs = dom
             .pseudo_layout_value(id, which, "font-size")
             .as_deref()
@@ -1112,11 +1112,17 @@ pub(crate) fn outline_of<D: StyleSource + ?Sized>(dom: &D, id: NodeId, u: Units)
         Some("auto") => OutlineStyle::Auto,
         _ => OutlineStyle::None,
     };
-    let width = line_width(
-        dom,
-        dom.computed_value_resolved(id, "outline-width").as_deref(),
-        u,
-    );
+    // CSS UI 4 #outline-style: the automatic indicator's width is chosen
+    // by the UA and ignores the outline-width property.
+    let width = if style == OutlineStyle::Auto {
+        super::snap_line_width(2.0, dom.device_pixel_ratio())
+    } else {
+        line_width(
+            dom,
+            dom.computed_value_resolved(id, "outline-width").as_deref(),
+            u,
+        )
+    };
     let offset = dom
         .computed_value_resolved(id, "outline-offset")
         .as_deref()
@@ -1921,6 +1927,29 @@ impl InlineStyle {
         s.opacity_chain = parent.opacity_chain || dom.paint_suppressed(id);
         s.invisible = s.opacity_chain || dom.visibility_hidden(id);
         s
+    }
+
+    /// CSS Text 3 #word-break-property and #overflow-wrap-property.
+    /// `break-word` adds wrapping opportunities without changing min-content.
+    pub fn text_break_style(&self, measuring: bool) -> crate::text::TextBreakStyle {
+        use crate::text::{TextBreakStyle, TextOverflowWrap, TextWordBreak};
+        let word_break = if self.keep_all {
+            TextWordBreak::KeepAll
+        } else if self.brk == WordBrk::BreakAll {
+            TextWordBreak::BreakAll
+        } else {
+            TextWordBreak::Normal
+        };
+        let overflow_wrap = match self.brk {
+            WordBrk::Anywhere => TextOverflowWrap::Anywhere,
+            WordBrk::BreakWord if !measuring => TextOverflowWrap::BreakWord,
+            _ => TextOverflowWrap::Normal,
+        };
+        TextBreakStyle {
+            wrap: self.ws.wraps(),
+            word_break,
+            overflow_wrap,
+        }
     }
 
     pub fn text_style(&self) -> crate::text::TextStyle {

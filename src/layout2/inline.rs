@@ -123,6 +123,8 @@ pub(crate) struct Piece {
     /// present, graphical paint draws its line runs instead of `shaped`,
     /// which remains the single-run label for the other consumers.
     pub(crate) control_text: Option<std::sync::Arc<ControlText>>,
+    /// Current sanitized position of a range widget along its track.
+    pub(crate) control_range: Option<ControlRange>,
     /// The non-replaced inline boxes containing this piece.
     pub(crate) boxes: Option<Box<InlineBoxes>>,
     /// The relative-positioning offset already applied to `x`/`y` (CSS 2
@@ -182,6 +184,13 @@ impl ReplacedBox {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ControlRange {
+    pub fraction: f32,
+    pub vertical: bool,
+    pub reversed: bool,
+}
+
 /// A multiline control's laid-out content.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlText {
@@ -194,11 +203,13 @@ pub(crate) struct ControlText {
     /// Blink's textarea, overflowing lines clip there, not at the content
     /// edge (CSS Overflow 3 #overflow-clip-edge of a scroll container).
     pub scrollport: [f32; 4],
+    /// The used scroll offset from the content origin.
+    pub scroll: crate::core::CssPoint,
     /// The value's line boxes as (width, height) from the content-box
     /// origin: the control's scrollable overflow (CSS Overflow 3
     /// #scrollable), which CSSOM View #dom-element-scrollheight reports.
     /// Known at layout when every line was laid; see [`ControlText::extent`].
-    extent: std::sync::OnceLock<[f32; 2]>,
+    extent: Option<[f32; 2]>,
     /// What laying the whole value needs when paint laid only the lines
     /// that reach the scrollport.
     rest: Option<std::sync::Arc<ControlTextRest>>,
@@ -207,10 +218,18 @@ pub(crate) struct ControlText {
 /// The inputs of a multiline control's value layout, retained when paint
 /// laid only a prefix of it.
 #[derive(Debug)]
-struct ControlTextRest {
+pub(super) struct ControlTextRest {
     text: String,
+    layout: ControlTextLayout,
+    extent: std::sync::OnceLock<[f32; 2]>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ControlTextLayout {
     style: InlineStyle,
+    quirks: Option<NodeId>,
     width: f32,
+    rtl: bool,
     align: super::style::Align2,
     align_last: Option<super::style::Align2>,
     indent: f32,
@@ -228,50 +247,91 @@ impl PartialEq for ControlTextRest {
 impl ControlText {
     /// The value's scrollable extent as (width, height) from the content
     /// origin. Paint bounds its work by the scrollport, so a value with more
-    /// lines than reach it is laid in full only here, the first time CSSOM
-    /// View asks for the control's scrolling area, and once per layout.
-    pub(crate) fn extent(&self, dom: &Dom) -> [f32; 2] {
+    /// lines than reach it is laid in full when CSSOM View or native input
+    /// needs those bounds. Moving the scroll window keeps the same extent.
+    pub(crate) fn extent(&self) -> [f32; 2] {
+        self.extent
+            .unwrap_or_else(|| self.rest.as_ref().map_or([0.0; 2], |rest| rest.extent()))
+    }
+
+    pub(crate) fn same_scroll_extent(&self, other: &Self) -> bool {
+        if self.extent != other.extent {
+            return false;
+        }
+        match (&self.rest, &other.rest) {
+            (Some(a), Some(b)) => {
+                std::sync::Arc::ptr_eq(a, b) || a.matches_layout(&b.text, &b.layout)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl ControlTextRest {
+    fn matches_layout(&self, text: &str, layout: &ControlTextLayout) -> bool {
+        self.layout == *layout && self.text == text
+    }
+
+    fn extent(&self) -> [f32; 2] {
         *self.extent.get_or_init(|| {
-            let Some(rest) = &self.rest else {
-                return [0.0; 2];
-            };
-            // The content is one text run in the control's own style: no
-            // URL, image or form participates in laying it.
+            // The value is one text run with fully resolved style. A detached
+            // formatting context can lay it on the native input thread without
+            // consulting the live DOM, URLs, images or form controls.
             static BASE: std::sync::LazyLock<Url> =
                 std::sync::LazyLock::new(|| Url::parse("about:blank").expect("valid URL"));
+            let dom = Dom::new();
             let images = ImageSizes::new();
-            let content = [Inline::Text(rest.text.clone(), TextOrigin::NONE)];
+            let content = [Inline::Text(self.text.clone(), TextOrigin::NONE)];
+            let layout = &self.layout;
             let mut ifc = Ifc::new(
-                dom,
+                &dom,
                 &BASE,
                 &images,
                 &[],
-                rest.vp,
-                rest.width,
+                layout.vp,
+                layout.width,
                 None,
-                rest.align,
-                rest.indent,
+                layout.align,
+                layout.indent,
                 None,
                 &[],
             );
-            if let Some(align_last) = rest.align_last {
+            if let Some(align_last) = layout.align_last {
                 ifc.set_align_last(align_last);
             }
-            ifc.run(&content, &rest.style);
+            ifc.set_rtl(layout.rtl);
+            ifc.run_resolved(&content, &layout.style, layout.quirks);
             let (lines, _, _, _, _) = ifc.finish();
-            line_extent(&lines)
+            textarea_extent(&lines, &self.text, &layout.style, layout.width, layout.rtl)
         })
     }
 }
 
 /// The (width, height) of laid line boxes from their content origin.
-fn line_extent(lines: &[LineOut]) -> [f32; 2] {
+fn textarea_extent(
+    lines: &[LineOut],
+    value: &str,
+    style: &InlineStyle,
+    width: f32,
+    rtl: bool,
+) -> [f32; 2] {
     let mut extent = [0.0f32; 2];
     for line in lines {
         for piece in &line.pieces {
-            extent[0] = extent[0].max(piece.x + piece.box_width);
+            let edge = if rtl {
+                width - piece.x
+            } else {
+                piece.x + piece.box_width
+            };
+            extent[0] = extent[0].max(edge);
         }
         extent[1] += line.height;
+    }
+    // The insertion point after a preserved final newline occupies a new
+    // row of the editing widget even though it has no visible glyphs.
+    if style.ws.preserves_newlines() && value.ends_with('\n') {
+        extent[1] += crate::text::shape(" ", &style.text_style()).line_height;
     }
     extent
 }
@@ -700,6 +760,7 @@ impl Piece {
             paint_control_box: false,
             replaced_box: None,
             control_text: None,
+            control_range: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -736,6 +797,7 @@ impl Piece {
             paint_control_box: false,
             replaced_box: None,
             control_text: None,
+            control_range: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -1481,32 +1543,40 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     /// Lay the IFC's content. `root` is the block container's own inline
     /// context (text directly under the block uses it).
     pub fn run(&mut self, content: &'t [Inline], root: &InlineStyle) {
-        self.text_content = Some(content);
-        self.transform_context.take();
         let mut root = self.form_context(root.node, root);
         // CSS 2 #propdef-vertical-align is not inherited. Its accumulated
         // aligned-subtree offset only belongs to the enclosing line; a new
         // inline formatting context starts at its own baseline. In particular
         // a table cell's top/middle alignment must not align every descendant.
         root.vertical_align = VerticalAlign::Baseline;
-        self.shaping = shaping::Plan::new(self, content, &root);
-        self.strut = crate::text::shape(" ", &root.text_style());
+        let quirks = self.quirky_strut_root(root.node);
+        self.run_resolved(content, &root, quirks);
+    }
+
+    fn quirky_strut_root(&self, node: NodeId) -> Option<NodeId> {
         let document = self
             .dom
-            .owner_document(root.node)
-            .filter(|_| root.node != NO_NODE)
+            .owner_document(node)
+            .filter(|_| node != NO_NODE)
             .unwrap_or(self.dom.document());
-        self.quirky_strut_root = (self.dom.document_mode(document)
-            != html5ever::tree_builder::QuirksMode::NoQuirks)
-            .then_some(root.node);
+        (self.dom.document_mode(document) != html5ever::tree_builder::QuirksMode::NoQuirks)
+            .then_some(node)
+    }
+
+    fn run_resolved(&mut self, content: &'t [Inline], root: &InlineStyle, quirks: Option<NodeId>) {
+        self.text_content = Some(content);
+        self.transform_context.take();
+        self.shaping = shaping::Plan::new(self, content, root);
+        self.strut = crate::text::shape(" ", &root.text_style());
+        self.quirky_strut_root = quirks;
         for (index, inl) in content.iter().enumerate() {
             let following = Following {
                 rest: &content[index + 1..],
-                ctx: &root,
+                ctx: root,
                 closing_edge: 0.0,
                 outer: None,
             };
-            self.walk(inl, &root, &following);
+            self.walk(inl, root, &following);
         }
     }
 
@@ -2227,7 +2297,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     &style,
                     available,
                     following,
-                    self.break_style(ctx),
+                    ctx.text_break_style(self.measuring),
                     budget.saturating_sub(self.lines.len()).max(1),
                 )
             });
@@ -2253,8 +2323,13 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 self.place_shaped(t, full, ctx, false, false);
                 return;
             }
-            let lines =
-                crate::text::wrapped_lines(t, &style, available, following, self.break_style(ctx));
+            let lines = crate::text::wrapped_lines(
+                t,
+                &style,
+                available,
+                following,
+                ctx.text_break_style(self.measuring),
+            );
             for (index, shaped) in lines.into_iter().enumerate() {
                 if index > 0 {
                     self.soft_break();
@@ -2265,27 +2340,6 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             return;
         }
         self.place_wrapped(t, ctx, false, false, true, 0.0);
-    }
-
-    fn break_style(&self, ctx: &InlineStyle) -> crate::text::TextBreakStyle {
-        use crate::text::{TextBreakStyle, TextOverflowWrap, TextWordBreak};
-        let word_break = if ctx.keep_all {
-            TextWordBreak::KeepAll
-        } else if ctx.brk == super::style::WordBrk::BreakAll {
-            TextWordBreak::BreakAll
-        } else {
-            TextWordBreak::Normal
-        };
-        let overflow_wrap = match ctx.brk {
-            super::style::WordBrk::Anywhere => TextOverflowWrap::Anywhere,
-            super::style::WordBrk::BreakWord if !self.measuring => TextOverflowWrap::BreakWord,
-            _ => TextOverflowWrap::Normal,
-        };
-        TextBreakStyle {
-            wrap: ctx.ws.wraps(),
-            word_break,
-            overflow_wrap,
-        }
     }
 
     /// Break a styled run at Unicode cluster boundaries. This is deliberately
@@ -2337,7 +2391,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             // for the first legal break when the line actually overflows.
             // CSS Text's break opportunities and emergency-wrap rules remain
             // authoritative in `first_line_end` for that overflow case.
-            let break_style = self.break_style(ctx);
+            let break_style = ctx.text_break_style(self.measuring);
             // CSS Text 3 #line-breaking: the kept space before this word lies
             // in wrapping content, so a nowrap word may still move to the
             // next line there (`web <nobr>[input]</nobr>`).
@@ -2665,6 +2719,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             paint_control_box: false,
             replaced_box: None,
             control_text: None,
+            control_range: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -2781,6 +2836,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     ctx,
                     self.vp,
                 );
+                let range = control_range(self.dom, a.node, f);
                 let shaped = control_shaped(&labels.visual, ctx);
                 let label = ControlLabel::new(self.dom, a.node, f, ctx);
                 let lines = (f.kind == crate::doc::FieldKind::Textarea)
@@ -2799,7 +2855,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     .flatten();
                 let painted = label.shaped(&labels.visual, &shaped);
                 self.place_atom(
-                    labels.geometry,
+                    reserve_select_indicator(labels.geometry, labels.indicator_side),
                     InlineItem {
                         text: labels.visual,
                         terminal_text: Some(label.terminal(f, labels.terminal)),
@@ -2818,7 +2874,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                         pixelated: false,
                         invisible: ctx.invisible,
                     },
-                    Some(shaped),
+                    range.is_none().then_some(shaped),
                     false,
                     true,
                     ctx.vertical_align,
@@ -2828,7 +2884,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 // `place_atom` always ends by pushing this control's piece.
                 if let Some(piece) = self.cur.last_mut() {
                     piece.control_text = lines;
-                    if let Some(painted) = painted {
+                    piece.control_range = range;
+                    if range.is_none()
+                        && let Some(painted) = painted
+                    {
                         piece.shaped = Some(painted);
                     }
                 }
@@ -2850,12 +2909,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     /// resolves percentage padding for the scrollport: the control's
     /// containing-block width, when known.
     ///
-    /// TRust paints a textarea at its initial scroll position and clips its
-    /// lines to the scrollport, so only lines starting above the scrollport's
-    /// bottom edge can be seen. The work is bounded by that: the value is
-    /// laid only as far as lines can reach the scrollport, and only those
-    /// lines are kept for paint and hit testing. A value far longer than the
-    /// control (a log, a pasted file) then costs what the control shows.
+    /// The value is laid through the scrollport's bottom edge. Keep only
+    /// lines near the scrollport for paint and hit testing. At the initial
+    /// scroll position a value far longer than the control (a log, a pasted
+    /// file) still costs only the prefix that can be shown.
     #[allow(clippy::too_many_arguments)] // The control's box and its label's style are independent.
     fn textarea_lines(
         &self,
@@ -2868,17 +2925,48 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         align: super::style::Align2,
         placeholder: bool,
     ) -> Option<std::sync::Arc<ControlText>> {
-        if self.measuring || text.is_empty() {
+        if self.measuring {
             return None;
         }
         let padding = BoxStyle::of(self.dom, node, self.vp)
             .padding
             .map(|length| length.resolve(padding_basis).unwrap_or(0.0).max(0.0));
+        if text.is_empty() {
+            return Some(std::sync::Arc::new(ControlText {
+                lines: Vec::new(),
+                scrollport: padding,
+                scroll: crate::core::CssPoint::default(),
+                extent: Some([0.0; 2]),
+                rest: None,
+            }));
+        }
         // The scrollport's bottom edge below the content top, plus an em of
         // slack: glyphs of a line box shorter than its font (a negative
         // half-leading, CSS 2 §10.8.1) overflow it upwards into view.
         let visible = height.max(0.0) + padding[BOTTOM] + ctx.font_size.max(0.0);
-        let budget = textarea_line_budget(ctx, visible);
+        let [x, y] = super::overflow::textarea_overflow(self.dom, node);
+        let mut scroll_top = if placeholder || !y.scrollable() {
+            0.0
+        } else {
+            self.dom.scroll_metric(node, 0).unwrap_or(0.0) as f32
+        }
+        .max(0.0);
+        let mut scroll_left = if placeholder || !x.scrollable() {
+            0.0
+        } else {
+            self.dom.scroll_metric(node, 1).unwrap_or(0.0) as f32
+        };
+        let rtl = self
+            .dom
+            .computed_value_resolved(node, "direction")
+            .as_deref()
+            == Some("rtl");
+        // The widest unwrapped line can be outside the visible vertical band.
+        let budget = if scroll_left == 0.0 {
+            textarea_line_budget(ctx, visible + scroll_top)
+        } else {
+            None
+        };
         let value = text;
         let text = budget.map_or(text, |budget| textarea_visible_prefix(text, ctx, budget));
         let indent = self
@@ -2907,56 +2995,87 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         if let Some(align_last) = align_last {
             ifc.set_align_last(align_last);
         }
+        ifc.set_rtl(rtl);
         ifc.line_budget = budget;
-        let mut root = ctx.clone();
+        let mut root = ifc.form_context(ctx.node, ctx);
         root.vertical_align = VerticalAlign::Baseline;
-        ifc.run(&content, &root);
+        let quirks = ifc.quirky_strut_root(root.node);
+        ifc.run_resolved(&content, &root, quirks);
         let (lines, _, _, _, _) = ifc.finish();
         // HTML #attr-textarea-placeholder: a placeholder is a hint shown in
         // place of the empty value, not content that can be scrolled to.
         // Otherwise these lines are the whole value unless the prefix cut
         // it or the budget stopped breaking.
-        let extent = std::sync::OnceLock::new();
         let complete = placeholder
             || (text.len() == value.len() && budget.is_none_or(|budget| lines.len() < budget));
-        let rest = if complete {
-            let _ = extent.set(if placeholder {
+        let (extent, rest) = if complete {
+            let size = if placeholder {
                 [0.0; 2]
             } else {
-                line_extent(&lines)
-            });
-            None
+                textarea_extent(&lines, value, &root, width, rtl)
+            };
+            scroll_top = scroll_top.min((size[1] - height).max(0.0));
+            let horizontal = (size[0] - width).max(0.0);
+            scroll_left = if rtl {
+                scroll_left.clamp(-horizontal, 0.0)
+            } else {
+                scroll_left.clamp(0.0, horizontal)
+            };
+            (Some(size), None)
         } else {
-            Some(std::sync::Arc::new(ControlTextRest {
-                text: value.to_string(),
-                style: root.clone(),
+            let layout = ControlTextLayout {
+                style: root,
+                quirks,
                 width: width.max(0.0),
+                rtl,
                 align,
                 align_last,
                 indent,
                 vp: self.vp,
-            }))
+            };
+            let mut cache = self.dom.layout_cache.borrow_mut();
+            let previous = cache.textarea_extents.entry(node).or_default();
+            let rest = previous
+                .upgrade()
+                .filter(|rest| rest.matches_layout(value, &layout))
+                .unwrap_or_else(|| {
+                    let rest = std::sync::Arc::new(ControlTextRest {
+                        text: value.to_string(),
+                        layout,
+                        extent: Default::default(),
+                    });
+                    *previous = std::sync::Arc::downgrade(&rest);
+                    rest
+                });
+            (None, Some(rest))
         };
         let mut runs = Vec::new();
         let mut top = 0.0;
+        let visible_start = scroll_top - padding[TOP] - ctx.font_size.max(0.0);
         for line in &lines {
-            if top >= visible {
+            if top >= visible + scroll_top {
                 break;
+            }
+            let next = top + line.height;
+            if next <= visible_start {
+                top = next;
+                continue;
             }
             for piece in &line.pieces {
                 if let Some(shaped) = piece.shaped.as_ref().filter(|s| !s.runs.is_empty()) {
                     runs.push(ControlLine {
-                        x: piece.x + piece.paint_x,
-                        y: top + piece.y + piece.paint_y,
+                        x: piece.x + piece.paint_x - scroll_left,
+                        y: top + piece.y + piece.paint_y - scroll_top,
                         shaped: shaped.clone(),
                     });
                 }
             }
-            top += line.height;
+            top = next;
         }
         Some(std::sync::Arc::new(ControlText {
             lines: runs,
             scrollport: padding,
+            scroll: crate::core::CssPoint::new(scroll_left, scroll_top),
             extent,
             rest,
         }))
@@ -3015,7 +3134,8 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         // height is the textarea effective height (`rows` lines), whatever
         // its outer display type.
         let textarea = f.kind == crate::doc::FieldKind::Textarea;
-        if textarea {
+        let range = control_range(self.dom, a.node, f);
+        if textarea || range.is_some() {
             // The control's own box carries no inline baseline here: like a
             // block-level replaced image, its synthetic content line must not
             // add a strut descent below the `rows`-tall text area.
@@ -3024,6 +3144,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         let height = if textarea {
             self.cb_h_px
                 .unwrap_or(shaped.line_height * textarea_rows(self.dom, a.node) as f32)
+                .max(0.0)
+        } else if range.is_some() {
+            self.cb_h_px
+                .unwrap_or(labels.geometry.paint_height)
                 .max(0.0)
         } else {
             self.cb_h_px
@@ -3048,18 +3172,25 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             .flatten();
         let painted = label.shaped(&labels.visual, &shaped);
         self.place_atom(
-            AtomGeometry {
-                box_width: width,
-                box_height: height,
-                paint_x: 0.0,
-                paint_y: if textarea {
-                    0.0
-                } else {
-                    ((height - shaped.line_height) / 2.0).max(0.0)
+            reserve_select_indicator(
+                AtomGeometry {
+                    box_width: width,
+                    box_height: height,
+                    paint_x: 0.0,
+                    paint_y: if textarea || range.is_some() {
+                        0.0
+                    } else {
+                        ((height - shaped.line_height) / 2.0).max(0.0)
+                    },
+                    paint_width: width,
+                    paint_height: if textarea || range.is_some() {
+                        height
+                    } else {
+                        shaped.line_height
+                    },
                 },
-                paint_width: width,
-                paint_height: if textarea { height } else { shaped.line_height },
-            },
+                labels.indicator_side,
+            ),
             InlineItem {
                 text: labels.visual,
                 terminal_text: Some(label.terminal(f, labels.terminal)),
@@ -3078,7 +3209,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 pixelated: false,
                 invisible: ctx.invisible,
             },
-            Some(shaped),
+            range.is_none().then_some(shaped),
             false,
             false,
             ctx.vertical_align,
@@ -3087,7 +3218,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         );
         if let Some(piece) = self.cur.last_mut() {
             piece.control_text = lines;
-            if let Some(painted) = painted {
+            piece.control_range = range;
+            if range.is_none()
+                && let Some(painted) = painted
+            {
                 piece.shaped = Some(painted);
             }
         }
@@ -3478,6 +3612,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             paint_control_box,
             replaced_box,
             control_text: None,
+            control_range: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -4860,6 +4995,35 @@ struct ControlLabels {
     visual: String,
     terminal: String,
     geometry: AtomGeometry,
+    indicator_side: Option<usize>,
+}
+
+pub(super) const SELECT_INDICATOR_WIDTH: f32 = 18.0;
+
+/// HTML Rendering #the-select-element-2 gives drop-down boxes a button.
+/// CSS UI 4 #appearance-decorative suppresses it in primitive appearance.
+pub(super) fn select_indicator_side(dom: &Dom, node: NodeId) -> Option<usize> {
+    if dom.tag_name(node) != Some("select")
+        || dom.select_size(node) != 1
+        || dom
+            .computed_value_resolved(node, "appearance")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"))
+    {
+        return None;
+    }
+    let rtl = dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl");
+    Some(if rtl { LEFT } else { RIGHT })
+}
+
+fn reserve_select_indicator(mut geometry: AtomGeometry, side: Option<usize>) -> AtomGeometry {
+    if let Some(side) = side {
+        let width = geometry.paint_width.min(SELECT_INDICATOR_WIDTH);
+        geometry.paint_width -= width;
+        if side == LEFT {
+            geometry.paint_x += width;
+        }
+    }
+    geometry
 }
 
 /// HTML #attr-textarea-rows: the textarea's character height, a positive
@@ -5018,6 +5182,21 @@ impl<'s> ControlLabel<'s> {
     }
 }
 
+fn control_range(dom: &Dom, node: NodeId, field: &crate::doc::Field) -> Option<ControlRange> {
+    let crate::doc::FieldKind::Range(range) = &field.kind else {
+        return None;
+    };
+    // HTML #the-input-element-as-a-range-control places the minimum on the
+    // left/top in LTR and on the right/bottom in RTL.
+    Some(ControlRange {
+        fraction: range.fraction(&field.value) as f32,
+        vertical: dom
+            .computed_value_resolved(node, "writing-mode")
+            .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-")),
+        reversed: dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl"),
+    })
+}
+
 fn control_labels(
     dom: &Dom,
     node: NodeId,
@@ -5035,6 +5214,7 @@ fn control_labels(
         FieldKind::Text | FieldKind::Password | FieldKind::Textarea
     );
     let number_field = f.kind == FieldKind::Number;
+    let indicator_side = select_indicator_side(dom, node);
     let basis = match width_basis {
         ControlWidthBasis::ContainingBlock(width) => Some(width),
         _ => None,
@@ -5051,6 +5231,16 @@ fn control_labels(
         basis
     };
     let box_style = BoxStyle::of(dom, node, vp);
+    // HTML #the-input-element-as-a-range-control: its preferred size is
+    // that of the slider widget, independent of the value's digits.
+    let range_size = matches!(f.kind, FieldKind::Range(_)).then(|| {
+        let em = inline_style.font_size.max(1.0);
+        if box_style.vertical.is_some() {
+            [em, 8.0 * em]
+        } else {
+            [8.0 * em, em]
+        }
+    });
     let padding = box_style
         .padding
         .map(|length| length.resolve(minimum_basis).unwrap_or(0.0).max(0.0));
@@ -5082,25 +5272,26 @@ fn control_labels(
     // requested, a text field's preferred inline size comes from `size`
     // (default 20), never from its value or placeholder. Buttons and other
     // controls use their one-line label as their intrinsic content width.
-    let intrinsic_content =
-        if matches!(width_basis, ControlWidthBasis::MinContent) && (text_field || number_field) {
-            // CSS Sizing 3 §5.2: a text-rendering control's min-content size is
-            // based on the value/placeholder it displays. The UA may impose a
-            // usable floor; one character keeps an empty control measurable.
-            // The placeholder participates even when the value is nonempty.
-            shaped
-                .advance
-                .max(crate::text::shape(&f.label, &text_style).advance)
-                .max(crate::text::zero_advance(&text_style))
-        } else if text_field {
-            crate::text::zero_advance(&text_style) * attr_ch(attr_name).unwrap_or(20) as f32
-        } else if number_field {
-            // HTML Number state does not apply the `size` attribute; retain the
-            // UA's finite one-line fallback for its preferred width.
-            crate::text::zero_advance(&text_style) * 20.0
-        } else {
-            shaped.advance
-        };
+    let intrinsic_content = if let Some(size) = range_size {
+        size[0]
+    } else if matches!(width_basis, ControlWidthBasis::MinContent) && (text_field || number_field) {
+        // CSS Sizing 3 §5.2: a text-rendering control's min-content size is
+        // based on the value/placeholder it displays. The UA may impose a
+        // usable floor; one character keeps an empty control measurable.
+        // The placeholder participates even when the value is nonempty.
+        shaped
+            .advance
+            .max(crate::text::shape(&f.label, &text_style).advance)
+            .max(crate::text::zero_advance(&text_style))
+    } else if text_field {
+        crate::text::zero_advance(&text_style) * attr_ch(attr_name).unwrap_or(20) as f32
+    } else if number_field {
+        // HTML Number state does not apply the `size` attribute; retain the
+        // UA's finite one-line fallback for its preferred width.
+        crate::text::zero_advance(&text_style) * 20.0
+    } else {
+        shaped.advance
+    } + indicator_side.map_or(0.0, |_| SELECT_INDICATOR_WIDTH);
     let to_border_box = |width| {
         if box_style.border_box {
             width
@@ -5125,7 +5316,10 @@ fn control_labels(
     // is its character height (`rows`, default 2) in lines; its text starts
     // at the top of the content box.
     let rows = (f.kind == FieldKind::Textarea).then(|| textarea_rows(dom, node));
-    let natural_height = rows.map_or(shaped.line_height, |rows| shaped.line_height * rows as f32);
+    let natural_height = range_size.map_or_else(
+        || rows.map_or(shaped.line_height, |rows| shaped.line_height * rows as f32),
+        |size| size[1],
+    );
     let mut box_height = specified_height.map_or(natural_height + vertical_edges, |height| {
         if box_style.border_box {
             height
@@ -5151,7 +5345,7 @@ fn control_labels(
     let content_height = (box_height - vertical_edges).max(0.0);
     let paint_y = box_style.border[TOP]
         + padding[TOP]
-        + if rows.is_some() {
+        + if rows.is_some() || range_size.is_some() {
             0.0
         } else {
             (content_height - shaped.line_height).max(0.0) / 2.0
@@ -5179,6 +5373,7 @@ fn control_labels(
         visual,
         terminal,
         geometry,
+        indicator_side,
     }
 }
 

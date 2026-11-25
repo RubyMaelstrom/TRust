@@ -782,7 +782,7 @@ impl Dom {
         // element under the activated chain's root.
         changed.sort_unstable_by_key(|&(node, _)| node);
         let index = self.style_index();
-        if !self.invalidate_live_state(&index, &changed) {
+        if !self.invalidate_live_state(&index, &changed, []) {
             self.touch();
         }
     }

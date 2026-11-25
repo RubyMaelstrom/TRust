@@ -377,6 +377,10 @@ pub enum UserAction {
         direction: i8,
         click: bool,
     },
+    EditRange {
+        node: usize,
+        edit: crate::doc::RangeEdit,
+    },
     /// Deliver a native key press to the focused live DOM node. The resident
     /// actor reports whether to suppress the frontend's editing/form default.
     PageKey {
@@ -2557,6 +2561,10 @@ impl BrowserController {
                     direction,
                     click,
                 });
+                false
+            }
+            UserAction::EditRange { node, edit } => {
+                self.send_user(crate::js::PageCmd::EditRange { node, edit });
                 false
             }
             UserAction::SubmitForm { form, submitter } => {

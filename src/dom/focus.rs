@@ -50,6 +50,7 @@ impl Dom {
         if old == target {
             return;
         }
+        let old_outline = self.focused_outline_target(document);
         if let Some(node) = target {
             self.focused_areas.insert(document, node);
         } else {
@@ -64,10 +65,13 @@ impl Dom {
             let indicated = !self.pointer_modality() || self.supports_keyboard_input(target);
             self.update_control_state(document, |state| state.focus_indicated = indicated);
         }
-        // Like the rendering check, consult a current rule index: without
-        // focus rules a change needs no invalidation at all.
+        // Consult current author selectors and invalidate the UA outline on
+        // the elements whose focus indication can change.
         let index = self.style_index();
-        if !self.invalidate_live_state(&index, &changed) {
+        let outlines = old_outline
+            .into_iter()
+            .chain(self.focused_outline_target(document));
+        if !self.invalidate_live_state(&index, &changed, outlines) {
             self.touch();
         }
     }
@@ -90,18 +94,18 @@ impl Dom {
         changed.dedup();
         let visible: Vec<NodeId> = self
             .focused_areas
-            .iter()
-            .filter(|&(&document, _)| self.focus_indicated(document))
-            .map(|(_, &area)| area)
+            .keys()
+            .filter_map(|&document| self.focused_outline_target(document))
             .collect();
         changed.extend(
             visible
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|area| (area, invalidation::LiveState::Focus)),
         );
         self.system_focus = focused;
         let index = self.style_index();
-        if changed.is_empty() || !self.invalidate_live_state(&index, &changed) {
+        if changed.is_empty() || !self.invalidate_live_state(&index, &changed, visible) {
             self.touch();
         }
     }
@@ -144,16 +148,30 @@ impl Dom {
             .is_some_and(|state| state.focus_indicated)
     }
 
+    /// The element that can receive the UA outline for :focus-visible.
+    fn focused_outline_target(&self, document: NodeId) -> Option<NodeId> {
+        self.focused_area(document)
+            .filter(|&node| self.style_view().matches_focus_visible(node))
+    }
+
     /// Set whether `document`'s focused area indicates focus (HTML
     /// #dom-focus step 3's `focusVisible`), restyling `:focus-visible`.
     pub(crate) fn set_focus_indicated(&mut self, document: NodeId, indicated: bool) {
         if !self.is_valid(document) || self.focus_indicated(document) == indicated {
             return;
         }
+        let old_outline = self.focused_outline_target(document);
         self.update_control_state(document, |state| state.focus_indicated = indicated);
         if let Some(focused) = self.focused_area(document) {
             let index = self.style_index();
-            if !self.invalidate_live_state(&index, &[(focused, invalidation::LiveState::Focus)]) {
+            let outlines = old_outline
+                .into_iter()
+                .chain(self.focused_outline_target(document));
+            if !self.invalidate_live_state(
+                &index,
+                &[(focused, invalidation::LiveState::Focus)],
+                outlines,
+            ) {
                 self.touch();
             }
         }
@@ -539,6 +557,42 @@ mod tests {
         );
         dom.set_attr(host, "tabindex", "-1");
         assert_eq!(order(&dom), ["after", "before"]);
+    }
+
+    #[test]
+    fn ua_focus_visible_outline_obeys_the_cascade_and_cached_focus_changes() {
+        let mut dom = Dom::parse_document(
+            r#"<select id=a><option>A</option></select>
+               <select id=b><option>B</option></select>
+               <select id=c style="outline:none"><option>C</option></select>
+               <select id=d style="outline:revert"><option>D</option></select>"#,
+        );
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|id| dom.get_by_id(id).unwrap());
+        let outline = |dom: &Dom, node| {
+            dom.computed_value_resolved(node, "outline-style")
+                .unwrap_or_else(|| String::from("none"))
+        };
+        assert_eq!(outline(&dom, a), "none");
+        assert_eq!(outline(&dom, b), "none");
+        dom.set_focused_area(DOCUMENT, Some(a));
+        assert_eq!(outline(&dom, a), "auto");
+        assert_eq!(outline(&dom, b), "none");
+        dom.set_focused_area(DOCUMENT, Some(b));
+        assert_eq!(outline(&dom, a), "none");
+        assert_eq!(outline(&dom, b), "auto");
+        dom.set_focused_area(DOCUMENT, Some(c));
+        assert_eq!(outline(&dom, c), "none");
+        dom.set_focused_area(DOCUMENT, Some(d));
+        assert_eq!(outline(&dom, d), "auto");
+        dom.set_system_focus(false);
+        assert_eq!(outline(&dom, d), "none");
+        dom.set_system_focus(true);
+        assert_eq!(outline(&dom, d), "auto");
+        dom.set_input_modality(false);
+        dom.set_focused_area(DOCUMENT, Some(a));
+        assert_eq!(outline(&dom, a), "none");
+        dom.set_input_modality(true);
+        assert_eq!(outline(&dom, a), "auto");
     }
 
     #[test]

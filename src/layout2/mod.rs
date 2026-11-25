@@ -61,7 +61,7 @@ pub(crate) use grid::serialize_subgrid_rows;
 pub(crate) use grid::valid_areas as valid_grid_areas;
 pub(crate) use highlight::selection_highlight;
 mod inline;
-pub(crate) use inline::media_target;
+pub(crate) use inline::{ControlText, media_target};
 mod intrinsic;
 mod measure;
 mod memo;
@@ -434,6 +434,31 @@ pub struct RichEditorPresentation {
     /// One-line HTML widgets retain their CSS surface and replace only the
     /// label with the editor's shaped glyphs, selection, and caret.
     pub native_input: Option<NativeInputPresentation>,
+    pub textarea: Option<NativeTextareaPresentation>,
+}
+
+impl RichEditorPresentation {
+    /// Text origin relative to the control's border box after internal scrolling.
+    pub fn painted_origin(&self) -> crate::core::CssPoint {
+        self.textarea.as_ref().map_or(self.origin, |view| {
+            crate::core::CssPoint::new(self.origin.x - view.scroll.x, self.origin.y - view.scroll.y)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeTextareaPresentation {
+    /// The padding box, relative to the control's border box.
+    pub scrollport: crate::render::CssRect,
+    /// Height inside the vertical padding, where lines of the value start.
+    pub content_height: f32,
+    /// The offset of the already painted value from its content origin.
+    pub scroll: crate::core::CssPoint,
+    /// The same line-breaking properties used to lay out the value.
+    pub breaks: crate::text::TextBreakStyle,
+    pub rtl: bool,
+    /// Whether the value can scroll on either axis, in x/y order.
+    pub scroll_axes: [bool; 2],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -466,6 +491,39 @@ pub struct PendingEditorText {
     pub color: crate::render::PaintColor,
 }
 
+/// The content rectangle of a form control's laid piece and its text offset.
+fn control_content(
+    f: &flow::Frag,
+    node: NodeId,
+) -> Option<(crate::render::CssRect, crate::core::CssPoint)> {
+    let (f, piece) = control_piece(f, node)?;
+    Some((
+        crate::render::CssRect::new(
+            f.x + piece.x + piece.paint_x,
+            f.y + piece.y + piece.paint_y,
+            piece.paint_width,
+            piece.paint_height,
+        ),
+        piece
+            .control_text
+            .as_ref()
+            .map_or(crate::core::CssPoint::default(), |text| text.scroll),
+    ))
+}
+
+fn control_piece(f: &flow::Frag, node: NodeId) -> Option<(&flow::Frag, &inline::Piece)> {
+    if let flow::FragKind::Line(line) = &f.kind
+        && !line.sideways
+        && let Some(piece) = line
+            .laid_pieces()
+            .iter()
+            .find(|piece| piece.item.node == node && matches!(piece.item.kind, ItemKind::Form))
+    {
+        return Some((f, piece));
+    }
+    f.children.iter().find_map(|f| control_piece(f, node))
+}
+
 pub(crate) fn rich_editor_presentation(
     dom: &Dom,
     base: &Url,
@@ -485,25 +543,6 @@ pub(crate) fn rich_editor_presentation(
         }
         let parent = if f.node == NO_NODE { parent } else { f.node };
         f.children.iter().find_map(|f| first_line(f, parent))
-    }
-    /// The content-box origin and width of a form control's laid piece.
-    fn control_content(f: &Frag, node: NodeId) -> Option<(crate::core::CssPoint, f32)> {
-        if let FragKind::Line(line) = &f.kind
-            && !line.sideways
-            && let Some(piece) = line
-                .laid_pieces()
-                .iter()
-                .find(|piece| piece.item.node == node && matches!(piece.item.kind, ItemKind::Form))
-        {
-            return Some((
-                crate::core::CssPoint::new(
-                    f.x + piece.x + piece.paint_x,
-                    f.y + piece.y + piece.paint_y,
-                ),
-                piece.paint_width,
-            ));
-        }
-        f.children.iter().find_map(|f| control_content(f, node))
     }
     let native_input = dom.tag_name(node) == Some("input")
         && matches!(
@@ -559,6 +598,7 @@ pub(crate) fn rich_editor_presentation(
                 placeholder_opacity,
                 text_color,
             }),
+            textarea: None,
         });
     }
     if dom.tag_name(node) == Some("textarea") {
@@ -600,17 +640,19 @@ pub(crate) fn rich_editor_presentation(
                         .find_map(|f| control_content(&f.fragment, node))
                 })
         });
-        let (origin, width) = laid.unwrap_or_else(|| {
+        let (content, scroll) = laid.unwrap_or_else(|| {
             (
-                crate::core::CssPoint::new(
+                crate::render::CssRect::new(
                     bounds.left as f32 + inset(style::LEFT),
                     bounds.top as f32 + inset(style::TOP),
+                    (bounds.width as f32 - inset(style::LEFT) - inset(style::RIGHT)).max(0.0),
+                    (bounds.height as f32 - inset(style::TOP) - inset(style::BOTTOM)).max(0.0),
                 ),
-                (bounds.width as f32 - inset(style::LEFT) - inset(style::RIGHT)).max(0.0),
+                crate::core::CssPoint::default(),
             )
         });
-        let style =
-            style::InlineStyle::derive(dom, node, &style::InlineStyle::root(), base).text_style();
+        let inline_style = style::InlineStyle::derive(dom, node, &style::InlineStyle::root(), base);
+        let style = inline_style.text_style();
         let color = dom
             .computed_value_resolved(node, "color")
             .as_deref()
@@ -626,12 +668,14 @@ pub(crate) fn rich_editor_presentation(
             style,
             caret_color,
             origin: crate::core::CssPoint::new(
-                origin.x - bounds.left as f32,
-                origin.y - bounds.top as f32,
+                content.x - bounds.left as f32,
+                content.y - bounds.top as f32,
             ),
-            width,
+            width: content.width,
             pending_text: Some(PendingEditorText {
-                text: dom.text_content(node),
+                // The paint already depicts the normalized API value. Its
+                // default child text may differ after a user or script edit.
+                text: dom.textarea_api_value(node),
                 nodes: vec![node],
                 text_nodes: vec![node],
                 line_right: None,
@@ -639,6 +683,26 @@ pub(crate) fn rich_editor_presentation(
                 color,
             }),
             native_input: None,
+            textarea: Some(NativeTextareaPresentation {
+                scrollport: crate::render::CssRect::new(
+                    box_style.border[style::LEFT],
+                    box_style.border[style::TOP],
+                    (bounds.width as f32
+                        - box_style.border[style::LEFT]
+                        - box_style.border[style::RIGHT])
+                        .max(0.0),
+                    (bounds.height as f32
+                        - box_style.border[style::TOP]
+                        - box_style.border[style::BOTTOM])
+                        .max(0.0),
+                ),
+                content_height: content.height,
+                scroll,
+                breaks: inline_style.text_break_style(false),
+                rtl: dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl"),
+                scroll_axes: overflow::textarea_overflow(dom, node)
+                    .map(overflow::Overflow::scrollable),
+            }),
         });
     }
     if !dom.is_contenteditable_host(node) {
@@ -757,6 +821,7 @@ pub(crate) fn rich_editor_presentation(
         width: host.content_size.map_or(host.w, |s| s[0]),
         pending_text,
         native_input: None,
+        textarea: None,
     })
 }
 
@@ -6706,8 +6771,8 @@ b</xmp></body>"#;
     #[test]
     fn textarea_paints_only_the_lines_that_reach_its_scrollport() {
         // HTML Rendering #the-textarea-element-2 / CSS Overflow 3: a long
-        // value scrolls inside the control's scrollport, which TRust paints
-        // at its initial position. Lines below the scrollport are neither
+        // value scrolls inside the control's scrollport. At its initial
+        // position, lines below the scrollport are neither
         // laid nor painted, so a long value costs what the control shows,
         // and the visible lines are those of the whole value.
         let style = "font:12px/15px monospace;padding:4px;border:1px solid;margin:0";
@@ -6764,6 +6829,126 @@ b</xmp></body>"#;
         let d = runs("d");
         assert_eq!(d[0].1, "word word word word");
         assert_eq!(d.len(), 5);
+    }
+
+    #[test]
+    fn textarea_scroll_moves_only_the_laid_value_in_each_formatting_context() {
+        // HTML #the-textarea-element-2 and CSS Overflow 3 #scrolling: the
+        // control scrolls its value independently of its outer box and
+        // any enclosing scrollport, including after CSS Display blockification.
+        let style = "font:16px/20px monospace;width:180px;height:40px;padding:4px;\
+                     border:1px solid;margin:0;overflow:auto";
+        let value = "first\nsecond\nthird\nfourth\nfifth\nlast\n";
+        let html = format!(
+            "<!doctype html><body style=margin:0><div id=outer style='height:70px;overflow:auto'>\
+             <textarea id=inline style='{style}'>{value}</textarea>\
+             <textarea id=block style='{style};display:block'>{value}</textarea>\
+             <div style=display:flex><textarea id=flex style='{style}'>{value}</textarea></div>\
+             <div style=display:grid><textarea id=grid style='{style}'>{value}</textarea></div>\
+             </div>"
+        );
+        let mut dom = Dom::parse_document(&html);
+        let outer = dom.get_by_id("outer").unwrap();
+        let nodes = ["inline", "block", "flex", "grid"].map(|id| dom.get_by_id(id).unwrap());
+        let base = Url::parse("https://example.test/").unwrap();
+        let lay = |dom: &Dom| {
+            let (forms, controls) = crate::http::extract_forms_arena(dom, &base, None);
+            lay_out_graphical(
+                dom,
+                &base,
+                Viewport::new(800.0, 600.0),
+                &forms,
+                &controls,
+                &HashMap::new(),
+            )
+        };
+        let before = lay(&dom);
+        for node in nodes {
+            assert!(dom.set_scroll_pos(node, 1000.0, 0.0, false));
+        }
+        let scrolled = lay(&dom);
+        use crate::render::DisplayCommand;
+        assert!(scrolled.paint.primitives.iter().any(|command| {
+            matches!(command, DisplayCommand::BeginScroll(node) if *node == outer)
+        }));
+        for node in nodes {
+            assert_eq!(before.boxes[&node], scrolled.boxes[&node]);
+            let edit = rich_editor_presentation(&dom, &base, &scrolled, node).unwrap();
+            // Six text rows and the empty row after the final newline.
+            assert_eq!(edit.textarea.unwrap().scroll.y, 100.0);
+            assert!(scrolled.paint.primitives.iter().any(|command| {
+                matches!(command, DisplayCommand::GlyphRun { node: owner, origin, shaped, .. }
+                    if *owner == node && shaped.text == "last"
+                        && origin.y == scrolled.boxes[&node].top as f32 + 5.0)
+            }));
+            assert!(!scrolled.paint.primitives.iter().any(|command| {
+                matches!(command, DisplayCommand::BeginScroll(owner) if *owner == node)
+                    || matches!(command, DisplayCommand::GlyphRun { node: owner, shaped, .. }
+                        if *owner == node && shaped.text == "first")
+            }));
+        }
+        assert!(dom.set_scroll_pos(nodes[0], 0.0, 0.0, false));
+        assert!(dom.set_textarea_raw_value(nodes[1], Some("short")));
+        assert!(dom.set_textarea_raw_value(nodes[2], Some("")));
+        let back = lay(&dom);
+        for node in nodes.into_iter().take(3) {
+            let edit = rich_editor_presentation(&dom, &base, &back, node).unwrap();
+            assert_eq!(edit.textarea.unwrap().scroll.y, 0.0);
+        }
+    }
+
+    #[test]
+    fn textarea_native_caret_uses_the_painted_word_breaks() {
+        // CSS Text 3 #overflow-wrap-property: a long unbroken token wraps
+        // when allowed by the widget's line-breaking rules. The native
+        // editor caret must follow the painted wraps, including after restyle.
+        let value = "x".repeat(23);
+        let base = Url::parse("https://example.test/").unwrap();
+        for (attribute, overflow, wraps) in [
+            ("", "break-word", true),
+            ("", "normal", false),
+            ("wrap=off", "break-word", false),
+        ] {
+            let html = format!(
+                "<!doctype html><textarea id=a {attribute} style='width:80px;height:40px;\
+                 padding:0;border:0;font:16px/20px monospace;overflow-wrap:{overflow}'>{value}</textarea>"
+            );
+            let dom = Dom::parse_document(&html);
+            let node = dom.get_by_id("a").unwrap();
+            let layout = lay_graphical(&html, 800.0, &HashMap::new());
+            let presentation = rich_editor_presentation(&dom, &base, &layout, node).unwrap();
+            let last_line_y = layout
+                .paint
+                .primitives
+                .iter()
+                .filter_map(|command| match command {
+                    crate::render::DisplayCommand::GlyphRun {
+                        node: owner,
+                        origin,
+                        ..
+                    } if *owner == node => {
+                        Some(origin.y - layout.boxes[&node].top as f32 - presentation.origin.y)
+                    }
+                    _ => None,
+                })
+                .reduce(f32::max)
+                .unwrap();
+            assert_eq!(last_line_y >= 20.0, wraps, "{attribute} {overflow}");
+            let mut editor = crate::text::TextEditor::new(
+                &value,
+                &crate::text::TextStyle::default(),
+                presentation.width,
+                true,
+            );
+            editor.set_line_breaks(presentation.width, presentation.textarea.unwrap().breaks);
+            editor.set_style(&presentation.style);
+            let (_, caret, _) = editor.geometry();
+            let caret = caret.unwrap();
+            assert!(
+                (last_line_y..last_line_y + 20.0).contains(&caret.y),
+                "{attribute} {overflow}: caret {caret:?} on a different row from {last_line_y}"
+            );
+        }
     }
 
     #[test]

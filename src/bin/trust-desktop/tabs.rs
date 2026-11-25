@@ -38,6 +38,8 @@ pub(super) struct Tab {
     pub(super) file_action_selected: usize,
     pub(super) form_editor: Option<TextEditor>,
     pub(super) form_scroll_x: f32,
+    /// The editor generation and height at the last textarea caret reveal.
+    pub(super) textarea_reveal: Option<(parley::editing::Generation, f32)>,
     /// A select's open drop-down box.
     pub(super) select_popup: Option<SelectPopup>,
     /// A press outside the drop-down box closed it; its release is consumed.
@@ -56,6 +58,7 @@ pub(super) struct Tab {
     pub(super) active_animations: HashSet<ImageHandle>,
     pub(super) image_schedule_key: Option<ImageScheduleKey>,
     pub(super) hovered_actor: Option<usize>,
+    pub(super) hovered_slider_part: Option<trust::dom::PseudoEl>,
     pub(super) hover_document_generation: u64,
     pub(super) css_animation_generation: u64,
     pub(super) css_animation_started: Instant,
@@ -106,6 +109,7 @@ impl Tab {
             file_action_selected: 0,
             form_editor: None,
             form_scroll_x: 0.0,
+            textarea_reveal: None,
             select_popup: None,
             select_popup_swallow_release: false,
             page_layout: None,
@@ -120,6 +124,7 @@ impl Tab {
             active_animations: HashSet::new(),
             image_schedule_key: None,
             hovered_actor: None,
+            hovered_slider_part: None,
             hover_document_generation: 0,
             css_animation_generation: 0,
             css_animation_started: Instant::now(),
@@ -712,6 +717,7 @@ impl DesktopWindow {
     /// presentation needs.
     fn hide_shown_tab(&mut self) {
         self.cancel_touches();
+        self.cancel_range_drag();
         // Pointer Events #dom-pointerevent-pointerid: another top-level
         // context must not influence the identifiers assigned to this one.
         self.touches = Default::default();
@@ -733,6 +739,7 @@ impl DesktopWindow {
         self.tab.heart_drag = None;
         self.tab.heart_hover = None;
         self.tab.pressed_hit = None;
+        self.tab.hovered_slider_part = None;
         if self.tab.hovered_actor.take().is_some() {
             let metadata = self.pointer_metadata();
             self.tab.browser.handle_action(UserAction::PageHover {

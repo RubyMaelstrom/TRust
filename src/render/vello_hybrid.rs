@@ -1321,7 +1321,12 @@ impl VelloHybridRenderer {
                     }
                     target.pop_clip();
                 }
-                DisplayCommand::HitRegion(_) | DisplayCommand::TouchScope(_) => {}
+                DisplayCommand::HitRegion(_)
+                | DisplayCommand::TouchScope(_)
+                | DisplayCommand::ControlBorderBox { .. }
+                | DisplayCommand::RangeControl { .. }
+                | DisplayCommand::BeginTextareaText { .. }
+                | DisplayCommand::EndTextareaText(_) => {}
                 Primitive::FillRect { rect, color } => {
                     if rect_is_visible(*rect, *logical_transforms.last().unwrap(), clips.bounds()) {
                         apply_clips(&mut target, &mut clips, *transforms.last().unwrap());

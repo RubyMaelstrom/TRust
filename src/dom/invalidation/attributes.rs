@@ -424,12 +424,14 @@ impl Dependencies {
             popover_open,
             target,
             hover: _,
+            slider_hover: _,
+            slider_track_origin: _,
             never: _,
             inert_pseudo_element: _,
             scope: _,
             root: _,
             host,
-            pseudo: _,
+            pseudo,
             part: _,
             part_follows: _,
             pseudos: _,
@@ -443,6 +445,11 @@ impl Dependencies {
         }
         for attr in attrs {
             self.add(&attr.name, false, tag, path, broad);
+        }
+        // CSS Forms 1 #slider-pseudos: changing an input's type can create
+        // or remove its slider parts even without a [type] selector.
+        if pseudo.is_some_and(PseudoEl::is_slider) {
+            self.add("type", false, &Some("input".into()), path, broad);
         }
         if *popover_open {
             self.add("popover", false, tag, path, broad);

@@ -7,7 +7,7 @@
 //! CSSWG local snapshot 81c27f686901 (2026-09-06).
 
 use super::flow::{Frag, FragKind, TopFrag};
-use super::overflow::{Overflow, viewport_overflow_source_for};
+use super::overflow::{Overflow, textarea_overflow, viewport_overflow_source_for};
 use super::style::Pos;
 use super::{Dom, NO_NODE, NodeId};
 use crate::core::CssPoint;
@@ -183,12 +183,17 @@ impl ScrollTree {
         let mut content = border;
         let is_box = matches!(fragment.kind, FragKind::Block | FragKind::TableCell(_));
         let viewport = fragment.paint.child_viewport;
+        let overflow = if is_box && dom.tag_name(fragment.node) == Some("textarea") {
+            textarea_overflow(dom, fragment.node)
+        } else {
+            fragment.paint.overflow
+        };
         if is_box
             && fragment.node != NO_NODE
             && (viewport
                 || (fragment.node != context.root
                     && Some(fragment.node) != context.viewport_source
-                    && fragment.paint.overflow != [Overflow::Visible; 2]))
+                    && overflow != [Overflow::Visible; 2]))
         {
             content = self.link(
                 border,
@@ -196,7 +201,7 @@ impl ScrollTree {
                 if viewport {
                     [true; 2]
                 } else {
-                    fragment.paint.overflow.map(Overflow::scrollable)
+                    overflow.map(Overflow::scrollable)
                 },
                 viewport,
                 transform,
@@ -207,11 +212,23 @@ impl ScrollTree {
                 .insert(fragment.node, NodeSpaces { border, content });
         }
         if let FragKind::Line(line) = &fragment.kind {
-            // Inline wrappers do not create scrollports of their own. Record
-            // their placement at their generated pieces, crossing slots and
-            // shadow roots through flat-tree ancestry, once per layout.
+            // Non-replaced inline wrappers have no scrollports of their own.
+            // Record their placement at their pieces, crossing slots and
+            // shadow roots through flat-tree ancestry. A replaced textarea
+            // can scroll the value drawn inside its own inline box.
             for piece in line.laid_pieces() {
                 let mut node = (piece.item.node != NO_NODE).then_some(piece.item.node);
+                if let Some(id) = node
+                    && piece.replaced_box.is_some()
+                    && !line.sideways
+                    && dom.tag_name(id) == Some("textarea")
+                    && !self.nodes.contains_key(&id)
+                {
+                    let axes = textarea_overflow(dom, id).map(Overflow::scrollable);
+                    let content = self.link(border, id, axes, false, transform);
+                    self.nodes.insert(id, NodeSpaces { border, content });
+                    node = dom.parent_flat(id);
+                }
                 while let Some(id) = node {
                     if self.nodes.contains_key(&id) {
                         break;

@@ -198,6 +198,17 @@ impl LayoutFragments {
         self.scroll_tree(dom).axes(node)
     }
 
+    pub(crate) fn textarea_scroll(&self, node: NodeId) -> crate::core::CssPoint {
+        control_content(&self.root, node)
+            .or_else(|| self.fixed.iter().find_map(|f| control_content(f, node)))
+            .or_else(|| {
+                self.top_layer
+                    .iter()
+                    .find_map(|f| control_content(&f.fragment, node))
+            })
+            .map_or(crate::core::CssPoint::default(), |(_, scroll)| scroll)
+    }
+
     #[allow(clippy::type_complexity)]
     pub(crate) fn measure_boxes(
         &self,

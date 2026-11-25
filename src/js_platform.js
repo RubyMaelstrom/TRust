@@ -2272,10 +2272,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (!element.isConnected) return;
         if (type === "blur") {
-            commitTextControl(element);
+            unfocusFormControl(element);
             focusEvent(element, "blur", null, false);
             focusEvent(element, "focusout", null, true);
         } else {
+            // Gaining system focus keeps this Document's focused area. An
+            // input task may already have adjusted its range before the
+            // native focus report arrives. Keep that edit's original value.
+            if (!userEditedRanges.has(element)) beginRangeFocus(element);
             focusEvent(element, "focus", null, false);
             focusEvent(element, "focusin", null, true);
         }
@@ -2429,12 +2433,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // fallback, not the future target.
         setFocusedArea(null);
         if (old && old.isConnected) {
-            commitTextControl(old);
+            unfocusFormControl(old);
             focusEvent(old, "blur", el, false);
             focusEvent(old, "focusout", el, true);
         }
         setFocusedArea(el);
-        if (isTextControl(el)) textEditBaselines.set(el, el.value);
+        if (isTextControl(el)) textEditBaselines.set(el, textControlValue(el));
+        beginRangeFocus(el);
         focusEvent(el, "focus", old, false);
         focusEvent(el, "focusin", old, true);
         if (!(options && options.preventScroll)) {
@@ -2444,7 +2449,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function blurElement(el) {
         if (!el || focusedArea !== el) return;
         setFocusedArea(null);
-        commitTextControl(el);
+        unfocusFormControl(el);
         focusEvent(el, "blur", null, false);
         focusEvent(el, "focusout", null, true);
     }
@@ -2467,7 +2472,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function blurChainElement(old) {
         if (!old || !old.isConnected || internalsOf(old).contentRealmWindow) return;
-        commitTextControl(old);
+        unfocusFormControl(old);
         focusEvent(old, "blur", null, false);
         focusEvent(old, "focusout", null, true);
     }
@@ -5981,12 +5986,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i = 0; i < controls.length; i++) {
             const control = controls[i];
             userEditedText.delete(control);
+            userEditedRanges.delete(control);
             valueLastChangedByUser.delete(control);
             // HTML #concept-form-reset-control: input, select and textarea
             // reset their user validity.
             setUserValidity(control, false);
             resetControl(control);
-            if (isTextControl(control)) textEditBaselines.set(control,control.value);
+            if (isTextControl(control)) textEditBaselines.set(control,textControlValue(control));
+            beginRangeFocus(control);
         }
         return true;
     }
@@ -6458,6 +6465,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             dispatch(t, ev, false);
             prevented = ev.defaultPrevented;
             if (released) return prevented;
+            if (rangeEditingKey(init.key) && !composing && !ctrl && !alt && !meta && isRangeControl(t)) {
+                if (!prevented) pointerInput.rangeKey = () =>
+                    focusedArea === t && editRangeControl(t, "key", init.key, false);
+                return true;
+            }
             if (t.localName === "input" && t.type === "number"
                 && (init.key === "ArrowUp" || init.key === "ArrowDown")) {
                 if (!prevented && !composing && !ctrl && !alt && !meta)
@@ -6585,7 +6597,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const pointerInput = pointerLockState.input || (pointerLockState.input = {
         active:false, buttons:0, document:null, capture:null, pending:null,
         position:null, modifiers:0, button:-1, suppress:false, downs:new Map(),
-        series:null, click:null
+        series:null, click:null, rangeTasks:[]
     });
     function nativeModifiers() {
         const bits = pointerInput.modifiers;
@@ -6855,7 +6867,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // select page text with it (Selection API §2 "User Interactions");
     // `bypassMenu` is the user's bypass of #maybe-show-context-menu.
     trust.pointerButton = function (id, pressed, x, y, screenX, screenY, button = 0, modifiers = 0, routed = false,
-        textId = null, textOffset = 0, selects = false, bypassMenu = false, hitTest = false) {
+        textId = null, textOffset = 0, selects = false, bypassMenu = false, hitTest = false,
+        rangeNode = null, rangeSerial = 0, rangeFraction = null) {
         if (currentPointerLock()) { pointerInput.modifiers = modifiers; return trust.lockedPointerButton(button, pressed); }
         x = +x || 0; y = +y || 0;
         screenX = screenX === undefined ? x : +screenX || 0;
@@ -6868,6 +6881,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             pointerInput.beforeButtons = pointerInput.buttons;
             pointerInput.buttons = pressed ? pointerInput.buttons | mask : pointerInput.buttons & ~mask;
             processPointerCapture();
+            if (pressed && button === 0) finishPointerRange(null, 0, null, true);
         }
         // UI Events #handle-native-mouse-down and #handle-native-mouse-up:
         // the target of a native button (`hitTest`) is the hit test at the
@@ -6883,17 +6897,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const rect = frameContentClientRect(childFrame);
             const canceled = trustOf(internalsOf(childFrame).contentRealmWindow).pointerButton(id, pressed,
                 x - rect.left, y - rect.top, screenX, screenY, button, modifiers, true,
-                textId, textOffset, selects, bypassMenu, hitTest);
+                textId, textOffset, selects, bypassMenu, hitTest, rangeNode, rangeSerial, rangeFraction);
             if (pressed && !canceled) trust.focusPage(id);
             if (!pressed && !pointerInput.buttons) trust.hover(hit,x,y,screenX,screenY,modifiers,false,false);
             return canceled;
         }
         const target = nonInertPointerTarget(id === null || id === undefined ? g.document.documentElement : wrap(id));
-        if (!target) return false;
+        if (!target) {
+            if (!pressed && button === 0) finishPointerRange(rangeNode, rangeSerial, null, true);
+            return false;
+        }
         pointerInput.document = target.ownerDocument;
         pointerInput.lastTarget = target;
         if (pressed) notifyPointerActivation();
-        if (button === 0 && mediaControlsPress(target, x, y, pressed)) return true;
+        if (button === 0 && mediaControlsPress(target, x, y, pressed)) {
+            if (!pressed) finishPointerRange(rangeNode, rangeSerial, null, true);
+            return true;
+        }
         const buttons = pointerInput.buttons;
         const previous = pointerInput.series;
         let down = pointerInput.downs.get(button);
@@ -6931,11 +6951,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A routed child press is focused by the top-level call, which moves
         // the focus chain into this navigable first (HTML focus update steps).
         if (pressed && !canceled && !routed) trust.focusPage(id);
+        // Pointer Events' default actions for the native range control run
+        // only for the real, uncanceled press and its accepted gesture.
+        if (button === 0) {
+            const rangeCanceled = canceled || pointer.defaultPrevented;
+            if (pressed && !rangeCanceled && rangeNode != null)
+                pointerInput.rangeGesture = startRangeGesture(target, rangeNode, rangeSerial, rangeFraction);
+            else if (!pressed) finishPointerRange(rangeNode, rangeSerial, rangeFraction, rangeCanceled);
+        }
         // Selection API §2 and UI Events #event-type-mousedown: an uncanceled
         // primary press starts the user's selection gesture as its default
         // action; the release ends it at the pointer.
         if (selects && button === 0) {
-            if (pressed && !canceled) userSelectionPress(target, textId, textOffset, down ? down.detail : 1, modifiers);
+            if (pressed && !canceled && !pointerInput.rangeGesture)
+                userSelectionPress(target, textId, textOffset, down ? down.detail : 1, modifiers);
             else if (!pressed) userSelectionRelease(textId, textOffset);
         }
         if (!pressed) {
@@ -7002,11 +7031,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (name === "move") pinit.coalescedEvents = [createTrustedEvent(PointerEvent, "pointermove", {
             ...pinit, bubbles:false, cancelable:false, composed:false
         })];
-        dispatch(target, createTrustedEvent(PointerEvent, "pointer" + name, pinit), false);
+        const pointer = createTrustedEvent(PointerEvent, "pointer" + name, pinit);
+        dispatch(target, pointer, false);
         const mouseAllowed = name !== "move" || !(pointerLockState.target ? suppressCompatibilityMouse : pointerInput.suppress);
-        if (legacyMouseDispatcher) legacyMouseDispatcher(name, target, related, init, mouseAllowed);
-        else if (mouseAllowed)
-            dispatch(target, createTrustedEvent(MouseEvent, "mouse" + name, init), false);
+        let canceled = false;
+        if (legacyMouseDispatcher) canceled = legacyMouseDispatcher(name, target, related, init, mouseAllowed);
+        else if (mouseAllowed) {
+            const mouse = createTrustedEvent(MouseEvent, "mouse" + name, init);
+            dispatch(target, mouse, false);
+            canceled = mouse.defaultPrevented;
+        }
+        return pointer.defaultPrevented || !!canceled;
     }
     // Input-only adapter for the separate native-touch module. Its bootstrap
     // captures this object after the complete Window platform is initialized.
@@ -7048,7 +7083,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         focus(target) { trust.focusPage(elementIdentity(target)); },
         activate:notifyPointerActivation,
         lightDismiss:runLightDismissActivities,
-        commonTarget:pointerClickTarget,
+        commonTarget:pointerClickTarget, rangeStart:startRangeGesture,
         click(target,init) { pointerInput.click={target,owner:trust,init}; },
         installLegacy(handler) { legacyMouseDispatcher=handler; },
     };
@@ -7056,12 +7091,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // viewport-relative client coordinates. Keep the frontend's screen space unchanged across
     // nested browsing contexts; only the client pair crosses content-box origins.
     trust.hover = function (id, x, y, screenX, screenY, modifiers = 0, routed = false, motion = true,
-        textId = null, textOffset = 0) {
+        textId = null, textOffset = 0, rangeNode = null, rangeSerial = 0, rangeFraction = null,
+        sliderPart = undefined) {
         if (currentPointerLock()) return true;
         // Selection API §2: motion with the primary button held extends the
         // user's selection gesture, in the Realm whose Document it selects.
         const gesture = pointerInput.selectionGesture;
-        if (!routed && gesture && (pointerInput.buttons & 1)) gesture.owner.selectionGestureMove(textId, textOffset);
+        if (!routed && motion && gesture && (pointerInput.buttons & 1)) gesture.owner.selectionGestureMove(textId, textOffset);
+        const sliderOwner = id;
+        function partFor(target) {
+            return sliderPart === undefined || target === sliderOwner ? sliderPart : 0;
+        }
         // A stale id (the node was detached since the snapshot the app hit-test
         // ran against) wraps to null — degrade to hover-clear, never an error.
         x = +x || 0; y = +y || 0;
@@ -7082,7 +7122,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const child = internalsOf(frame).contentRealmWindow;
             if (!child) return;
             const rect = frameContentClientRect(frame);
-            trustOf(child).hover(target, x - rect.left, y - rect.top, screenX, screenY, modifiers, true, motion);
+            return trustOf(child).hover(target, x - rect.left, y - rect.top, screenX, screenY, modifiers,
+                true, motion, null, 0, null, 0, null, partFor(target));
         }
         if (hoveredChildFrame && hoveredChildFrame !== childFrame) childHover(hoveredChildFrame, null);
         hoveredChildFrame = childFrame;
@@ -7112,16 +7153,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // navigable the hit target is in the child's Document, so the motion
         // belongs there; this Document saw only the boundary transition.
         const previous = previousPointerMotion;
-        if (t && motion && !childFrame) fireHoverPair("move", t, null, true, x, y, screenX, screenY,
+        let canceled = t && motion && !childFrame && fireHoverPair("move", t, null, true, x, y, screenX, screenY,
             previous ? screenX - previous.screenX : 0, previous ? screenY - previous.screenY : 0);
         lastPointerPosition = previousPointerMotion = t ? {clientX:x, clientY:y, screenX, screenY,
             pageX:x+windowAttributes.scrollX, pageY:y+windowAttributes.scrollY} : null;
-        // The CSS half: the cascade's :hover chain follows the same committed
-        // target (Phase B syscall; guarded so the JS half stands alone).
-        if (typeof __dom_set_hover === "function") __dom_set_hover(t ? nodeIds.get(t) : -1);
-        if (childFrame) childHover(childFrame, id);
+        // The innermost Realm commits the hit once. Its flat-tree hover
+        // chain already reaches each embedding frame in the shared arena.
+        if (childFrame) canceled = childHover(childFrame, id);
+        else if (typeof __dom_set_hover === "function") {
+            const target = t ? nodeIds.get(t) : -1;
+            __dom_set_hover(target, partFor(target));
+        }
         if (t && motion) mediaControlsHover(t);
-        return true;
+        const rangeGesture = pointerInput.rangeGesture;
+        if (!routed && (pointerInput.buttons & 1) && rangeGesture
+            && rangeGesture.node === rangeNode && rangeGesture.serial === rangeSerial)
+            rangeGesture.update(rangeFraction, canceled);
+        return routed ? !!canceled : true;
     };
     // The nodes holding any hover-type listener — the serializer marks them
     // (data-trust-hover) so the app can resolve a hover target back to this
@@ -7789,10 +7837,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return el && (el.localName === "textarea" || el.localName === "input"
             && ["text","search","url","tel","email","password"].includes(el.type));
     }
+    // HTML #dom-textarea-value and #textFieldSelection refer to the control's
+    // internal value. The textarea's children retain its default, and an
+    // authored property can shadow the IDL attribute without changing either.
+    function textControlValue(el) {
+        const op = htmlElementName(el) === "textarea" ? "raw-get" : "get";
+        return __dom_input(elementIdentity(el), op, null);
+    }
     function commitTextControl(el) {
         if (!isTextControl(el) || !userEditedText.has(el)) return;
         userEditedText.delete(el);
-        const previous = textEditBaselines.get(el), value = el.value;
+        const previous = textEditBaselines.get(el), value = textControlValue(el);
         textEditBaselines.set(el,value);
         // HTML #common-input-element-events and #unfocus-causes-change-event:
         // text input changes are committed on Enter or before blur, not once
@@ -8123,9 +8178,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (tag !== "input" && tag !== "textarea") return "null";
         const selection = controlSelection(el, false);
         if (!selection || !__dom_is_connected(id)) return "null";
-        // Presentation reads canonical host state without invoking an authored
-        // value accessor outside the key task's microtask checkpoint.
-        const text = tag === "textarea" ? __dom_text(id).replace(/\r\n?/g,"\n") : __dom_input(id,"get",null);
+        const text = textControlValue(el);
         return JSON.stringify({node:id,text,selection:{start:selection[0],end:selection[1],direction:selection[2]}});
     };
     trust.formInsertText = function (id, text) {
@@ -8133,8 +8186,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (frame) return trustOf(internalsOf(frame).contentRealmWindow).formInsertText(id,text);
         const el = wrap(id), selection = el && controlSelection(el, false);
         if (!selection || !__dom_is_connected(id)) return null;
-        const value = el.localName === "textarea"
-            ? el.value : __dom_input(id, "get", null);
+        const value = textControlValue(el);
         text = String(text);
         const next = value.slice(0, selection[0]) + text + value.slice(selection[1]);
         const caret = selection[0] + text.length;
@@ -8194,9 +8246,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (changed !== null && start != null) setEditableSelection(editableModel(el),start,end,direction);
             return changed;
         }
-        if (editable || textControl) {
-            if (textControl && (isActuallyDisabled(el) || el.hasAttribute("readonly"))) return null;
-            const previous = editable ? el.textContent : el.value;
+        if (textControl) {
+            if (isActuallyDisabled(el) || el.hasAttribute("readonly")) return null;
+            const previous = textControlValue(el);
             if (previous === value) {
                 if (start != null && controlSelection(el,false) !== null) setControlSelection(el,start,end,direction);
                 return false;
@@ -8216,20 +8268,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const before = createTrustedEvent(InputEvent,"beforeinput",{...init,cancelable:!composing});
             dispatch(el,before,false);
             if (before.defaultPrevented) return null;
-            if (textControl) {
-                if (!textEditBaselines.has(el)) textEditBaselines.set(el,previous);
-                userEditedText.add(el);
-            }
+            if (!textEditBaselines.has(el)) textEditBaselines.set(el,previous);
+            userEditedText.add(el);
             // HTML #the-textarea-element: a user edit changes the raw value
             // and sets the dirty value flag; the children stay the default.
-            if (editable) el.textContent = value;
-            else if (el.localName === "textarea") __dom_input(elementIdentity(el), "raw-set", value);
+            if (el.localName === "textarea") __dom_input(elementIdentity(el), "raw-set", value);
             else __dom_input(elementIdentity(el),"user",value);
-            if (textControl) {
-                valueLastChangedByUser.add(el);
-                noteUserEdits(true);
-            }
-            if (textControl && controlSelection(el,false) !== null)
+            valueLastChangedByUser.add(el);
+            noteUserEdits(true);
+            if (controlSelection(el,false) !== null)
                 setControlSelection(el,start == null ? value.length : start,end == null ? value.length : end,direction || 0,false);
             dispatch(el,createTrustedEvent(InputEvent,"input",init),false);
             return true;
@@ -8294,6 +8341,95 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             dispatch(el, createTrustedEvent(Event, "change", {bubbles:true}), false);
         }
         return !!changed;
+    };
+    // HTML #range-state-(type=range) and #common-input-element-events. Native
+    // edits use the control's live value and attributes, bypassing any authored
+    // own IDL properties. Pointer gestures commit at release. Keyboard edits
+    // fire input for each change and use the focus update steps to commit.
+    const rangeFocusValues = new WeakMap(), userEditedRanges = new WeakSet();
+    function isRangeControl(el) {
+        return !!el && htmlElementName(el) === "input"
+            && __dom_input(elementIdentity(el), "type", null) === "range";
+    }
+    function beginRangeFocus(el) {
+        if (isRangeControl(el)) rangeFocusValues.set(el, __dom_input(elementIdentity(el), "get", null));
+    }
+    function sendRangeChange(el) {
+        userEditedRanges.delete(el);
+        beginRangeFocus(el);
+        setUserValidity(el, true);
+        dispatch(el, createTrustedEvent(Event, "change", {bubbles:true}), false);
+    }
+    function unfocusFormControl(el) {
+        commitTextControl(el);
+        if (!userEditedRanges.delete(el) || !isRangeControl(el)) return;
+        if (rangeFocusValues.get(el) !== __dom_input(elementIdentity(el), "get", null)) sendRangeChange(el);
+    }
+    function rangeEditingKey(key) {
+        return key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown"
+            || key === "PageUp" || key === "PageDown" || key === "Home" || key === "End";
+    }
+    function editRangeControl(el, method, data, commit) {
+        const id = elementIdentity(el);
+        if (!isRangeControl(el) || !__dom_is_connected(id) || __dom_inert(id)) return false;
+        if (!__dom_input(id, "range-" + method, data)) return false;
+        valueLastChangedByUser.add(el);
+        noteUserEdits(true);
+        if (method === "key") userEditedRanges.add(el);
+        else userEditedRanges.delete(el);
+        // The actor runs these user interaction element tasks with a microtask
+        // checkpoint between them, before another native sample can replace
+        // the value the input listener is about to observe.
+        pointerInput.rangeTasks.push(() => {
+            dispatch(el, createTrustedEvent(Event, "input", {bubbles:true, composed:true}), false);
+            if (commit) sendRangeChange(el);
+        });
+        return true;
+    }
+    trust.rangeKeyDefault = function() {
+        const action = pointerInput.rangeKey;
+        pointerInput.rangeKey = null;
+        return !!action && action();
+    };
+    trust.runRangeEventTask = function() {
+        const task = pointerInput.rangeTasks.shift();
+        if (!task) return false;
+        task();
+        return true;
+    };
+    function startRangeGesture(el, node, serial, fraction) {
+        if (elementIdentity(el) !== node || !isRangeControl(el)
+            || !__dom_is_connected(node) || __dom_inert(node) || !__dom_input(node, "mutable", null)) return null;
+        let lastFraction = null, changed = false;
+        const update = (value, canceled) => {
+            if (value == null || value === lastFraction) return;
+            lastFraction = value;
+            if (!canceled && editRangeControl(el, "fraction", value, false)) changed = true;
+        };
+        update(fraction, false);
+        return {node, serial, update, finish(value, canceled) {
+            update(value, canceled);
+            if (changed && isRangeControl(el) && __dom_is_connected(node)) {
+                // Clear uncommitted keyboard state now. A microtask may blur
+                // the control before the queued change notification runs.
+                userEditedRanges.delete(el);
+                pointerInput.rangeTasks.push(() => sendRangeChange(el));
+            }
+        }};
+    }
+    function finishPointerRange(node, serial, fraction, canceled) {
+        const gesture = pointerInput.rangeGesture;
+        if (!gesture || node != null && (gesture.node !== node || gesture.serial !== serial)) return;
+        pointerInput.rangeGesture = null;
+        gesture.finish(fraction, canceled);
+    }
+    trust.rangeEdit = function(id, method, data) {
+        if (method === "cancel") { finishPointerRange(id, data, null, true); return; }
+        const frame = nativeInputChildFrame(id);
+        if (frame) return trustOf(internalsOf(frame).contentRealmWindow).rangeEdit(id, method, data);
+        const el = wrap(id);
+        if (!el) return;
+        editRangeControl(el, method, data, true);
     };
     // A frontend's submission of a form (implicit submission, or a submit
     // button it activated itself): HTML's form submission algorithm from the
@@ -17956,7 +18092,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return text;
         }
         set defaultValue(v) { requireHTMLInterface(this,["textarea"]); this.textContent = domString(v); }
-        get textLength() { requireHTMLInterface(this,["textarea"]); return this.value.length; }
+        get textLength() { requireHTMLInterface(this,["textarea"]); return textControlValue(this).length; }
         // HTML #dom-textarea-value: the API value; the setter sets the raw
         // value and the dirty value flag ([LegacyNullToEmptyString]) and, when
         // the API value changed, moves the cursor to the end.
@@ -17964,12 +18100,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set value(v) {
             requireHTMLInterface(this,["textarea"]);
             const id = elementIdentity(this);
-            const previous = this.value;
             valueLastChangedByUser.delete(this);
-            __dom_input(id, "raw-set", v === null ? "" : domString(v));
-            const value = this.value;
-            if (previous !== value) {
-                __dom_input(id, "selection-set", [value.length,value.length,0]);
+            if (__dom_input(id, "raw-set", v === null ? "" : domString(v))) {
+                const length = textControlValue(this).length;
+                __dom_input(id, "selection-set", [length,length,0]);
                 queueControlSelectionChange(this);
             }
         }

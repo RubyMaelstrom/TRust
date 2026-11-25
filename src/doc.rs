@@ -221,6 +221,66 @@ impl SelectControl {
     pub fn selected_index(&self) -> Option<usize> {
         self.options.iter().position(|option| option.selected)
     }
+
+    fn selected_option(&self) -> Option<&SelectOption> {
+        self.options.iter().find(|option| option.selected)
+    }
+
+    /// HTML #dom-select-value: the first selected option's value, or empty.
+    pub(crate) fn value(&self) -> &str {
+        self.selected_option().map_or("", |option| &option.value)
+    }
+
+    pub(crate) fn selected_options(
+        &self,
+        value: &str,
+    ) -> impl Iterator<Item = (usize, &SelectOption)> {
+        // Older callers of the static single-select model edit its value
+        // directly. Treat a changed scalar as the HTML value setter.
+        let override_index =
+            (!self.multiple && value != self.value()).then(|| self.option_index_by_value(value));
+        self.options
+            .iter()
+            .enumerate()
+            .filter(move |(index, option)| {
+                override_index.map_or(option.selected, |chosen| chosen == Some(*index))
+            })
+    }
+
+    fn option_index_by_value(&self, value: &str) -> Option<usize> {
+        self.options.iter().position(|option| option.value == value)
+    }
+
+    /// A script-disabled page is re-parsed for layout. Restore selectedness
+    /// by option identity because several options can share one value.
+    pub(crate) fn restore_static_selection(&mut self, old: &Self, old_value: &str) {
+        if self.multiple != old.multiple
+            || self.size != old.size
+            || self.disabled != old.disabled
+            || self.options.len() != old.options.len()
+            || self.options.iter().zip(&old.options).any(|(new, old)| {
+                new.label != old.label
+                    || new.value != old.value
+                    || new.group != old.group
+                    || new.disabled != old.disabled
+                    || new.live_node != old.live_node
+            })
+        {
+            return;
+        }
+        if old_value != old.value() {
+            // The terminal menu edits the scalar value. HTML #dom-select-value
+            // selects the first matching option when setting that value.
+            let index = self.option_index_by_value(old_value);
+            for (i, option) in self.options.iter_mut().enumerate() {
+                option.selected = index == Some(i);
+            }
+        } else {
+            for (new, old) in self.options.iter_mut().zip(&old.options) {
+                new.selected = old.selected;
+            }
+        }
+    }
 }
 
 /// What a submission from one submitter does (HTML #form-submission-algorithm).
@@ -246,6 +306,8 @@ pub enum FieldKind {
     /// Numeric input; edited like a single-line text control and rendered
     /// with the user agent's spinbox affordance when graphical.
     Number,
+    /// Numeric input presented as a slider (HTML #range-state-(type=range)).
+    Range(RangeControl),
     /// Edited like Text but the value renders masked.
     Password,
     /// Submitted but never rendered.
@@ -266,6 +328,105 @@ pub enum FieldKind {
     /// A File Upload control (HTML #file-upload-state): activation shows the
     /// file picker. `label` summarizes the selected files.
     File(FileControl),
+}
+
+/// The current authored constraints of a range control. The `value` attribute
+/// supplies the step base when min is absent, independently of the live value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeControl {
+    min: Option<String>,
+    max: Option<String>,
+    step: Option<String>,
+    value_base: Option<String>,
+}
+
+/// A native slider action. Fractional drags may update repeatedly before the
+/// interaction commits. Keyboard stepping uses HTML's focus-update rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangeEdit {
+    SetFraction(f64),
+    SetValue(f64),
+    Step(i32),
+    SetEndpoint { high: bool },
+    CancelDrag { serial: u32 },
+}
+
+impl RangeEdit {
+    /// The primary-axis arrows track the orientation and direction of the
+    /// slider. The perpendicular arrows also perform a single step.
+    pub fn for_key(key: &str, vertical: bool, reversed: bool) -> Option<Self> {
+        let right = if !vertical && reversed { -1 } else { 1 };
+        let up = if vertical && !reversed { -1 } else { 1 };
+        Some(match key {
+            "ArrowLeft" => Self::Step(-right),
+            "ArrowRight" => Self::Step(right),
+            "ArrowUp" => Self::Step(up),
+            "ArrowDown" => Self::Step(-up),
+            "PageUp" => Self::Step(10),
+            "PageDown" => Self::Step(-10),
+            "Home" => Self::SetEndpoint { high: false },
+            "End" => Self::SetEndpoint { high: true },
+            _ => return None,
+        })
+    }
+}
+
+impl RangeControl {
+    pub(crate) fn new(
+        min: Option<&str>,
+        max: Option<&str>,
+        step: Option<&str>,
+        value_base: Option<&str>,
+    ) -> Self {
+        Self {
+            min: min.map(str::to_owned),
+            max: max.map(str::to_owned),
+            step: step.map(str::to_owned),
+            value_base: value_base.map(str::to_owned),
+        }
+    }
+
+    fn constraints(&self) -> crate::input::NumericInput {
+        crate::input::NumericInput::new(
+            crate::input::NumericType::Range,
+            self.min.as_deref(),
+            self.max.as_deref(),
+            self.step.as_deref(),
+            self.value_base.as_deref(),
+        )
+    }
+
+    pub fn min(&self) -> f64 {
+        self.constraints().min.unwrap()
+    }
+
+    pub fn max(&self) -> f64 {
+        self.constraints().max.unwrap()
+    }
+
+    pub fn fraction(&self, value: &str) -> f64 {
+        let constraints = self.constraints();
+        let min = constraints.min.unwrap();
+        let max = constraints.max.unwrap();
+        if max <= min {
+            return 0.0;
+        }
+        let value = constraints.kind.parse(value).unwrap_or(min).clamp(min, max);
+        let width = max - min;
+        if width.is_finite() {
+            (value - min) / width
+        } else {
+            (value * 0.5 - min * 0.5) / (max * 0.5 - min * 0.5)
+        }
+    }
+
+    pub(crate) fn sanitize(&self, value: &str) -> String {
+        self.constraints().sanitize(value)
+    }
+
+    pub fn edited_value(&self, current: &str, edit: RangeEdit) -> Option<String> {
+        self.constraints().edit_range(current, edit)
+    }
 }
 
 /// A File Upload control's picker hints and, for a page without a live script
@@ -392,6 +553,19 @@ impl Field {
             && !self.label.is_empty()
     }
 
+    fn select_label<'a>(&'a self, options: &'a [(String, String)]) -> &'a str {
+        if let Some(select) = &self.select {
+            return select
+                .selected_options(&self.value)
+                .next()
+                .map_or("", |(_, option)| &option.label);
+        }
+        options
+            .iter()
+            .find(|(_, value)| *value == self.value)
+            .map_or(self.value.as_str(), |(label, _)| label.as_str())
+    }
+
     /// Text painted by a graphical user agent inside the control.
     ///
     /// HTML leaves the exact native-control appearance to the user agent, but
@@ -401,7 +575,7 @@ impl Field {
     /// must not participate in CSS layout or graphical paint.
     pub fn visual_label(&self) -> String {
         match &self.kind {
-            FieldKind::Hidden => String::new(),
+            FieldKind::Hidden | FieldKind::Range(_) => String::new(),
             FieldKind::Submit | FieldKind::Button | FieldKind::Reset => {
                 if self.label.is_empty() {
                     match self.kind {
@@ -421,13 +595,7 @@ impl Field {
             FieldKind::File(_) => format!("{FILE_BUTTON_LABEL} {}", self.label),
             FieldKind::Checkbox => (if self.checked { "☑" } else { "☐" }).to_string(),
             FieldKind::Radio => (if self.checked { "◉" } else { "○" }).to_string(),
-            FieldKind::Select(options) => {
-                let shown = options
-                    .iter()
-                    .find(|(_, value)| *value == self.value)
-                    .map_or(self.value.as_str(), |(label, _)| label.as_str());
-                format!("{shown} ▾")
-            }
+            FieldKind::Select(options) => self.select_label(options).to_string(),
             FieldKind::Password if self.value.is_empty() => self.label.clone(),
             FieldKind::Password => "•".repeat(self.value.chars().count()),
             FieldKind::Text | FieldKind::Number | FieldKind::Textarea => {
@@ -480,13 +648,8 @@ impl Field {
                 };
                 format!("({}) {shown}", if self.checked { "*" } else { " " })
             }
-            FieldKind::Select(options) => {
-                let shown = options
-                    .iter()
-                    .find(|(_, value)| *value == self.value)
-                    .map_or(self.value.as_str(), |(label, _)| label.as_str());
-                format!("[{shown} ▾]")
-            }
+            FieldKind::Select(options) => format!("[{} ▾]", self.select_label(options)),
+            FieldKind::Range(_) => format!("[{}]", self.value),
             FieldKind::Password if self.value.is_empty() => format!("[{name}]"),
             FieldKind::Password => format!("[{}]", "•".repeat(self.value.chars().count())),
             FieldKind::Text | FieldKind::Number | FieldKind::Textarea => {
@@ -667,27 +830,15 @@ impl Form {
                         entries.push((field.name.as_str().into(), EntryValue::File(Some(file))));
                     }
                 }
-                // HTML #constructing-the-form-data-set: each selected option
-                // of a select's list of options that is not disabled. A
-                // single select's selection is its value.
+                // HTML #constructing-the-entry-list: each selected option
+                // of a select's list of options that is not disabled.
                 FieldKind::Select(_) if field.select.is_some() => {
                     let select = field.select.as_deref().expect("checked");
-                    if select.multiple {
-                        for option in &select.options {
-                            if option.selected && !option.disabled {
-                                entries.push((
-                                    field.name.as_str().into(),
-                                    EntryValue::Text(&option.value),
-                                ));
-                            }
-                        }
-                    } else if !select
-                        .options
-                        .iter()
-                        .find(|option| option.value == field.value)
-                        .is_some_and(|option| option.disabled)
+                    for (_, option) in select
+                        .selected_options(&field.value)
+                        .filter(|(_, option)| !option.disabled)
                     {
-                        entries.push((field.name.as_str().into(), EntryValue::Text(&field.value)));
+                        entries.push((field.name.as_str().into(), EntryValue::Text(&option.value)));
                     }
                 }
                 FieldKind::Checkbox | FieldKind::Radio => {

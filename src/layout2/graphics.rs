@@ -31,6 +31,7 @@ use super::style::{Outline, OutlineStyle, outline_of};
 use super::value::{Len, Vp};
 
 mod paint_cache;
+mod range;
 mod touch;
 pub(crate) use paint_cache::PaintCache;
 #[cfg(test)]
@@ -716,7 +717,8 @@ impl<'a> Builder<'a> {
                 chain.push((
                     id,
                     shape,
-                    container.is_some() && link.axes.iter().any(|axis| *axis),
+                    container.is_some_and(|container| container.textarea.is_none())
+                        && link.axes.iter().any(|axis| *axis),
                 ));
             }
         }
@@ -772,70 +774,130 @@ impl<'a> Builder<'a> {
     }
 
     fn collect_scroll_containers(&mut self, fragment: &Frag, fixed: bool) {
-        let nested_viewport = fragment.node != NO_NODE
-            && matches!(self.dom.tag_name(fragment.node), Some("iframe" | "frame"));
-        if fragment.node != NO_NODE
-            && self
-                .scroll_tree
-                .axes(fragment.node)
-                .iter()
-                .any(|axis| *axis)
-        {
+        let node = fragment.node;
+        if node != NO_NODE && self.scroll_tree.axes(node).into_iter().any(|axis| axis) {
+            let tag = self.dom.tag_name(node);
+            let nested_viewport = matches!(tag, Some("iframe" | "frame"));
             let viewport = if nested_viewport {
                 fragment.content_box()
             } else {
                 padding_box(fragment)
             };
-            let extent = self.scrolling.nodes.get(&fragment.node);
-            let content = CssSize::new(
-                extent
-                    .map_or(viewport.width, |r| r.width as f32)
-                    .max(viewport.width),
-                extent
-                    .map_or(viewport.height, |r| r.height as f32)
-                    .max(viewport.height),
-            );
-            self.scroll_indices
-                .entry(fragment.node)
-                .or_insert(self.scroll_containers.len());
-            self.scroll_containers.push(ScrollContainer {
-                node: fragment.node,
-                actor: if self.dom.render_live() {
-                    Some(fragment.node)
-                } else {
-                    self.dom
-                        .internal_marker(fragment.node, "data-trust-node")
-                        .and_then(|value| value.parse().ok())
-                },
-                viewport,
-                content,
-                reverse: super::overflow::scroll_reverse(self.dom, fragment.node),
-                offset: CssPoint::new(
-                    self.dom.scroll_metric(fragment.node, 1).unwrap_or(0.0) as f32,
-                    self.dom.scroll_metric(fragment.node, 0).unwrap_or(0.0) as f32,
-                ),
-                // An iframe is itself a nested viewport. HTML's default
-                // scrolling behavior supplies scroll mechanisms only on axes
-                // whose child document overflows that viewport; authored CSS
-                // scroll containers retain their explicit axis eligibility.
-                horizontal: fragment.paint.overflow[0].user_scrollable()
-                    || (nested_viewport && content.width > viewport.width),
-                vertical: fragment.paint.overflow[1].user_scrollable()
-                    || (nested_viewport && content.height > viewport.height),
-                ancestors: Vec::new(),
-                fixed,
-                contain_overscroll: ["overscroll-behavior-x", "overscroll-behavior-y"].map(
-                    |property| {
-                        self.dom
-                            .computed_value_resolved(fragment.node, property)
-                            .is_some_and(|v| matches!(v.trim(), "contain" | "none"))
-                    },
-                ),
-            });
+            if tag == Some("textarea") {
+                if let Some((_, piece)) = super::control_piece(fragment, node) {
+                    self.collect_textarea_scrollport(piece, viewport, fixed);
+                }
+            } else {
+                let extent = self.scrolling.nodes.get(&node);
+                let content = CssSize::new(
+                    extent
+                        .map_or(viewport.width, |r| r.width as f32)
+                        .max(viewport.width),
+                    extent
+                        .map_or(viewport.height, |r| r.height as f32)
+                        .max(viewport.height),
+                );
+                self.add_scroll_container(ScrollContainer {
+                    node,
+                    actor: self.scroll_actor(node),
+                    viewport,
+                    content,
+                    offset: CssPoint::new(
+                        self.dom.scroll_metric(node, 1).unwrap_or(0.0) as f32,
+                        self.dom.scroll_metric(node, 0).unwrap_or(0.0) as f32,
+                    ),
+                    // HTML's nested viewport supplies scroll mechanisms only
+                    // on axes whose child document overflows that viewport.
+                    horizontal: fragment.paint.overflow[0].user_scrollable()
+                        || (nested_viewport && content.width > viewport.width),
+                    vertical: fragment.paint.overflow[1].user_scrollable()
+                        || (nested_viewport && content.height > viewport.height),
+                    fixed,
+                    ..Default::default()
+                });
+            }
+        }
+        if let FragKind::Line(line) = &fragment.kind
+            && !line.sideways
+        {
+            for piece in &line.pieces {
+                if piece.replaced_box.is_some()
+                    && matches!(piece.item.kind, super::ItemKind::Form)
+                    && self.dom.tag_name(piece.item.node) == Some("textarea")
+                    && let Some(viewport) =
+                        super::overflow::inline_textarea_scrollport(fragment, piece)
+                {
+                    self.collect_textarea_scrollport(piece, viewport, fixed);
+                }
+            }
         }
         for child in &fragment.children {
             self.collect_scroll_containers(child, fixed);
         }
+    }
+
+    fn collect_textarea_scrollport(
+        &mut self,
+        piece: &super::inline::Piece,
+        viewport: CssRect,
+        fixed: bool,
+    ) {
+        let node = piece.item.node;
+        // A new offset requires a new window of laid lines from the actor.
+        let Some(actor) = self.scroll_actor(node) else {
+            return;
+        };
+        let [horizontal, vertical] = super::overflow::textarea_overflow(self.dom, node)
+            .map(super::overflow::Overflow::user_scrollable);
+        if self.scroll_indices.contains_key(&node) || !(horizontal || vertical) {
+            return;
+        }
+        self.add_scroll_container(ScrollContainer {
+            node,
+            actor: Some(actor),
+            viewport,
+            content: CssSize::new(viewport.width, viewport.height),
+            textarea: Some(crate::render::TextareaScrollContent {
+                value: piece.control_text.clone(),
+                padding: CssSize::new(
+                    (viewport.width - piece.paint_width).max(0.0),
+                    (viewport.height - piece.paint_height).max(0.0),
+                ),
+            }),
+            offset: piece
+                .control_text
+                .as_ref()
+                .map_or(CssPoint::default(), |text| text.scroll),
+            horizontal,
+            vertical,
+            fixed,
+            ..Default::default()
+        });
+    }
+
+    fn scroll_actor(&self, node: NodeId) -> Option<NodeId> {
+        if self.dom.render_live() {
+            Some(node)
+        } else {
+            self.dom
+                .internal_marker(node, "data-trust-node")
+                .and_then(|value| value.parse().ok())
+        }
+    }
+
+    fn add_scroll_container(&mut self, mut container: ScrollContainer) {
+        let node = container.node;
+        container.reverse = super::overflow::scroll_reverse(self.dom, node);
+        container.contain_overscroll =
+            ["overscroll-behavior-x", "overscroll-behavior-y"].map(|property| {
+                self.dom
+                    .computed_value_resolved(node, property)
+                    .is_some_and(|v| matches!(v.trim(), "contain" | "none"))
+            });
+        self.scroll_indices
+            .entry(node)
+            .or_insert(self.scroll_containers.len());
+        self.scroll_containers.push(container);
     }
 
     fn collect_patch_boundaries(&mut self, fragment: &Frag) {
@@ -2037,6 +2099,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             builder.commands.push(DisplayCommand::PopClip);
         }
         paint_number_spin_buttons(fragment, builder);
+        paint_select_indicator(fragment, builder);
         // CSS Pseudo 4 §4.1 generates a real box even for content:"". Its hit
         // target is the originating element, including when positioned outside
         // that element's principal box (the stretched-link card pattern).
@@ -2140,13 +2203,18 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             // the generating DOM node. Use that node for the scrollport chain
             // so inline text/replaced content inside a shadow tree receives
             // the same clip and scroll transform as element fragments.
-            let piece_scroll_depth = if fragment.paint.outside_marker {
-                builder.push_scroll_ancestors(paint_node)
-            } else if anonymous_line {
-                builder.push_scroll_content_chain(paint_node)
-            } else {
-                0
-            };
+            let form_piece = matches!(piece.item.kind, super::ItemKind::Form);
+            let textarea = form_piece && builder.dom.tag_name(node) == Some("textarea");
+            let piece_scroll_depth =
+                if fragment.paint.outside_marker || (anonymous_line && textarea) {
+                    // The textarea lays out the visible part of its value at
+                    // its own scroll position. Its surface stays in place.
+                    builder.push_scroll_ancestors(paint_node)
+                } else if anonymous_line {
+                    builder.push_scroll_content_chain(paint_node)
+                } else {
+                    0
+                };
             // CSS Overflow 3 #scrolling: move a descendant's own overflow
             // clip with the descendant, through the stationary scrollport.
             // Scope the whole piece, including its hit region, after the
@@ -2162,7 +2230,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 touch::record(
                     builder,
                     style_node,
-                    piece.item.image.is_some() || matches!(piece.item.kind, super::ItemKind::Form),
+                    piece.item.image.is_some() || form_piece,
                 );
             }
             let writing_transform = line.sideways.then_some(Affine2d([
@@ -2178,7 +2246,6 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                     .commands
                     .push(DisplayCommand::PushTransform(transform));
             }
-            let form_piece = matches!(piece.item.kind, super::ItemKind::Form);
             if form_piece {
                 paint_cache::taint(paint_cache::Taint::Form);
             }
@@ -2223,6 +2290,21 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 .and_then(|rect| Some((checkable_control(builder.dom, style_node)?, rect)));
             if let Some((Some(widget), rect)) = checkable {
                 paint_checkable_widget(builder, node, style_node, widget, rect, clip);
+            }
+            if let Some(control) = piece.control_range {
+                range::paint(
+                    builder,
+                    node,
+                    CssRect::new(
+                        fragment.x + piece.x + piece.paint_x,
+                        fragment.y + piece.y + piece.paint_y,
+                        piece.paint_width,
+                        piece.paint_height,
+                    ),
+                    control,
+                    &piece.item.link,
+                    clip,
+                );
             }
             if piece_rect.is_some() {
                 // A control's label is clipped to its content paint rectangle,
@@ -2421,9 +2503,34 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 let label_layer = placeholder_paint
                     .as_ref()
                     .is_some_and(|p| !p.hidden && p.opacity < 1.0);
+                // CSS Transforms 1 #transform-rendering and CSS Overflow 3
+                // #scrolling: value, selection and caret share these scopes.
+                // Own one marquee scope around the whole slot, so replacing
+                // its paint can keep the transforms and hits intact.
+                let label_marquee = textarea
+                    .then(|| builder.marquee_scope(node, true))
+                    .flatten();
+                if let Some(scope) = label_marquee.clone() {
+                    builder.push_marquee_scope(scope);
+                }
+                let label_owner = if textarea { NO_NODE } else { node };
+                if textarea && let Some(clip) = clip {
+                    let scroll = piece
+                        .control_text
+                        .as_ref()
+                        .map_or(CssPoint::default(), |text| text.scroll);
+                    builder.commands.push(DisplayCommand::BeginTextareaText {
+                        node,
+                        origin: CssPoint::new(
+                            content_origin.x - scroll.x,
+                            content_origin.y - scroll.y,
+                        ),
+                        clip,
+                    });
+                }
                 if let Some(paint) = placeholder_paint.as_ref().filter(|_| label_layer) {
                     builder.push_marquee_content(
-                        node,
+                        label_owner,
                         DisplayCommand::PushLayer(CompositingLayer::new(
                             paint.opacity,
                             BlendMode::Normal,
@@ -2438,7 +2545,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 {
                     if let Some(clip) = clip {
                         builder.push_marquee_content(
-                            node,
+                            label_owner,
                             DisplayCommand::PushClip(PaintShape::Rect(clip)),
                         );
                     }
@@ -2446,7 +2553,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                     // the block that Blink lays the text in does.
                     for (origin, shaped) in &runs {
                         builder.push_marquee_content(
-                            node,
+                            label_owner,
                             DisplayCommand::FillRect {
                                 rect: CssRect::new(
                                     content_origin.x,
@@ -2459,7 +2566,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                         );
                     }
                     if clip.is_some() {
-                        builder.push_marquee_content(node, DisplayCommand::PopClip);
+                        builder.push_marquee_content(label_owner, DisplayCommand::PopClip);
                     }
                 }
                 for (origin, shaped) in runs {
@@ -2468,11 +2575,19 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                         (shaped.underline, shaped.strikethrough) = lines;
                     }
                     if label_hidden {
-                        push_label_hit_region(builder, piece, piece_rect, clip, origin, &shaped);
+                        push_label_hit_region(
+                            builder,
+                            label_owner,
+                            piece,
+                            piece_rect,
+                            clip,
+                            origin,
+                            &shaped,
+                        );
                         continue;
                     }
                     builder.push_marquee_content(
-                        node,
+                        label_owner,
                         DisplayCommand::GlyphRun {
                             origin,
                             shaped: shaped.clone(),
@@ -2502,12 +2617,12 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                         crate::text::append_glyph_path(&mut path, &shaped, origin);
                         if let Some(clip) = clip {
                             builder.push_marquee_content(
-                                node,
+                                label_owner,
                                 DisplayCommand::PushClip(PaintShape::Rect(clip)),
                             );
                         }
                         builder.push_marquee_content(
-                            node,
+                            label_owner,
                             DisplayCommand::Stroke {
                                 shape: PaintShape::Path(path),
                                 brush: PaintBrush::Solid(stroke_color),
@@ -2515,13 +2630,27 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                             },
                         );
                         if clip.is_some() {
-                            builder.push_marquee_content(node, DisplayCommand::PopClip);
+                            builder.push_marquee_content(label_owner, DisplayCommand::PopClip);
                         }
                     }
-                    push_label_hit_region(builder, piece, piece_rect, clip, origin, &shaped);
+                    push_label_hit_region(
+                        builder,
+                        label_owner,
+                        piece,
+                        piece_rect,
+                        clip,
+                        origin,
+                        &shaped,
+                    );
                 }
                 if label_layer {
-                    builder.push_marquee_content(node, DisplayCommand::PopLayer);
+                    builder.push_marquee_content(label_owner, DisplayCommand::PopLayer);
+                }
+                if textarea && clip.is_some() {
+                    builder.commands.push(DisplayCommand::EndTextareaText(node));
+                }
+                if label_marquee.is_some() {
+                    builder.pop_marquee_scope();
                 }
             } else if piece.item.graphical_image.is_some()
                 || piece.item.image.is_some()
@@ -2770,7 +2899,7 @@ fn intersect_css_rects(existing: Option<CssRect>, rect: CssRect) -> Option<CssRe
 /// border box just as they do to a normal fragment (CSS 2 Appendix E step
 /// 7.2.1, CSS UI 4 §7.2 / HTML Rendering §15.5). Reuse the canonical
 /// fragment decorators over a temporary geometry-only fragment; `native`
-/// adds a control's native surface and spin buttons.
+/// adds a control's native surface and indicators.
 fn paint_atomic_box(
     builder: &mut Builder<'_>,
     parent: &Frag,
@@ -2828,6 +2957,7 @@ fn paint_atomic_box(
     paint_borders(&control, radii, builder);
     if native {
         paint_number_spin_buttons(&control, builder);
+        paint_select_indicator(&control, builder);
     }
     if builder.dom.point_hit_testable(node) {
         builder.commands.push(DisplayCommand::HitRegion(HitRegion {
@@ -2857,26 +2987,40 @@ fn paint_atomic_box(
 /// intentionally emitted only by the terminal adapter.
 fn paint_native_control_surface(fragment: &Frag, radii: CornerRadii, builder: &mut Builder<'_>) {
     let node = fragment.node;
-    // WHATWG HTML Rendering §15.5.10 defines checkbox/radio inputs as one
-    // inline-block containing a *single* native control. Their atomic glyph
-    // is that complete appearance; painting the generic text-control surface
-    // behind it creates a second square/rectangle around the widget.
-    let is_checkable = builder.dom.tag_name(node) == Some("input")
-        && builder
-            .dom
-            .attr(node, "type")
-            .is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "checkbox" | "radio"));
-    let is_control = matches!(builder.dom.tag_name(node), Some("button" | "textarea"))
+    if builder.dom.tag_name(node) == Some("select")
         || (builder.dom.tag_name(node) == Some("input")
-            && !builder
+            && builder
                 .dom
                 .attr(node, "type")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")));
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("range")))
+    {
+        builder.commands.push(DisplayCommand::ControlBorderBox {
+            node,
+            rect: CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h),
+        });
+    }
+    // HTML Rendering gives checkboxes, radios and ranges their own widget
+    // parts inside the CSS box. Those parts paint the native appearance.
+    let has_internal_widget = builder.dom.tag_name(node) == Some("input")
+        && builder.dom.attr(node, "type").is_some_and(|kind| {
+            matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "checkbox" | "radio" | "range"
+            )
+        });
+    let is_control = matches!(
+        builder.dom.tag_name(node),
+        Some("button" | "select" | "textarea")
+    ) || (builder.dom.tag_name(node) == Some("input")
+        && !builder
+            .dom
+            .attr(node, "type")
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")));
     // CSS UI 4 #appearance-switching: only host-language widgets have a
     // native surface. Making an ordinary div editable does not turn its
     // CSS box into an input/textarea with a UA background and border.
     if !is_control
-        || is_checkable
+        || has_internal_widget
         || builder
             .dom
             .computed_value_resolved(node, "appearance")
@@ -3199,6 +3343,46 @@ fn paint_number_spin_buttons(fragment: &Frag, builder: &mut Builder<'_>) {
     }
 }
 
+/// HTML Rendering #the-select-element-2: the drop-down button belongs to the
+/// widget's box, independently of the selected option's label.
+fn paint_select_indicator(fragment: &Frag, builder: &mut Builder<'_>) {
+    use super::inline::{SELECT_INDICATOR_WIDTH, select_indicator_side};
+    use super::style::LEFT;
+
+    if fragment.paint.pseudo.is_some() {
+        return;
+    }
+    let Some(side) = select_indicator_side(builder.dom, fragment.node) else {
+        return;
+    };
+    let [top, right, bottom, left] = fragment.border;
+    let rail = (fragment.w - left - right).min(SELECT_INDICATOR_WIDTH);
+    let height = fragment.h - top - bottom;
+    if rail <= 0.0 || height <= 0.0 {
+        return;
+    }
+    paint_cache::taint(paint_cache::Taint::Form);
+    let x = if side == LEFT {
+        fragment.x + left + rail / 2.0
+    } else {
+        fragment.x + fragment.w - right - rail / 2.0
+    };
+    let y = fragment.y + top + height / 2.0;
+    let half_width = (rail * 0.35).min(4.0);
+    let half_height = (height * 0.25).min(2.0);
+    let mut style = StrokeStyle::solid((rail.min(height) * 0.25).min(1.5));
+    style.cap = LineCap::Round;
+    builder.commands.push(DisplayCommand::Stroke {
+        shape: PaintShape::Path(vec![
+            PathElement::MoveTo(CssPoint::new(x - half_width, y - half_height)),
+            PathElement::LineTo(CssPoint::new(x, y + half_height)),
+            PathElement::LineTo(CssPoint::new(x + half_width, y - half_height)),
+        ]),
+        brush: PaintBrush::Solid(text_color(builder.dom, fragment.node, false)),
+        style,
+    });
+}
+
 /// A system color of `scheme` (CSS Color 4 #css-system-colors).
 fn scheme_color(scheme: crate::dom::color_scheme::ColorScheme, name: &str) -> PaintColor {
     crate::dom::color_scheme::system_color(name, scheme)
@@ -3239,7 +3423,7 @@ fn paint_outline_box(
     border_box: CssRect,
     outline: Outline,
 ) {
-    if !outline.paints() || matches!(outline.style, OutlineStyle::Auto) {
+    if !outline.paints() {
         return;
     }
     let width = outline.width;
@@ -3260,14 +3444,16 @@ fn paint_outline_box(
     );
     let color = source
         .value(builder.dom, "outline-color")
-        .and_then(|value| {
-            if value.trim().eq_ignore_ascii_case("currentcolor") {
-                Some(text_color_for_style(builder.dom, source))
+        .and_then(|value| resolve_color_for_style(builder.dom, source, &value))
+        .unwrap_or_else(|| {
+            // CSS UI 4 #outline-color: auto uses the accent for an automatic
+            // outline and currentColor for other outline styles.
+            if outline.style == OutlineStyle::Auto {
+                scheme_color(builder.dom.color_scheme(source.node()), "accentcolor")
             } else {
-                PaintColor::parse_css(&value)
+                text_color_for_style(builder.dom, source)
             }
-        })
-        .unwrap_or_else(|| text_color_for_style(builder.dom, source));
+        });
     // CSS UI 4 #outline-style: the border styles keep their meaning. Like
     // the box's border, the outline is a band around its edge, here of one
     // width, style and color on every side.
@@ -6190,6 +6376,7 @@ pub(crate) fn control_text_paint(dom: &Dom, node: NodeId) -> (PaintColor, PaintC
 /// The hit region of one painted run of an inline piece's text.
 fn push_label_hit_region(
     builder: &mut Builder<'_>,
+    marquee_owner: NodeId,
     piece: &super::inline::Piece,
     piece_rect: Option<CssRect>,
     clip: Option<CssRect>,
@@ -6209,7 +6396,7 @@ fn push_label_hit_region(
     if !clipped_away && (style_node == NO_NODE || builder.dom.point_hit_testable(style_node)) {
         builder.note_media_hit(node);
         builder.push_marquee_content(
-            node,
+            marquee_owner,
             DisplayCommand::HitRegion(HitRegion {
                 rect,
                 node,
@@ -8787,8 +8974,7 @@ mod tests {
         }
     }
 
-    /// Like `render_pixels`, with the document's form controls extracted.
-    fn render_form_pixels(html: &str) -> impl Fn(usize, usize) -> [u8; 3] {
+    fn render_form_fixture(html: &str) -> (Dom, crate::layout2::GraphicalLayout) {
         let dom = Dom::parse_document(html);
         let base = Url::parse("https://example.test/").unwrap();
         let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
@@ -8800,6 +8986,12 @@ mod tests {
             &controls,
             &Default::default(),
         );
+        (dom, layout)
+    }
+
+    /// Like `render_pixels`, with the document's form controls extracted.
+    fn render_form_pixels(html: &str) -> impl Fn(usize, usize) -> [u8; 3] {
+        let (_, layout) = render_form_fixture(html);
         let pixels = crate::render::headless::render_paint(&layout.paint, CssSize::new(800., 600.))
             .unwrap()
             .pixels;
@@ -8828,6 +9020,90 @@ mod tests {
             runs.push((start, usize::MAX));
         }
         runs
+    }
+
+    #[test]
+    fn automatic_outline_paints_a_rounded_band_at_the_ua_width() {
+        // CSS UI 4 #outline-style: outline-width is ignored for an automatic
+        // outline. #outline-props still makes the outline follow border-radius.
+        let pixel = render_form_pixels(
+            r#"<!doctype html><body style="margin:0;padding:24px;background:white">
+               <select style="display:block;width:100px;height:36px;margin:0;
+                              appearance:none;border:0;border-radius:8px;
+                              outline:auto;outline-color:#ff5500;outline-width:0">
+                 <option>Choice</option>
+               </select></body>"#,
+        );
+        assert_eq!(pixel(74, 23), [255, 85, 0]);
+        assert_eq!(pixel(74, 21), [255, 255, 255]);
+        assert_eq!(pixel(24, 23), [255, 255, 255]);
+    }
+
+    #[test]
+    fn a_focused_select_paints_the_authored_rounded_border_and_shadow() {
+        // Selectors 4 #the-focus-pseudo and CSS Backgrounds 3 #shadow-shape:
+        // a rounded select's author focus ring and glow follow its border box.
+        // HTML's UA focus-visible outline is suppressed by outline:none.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+               body { margin:0; padding:30px; background:#081018 }
+               select { appearance:none; width:140px; height:38px;
+                        border:1px solid #374553; border-radius:9px;
+                        background:#0b1520; color:white; outline:none }
+               select:focus { border-color:#00f0ff;
+                              box-shadow:0 0 0 1px #00f0ff, 0 0 18px rgba(0,240,255,.25) }
+               </style><select id=target><option>Banana</option></select>"#,
+        );
+        let target = dom.get_by_id("target").unwrap();
+        let base = Url::parse("https://example.test/").unwrap();
+        let viewport = crate::layout2::Viewport::new(240., 140.);
+        let paint = |dom: &Dom| {
+            let (forms, controls) = crate::http::extract_forms_arena(dom, &base, None);
+            crate::layout2::lay_out_graphical(
+                dom,
+                &base,
+                viewport,
+                &forms,
+                &controls,
+                &Default::default(),
+            )
+        };
+        let idle = paint(&dom);
+        dom.set_focused_area(dom.document(), Some(target));
+        let focused = paint(&dom);
+        let bounds = focused.boxes.get(&target).expect("select border box");
+        assert_eq!(idle.boxes.get(&target), Some(bounds));
+        assert_eq!(
+            focused
+                .paint
+                .primitives
+                .iter()
+                .filter(|command| matches!(
+                    command,
+                    DisplayCommand::Shadow {
+                        shape: PaintShape::RoundedRect { .. },
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        let raster = |layout: &crate::layout2::GraphicalLayout| {
+            crate::render::headless::render_paint(&layout.paint, CssSize::new(240., 140.))
+                .unwrap()
+                .pixels
+        };
+        let (idle, focused) = (raster(&idle), raster(&focused));
+        let x = bounds.left.round() as usize;
+        let y = bounds.top.round() as usize;
+        let middle = x + bounds.width.round() as usize / 2;
+        let green = |pixels: &[u8], x, y| pixels[(y * 240 + x) * 4 + 1];
+        assert!(green(&focused, middle, y) > 220, "cyan border");
+        assert!(green(&focused, x, y) < 110, "rounded corner");
+        assert!(
+            green(&focused, middle, y - 5) > green(&idle, middle, y - 5) + 8,
+            "blurred focus glow outside the border box"
+        );
     }
 
     #[test]
@@ -10144,6 +10420,108 @@ mod tests {
             })
             .expect("background image");
         assert_eq!((rect.x, rect.y), (170.0, 70.0), "{rect:?}");
+    }
+
+    #[test]
+    fn select_background_math_positions_both_gradient_tiles_against_the_padding_box() {
+        // CSS Backgrounds 3 #background-position: percentage is relative to
+        // the size of the positioning area minus the background image size.
+        // Subtract the border to get the 118×35px padding box.
+        let pixel = render_form_pixels(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                select {
+                    appearance:none; vertical-align:top; box-sizing:border-box;
+                    width:120px; height:37px; padding:0; border:1px solid #444;
+                    color:white; background:#030710; --indicator:cyan;
+                    background-image:linear-gradient(45deg, transparent 50%, var(--indicator) 50%),
+                        linear-gradient(135deg, var(--indicator) 50%, transparent 50%);
+                    background-position:calc(100% - 18px) center, calc(100% - 13px) center;
+                    background-size:5px 5px; background-repeat:no-repeat;
+                }
+            </style><select><option>Choice</option></select>"#,
+        );
+        let mut tiles = [false; 2];
+        for y in 0..37 {
+            for x in 0..120 {
+                let [r, g, b] = pixel(x, y);
+                if r < 32 && g > 96 && b > 96 {
+                    assert!((96..106).contains(&x) && (16..21).contains(&y), "{x}, {y}");
+                    tiles[usize::from(x >= 101)] = true;
+                }
+            }
+        }
+        assert_eq!(tiles, [true, true]);
+    }
+
+    #[test]
+    fn select_indicator_has_its_own_area_and_respects_appearance() {
+        for (css, attrs, tip) in [
+            ("display:inline-block", "", Some(110.0)),
+            (
+                "display:block;direction:rtl;appearance:menulist-button",
+                "",
+                Some(10.0),
+            ),
+            ("display:block;appearance:none", "", None),
+            ("-webkit-appearance:none", "", None),
+            ("-webkit-appearance:none;appearance:auto", "", Some(110.0)),
+            ("display:block", "size=3", None),
+        ] {
+            let (dom, layout) = render_form_fixture(&format!(
+                r#"<!doctype html><body style="margin:0"><select id=control {attrs}
+                style="vertical-align:top;box-sizing:border-box;width:120px;height:37px;
+                padding:0;border:1px solid black;color:red;{css}"><option selected>Choice</option></select>"#
+            ));
+            let node = dom.get_by_id("control").unwrap();
+            let mut indicators = layout.paint.primitives.iter().filter_map(|command| {
+                let DisplayCommand::Stroke {
+                    shape: PaintShape::Path(path),
+                    brush: PaintBrush::Solid(PaintColor::Rgba(255, 0, 0, 255)),
+                    ..
+                } = command
+                else {
+                    return None;
+                };
+                let [
+                    PathElement::MoveTo(left),
+                    PathElement::LineTo(tip),
+                    PathElement::LineTo(right),
+                ] = path.as_slice()
+                else {
+                    return None;
+                };
+                assert!(tip.y > left.y && tip.y > right.y);
+                Some(tip.x)
+            });
+            assert_eq!(indicators.next(), tip, "{css} {attrs}");
+            assert_eq!(indicators.next(), None, "{css} {attrs}");
+            let (label, clip) = layout
+                .paint
+                .primitives
+                .iter()
+                .find_map(|command| match command {
+                    DisplayCommand::GlyphRun {
+                        shaped,
+                        node: painted,
+                        clip: Some(clip),
+                        ..
+                    } if *painted == node => Some((&shaped.text, clip)),
+                    _ => None,
+                })
+                .expect("selected label");
+            assert_eq!(label, "Choice", "{css} {attrs}");
+            assert_eq!(
+                clip.x,
+                if tip == Some(10.0) { 19.0 } else { 1.0 },
+                "{css} {attrs}"
+            );
+            assert_eq!(
+                clip.width,
+                if tip.is_some() { 100.0 } else { 118.0 },
+                "{css} {attrs}"
+            );
+        }
     }
 
     #[test]

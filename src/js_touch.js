@@ -160,7 +160,8 @@
         legacy(down,state.downSample);
         if(!state.suppress) {
             const event=mouse(down.api,"mousedown",down.target,state.downSample);
-            if(!apply(canceled,event,[]))state.root.focus(down.target);
+            state.mouseCanceled=apply(canceled,event,[]);
+            if(!state.mouseCanceled)state.root.focus(down.target);
         }
         if(current)legacy(current,state.last);
     }
@@ -202,6 +203,7 @@
     const api = a.control.touchApi = {
         window:g, frame:a.frame, origin:a.origin, scroll:a.scroll, path:a.path, pointer:a.pointer, sample:a.sample, mouse:a.mouse,
         focus:a.focus, resolve:a.resolve, activate:a.activate, click:a.click, lightDismiss:a.lightDismiss,
+        rangeStart:a.rangeStart,
         pointers, connected:attached,
     };
     apply(weakSet,documents,[g.document,api]);
@@ -219,7 +221,8 @@
             const current=contextRecord(data.legacy,g.document);
             if(current)legacy(current.outer,init);
         }
-        if(name==="move"&&allowMove)mouse(api,"mousemove",target,init);
+        if(name==="move"&&allowMove)return apply(canceled,mouse(api,"mousemove",target,init),[]);
+        return false;
     });
 
     a.control.touchPrepare=function(text) {
@@ -260,7 +263,11 @@
             const event=pointer(hit.api,"pointerdown",hit.target,init);
             state.suppress=apply(canceled,event,[]);
             state.target=rememberedTarget(state);
-            if(input.mouse)startMouse(state,hit);
+            const range=input.range;
+            const rangeHit=range?.phase==="begin"&&a.elementId(hit.target)===range.node;
+            if(input.mouse||rangeHit)startMouse(state,hit);
+            if(rangeHit&&!state.suppress&&!state.mouseCanceled)
+                state.range=hit.api.rangeStart(hit.target,range.node,range.serial,range.fraction);
             return;
         }
         if(!state)return;
@@ -280,6 +287,7 @@
                 if(!state.suppress)mouse(owner,"mouseup",owner.window,init,true,true);
                 legacy(null,init,true);
             }
+            state.range?.finish(null,true);
             apply(mapDelete,pointers,[id]);
             return;
         }
@@ -289,7 +297,10 @@
         processCapture(state,prospective);
         const target=state.capture||resolve(input)||rememberedTarget(state);
         if(!target) {
-            if(phase==="up")apply(mapDelete,pointers,[id]);
+            if(phase==="up") {
+                state.range?.finish(null,true);
+                apply(mapDelete,pointers,[id]);
+            }
             return;
         }
         const init=sample(input,target.api,phase), captured=!!state.capture;
@@ -299,22 +310,26 @@
             target.api.activate();
             target.api.lightDismiss("pointerup",target.target,init.clientX,init.clientY);
         }
-        pointer(target.api,"pointer"+phase,target.target,init);
+        let blocked=apply(canceled,pointer(target.api,"pointer"+phase,target.target,init),[]);
         state.target=rememberedTarget(state);
+        const range=input.range;
+        const rangeSample=state.range&&range&&range.node===state.range.node&&range.serial===state.range.serial;
         if(phase==="move") {
             if(input.mouse)startMouse(state,target);
             if(state.mouse) {
                 legacy(target,init);
-                if(!state.suppress)mouse(target.api,"mousemove",target.target,init);
+                if(!state.suppress)blocked=apply(canceled,mouse(target.api,"mousemove",target.target,init),[])||blocked;
             }
+            if(rangeSample&&range.phase==="move")state.range.update(range.fraction,blocked);
             return;
         }
         state.pending=null;processCapture(state,init);
         if(input.tap)startMouse(state,target);
         if(state.mouse) {
             legacy(target,init);
-            if(!state.suppress)mouse(target.api,"mouseup",target.target,init);
+            if(!state.suppress)blocked=apply(canceled,mouse(target.api,"mouseup",target.target,init),[])||blocked;
         }
+        state.range?.finish(rangeSample&&range.phase==="end" ? range.fraction : null,blocked);
         if(input.tap&&state.primary) {
             const click=captured ? target.target : a.commonTarget(state.down.target,target.target);
             if(click)ownApi(click).click(click,{...init,detail:1,button:0,buttons:0,pressure:0,isPrimary:false});

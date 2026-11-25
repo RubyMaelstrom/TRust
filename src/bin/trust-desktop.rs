@@ -222,6 +222,8 @@ impl NativeFileDrag {
 
 #[path = "trust-desktop/context_menu.rs"]
 mod context_menu;
+#[path = "trust-desktop/range.rs"]
+mod range;
 #[path = "trust-desktop/single_instance.rs"]
 mod single_instance;
 #[path = "trust-desktop/tabs.rs"]
@@ -975,6 +977,20 @@ fn sync_editor_value(editor: &mut TextEditor, value: &str) {
     if !editor.is_composing() && editor.text() != value {
         editor.set_text(value);
     }
+}
+
+/// Move a textarea scroll axis only far enough to show the caret.
+fn textarea_reveal_scroll_axis(start: f32, length: f32, current: f32, viewport: f32) -> f32 {
+    if viewport <= 0.0 {
+        return current;
+    }
+    if start < current {
+        return start.max(0.0);
+    }
+    if start + length > current + viewport {
+        return (start + length - viewport).min(start).max(0.0);
+    }
+    current
 }
 
 fn remap_form_index(
@@ -1785,8 +1801,6 @@ struct SelectPopup {
     highlight: Option<usize>,
     /// The first row shown.
     scroll: usize,
-    /// The select's box in window CSS pixels.
-    anchor: CssRect,
     typeahead: String,
     typeahead_at: Option<Instant>,
     painted: Option<SelectPopupGeometry>,
@@ -1800,7 +1814,6 @@ impl SelectPopup {
         field: usize,
         node: Option<usize>,
         control: trust::doc::SelectControl,
-        anchor: CssRect,
     ) -> Self {
         let mut rows = Vec::new();
         let mut group: Option<&str> = None;
@@ -1825,7 +1838,6 @@ impl SelectPopup {
             rows,
             highlight,
             scroll: 0,
-            anchor,
             typeahead: String::new(),
             typeahead_at: None,
             painted: None,
@@ -2009,6 +2021,8 @@ struct DesktopWindow {
     modifiers: ModifiersState,
     screen_origin: (i32, i32),
     page_pointer_buttons: u16,
+    range_drag: Option<range::RangeDrag>,
+    range_drag_serial: u32,
     touches: touch::TouchState,
     command_history: trust::command::History,
     downloads_in_flight: usize,
@@ -2095,22 +2109,27 @@ fn page_wheel_delta(delta: MouseScrollDelta, scale: ScaleFactor) -> CssPoint {
 /// this matters for auto-height `overflow:auto` wrappers whose scroll range is
 /// zero even though their computed overflow makes them discoverable.
 fn scroll_container_delta(container: &ScrollContainer, delta: CssPoint) -> (CssPoint, CssPoint) {
-    let mut next = container.offset;
+    // The value or CSS dimensions can change between an optimistic native
+    // request and the actor's revised scrollport. Consume only this input
+    // delta, even when the previous request lies outside the new range.
+    let current = if container.textarea.is_some() {
+        container.clamp_offset(container.offset)
+    } else {
+        container.offset
+    };
+    let mut next = current;
     let mut residual = delta;
-    let target = container.clamp_offset(CssPoint::new(
-        container.offset.x + delta.x,
-        container.offset.y + delta.y,
-    ));
+    let target = container.clamp_offset(CssPoint::new(current.x + delta.x, current.y + delta.y));
     if container.horizontal {
         next.x = target.x;
-        residual.x = delta.x - (next.x - container.offset.x);
+        residual.x = delta.x - (next.x - current.x);
         if container.contain_overscroll[0] {
             residual.x = 0.;
         }
     }
     if container.vertical {
         next.y = target.y;
-        residual.y = delta.y - (next.y - container.offset.y);
+        residual.y = delta.y - (next.y - current.y);
         if container.contain_overscroll[1] {
             residual.y = 0.;
         }
@@ -2400,6 +2419,8 @@ impl DesktopWindow {
             modifiers: ModifiersState::empty(),
             screen_origin: (0, 0),
             page_pointer_buttons: 0,
+            range_drag: None,
+            range_drag_serial: 0,
             touches: Default::default(),
             command_history: trust::command::History::default(),
             downloads_in_flight: 0,
@@ -2911,6 +2932,7 @@ impl DesktopWindow {
         }
         if leaves_keyboard_target {
             self.cancel_touches();
+            self.cancel_range_drag();
             self.tab.keyboard_target = None;
             self.tab.pending_page_keys.clear();
             self.tab.queued_form_keys.clear();
@@ -3139,6 +3161,9 @@ impl DesktopWindow {
             match kind {
                 Some(FieldKind::Select(_)) => {
                     self.select_key_default(form, field, &pending.input);
+                }
+                Some(FieldKind::Range(_)) if pending.input.key == Key::Tab => {
+                    self.focus_next(pending.input.modifiers.shift);
                 }
                 Some(FieldKind::Number)
                     if matches!(pending.input.key, Key::ArrowUp | Key::ArrowDown) =>
@@ -4395,6 +4420,7 @@ impl DesktopWindow {
             if generation != self.tab.hover_document_generation {
                 self.tab.hover_document_generation = generation;
                 self.tab.hovered_actor = None;
+                self.tab.hovered_slider_part = None;
             }
             self.pointer_moved(None, self.pointer);
         }
@@ -4434,7 +4460,11 @@ impl DesktopWindow {
                 editor.set_quantize(
                     control.kind == FieldKind::Textarea && control.selection.is_none(),
                 );
-                editor.set_width(presentation.width);
+                if let Some(textarea) = &presentation.textarea {
+                    editor.set_line_breaks(presentation.width, textarea.breaks);
+                } else {
+                    editor.set_width(presentation.width);
+                }
                 if presentation.native_input.is_some() {
                     let password =
                         cache.document.forms[form].fields[field].kind == FieldKind::Password;
@@ -4448,28 +4478,59 @@ impl DesktopWindow {
                     return None;
                 }
                 let visual = Self::editor_visual(editor, false);
-                if control.kind == FieldKind::Textarea && control.selection.is_some() {
-                    // Textareas use native-control paint rather than DOM Text
-                    // spans. Preserve their existing pending-value path; the
-                    // scoped DOM-text proof below is for editing hosts.
-                    if control
-                        .live_node
-                        .is_some_and(|actor| self.tab.browser.form_value_pending(actor))
-                    {
-                        trust::render::paint_pending_editor_text(
-                            &mut scene.primitives,
-                            &visual.text,
-                            rect,
-                            presentation,
-                        );
-                    }
-                    trust::render::paint_rich_editor_overlay(
+                if let Some(textarea) = &presentation.textarea {
+                    // Key feedback and actor acknowledgements can both precede
+                    // the frame containing those edits. The textarea's painted
+                    // API value tells us which glyphs belong with this caret.
+                    let replace_text = presentation
+                        .pending_text
+                        .as_ref()
+                        .is_some_and(|painted| painted.text != visual.text);
+                    let painted_caret = trust::render::paint_textarea(
                         &mut scene.primitives,
+                        node,
                         &visual,
-                        rect,
                         presentation,
+                        replace_text,
                     );
-                    return None;
+                    let size = CssSize::new(presentation.width, textarea.content_height);
+                    let reveal = (editor.generation(), size.height);
+                    if let (Some(caret), Some(actor)) = (visual.caret, control.live_node)
+                        && self.tab.browser.page_is_live()
+                        && self.tab.textarea_reveal != Some(reveal)
+                        && !replace_text
+                    {
+                        self.tab.textarea_reveal = Some(reveal);
+                        let top = if textarea.scroll_axes[1] {
+                            textarea_reveal_scroll_axis(
+                                caret.y,
+                                caret.height,
+                                textarea.scroll.y,
+                                size.height,
+                            )
+                        } else {
+                            textarea.scroll.y
+                        };
+                        let left =
+                            if textarea.scroll_axes[0] && !textarea.breaks.wrap && !textarea.rtl {
+                                textarea_reveal_scroll_axis(
+                                    caret.x,
+                                    caret.width,
+                                    textarea.scroll.x,
+                                    size.width,
+                                )
+                            } else {
+                                textarea.scroll.x
+                            };
+                        if top != textarea.scroll.y || left != textarea.scroll.x {
+                            self.dispatch(UserAction::SetNestedScroll {
+                                actor: Some(actor),
+                                top,
+                                left,
+                            });
+                        }
+                    }
+                    return painted_caret;
                 }
                 if self.tab.text_selection.selects() {
                     // The page's highlight is already in the composed scene,
@@ -4553,11 +4614,9 @@ impl DesktopWindow {
                 PaintColor::Rgba(25, 31, 39, 255),
             );
         }
-        scene.primitives.push(DisplayCommand::Stroke {
-            shape: PaintShape::Rect(rect),
-            brush: PaintBrush::Solid(PaintColor::Accent),
-            style: StrokeStyle::solid(2.0),
-        });
+        // Focus decoration is part of the page's computed style. The
+        // frontend contributes only editing feedback, leaving both the
+        // UA focus-visible outline and author focus styles in page paint.
         None
     }
 
@@ -4633,6 +4692,12 @@ impl DesktopWindow {
     fn set_focus(&mut self, focus: FocusTarget) {
         if focus != self.tab.focus {
             self.scoped_ime_cursor = None;
+        }
+        if matches!(
+            focus,
+            FocusTarget::Command | FocusTarget::Find | FocusTarget::Download
+        ) {
+            self.cancel_range_drag();
         }
         // The drop-down box belongs to its focused select (closes on blur).
         if self.tab.select_popup.as_ref().is_some_and(|popup| {
@@ -5070,6 +5135,11 @@ impl DesktopWindow {
         ) {
             editor.set_style(&presentation.style);
             editor.set_quantize(control.kind == FieldKind::Textarea && control.selection.is_none());
+            if let Some(textarea) = &presentation.textarea {
+                editor.set_line_breaks(presentation.width, textarea.breaks);
+            } else {
+                editor.set_width(presentation.width);
+            }
         }
     }
 
@@ -5307,6 +5377,20 @@ impl DesktopWindow {
         }
         if self.tab.queued_form_keys.len() + self.tab.pending_page_keys.len() >= 4096 {
             self.stop_current_page();
+            return true;
+        }
+        if matches!(control.kind, FieldKind::Range(_)) {
+            // A slider has no text editor or frontend keyboard default. Let
+            // the actor target current focus and apply an uncanceled key
+            // against the live range, without waiting on a paint acknowledgement.
+            self.tab.pending_page_keys.push_back(PendingPageKey {
+                form: Some((form, field)),
+                input: input.clone(),
+                text: None,
+                actor_default: true,
+                previewed: false,
+            });
+            self.dispatch(UserAction::Key(input.clone()));
             return true;
         }
         self.sync_focused_form_style();
@@ -5678,17 +5762,24 @@ impl DesktopWindow {
         // Tab's default action focus transfer. HTML §6.6.5 explicitly allows
         // that transfer to enter UA controls after the document. TRust uses
         // that UA-control transfer as COMMAND. An active text editor retains
-        // the document's sequential-focus behavior; focused links and buttons
-        // still open COMMAND. COMMAND itself always yields to Tab.
+        // the document's sequential-focus behavior. Sliders also retain
+        // sequential focus and the live slider first receives cancelable
+        // keydown. COMMAND itself always yields to Tab.
         if pressed
             && !remote_focus
             && input.key == Key::Tab
             && !input.modifiers.control
             && !input.modifiers.meta
         {
+            let range = self.focused_range();
+            if range && self.dispatch_live_form_key(&input, None) {
+                return;
+            }
             if self.tab.focus == FocusTarget::Command {
                 self.close_command();
-            } else if tab_keeps_document_focus(self.tab.focus, self.tab.form_editor.is_some()) {
+            } else if range
+                || tab_keeps_document_focus(self.tab.focus, self.tab.form_editor.is_some())
+            {
                 self.focus_next(input.modifiers.shift);
             } else {
                 self.open_command(false);
@@ -5834,6 +5925,18 @@ impl DesktopWindow {
                     if self.select_key_default(form, field, &input) {
                         return;
                     }
+                }
+                (FocusTarget::Form { form, field }, _)
+                    if self.tab.page_layout.as_ref().is_some_and(|page| {
+                        page.document
+                            .forms
+                            .get(form)
+                            .and_then(|form| form.fields.get(field))
+                            .is_some_and(|control| matches!(control.kind, FieldKind::Range(_)))
+                    }) =>
+                {
+                    self.static_range_key(form, field, &input);
+                    return;
                 }
                 (FocusTarget::Form { form, field }, Key::ArrowUp | Key::ArrowDown)
                     if self
@@ -6222,18 +6325,27 @@ impl DesktopWindow {
                 .page_layout
                 .as_ref()
                 .and_then(|page| {
-                    page.document.controls.iter().find_map(|(node, indices)| {
-                        (*indices == (form, field))
-                            .then(|| page.layout.boxes.get(node))
-                            .flatten()
-                    })
+                    page.document
+                        .controls
+                        .iter()
+                        .find_map(|(node, indices)| (*indices == (form, field)).then_some(node))
+                        .and_then(|node| {
+                            let bounds = page.layout.boxes.get(node)?;
+                            let inset = page
+                                .document
+                                .rich_editors
+                                .get(node)
+                                .filter(|p| p.textarea.is_some())
+                                .map_or(CssPoint::default(), |p| p.painted_origin());
+                            Some((bounds, inset))
+                        })
                 })
-                .and_then(|bounds| {
+                .and_then(|(bounds, inset)| {
                     self.scene.as_ref().map(|scene| {
                         CssPoint::new(
-                            scene.content_viewport.x + bounds.left as f32
+                            scene.content_viewport.x + bounds.left as f32 + inset.x
                                 - self.tab.browser.interaction().scroll.x,
-                            scene.content_viewport.y + bounds.top as f32
+                            scene.content_viewport.y + bounds.top as f32 + inset.y
                                 - self.tab.browser.interaction().scroll.y,
                         )
                     })
@@ -7003,10 +7115,12 @@ impl DesktopWindow {
             .iter()
             .rev()
             .find(|container| {
-                if !self.tab.page_layout.as_ref().is_some_and(|page| {
-                    page.layout.boxes.contains_key(&node)
-                        && page.document.is_inclusive_ancestor(container.node, node)
-                }) {
+                if container.node == node
+                    || !self.tab.page_layout.as_ref().is_some_and(|page| {
+                        page.layout.boxes.contains_key(&node)
+                            && page.document.is_inclusive_ancestor(container.node, node)
+                    })
+                {
                     return false;
                 }
                 let x = rect.x - container.viewport.x + container.offset.x;
@@ -7112,6 +7226,7 @@ impl DesktopWindow {
             _ => None,
         };
         self.tab.form_scroll_x = 0.0;
+        self.tab.textarea_reveal = None;
         self.set_focus(FocusTarget::Form { form, field });
         self.sync_focused_form();
         self.scroll_control_into_view(form, field);
@@ -7134,6 +7249,7 @@ impl DesktopWindow {
                 | FieldKind::Number
                 | FieldKind::Password
                 | FieldKind::Textarea
+                | FieldKind::Range(_)
                 | FieldKind::Hidden
         ) {
             self.tab.form_editor = None;
@@ -7173,6 +7289,11 @@ impl DesktopWindow {
                 }
                 self.open_select_popup(form, field);
             }
+            FieldKind::Range(_) => {
+                if !control.disabled {
+                    self.focus_form(form, field);
+                }
+            }
             FieldKind::Submit => self.submit_form(form, Some(field)),
             FieldKind::Button => {
                 if let Some(actor) = control.live_node {
@@ -7200,30 +7321,14 @@ impl DesktopWindow {
         }
     }
 
-    /// A form control's box in window CSS pixels: its painted hit region
-    /// when there is one (transformed and nested-scrolled), else its layout
-    /// box under the viewport scroll.
-    fn form_control_rect(&self, form: usize, field: usize) -> Option<CssRect> {
-        let scene = self.scene.as_ref()?;
-        let cache = self.tab.page_layout.as_ref()?;
-        let (&node, _) = cache
+    fn select_anchor(&self, scene: &Scene, form: usize, field: usize) -> Option<CssRect> {
+        let page = self.tab.page_layout.as_ref()?;
+        let (&node, _) = page
             .document
             .controls
             .iter()
             .find(|(_, indices)| **indices == (form, field))?;
-        if let Some(hit) = scene.interactive_hits().into_iter().rev().find(|hit| {
-            hit.node == node
-                || matches!(hit.link, Some(Link::Form { form: f, field: g }) if f == form && g == field)
-        }) {
-            return Some(hit.rect);
-        }
-        let bounds = cache.layout.boxes.get(&node)?;
-        Some(CssRect::new(
-            scene.content_viewport.x + bounds.left as f32 - self.tab.browser.interaction().scroll.x,
-            scene.content_viewport.y + bounds.top as f32 - self.tab.browser.interaction().scroll.y,
-            bounds.width as f32,
-            bounds.height as f32,
-        ))
+        scene.control_border_rect(node)
     }
 
     /// Show a select's drop-down box below (or above) it. A disabled select
@@ -7242,11 +7347,16 @@ impl DesktopWindow {
         if control.disabled || control.options.is_empty() {
             return;
         }
-        let Some(anchor) = self.form_control_rect(form, field) else {
+        if self
+            .scene
+            .as_ref()
+            .and_then(|scene| self.select_anchor(scene, form, field))
+            .is_none()
+        {
             return;
-        };
+        }
         self.close_select_popup();
-        self.tab.select_popup = Some(SelectPopup::new(form, field, node, control, anchor));
+        self.tab.select_popup = Some(SelectPopup::new(form, field, node, control));
         self.cancel_touches();
         // HTML #selector-open: the select's picker is showing.
         if self.tab.browser.page_is_live()
@@ -7365,13 +7475,7 @@ impl DesktopWindow {
         if control.multiple || control.disabled {
             return true;
         }
-        let probe = SelectPopup::new(
-            form,
-            field,
-            node,
-            control.clone(),
-            CssRect::new(0., 0., 0., 0.),
-        );
+        let probe = SelectPopup::new(form, field, node, control.clone());
         let Some(option) = probe.step(steps) else {
             return true;
         };
@@ -7545,9 +7649,12 @@ impl DesktopWindow {
             self.close_select_popup();
             return;
         }
-        let anchor = self
-            .form_control_rect(popup.form, popup.field)
-            .unwrap_or(popup.anchor);
+        // Anchor this frame's picker to this frame's control, including any
+        // ancestor scroll or transform applied since the previous paint.
+        let Some(anchor) = self.select_anchor(scene, popup.form, popup.field) else {
+            self.close_select_popup();
+            return;
+        };
         let viewport = scene.content_viewport;
         let style = TextStyle {
             size: 14.0,
@@ -7562,7 +7669,6 @@ impl DesktopWindow {
         let Some(popup) = self.tab.select_popup.as_mut() else {
             return;
         };
-        popup.anchor = anchor;
         let rows = popup.rows.len();
         let fit = |space: f32| ((space - 2.0) / row_height).floor().max(0.0) as usize;
         let wanted = rows.clamp(1, SELECT_POPUP_MAX_ROWS);
@@ -7700,29 +7806,34 @@ impl DesktopWindow {
     }
 
     fn position_form_caret(&mut self, form: usize, field: usize) {
-        let origin = self.tab.page_layout.as_ref().and_then(|page| {
+        let point = self.tab.page_layout.as_ref().and_then(|page| {
             page.document.controls.iter().find_map(|(node, indices)| {
                 if *indices != (form, field) {
                     return None;
                 }
-                let bounds = page.layout.boxes.get(node)?;
                 let scene = self.scene.as_ref()?;
-                let inset = page
-                    .document
-                    .rich_editors
-                    .get(node)
-                    .map_or(CssPoint::new(6.0, 5.0), |p| p.origin);
+                let presentation = page.document.rich_editors.get(node);
+                if presentation.is_some_and(|p| p.textarea.is_some()) {
+                    return trust::render::textarea_editor_point(
+                        &scene.primitives,
+                        *node,
+                        self.pointer,
+                    );
+                }
+                let bounds = page.layout.boxes.get(node)?;
+                let inset = presentation.map_or(CssPoint::new(6.0, 5.0), |p| p.origin);
                 Some(CssPoint::new(
-                    scene.content_viewport.x + bounds.left as f32 + inset.x
-                        - self.tab.browser.interaction().scroll.x
-                        - self.tab.form_scroll_x,
-                    scene.content_viewport.y + bounds.top as f32 + inset.y
-                        - self.tab.browser.interaction().scroll.y,
+                    self.pointer.x
+                        - (scene.content_viewport.x + bounds.left as f32 + inset.x
+                            - self.tab.browser.interaction().scroll.x
+                            - self.tab.form_scroll_x),
+                    self.pointer.y
+                        - (scene.content_viewport.y + bounds.top as f32 + inset.y
+                            - self.tab.browser.interaction().scroll.y),
                 ))
             })
         });
-        if let Some(origin) = origin {
-            let point = self.pointer;
+        if let Some(point) = point {
             let password = self
                 .tab
                 .page_layout
@@ -7731,12 +7842,7 @@ impl DesktopWindow {
                 .and_then(|form| form.fields.get(field))
                 .is_some_and(|field| field.kind == FieldKind::Password);
             if let Some(editor) = &mut self.tab.form_editor {
-                editor.move_to_line_point(
-                    (point.x - origin.x).max(0.0),
-                    (point.y - origin.y).max(0.0),
-                    false,
-                    password,
-                );
+                editor.move_to_line_point(point.x.max(0.0), point.y.max(0.0), false, password);
             }
             self.finish_text_edit();
         }
@@ -7747,13 +7853,28 @@ impl DesktopWindow {
         let Some(page) = &self.tab.page_layout else {
             return;
         };
-        let Some(rect) = page.document.controls.iter().find_map(|(node, indices)| {
+        let Some((&node, rect)) = page.document.controls.iter().find_map(|(node, indices)| {
             (*indices == (form, field))
                 .then(|| page.layout.boxes.get(node))
                 .flatten()
+                .map(|rect| (node, rect))
         }) else {
             return;
         };
+        if page
+            .document
+            .forms
+            .get(form)
+            .and_then(|form| form.fields.get(field))
+            .is_some_and(|control| matches!(control.kind, FieldKind::Range(_)))
+            && let Some(rect) = self
+                .scene
+                .as_ref()
+                .and_then(|scene| scene.control_border_rect(node))
+        {
+            self.scroll_page_target_into_view(node, rect);
+            return;
+        }
         let current = self.tab.browser.interaction().scroll;
         let mut y = current.y;
         if (rect.top as f32) < current.y {
@@ -7795,6 +7916,8 @@ impl DesktopWindow {
         for field in &mut default.fields {
             field.value.clone_from(&field.default_value);
             field.checked = field.default_checked;
+            // The static reparse restores authored selectedness.
+            field.select = None;
         }
         page.document.forms[form] = default.clone();
         for (before, after) in current.fields.iter().zip(&default.fields) {
@@ -8121,6 +8244,8 @@ impl DesktopWindow {
                 self.set_focus(FocusTarget::Form { form, field });
                 self.open_select_popup(form, field);
             }
+            // The actor accepts range focus after cancelable pointer defaults.
+            FieldKind::Range(_) => {}
             FieldKind::Hidden => {}
             _ => {
                 self.tab.form_editor = None;
@@ -8388,6 +8513,7 @@ impl DesktopWindow {
                         }
                         window.set_cursor_visible(false);
                         self.cursor_visible = false;
+                        self.cancel_range_drag();
                         self.tab.text_selection.gesture = None;
                         self.close_context_menu();
                         self.tab.pressed_hit = None;
@@ -8714,8 +8840,11 @@ impl DesktopWindow {
         // Selection API §2: motion with the primary button held extends the
         // selection gesture; a live page hears of it with the motion. A
         // re-hit-test after a new scene is no motion of the user's.
-        let selection_motion = event_loop
+        let range_motion = event_loop
             .is_some()
+            .then(|| self.range_pointer_move(point))
+            .flatten();
+        let selection_motion = (event_loop.is_some() && self.range_drag.is_none())
             .then(|| self.extend_selection_gesture())
             .flatten();
         let over_chrome = self
@@ -8741,12 +8870,34 @@ impl DesktopWindow {
             self.tab.hovered_actor = actor;
             visual_changed = true;
         }
+        let slider_part = actor.zip(hit.as_ref()).and_then(|(_, hit)| {
+            let page = self.tab.page_layout.as_ref()?;
+            let &(form, field) = page.document.controls.get(&hit.node)?;
+            if !matches!(
+                page.document.forms.get(form)?.fields.get(field)?.kind,
+                FieldKind::Range(_)
+            ) {
+                return None;
+            }
+            let control = self.scene.as_ref()?.range_control(hit.node)?;
+            if control.is_on_thumb(point) {
+                Some(trust::dom::PseudoEl::SliderThumb)
+            } else if control.is_on_fill(point) {
+                Some(trust::dom::PseudoEl::SliderFill)
+            } else if control.is_on_track(point) {
+                Some(trust::dom::PseudoEl::SliderTrack)
+            } else {
+                None
+            }
+        });
+        let part_changed = slider_part != self.tab.hovered_slider_part;
+        self.tab.hovered_slider_part = slider_part;
         // A native motion sample remains observable as pointermove/mousemove
         // even when hit testing stays on the same element. Scene-commit
         // re-hit-tests pass no ActiveEventLoop and only synthesize boundary
         // transitions, so DOM movement under a stationary pointer does not
         // manufacture a movement event.
-        if actor_changed || event_loop.is_some() {
+        if actor_changed || part_changed || event_loop.is_some() {
             let viewport = self.scene.as_ref().map_or(point, |scene| {
                 CssPoint::new(
                     point.x - scene.content_viewport.x,
@@ -8755,6 +8906,9 @@ impl DesktopWindow {
             });
             let mut metadata = self.pointer_metadata();
             metadata.selection = selection_motion;
+            metadata.slider_part = slider_part;
+            metadata.hover_rehit = event_loop.is_none();
+            metadata.range = range_motion;
             self.dispatch(UserAction::PageHover {
                 actor,
                 position: viewport,
@@ -8858,12 +9012,15 @@ impl DesktopWindow {
                 button == MouseButton::Left,
             )
         {
+            self.cancel_range_drag();
             return;
         }
         if self.unload_prompt_pointer_button(state, button) {
+            self.cancel_range_drag();
             return;
         }
         if self.context_menu_pointer_button(state, button) {
+            self.cancel_range_drag();
             return;
         }
         if self.pointer_lock.is_none() && self.chrome_pointer_button(state, button) {
@@ -8970,12 +9127,18 @@ impl DesktopWindow {
                 });
                 let pressed = state == ElementState::Pressed;
                 let mut metadata = self.pointer_metadata();
+                let was_range_drag = self.range_drag.is_some();
+                if button_id == 0 {
+                    metadata.range = self.range_pointer_button(hit.as_ref(), pressed);
+                }
                 // Selection API §2: the primary press and release carry the
                 // selection gesture; a secondary release asks the page
                 // whether the context menu shows, unless Shift bypasses it.
                 metadata.selection = match (button_id, pressed) {
-                    (0, true) => self.page_press_selection(hit.as_ref()),
-                    (0, false) => self.end_selection_gesture(),
+                    (0, true) if self.range_drag.is_none() => {
+                        self.page_press_selection(hit.as_ref())
+                    }
+                    (0, false) if !was_range_drag => self.end_selection_gesture(),
                     (2, false) if self.context_menu_available() => Some(
                         trust::js::PointerSelection::new(None, self.tab.text_selection.serial),
                     ),
@@ -9276,10 +9439,8 @@ impl DesktopWindow {
                     top: next.y,
                     left: next.x,
                 });
-                // Scrolling changes composition transforms and sticky
-                // resolution, not CSS box geometry. Updating the retained
-                // pixel scroll metadata avoids a full DOM/style/layout pass
-                // per touchpad tick.
+                // Retained content updates immediately through composition.
+                // A textarea's visible lines update with the actor's paint.
                 self.request_redraw();
             }
             // CSS Overflow 3 §2.3 and CSSOM View's scrolling model allow a
@@ -9487,6 +9648,9 @@ impl DesktopWindow {
                     .as_ref()
                     .and_then(|page| page.document.controls.get(&node).copied());
                 if let Some((form, field)) = control {
+                    if self.range_accessibility_action(form, field, &request) {
+                        return;
+                    }
                     if matches!(
                         request.action,
                         AccessAction::Increment | AccessAction::Decrement
@@ -9652,6 +9816,7 @@ impl DesktopWindow {
 
     fn suspended(&mut self) {
         self.scoped_ime_cursor = None;
+        self.cancel_range_drag();
         self.release_native_pointer_lock(true);
         self.force_full_raster = true;
         self.window_focused = false;
@@ -10070,6 +10235,7 @@ impl DesktopWindow {
                 self.window_focused = focused;
                 if !focused {
                     self.cancel_touches();
+                    self.cancel_range_drag();
                     self.close_select_popup();
                     self.close_context_menu();
                     self.release_native_pointer_lock(true);
@@ -10122,6 +10288,7 @@ impl DesktopWindow {
                 self.pointer_inside = false;
                 self.protocol_pointer_selection = false;
                 self.tab.hovered_actor = None;
+                self.tab.hovered_slider_part = None;
                 self.tab.link_preview.clear();
                 self.tab.heart_hover = None;
                 self.dispatch(UserAction::PageHover {
@@ -10260,14 +10427,18 @@ fn build_accessibility_update(frame: AccessibilityFrame<'_>, initial: bool) -> T
             else {
                 continue;
             };
-            node.value = match field.kind {
-                FieldKind::Password => Some(String::new()),
-                FieldKind::Hidden => None,
-                FieldKind::Number => Some(field.editing_value().to_string()),
-                FieldKind::File(_) => Some(field.label.clone()),
-                _ => Some(field.value.clone()),
-            };
-            if field.kind == FieldKind::Number {
+            // HTML-AAM #el-input-range: keep an authored aria-valuetext as
+            // the slider's text and refresh its numerical value separately.
+            if !matches!(field.kind, FieldKind::Range(_)) {
+                node.value = match field.kind {
+                    FieldKind::Password => Some(String::new()),
+                    FieldKind::Hidden => None,
+                    FieldKind::Number => Some(field.editing_value().to_string()),
+                    FieldKind::File(_) => Some(field.label.clone()),
+                    _ => Some(field.value.clone()),
+                };
+            }
+            if matches!(field.kind, FieldKind::Number | FieldKind::Range(_)) {
                 node.numeric_value = field.value.parse::<f64>().ok().filter(|n| n.is_finite());
             }
             node.checked = matches!(field.kind, FieldKind::Checkbox | FieldKind::Radio)
@@ -10277,6 +10448,17 @@ fn build_accessibility_update(frame: AccessibilityFrame<'_>, initial: bool) -> T
         for semantic_node in semantic.nodes {
             let id = AccessNodeId(PAGE_ACCESS_BASE + semantic_node.id);
             let mut node = AccessNode::new(access_role(semantic_node.role));
+            if semantic_node.role == SemanticRole::Slider
+                && semantic_node.dom_node.is_some_and(|node| {
+                    page.document
+                        .controls
+                        .get(&node)
+                        .and_then(|&(form, field)| page.document.forms.get(form)?.fields.get(field))
+                        .is_some_and(|field| field.disabled)
+                })
+            {
+                node.set_disabled();
+            }
             if !semantic_node.name.is_empty() {
                 node.set_label(semantic_node.name.as_str());
             }
@@ -10581,6 +10763,7 @@ fn access_role(role: SemanticRole) -> AccessRole {
         SemanticRole::Button => AccessRole::Button,
         SemanticRole::TextInput => AccessRole::TextInput,
         SemanticRole::SpinButton => AccessRole::SpinButton,
+        SemanticRole::Slider => AccessRole::Slider,
         SemanticRole::PasswordInput => AccessRole::PasswordInput,
         SemanticRole::Textarea => AccessRole::MultilineTextInput,
         SemanticRole::Checkbox => AccessRole::CheckBox,
@@ -11045,7 +11228,7 @@ mod tests {
                 select_option("Blueberry", None, false, false),
             ],
         };
-        let mut popup = SelectPopup::new(0, 0, None, control, CssRect::new(10., 10., 100., 20.));
+        let mut popup = SelectPopup::new(0, 0, None, control);
         assert_eq!(
             popup.rows,
             [
@@ -11093,6 +11276,71 @@ mod tests {
         popup.highlight = Some(4);
         popup.reveal_highlight(3);
         assert_eq!(popup.scroll, 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn select_picker_anchors_to_the_full_control_in_the_current_frame() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        for style in ["display:inline-block", "display:block;pointer-events:none"] {
+            let html = format!("<!doctype html><style>body {{margin:0}}</style>
+                <div style='height:160px;width:500px;overflow:auto;transform:translateX(12px)'>
+                <div style='height:52px'></div><select style='appearance:none;{style};
+                width:380px;height:42px;box-sizing:border-box;padding:8px 12px;border:1px solid'>
+                <option>A</option><option>B</option></select><div style='height:500px'></div></div>");
+            let mut app = static_page_app(&event_loop, &html);
+            let page = app.tab.page_layout.as_ref().unwrap();
+            let (&node, &(form, field)) = page.document.controls.iter().next().unwrap();
+            let bounds = page.layout.boxes[&node];
+            let outer = page
+                .layout
+                .paint
+                .scroll_containers
+                .iter()
+                .find(|container| container.vertical)
+                .unwrap()
+                .node;
+            app.open_select_popup(form, field);
+            assert!(app.tab.select_popup.is_some());
+            // The previous scene is still on screen while we compose this frame
+            // with a new nested offset. The picker follows its anchor in this frame.
+            let mut scene = desktop_chrome(
+                app.metrics,
+                &app.tab.browser.snapshot(),
+                &ChromeModel::default(),
+            );
+            let view = scene.content_viewport;
+            let page = app.tab.page_layout.as_ref().unwrap();
+            scene.append_page_with_scroll_offsets(
+                &page.layout.paint,
+                CssPoint::default(),
+                0.0,
+                &HashMap::from([(outer, CssPoint::new(0.0, 20.0))]),
+            );
+            app.paint_select_popup(&mut scene);
+            let popup = app.tab.select_popup.as_ref().unwrap();
+            let geometry = popup.painted.unwrap();
+            assert!(
+                (geometry.rect.width - 380.0).abs() < 0.01,
+                "{style}: {geometry:?}"
+            );
+            assert!((geometry.rect.x - (view.x + bounds.left as f32)).abs() < 0.01);
+            assert!(
+                (geometry.rect.y - (view.y + (bounds.top + bounds.height) as f32 - 20.0)).abs()
+                    < 0.01
+            );
+            assert_eq!(
+                popup.option_at(CssPoint::new(
+                    geometry.rect.x + 376.0,
+                    geometry.rect.y + 1.0 + 1.5 * geometry.row_height
+                )),
+                Some(Some(1))
+            );
+        }
     }
 
     #[test]
@@ -11253,6 +11501,470 @@ mod tests {
         // remains pending and is replayed at the canonical caret.
         reconcile_text_preview(&mut editor, &state, replacement[1..].iter(), (0, 0));
         assert_eq!(editor.text(), "[QbBZ]");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn range_native_gestures_and_keys_keep_the_live_value_and_commit_order() {
+        use winit::dpi::PhysicalPosition;
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+        fn value(app: &DesktopWindow, name: &str) -> Option<String> {
+            let forms = app
+                .tab
+                .browser
+                .current_page()
+                .and_then(|page| page.rendered_page())
+                .map(|page| page.forms.as_slice())
+                .or_else(|| {
+                    app.tab
+                        .page_layout
+                        .as_ref()
+                        .map(|page| page.document.forms.as_slice())
+                })?;
+            forms
+                .iter()
+                .flat_map(|form| &form.fields)
+                .find(|field| field.name == name)
+                .map(|field| field.value.clone())
+        }
+
+        fn target(app: &DesktopWindow, name: &str) -> (usize, (usize, usize), CssRect) {
+            let page = app.tab.page_layout.as_ref().unwrap();
+            let (&node, &(form, field)) = page
+                .document
+                .controls
+                .iter()
+                .find(|(_, (form, field))| page.document.forms[*form].fields[*field].name == name)
+                .unwrap();
+            let rect = app
+                .scene
+                .as_ref()
+                .unwrap()
+                .control_border_rect(node)
+                .unwrap();
+            (node, (form, field), rect)
+        }
+
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        let mut app = static_page_app(
+            &event_loop,
+            "<input type=range name=static min=10 max=20 step=2 value=14 style='width:180px'>",
+        );
+        let (node, (form, field), rect) = target(&app, "static");
+        let geometry = app.scene.as_ref().unwrap().range_control(node).unwrap();
+        let y = rect.y + rect.height / 2.0;
+        app.pointer = (0..rect.width as u32)
+            .map(|x| CssPoint::new(rect.x + x as f32, y))
+            .find(|point| geometry.is_on_thumb(*point))
+            .unwrap();
+        app.handle_pointer_button(ElementState::Pressed, MouseButton::Left);
+        app.handle_pointer_button(ElementState::Released, MouseButton::Left);
+        assert_eq!(value(&app, "static").as_deref(), Some("14"));
+        app.pointer = CssPoint::new(rect.x + rect.width - 2.0, rect.y + rect.height / 2.0);
+        app.handle_pointer_button(ElementState::Pressed, MouseButton::Left);
+        app.handle_pointer_button(ElementState::Released, MouseButton::Left);
+        assert_eq!(value(&app, "static").as_deref(), Some("20"));
+        let key = |key| KeyInput {
+            key,
+            code: String::new(),
+            location: 0,
+            state: KeyState::Pressed,
+            modifiers: Default::default(),
+            repeat: false,
+            composing: false,
+        };
+        app.static_range_key(form, field, &key(Key::ArrowLeft));
+        assert_eq!(value(&app, "static").as_deref(), Some("18"));
+
+        const PAGE: &str = r#"<!doctype html><style>
+            input[type=range] {width:180px; transform:translateX(80px)}
+            </style><form><input id=slider name=slider type=range min=0 max=100 step=5 value=25>
+            <input name=disabled type=range min=0 max=100 value=60 disabled><br>
+            <input id=status name=status readonly></form>
+            <script>
+            const slider = document.getElementById('slider');
+            const events = document.getElementById('status');
+            let cancel = true;
+            slider.addEventListener('mousedown', event => {
+                if (cancel) { cancel = false; event.preventDefault(); events.value += 'x '; }
+            });
+            slider.addEventListener('keydown', event => {
+                if (event.key === 'PageUp') { event.preventDefault(); events.value += 'k '; }
+            });
+            for (const event of ['input', 'change']) {
+                slider.addEventListener(event, e => {
+                    if (e.isTrusted && e.bubbles && e.composed === (event === 'input')) {
+                        events.value += `${event[0]}${slider.value} `;
+                    }
+                });
+            }
+            events.value = 'ready ';
+            </script>"#;
+        static PAGES: [(&str, &str); 1] = [("/slider", PAGE)];
+        let (base, _) = serve_pages(&PAGES).await;
+        app.tab.page_layout = None;
+        app.scene = None;
+        app.navigate(format!("{base}/slider"));
+        wait_for_app(&mut app, "the live range control", |app| {
+            app.tab.browser.page_is_live() && value(app, "status").as_deref() == Some("ready ")
+        })
+        .await;
+        app.ensure_page_layout(app.browser_viewport());
+        recompose(&mut app);
+        let (node, (form, field), rect) = target(&app, "slider");
+        let track = CssPoint::new(rect.x + rect.width * 0.75, rect.y + rect.height * 0.5);
+        app.pointer = track;
+        app.handle_pointer_button(ElementState::Pressed, MouseButton::Left);
+        app.handle_pointer_button(ElementState::Released, MouseButton::Left);
+        wait_for_app(&mut app, "cancelable range press", |app| {
+            value(app, "status").as_deref() == Some("ready x ")
+        })
+        .await;
+        assert_eq!(value(&app, "slider").as_deref(), Some("25"));
+
+        app.handle_pointer_button(ElementState::Pressed, MouseButton::Left);
+        wait_for_app(&mut app, "uncommitted pointer value", |app| {
+            value(app, "slider").is_some_and(|value| value != "25")
+        })
+        .await;
+        assert!(value(&app, "status").unwrap().starts_with("ready x i"));
+        assert!(!value(&app, "status").unwrap().contains("c"));
+        assert_eq!(app.tab.focus, FocusTarget::Form { form, field });
+        assert!(app.tab.form_editor.is_none());
+        app.pointer.x = rect.x + rect.width + 500.0;
+        let point = app.pointer;
+        // A final position can remain in the coalescible lane until release.
+        // The release carries that sample even when no hover ran first.
+        assert!(
+            matches!(app.range_pointer_move(point), Some(trust::js::RangePointer::Move {
+            node: owner, fraction: 1.0, ..
+        }) if owner == node)
+        );
+        app.handle_pointer_button(ElementState::Released, MouseButton::Left);
+        wait_for_app(&mut app, "committing a drag beyond the slider", |app| {
+            value(app, "status").is_some_and(|value| value.ends_with("i100 c100 "))
+        })
+        .await;
+        assert_eq!(value(&app, "slider").as_deref(), Some("100"));
+        assert!(app.range_drag.is_none());
+
+        assert!(app.dispatch_live_form_key(&key(Key::ArrowLeft), None));
+        assert!(app.dispatch_live_form_key(&key(Key::PageUp), None));
+        wait_for_app(&mut app, "keyboard range input and cancellation", |app| {
+            value(app, "status").is_some_and(|value| value.ends_with("i95 k "))
+        })
+        .await;
+        assert_eq!(value(&app, "slider").as_deref(), Some("95"));
+        assert!(app.dispatch_live_form_key(&key(Key::Tab), None));
+        wait_for_app(
+            &mut app,
+            "keyboard range commit on sequential focus transfer",
+            |app| value(app, "status").is_some_and(|value| value.ends_with("i95 k c95 ")),
+        )
+        .await;
+
+        app.ensure_page_layout(app.browser_viewport());
+        recompose(&mut app);
+        let (_, _, disabled) = target(&app, "disabled");
+        app.pointer = CssPoint::new(disabled.x + 2.0, disabled.y + disabled.height * 0.5);
+        app.handle_pointer_button(ElementState::Pressed, MouseButton::Left);
+        assert!(app.range_drag.is_none());
+        app.handle_pointer_button(ElementState::Released, MouseButton::Left);
+        assert_eq!(value(&app, "disabled").as_deref(), Some("60"));
+
+        for (phase, x) in [
+            (TouchPhase::Started, track.x),
+            (TouchPhase::Moved, 1.0),
+            (TouchPhase::Ended, 1.0),
+        ] {
+            app.handle_touch(winit::event::Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                force: None,
+                id: 42,
+                location: PhysicalPosition::new(f64::from(x), f64::from(track.y)),
+            });
+        }
+        wait_for_app(&mut app, "committing the captured touch", |app| {
+            value(app, "status").is_some_and(|value| value.ends_with("i0 c0 "))
+        })
+        .await;
+        assert_eq!(value(&app, "slider").as_deref(), Some("0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn textarea_preserves_edits_and_caret_across_native_keys_and_script() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        const PAGE: &str = r#"<!doctype html><meta charset=utf-8>
+            <textarea id=prompt rows=2 cols=20 placeholder="Describe your image"
+                style="font:16px/20px monospace"></textarea>
+            <script>
+            const prompt = document.getElementById('prompt');
+            prompt.addEventListener('keydown', event => {
+                if (event.key === 'F8') {
+                    event.preventDefault();
+                    prompt.scrollTop = 0;
+                }
+            });
+            prompt.addEventListener('beforeinput', event => {
+                if (event.data === '!') event.preventDefault();
+            });
+            prompt.addEventListener('input', event => {
+                if (event.data !== '@') return;
+                queueMicrotask(() => {
+                    prompt.value = 'A🦀Z\r\nsecond';
+                    prompt.defaultValue = 'new default';
+                    prompt.setSelectionRange(1, 3, 'backward');
+                });
+            });
+            </script>"#;
+        static PAGES: [(&str, &str); 1] = [("/textarea", PAGE)];
+        let (base, _requests) = serve_pages(&PAGES).await;
+        let mut app = static_page_app(&event_loop, "<p>Before</p>");
+        app.tab.page_layout = None;
+        app.scene = None;
+        app.navigate(format!("{base}/textarea"));
+        wait_for_app(&mut app, "the live textarea", |app| {
+            app.tab.browser.page_is_live() && app.tab.browser.current_page().is_some()
+        })
+        .await;
+        app.ensure_page_layout(app.browser_viewport());
+        let (node, form, field) = {
+            let page = app.tab.page_layout.as_ref().unwrap();
+            page.document
+                .controls
+                .iter()
+                .find_map(|(&node, &(form, field))| {
+                    let control = &page.document.forms[form].fields[field];
+                    (control.kind == FieldKind::Textarea && control.selection.is_some())
+                        .then_some((node, form, field))
+                })
+                .expect("the textarea is an actor-owned text control")
+        };
+        app.focus_form(form, field);
+
+        let key = |app: &mut DesktopWindow, key: Key, text: Option<&str>| {
+            for state in [KeyState::Pressed, KeyState::Released] {
+                assert!(
+                    app.dispatch_live_form_key(
+                        &KeyInput {
+                            key: key.clone(),
+                            code: String::new(),
+                            location: 0,
+                            state,
+                            modifiers: Default::default(),
+                            repeat: false,
+                            composing: false,
+                        },
+                        text.filter(|_| state == KeyState::Pressed)
+                            .map(str::to_owned),
+                    )
+                );
+            }
+        };
+        let type_text = |app: &mut DesktopWindow, text: &str| {
+            for ch in text.chars() {
+                let text = ch.to_string();
+                key(app, Key::Character(text.clone()), Some(&text));
+            }
+        };
+        let acknowledged = |app: &DesktopWindow| {
+            app.tab.pending_page_keys.is_empty()
+                && app.tab.queued_form_keys.is_empty()
+                && !app.tab.browser.form_value_pending(node)
+        };
+        let check_editor = |app: &DesktopWindow, value, selection| {
+            let editor = app.tab.form_editor.as_ref().unwrap();
+            assert_eq!(editor.raw_text(), value);
+            assert_eq!(editor.control_selection(), selection);
+        };
+        let caret = |offset| trust::doc::ControlSelection {
+            start: offset,
+            end: offset,
+            direction: 0,
+        };
+
+        // HTML #the-textarea-element and #textFieldSelection: the actor's
+        // acknowledgement uses the dirty value and its UTF-16 offsets.
+        let first = "Paint a forest 🦀 at sunset";
+        type_text(&mut app, "P");
+        // A native frame may be drawn before the actor processes the key.
+        // Its placeholder, glyphs and caret must all depict the same value.
+        recompose(&mut app);
+        let mut preview = app.scene.as_ref().unwrap().clone();
+        assert!(app.paint_focused_form(&mut preview).is_some());
+        assert!(preview.primitives.iter().any(|command| matches!(command,
+            DisplayCommand::GlyphRun { node: owner, shaped, .. } if *owner == node && shaped.text == "P")));
+        assert!(!preview.primitives.iter().any(|command| matches!(command,
+            DisplayCommand::GlyphRun { node: owner, shaped, .. } if *owner == node && shaped.text.contains("Describe your image"))));
+        type_text(&mut app, first.strip_prefix('P').unwrap());
+        wait_for_app(&mut app, "the first key burst", acknowledged).await;
+        check_editor(&app, first, caret(first.encode_utf16().count() as u32));
+        key(&mut app, Key::Enter, None);
+        type_text(&mut app, "end.");
+        key(&mut app, Key::ArrowLeft, None);
+        type_text(&mut app, "!s");
+        wait_for_app(
+            &mut app,
+            "native line break and caret movement",
+            acknowledged,
+        )
+        .await;
+        let multiline = "Paint a forest 🦀 at sunset\nends.";
+        check_editor(
+            &app,
+            multiline,
+            caret(multiline.encode_utf16().count() as u32 - 1),
+        );
+        // A script can set the value and selection during the input task.
+        // The next ordinary key must replace the selected emoji, including
+        // when its UTF-16 length differs from the inserted text's length.
+        type_text(&mut app, "@");
+        wait_for_app(&mut app, "script's textarea rewrite", acknowledged).await;
+        check_editor(
+            &app,
+            "A🦀Z\nsecond",
+            trust::doc::ControlSelection {
+                start: 1,
+                end: 3,
+                direction: -1,
+            },
+        );
+        type_text(&mut app, "Ω");
+        wait_for_app(&mut app, "the replacement's rendered value", |app| {
+            acknowledged(app)
+                && app
+                    .tab
+                    .browser
+                    .current_page()
+                    .and_then(|page| page.rendered_page())
+                    .is_some_and(|page| page.forms[form].fields[field].value == "AΩZ\nsecond")
+        })
+        .await;
+        check_editor(&app, "AΩZ\nsecond", caret(2));
+        app.ensure_page_layout(app.browser_viewport());
+        app.sync_focused_form();
+        check_editor(&app, "AΩZ\nsecond", caret(2));
+        let page = app.tab.page_layout.as_ref().unwrap();
+        assert_eq!(
+            page.document.rich_editors[&node]
+                .pending_text
+                .as_ref()
+                .unwrap()
+                .text,
+            "AΩZ\nsecond"
+        );
+        assert!(page.layout.paint.primitives.iter().any(|primitive| {
+            matches!(primitive, DisplayCommand::GlyphRun { node: owner, shaped, .. }
+                if *owner == node && shaped.text == "second")
+        }));
+
+        // CSS Overflow 3 #scrolling: a long native edit moves the value and
+        // its insertion point inside the same stationary textarea scrollport.
+        let long = "line one\nline two\nline three\nline four\nline five\nline six";
+        let editor = app.tab.form_editor.as_mut().unwrap();
+        editor.select_all();
+        editor.replace_selection(long);
+        app.finish_text_edit_as(Some("insertFromPaste"));
+        fn rendered(app: &DesktopWindow) -> Option<&trust::http::RenderedPage> {
+            app.tab
+                .browser
+                .current_page()
+                .and_then(|page| page.rendered_page())
+        }
+        wait_for_app(&mut app, "the pasted textarea value", |app| {
+            acknowledged(app)
+                && rendered(app).is_some_and(|page| page.forms[form].fields[field].value == long)
+        })
+        .await;
+        let paint_edit = |app: &mut DesktopWindow| {
+            app.ensure_page_layout(app.browser_viewport());
+            app.sync_focused_form();
+            recompose(app);
+            let mut scene = app.scene.as_ref().unwrap().clone();
+            app.paint_focused_form(&mut scene)
+        };
+        let scroll_top = |app: &DesktopWindow| {
+            rendered(app).and_then(|page| {
+                page.rich_editors
+                    .get(&node)?
+                    .textarea
+                    .as_ref()
+                    .map(|view| view.scroll.y)
+            })
+        };
+        paint_edit(&mut app);
+        wait_for_app(&mut app, "the textarea's caret reveal", |app| {
+            scroll_top(app).is_some_and(|top| top > 60.0)
+        })
+        .await;
+        assert!(paint_edit(&mut app).is_some(), "the final caret is visible");
+        let page = app.tab.page_layout.as_ref().unwrap();
+        let presentation = &page.document.rich_editors[&node];
+        let bounds = page.layout.boxes[&node];
+        assert!(page.layout.paint.primitives.iter().any(|primitive| {
+            matches!(primitive, DisplayCommand::GlyphRun { node: owner, shaped, .. }
+                if *owner == node && shaped.text == "line six")
+        }));
+        let viewport = app.scene.as_ref().unwrap().content_viewport;
+        app.pointer = CssPoint::new(
+            viewport.x + bounds.left as f32 + presentation.origin.x,
+            viewport.y + bounds.top as f32 + presentation.origin.y + 10.0,
+        );
+        app.position_form_caret(form, field);
+        wait_for_app(&mut app, "the clicked scrolled line", acknowledged).await;
+        check_editor(&app, long, caret(long.find("line five").unwrap() as u32));
+        assert!(paint_edit(&mut app).is_some());
+
+        key(&mut app, Key::Other("F8".into()), None);
+        wait_for_app(&mut app, "script scrolling up", |app| {
+            acknowledged(app) && scroll_top(app) == Some(0.0)
+        })
+        .await;
+        assert!(paint_edit(&mut app).is_none());
+        assert_eq!(app.tab.browser.interaction().nested_scroll[&node].y, 0.0);
+
+        key(&mut app, Key::ArrowDown, None);
+        wait_for_app(&mut app, "the moved caret", acknowledged).await;
+        paint_edit(&mut app);
+        wait_for_app(&mut app, "revealing the moved caret", |app| {
+            scroll_top(app).is_some_and(|top| top > 60.0)
+        })
+        .await;
+        app.tab.form_editor.as_mut().unwrap().select_all();
+        app.tab.form_editor.as_mut().unwrap().replace_selection("");
+        app.finish_text_edit_as(Some("deleteContentBackward"));
+        wait_for_app(&mut app, "clearing the scrolled textarea", |app| {
+            acknowledged(app)
+                && scroll_top(app) == Some(0.0)
+                && rendered(app).is_some_and(|page| page.forms[form].fields[field].value.is_empty())
+        })
+        .await;
+        assert!(paint_edit(&mut app).is_some());
+        assert!(
+            app.tab
+                .page_layout
+                .as_ref()
+                .unwrap()
+                .layout
+                .paint
+                .primitives
+                .iter()
+                .any(|primitive| {
+                    matches!(primitive, DisplayCommand::GlyphRun { node: owner, shaped, .. }
+                if *owner == node && shaped.text.contains("Describe your image"))
+                })
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -14481,6 +15193,96 @@ mod tests {
         let (next, residual) = scroll_container_delta(&container, CssPoint::new(80.0, 700.0));
         assert_eq!(next, CssPoint::new(280.0, 300.0));
         assert_eq!(residual, CssPoint::new(0.0, 700.0));
+    }
+
+    #[test]
+    fn textarea_wheel_scrolls_the_value_before_its_ancestor() {
+        let size = CssSize::new(400.0, 300.0);
+        let base = url::Url::parse("https://example.test/").unwrap();
+        for (style, max, contained) in [
+            ("", 120.0, false),
+            ("transform:translateX(160px)", 120.0, false),
+            ("display:block;overscroll-behavior-y:contain", 120.0, true),
+            ("overflow-y:hidden", 0.0, false),
+            ("overflow-y:clip", 0.0, false),
+        ] {
+            let mut dom = trust::dom::Dom::parse_document(&format!(
+                "<!doctype html><body style=margin:0>\
+                 <div id=parent style='position:relative;width:360px;height:90px;overflow:auto'>\
+                 <div style='height:20px'></div><textarea id=prompt \
+                 style='width:120px;height:40px;padding:4px;border:2px solid;\
+                 font:16px/20px monospace;{style}'>one\ntwo\nthree\nfour\nfive\nsix\nseven\neight</textarea>\
+                 <div style='height:400px'></div></div></body>"
+            ));
+            dom.set_render_clickables(Default::default(), true);
+            let node = dom.get_by_id("prompt").unwrap();
+            let parent = dom.get_by_id("parent").unwrap();
+            let rendered = trust::http::render_arena(
+                &dom,
+                &base,
+                trust::layout2::Viewport::new(size.width, size.height),
+                1.0,
+                None,
+                &Default::default(),
+            );
+            let metrics = ViewportMetrics::from_physical(
+                PhysicalSize::new(size.width as u32, size.height as u32),
+                ScaleFactor::default(),
+            );
+            let mut scene = Scene {
+                viewport: metrics,
+                primitives: Vec::new(),
+                controls: Vec::new(),
+                content_viewport: CssRect::new(0.0, 0.0, size.width, size.height),
+                image_store: ImageStore::default(),
+                canvas_images: Default::default(),
+                page_scroll_containers: Vec::new(),
+                page_size: CssSize::default(),
+            };
+            let bounds = rendered.layout.boxes[&node];
+            let paint = &rendered.layout.paint;
+            // The parent has already moved 8px, which also moves the
+            // control's hit region. The control has its own scrollport.
+            scene.append_page_with_scroll_offsets(
+                paint,
+                CssPoint::default(),
+                0.0,
+                &HashMap::from([(parent, CssPoint::new(0.0, 8.0))]),
+            );
+            let at = CssPoint::new(bounds.left as f32 + 6.0, bounds.top as f32 - 2.0);
+            let mut chain = scene.scroll_chain_at(at);
+            let ids: Vec<_> = chain.iter().map(|container| container.node).collect();
+            assert_eq!(ids, vec![node, parent], "{style}");
+            assert_eq!(chain[0].actor, Some(node), "{style}");
+            let motion = CssPoint::new(0.0, 30.0);
+            let (offset, remaining) = scroll_container_delta(&chain[0], motion);
+            assert_eq!(offset.y, motion.y.min(max), "{style}");
+            assert_eq!(remaining.y, (motion.y - max).max(0.0), "{style}");
+            chain[0].offset = CssPoint::new(0.0, (max - 10.0).max(0.0));
+            let (offset, remaining) = scroll_container_delta(&chain[0], motion);
+            assert_eq!(offset.y, max, "{style}");
+            let (outer_offset, parent_motion) = scroll_container_delta(&chain[1], remaining);
+            assert_eq!(parent_motion.y, 0.0, "{style}");
+            let chained = if contained {
+                0.0
+            } else {
+                motion.y - max.min(10.0)
+            };
+            assert_eq!(outer_offset.y, 8.0 + chained, "{style}");
+            chain[0].offset.y = 1_000.0;
+            let (_, remaining) = scroll_container_delta(&chain[0], motion);
+            assert_eq!(
+                remaining.y,
+                if contained { 0.0 } else { motion.y },
+                "{style}"
+            );
+            assert!(
+                !paint.primitives.iter().any(|primitive| {
+                    matches!(primitive, DisplayCommand::BeginScroll(owner) if *owner == node)
+                }),
+                "the actor already positions the value's painted glyphs: {style}"
+            );
+        }
     }
 
     #[test]

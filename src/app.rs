@@ -27,6 +27,8 @@ use crate::oneshot;
 use crate::telnet;
 use crate::ui;
 
+#[path = "app/ranges.rs"]
+mod ranges;
 #[path = "app/service_windows.rs"]
 mod service_windows;
 
@@ -906,6 +908,8 @@ pub struct App {
     /// An open `<select>` dropdown, modal over the browser: it captures
     /// keys/mouse until the user picks an option or cancels.
     pub(crate) select_menu: Option<SelectMenu>,
+    range_adjustment: Option<ranges::RangeAdjustment>,
+    range_gesture_serial: u32,
     /// The file prompt a File Upload control asked for (HTML
     /// #show-the-picker,-if-applicable), modal over everything until the
     /// user chooses or dismisses.
@@ -1136,6 +1140,8 @@ impl App {
             ask_file: None,
             pending_dict: None,
             select_menu: None,
+            range_adjustment: None,
+            range_gesture_serial: 0,
             file_picker: None,
             page_beforeunload: false,
             pending_leave: None,
@@ -1654,6 +1660,9 @@ impl App {
             self.select_menu_mouse(mouse);
             return;
         }
+        if self.range_pointer_event(mouse) {
+            return;
+        }
         if self.connected
             && self.browser.is_none()
             && self.mode == Mode::Session
@@ -1706,6 +1715,7 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(d) = self.scrollbar_at(mouse.column, mouse.row) {
+                    self.stop_range_adjustment(true);
                     self.scroll_drag = Some(d);
                     self.seek_scroll_drag(mouse.column, mouse.row);
                     return;
@@ -1734,14 +1744,7 @@ impl App {
             }
             let actor = self.page_focus_actor(link.as_ref(), mouse.column, mouse.row);
             self.finish_form_edit();
-            self.dispatch_primary_pointer(actor, true, mouse.column, mouse.row);
-            // A live page's script targets activate through the actor's
-            // own click of the press and release.
-            if let Some(link) = link
-                && !(self.live_page.is_some() && matches!(link, Link::JsClick { .. }))
-            {
-                self.browser_follow_link(link);
-            }
+            self.browser_primary_down(link, actor, mouse);
             return;
         }
         // 3 lines per wheel click, matching terminal convention.
@@ -1770,14 +1773,7 @@ impl App {
                 let on_link = self.browser_mouse_hover(mouse.column, mouse.row);
                 let link = on_link.then(|| self.selected_link()).flatten();
                 let actor = self.page_focus_actor(link.as_ref(), mouse.column, mouse.row);
-                self.dispatch_primary_pointer(actor, true, mouse.column, mouse.row);
-                // A live page's script targets activate through the actor's
-                // own click of the press and release.
-                if let Some(link) = link
-                    && !(self.live_page.is_some() && matches!(link, Link::JsClick { .. }))
-                {
-                    self.browser_follow_link(link);
-                }
+                self.browser_primary_down(link, actor, mouse);
             }
             (MouseEventKind::Up(MouseButton::Left), true)
                 if self.mode == Mode::Session
@@ -1793,6 +1789,26 @@ impl App {
                 self.dispatch_primary_pointer(actor, false, mouse.column, mouse.row);
             }
             _ => {}
+        }
+    }
+
+    fn browser_primary_down(
+        &mut self,
+        link: Option<Link>,
+        actor: Option<usize>,
+        mouse: MouseEvent,
+    ) {
+        self.stop_range_adjustment(false);
+        if self.begin_range_pointer(link.as_ref(), actor, mouse) {
+            return;
+        }
+        self.dispatch_primary_pointer(actor, true, mouse.column, mouse.row);
+        // A live page's script targets activate through the actor's
+        // own click of the press and release.
+        if let Some(link) = link
+            && !(self.live_page.is_some() && matches!(link, Link::JsClick { .. }))
+        {
+            self.browser_follow_link(link);
         }
     }
 
@@ -1878,6 +1894,7 @@ impl App {
     }
 
     fn open_command(&mut self) {
+        self.stop_range_adjustment(true);
         if self.mode == Mode::Session
             && self.browser.is_none()
             && self.viewer.is_none()
@@ -2013,7 +2030,10 @@ impl App {
             TermEvent::FocusGained | TermEvent::Key(_) | TermEvent::Paste(_) => {
                 self.terminal_focus_changed(true);
             }
-            TermEvent::FocusLost => self.terminal_focus_changed(false),
+            TermEvent::FocusLost => {
+                self.stop_range_adjustment(true);
+                self.terminal_focus_changed(false);
+            }
             _ => {}
         }
         let key = match event {
@@ -2029,6 +2049,7 @@ impl App {
             _ => return,
         };
         if key.kind == KeyEventKind::Release {
+            self.range_nav(key);
             return;
         }
 
@@ -2124,6 +2145,9 @@ impl App {
         // keys until the user picks an option or cancels.
         if self.mode == Mode::Session && self.select_menu.is_some() {
             self.select_menu_nav(key);
+            return;
+        }
+        if self.range_nav(key) {
             return;
         }
 
@@ -2465,6 +2489,7 @@ impl App {
 
     /// Open in-page find over the current browser doc (Ctrl-F).
     fn open_find(&mut self) {
+        self.stop_range_adjustment(true);
         self.clear_gemini_input();
         self.input.clear();
         self.cursor = 0;
@@ -4660,6 +4685,22 @@ impl App {
         self.status.hash(&mut h);
         self.notice.hash(&mut h);
         self.input.hash(&mut h);
+        // A range can step several times without crossing a cell, and its
+        // adjustment hint changes when the value and selection stay put.
+        if !g.doc.forms.is_empty() {
+            let active_range = self.adjusting_range();
+            let range = active_range.or_else(|| {
+                let Link::Form { form, field } = self.selected_link()? else {
+                    return None;
+                };
+                let field = g.doc.forms.get(form)?.fields.get(field)?;
+                matches!(field.kind, crate::doc::FieldKind::Range(_)).then_some(field)
+            });
+            active_range.is_some().hash(&mut h);
+            range
+                .map(|field| (&field.name, &field.value, field.disabled))
+                .hash(&mut h);
+        }
         for line in g.doc.lines.iter().skip(g.scroll).take(vh) {
             line.text.hash(&mut h);
             line.kind.hash(&mut h);
@@ -5763,6 +5804,7 @@ impl App {
     }
 
     fn end_live_page(&mut self, unload: bool) {
+        self.range_adjustment = None;
         if let Some(page) = self.live_page.take() {
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) if unload => page.unload(&runtime),
@@ -7035,6 +7077,7 @@ impl App {
     /// (#checking-if-unloading-is-canceled), and `leave` runs once it
     /// allowed that. A newer navigation replaces one still waiting.
     fn leave_page(&mut self, leave: Leave) {
+        self.stop_range_adjustment(true);
         if !self.page_beforeunload || !self.leaves_document(&leave) {
             self.run_leave(leave);
             return;
@@ -9726,6 +9769,7 @@ impl App {
             return;
         };
         match kind {
+            FieldKind::Range(_) => self.start_range_adjustment(form, field),
             FieldKind::Text | FieldKind::Number | FieldKind::Password | FieldKind::Textarea => {
                 self.dispatch_page_focus(live_node);
                 self.input = value;
@@ -9807,6 +9851,8 @@ impl App {
                     for field in &mut form.fields {
                         field.value = field.default_value.clone();
                         field.checked = field.default_checked;
+                        // The static reparse restores authored selectedness.
+                        field.select = None;
                     }
                 }
                 self.refresh_forms();
@@ -9824,6 +9870,7 @@ impl App {
             return;
         }
         self.select_menu = None;
+        self.stop_range_adjustment(false);
         let picker = crate::file_picker::FilePicker::new(&request, self.file_picker_dir.clone());
         self.status = format!("{} — {}", picker.title(), picker.hints());
         self.file_picker = Some(picker);
@@ -16435,6 +16482,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_range_uses_a_track_and_step_keys_on_static_pages() {
+        use crate::layout2::ItemKind;
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::{
+            Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+        };
+        let mut app = super::App::new(None, 23);
+        app.last_inner = (60, 20);
+        app.last_content_area = ratatui::layout::Rect::new(0, 1, 60, 20);
+        let url = url::Url::parse("https://example.com/").unwrap();
+        app.navigate_to(crate::http::parse(
+            &url,
+            "text/html",
+            br#"<style>html,body{margin:0} input{display:block;width:160px;height:16px}
+            #vertical{writing-mode:vertical-rl;direction:rtl;width:16px;height:96px}</style>
+            <input type=range name=size min=3 max=13 step=4 value=7>
+            <input id=vertical type=range name=tall min=0 max=10 value=0>
+            <input type=range name=disabled disabled value=20>"#,
+            60,
+            0,
+            &Default::default(),
+        ));
+        let value = |app: &super::App, field: usize| {
+            app.browser.as_ref().unwrap().doc.forms[0].fields[field]
+                .value
+                .clone()
+        };
+        app.mode = super::Mode::Session;
+        let first = |item: &crate::layout2::Item| {
+            item.link == Some(Link::Form { form: 0, field: 0 })
+                && matches!(item.kind, ItemKind::Range(track) if !track.vertical)
+        };
+        let (x, y, selection) = item_point(&app, first);
+        app.browser.as_mut().unwrap().sel_item = Some(selection);
+        let inactive_frame = app.browser_frame_sig().unwrap();
+        app.on_terminal_event(TermEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(app.mode, super::Mode::Session);
+        assert!(app.search_target.is_none());
+        assert_eq!(app.adjusting_range().unwrap().name, "size");
+        assert_ne!(app.browser_frame_sig(), Some(inactive_frame));
+        for (key, expected) in [
+            (KeyCode::Right, "11"),
+            (KeyCode::Right, "11"),
+            (KeyCode::Home, "3"),
+            (KeyCode::Char('9'), "3"),
+            (KeyCode::End, "11"),
+            (KeyCode::Enter, "11"),
+        ] {
+            app.on_terminal_event(TermEvent::Key(KeyEvent::new(key, KeyModifiers::NONE)))
+                .await;
+            assert_eq!(value(&app, 0), expected);
+        }
+        assert!(app.adjusting_range().is_none());
+
+        app.on_mouse_event(mouse(MouseEventKind::Down(Left), x, y));
+        assert_eq!(value(&app, 0), "3");
+        app.on_mouse_event(mouse(MouseEventKind::Drag(Left), 59, y + 1));
+        app.on_mouse_event(mouse(MouseEventKind::Up(Left), 59, y + 1));
+        assert_eq!(value(&app, 0), "11");
+        assert!(app.range_adjustment.is_some());
+
+        let (vx, vy, (row, item)) = item_point(
+            &app,
+            |item| matches!(item.kind, ItemKind::Range(track) if track.vertical && track.offset == 0),
+        );
+        let vertical = &app.browser.as_ref().unwrap().doc.rows[row].items[item];
+        assert_eq!(vertical.text, "│");
+        app.on_mouse_event(mouse(MouseEventKind::Down(Left), vx, vy));
+        app.on_mouse_event(mouse(MouseEventKind::Up(Left), vx, vy));
+        assert_eq!(value(&app, 1), "10", "RTL vertical maximum is at the top");
+        app.on_terminal_event(TermEvent::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(value(&app, 1), "9");
+
+        let (dx, dy, _) = item_point(&app, |item| {
+            matches!(item.link, Some(Link::Form { field: 2, .. }))
+                && matches!(item.kind, ItemKind::Range(_))
+        });
+        app.on_mouse_event(mouse(MouseEventKind::Down(Left), dx, dy));
+        app.on_mouse_event(mouse(MouseEventKind::Up(Left), dx, dy));
+        assert_eq!(value(&app, 2), "20");
+        assert!(app.adjusting_range().is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_range_respects_live_pointer_and_keyboard_defaults() {
+        use crate::layout2::ItemKind;
+        use crossterm::event::MouseButton::Left;
+        use crossterm::event::{
+            Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+        };
+        let mut app = live_form_app(r#"
+            <style>html,body{margin:0} input{display:block;width:160px;height:16px}</style>
+            <input id=slider type=range min=3 max=13 step=4 value=7>
+            <p id=events></p>
+            <script>
+            const control = document.getElementById('slider');
+            const events = document.getElementById('events');
+            let blockPointer = true, blockKey = true;
+            control.addEventListener('pointerdown', e => {
+              if (blockPointer) { blockPointer = false; e.preventDefault(); events.textContent += ' blocked-pointer'; }
+            });
+            control.addEventListener('keydown', e => {
+              if (blockKey) { blockKey = false; e.preventDefault(); events.textContent += ' blocked-key'; }
+            });
+            for (const type of ['input', 'change']) {
+              control.addEventListener(type, e => events.textContent += ' ' + e.type + control.value + e.isTrusted);
+            }
+            </script>
+        "#).await;
+        app.mode = super::Mode::Session;
+        app.last_content_area = ratatui::layout::Rect::new(0, 1, 60, 10);
+        let (x, y, (row, item)) = item_point(&app, |item| matches!(item.kind, ItemKind::Range(_)));
+        let last = x + app.browser.as_ref().unwrap().doc.rows[row].items[item].width - 1;
+        app.on_mouse_event(mouse(MouseEventKind::Down(Left), x, y));
+        app.on_mouse_event(mouse(MouseEventKind::Up(Left), x, y));
+        wait_for_rendered_text(&mut app, "blocked-pointer").await;
+        assert_eq!(app.adjusting_range().unwrap().value, "7");
+
+        app.on_mouse_event(mouse(MouseEventKind::Down(Left), last, y));
+        app.on_mouse_event(mouse(MouseEventKind::Up(Left), last, y));
+        wait_for_rendered_text(&mut app, "change11true").await;
+        assert_eq!(app.adjusting_range().unwrap().value, "11");
+        assert_eq!(app.mode, super::Mode::Session);
+
+        let left = TermEvent::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.on_terminal_event(left.clone()).await;
+        wait_for_rendered_text(&mut app, "blocked-key").await;
+        assert_eq!(app.adjusting_range().unwrap().value, "11");
+        app.on_terminal_event(left).await;
+        wait_for_rendered_text(&mut app, "input7true").await;
+        assert_eq!(app.adjusting_range().unwrap().value, "7");
+        app.on_terminal_event(TermEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )))
+        .await;
+        wait_for_rendered_text(&mut app, "change7true").await;
+        assert!(app.adjusting_range().is_none());
+        assert!(app.search_target.is_none());
+    }
+
+    async fn wait_for_rendered_text(app: &mut super::App, expected: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !app
+                .browser
+                .as_ref()
+                .unwrap()
+                .doc
+                .rows
+                .iter()
+                .flat_map(|row| &row.items)
+                .any(|item| item.text.contains(expected))
+            {
+                drain_page_event(app).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("terminal page never displayed {expected:?}"));
+    }
+
+    #[tokio::test]
     async fn live_nested_contenteditable_click_opens_terminal_editor() {
         // HTML #editing-host / #click-focusable: preserving the editor's
         // authored block children must not discard its editing interaction.
@@ -16685,17 +16901,10 @@ mod tests {
         assert_eq!(app.mode, super::Mode::Search);
         app.run_search("hello live");
         assert!(app.page_busy, "edit dispatched to page actor");
-        drain_page_event(&mut app).await;
+        // Focusing the control can publish its focus outline before the edit.
+        wait_for_rendered_text(&mut app, "input:hello live|change:hello live").await;
         let g = app.browser.as_ref().unwrap();
         assert_eq!(g.doc.forms[0].fields[1].value, "hello live");
-        assert!(
-            g.doc
-                .rows
-                .iter()
-                .flat_map(|r| &r.items)
-                .any(|it| it.text.contains("input:hello live|change:hello live")),
-            "input/change result rendered"
-        );
     }
 
     #[tokio::test]

@@ -717,6 +717,8 @@ fn local_nth_membership(selector: &Complex) -> bool {
         selects,
         has,
         hover,
+        slider_hover,
+        slider_track_origin,
         target,
         popover_open,
         never,
@@ -735,6 +737,8 @@ fn local_nth_membership(selector: &Complex) -> bool {
         pseudos: _,
     } = compound;
     !hover
+        && slider_hover.is_none()
+        && slider_track_origin.is_none()
         && !target
         && !popover_open
         && !never
@@ -1232,6 +1236,8 @@ impl SelectorDependencies {
             selects,
             has,
             hover: _,
+            slider_hover: _,
+            slider_track_origin: _,
             target: _,
             popover_open: _,
             never: _,
@@ -1561,52 +1567,40 @@ impl Dom {
     /// reassigns slots). Restyle those and, for inheritance, their flat-tree
     /// descendants. `index` must reflect the current sheet set. Returns
     /// false when only a complete invalidation is provably correct.
+    /// `ua_subjects` are elements whose UA defaults changed independently
+    /// of the indexed author selectors.
     pub(super) fn invalidate_live_state(
         &mut self,
         index: &StyleIndex,
         changed: &[(NodeId, LiveState)],
+        ua_subjects: impl IntoIterator<Item = NodeId>,
     ) -> bool {
-        let observed: Vec<_> = changed
-            .iter()
-            .copied()
-            .filter(|&(node, state)| {
-                index
-                    .selector_dependencies
-                    .for_node(self, node)
-                    .attributes
-                    .observes(state)
-            })
-            .collect();
-        if observed.is_empty() {
-            // No selector in the node's Document reads the state; matches()
-            // reads Document state directly and caches nothing.
-            return true;
-        }
         let mut subjects = FxHashSet::default();
-        for &(node, state) in &observed {
-            let Some(reached) = index
-                .selector_dependencies
-                .for_node(self, node)
-                .attributes
-                .state_subjects(self, node, state)
-            else {
+        for &(node, state) in changed {
+            let attributes = &index.selector_dependencies.for_node(self, node).attributes;
+            if !attributes.observes(state) {
+                continue;
+            }
+            let Some(reached) = attributes.state_subjects(self, node, state) else {
                 return false;
             };
             subjects.extend(reached);
         }
-        if subjects.is_empty() {
-            return true;
-        }
-        let mut subjects: Vec<_> = subjects.into_iter().collect();
-        subjects.sort_unstable();
-        {
+        if !subjects.is_empty() {
             let mut cache = self.selector_cache.borrow_mut();
             for &subject in &subjects {
                 cache.invalidate(subject);
             }
         }
-        // Descendants keep their selector matches: every element whose match
-        // changed is a subject. They can still inherit changed values.
+        // UA defaults are computed directly. A change to one can restyle its
+        // element without affecting the cached author selector matches.
+        subjects.extend(ua_subjects);
+        if subjects.is_empty() {
+            return true;
+        }
+        let mut subjects: Vec<_> = subjects.into_iter().collect();
+        subjects.sort_unstable();
+        // Descendants can inherit changed values while keeping their matches.
         self.invalidate_style_subtrees(&subjects, false);
         self.mark_dom_revision_attributed();
         for &subject in &subjects {
@@ -4707,11 +4701,18 @@ mod tests {
 
         let outside = dom.get_by_id("outside").unwrap();
         let before = selectors(&dom, outside);
+        let outside_outline = |dom: &Dom| value_of(dom, "outside", "outline-style");
+        assert_ne!(outside_outline(&dom).as_deref(), Some("auto"));
         focus(&mut dom, Some("outside"));
         dom.set_active_element(Some(outside));
+        // HTML Rendering #phrasing-content-3: keyboard focus still
+        // applies the UA outline, independently of the author rule guard.
+        assert_eq!(outside_outline(&dom).as_deref(), Some("auto"));
         assert!(std::rc::Rc::ptr_eq(&before, &selectors(&dom, outside)));
         focus(&mut dom, Some("inside"));
         dom.set_active_element(dom.get_by_id("inside"));
+        assert_ne!(outside_outline(&dom).as_deref(), Some("auto"));
+        assert!(std::rc::Rc::ptr_eq(&before, &selectors(&dom, outside)));
         assert_eq!(value_of(&dom, "inside", "color").as_deref(), Some("red"));
         assert_eq!(value_of(&dom, "inside", "width").as_deref(), Some("3px"));
         assert_style_values_match_cold(&mut dom);

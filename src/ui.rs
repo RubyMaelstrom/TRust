@@ -777,7 +777,7 @@ fn item_kind_style(kind: crate::layout2::ItemKind) -> Style {
         ItemKind::Heading(_) => Style::new().fg(theme::NEON_CYAN),
         ItemKind::Quote => Style::new().fg(theme::DIM),
         ItemKind::Pre => Style::new().fg(theme::NEON_GREEN),
-        ItemKind::Form => Style::new().fg(theme::PASTEL_GREEN),
+        ItemKind::Form | ItemKind::Range(_) => Style::new().fg(theme::PASTEL_GREEN),
         ItemKind::Image => Style::new().fg(theme::DIM).add_modifier(Modifier::ITALIC),
         ItemKind::Border => Style::new().fg(theme::DIM),
         ItemKind::Text => Style::new().fg(theme::TEXT),
@@ -1556,8 +1556,24 @@ fn form_status(g: &BrowserView, form: usize, field: usize) -> String {
         FieldKind::Checkbox => format!(" {} — Enter toggles ", field.name),
         FieldKind::Radio => format!(" {} — Enter selects ", field.name),
         FieldKind::Select(_) => format!(" {} — Enter cycles options ", field.name),
+        FieldKind::Range(_) => range_status(
+            field,
+            if field.disabled {
+                "disabled"
+            } else {
+                "Enter adjusts"
+            },
+        ),
         FieldKind::File(_) => format!(" {} — Enter chooses files ", field.name),
         _ => format!(" {} — Enter edits ", field.name),
+    }
+}
+
+fn range_status(field: &crate::doc::Field, hint: &str) -> String {
+    if field.name.is_empty() {
+        format!(" {} · {hint} ", field.value)
+    } else {
+        format!(" {} {} · {hint} ", field.name, field.value)
     }
 }
 
@@ -1716,8 +1732,11 @@ fn status_bar(app: &App) -> Paragraph<'_> {
         (" LINK:DOWN ", theme::NEON_PINK)
     };
     let laid_out = app.browser.as_ref().map(|g| g.doc.laid_out());
+    let range = app.adjusting_range();
     let hint = if app.file_dialog.is_some() {
         "· ←→ choose · Enter activate · S save · O open · Esc cancel · Tab COMMAND"
+    } else if range.is_some() {
+        "· Enter or Esc done"
     } else {
         match (app.mode, laid_out, app.char_mode()) {
             (Mode::Session, _, _) if app.viewer.is_some() => "· ← Esc close · Tab cmds",
@@ -1787,14 +1806,15 @@ fn status_bar(app: &App) -> Paragraph<'_> {
     let selection = app
         .selected_link()
         .filter(|_| !app.notice && app.viewer.is_none() && app.mode != Mode::Find);
-    let middle = match (&app.viewer, &selection) {
+    let middle = match (&app.viewer, &selection, range.filter(|_| !app.notice)) {
         // While viewing an image: its dimensions and type (unless a
         // notice — e.g. a failed re-encode — needs the bar).
-        (Some(v), _) if !app.notice => format!(" {} — {} ", v.url, v.info),
-        (_, Some(Link::Form { form, field })) => {
+        (Some(v), _, _) if !app.notice => format!(" {} — {} ", v.url, v.info),
+        (_, _, Some(field)) => range_status(field, "arrows adjust · Home/End limits"),
+        (_, Some(Link::Form { form, field }), _) => {
             form_status(app.browser.as_ref().unwrap(), *form, *field)
         }
-        (_, Some(link)) => format!(" → {link} "),
+        (_, Some(link), _) => format!(" → {link} "),
         _ => format!(" {} ", app.status),
     };
     spans.push(Span::styled(middle, Style::new().fg(theme::NEON_CYAN)));

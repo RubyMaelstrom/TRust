@@ -319,14 +319,12 @@ impl Dom {
         if let Some(registry) = self.properties.javascript.get(&document) {
             custom.extend(registry.keys().cloned());
         }
-        if let Some(pseudo) = pseudo {
-            custom.extend(
-                self.cascaded_maps(id)
-                    .pseudo(pseudo)
-                    .keys()
-                    .filter(|n| n.starts_with("--"))
-                    .cloned(),
-            );
+        let mut part = pseudo;
+        while let Some(pseudo) = part {
+            if let Some(map) = self.cascaded_maps(id).pseudo(pseudo) {
+                custom.extend(map.keys().filter(|n| n.starts_with("--")).cloned());
+            }
+            part = pseudo.style_parent();
         }
         let mut current = Some(id);
         while let Some(node) = current {
@@ -440,7 +438,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         };
         let inherited = || {
             match pseudo {
-                Some(_) => self.custom_prop(id, name),
+                Some(which) => match which.style_parent() {
+                    Some(parent) => match self.registered_custom_value(id, Some(parent), name) {
+                        VarResult::Resolved(value) => Some(value),
+                        _ => None,
+                    },
+                    None => self.custom_prop(id, name),
+                },
                 None => self
                     .style_parent(id)
                     .and_then(|parent| self.custom_prop(parent, name)),

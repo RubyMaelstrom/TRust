@@ -5,7 +5,7 @@
 //! with chrome/scroll transforms by the frontend, never reverse-engineered
 //! from Vello drawing operations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::doc::{FieldKind, Form};
 use crate::dom::{Dom, NodeId};
@@ -22,6 +22,7 @@ pub enum Role {
     Button,
     TextInput,
     SpinButton,
+    Slider,
     PasswordInput,
     Textarea,
     Checkbox,
@@ -105,6 +106,7 @@ impl SemanticTree {
         controls: &ControlMap,
         focused: Option<NodeId>,
     ) -> Self {
+        let mut range_names = range_control_names(dom, boxes, controls, forms);
         let mut nodes = Vec::new();
         let root_children = dom
             .flat_children(dom.document())
@@ -140,6 +142,7 @@ impl SemanticTree {
                     | Role::Button
                     | Role::TextInput
                     | Role::SpinButton
+                    | Role::Slider
                     | Role::PasswordInput
                     | Role::Textarea
                     | Role::Checkbox
@@ -151,8 +154,12 @@ impl SemanticTree {
                 .and_then(|(form, field)| forms.get(*form)?.fields.get(*field));
             let mut actions = Vec::new();
             if interactive {
-                actions.push(Action::Focus);
-                actions.push(Action::Activate);
+                if role != Role::Slider || field.is_some_and(|field| !field.disabled) {
+                    actions.push(Action::Focus);
+                }
+                if role != Role::Slider {
+                    actions.push(Action::Activate);
+                }
                 actions.push(Action::ScrollIntoView);
             }
             if matches!(
@@ -168,15 +175,17 @@ impl SemanticTree {
             if matches!(role, Role::TextInput | Role::PasswordInput | Role::Textarea) {
                 actions.push(Action::SetSelection);
             }
-            // HTML-AAM #el-input-number and ARIA #spinbutton: expose the
-            // numeric range and native increment/decrement operations.
-            if role == Role::SpinButton && dom.input_mutable(node) {
+            // HTML-AAM #el-input-number and #el-input-range: expose the
+            // native numeric range and increment/decrement operations.
+            let numeric_control = matches!(role, Role::SpinButton | Role::Slider);
+            if numeric_control && dom.input_mutable(node) {
                 actions.push(Action::Increment);
                 actions.push(Action::Decrement);
+                if role == Role::Slider {
+                    actions.push(Action::SetValue);
+                }
             }
-            let numeric = (role == Role::SpinButton)
-                .then(|| dom.numeric_input(node))
-                .flatten();
+            let numeric = numeric_control.then(|| dom.numeric_input(node)).flatten();
             let children = dom
                 .flat_children(node)
                 .into_iter()
@@ -190,7 +199,9 @@ impl SemanticTree {
             let name = if role == Role::Generic {
                 String::new()
             } else {
-                accessible_name(dom, node, field.map(|field| field.label.as_str()))
+                range_names.remove(&node).unwrap_or_else(|| {
+                    accessible_name(dom, node, field.map(|field| field.label.as_str()))
+                })
             };
             nodes.push(SemanticNode {
                 id: Self::DOM_BASE + node as u64,
@@ -201,6 +212,9 @@ impl SemanticTree {
                     FieldKind::Password => Some(String::new()),
                     FieldKind::Hidden => None,
                     FieldKind::Number => Some(field.editing_value().to_string()),
+                    FieldKind::Range(_) => dom
+                        .attr(node, "aria-valuetext")
+                        .map(|text| crate::dom::display_text(text).into_owned()),
                     // The selection summary, not the filename-mode value.
                     FieldKind::File(_) => Some(field.label.clone()),
                     _ => Some(field.value.clone()),
@@ -235,6 +249,93 @@ impl SemanticTree {
     }
 }
 
+/// AccName 1.2 #comp_labelledby / #comp_label / #comp_host_language_label.
+/// Index IDs once per DOM tree containing a slider. Use the DOM's labeled
+/// control algorithm for both `for` and implicitly wrapping labels.
+fn range_control_names(
+    dom: &Dom,
+    boxes: &HashMap<NodeId, PxRect>,
+    controls: &ControlMap,
+    forms: &[Form],
+) -> HashMap<NodeId, String> {
+    let mut scopes: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
+    for (&node, &(form, field)) in controls {
+        if boxes.contains_key(&node)
+            && forms
+                .get(form)
+                .and_then(|form| form.fields.get(field))
+                .is_some_and(|field| matches!(field.kind, FieldKind::Range(_)))
+        {
+            scopes.entry(dom.tree_scope(node)).or_default().insert(node);
+        }
+    }
+    let mut names: HashMap<NodeId, String> = HashMap::new();
+    for (scope, ranges) in scopes {
+        let mut ids = HashMap::new();
+        let mut labels = Vec::new();
+        for node in dom.descendants(scope) {
+            if let Some(id) = dom.attr(node, "id") {
+                ids.entry(id).or_insert(node);
+            }
+            if dom.tag_name(node) == Some("label") {
+                labels.push(node);
+            }
+        }
+        for label in labels {
+            if let Some(control) =
+                dom.labeled_control_with(label, |_, target| ids.get(target).copied())
+                && ranges.contains(&control)
+            {
+                let text = label_text(dom, label);
+                if !text.is_empty() {
+                    let name = names.entry(control).or_default();
+                    if !name.is_empty() {
+                        name.push(' ');
+                    }
+                    name.push_str(&text);
+                }
+            }
+        }
+        for node in ranges {
+            let mut seen = HashSet::new();
+            let references = dom
+                .attr(node, "aria-labelledby")
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .filter_map(|id| ids.get(id).copied())
+                .filter(|&target| seen.insert(target))
+                .map(|target| label_text(dom, target))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let name = if !references.is_empty() {
+                references
+            } else if let Some(label) = dom
+                .attr(node, "aria-label")
+                .filter(|label| !label.trim().is_empty())
+            {
+                label.to_string()
+            } else if let Some(name) = names.remove(&node) {
+                name
+            } else {
+                dom.attr(node, "title").unwrap_or("").to_string()
+            };
+            names.insert(node, crate::dom::display_text(&name).into_owned());
+        }
+    }
+    names
+}
+
+fn label_text(dom: &Dom, node: NodeId) -> String {
+    dom.attr(node, "aria-label")
+        .filter(|label| !label.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| dom.text_content(node))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn semantic_id(dom: &Dom, boxes: &HashMap<NodeId, PxRect>, node: NodeId) -> Option<u64> {
     (boxes.contains_key(&node) && !dom.is_hidden(node) && !dom.visibility_hidden(node))
         .then_some(SemanticTree::DOM_BASE + node as u64)
@@ -265,6 +366,7 @@ fn node_role(dom: &Dom, node: NodeId, controls: &ControlMap, forms: &[Form]) -> 
         return match field.kind {
             FieldKind::Text => Role::TextInput,
             FieldKind::Number => Role::SpinButton,
+            FieldKind::Range(_) => Role::Slider,
             FieldKind::Password => Role::PasswordInput,
             FieldKind::Textarea => Role::Textarea,
             FieldKind::Checkbox => Role::Checkbox,
@@ -353,5 +455,63 @@ mod tests {
                 .any(|node| { node.role == Role::TextInput && node.name == "Name" })
         );
         assert_eq!(tree.nodes[0].name, "Example");
+    }
+
+    #[test]
+    fn native_range_has_numeric_slider_semantics() {
+        // HTML-AAM 90cf7d9 #el-input-range and Core-AAM #role-map-slider.
+        let mut dom = Dom::parse_document(
+            r#"<form><label for=width>Width</label>
+            <label>in pixels <input id=width name=width title='Fallback' aria-valuetext='256 pixels'
+                type=range min=64 max=512 step=64 value=96></label>
+            <label>Ignored <input type=range disabled aria-label='Disabled'></label>
+            <span id=caption hidden>Preferred name</span>
+            <label>Ignored <input type=range aria-label='Alternate' aria-labelledby=caption></label></form>"#,
+        );
+        let node = dom.get_by_id("width").unwrap();
+        assert!(dom.set_input_value(node, "256", false));
+        let base = url::Url::parse("https://example.com/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let layout = crate::layout2::lay_out_graphical(
+            &dom,
+            &base,
+            crate::layout2::Viewport::new(500.0, 300.0),
+            &forms,
+            &controls,
+            &Default::default(),
+        );
+        let tree = SemanticTree::for_document(&dom, &layout.boxes, &forms, &controls, Some(node));
+        let slider = tree
+            .nodes
+            .iter()
+            .find(|entry| entry.dom_node == Some(node))
+            .unwrap();
+        assert_eq!(slider.role, Role::Slider);
+        assert_eq!(slider.name, "Width in pixels");
+        assert_eq!(slider.value.as_deref(), Some("256 pixels"));
+        assert_eq!(
+            (slider.numeric_min, slider.numeric_value, slider.numeric_max),
+            (Some(64.0), Some(256.0), Some(512.0))
+        );
+        assert!(
+            slider.actions.contains(&Action::Increment)
+                && slider.actions.contains(&Action::SetValue)
+        );
+        let disabled = tree
+            .nodes
+            .iter()
+            .find(|entry| entry.name == "Disabled")
+            .unwrap();
+        assert_eq!(disabled.role, Role::Slider);
+        assert!(
+            !disabled.actions.contains(&Action::Increment)
+                && !disabled.actions.contains(&Action::SetValue)
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|entry| entry.role == Role::Slider && entry.name == "Preferred name")
+        );
+        assert_eq!(forms[0].fields[0].default_value, "128");
     }
 }

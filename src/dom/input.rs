@@ -664,6 +664,19 @@ impl Dom {
     pub fn input_value(&self, id: NodeId) -> String {
         self.style_view().input_value(id)
     }
+    /// Execute a native slider default against the current document, even
+    /// when the frontend's last presentation predates an event handler edit.
+    pub(crate) fn edit_range(&mut self, id: NodeId, edit: crate::doc::RangeEdit) -> bool {
+        let Some(constraints) = self.numeric_input(id) else {
+            return false;
+        };
+        if constraints.kind != NumericType::Range || !self.is_dom_connected(id) {
+            return false;
+        }
+        constraints
+            .edit_range(&self.input_value(id), edit)
+            .is_some_and(|value| self.set_input_value(id, &value, true))
+    }
     pub fn set_input_value(&mut self, id: NodeId, value: &str, user: bool) -> bool {
         if !self.is_valid(id) {
             return false;

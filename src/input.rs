@@ -379,7 +379,11 @@ impl NumericInput {
                 let q = self.quotient(n, step);
                 let lower = self.grid(q.floor(), step);
                 let upper = self.grid(q.ceil(), step);
-                if lower >= min && (upper > upper_bound || n - lower < upper - n) {
+                // Compare positions on the same grid used for mismatch.
+                // Decimal halfway cases such as 0.3 on a 0.2 grid can end
+                // up one binary64 ULP short of the midpoint.
+                let nearer_lower = q - q.floor() < 0.5 - Self::grid_tolerance(q);
+                if lower >= min && (upper > upper_bound || nearer_lower) {
                     n = lower;
                 } else if upper <= upper_bound {
                     n = upper;
@@ -401,10 +405,20 @@ impl NumericInput {
 
     // Round only within a few floating-point ULPs, never an absolute epsilon:
     // a 1e-12 step is just as real as a unit step.
+    fn grid_tolerance(q: f64) -> f64 {
+        (q.abs().max(1.0) * f64::EPSILON * 4.0).min(1e-7)
+    }
+
     fn quotient(self, n: f64, step: f64) -> f64 {
-        let q = (n - self.base) / step;
-        if (q - q.round()).abs() <= (q.abs() * f64::EPSILON * 4.0).min(1e-7) {
-            q.round()
+        let delta = n - self.base;
+        let q = if delta.is_finite() {
+            delta / step
+        } else {
+            n / step - self.base / step
+        };
+        let rounded = q.round();
+        if rounded != 0.0 && (q - rounded).abs() <= Self::grid_tolerance(q) {
+            rounded
         } else {
             q
         }
@@ -436,6 +450,71 @@ impl NumericInput {
             q.is_finite() && q.fract() != 0.0
         })
     }
+
+    /// HTML #range-state-(type=range): apply the same bounds and step grid to
+    /// native manipulation as to an assignment. `step=any` enables arbitrary
+    /// pointer positions and uses one percent of the span for an arrow key.
+    pub(crate) fn edit_range(self, current: &str, edit: crate::doc::RangeEdit) -> Option<String> {
+        use crate::doc::RangeEdit;
+
+        debug_assert_eq!(self.kind, NumericType::Range);
+        let min = self.min.unwrap();
+        let max = self.max.unwrap();
+        if max <= min {
+            return None;
+        }
+        let before = self.kind.parse(current)?;
+        let candidate = match edit {
+            RangeEdit::SetFraction(fraction) if fraction.is_finite() => {
+                if fraction <= 0.0 {
+                    min
+                } else if fraction >= 1.0 {
+                    max
+                } else {
+                    let width = max - min;
+                    if width.is_finite() {
+                        width.mul_add(fraction, min)
+                    } else {
+                        min * (1.0 - fraction) + max * fraction
+                    }
+                }
+            }
+            RangeEdit::SetValue(value) if value.is_finite() => value,
+            RangeEdit::SetEndpoint { high } => {
+                if high {
+                    max
+                } else {
+                    min
+                }
+            }
+            RangeEdit::Step(direction) if direction != 0 => {
+                if self.step.is_some() {
+                    let value = self
+                        .stepped(current, direction < 0, direction.saturating_abs())
+                        .ok()??;
+                    return (self.kind.parse(&value)? != before).then_some(value);
+                }
+                let width = max - min;
+                let step = if width.is_finite() {
+                    width / 100.0
+                } else {
+                    max / 100.0 - min / 100.0
+                };
+                let next = step.mul_add(f64::from(direction), before);
+                if next != before {
+                    next
+                } else if direction > 0 {
+                    before.next_up()
+                } else {
+                    before.next_down()
+                }
+            }
+            _ => return None,
+        };
+        let value = self.sanitize(&self.kind.format(candidate.clamp(min, max)));
+        (self.kind.parse(&value)? != before).then_some(value)
+    }
+
     /// HTML #dom-input-stepup: method direction is distinct from the signed
     /// Web IDL count, including during alignment and the direction guard.
     pub(crate) fn stepped(
@@ -529,6 +608,100 @@ mod tests {
         assert_eq!(reversed.sanitize("20"), "19");
         assert_eq!(reversed.stepped("19", false, 1), Ok(None));
     }
+
+    #[test]
+    fn native_range_actions_share_the_sanitized_step_grid() {
+        use crate::doc::RangeEdit::{self, *};
+
+        // HTML c4aab9e #range-state-(type=range) and #concept-input-min-zero.
+        let range = NumericInput::new(NumericType::Range, Some("0"), Some("93"), Some("20"), None);
+        assert_eq!(
+            range.edit_range("40", SetValue(50.0)).as_deref(),
+            Some("60")
+        );
+        assert_eq!(
+            range.edit_range("40", SetFraction(1.0)).as_deref(),
+            Some("80")
+        );
+        assert_eq!(range.edit_range("60", SetFraction(0.63)), None);
+        assert_eq!(range.edit_range("80", Step(10)), None);
+        assert_eq!(range.edit_range("60", SetFraction(f64::NAN)), None);
+        let decimal =
+            NumericInput::new(NumericType::Range, Some("0"), Some("1"), Some("0.2"), None);
+        assert_eq!(decimal.sanitize("0.3"), "0.4");
+
+        let range = NumericInput::new(
+            NumericType::Range,
+            None,
+            Some("1.5"),
+            Some("0.5"),
+            Some("0.25"),
+        );
+        assert_eq!(
+            range
+                .edit_range("0.75", SetEndpoint { high: false })
+                .as_deref(),
+            Some("0.25")
+        );
+        assert_eq!(
+            range
+                .edit_range("0.75", SetEndpoint { high: true })
+                .as_deref(),
+            Some("1.25")
+        );
+        let range = NumericInput::new(
+            NumericType::Range,
+            Some("-1e308"),
+            Some("1e308"),
+            Some("any"),
+            None,
+        );
+        assert_eq!(
+            range.edit_range("0", SetFraction(0.25)).as_deref(),
+            Some("-5e+307")
+        );
+        assert_eq!(range.stepped("0", false, 1), Err(()));
+        assert!(parse_number(&range.edit_range("0", Step(1)).unwrap()).unwrap() > 0.0);
+        let range = NumericInput::new(
+            NumericType::Range,
+            Some("-1e308"),
+            Some("1.5e308"),
+            Some("1e308"),
+            None,
+        );
+        assert_eq!(
+            range.edit_range("0", SetFraction(1.0)).as_deref(),
+            Some("1e+308")
+        );
+        let range = NumericInput::new(
+            NumericType::Range,
+            Some("-1e308"),
+            Some("1"),
+            Some("any"),
+            None,
+        );
+        assert_eq!(
+            range.edit_range("0", SetFraction(1.0)).as_deref(),
+            Some("1")
+        );
+        let range = NumericInput::new(
+            NumericType::Range,
+            Some("0"),
+            Some("5e-324"),
+            Some("any"),
+            None,
+        );
+        assert_eq!(range.edit_range("0", Step(1)).as_deref(), Some("5e-324"));
+
+        assert_eq!(
+            RangeEdit::for_key("ArrowRight", false, true),
+            Some(Step(-1))
+        );
+        assert_eq!(RangeEdit::for_key("ArrowUp", true, false), Some(Step(-1)));
+        assert_eq!(RangeEdit::for_key("ArrowDown", true, true), Some(Step(-1)));
+        assert_eq!(RangeEdit::for_key("Enter", false, false), None);
+    }
+
     #[test]
     fn numeric_input_calendar_domains() {
         for (kind, value, number) in [

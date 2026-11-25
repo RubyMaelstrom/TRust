@@ -300,6 +300,8 @@ pub enum ItemKind {
     Link,
     /// A form control, painted and edited through its element `node`.
     Form,
+    /// One visible segment of a terminal range slider.
+    Range(RangeTrack),
     /// An image with resource identity, sizing, and an alt-text fallback.
     Image,
     /// A generated border glyph (box-drawing) — rendered as quiet structural
@@ -315,6 +317,18 @@ pub enum ItemKind {
     /// is retained in the row, but it paints and receives pointer input after
     /// all page layers. It never displaces authored text or poster images.
     MediaControl,
+}
+
+/// Slider position in terminal cells, before scrollport and paint clipping.
+/// Each vertical segment has its own row in the track; horizontal segments
+/// keep the number of columns clipped from the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeTrack {
+    pub vertical: bool,
+    pub reversed: bool,
+    pub length: u16,
+    pub offset: u16,
+    pub thumb: u16,
 }
 
 /// Visible portion of an image, relative to its original terminal-cell box.
@@ -401,6 +415,16 @@ pub struct Emphasis {
 }
 
 impl Item {
+    pub(crate) fn clip_range_columns(&mut self, columns: usize) {
+        if let ItemKind::Range(track) = &mut self.kind
+            && !track.vertical
+        {
+            track.offset = track
+                .offset
+                .saturating_add(columns.min(u16::MAX as usize) as u16);
+        }
+    }
+
     /// Whether the user can select and act on this item.
     pub fn is_interactive(&self) -> bool {
         self.link.is_some()
@@ -989,7 +1013,8 @@ pub fn effective_row<'a>(
         for (bi, it) in brow.items.iter().enumerate() {
             // Window through this region's nested carousels first (buffer-
             // relative column shift/clip); no carousels ⇒ the item's own col.
-            let Some(bcol) = visible_col(&rg.carousels, buf_idx, it) else {
+            let Some((bcol, visible_width, cut)) = carousel_place(&rg.carousels, buf_idx, it)
+            else {
                 continue; // a nested strip clipped this item out of its band
             };
             if bcol >= rg.width {
@@ -998,7 +1023,14 @@ pub fn effective_row<'a>(
             let mut it = it.clone();
             it.col = bcol;
             let max_w = rg.width - it.col;
-            if it.width > max_w {
+            if matches!(it.kind, ItemKind::Range(_)) {
+                let width = visible_width.min(max_w);
+                if cut > 0 || width < it.width {
+                    it.text = slice_display(&it.text, cut, usize::from(width));
+                    it.width = display_width(&it.text) as u16;
+                    it.clip_range_columns(cut);
+                }
+            } else if it.width > max_w {
                 if it.text.is_empty() {
                     // An image box: clip the reserved box to the scrollport.
                     it.width = max_w;
