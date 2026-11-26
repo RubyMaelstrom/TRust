@@ -656,10 +656,11 @@ impl LayoutCache {
         }
         // Reject oversized results before allocating a copy. The source's
         // Vec capacities conservatively cover the retained clone's storage.
-        let fragment_payload = fragment_bytes(fragment, &mut self.shared_bytes);
-        if fragment_payload > MAX_ENTRY_BYTES {
+        let Some(fragment_payload) =
+            fragment_bytes(fragment, &mut self.shared_bytes, MAX_ENTRY_BYTES)
+        else {
             return;
-        }
+        };
         let fragment = fragment.clone();
         let mut retained_tracks = GridTrackMap::new();
         fn collect(frag: &Frag, tracks: &GridTrackMap, out: &mut GridTrackMap) {
@@ -777,8 +778,13 @@ impl SharedBytes {
     }
 }
 
-fn fragment_bytes(fragment: &Frag, shared: &mut SharedBytes) -> usize {
-    fn visit(fragment: &Frag, shared: &mut SharedBytes, contexts: &mut FxHashSet<usize>) -> usize {
+fn fragment_bytes(fragment: &Frag, shared: &mut SharedBytes, limit: usize) -> Option<usize> {
+    fn visit(
+        fragment: &Frag,
+        shared: &mut SharedBytes,
+        contexts: &mut FxHashSet<usize>,
+        remaining: &mut usize,
+    ) -> Option<()> {
         let own = match &fragment.kind {
             FragKind::Line(line) => {
                 let contexts = line
@@ -792,34 +798,43 @@ fn fragment_bytes(fragment: &Frag, shared: &mut SharedBytes) -> usize {
                     )
                     .map(|piece| piece.shaping_bytes(contexts))
                     .sum::<usize>();
-                shared.line(line) + contexts
+                shared.line(line).saturating_add(contexts)
             }
             FragKind::TableCell(layers) => std::mem::size_of_val(layers.as_ref()),
             FragKind::Oof(b, placeholder) => {
                 // Count every shared dependency conservatively, even when also
                 // reachable from another cache entry or the box-tree cache.
                 let inl = &placeholder.ctx;
-                shared.boxed(b)
-                    + size_of::<super::flow::OofStatic>()
-                    + inl.font_family.capacity()
-                    + inl.language.as_ref().map_or(0, String::capacity)
-                    + inl.link.as_ref().map_or(0, |link| link.retained_memory().0)
+                shared
+                    .boxed(b)
+                    .saturating_add(size_of::<super::flow::OofStatic>())
+                    .saturating_add(inl.font_family.capacity())
+                    .saturating_add(inl.language.as_ref().map_or(0, String::capacity))
+                    .saturating_add(inl.link.as_ref().map_or(0, |link| link.retained_memory().0))
             }
             _ => 0,
-        } + fragment
-            .paint
-            .collapsed_borders
-            .as_ref()
-            .map_or(0, |collapsed| collapsed.retained_bytes());
-        own + fragment.children.capacity() * size_of::<Frag>()
-            + fragment
-                .children
-                .iter()
-                .map(|child| visit(child, shared, contexts))
-                .sum::<usize>()
+        };
+        let bytes = own
+            .saturating_add(
+                fragment
+                    .paint
+                    .collapsed_borders
+                    .as_ref()
+                    .map_or(0, |collapsed| collapsed.retained_bytes()),
+            )
+            .saturating_add(fragment.children.capacity() * size_of::<Frag>());
+        // The remaining charges are nonnegative, including with per-subtree
+        // shaping deduplication. An over-budget prefix is enough to reject.
+        *remaining = remaining.checked_sub(bytes)?;
+        for child in &fragment.children {
+            visit(child, shared, contexts, remaining)?;
+        }
+        Some(())
     }
 
-    visit(fragment, shared, &mut FxHashSet::default())
+    let mut remaining = limit;
+    visit(fragment, shared, &mut FxHashSet::default(), &mut remaining)?;
+    Some(limit - remaining)
 }
 
 #[cfg(test)]
@@ -1739,8 +1754,8 @@ pub(super) mod tests {
             kinds(&item.fragment, &mut lines, &mut boxes);
             for _ in 0..2 {
                 assert_eq!(
-                    fragment_bytes(&item.fragment, &mut shared),
-                    fragment_bytes(&item.fragment, &mut SharedBytes::default())
+                    fragment_bytes(&item.fragment, &mut shared, usize::MAX),
+                    fragment_bytes(&item.fragment, &mut SharedBytes::default(), usize::MAX)
                 );
             }
         }
@@ -1755,8 +1770,8 @@ pub(super) mod tests {
         for entry in cache.entries.values().flatten() {
             if let Value::Item(item) = &entry.value {
                 assert_eq!(
-                    fragment_bytes(&item.fragment, &mut cached),
-                    fragment_bytes(&item.fragment, &mut SharedBytes::default())
+                    fragment_bytes(&item.fragment, &mut cached, usize::MAX),
+                    fragment_bytes(&item.fragment, &mut SharedBytes::default(), usize::MAX)
                 );
             }
         }
@@ -1781,6 +1796,138 @@ pub(super) mod tests {
         let live = cached.lines.len() - 1;
         cached.prune();
         assert_eq!(cached.lines.len(), live);
+    }
+
+    fn fixture_line() -> Arc<LineFrag> {
+        let dom = Dom::parse_document("<p>Alpha <em>beta</em> gamma delta epsilon ζήτα café</p>");
+        let base = Url::parse("https://example.test/").unwrap();
+        let layout = measure_retained_layout(
+            &dom,
+            &base,
+            Viewport::new(640., 480.),
+            &[],
+            &ControlMap::new(),
+            &ImageSizes::new(),
+        );
+        fn text_line(fragment: &Frag) -> Option<&LineFrag> {
+            match &fragment.kind {
+                FragKind::Line(line) if !line.pieces.is_empty() => Some(line),
+                _ => fragment.children.iter().find_map(text_line),
+            }
+        }
+        let mut line = text_line(&layout.fragments.unwrap().root).unwrap().clone();
+        let piece = &mut line.pieces[0];
+        let context = Arc::new(crate::text::context::ContextShape::new(
+            piece.item.text.clone().into(),
+            &crate::text::TextStyle::default(),
+        ));
+        let length = context.text.len();
+        piece.shaping = Some(crate::text::context::ContextSlice::new(context, 0..length));
+        Arc::new(line)
+    }
+
+    fn as_line(line: &Arc<LineFrag>) -> Frag {
+        let mut frag = Frag::empty();
+        frag.kind = FragKind::Line(Arc::clone(line));
+        frag
+    }
+
+    #[test]
+    fn fragment_budget_keeps_exact_admissible_bytes_and_context_sharing() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let first = fixture_line();
+        let second = Arc::new(LineFrag::clone(&first));
+        let mut root = Frag::empty();
+        root.children = vec![as_line(&first), as_line(&second)];
+
+        let mut shared = SharedBytes::default();
+        let mut shaping = FxHashSet::default();
+        let contexts: usize = first
+            .pieces
+            .iter()
+            .chain(&first.atom_boxes)
+            .map(|piece| piece.shaping_bytes(&mut shaping))
+            .sum();
+        assert!(contexts > 0 && first.laid.is_none() && second.laid.is_none());
+        let expected = shared.line(&first)
+            + shared.line(&second)
+            + contexts
+            + root.children.capacity() * size_of::<Frag>();
+        assert!(expected < MAX_ENTRY_BYTES);
+        assert_eq!(fragment_bytes(&root, &mut shared, expected), Some(expected));
+        assert_eq!(
+            fragment_bytes(&root, &mut SharedBytes::default(), MAX_ENTRY_BYTES),
+            Some(expected)
+        );
+        assert_eq!(fragment_bytes(&root, &mut shared, expected - 1), None);
+    }
+
+    #[test]
+    fn fragment_budget_preserves_visited_weak_memos_and_omits_the_tail() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let first = fixture_line();
+        let second = Arc::new(LineFrag::clone(&first));
+        let mut wide = Frag::empty();
+        wide.children = Vec::with_capacity(MAX_ENTRY_BYTES / size_of::<Frag>() + 1);
+        wide.children.push(as_line(&second));
+        let mut fragment = Frag::empty();
+        fragment.children = vec![as_line(&first), wide];
+
+        let mut shared = SharedBytes::default();
+        assert_eq!(
+            fragment_bytes(&fragment, &mut shared, MAX_ENTRY_BYTES),
+            None
+        );
+        assert_eq!(shared.lines.len(), 1);
+        assert!(shared.lines.contains_key(&(Arc::as_ptr(&first) as usize)));
+        assert!(!shared.lines.contains_key(&(Arc::as_ptr(&second) as usize)));
+
+        let tail = &fragment.children[1].children[0];
+        assert_eq!(
+            fragment_bytes(tail, &mut shared, MAX_ENTRY_BYTES),
+            fragment_bytes(tail, &mut SharedBytes::default(), MAX_ENTRY_BYTES),
+        );
+        assert_eq!(shared.lines.len(), 2);
+        assert!(shared.retained_bytes() <= MAX_BYTES);
+        drop(fragment);
+        drop(first);
+        drop(second);
+        shared.prune();
+        assert!(shared.lines.is_empty());
+    }
+
+    #[test]
+    fn fragment_budget_rejected_layout_matches_cold_geometry() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let paragraphs =
+            "<p>Alpha beta <b>gamma delta</b> epsilon ζήτα café. <em>One two three four.</em></p>"
+                .repeat(1536);
+        let mut dom = Dom::parse_document(&format!(
+            "<main style='display:flex;width:640px'><section>{paragraphs}</section></main>"
+        ));
+        let base = Url::parse("https://example.test/").unwrap();
+        let viewport = Viewport::new(640., 480.);
+        let controls = ControlMap::new();
+        let images = ImageSizes::new();
+        let measure =
+            |dom: &Dom| measure_retained_layout(dom, &base, viewport, &[], &controls, &images);
+        let warm = measure(&dom);
+        assert_eq!(
+            fragment_bytes(
+                &warm.fragments.as_ref().unwrap().root,
+                &mut SharedBytes::default(),
+                MAX_ENTRY_BYTES,
+            ),
+            None
+        );
+        let again = measure(&dom);
+        assert_eq!(warm.boxes, again.boxes);
+        assert!(dom.layout_cache.borrow().retained_bytes() <= MAX_BYTES);
+        dom.force_cold_style_layout_for_test();
+        let cold = measure(&dom);
+        assert_eq!(warm.boxes, cold.boxes);
+        assert_eq!(warm.tracks, cold.tracks);
+        assert_eq!(warm.scrolling_areas, cold.scrolling_areas);
     }
 
     #[test]
