@@ -2757,9 +2757,10 @@ impl Dom {
         if direction_changed {
             self.invalidate_auto_direction_subtrees(parent);
         }
-        let stable_shadow_text = character_data.is_some() && !empty_changed && !direction_changed;
+        let stable_character_data =
+            character_data.is_some() && !empty_changed && !direction_changed;
         // A shadow host's Text children are slottables (DOM #find-slotables).
-        let independent = (self.shadow_root(parent).is_none() || stable_shadow_text)
+        let independent = (self.shadow_root(parent).is_none() || stable_character_data)
             && self.proof_style_index().is_some_and(|index| {
                 let dependencies = index.selector_dependencies.for_node(self, parent);
                 !(direction_changed
@@ -2777,7 +2778,12 @@ impl Dom {
         let mut roots = self.svg_dirty_consumers(&[parent], false);
         roots.push(character_data.unwrap_or(parent));
         self.invalidate_layout_paths(roots);
-        self.mark_dom_revision_keeping_slots_attributed();
+        // DOM #concept-cd-replace and CSS Cascade 5 #inheriting: the
+        // same Text node keeps element, slot and raw attribute inputs.
+        // Geometry still reshapes its text. Changed computed rows,
+        // animation values and font generations retire inline records
+        // through their existing cache paths.
+        self.mark_dom_revision_keeping_slots_attributed(stable_character_data);
         self.paint_journal.note_self(parent);
         // CSS Lists 3 #inheriting-counters / Content 3 #quote-values:
         // counters and quote depth follow elements and generated content.

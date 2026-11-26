@@ -220,7 +220,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let clickable = self.render_clickable(id);
         if let Some(value) = self.computed_cache().borrow().1.inline_record(
             id,
-            self.epoch(),
+            self.inline_style_epoch(),
             clickable,
             parent,
             base,
@@ -234,7 +234,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if computation.can_publish(id) {
             self.computed_cache().borrow_mut().1.put_inline_record(
                 id,
-                self.epoch(),
+                self.inline_style_epoch(),
                 clickable,
                 parent.clone(),
                 base.clone(),
@@ -511,6 +511,114 @@ mod tests {
             InlineStyle::derive(&dom, x, &shifted, &base()).font_family,
             "monospace"
         );
+    }
+
+    #[test]
+    fn inline_records_follow_text_sensitive_selectors_and_inherited_context() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom = Dom::parse_document(
+            "<style>#target:empty{font-size:30px} #parent:dir(rtl) a{font-size:28px}</style>\
+             <section id=parent dir=auto lang=en><a id=target href=next>start</a></section>\
+             <div id=other lang=de style='font-size:24px'></div>",
+        );
+        let id = dom.get_by_id("target").unwrap();
+        let text = dom.child_iter(id).next().unwrap();
+        let parent = InlineStyle::root();
+        let derive = |dom: &Dom| InlineStyle::derive(dom, id, &parent, &base());
+        let initial = derive(&dom);
+        let before = dom.epoch;
+        let hits = dom.computed_cache.borrow().1.inline_hits.get();
+
+        dom.set_text(text, "several words");
+        assert_ne!(dom.epoch, before, "geometry must see the text edit");
+        assert_eq!(derive(&dom), initial);
+        if enabled() {
+            assert!(dom.computed_cache.borrow().1.inline_hits.get() > hits);
+        }
+        dom.set_text(text, "");
+        assert_eq!(derive(&dom).font_size, 30.);
+        dom.set_text(text, "אבג");
+        assert_eq!(derive(&dom).font_size, 28.);
+        dom.set_attr(id, "href", "changed");
+        assert_ne!(derive(&dom).link, initial.link);
+        dom.append(dom.get_by_id("other").unwrap(), id);
+        let moved = derive(&dom);
+        assert_eq!(moved.language.as_deref(), Some("de"));
+        assert_eq!(moved.font_size, 24.);
+    }
+
+    #[test]
+    fn inline_records_follow_snapshot_activation_mode() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom =
+            Dom::parse_document("<span id=sample data-trust-click data-trust-node=5>sample</span>");
+        let id = dom.get_by_id("sample").unwrap();
+        let parent = InlineStyle::root();
+        let derive = |dom: &Dom| InlineStyle::derive(dom, id, &parent, &base());
+        assert!(derive(&dom).link.is_some());
+        dom.set_render_clickables(Default::default(), true);
+        assert!(derive(&dom).link.is_none());
+    }
+
+    #[test]
+    fn inline_records_retain_only_unrelated_existing_live_custom_data_values() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom = Dom::parse_document(
+            "<style>#owner::before{content:attr(data-caption)}             #wrap:has(button[data-state=on]) > #probe{font-size:23px}</style>             <div id=wrap><button id=owner data-caption=first data-state=off>button</button>             <span id=probe>probe</span></div>",
+        );
+        dom.set_render_clickables(Default::default(), true);
+        let owner = dom.get_by_id("owner").unwrap();
+        let probe = dom.get_by_id("probe").unwrap();
+        let parent = InlineStyle::root();
+        let derive = |dom: &Dom| InlineStyle::derive(dom, probe, &parent, &base());
+        let original = derive(&dom);
+        let revision = dom.inline_style_epoch;
+        let hits = dom.computed_cache.borrow().1.inline_hits.get();
+        assert_eq!(
+            dom.pseudo_content(owner, PseudoEl::Before).as_deref(),
+            Some("first")
+        );
+
+        dom.set_attr(owner, "data-caption", "second");
+        assert_eq!(dom.inline_style_epoch, revision);
+        assert_eq!(derive(&dom), original);
+        if enabled() {
+            assert!(dom.computed_cache.borrow().1.inline_hits.get() > hits);
+        }
+        assert_eq!(
+            dom.pseudo_content(owner, PseudoEl::Before).as_deref(),
+            Some("second")
+        );
+
+        dom.set_attr(owner, "data-state", "on");
+        assert_ne!(dom.inline_style_epoch, revision);
+        assert_eq!(derive(&dom).font_size, 23.);
+        for (name, value) in [("data-inserted", "one"), ("lang", "tr"), ("href", "/next")] {
+            let before = dom.inline_style_epoch;
+            dom.set_attr(owner, name, value);
+            assert_ne!(dom.inline_style_epoch, before);
+        }
+        let before = dom.inline_style_epoch;
+        dom.remove_attr(owner, "data-caption");
+        assert_ne!(dom.inline_style_epoch, before);
+        dom.set_attribute_ns(
+            owner,
+            Some("urn:test:attributes"),
+            None,
+            "data-namespace",
+            "one",
+        );
+        let before = dom.inline_style_epoch;
+        dom.set_attr(owner, "data-namespace", "two");
+        assert_ne!(dom.inline_style_epoch, before);
+        assert_eq!(
+            dom.get_attribute_ns(owner, Some("urn:test:attributes"), "data-namespace"),
+            Some("two"),
+        );
+        dom.set_attr(owner, "data-trust-click", "old");
+        let before = dom.inline_style_epoch;
+        dom.set_attr(owner, "data-trust-click", "new");
+        assert_ne!(dom.inline_style_epoch, before);
     }
 
     #[test]

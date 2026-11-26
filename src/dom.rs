@@ -789,6 +789,9 @@ pub struct Dom {
     /// Monotonic mutation counter (bumped with `dirty`); synchronous geometry
     /// and content-dependent visibility observe every mutation.
     epoch: u64,
+    /// Direct DOM inputs of a retained inline style, beyond its computed row.
+    /// In-place stable Text edits leave these inputs unchanged.
+    inline_style_epoch: u64,
     /// HTML #dom-window-nameditem depends on element names and document-tree
     /// order, not style attributes or control values. A scalar revision lets
     /// the platform reuse its candidate snapshot without exporting it again.
@@ -1388,6 +1391,7 @@ impl Dom {
             presentation_dirty: _,
             detached_dirty_from: _,
             epoch,
+            inline_style_epoch: _,
             window_names_epoch,
             style_value_epoch,
             paint_journal: _,
@@ -2081,6 +2085,7 @@ impl Dom {
             presentation_dirty: false,
             detached_dirty_from: None,
             epoch: 0,
+            inline_style_epoch: 0,
             window_names_epoch: 0,
             style_value_epoch: 0,
             paint_journal: paint_journal::PaintJournal::default(),
@@ -2216,6 +2221,9 @@ impl Dom {
             // activation links (inherited by inline descendants) and fallback
             // content need rebuilding. Retain independent formatting contexts.
             if self.render_live != live {
+                // Legacy inline activation markers are interpreted only in
+                // snapshot mode, even when the node's clickability is equal.
+                self.inline_style_epoch = self.inline_style_epoch.wrapping_add(1);
                 self.paint_journal.global();
                 self.layout_cache.get_mut().clear();
                 self.box_tree_cache.get_mut().clear();
@@ -3252,15 +3260,18 @@ impl Dom {
     #[track_caller]
     fn mark_dom_revision(&mut self) {
         self.paint_journal.global();
-        self.mark_dom_revision_core();
+        self.mark_dom_revision_core(false);
         self.presentation_dirty = true;
     }
 
-    fn mark_dom_revision_core(&mut self) {
+    fn mark_dom_revision_core(&mut self, preserve_inline_styles: bool) {
         self.invalidate_untracked_svg_resources();
         self.slot_directory.take();
         self.dirty = true;
         self.epoch = self.epoch.wrapping_add(1);
+        if !preserve_inline_styles {
+            self.inline_style_epoch = self.inline_style_epoch.wrapping_add(1);
+        }
         // Diagnostic: record WHEN the DOM last changed, so we can size the
         // gap between DOM-stability and load-finish (the telemetry/idle
         // tail). Gated on the trace flag, read once: every tree mutation
@@ -3283,9 +3294,9 @@ impl Dom {
     /// slots and their names as they were: Text and other attribute changes.
     /// DOM #find-a-slot reads nothing else, so the slot directory stays
     /// valid. The caller notes what it changed in the paint journal.
-    fn mark_dom_revision_keeping_slots_attributed(&mut self) {
+    fn mark_dom_revision_keeping_slots_attributed(&mut self, preserve_inline_styles: bool) {
         let slots = self.slot_directory.take();
-        self.mark_dom_revision_core();
+        self.mark_dom_revision_core(preserve_inline_styles);
         if let Some(slots) = slots {
             let _ = self.slot_directory.set(slots);
         }
@@ -3387,10 +3398,16 @@ impl Dom {
 
     /// An attribute change on `id` (its own styling/box may have changed).
     fn touch_attr(&mut self, id: NodeId, name: &str) {
-        self.touch_attr_with_old_class(id, name, None);
+        self.touch_attr_with_old_class(id, name, None, false);
     }
 
-    fn touch_attr_with_old_class(&mut self, id: NodeId, name: &str, old_class: Option<&str>) {
+    fn touch_attr_with_old_class(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        old_class: Option<&str>,
+        custom_data_value_only: bool,
+    ) {
         if name.eq_ignore_ascii_case("id") {
             let consumers = self.svg_dirty_consumers(&[id], true);
             self.invalidate_layout_paths(consumers);
@@ -3420,11 +3437,20 @@ impl Dom {
             self.class_cache.get_mut().invalidate(id);
         }
         let impact = self.invalidate_attribute_selectors(id, name, old_class);
+        // HTML #embedding-custom-non-visible-data-with-the-data-*-attributes:
+        // an existing custom data value has no built-in presentation meaning.
+        // On a connected element, an empty selector impact proves that no
+        // other selector subject changed. CSS Values 5 #attr-notation still
+        // resolves against the originating element; expire its own computed
+        // values, flat-tree descendants, and layout by the usual route.
+        let preserve_inline_styles = custom_data_value_only
+            && impact.as_ref().is_some_and(Vec::is_empty)
+            && self.is_dom_connected(id);
         self.invalidate_attribute_style_values(id, name, impact);
         if name.eq_ignore_ascii_case("name") && self.tag_name(id) == Some("slot") {
             self.mark_dom_revision_attributed();
         } else {
-            self.mark_dom_revision_keeping_slots_attributed();
+            self.mark_dom_revision_keeping_slots_attributed(preserve_inline_styles);
         }
         self.paint_journal.note(id);
         self.record_geometry_dirty(id, DirtyKind::Attr);
@@ -5893,8 +5919,9 @@ impl Dom {
             // pushed a duplicate lowercase attr beside the parser's cased one
             // and left reads (case-insensitive, first match) on the stale
             // value — a D3-style `setAttribute("viewBox", …)` never took.
-            let target = target.folded(qname.ns == ns!(html) && html_document);
-            let (identity, form_attribute) =
+            let html_element = qname.ns == ns!(html) && html_document;
+            let target = target.folded(html_element);
+            let (identity, form_attribute, custom_data_value_only) =
                 if let Some(a) = attrs.iter_mut().find(|a| target.matches(&a.name)) {
                     let identity = different_identity(&a.name);
                     let cssom_reset = is_inline_style_attribute(&a.name)
@@ -5903,8 +5930,26 @@ impl Dom {
                     if *a.value == *value && !canvas_reset && !cssom_reset && !input_reset {
                         return identity;
                     }
+                    // Keep namespaced, newly inserted and internal snapshot
+                    // attributes on the ordinary DOM-revision path.
+                    let custom_data_value_only = self.render_live
+                        && html_element
+                        && matches!(target, FoldedAttributeTarget::Qualified(_))
+                        && a.name.ns.is_empty()
+                        && a.name.prefix.is_none()
+                        && a.name.local.strip_prefix("data-").is_some_and(|suffix| {
+                            !suffix.is_empty()
+                                && !suffix.starts_with("trust-")
+                                && suffix.bytes().all(
+                                    |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'),
+                                )
+                        });
                     a.value = StrTendril::from(value);
-                    (identity, str::eq_ignore_ascii_case(&a.name.local, "form"))
+                    (
+                        identity,
+                        str::eq_ignore_ascii_case(&a.name.local, "form"),
+                        custom_data_value_only,
+                    )
                 } else {
                     let name = target.new_name();
                     let identity = different_identity(&name);
@@ -5913,7 +5958,7 @@ impl Dom {
                         name,
                         value: StrTendril::from(value),
                     });
-                    (identity, form_attribute)
+                    (identity, form_attribute, false)
                 };
             if form_attribute {
                 self.refresh_input_form_reference(id);
@@ -5924,7 +5969,12 @@ impl Dom {
             } else if scheme_meta || self.color_scheme_meta_attribute(id, invalidated_attribute) {
                 self.touch_style_at(id);
             }
-            self.touch_attr_with_old_class(id, invalidated_attribute, old_class.as_deref());
+            self.touch_attr_with_old_class(
+                id,
+                invalidated_attribute,
+                old_class.as_deref(),
+                custom_data_value_only,
+            );
             self.input_attribute_changed(id, invalidated_attribute, old_input_type);
             if canvas_reset {
                 self.reset_canvas(id);
@@ -6024,7 +6074,7 @@ impl Dom {
                 } else if scheme_meta {
                     self.touch_style_at(id);
                 }
-                self.touch_attr_with_old_class(id, name, old_class.as_deref());
+                self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
                 self.input_attribute_changed(id, name, old_input_type);
                 if self.tag_name(id) == Some("canvas")
                     && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))

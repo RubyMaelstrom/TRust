@@ -47,6 +47,7 @@ pub(super) trait StyleBackend {
     fn style_value_epoch(&self) -> u64;
     fn style_epoch(&self) -> u64;
     fn epoch(&self) -> u64;
+    fn inline_style_epoch(&self) -> u64;
     fn viewport_px(&self) -> (f32, f32);
     fn device_pixel_ratio(&self) -> f32;
     fn doc_url(&self) -> Option<&url::Url>;
@@ -200,6 +201,10 @@ impl StyleBackend for Dom {
     #[inline]
     fn epoch(&self) -> u64 {
         self.epoch
+    }
+    #[inline]
+    fn inline_style_epoch(&self) -> u64 {
+        self.inline_style_epoch
     }
     #[inline]
     fn viewport_px(&self) -> (f32, f32) {

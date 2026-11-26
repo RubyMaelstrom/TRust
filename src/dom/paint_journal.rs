@@ -168,7 +168,7 @@ impl Dom {
     /// changed in the paint journal. The plain `mark_dom_revision` is
     /// unattributed and therefore global.
     pub(super) fn mark_dom_revision_attributed(&mut self) {
-        self.mark_dom_revision_core();
+        self.mark_dom_revision_core(false);
     }
 
     /// The flat-tree closure of `roots`: each root and, for a subtree root,

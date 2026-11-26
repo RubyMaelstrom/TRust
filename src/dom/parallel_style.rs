@@ -83,6 +83,7 @@ struct Inputs<'a> {
     style_value_epoch: u64,
     style_epoch: u64,
     epoch: u64,
+    inline_style_epoch: u64,
     viewport_px: (f32, f32),
     device_pixel_ratio: f32,
     doc_url: Option<&'a url::Url>,
@@ -239,6 +240,10 @@ impl<'a> StyleBackend for Worker<'_, 'a> {
     #[inline]
     fn epoch(&self) -> u64 {
         self.inputs.epoch
+    }
+    #[inline]
+    fn inline_style_epoch(&self) -> u64 {
+        self.inputs.inline_style_epoch
     }
     #[inline]
     fn viewport_px(&self) -> (f32, f32) {
@@ -834,6 +839,7 @@ impl Dom {
             style_value_epoch: self.style_value_epoch,
             style_epoch: self.style_epoch,
             epoch: self.epoch,
+            inline_style_epoch: self.inline_style_epoch,
             viewport_px: self.viewport_px,
             device_pixel_ratio: self.device_pixel_ratio,
             doc_url: self.doc_url.as_ref(),
