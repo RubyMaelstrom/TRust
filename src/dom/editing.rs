@@ -74,6 +74,55 @@ enum Key {
 }
 
 impl Dom {
+    /// Resolve a simple HTML editing host for the native caret presentation.
+    /// `None` leaves the caller's existing editing-host lookup in charge.
+    /// HTML's `contenteditable` states follow the DOM tree, which ends at a
+    /// Document (including a child navigable), shadow root or fragment.
+    pub(crate) fn presentation_editing_host(&self, mut id: NodeId) -> Option<Option<NodeId>> {
+        let mut host = None;
+        loop {
+            let node = &self.nodes[id];
+            match &node.data {
+                NodeData::Document => {
+                    let design_mode = self.element_states.get(&id).is_some_and(|s| s.design_mode);
+                    return (!design_mode).then_some(host);
+                }
+                NodeData::Fragment => return Some(host),
+                NodeData::Text(_) => {}
+                NodeData::Element { name, attrs, .. } if name.ns == ns!(html) => {
+                    if let Some(attr) = attrs
+                        .iter()
+                        .find(|attr| attribute_name_matches(&attr.name, "contenteditable"))
+                    {
+                        let value = &*attr.value;
+                        if !attr.name.ns.is_empty() {
+                            return None;
+                        }
+                        if value.eq_ignore_ascii_case("false") {
+                            return Some(host);
+                        }
+                        // HTML #keywords-and-enumerated-attributes. Keep
+                        // ambiguous states and competing hosts with the
+                        // established editing and selection algorithms.
+                        if host.is_some()
+                            || !(value.is_empty()
+                                || value.eq_ignore_ascii_case("true")
+                                || value.eq_ignore_ascii_case("plaintext-only"))
+                        {
+                            return None;
+                        }
+                        host = Some(id);
+                    }
+                }
+                _ => return None,
+            }
+            let Some(parent) = node.parent else {
+                return Some(host);
+            };
+            id = parent;
+        }
+    }
+
     /// The DOM children of `id`: its arena children other than a child
     /// navigable's Document.
     fn dom_children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
@@ -474,6 +523,52 @@ impl Dom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_editing_host_respects_simple_states_and_defers_ambiguous_ones() {
+        let mut dom = Dom::parse_document(
+            "<div id=host contenteditable=TrUe><p id=text>a</p>\
+             <div id=barrier contenteditable=FaLsE><i id=protected>b</i>\
+             <div id=island contenteditable=PlainText-Only>c</div></div>\
+             <div id=nested contenteditable>d</div><svg id=foreign></svg></div>\
+             <div id=invalid contenteditable=' true '>e</div><div id=plain>f</div>",
+        );
+        let find = |dom: &Dom, name| dom.get_by_id(name).unwrap();
+        let host = find(&dom, "host");
+        let island = find(&dom, "island");
+        let text = dom.nodes[find(&dom, "text")].first_child.unwrap();
+        assert_eq!(dom.presentation_editing_host(text), Some(Some(host)));
+        assert_eq!(dom.presentation_editing_host(island), Some(Some(island)));
+        for name in ["protected", "plain"] {
+            assert_eq!(dom.presentation_editing_host(find(&dom, name)), Some(None));
+        }
+        for name in ["nested", "foreign", "invalid"] {
+            assert_eq!(dom.presentation_editing_host(find(&dom, name)), None);
+        }
+        dom.set_design_mode(dom.document(), true);
+        assert_eq!(dom.presentation_editing_host(text), None);
+        assert_eq!(dom.presentation_editing_host(find(&dom, "plain")), None);
+    }
+
+    #[test]
+    fn presentation_editing_host_stays_in_the_raw_shadow_or_fragment_tree() {
+        let mut dom =
+            Dom::parse_document("<div id=outer contenteditable><div id=mount></div></div>");
+        let mount = dom.get_by_id("mount").unwrap();
+        let shadow = dom.attach_shadow(mount);
+        let fragment = dom.create_fragment();
+        dom.set_design_mode(dom.document(), true);
+        for root in [shadow, fragment] {
+            let text = dom.create_text("standalone");
+            dom.append(root, text);
+            assert_eq!(dom.presentation_editing_host(text), Some(None));
+            let editor = dom.create_element("div");
+            dom.set_attr(editor, "contenteditable", "");
+            dom.append(root, editor);
+            dom.append(editor, text);
+            assert_eq!(dom.presentation_editing_host(text), Some(Some(editor)));
+        }
+    }
 
     fn model(html: &str, points: &[(&str, usize)]) -> (String, Vec<f64>, Vec<usize>, Dom) {
         let dom = Dom::parse_document(html);

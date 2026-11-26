@@ -942,8 +942,13 @@ struct TrustJsWebSockets {
     page: url::Url,
     tasks: Arc<crate::http::PageTaskScope>,
     events: tokio::sync::mpsc::Sender<(usize, crate::ws::WsIn)>,
-    sockets: HashMap<usize, tokio::sync::mpsc::Sender<crate::ws::WsOut>>,
+    sockets: HashMap<usize, TrustJsWebSocket>,
     next_id: usize,
+}
+
+struct TrustJsWebSocket {
+    context: u64,
+    sender: tokio::sync::mpsc::Sender<crate::ws::WsOut>,
 }
 
 enum TrustJsWorkerCtl {
@@ -1833,6 +1838,7 @@ impl HostState {
         }
         self.traversables.contexts.remove(&context);
         self.message_ports.release(Some(context));
+        self.retire_window_websockets(context);
         self.indexed_db.release(Some(context));
         self.webaudio.release_realm(context);
         // File API #lifeTime: the Window's entries go away with its Document.
@@ -1909,6 +1915,7 @@ impl HostState {
             .map(|(&context, _)| context)
             .collect();
         for context in contexts {
+            self.retire_window_websockets(context);
             self.traversables.contexts.remove(&context);
             self.window_realms.remove(&context);
             self.pending_stylesheets.remove(&context);
@@ -1919,6 +1926,17 @@ impl HostState {
             self.private_responses.abort(context);
             self.import_maps.remove(&context);
             self.forget_realm_origin(context);
+        }
+    }
+
+    /// HTML #unloading-document-cleanup-steps makes this Window's WebSockets disappear.
+    /// Dropping the outgoing channel lets the existing transport close with 1001 after
+    /// pending sends. Any feedback already queued for a removed id is discarded.
+    fn retire_window_websockets(&mut self, context: u64) {
+        if let Some(websockets) = self.websockets.as_mut() {
+            websockets
+                .sockets
+                .retain(|_, socket| socket.context != context);
         }
     }
 
@@ -2668,10 +2686,7 @@ impl RetainedMemory for HostState {
                 websockets
                     .sockets
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<(
-                        usize,
-                        tokio::sync::mpsc::Sender<crate::ws::WsOut>,
-                    )>()),
+                    .saturating_mul(std::mem::size_of::<(usize, TrustJsWebSocket)>()),
             );
             if websockets.sockets.capacity() != 0 || !websockets.sockets.is_empty() {
                 visitor.opaque_storage();
@@ -5821,6 +5836,10 @@ mod desktop {
                         if (body_chunk && started.elapsed() >= RENDER_INTERVAL)
                             || preload
                             || next.as_ref().is_some_and(TrustJsHostTask::is_modulepreload)
+                            // HTML #event-loop-processing-model: after this task's
+                            // checkpoint, a queued native interaction can compete
+                            // with the next host task through the outer selector.
+                            || (next.is_some() && input_waiting(page))
                             || trust_bool(page, "hasPlatformTask")
                         {
                             break;
@@ -13454,6 +13473,441 @@ mod desktop {
             })
             .await
             .expect("animation starved ready resource completions");
+        }
+
+        #[test]
+        fn websocket_protocol_tasks_keep_the_socket_realm_in_a_window_group() {
+            use tokio::sync::{mpsc, watch};
+
+            // Use real Window creation and socket registration. Drive their protocol
+            // events explicitly so the other Window is selected at every boundary.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let server = runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
+            let url = format!("http://{}/", server.local_addr().unwrap());
+            let mut env = PageEnv::bare(&url);
+            env.net = Some(runtime.handle().clone());
+            env.traversable.new_traversables = true;
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let life = crate::js::EngineLife::new(interrupt.clone(), env.cache.clone());
+            let (group_tx, group_rx) = mpsc::unbounded_channel();
+            let group =
+                crate::js::GroupShared::new(group_tx, &life, env.cache.clone(), env.blobs.clone());
+            let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+            let mut page = load_page(
+                r#"<!doctype html><script>
+                    globalThis.opened = null;
+                    addEventListener("keydown", () => { opened = open("about:blank", "peer"); }, {once:true});
+                </script>"#,
+                env,
+                host_tx,
+                &mut host_rx,
+                interrupt.clone(),
+            )
+            .unwrap_or_else(|outcome| panic!("socket Window fixture failed: {outcome:?}"));
+            let (_commands, cmds) = mpsc::channel(16);
+            let (_interactions, interactions) = mpsc::channel(16);
+            let (_hover, hover) = watch::channel(PageHover {
+                node: None,
+                x: 0.0,
+                y: 0.0,
+                metadata: Default::default(),
+            });
+            let (events, mut output) = mpsc::channel(32);
+            page.group = Some(group);
+            page.group_commands = Some(group_rx);
+            page.traversables[0].channels = Some(TraversableChannels {
+                cmds,
+                interactions,
+                hover,
+                events: events.clone(),
+            });
+            assert!(dispatch_command(
+                &mut page,
+                PageCmd::Key {
+                    node: None,
+                    input: crate::core::KeyInput {
+                        key: crate::core::Key::Enter,
+                        code: "Enter".into(),
+                        state: crate::core::KeyState::Pressed,
+                        location: 0,
+                        modifiers: Default::default(),
+                        repeat: false,
+                        composing: false,
+                    },
+                },
+                &events,
+                &interrupt,
+            ));
+            assert_eq!(page.traversables.len(), 2);
+            let _peer = std::iter::from_fn(|| output.try_recv().ok())
+                .find_map(|event| match event {
+                    PageEvt::OpenAuxiliary(peer) => Some(peer),
+                    _ => None,
+                })
+                .expect("ordinary activation opens the same-application Window");
+
+            const INSTALL: &str = r#"
+                globalThis.socketTrace = [];
+                globalThis.installEchoSocket = function (socket) {
+                    globalThis.socket = socket;
+                    socket.binaryType = "arraybuffer";
+                    socket.onopen = e => {
+                        socket.send(new Uint8Array([1,2,3]));
+                        socketTrace.push(1, socket.bufferedAmount, e.target === socket && e.isTrusted);
+                        queueMicrotask(() => socketTrace.push(2));
+                    };
+                    socket.onmessage = e => {
+                        if (typeof e.data === "string") socketTrace.push(3, Number(e.data));
+                        else socketTrace.push(4, e.data instanceof ArrayBuffer, new Uint8Array(e.data)[0]);
+                        socketTrace.push(e.target === socket && e.isTrusted, socket.bufferedAmount);
+                    };
+                    socket.onclose = e => {
+                        socketTrace.push(5, e instanceof CloseEvent, e.wasClean, e.code, socket.readyState);
+                    };
+                };
+            "#;
+            for index in 0..2 {
+                select_traversable(&mut page, index);
+                evaluate_task(&mut page, INSTALL, "socket handlers").unwrap();
+            }
+            select_traversable(&mut page, 0);
+            let url = format!("ws://{}/echo", server.local_addr().unwrap());
+            evaluate_task(
+                &mut page,
+                &format!(
+                    r#"installEchoSocket(new WebSocket("{url}"));
+                       opened.installEchoSocket(new opened.WebSocket("{url}"));"#
+                ),
+                "create sockets",
+            )
+            .unwrap();
+
+            use crate::ws::WsIn;
+            let close = || WsIn::Closed {
+                code: 1000,
+                reason: String::new(),
+                was_clean: true,
+                failed: false,
+            };
+            for (id, owner) in [(1, 0), (2, 1)] {
+                for event in [
+                    WsIn::Open {
+                        protocol: String::new(),
+                        extensions: String::new(),
+                    },
+                    WsIn::Sent(3),
+                    WsIn::Text("17".into()),
+                ] {
+                    select_traversable(&mut page, 1 - owner);
+                    dispatch_page_host_task(&mut page, TrustJsHostTask::WebSocket { id, event });
+                    assert_eq!(page.selected, owner);
+                    checkpoint(&mut page, "socket feedback");
+                }
+                // The direct dispatcher is shared by agents and non-page-actor callers.
+                // It must build a binary payload in the owner Realm on its own.
+                select_traversable(&mut page, 1 - owner);
+                dispatch_host_task(
+                    &mut page.engine,
+                    TrustJsHostTask::WebSocket {
+                        id,
+                        event: WsIn::Binary(vec![19]),
+                    },
+                )
+                .unwrap();
+                checkpoint(&mut page, "socket binary feedback");
+                dispatch_page_host_task(
+                    &mut page,
+                    TrustJsHostTask::WebSocket { id, event: close() },
+                );
+                let trace =
+                    evaluate_task(&mut page, "socketTrace.join(',')", "socket result").unwrap();
+                assert_eq!(
+                    test_value_string(&mut page.engine, &trace),
+                    "1,3,true,2,3,17,true,0,4,true,19,true,0,5,true,true,1000,3"
+                );
+            }
+
+            select_traversable(&mut page, 0);
+            evaluate_task(
+                &mut page,
+                &format!(r#"globalThis.retiringSocket = new WebSocket("{url}");"#),
+                "socket of retiring Document",
+            )
+            .unwrap();
+            discard_traversable(&mut page, 0);
+            assert_eq!(page.traversables.len(), 1);
+            assert!(
+                page.engine
+                    .host::<HostState>()
+                    .unwrap()
+                    .websockets
+                    .as_ref()
+                    .unwrap()
+                    .sockets
+                    .is_empty()
+            );
+            dispatch_page_host_task(
+                &mut page,
+                TrustJsHostTask::WebSocket {
+                    id: 3,
+                    event: close(),
+                },
+            );
+            checkpoint(&mut page, "retired socket feedback");
+            let trace =
+                evaluate_task(&mut page, "socketTrace.join(',')", "peer socket result").unwrap();
+            assert_eq!(
+                test_value_string(&mut page.engine, &trace),
+                "1,3,true,2,3,17,true,0,4,true,19,true,0,5,true,true,1000,3"
+            );
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
+        fn host_batch_rechecks_an_admitted_key_after_the_host_checkpoint() {
+            use tokio::sync::{mpsc, watch};
+
+            struct Fixture {
+                commands: RefCell<Option<mpsc::Sender<PageCmd>>>,
+                interactions: mpsc::Sender<PageCmd>,
+            }
+            const HTML: &str = r#"<!doctype html>
+                <title>armed</title><div id=editor contenteditable>draft</div>
+                <div id=box style="width:10px;height:10px"></div>
+                <script id=first type=text/plain></script>
+                <script id=second type=text/plain></script>
+                <script id=third type=text/plain></script>
+                <script>
+                const log=[], editor=document.getElementById('editor'), box=document.getElementById('box');
+                let released=false, timerDone=false, frameDone=false, resized=false, complete=false;
+                function settle() {
+                    if ((!withKey || released) && timerDone && frameDone && resized) {
+                        complete=true;
+                        finishHostFixture();
+                    }
+                }
+                editor.focus();
+                getSelection().collapse(editor.firstChild,editor.firstChild.length);
+                for (const type of ['keydown','beforeinput','input','keyup']) {
+                    editor.addEventListener(type,event=>{
+                        if(!event.isTrusted) throw Error('untrusted input');
+                        log.push(type);
+                        if(type==='input') queueMicrotask(()=>log.push('input checkpoint'));
+                        if(type==='keyup') queueMicrotask(()=>{
+                            log.push('keyup checkpoint'); released=true; settle();
+                        });
+                    });
+                }
+                function resource(slot) {
+                    log.push('host '+slot);
+                    document.title='host '+slot;
+                    queueMicrotask(()=>{
+                        log.push('host checkpoint '+slot);
+                        if(slot===1 && withKey) {
+                            admitHostFixtureKeys();
+                            queueMicrotask(()=>log.push('after admission'));
+                        }
+                    });
+                    if(slot!==hostCount) return;
+                    setTimeout(()=>queueMicrotask(()=>{
+                        timerDone=true; log.push('timer checkpoint'); settle();
+                    }),0);
+                    new ResizeObserver(([entry])=>{
+                        if(entry.contentRect.width!==30) throw Error('resize before rAF');
+                        resized=true; log.push('resize'); settle();
+                    }).observe(box);
+                    requestAnimationFrame(()=>{
+                        box.style.width='30px';
+                        queueMicrotask(()=>{
+                            frameDone=true; log.push('frame checkpoint'); settle();
+                        });
+                    });
+                }
+                </script>"#;
+            for (host_count, with_key) in [(3, true), (3, false), (1, true)] {
+                let mut env = PageEnv::bare(DEFAULT_URL);
+                env.terminal_presentation = false;
+                let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+                let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+                let mut page =
+                    load_page(HTML, env, host_tx.clone(), &mut host_rx, interrupt.clone())
+                        .unwrap_or_else(|outcome| panic!("host batch fixture failed: {outcome:?}"));
+                let (commands, cmds) = mpsc::channel(16);
+                let (interactions, queued_input) = mpsc::channel(16);
+                let (_hover, hover) = watch::channel(PageHover {
+                    node: None,
+                    x: 0.0,
+                    y: 0.0,
+                    metadata: Default::default(),
+                });
+                let (events, mut output) = mpsc::channel(128);
+                page.traversables[0].channels = Some(TraversableChannels {
+                    cmds,
+                    interactions: queued_input,
+                    hover,
+                    events,
+                });
+                page.engine.op_state().put(Fixture {
+                    commands: RefCell::new(Some(commands)),
+                    interactions,
+                });
+                page.engine
+                    .define_global("admitHostFixtureKeys", 0, |ctx, _, _| {
+                        let fixture = ctx.host::<Fixture>().unwrap();
+                        for state in [
+                            crate::core::KeyState::Pressed,
+                            crate::core::KeyState::Released,
+                        ] {
+                            fixture
+                                .interactions
+                                .try_send(PageCmd::Key {
+                                    node: None,
+                                    input: crate::core::KeyInput {
+                                        key: crate::core::Key::Character("q".into()),
+                                        code: "KeyQ".into(),
+                                        location: 0,
+                                        state,
+                                        modifiers: Default::default(),
+                                        repeat: false,
+                                        composing: false,
+                                    },
+                                })
+                                .unwrap();
+                        }
+                        Ok(Value::Undefined)
+                    });
+                page.engine
+                    .define_global("finishHostFixture", 0, |ctx, _, _| {
+                        ctx.host::<Fixture>().unwrap().commands.borrow_mut().take();
+                        Ok(Value::Undefined)
+                    });
+                let _ = call_trust(&mut page, "completeDocumentLoad", &[], "fixture load");
+                checkpoint(&mut page, "fixture load");
+                page.lifecycle_complete = true;
+                for _ in 0..32 {
+                    if !trust_bool(&mut page, "hasPlatformTask") {
+                        break;
+                    }
+                    let _ = call_trust(&mut page, "runPlatformTask", &[], "fixture startup task");
+                    checkpoint(&mut page, "fixture startup task");
+                }
+                assert!(!trust_bool(&mut page, "hasPlatformTask"));
+                evaluate_task(&mut page, &format!(
+                    "const withKey={with_key}, hostCount={host_count}; setTimeout(finishHostFixture,2000);"
+                ), "fixture startup").unwrap();
+                assert!(!input_waiting(&page));
+                for (index, id) in ["first", "second", "third"]
+                    .into_iter()
+                    .take(host_count)
+                    .enumerate()
+                {
+                    let node_id = page.dom.borrow().get_by_id(id).unwrap();
+                    let name = format!("{DEFAULT_URL}/host-batch-{id}.js");
+                    host_tx
+                        .send(TrustJsHostTask::ResourceDone {
+                            context: 0,
+                            traversable: TraversableId::default(),
+                            node_id,
+                            name,
+                            kind: TrustJsResourceKind::ClassicScript,
+                            result: Some((200, "text/javascript".into(), Vec::new(), Vec::new())),
+                            text: Some(format!("resource({})", index + 1)),
+                            module_base: None,
+                            sheet: None,
+                            timing: None,
+                            external: false,
+                            child_load_delay: None,
+                        })
+                        .unwrap();
+                }
+                run_event_loop(&mut page, &host_tx, &mut host_rx, &interrupt);
+                let report = evaluate_task(
+                    &mut page,
+                    "JSON.stringify([complete,editor.textContent,log])",
+                    "host batch report",
+                )
+                .unwrap();
+                let value: serde_json::Value =
+                    serde_json::from_str(&test_value_string(&mut page.engine, &report)).unwrap();
+                assert_eq!(value[0], true, "{value}");
+                assert_eq!(value[1], if with_key { "draftq" } else { "draft" });
+                let log: Vec<_> = value[2]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|mark| mark.as_str().unwrap())
+                    .collect();
+                let expected_hosts: Vec<_> = (1..=host_count)
+                    .flat_map(|slot| [format!("host {slot}"), format!("host checkpoint {slot}")])
+                    .collect();
+                assert_eq!(
+                    log.iter()
+                        .copied()
+                        .filter(|mark| mark.starts_with("host "))
+                        .collect::<Vec<_>>(),
+                    expected_hosts
+                );
+                let offset = |mark| log.iter().position(|&next| next == mark).unwrap();
+                assert!(offset("frame checkpoint") < offset("resize"), "{log:?}");
+                assert!(log.contains(&"timer checkpoint"), "{log:?}");
+                if with_key {
+                    assert_eq!(
+                        &log[..4],
+                        ["host 1", "host checkpoint 1", "after admission", "keydown"]
+                    );
+                    let key_marks = log
+                        .iter()
+                        .copied()
+                        .filter(|mark| {
+                            [
+                                "keydown",
+                                "beforeinput",
+                                "input",
+                                "input checkpoint",
+                                "keyup",
+                                "keyup checkpoint",
+                            ]
+                            .contains(mark)
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        key_marks,
+                        [
+                            "keydown",
+                            "beforeinput",
+                            "input",
+                            "input checkpoint",
+                            "keyup",
+                            "keyup checkpoint"
+                        ]
+                    );
+                }
+                let mut titles = Vec::new();
+                let mut key_acks = Vec::new();
+                while let Ok(event) = output.try_recv() {
+                    match event {
+                        PageEvt::Title(title) => titles.push(title),
+                        PageEvt::KeyDefault { prevented, .. } => key_acks.push(prevented),
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        PageEvt::Updated { outcome, .. } => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors)
+                        }
+                        _ => {}
+                    }
+                }
+                if with_key {
+                    assert_eq!(key_acks, [true, false]);
+                } else {
+                    assert_eq!(titles, ["host 3"]);
+                    assert!(key_acks.is_empty());
+                }
+                assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+            }
         }
 
         #[tokio::test]
@@ -25316,7 +25770,11 @@ fn host_ws_open<'s>(
             sockets.events.clone(),
         );
         sockets.tasks.track(task);
-        sockets.sockets.insert(id, sender);
+        // WebSockets #dom-websocket-websocket uses the constructed object's relevant settings
+        // object. Its protocol tasks still belong to this context when another Window runs.
+        sockets
+            .sockets
+            .insert(id, TrustJsWebSocket { context, sender });
         Some(id)
     });
     Ok(connection.map_or(Value::Num(-1.0), |id| Value::Num(id as f64)))
@@ -25350,7 +25808,7 @@ fn host_ws_send<'s>(
         .host_mut::<HostState>()
         .and_then(|state| state.websockets.as_mut())
         .and_then(|sockets| id.and_then(|id| sockets.sockets.get(&id)))
-        .is_some_and(|sender| sender.try_send(message).is_ok());
+        .is_some_and(|socket| socket.sender.try_send(message).is_ok());
     Ok(Value::Bool(sent))
 }
 
@@ -25372,12 +25830,14 @@ fn host_ws_close<'s>(
         .filter(|code| code.is_finite() && *code >= 0.0 && *code <= f64::from(u16::MAX))
         .unwrap_or_default() as u16;
     let reason = host_arg_usv(ctx, args, 2);
-    if let Some(sender) = ctx
+    if let Some(socket) = ctx
         .host_mut::<HostState>()
         .and_then(|state| state.websockets.as_mut())
         .and_then(|sockets| id.and_then(|id| sockets.sockets.get(&id)))
     {
-        let _ = sender.try_send(crate::ws::WsOut::Close(code, reason));
+        let _ = socket
+            .sender
+            .try_send(crate::ws::WsOut::Close(code, reason));
     }
     Ok(Value::Undefined)
 }
@@ -28261,14 +28721,21 @@ fn dispatch_websocket_task(
     id: usize,
     event: crate::ws::WsIn,
 ) -> Result<(), String> {
-    if matches!(event, crate::ws::WsIn::Closed { .. })
-        && let Some(sockets) = engine
-            .host_mut::<HostState>()
-            .and_then(|state| state.websockets.as_mut())
-    {
-        sockets.sockets.remove(&id);
+    let Some(websockets) = engine
+        .host_mut::<HostState>()
+        .and_then(|state| state.websockets.as_mut())
+    else {
+        return Ok(());
+    };
+    let Some(context) = websockets.sockets.get(&id).map(|socket| socket.context) else {
+        return Ok(());
+    };
+    if matches!(event, crate::ws::WsIn::Closed { .. }) {
+        websockets.sockets.remove(&id);
     }
-    engine.scope(|cx| {
+    // WebSockets #feedback-from-the-protocol fires at the original socket. Allocate binary
+    // payloads in the relevant Realm as well, before calling its protocol event handler.
+    run_in_context_realm(engine, context, "WebSocket task", move |cx| {
         let empty = cx.str("");
         let mut args = [
             Value::Num(id as f64),
@@ -28401,10 +28868,14 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::Worker { id, .. } | TrustJsHostTask::WorkerExited { id } => {
             state.workers.as_ref()?.workers.get(id)?.context
         }
+        TrustJsHostTask::WebSocket { id, .. } => {
+            state.websockets.as_ref()?.sockets.get(id)?.context
+        }
         TrustJsHostTask::PortReady
         | TrustJsHostTask::WebAudio(_)
-        | TrustJsHostTask::SvgResourceDone
-        | TrustJsHostTask::WebSocket { .. } => return None,
+        | TrustJsHostTask::SvgResourceDone => {
+            return None;
+        }
     };
     Some(state.traversable_of_context(context))
 }
@@ -30630,6 +31101,12 @@ fn host_input<'s>(
     let op = host_arg_string(ctx, args, 1);
     let arg = args.get(2).cloned().unwrap_or(Value::Undefined);
     let dom = host_dom(ctx);
+    if op == "presentation-editing-host" {
+        let dom = dom.borrow();
+        return Ok(host_arg_node(&dom, args, 0)
+            .and_then(|id| dom.presentation_editing_host(id))
+            .map_or(Value::Undefined, host_id_value));
+    }
     let mut dom = dom.borrow_mut();
     // The options (with their nearest ancestor select, or -1) and checked
     // radio buttons of a subtree, as flattened [kind, id, select] triples:

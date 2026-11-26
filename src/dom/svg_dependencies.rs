@@ -270,7 +270,7 @@ impl Dom {
                                 | "marker-start"
                                 | "marker-mid"
                                 | "marker-end"
-                        ) && css_may_reference_resource(&attribute.value)
+                        ) && css_tokens_may_reference_resource(&attribute.value)
                     }) || {
                         let maps = self.cascaded_maps(node);
                         let uncertain = |value: &String| {
@@ -293,7 +293,7 @@ impl Dom {
                                 // inside the subtree.
                                 let mut emitted = self.baked_element_style(node, false);
                                 emitted.push_str(&self.svg_resource_style(node));
-                                resolved_css_may_reference_resource(&emitted)
+                                css_tokens_may_reference_resource(&emitted)
                             })
                     });
                 if uncertain_css {
@@ -576,16 +576,20 @@ const RESOURCE_FREE_FUNCTIONS: &[&str] = &[
     "sepia",
 ];
 
-/// `css_may_reference_resource` for values already past `var()` substitution.
-/// SVG 2 painting #SpecifyingPaint: a `<paint>` names a paint server only
-/// through `<url>`; a color function cannot. Any other function, including an
-/// unresolved substitution function, remains a possible reference.
-fn resolved_css_may_reference_resource(value: &str) -> bool {
+/// SVG 2 painting #SpecifyingPaint and CSS Values 4 #math: ordinary color and
+/// math functions have no resource arguments. Scan their nested tokens in
+/// both authored attributes and emitted style. Substitution functions, other
+/// unknown syntax, and invalid tokens keep the conservative proof.
+fn css_tokens_may_reference_resource(value: &str) -> bool {
     fn block(parser: &mut cssparser::Parser<'_>) -> bool {
         loop {
             let resource_free = match parser.next_including_whitespace_and_comments() {
-                Err(_) => return false,
-                Ok(cssparser::Token::UnquotedUrl(_) | cssparser::Token::BadUrl(_)) => {
+                Err(error) if error.kind == cssparser::BasicParseErrorKind::EndOfInput => {
+                    return false;
+                }
+                Err(_) => return true,
+                Ok(token) if token.is_parse_error() => return true,
+                Ok(cssparser::Token::UnquotedUrl(_)) => {
                     return true;
                 }
                 Ok(cssparser::Token::Function(name)) => RESOURCE_FREE_FUNCTIONS
@@ -607,7 +611,9 @@ fn resolved_css_may_reference_resource(value: &str) -> bool {
             }
         }
     }
-    block(&mut cssparser::Parser::new(value))
+    let mut parser = cssparser::Parser::new(value);
+    parser.set_nested_block_limit(32);
+    block(&mut parser)
 }
 
 #[cfg(test)]
@@ -965,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_dependency_substituted_values_name_resources_only_through_urls() {
+    fn svg_dependency_css_token_proof_keeps_uncertain_references() {
         for certain in [
             "fill:#123456;",
             "fill:rgb(230, 230, 230);stroke:hsl(0 0% 50% / .5);",
@@ -973,8 +979,9 @@ mod tests {
             "transform:translate(calc(8px * -1)) rotate(-35deg);",
             "transition:fill .3s cubic-bezier(.4, 0, .2, 1);",
             "opacity:0.5;font-family:\"Icons\";",
+            r"width:c\61 lc(.25rem * 6);height:calc(.25rem * 5);",
         ] {
-            assert!(!resolved_css_may_reference_resource(certain), "{certain}");
+            assert!(!css_tokens_may_reference_resource(certain), "{certain}");
         }
         for uncertain in [
             "fill:url(#paint);",
@@ -987,12 +994,53 @@ mod tests {
             "background-image:linear-gradient(red, blue);",
             "fill:attr(data-paint);",
             "fill:(url(#paint));",
+            r"width:calc(1px + u\72l('#paint'));",
+            "width:calc(var(--size) * 2);",
+            "width:calc(attr(data-size px));",
+            "width:future-size(8px);",
+            "width:calc(1px) }",
         ] {
-            assert!(
-                resolved_css_may_reference_resource(uncertain),
-                "{uncertain}"
-            );
+            assert!(css_tokens_may_reference_resource(uncertain), "{uncertain}");
         }
+        let deep = format!("{}1px{}", "calc(".repeat(64), ")".repeat(64));
+        assert!(css_tokens_may_reference_resource(&deep));
+    }
+
+    #[test]
+    fn svg_dependency_math_attributes_keep_unrelated_text_out_of_reference_proof() {
+        let mut dom = Dom::parse_document(
+            r##"<svg width="0" height="0"><defs><path id="target" d="M0 0h7v8z"/>
+                    <path id="replacement" d="M0 0h4v6z"/></defs></svg>
+                <section id="wrapper"><svg id="consumer" style="width:calc(.25rem * 6); height:calc(.25rem * 5)">
+                    <use href="#target"/></svg></section>
+                <svg id="unknown" width="10" height="10"><path d="M0 0h1v2z" stroke="var(--paint, red)"/></svg>
+                <p id="edit">ordinary text</p>"##,
+        );
+        let consumer = dom.get_by_id("consumer").unwrap();
+        let unknown = dom.get_by_id("unknown").unwrap();
+        let wrapper = dom.get_by_id("wrapper").unwrap();
+        let edit = dom.get_by_id("edit").unwrap();
+        let text = dom.child_iter(edit).next().unwrap();
+        let original = markup(&dom, "consumer");
+        assert!(original.contains("M0 0h7v8z"));
+        markup(&dom, "unknown");
+        let affected = dom.svg_dirty_consumers(&[edit], false);
+        assert!(!affected.contains(&consumer));
+        assert!(affected.contains(&unknown));
+        warm_parent_cache(&dom);
+        assert!(dom.layout_cache.borrow().retains(wrapper));
+
+        dom.set_text(text, "changed text");
+        assert!(dom.layout_cache.borrow().retains(wrapper));
+        assert_eq!(markup(&dom, "consumer"), original);
+        warm_matches_cold(&mut dom);
+
+        let original_target = dom.get_by_id("target").unwrap();
+        let replacement = dom.get_by_id("replacement").unwrap();
+        dom.set_attr(original_target, "id", "retired");
+        dom.set_attr(replacement, "id", "target");
+        assert!(markup(&dom, "consumer").contains("M0 0h4v6z"));
+        warm_matches_cold(&mut dom);
     }
 
     #[test]

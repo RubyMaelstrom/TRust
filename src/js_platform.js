@@ -8201,7 +8201,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         activeElementFor(g.document);
         if (internalsOf(focusedArea).contentRealmWindow)
             return trustOf(internalsOf(focusedArea).contentRealmWindow).editableState();
-        const host = editingHostOf(focusedArea);
+        const binding = focusedArea ? __dom_input(nodeIds.get(focusedArea), "presentation-editing-host", null) : null;
+        const host = binding === undefined ? editingHostOf(focusedArea) : wrap(binding);
         if (!host || !host.isConnected) return "null";
         const model = editableModel(host);
         return JSON.stringify({node:elementIdentity(host),text:model.text,selection:editableSelection(model)});
