@@ -139,9 +139,11 @@ impl SelectorDependencyIndex {
         let mut shared =
             FxHashMap::<Vec<*const StyleRuleData>, std::sync::Arc<SelectorDependencies>>::default();
         for (document, mut rules) in documents {
-            // Source order does not affect a dependency union. Identity is
-            // safe here because the complete rule set remains Rc-owned by
-            // this immutable StyleIndex throughout construction and use.
+            // Source order does not affect a dependency union. Rule
+            // allocations stay alive while this identity key is compared.
+            // Compiled HostScope routes also retain rule addresses, so
+            // StyleIndex reuse preserves the data identity of every rule
+            // with a :host selector, including in nested selector lists.
             rules.sort_unstable_by_key(|rule| std::sync::Arc::as_ptr(&rule.data));
             rules.dedup_by(|a, b| std::sync::Arc::ptr_eq(&a.data, &b.data));
             let key = rules
@@ -3075,6 +3077,237 @@ mod tests {
             }
         }
         assert_eq!(warm, cold, "local invalidation differs from full recascade");
+    }
+
+    #[test]
+    fn declaration_value_edits_keep_document_rule_metadata_and_use_current_values() {
+        let rules = |selector: &str, width, cursor, initial, fade| {
+            format!(
+                r#"
+                @layer lower, upper;
+                @layer lower {{ #card {{ width: 8px }} }}
+                @layer upper {{
+                    {selector}:has(> [data-active]) {{ width: {width}px; cursor: {cursor} }}
+                }}
+                @scope (.zone) to (.limit) {{
+                    @property --measure {{ syntax: "<length>"; inherits: false; initial-value: {initial}px; }}
+                }}
+                @keyframes fade {{ to {{ opacity: {fade} }} }}
+            "#
+            )
+        };
+        let mut dom = Dom::parse_document(&format!(
+            r#"<!doctype html><style id=sheet>{}</style>
+                <div id=card class="escape:card"><i id=child data-active></i></div>"#,
+            rules(r".escape\:card", 21, "pointer", 14, 0.4),
+        ));
+        let card = dom.get_by_id("card").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let sheet = dom.get_by_id("sheet").unwrap();
+        let dependencies =
+            dom.style_index().selector_dependencies.documents[&dom.document()].clone();
+        assert_eq!(dom.computed_value(card, "width").as_deref(), Some("21px"));
+        assert_eq!(
+            dom.computed_value(card, "--measure").as_deref(),
+            Some("14px")
+        );
+        assert_eq!(
+            dom.computed_value(card, "cursor").as_deref(),
+            Some("pointer")
+        );
+
+        dom.set_text(sheet, &rules(r".escape\3A card", 39, "crosshair", 18, 0.7));
+        let revised = dom.style_index();
+        assert!(std::sync::Arc::ptr_eq(
+            &dependencies,
+            &revised.selector_dependencies.documents[&dom.document()]
+        ));
+        assert_eq!(
+            revised.keyframes["fade"].properties["opacity"][0]
+                .value
+                .parse::<f64>(),
+            Ok(0.7)
+        );
+        drop(revised);
+        assert_eq!(dom.computed_value(card, "width").as_deref(), Some("39px"));
+        assert_eq!(
+            dom.computed_value(card, "--measure").as_deref(),
+            Some("18px")
+        );
+        assert_eq!(
+            dom.computed_value(card, "cursor").as_deref(),
+            Some("crosshair")
+        );
+
+        dom.remove_attr(child, "data-active");
+        assert_eq!(dom.computed_value(card, "width").as_deref(), Some("8px"));
+        dom.set_attr(child, "data-active", "");
+        assert_eq!(dom.computed_value(card, "width").as_deref(), Some("39px"));
+    }
+
+    #[test]
+    fn declaration_edits_rebuild_document_rules_with_a_nested_host() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style id=sheet>
+                :is(.outside, :host(.on)) > .leaf { width:10px }
+                </style><div class=outside><span id=leaf class=leaf></span></div>"#,
+        );
+        let sheet = dom.get_by_id("sheet").unwrap();
+        let leaf = dom.get_by_id("leaf").unwrap();
+        let document = dom.document();
+        let before = dom.style_index().selector_dependencies.documents[&document].clone();
+        assert_eq!(dom.computed_value(leaf, "width").as_deref(), Some("10px"));
+        dom.set_text(sheet, ":is(.outside, :host(.on)) > .leaf { width:25px }");
+        let revised = dom.style_index();
+        assert!(!std::sync::Arc::ptr_eq(
+            &before,
+            &revised.selector_dependencies.documents[&document]
+        ));
+        assert_eq!(dom.computed_value(leaf, "width").as_deref(), Some("25px"));
+    }
+
+    #[test]
+    fn reused_rule_indexes_account_for_the_new_declarations() {
+        let mut dom = Dom::parse_document(
+            "<style id=sheet>.tile { --test-value: small }</style><div class=tile></div>",
+        );
+        let sheet = dom.get_by_id("sheet").unwrap();
+        let document = dom.document();
+        let index = dom.style_index();
+        let before = index.selector_dependencies.documents[&document].clone();
+        let small = index.retained_memory().0;
+        drop(index);
+        dom.set_text(
+            sheet,
+            &format!(".tile {{ --test-value: {} }}", "a".repeat(8192)),
+        );
+        let revised = dom.style_index();
+        assert!(std::sync::Arc::ptr_eq(
+            &before,
+            &revised.selector_dependencies.documents[&document]
+        ));
+        assert!(revised.retained_memory().0 > small + 4096);
+    }
+
+    #[test]
+    fn rule_metadata_is_rebuilt_when_flags_conditions_or_order_change() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style id=first>.a { width:12px }</style>
+                <style id=second>.b { width:20px; cursor:pointer; content-visibility:visible }</style>
+                <div id=box class="a b">Test</div>"#,
+        );
+        let box_id = dom.get_by_id("box").unwrap();
+        let first = dom.get_by_id("first").unwrap();
+        let second = dom.get_by_id("second").unwrap();
+        let head = dom.nodes[first].parent.unwrap();
+        let document = dom.document();
+        assert_eq!(dom.computed_value(box_id, "width").as_deref(), Some("20px"));
+        let dependencies = dom.style_index().selector_dependencies.documents[&document].clone();
+        dom.append(head, first);
+        let reordered = dom.style_index();
+        assert!(!std::sync::Arc::ptr_eq(
+            &dependencies,
+            &reordered.selector_dependencies.documents[&document]
+        ));
+        drop(reordered);
+        assert_eq!(dom.computed_value(box_id, "width").as_deref(), Some("12px"));
+
+        for (css, flags) in [
+            (
+                ".b { width:20px; cursor:pointer; content-visibility:auto }",
+                [true, false, false, false],
+            ),
+            (
+                ".b { width:10cqw; cursor:pointer; content-visibility:auto }",
+                [true, true, false, false],
+            ),
+            (
+                ".b { width:revert-layer; cursor:pointer; content-visibility:auto }",
+                [true, false, true, false],
+            ),
+            (
+                "@container (width > 50px) { .b { width:20px; cursor:pointer; content-visibility:visible } }",
+                [false, false, false, true],
+            ),
+            (
+                "@container (width > 50px) { .b { width:25px; cursor:pointer; content-visibility:visible } }",
+                [false, false, false, true],
+            ),
+            (".b { width:20px }", [false, false, false, false]),
+            (
+                ".b { width:20px } @keyframes tick { to { content-visibility:hidden } }",
+                [true, false, false, false],
+            ),
+        ] {
+            let before = dom.style_index().selector_dependencies.documents[&document].clone();
+            dom.set_text(second, css);
+            let current = dom.style_index();
+            assert!(
+                !std::sync::Arc::ptr_eq(
+                    &before,
+                    &current.selector_dependencies.documents[&document]
+                ),
+                "{css}"
+            );
+            assert_eq!(
+                [
+                    current.has_auto_content_visibility,
+                    current.has_container_units,
+                    current.has_revert_layer,
+                    current.has_container_queries,
+                ],
+                flags,
+                "{css}"
+            );
+            assert_eq!(
+                current.cursor_buckets[&document].is_empty(),
+                !css.contains("cursor")
+            );
+        }
+    }
+
+    #[test]
+    fn document_value_reuse_keeps_shadow_host_routes_and_shadow_edits_refresh_them() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style id=sheet>#outside { width:5px }</style>
+                <div id=outside></div><div id=host><b id=slotted>Text</b></div>"#,
+        );
+        let host = dom.get_by_id("host").unwrap();
+        let outside = dom.get_by_id("outside").unwrap();
+        let slotted = dom.get_by_id("slotted").unwrap();
+        let sheet = dom.get_by_id("sheet").unwrap();
+        let root = dom.attach_shadow(host);
+        let shadow_sheet = dom.create_element("style");
+        let slot = dom.create_element("slot");
+        let leaf = dom.create_element("span");
+        let source = |width| {
+            format!(":host(.on) span {{ width:{width}px }} :host(.on) ::slotted(b) {{ color:red }}")
+        };
+        dom.set_text(shadow_sheet, &source(19));
+        dom.append(root, shadow_sheet);
+        dom.append(root, leaf);
+        dom.append(root, slot);
+        let dependencies =
+            |dom: &Dom| dom.style_index().selector_dependencies.documents[&dom.document()].clone();
+        let before = dependencies(&dom);
+        assert_eq!(dom.computed_value(outside, "width").as_deref(), Some("5px"));
+        assert_ne!(dom.computed_value(leaf, "width").as_deref(), Some("19px"));
+        dom.set_text(sheet, "#outside { width:10px }");
+        assert!(std::sync::Arc::ptr_eq(&before, &dependencies(&dom)));
+        assert_eq!(
+            dom.computed_value(outside, "width").as_deref(),
+            Some("10px")
+        );
+        dom.set_attr(host, "class", "on");
+        assert_eq!(dom.computed_value(leaf, "width").as_deref(), Some("19px"));
+        assert_eq!(dom.computed_value(slotted, "color").as_deref(), Some("red"));
+
+        dom.set_text(shadow_sheet, &source(23));
+        assert!(!std::sync::Arc::ptr_eq(&before, &dependencies(&dom)));
+        assert_eq!(dom.computed_value(leaf, "width").as_deref(), Some("23px"));
+        dom.remove_attr(host, "class");
+        assert_ne!(dom.computed_value(leaf, "width").as_deref(), Some("23px"));
+        assert_ne!(dom.computed_value(slotted, "color").as_deref(), Some("red"));
     }
 
     #[test]

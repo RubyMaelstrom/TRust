@@ -11536,13 +11536,11 @@ impl Dom {
             .filter(|(_, rules)| !rules.is_empty())
             .map(|(&scope, _)| (scope, self.nodes[scope].owner_document))
             .collect();
-        // CSS Cascade 5 #cascade-order/#layer-ordering: the parser cache
-        // supplies each rule's immutable selector, declarations, media and
-        // layer result. Assemble the active sheets in current document/shadow
-        // order first. A sheet can change @font-face, @keyframes or a custom
-        // property registration while leaving every selector position and
-        // Document dependency union identical. Keep those selector indexes;
-        // all name registries and rule base URLs still come from this build.
+        // CSS Cascade 5 #cascade-order/#layer-ordering. Assemble the current
+        // sheets and cascade data first. Retain candidate buckets and
+        // invalidation routes when each rule keeps their inputs in its
+        // current position. Registries and declarations still come from this
+        // build, including when a CSSOM edit only changes a value.
         if let Some(previous) = previous.filter(|previous| {
             previous.rule_scope_documents == index.rule_scope_documents
                 && previous.scopes.len() == index.scopes.len()
@@ -11550,13 +11548,21 @@ impl Dom {
                     index.scopes.get(scope).is_some_and(|current| {
                         rules.len() == current.len()
                             && rules.iter().zip(current).all(|(a, b)| {
-                                a.order == b.order && std::sync::Arc::ptr_eq(&a.data, &b.data)
+                                a.order == b.order
+                                    && (std::sync::Arc::ptr_eq(&a.data, &b.data)
+                                        // HostScope invalidation routes retain a
+                                        // rule's address. Keep exact identities
+                                        // outside documents and for any :host
+                                        // anywhere in a changed selector.
+                                        || matches!(self.nodes[*scope].data, NodeData::Document)
+                                            && a.same_index_inputs(b))
                             })
                     })
                 })
                 && previous.animates_content_visibility() == index.animates_content_visibility()
         }) {
             return StyleIndex {
+                scopes: index.scopes,
                 font_sets: index.font_sets,
                 font_faces: index.font_faces,
                 keyframes: index.keyframes,
@@ -11606,7 +11612,7 @@ impl Dom {
         index.has_revert_layer = unique.iter().copied().any(|r| {
             r.decls
                 .iter()
-                .any(|(_, (_, value))| value.to_ascii_lowercase().contains("revert-layer"))
+                .any(|(_, (_, value))| declaration_may_revert_layer(value))
         });
         index.has_container_queries = unique.iter().copied().any(|r| !r.containers.is_empty());
         index.has_container_units = unique.iter().copied().any(|r| {
@@ -17532,9 +17538,11 @@ fn svg_resource_color(value: &str) -> String {
 /// our world.
 pub struct SelectorList(Vec<Complex>, Option<Vec<String>>);
 
+#[derive(PartialEq, Eq)]
 struct Complex(Vec<(Combinator, Compound)>);
 
 /// One argument of a `:has()` relative-selector list, compiled for matching.
+#[derive(PartialEq, Eq)]
 struct HasArg {
     /// The leading combinator is a sibling one (`+`/`~`) ⇒ search the subject's
     /// following-sibling forest; else (`>` or bare descendant) its own subtree.
@@ -17691,7 +17699,7 @@ struct SelectorContext<'a> {
     classes: ClassMemo<'a>,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 enum Combinator {
     /// Leftmost compound: nothing to its left.
     None,
@@ -17859,7 +17867,7 @@ pub(crate) enum GeneratedContent {
     Image(String),
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Compound {
     tag: Option<String>,
     id: Option<String>,
@@ -17950,11 +17958,12 @@ struct Compound {
     pseudos: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SliderTrackSelector {
     hover: Option<bool>,
 }
 
+#[derive(PartialEq, Eq)]
 struct AttrSel {
     name: String,
     op: AttrOp,
@@ -17965,6 +17974,7 @@ struct AttrSel {
 
 /// `An+B` (the `:nth-child` micro-grammar): position `p` (1-based) matches
 /// when `p = a*k + b` for some integer `k ≥ 0`.
+#[derive(PartialEq, Eq)]
 struct Nth {
     a: i32,
     b: i32,
@@ -17985,6 +17995,7 @@ impl Nth {
 /// link pseudos + the HTML "Pseudo-classes" section's input-state semantics).
 /// Tests against attributes, tree state, or the canonical focused area.
 /// Their state writers invalidate dependent style and selector caches.
+#[derive(PartialEq, Eq)]
 enum StatePseudo {
     /// Selectors 4 / HTML focus state, synchronized before focus events fire.
     Focus,
@@ -18161,6 +18172,7 @@ fn parse_state_pseudo(name: &str, arg: Option<&str>) -> Option<StatePseudo> {
 
 /// A structural pseudo-class: a positional/childless test that depends on
 /// the element's siblings, not its own attributes.
+#[derive(PartialEq, Eq)]
 enum Structural {
     /// `:empty` — no element or non-empty text children.
     Empty,
@@ -18272,7 +18284,7 @@ fn parse_selector_list_without_pseudo_elements(
 }
 
 /// CSS attribute selector operators: `=`, `~=`, `|=`, `^=`, `$=`, `*=`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AttrOp {
     Exact,
     Includes,
@@ -18311,6 +18323,39 @@ fn attr_op_matches(op: AttrOp, got: &str, want: &str) -> bool {
 }
 
 impl Compound {
+    /// Attribute invalidation can compile a HostScope route with a rule
+    /// address through any nested compound or selector it visits.
+    fn contains_host_selector(&self) -> bool {
+        self.host
+            || self.host_inner.is_some()
+            || self
+                .slotted
+                .as_ref()
+                .is_some_and(|c| c.contains_host_selector())
+            || self
+                .nots
+                .iter()
+                .flatten()
+                .any(Complex::contains_host_selector)
+            || self
+                .selects
+                .iter()
+                .flat_map(|(group, _)| group)
+                .any(Complex::contains_host_selector)
+            || self
+                .has
+                .iter()
+                .flatten()
+                .any(|arg| arg.complex.contains_host_selector())
+            || self.structural.iter().any(|test| match test {
+                Structural::Nth {
+                    of: Some(selectors),
+                    ..
+                } => selectors.iter().any(Complex::contains_host_selector),
+                _ => false,
+            })
+    }
+
     fn allows_shadow_host(&self) -> bool {
         let subject_allowed =
             |cx: &Complex| cx.0.last().is_some_and(|(_, c)| c.allows_shadow_host());
@@ -22956,6 +23001,32 @@ struct StyleRuleData {
 }
 
 impl StyleRule {
+    /// Inputs to matching buckets and mutation routes. Compare parsed
+    /// selectors so escapes, logical arguments and combinators have the
+    /// same interpretation here as in matching. Keeping the declaration
+    /// names preserves the cursor, focus, hover and property-presence flags.
+    /// Compare value-derived flags separately. Changed container rules
+    /// conservatively rebuild even if their selectors are unchanged.
+    fn same_index_inputs(&self, current: &Self) -> bool {
+        self.selector == current.selector
+            && !self.selector.contains_host_selector()
+            && self.specificity == current.specificity
+            && self.layer_normal == current.layer_normal
+            && self.layer_important == current.layer_important
+            && self.containers.is_empty()
+            && current.containers.is_empty()
+            && self.decls.len() == current.decls.len()
+            && self.decls.iter().zip(&current.decls).all(
+                |((name, (important, value)), (new_name, (new_important, new_value)))| {
+                    name == new_name
+                        && important == new_important
+                        && (value == new_value
+                            || declaration_index_flags(name, value)
+                                == declaration_index_flags(new_name, new_value))
+                },
+            )
+    }
+
     /// The importance-matched cascade-layer encoding for the cascade key.
     fn layer_key(&self, important: bool) -> u128 {
         if important {
@@ -23722,6 +23793,10 @@ struct StyleIndex {
 }
 
 impl Complex {
+    fn contains_host_selector(&self) -> bool {
+        self.0.iter().any(|(_, c)| c.contains_host_selector())
+    }
+
     fn retained_bytes(&self) -> usize {
         self.0
             .capacity()
@@ -24281,6 +24356,18 @@ fn rule_uses_hover(rule: &StyleRule) -> bool {
         .0
         .iter()
         .any(|(_, c)| c.hover || c.uses_slider_hover() || compound_has_nested_hover(c))
+}
+
+fn declaration_may_revert_layer(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("revert-layer")
+}
+
+fn declaration_index_flags(name: &str, value: &str) -> (bool, bool, bool) {
+    (
+        declaration_may_revert_layer(value),
+        mentions_container_unit(value),
+        name == "content-visibility" && content_visibility::declaration_may_be_auto(value),
+    )
 }
 
 fn rule_affects_render(rule: &StyleRule) -> bool {
