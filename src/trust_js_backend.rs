@@ -459,6 +459,9 @@ enum TrustJsHostTask {
         changes: crate::http::cookie_store::Changes,
     },
     PortReady,
+    NavigationTransferDone {
+        timing: Box<crate::performance::FetchTiming>,
+    },
     /// A media element's player reported (`media_host`).
     Media {
         id: u64,
@@ -584,6 +587,7 @@ enum TrustJsHostTask {
         sheet: Option<Box<crate::http::FetchedStyleSheet>>,
         timing: Option<TrustJsResourceTiming>,
         external: bool,
+        child_load_delay: Option<desktop::ChildLoadDelay>,
     },
     DynamicModuleStart {
         request_id: u64,
@@ -1247,13 +1251,26 @@ impl Drop for DomResourceLease {
     }
 }
 
-/// HTML #active-parser of the top-level Document while `load_page` replays
-/// its parse. TRust's tree builder has parsed the whole input before any
-/// script runs; the parser's position is the last source script it reached,
-/// and the content after that script is still pending in its input stream.
+/// HTML #active-parser of the top-level Document. The legacy path keeps a
+/// source position in the prebuilt tree. The canonical path owns the
+/// current tokenizer and any retired generation still on the actor stack.
 #[derive(Default)]
 struct ParserProgress {
     active: bool,
+    /// The initial navigation driver handed this ordinary Document to the
+    /// resident actor. A subsequent HTML writer uses turns of that actor.
+    resident_allowed: bool,
+    /// HTML #ignore-destructive-writes-counter for the ordinary top Document.
+    ignore_destructive_writes: usize,
+    buffered: Option<Rc<desktop::BufferedParser>>,
+    /// A child parser belongs to the current Document of its Window Realm.
+    child_writers: std::collections::BTreeMap<(u64, usize), Rc<desktop::BufferedParser>>,
+    child_destructive_writes: HashMap<u64, usize>,
+    /// Generation retired by document.open() while its native driver or
+    /// an author callback may still hold it on the Rust stack.
+    retired: Vec<std::rc::Weak<desktop::BufferedParser>>,
+    /// Canonical parser navigation's first valid declarative refresh.
+    refresh: Option<crate::http::ParserRefresh>,
     /// The parser-inserted script the parser last reached.
     position: Option<usize>,
     /// Arena identities below this one were created by the tree builder.
@@ -1264,6 +1281,16 @@ struct ParserProgress {
     /// fetches were canceled with the Document's; a completion still queued
     /// for one is discarded (HTML #abort-a-document step 2).
     abandoned: std::collections::HashSet<usize>,
+}
+
+impl ParserProgress {
+    fn traced_parsers(&self) -> impl Iterator<Item = Rc<desktop::BufferedParser>> + '_ {
+        self.buffered
+            .iter()
+            .cloned()
+            .chain(self.child_writers.values().cloned())
+            .chain(self.retired.iter().filter_map(std::rc::Weak::upgrade))
+    }
 }
 
 struct WheelTransaction {
@@ -1791,6 +1818,7 @@ impl HostState {
     /// (HTML #destroy-a-document: its fetches, ports, databases, audio,
     /// blob URLs and dedicated workers go with it).
     fn release_window_settings(&mut self, context: u64) {
+        desktop::retire_child_writer(self, context);
         if let Some((frame, _, _)) = self.window_cookie_contexts.get(&context)
             && !self.dom.borrow().is_connected(*frame)
         {
@@ -2997,6 +3025,37 @@ impl HostTrace for HostState {
             });
             dom.visit_gc_pending_allocations(|node| visitor.native_root(node_id(owner, node)));
         }
+        for parser in self.parser.traced_parsers().chain(
+            self.traversables
+                .parked
+                .iter()
+                .flat_map(|(_, state)| state.parser.traced_parsers()),
+        ) {
+            if parser.constructing() {
+                // The tree builder has a synchronous author callback on
+                // its stack. Its internal parser state can be borrowed.
+                // Keep this arena through the callback without inspecting
+                // that state. Ordinary waits trace the exact handles.
+                if let Some((owner, arena)) = arenas
+                    .iter()
+                    .find(|(owner, _)| *owner == parser.arena_identity())
+                {
+                    for node in arena.live_ids() {
+                        if !minor || arena.is_young_gc_node(node) {
+                            visitor.native_root(node_id(*owner, node));
+                        }
+                    }
+                }
+            } else {
+                parser.trace_handles(&mut |node| {
+                    if let Some(owner) = owner_of(node)
+                        && (!minor || dom.is_young_gc_node(node))
+                    {
+                        visitor.native_root(node_id(owner, node));
+                    }
+                });
+            }
+        }
         for &node in self.dom_gc.pending_resources.borrow().keys() {
             if let Some(owner) = owner_of(node)
                 && (!minor || dom.is_young_gc_node(node))
@@ -3532,7 +3591,7 @@ pub fn run_benchmark(path: &Path, tier: Tier, threshold: u32) -> Result<SpikeRep
 /// The platform prelude, overridable for rapid iteration: `TRUST_PRELUDE_FILE` replaces the
 /// embedded prelude with a file's contents (read once). Editing js_platform.js then needs no
 /// rebuild — the next page load picks the new file up. Release builds ship the embedded const.
-fn platform_prelude() -> &'static str {
+fn platform_prelude_override() -> Option<&'static str> {
     use std::sync::OnceLock;
     static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
     OVERRIDE
@@ -3550,12 +3609,20 @@ fn platform_prelude() -> &'static str {
                 .unwrap_or(None)
         })
         .as_deref()
-        .unwrap_or(crate::js::PRELUDE)
 }
 
 mod desktop {
+    use crate::http::navigation_stream::{Input as NavigationInput, Start as NavigationStart};
+
+    mod buffered_parser;
+
     use super::*;
     use crate::js::{FormSubmission, Outcome, PageCmd, PageEnv, PageEvt, PageHandle, PageHover};
+    pub(super) use buffered_parser::{
+        BufferedParser, ChildLoadDelay, host_buffered_parser_close, host_buffered_parser_open,
+        host_buffered_parser_reset, host_buffered_parser_write, retire_child_writer,
+        start_child_load_delay,
+    };
     use std::collections::HashSet;
 
     const PAGE_STACK: usize = 64 * 1024 * 1024;
@@ -3961,6 +4028,8 @@ mod desktop {
     /// A top-level traversable of the page actor's browsing context group.
     struct TraversableSlot {
         id: TraversableId,
+        /// Last controller viewport already incorporated into the current Document's bootstrap.
+        initial_viewport_revision: Option<u64>,
         /// Its top-level Window's global, which the actor enters while it
         /// works for the traversable; `None` for the engine's default Realm.
         realm: Option<Handle>,
@@ -4062,6 +4131,7 @@ mod desktop {
         Idle(usize, f64),
         Timer(usize),
         Render(usize),
+        ResidentParser(usize),
         Lifecycle(usize),
         Checkpoint,
         Maintenance,
@@ -4073,6 +4143,8 @@ mod desktop {
     pub(super) struct PageStart {
         pub(super) html: String,
         pub(super) env: PageEnv,
+        parser_refresh: Option<crate::http::ParserRefresh>,
+        navigation_stream: Option<NavigationStart>,
         pub(super) cmds: tokio::sync::mpsc::Receiver<PageCmd>,
         pub(super) interactions: tokio::sync::mpsc::Receiver<PageCmd>,
         pub(super) hover: tokio::sync::watch::Receiver<PageHover>,
@@ -4096,6 +4168,38 @@ mod desktop {
         spare: Option<super::page_spare::SpareEngine>,
         html: String,
         env: PageEnv,
+    ) -> (PageHandle, tokio::sync::mpsc::Receiver<PageEvt>) {
+        spawn_page_with_parser(spare, html, env, None, None)
+    }
+
+    pub(crate) fn spawn_buffered_navigation(
+        html: String,
+        env: PageEnv,
+        refresh: crate::http::ParserRefresh,
+    ) -> (PageHandle, tokio::sync::mpsc::Receiver<PageEvt>) {
+        spawn_page_with_parser(super::page_spare::take(), html, env, Some(refresh), None)
+    }
+
+    pub(crate) fn spawn_streamed_navigation(
+        input: NavigationStart,
+        env: PageEnv,
+        refresh: crate::http::ParserRefresh,
+    ) -> (PageHandle, tokio::sync::mpsc::Receiver<PageEvt>) {
+        spawn_page_with_parser(
+            super::page_spare::take(),
+            String::new(),
+            env,
+            Some(refresh),
+            Some(input),
+        )
+    }
+
+    fn spawn_page_with_parser(
+        spare: Option<super::page_spare::SpareEngine>,
+        html: String,
+        env: PageEnv,
+        parser_refresh: Option<crate::http::ParserRefresh>,
+        navigation_stream: Option<NavigationStart>,
     ) -> (PageHandle, tokio::sync::mpsc::Receiver<PageEvt>) {
         let cache = env.cache.clone();
         let blobs = env.blobs.clone();
@@ -4128,6 +4232,8 @@ mod desktop {
         let mut start = PageStart {
             html,
             env,
+            parser_refresh,
+            navigation_stream,
             cmds: cmd_rx,
             interactions: interaction_rx,
             hover: hover_rx,
@@ -4195,6 +4301,8 @@ mod desktop {
         let PageStart {
             html,
             env,
+            parser_refresh,
+            navigation_stream,
             cmds,
             interactions,
             hover,
@@ -4208,14 +4316,34 @@ mod desktop {
         // otherwise win the actor select before lifecycle/timer/input work.
         // The group's later Documents queue their parser's tasks on it too.
         let host_tasks = host_tx.clone();
-        let (mut page, scripts, parser_watermark) =
-            match initialize_page(&html, &env, host_tx, interrupt.clone(), warm) {
-                Ok(page) => page,
-                Err(outcome) => {
-                    let _ = events.blocking_send(PageEvt::Static { html, outcome });
-                    return;
-                }
+        let navigation_input = if let Some(input) = navigation_stream {
+            let notify = host_tasks.clone();
+            let Some(receiver) = input.begin(
+                env.net.as_ref().expect("navigation runtime"),
+                move |timing| {
+                    let _ = notify.send(TrustJsHostTask::NavigationTransferDone { timing });
+                },
+            ) else {
+                return;
             };
+            Some(receiver)
+        } else {
+            None
+        };
+        let (mut page, scripts, parser_watermark) = match initialize_page(
+            &html,
+            &env,
+            host_tx,
+            interrupt.clone(),
+            warm,
+            parser_refresh.is_some(),
+        ) {
+            Ok(page) => page,
+            Err(outcome) => {
+                let _ = events.blocking_send(PageEvt::Static { html, outcome });
+                return;
+            }
+        };
         page.dom
             .borrow_mut()
             .observe_wheel_cancellation(group.wheel_cancellation());
@@ -4228,16 +4356,33 @@ mod desktop {
             events: events.clone(),
         });
 
-        let parser_finished = run_document_parser(
-            &mut page,
-            &html,
-            &env,
-            &host_tasks,
-            &mut host_rx,
-            Some(&events),
-            scripts,
-            parser_watermark,
-        );
+        let parser_finished = if let Some(refresh) = parser_refresh {
+            buffered_parser::run(
+                &mut page,
+                &html,
+                &mut host_rx,
+                &events,
+                navigation_input,
+                refresh,
+            )
+        } else {
+            run_document_parser(
+                &mut page,
+                &html,
+                &env,
+                &host_tasks,
+                &mut host_rx,
+                Some(&events),
+                scripts,
+                parser_watermark,
+            )
+        };
+        if parser_finished
+            && !env.resume_static
+            && let Some(state) = page.engine.host_mut::<HostState>()
+        {
+            state.parser.resident_allowed = true;
+        }
         drop(env);
         if !parser_finished {
             drop(events);
@@ -4455,7 +4600,7 @@ mod desktop {
 
         // HTML #initialise-the-document-object, in the group's arena family.
         let ids = page.dom.borrow_mut().share_identities();
-        let parsed = parse_navigation_document(&html, &env, Some(ids));
+        let parsed = parse_navigation_document(&html, &env, Some(ids), false);
         let ParsedDocument {
             dom,
             viewport,
@@ -4568,7 +4713,8 @@ mod desktop {
                 return;
             }
         }
-        refresh_initial_window_geometry(&mut page.engine, &env);
+        page.traversables[index].initial_viewport_revision =
+            refresh_initial_window_geometry(&mut page.engine, &env);
         eval_main_page_diagnostic_init(
             &mut page.engine,
             std::env::var("TRUST_JS_DIAGNOSTIC_INIT").ok().as_deref(),
@@ -4604,6 +4750,11 @@ mod desktop {
         ) {
             page.traversables[index].channels = None;
             return;
+        }
+        if !env.resume_static
+            && let Some(state) = page.engine.host_mut::<HostState>()
+        {
+            state.parser.resident_allowed = true;
         }
         // The shell's rendering opportunity before the load task, as for a
         // page actor's first Document.
@@ -4670,6 +4821,7 @@ mod desktop {
             let (events, event_rx) = tokio::sync::mpsc::channel(16);
             page.traversables.push(TraversableSlot {
                 id: created.id,
+                initial_viewport_revision: None,
                 realm: Some(realm),
                 channels: Some(TraversableChannels {
                     cmds,
@@ -4791,6 +4943,7 @@ mod desktop {
         first_edit_render_due: bool,
         platform_ready: bool,
         idle_deadline: Option<f64>,
+        resident_parser_ready: bool,
         load_ready: bool,
     }
 
@@ -4860,7 +5013,13 @@ mod desktop {
         } else {
             None
         };
+        let resident_parser = page
+            .engine
+            .host::<HostState>()
+            .is_some_and(buffered_parser::resident_active);
+        let resident_parser_ready = buffered_parser::resident_runnable(page);
         let load_ready = !page.lifecycle_complete
+            && !resident_parser
             && pending_resources(page) == 0
             && !trust_bool(page, "loadEventDelayed");
         TurnPlan {
@@ -4872,6 +5031,7 @@ mod desktop {
             first_edit_render_due: render_due && page.first_edit_render.is_some(),
             platform_ready,
             idle_deadline,
+            resident_parser_ready,
             load_ready,
         }
     }
@@ -4983,14 +5143,20 @@ mod desktop {
             return Some(Wake::Group(command));
         }
         for index in order {
-            let Some(channels) = page.traversables[index].channels.as_mut() else {
-                continue;
-            };
-            if let Ok(command) = channels.cmds.try_recv() {
+            if let Some(command) = take_command(page, index) {
                 return Some(Wake::Cmd(index, Some(command)));
             }
         }
         None
+    }
+
+    fn take_command(page: &mut TrustJsPage, index: usize) -> Option<PageCmd> {
+        page.traversables[index]
+            .channels
+            .as_mut()?
+            .cmds
+            .try_recv()
+            .ok()
     }
 
     /// Whether a frontend has input waiting for any traversable.
@@ -5137,9 +5303,11 @@ mod desktop {
                 select_traversable(page, index);
             }
         }
-        sample_composited_timeline(page);
-        if let Err(error) = dispatch_host_task(&mut page.engine, task) {
-            page.outcome.errors.push(error);
+        if let Some(task) = buffered_parser::retain_resident_script(page, task) {
+            sample_composited_timeline(page);
+            if let Err(error) = dispatch_host_task(&mut page.engine, task) {
+                page.outcome.errors.push(error);
+            }
         }
     }
 
@@ -5263,10 +5431,15 @@ mod desktop {
                 .iter()
                 .find(|plan| plan.first_edit_render_due)
                 .map(|plan| plan.index);
-            let platform_index = plans
-                .iter()
-                .find(|plan| plan.platform_ready)
-                .map(|plan| plan.index);
+            let mut local_work = plans.iter().find_map(|plan| {
+                if plan.platform_ready {
+                    Some(Wake::Platform(plan.index))
+                } else if plan.resident_parser_ready {
+                    Some(Wake::ResidentParser(plan.index))
+                } else {
+                    None
+                }
+            });
             let load_index = plans
                 .iter()
                 .find(|plan| plan.load_ready)
@@ -5327,14 +5500,13 @@ mod desktop {
                 immediate = Some(wake);
             } else if let Some(index) = render_index {
                 immediate = Some(Wake::Render(index));
-            } else if let Some(index) = platform_index
-                && prefer_platform
+            } else if prefer_platform
                 && (!timer_due || !prefer_timer)
+                && let Some(work) = local_work.take()
             {
-                // HTML #event-loop-processing-model permits queue selection
-                // policy, but a stream of ready resource completions must not
-                // starve posted messages or other runnable platform tasks.
-                immediate = Some(Wake::Platform(index));
+                // A stream of ready networking tasks must leave turns for
+                // other task sources, including a Document's resident parser.
+                immediate = Some(work);
             } else if let Some(task) = deferred_host_task
                 .take()
                 .or_else(|| host_rx.try_recv().ok())
@@ -5354,10 +5526,10 @@ mod desktop {
                 }
             } else if let Some(index) = load_index {
                 immediate = Some(Wake::Lifecycle(index));
-            } else if let Some(index) = platform_index
-                && (!timer_due || !prefer_timer)
+            } else if (!timer_due || !prefer_timer)
+                && let Some(work) = local_work
             {
-                immediate = Some(Wake::Platform(index));
+                immediate = Some(work);
             } else if timer_due {
                 immediate = Some(Wake::Timer(timer_index));
             } else if let Some(wake) = take_any_command(page, turn_order(page)) {
@@ -5559,7 +5731,7 @@ mod desktop {
                     Wake::Platform(_) => trace.platform_turns += 1,
                     Wake::Idle(..) => trace.idle_turns += 1,
                     Wake::Timer(_) => trace.timer_turns += 1,
-                    Wake::Render(_) => {}
+                    Wake::Render(_) | Wake::ResidentParser(_) => {}
                     Wake::Lifecycle(_) => trace.lifecycle_turns += 1,
                     Wake::Checkpoint => {}
                     Wake::Maintenance => {}
@@ -5788,20 +5960,62 @@ mod desktop {
                     prefer_timer = false;
                     prefer_command = true;
                 }
+                Wake::ResidentParser(index) => {
+                    select_traversable(page, index);
+                    handled = Some(index);
+                    prefer_platform = false;
+                    prepare_unbounded_task(interrupt);
+                    sample_composited_timeline(page);
+                    buffered_parser::run_resident_turn(page);
+                    checkpoint(page, "resident HTML parser");
+                    if !finish_selected(page) {
+                        ended.push(index);
+                    }
+                    prefer_timer = true;
+                    prefer_command = true;
+                }
                 Wake::Lifecycle(index) => {
                     select_traversable(page, index);
                     handled = Some(index);
                     page.lifecycle_complete = true;
                     prepare_unbounded_task(interrupt);
                     sample_composited_timeline(page);
-                    let _ = call_trust(page, "completeDocumentLoad", &[], "load event");
+                    let completed = call_trust(page, "completeDocumentLoad", &[], "load event")
+                        .is_some_and(|value| value.truthy());
+                    // HTML #the-end runs completely finish loading after
+                    // load and pageshow. An initial meta's insertion time is
+                    // earlier, so this is the refresh's later lower bound.
+                    let refresh = if completed {
+                        page.engine
+                            .host_mut::<HostState>()
+                            .and_then(|state| state.parser.refresh.take())
+                            .and_then(|refresh| refresh.directive)
+                            .and_then(|refresh| {
+                                Instant::now()
+                                    .checked_add(refresh.delay)
+                                    .map(|due| (due, refresh.url))
+                            })
+                    } else {
+                        // A readiness or load callback may have opened a
+                        // writer in this same Document. Its accepted refresh
+                        // remains pending until that generation finishes.
+                        None
+                    };
                     checkpoint(page, "load event");
                     // HTML §13.2.7 runs the readiness/load steps as their own task. It can
                     // produce a render, navigation, submission, or error, but `Settled` is
                     // TRust's acknowledgement for a frontend command. Exposing one for this
                     // internal lifecycle task can overtake the next click already queued by
                     // the frontend and make that click appear to have done nothing.
-                    if !finish_selected(page) {
+                    if !finish_selected(page)
+                        || refresh
+                            .zip(selected_events(page))
+                            .is_some_and(|((due, url), events)| {
+                                events
+                                    .blocking_send(PageEvt::DeclarativeRefresh { due, url })
+                                    .is_err()
+                            })
+                    {
                         ended.push(index);
                     }
                     prefer_timer = true;
@@ -6081,7 +6295,7 @@ mod desktop {
         interrupt: Arc<trust_js::RuntimeInterrupt>,
     ) -> Result<TrustJsPage, Outcome> {
         let (mut page, scripts, parser_watermark) =
-            initialize_page(html, &env, host_tasks.clone(), interrupt, None)?;
+            initialize_page(html, &env, host_tasks.clone(), interrupt, None, false)?;
         if !run_document_parser(
             &mut page,
             html,
@@ -6103,10 +6317,16 @@ mod desktop {
         host_tasks: tokio::sync::mpsc::UnboundedSender<TrustJsHostTask>,
         interrupt: Arc<trust_js::RuntimeInterrupt>,
         warm: Option<trust_js::Engine>,
+        buffered_parser: bool,
     ) -> Result<(TrustJsPage, Vec<usize>, usize), Outcome> {
         let mut outcome = Outcome::default();
-        let parsed = parse_navigation_document(html, env, None);
-        if parsed.inert(env) {
+        let parsed = parse_navigation_document(
+            if buffered_parser { "" } else { html },
+            env,
+            None,
+            buffered_parser,
+        );
+        if !buffered_parser && parsed.inert(env) {
             if let Some(client) = &env.service_client {
                 client.client().set_execution_ready();
             }
@@ -6248,6 +6468,9 @@ mod desktop {
         if env.resume_static {
             config.push_str("globalThis.__trust_cfg.resumedDocument = true;\n");
         }
+        if buffered_parser {
+            config.push_str("globalThis.__trust_cfg.bufferedNavigationParser = true;\n");
+        }
         if let Err(error) = eval(&mut engine, &config, "TRust configuration") {
             outcome.errors.push(error);
             return Err(outcome);
@@ -6265,7 +6488,7 @@ mod desktop {
             outcome.errors.push(error);
             return Err(outcome);
         }
-        refresh_initial_window_geometry(&mut engine, env);
+        let initial_viewport_revision = refresh_initial_window_geometry(&mut engine, env);
         // Explicit developer instrumentation, once per resident main-page navigation. Keep it
         // out of platform bootstrap itself: child Window Realms and replay-only engines must
         // never inherit it. A hook can observe the normal HTML load event after author modules
@@ -6320,6 +6543,7 @@ mod desktop {
             // The page actor gives the first traversable its frontend.
             traversables: vec![TraversableSlot {
                 id: TraversableId::default(),
+                initial_viewport_revision,
                 realm: None,
                 channels: None,
                 linked: true,
@@ -6338,12 +6562,14 @@ mod desktop {
     /// CSSOM View #dom-window-innerwidth and #resizing-viewports. A native
     /// configure received during bootstrap belongs to the viewport's initial
     /// state. Set both CSS and Window geometry before author code can observe
-    /// the document. Later changes use the ordinary frontend resize commands.
-    fn refresh_initial_window_geometry(engine: &mut trust_js::Engine, env: &PageEnv) {
-        if env.initial_window.is_none() {
-            return;
-        }
-        let (viewport, ratio) = env.page_geometry();
+    /// the document. Keep the sampled revision so a command already represented
+    /// by that initial geometry cannot replay an earlier viewport after setup.
+    fn refresh_initial_window_geometry(
+        engine: &mut trust_js::Engine,
+        env: &PageEnv,
+    ) -> Option<u64> {
+        let environment = *env.initial_window.as_ref()?.borrow();
+        let (viewport, ratio) = environment.page_geometry();
         engine.scope(|cx| {
             let state = cx.host_mut::<HostState>().expect("initial Window");
             let resized = state.viewport.get() != viewport;
@@ -6368,6 +6594,7 @@ mod desktop {
                 );
             }
         });
+        Some(environment.viewport_revision)
     }
 
     /// A navigation's Document as the tree builder left it, before any of
@@ -6412,6 +6639,7 @@ mod desktop {
         html: &str,
         env: &PageEnv,
         ids: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        buffered_parser: bool,
     ) -> ParsedDocument {
         // A terminal page actor lays its document out in the terminal's cell
         // font for its whole life (CSSOM View geometry then agrees with the
@@ -6429,13 +6657,13 @@ mod desktop {
         // The decoded document is Rust text; the DOM keeps engine text (see `dom_text_in`).
         // HTML #loading-a-document: an XML MIME type (application/xhtml+xml
         // included) loads an XML document through the XML parser (#read-xml).
-        let dom = Rc::new(RefCell::new(
-            if crate::js::is_xml_mime_type(&env.content_type) {
-                Dom::parse_xml_page_in_group(&dom_text_in(html), &env.content_type, ids)
-            } else {
-                Dom::parse_document_in_group(&dom_text_in(html), ids)
-            },
-        ));
+        let dom = Rc::new(RefCell::new(if buffered_parser {
+            Dom::new()
+        } else if crate::js::is_xml_mime_type(&env.content_type) {
+            Dom::parse_xml_page_in_group(&dom_text_in(html), &env.content_type, ids)
+        } else {
+            Dom::parse_document_in_group(&dom_text_in(html), ids)
+        }));
         {
             let mut dom = dom.borrow_mut();
             dom.set_viewport_px(viewport.width, viewport.height);
@@ -7014,19 +7242,105 @@ mod desktop {
     /// Deferred completions are retained until their turn; all other host
     /// tasks, timers and platform tasks remain runnable. Waiting parks the
     /// actor, and closing its event receiver cancels a pending parser wait.
+    enum ParserWake {
+        Work(Ready),
+        Input(Option<NavigationInput>),
+        Author,
+    }
+
+    /// One proven navigation input turn. Finish earlier queued native work
+    /// first. The transport queues NavigationTransferDone before publishing
+    /// EOF, so readiness observers still see the completed timing entry.
+    struct ReadyNavigationInput {
+        piece: Option<NavigationInput>,
+        host_tasks_ahead: usize,
+    }
+
+    impl ReadyNavigationInput {
+        fn receive(
+            input: &mut tokio::sync::mpsc::Receiver<NavigationInput>,
+            host_queue_len: impl FnOnce() -> usize,
+        ) -> Option<Self> {
+            use tokio::sync::mpsc::error::TryRecvError;
+            let piece = match input.try_recv() {
+                Ok(piece) => Some(piece),
+                Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Empty) => return None,
+            };
+            Some(Self {
+                piece,
+                host_tasks_ahead: host_queue_len(),
+            })
+        }
+
+        fn ready(&self) -> bool {
+            self.host_tasks_ahead == 0
+        }
+
+        fn dispatched_host(&mut self) {
+            self.host_tasks_ahead = self.host_tasks_ahead.saturating_sub(1);
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParserFrontendLane {
+        Interaction,
+        Command,
+        Hover,
+    }
+
+    impl ParserFrontendLane {
+        fn next(self) -> Self {
+            match self {
+                Self::Interaction => Self::Command,
+                Self::Command => Self::Hover,
+                Self::Hover => Self::Interaction,
+            }
+        }
+    }
+
+    fn hover_command(hover: PageHover) -> PageCmd {
+        PageCmd::Hover {
+            node: hover.node,
+            x: hover.x,
+            y: hover.y,
+            metadata: hover.metadata,
+        }
+    }
+
+    fn parser_input_render_delay(
+        input_queued: bool,
+        defer_until: &mut Option<Instant>,
+        now: Instant,
+    ) -> Option<Duration> {
+        if !input_queued {
+            return None;
+        }
+        defer_until
+            .get_or_insert(now + RENDER_INTERVAL)
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
+    }
+
     struct ParserTasks<'a> {
         receiver: &'a mut tokio::sync::mpsc::UnboundedReceiver<TrustJsHostTask>,
         events: Option<&'a tokio::sync::mpsc::Sender<PageEvt>>,
         deferred: HashSet<usize>,
         ready: HashMap<usize, TrustJsHostTask>,
         render_blocking_scripts: HashSet<usize>,
-        /// Earliest presentation time, initialized only after parser EOF.
+        /// Earliest presentation time while a live parser is parked.
         render_after: Option<Instant>,
+        render_coalesce_until: Option<Instant>,
+        canonical_parser: Option<Rc<BufferedParser>>,
         html_document: bool,
         runtime: Option<tokio::runtime::Runtime>,
         wall_origin: Instant,
         virtual_origin: f64,
         prefer_page_task: bool,
+        prefer_navigation_input: bool,
+        ready_navigation_input: Option<ReadyNavigationInput>,
+        prefer_frontend: bool,
+        next_frontend_lane: ParserFrontendLane,
     }
 
     impl<'a> ParserTasks<'a> {
@@ -7043,11 +7357,17 @@ mod desktop {
                 ready: HashMap::new(),
                 render_blocking_scripts: HashSet::new(),
                 render_after: None,
+                render_coalesce_until: None,
+                canonical_parser: None,
                 html_document,
                 runtime: None,
                 wall_origin: Instant::now(),
                 virtual_origin: trust_number(page, "now").unwrap_or(0.0),
                 prefer_page_task: false,
+                prefer_navigation_input: false,
+                ready_navigation_input: None,
+                prefer_frontend: true,
+                next_frontend_lane: ParserFrontendLane::Interaction,
             }
         }
 
@@ -7093,6 +7413,13 @@ mod desktop {
             if self.events.is_none() || page.hidden {
                 return None;
             }
+            if self.canonical_parser.as_ref().is_some_and(|parser| {
+                page.engine
+                    .host::<HostState>()
+                    .is_some_and(|state| parser.has_render_blocking_sheet(state))
+            }) {
+                return None;
+            }
             let dom = page.dom.borrow();
             if page.before_dom_content_loaded
                 && !page.render_environment_dirty
@@ -7108,6 +7435,27 @@ mod desktop {
                 dom.is_valid(node) && dom.is_connected(node) && Self::has_render_token(&dom, node)
             });
             (!still_blocked).then_some(deadline)
+        }
+
+        fn render_wait(
+            &mut self,
+            page: &TrustJsPage,
+            input: Option<&tokio::sync::mpsc::Receiver<NavigationInput>>,
+        ) -> Option<Duration> {
+            let deadline = self.render_deadline(page)?;
+            let now = Instant::now();
+            let wait = deadline.saturating_duration_since(now);
+            if !wait.is_zero() {
+                return Some(wait);
+            }
+            let input_queued = input
+                .is_some_and(|input| self.ready_navigation_input.is_some() || !input.is_empty());
+            // A receiver can report queued sender reservations before their
+            // input is receivable. Cap coalescence even in that case.
+            Some(
+                parser_input_render_delay(input_queued, &mut self.render_coalesce_until, now)
+                    .unwrap_or_default(),
+            )
         }
 
         /// HTML #execute-the-deferred-scripts can spin the event loop after
@@ -7130,6 +7478,7 @@ mod desktop {
             let Some(events) = self.events else {
                 return true;
             };
+            self.render_coalesce_until = None;
             if page.before_dom_content_loaded {
                 self.render_after = Some(Instant::now() + RENDER_INTERVAL);
                 let ran_callbacks = run_frontend_frame_callbacks(page);
@@ -7184,11 +7533,26 @@ mod desktop {
         }
 
         fn execute_when_ready(&mut self, page: &mut TrustJsPage, node: usize) -> bool {
-            if !self.maybe_publish_first_render(page) {
+            self.execute_when_ready_with_parser(page, node, None)
+        }
+
+        fn execute_when_ready_with_parser(
+            &mut self,
+            page: &mut TrustJsPage,
+            node: usize,
+            parser: Option<&BufferedParser>,
+        ) -> bool {
+            if self
+                .canonical_parser
+                .as_ref()
+                .is_some_and(|parser| parser.stopped())
+                || !self.maybe_publish_first_render(page)
+            {
                 return false;
             }
             if let Some(task) = self.ready.remove(&node) {
                 self.deferred.remove(&node);
+                let _insertion = parser.map(BufferedParser::insertion_point);
                 self.dispatch_parser_task(page, task);
                 return true;
             }
@@ -7208,6 +7572,7 @@ mod desktop {
                             // Its parser was aborted: the script never runs.
                             abandon_parser_scripts(page, std::iter::once(node));
                         }
+                        let _insertion = parser.map(BufferedParser::insertion_point);
                         self.dispatch_parser_task(page, task);
                         return true;
                     }
@@ -7228,9 +7593,107 @@ mod desktop {
         }
 
         fn next(&mut self, page: &mut TrustJsPage) -> Option<TrustJsHostTask> {
+            match self.next_or_input(page, None, false)? {
+                ParserWake::Work(Ready::Host(task)) => task,
+                _ => unreachable!("parser polling for a host task only"),
+            }
+        }
+
+        fn selected_host_turn(&mut self) {
+            self.prefer_page_task = true;
+            self.prefer_navigation_input = true;
+            self.prefer_frontend = true;
+            if let Some(input) = self.ready_navigation_input.as_mut() {
+                input.dispatched_host();
+            }
+        }
+
+        fn take_frontend(&self, page: &mut TrustJsPage) -> Option<(PageCmd, ParserFrontendLane)> {
+            use ParserFrontendLane::{Command, Hover, Interaction};
+
+            let index = page.selected;
+            // A pointer release can already have taken the next interaction
+            // from its lane. Keep that work at the head of the queue.
+            if let Some(command) = page.interaction_lookahead.take() {
+                return Some((command, Interaction));
+            }
+            // UI Events #handle-native-mouse-move uses its own coalesced
+            // watch value. A button's boundary retarget does not run a move.
+            let mut lane = self.next_frontend_lane;
+            for _ in 0..3 {
+                let command = match lane {
+                    Interaction => take_interaction(page, index),
+                    Command => take_command(page, index),
+                    Hover => take_any_hover(page, std::iter::once(index))
+                        .map(|(_, hover)| hover_command(hover)),
+                };
+                if let Some(command) = command {
+                    return Some((command, lane));
+                }
+                lane = lane.next();
+            }
+            None
+        }
+
+        fn dispatch_frontend(
+            &mut self,
+            page: &mut TrustJsPage,
+            command: PageCmd,
+            lane: ParserFrontendLane,
+        ) -> bool {
+            let events = self
+                .events
+                .expect("parser without a frontend has no input lanes");
+            let interrupt = page.engine.interrupt_handle();
+            self.prefer_frontend = false;
+            self.next_frontend_lane = lane.next();
+            self.prefer_navigation_input = true;
+            if lane == ParserFrontendLane::Interaction {
+                dispatch_interaction(page, command, events, &interrupt)
+            } else {
+                dispatch_command(page, command, events, &interrupt)
+            }
+        }
+
+        fn next_or_input(
+            &mut self,
+            page: &mut TrustJsPage,
+            mut input: Option<&mut tokio::sync::mpsc::Receiver<NavigationInput>>,
+            wait_for_author: bool,
+        ) -> Option<ParserWake> {
+            let mut render_after_page_task = false;
             loop {
-                if !self.maybe_publish_first_render(page) || !has_pending_host_work(page) {
+                if let Some(parser) = self.canonical_parser.as_ref() {
+                    if parser.stopped() {
+                        return None;
+                    }
+                    if wait_for_author && parser.has_author_input() {
+                        return Some(ParserWake::Author);
+                    }
+                }
+                // An active streaming head can request navigation before it
+                // has a body or any rendering opportunity.
+                if self.canonical_parser.is_some()
+                    && let Some((url, action)) = take_navigation(page)
+                    && (!send_navigation(
+                        page,
+                        self.events.expect("streamed frontend"),
+                        url,
+                        action,
+                    ) || parser_aborted(page))
+                {
                     return None;
+                }
+                if !self.maybe_publish_first_render(page)
+                    || (input.is_none() && !wait_for_author && !has_pending_host_work(page))
+                {
+                    return None;
+                }
+                if buffered_parser::run_child_turn(page) {
+                    checkpoint(page, "child writer task during parsing");
+                    self.prefer_navigation_input = true;
+                    self.prefer_frontend = true;
+                    continue;
                 }
                 let elapsed = self.wall_origin.elapsed().as_secs_f64() * 1000.0;
                 let now = trust_number(page, "now")
@@ -7243,19 +7706,86 @@ mod desktop {
                     checkpoint(page, "parser engine job");
                     continue;
                 }
+                let competing_work = timer_due || platform_ready || !self.receiver.is_empty();
+                // HTML #spin-the-event-loop and #user-interaction-task-source:
+                // a runnable timer or posted message must not keep the parser
+                // from ever reaching its frontend queues. Give their ordinary
+                // FIFO dispatch one turn before another author or host task.
+                // Ready navigation bytes keep their own turn and host cutoff.
+                if self.prefer_frontend
+                    && self.events.is_some()
+                    && page.before_dom_content_loaded
+                    && competing_work
+                    && let Some((command, lane)) = self.take_frontend(page)
+                {
+                    if !self.dispatch_frontend(page, command, lane) {
+                        return None;
+                    }
+                    continue;
+                }
+                // HTML #update-the-rendering gives rendering its own task
+                // source. Offer one due update between ordinary tasks, after
+                // the preceding checkpoint and this turn's lifecycle and
+                // frontend checks. The unchanged coalescer gives ready
+                // navigation data at most one additional frame interval.
+                if std::mem::take(&mut render_after_page_task)
+                    && self.render_after.is_some_and(|at| at <= Instant::now())
+                    && self.render_wait(page, input.as_deref()) == Some(Duration::ZERO)
+                {
+                    if !self.publish_render(page) {
+                        return None;
+                    }
+                    continue;
+                }
+                // HTML #navigate-html schedules navigation data and EOF as
+                // networking tasks. In a contested turn let a ready piece
+                // make progress between ordinary tasks. Take at most one
+                // before returning to the existing task selection.
+                if let Some(input) = input.as_deref_mut()
+                    && self.prefer_navigation_input
+                    && competing_work
+                {
+                    if self.ready_navigation_input.is_none() {
+                        self.ready_navigation_input =
+                            ReadyNavigationInput::receive(input, || self.receiver.len());
+                    }
+                    if self
+                        .ready_navigation_input
+                        .as_ref()
+                        .is_some_and(ReadyNavigationInput::ready)
+                    {
+                        self.prefer_navigation_input = false;
+                        self.prefer_page_task = true;
+                        let piece = self
+                            .ready_navigation_input
+                            .take()
+                            .and_then(|input| input.piece);
+                        return Some(ParserWake::Input(piece));
+                    }
+                }
                 if self.prefer_page_task && (timer_due || platform_ready) {
                     self.prefer_page_task = false;
+                    let has_render_schedule =
+                        page.before_dom_content_loaded && self.render_after.is_some();
+                    let animation_frame = has_render_schedule
+                        && timer_due
+                        && trust_bool(page, "nextDeadlineIsAnimationFrame");
                     if timer_due {
                         dispatch_timer_task(page, now, "parser timer task");
                     } else {
                         call_trust(page, "runPlatformTask", &[], "parser platform task");
                     }
                     checkpoint(page, "parser page task");
+                    self.prefer_navigation_input = true;
+                    self.prefer_frontend = true;
+                    // The existing timer path can itself dispatch an
+                    // animation frame. Leave that opportunity a single turn.
+                    render_after_page_task = has_render_schedule && !animation_frame;
                     continue;
                 }
                 if let Ok(task) = self.receiver.try_recv() {
-                    self.prefer_page_task = true;
-                    return Some(task);
+                    self.selected_host_turn();
+                    return Some(ParserWake::Work(Ready::Host(Some(task))));
                 }
                 if timer_due || platform_ready {
                     self.prefer_page_task = true;
@@ -7267,14 +7797,7 @@ mod desktop {
                     let atomics_wait = deadline.saturating_duration_since(Instant::now());
                     wait = Some(wait.map_or(atomics_wait, |wait| wait.min(atomics_wait)));
                 }
-                if let Some(deadline) = self.render_deadline(page) {
-                    let render_wait = deadline.saturating_duration_since(Instant::now());
-                    // While a later deferred script is still waiting, the
-                    // rendering task source can present work done since the
-                    // first frame. Let already runnable parser tasks go
-                    // first and coalesce changes until the next opportunity
-                    // (HTML #execute-the-deferred-scripts and
-                    // #update-the-rendering, local snapshot c4aab9ee4477).
+                if let Some(render_wait) = self.render_wait(page, input.as_deref()) {
                     if render_wait.is_zero() {
                         if !self.publish_render(page) {
                             return None;
@@ -7296,13 +7819,14 @@ mod desktop {
                 // test the parsed tree, run its tasks while deferred scripts
                 // wait. Only the parser's traversable is serviced here.
                 let ready = if let Some(command) = page.interaction_lookahead.take() {
-                    Ready::Interaction(0, Some(command))
+                    ParserWake::Work(Ready::Interaction(0, Some(command)))
                 } else {
                     let lanes = if page.before_dom_content_loaded {
                         std::slice::from_mut(&mut page.traversables[selected])
                     } else {
                         &mut []
                     };
+                    let captured_input = &mut self.ready_navigation_input;
                     runtime.block_on(async {
                         tokio::select! {
                             biased;
@@ -7311,17 +7835,39 @@ mod desktop {
                                     Some(events) => events.closed().await,
                                     None => std::future::pending::<()>().await,
                                 }
-                            } => Ready::Host(None),
-                            work = wait_for_work(lanes, self.receiver, None, wait) => work,
+                            } => ParserWake::Work(Ready::Host(None)),
+                            work = wait_for_work(lanes, self.receiver, None, wait) => ParserWake::Work(work),
+                            piece = async {
+                                match (captured_input.as_ref(), input.as_mut()) {
+                                    (Some(ready), Some(_)) if ready.ready() =>
+                                        captured_input.take().and_then(|input| input.piece),
+                                    (None, Some(input)) => input.recv().await,
+                                    _ => std::future::pending::<Option<NavigationInput>>().await,
+                                }
+                            } => ParserWake::Input(piece),
                         }
                     })
                 };
                 self.prefer_page_task = true;
-                let (command, interaction) = match ready {
-                    Ready::Host(task) => return task,
+                let work = match ready {
+                    ParserWake::Work(work) => work,
+                    wake => {
+                        self.prefer_navigation_input = false;
+                        return Some(wake);
+                    }
+                };
+                let (command, lane) = match work {
+                    Ready::Host(task) => {
+                        if task.is_some() {
+                            self.selected_host_turn();
+                        }
+                        return Some(ParserWake::Work(Ready::Host(task)));
+                    }
                     Ready::Timeout => continue,
-                    Ready::Interaction(_, Some(command)) => (command, true),
-                    Ready::Cmd(_, Some(command)) => (command, false),
+                    Ready::Interaction(_, Some(command)) => {
+                        (command, ParserFrontendLane::Interaction)
+                    }
+                    Ready::Cmd(_, Some(command)) => (command, ParserFrontendLane::Command),
                     Ready::Hover(_, true) => {
                         let hover = *page.traversables[selected]
                             .channels
@@ -7329,31 +7875,14 @@ mod desktop {
                             .expect("ready frontend")
                             .hover
                             .borrow_and_update();
-                        (
-                            PageCmd::Hover {
-                                node: hover.node,
-                                x: hover.x,
-                                y: hover.y,
-                                metadata: hover.metadata,
-                            },
-                            false,
-                        )
+                        (hover_command(hover), ParserFrontendLane::Hover)
                     }
                     Ready::Interaction(_, None) | Ready::Cmd(_, None) | Ready::Hover(_, false) => {
                         return None;
                     }
                     Ready::Group(_) => unreachable!("parser wait has no group command lane"),
                 };
-                let events = self
-                    .events
-                    .expect("parser without a frontend has no input lanes");
-                let interrupt = page.engine.interrupt_handle();
-                let active = if interaction {
-                    dispatch_interaction(page, command, events, &interrupt)
-                } else {
-                    dispatch_command(page, command, events, &interrupt)
-                };
-                if !active {
+                if !self.dispatch_frontend(page, command, lane) {
                     return None;
                 }
             }
@@ -7370,6 +7899,7 @@ mod desktop {
         page.engine.host_mut::<HostState>().is_some_and(|state| {
             state.pending_resources > state.pending_module_evaluations
                 || state.pending_preloads > 0
+                || (state.parser.buffered.is_some() && !state.in_flight_imports.is_empty())
                 || state.pending_fonts > 0
                 || state.pending_document_images > 0
                 || state
@@ -7432,6 +7962,8 @@ mod desktop {
                     // registration. Wait for its pending clipboard reply.
                     || !state.clipboard_settlers.is_empty()
                     || state.pending_resources > 0
+                    || state.parser.refresh.as_ref().is_some_and(|refresh| refresh.directive.is_some())
+                    || buffered_parser::has_resident_writer(state)
                     || state.pending_preloads > 0
                     || state.pending_fonts > 0
                     || state.pending_document_images > 0
@@ -9008,6 +9540,17 @@ mod desktop {
         events: &tokio::sync::mpsc::Sender<PageEvt>,
         interrupt: &Arc<trust_js::RuntimeInterrupt>,
     ) -> bool {
+        // CSSOM View #resizing-viewports: the Document has already initialized
+        // its viewport to the controller's sampled revision. Older commands
+        // may have reached this actor's FIFO while the Realm was bootstrapping.
+        // Later revisions still take effect in their original task order.
+        if let PageCmd::NativeViewport { revision, .. } = &command
+            && page.traversables[page.selected]
+                .initial_viewport_revision
+                .is_some_and(|initial| (revision.wrapping_sub(initial) as i64) <= 0)
+        {
+            return true;
+        }
         sample_composited_timeline(page);
         match command {
             PageCmd::PointerLockResult { request, error } => {
@@ -9774,7 +10317,7 @@ mod desktop {
                 checkpoint(page, "system focus");
                 finish_internal_task(page, events)
             }
-            PageCmd::Viewport(viewport) => {
+            PageCmd::Viewport(viewport) | PageCmd::NativeViewport { viewport, .. } => {
                 let viewport = crate::layout2::Viewport::new(viewport.width, viewport.height);
                 let changed = page.engine.host_mut::<HostState>().is_some_and(|state| {
                     if state.viewport.get() == viewport {
@@ -11532,25 +12075,593 @@ mod desktop {
         use super::*;
 
         #[test]
+        fn initial_native_viewport_does_not_replay_stale_commands() {
+            let (_environment, window) =
+                tokio::sync::watch::channel(crate::core::WindowEnvironment {
+                    viewport: crate::core::CssSize::new(1280.0, 800.0),
+                    viewport_revision: 2,
+                    device_pixel_ratio: 1.0,
+                    screen_position: (0, 0),
+                    fullscreen_supported: false,
+                    traversable: crate::js::TraversableState::SHOWN,
+                });
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.initial_window = Some(window);
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let (host_tx, mut host_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                r#"<!doctype html>
+                <style>
+                    #box { margin-left: 10px; }
+                    @media (min-width:1000px) { #box { margin-left: 30px; } }
+                </style>
+                <p id="box">viewport</p>
+                <script>
+                    const changes = [];
+                    function recordViewport() {
+                        changes.push([innerWidth, innerHeight,
+                            matchMedia('(min-width:1000px)').matches,
+                            getComputedStyle(document.getElementById('box')).marginLeft]);
+                    }
+                    recordViewport();
+                    addEventListener('resize', recordViewport);
+                </script>"#,
+                env,
+                host_tx,
+                &mut host_rx,
+                interrupt.clone(),
+            )
+            .unwrap_or_else(|outcome| panic!("viewport fixture failed: {outcome:?}"));
+            let (events, _output) = tokio::sync::mpsc::channel(16);
+            let viewport_a = crate::layout2::Viewport::new(1280.0, 800.0);
+            let viewport_b = crate::layout2::Viewport::new(960.0, 614.0);
+            for (viewport, revision) in [
+                (viewport_b, 1),
+                (viewport_a, 2),
+                (viewport_b, 3),
+                (viewport_a, 4),
+            ] {
+                assert!(dispatch_command(
+                    &mut page,
+                    PageCmd::NativeViewport { viewport, revision },
+                    &events,
+                    &interrupt,
+                ));
+            }
+            let report =
+                evaluate_task(&mut page, "JSON.stringify(changes)", "viewport events").unwrap();
+            assert_eq!(
+                test_value_string(&mut page.engine, &report),
+                r#"[[1280,800,true,"30px"],[960,614,false,"10px"],[1280,800,true,"30px"]]"#
+            );
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
+        fn parser_contested_turns_serve_ordered_native_edits_and_resizes() {
+            let env = PageEnv::bare(DEFAULT_URL);
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let (host_sender, mut host) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                "<!doctype html><textarea id=editor></textarea><script>0</script>",
+                env,
+                host_sender,
+                &mut host,
+                interrupt,
+            )
+            .unwrap_or_else(|outcome| panic!("fixture failed: {outcome:?}"));
+            let editor = page.dom.borrow().get_by_id("editor").unwrap();
+            let (events, mut event_receiver) = tokio::sync::mpsc::channel(256);
+            let (send_command, cmds) = tokio::sync::mpsc::channel(8);
+            let (send_input, interactions) = tokio::sync::mpsc::channel(8);
+            let (send_hover, hover) = tokio::sync::watch::channel(PageHover {
+                node: None,
+                x: 0.0,
+                y: 0.0,
+                metadata: crate::js::PointerMetadata::default(),
+            });
+            page.traversables[0].channels = Some(TraversableChannels {
+                cmds,
+                interactions,
+                hover,
+                events: events.clone(),
+            });
+            page.before_dom_content_loaded = true;
+
+            assert!(evaluate_task(
+                &mut page,
+                r#"
+                  globalThis.editEvents = [];
+                  globalThis.viewportEvents = [];
+                  globalThis.pointerEvents = [];
+                  globalThis.portTurns = 0;
+                  globalThis.portCheckpoints = 0;
+                  const editor = document.getElementById('editor');
+                  for (const name of ['focusin', 'keydown', 'beforeinput', 'input', 'keyup']) {
+                    editor.addEventListener(name, event => {
+                      editEvents.push([name, event.key ?? event.data ?? null, event.isTrusted]);
+                      if (name === 'beforeinput' && event.data === 'y') event.preventDefault();
+                      if (name === 'input') queueMicrotask(() => editEvents.push(['input checkpoint', editor.value, true]));
+                    });
+                  }
+                  addEventListener('resize', () => viewportEvents.push([innerWidth, innerHeight]));
+                  for (const name of ['pointerenter', 'pointermove']) {
+                    editor.addEventListener(name, event => pointerEvents.push([name, event.clientX, event.isTrusted]));
+                  }
+                  const channel = new MessageChannel();
+                  channel.port1.onmessage = () => {
+                    ++portTurns;
+                    queueMicrotask(() => { portCheckpoints = portTurns; });
+                    if (portTurns < 32) channel.port2.postMessage(null);
+                    else { channel.port1.close(); channel.port2.close(); }
+                  };
+                  channel.port2.postMessage(null);
+                "#,
+                "queue MessageChannel tasks and native observers",
+            )
+            .is_some());
+
+            send_input.try_send(PageCmd::Focus(Some(editor))).unwrap();
+            for x in [18.0, 31.0] {
+                send_hover
+                    .send(PageHover {
+                        node: Some(editor),
+                        x,
+                        y: 15.0,
+                        metadata: crate::js::PointerMetadata::default(),
+                    })
+                    .unwrap();
+            }
+            for key in ["q", "y"] {
+                for state in [
+                    crate::core::KeyState::Pressed,
+                    crate::core::KeyState::Released,
+                ] {
+                    send_input
+                        .try_send(PageCmd::EditKey {
+                            node: Some(editor),
+                            input: crate::core::KeyInput {
+                                key: crate::core::Key::Character(key.into()),
+                                code: format!("Key{}", key.to_ascii_uppercase()),
+                                location: 0,
+                                state,
+                                modifiers: Default::default(),
+                                repeat: false,
+                                composing: false,
+                            },
+                            text: (state == crate::core::KeyState::Pressed).then(|| key.into()),
+                        })
+                        .unwrap();
+                }
+            }
+            for (width, height, revision) in [(700.0, 500.0, 1), (860.0, 620.0, 2)] {
+                send_command
+                    .try_send(PageCmd::NativeViewport {
+                        viewport: crate::layout2::Viewport::new(width, height),
+                        revision,
+                    })
+                    .unwrap();
+            }
+
+            let (sender, mut input) = tokio::sync::mpsc::channel(16);
+            for number in 0..12 {
+                assert!(
+                    sender
+                        .try_send(NavigationInput::Text(number.to_string()))
+                        .is_ok()
+                );
+            }
+            assert!(sender.try_send(NavigationInput::Eof).is_ok());
+            let mut tasks = ParserTasks::new(&mut host, Some(&events), &mut page, true);
+            let (mut parts, mut eof, mut host_turns) = (Vec::new(), false, 0);
+            for _ in 0..128 {
+                match tasks.next_or_input(&mut page, Some(&mut input), false) {
+                    Some(ParserWake::Input(Some(NavigationInput::Text(text)))) => parts.push(text),
+                    Some(ParserWake::Input(Some(NavigationInput::Eof))) => {
+                        eof = true;
+                        break;
+                    }
+                    Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                        host_turns += 1;
+                        ParserTasks::dispatch(&mut page, task);
+                    }
+                    _ => panic!("contested parser unexpectedly stopped"),
+                }
+                while event_receiver.try_recv().is_ok() {}
+            }
+            assert!(eof && host_turns > 0);
+            assert_eq!(
+                parts,
+                (0..12).map(|number| number.to_string()).collect::<Vec<_>>()
+            );
+            let report = evaluate_task(
+                &mut page,
+                "JSON.stringify([editEvents, viewportEvents, editor.value, portTurns, portCheckpoints, pointerEvents])",
+                "read native and author ordering",
+            )
+            .unwrap();
+            let trace: serde_json::Value =
+                serde_json::from_str(&test_value_string(&mut page.engine, &report)).unwrap();
+            assert_eq!(
+                trace[0],
+                serde_json::json!([
+                    ["focusin", null, true],
+                    ["keydown", "q", true],
+                    ["beforeinput", "q", true],
+                    ["input", "q", true],
+                    ["input checkpoint", "q", true],
+                    ["keyup", "q", true],
+                    ["keydown", "y", true],
+                    ["beforeinput", "y", true],
+                    ["keyup", "y", true]
+                ])
+            );
+            assert_eq!(trace[1], serde_json::json!([[700, 500], [860, 620]]));
+            assert_eq!(trace[2], "q");
+            assert_eq!(trace[3], trace[4]);
+            assert!((1..32).contains(&trace[3].as_u64().unwrap()));
+            assert_eq!(
+                trace[5],
+                serde_json::json!([["pointerenter", 31, true], ["pointermove", 31, true]])
+            );
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
+        fn parser_contested_render_uses_normal_scroll_frame_and_checkpoint_order() {
+            let env = PageEnv::bare(DEFAULT_URL);
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let (host_sender, mut host) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                concat!(
+                    "<!doctype html><h1>Visible shell</h1>",
+                    "<div id=scroller style='height:30px;overflow:auto'>",
+                    "<div style='height:140px'>Scrollable</div></div><script>0</script>",
+                ),
+                env,
+                host_sender,
+                &mut host,
+                interrupt,
+            )
+            .unwrap_or_else(|outcome| panic!("fixture failed: {outcome:?}"));
+            let (events, mut output) = tokio::sync::mpsc::channel(16);
+            let mut tasks = ParserTasks::new(&mut host, Some(&events), &mut page, true);
+            let first_opportunity = Instant::now();
+            tasks.render_after = Some(first_opportunity);
+            assert!(tasks.maybe_publish_first_render(&mut page));
+            assert!(page.before_dom_content_loaded);
+            let initial = page.last_render.as_ref().expect("published shell");
+            assert!(initial.rich_editors.is_empty());
+            assert!(matches!(output.try_recv(), Ok(PageEvt::Updated { .. })));
+
+            evaluate_task(
+                &mut page,
+                r#"
+                  globalThis.observedSteps = [];
+                  globalThis.portTurns = 0;
+                  globalThis.portCheckpoints = 0;
+                  const scroller = document.getElementById('scroller');
+                  scroller.addEventListener('scroll', () => observedSteps.push('scroll:' + scroller.scrollTop));
+                  const channel = new MessageChannel();
+                  channel.port1.onmessage = () => {
+                    const turn = ++portTurns;
+                    if (turn < 24) channel.port2.postMessage(null);
+                    else { channel.port1.close(); channel.port2.close(); }
+                    queueMicrotask(() => {
+                      portCheckpoints = turn;
+                      if (turn !== 1) return;
+                      const editor = document.createElement('textarea');
+                      editor.id = 'later-editor';
+                      editor.style.cssText = 'box-sizing:border-box;width:140px;height:32px;border:0;padding:0';
+                      document.body.append(editor);
+                      scroller.scrollTop = 10;
+                      scroller.scrollTop = 20;
+                      new ResizeObserver(entries => {
+                        observedSteps.push('observed:' + entries[0].contentRect.width + ':' + portTurns);
+                      }).observe(editor);
+                      requestAnimationFrame(() => {
+                        observedSteps.push('frame:' + portTurns + ':' + portCheckpoints);
+                        editor.style.width = '242px';
+                        queueMicrotask(() => observedSteps.push('frame checkpoint'));
+                        requestAnimationFrame(() => observedSteps.push('nested frame'));
+                      });
+                    });
+                  };
+                  globalThis.startPortWork = () => channel.port2.postMessage(null);
+                "#,
+                "set up scroll and frame observables",
+            )
+            .unwrap();
+            evaluate_task(&mut page, "startPortWork()", "queue ordinary port task").unwrap();
+
+            let (send, mut input) = tokio::sync::mpsc::channel(2);
+            // The controller releases the held tail once a frame exposes
+            // the normal editing hit target. The timeout also releases it
+            // so a missing frame cannot block the test.
+            let observer = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                let width = runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while let Some(event) = output.recv().await {
+                            let outcome = match event {
+                                PageEvt::Updated { outcome, .. }
+                                | PageEvt::Patched { outcome, .. } => outcome,
+                                PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                                _ => continue,
+                            };
+                            if let Some(rendered) = outcome.rendered
+                                && let Some((&editor, _)) = rendered.rich_editors.iter().next()
+                                && let Some(area) = rendered.layout.boxes.get(&editor)
+                            {
+                                return Some(area.width);
+                            }
+                        }
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                });
+                assert!(
+                    send.blocking_send(NavigationInput::Text("<p>later bytes".into()))
+                        .is_ok()
+                );
+                (width, output)
+            });
+            tasks.render_after = Some(first_opportunity);
+            tasks.prefer_page_task = true;
+            let mut reached_input = false;
+            for _ in 0..16 {
+                match tasks.next_or_input(&mut page, Some(&mut input), false) {
+                    Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                        ParserTasks::dispatch(&mut page, task);
+                    }
+                    Some(ParserWake::Input(Some(NavigationInput::Text(text)))) => {
+                        assert_eq!(text, "<p>later bytes");
+                        reached_input = true;
+                        break;
+                    }
+                    _ => panic!("held parser stopped before its ready input"),
+                }
+            }
+            let (editor_width, _controller_events) = observer.join().unwrap();
+            assert!(
+                reached_input,
+                "earlier host completions must finish in order"
+            );
+            let report = evaluate_task(
+                &mut page,
+                "JSON.stringify([observedSteps, portTurns, portCheckpoints])",
+                "read completed presentation",
+            )
+            .unwrap();
+            let trace: serde_json::Value =
+                serde_json::from_str(&test_value_string(&mut page.engine, &report)).unwrap();
+            assert_eq!(
+                editor_width,
+                Some(242.0),
+                "the new editor must be ready for hit testing: {trace}"
+            );
+            let phases = trace[0].as_array().unwrap();
+            let [scroll, frame, frame_checkpoint, observation, trailing @ ..] = phases.as_slice()
+            else {
+                panic!("missing rendering phases: {trace}");
+            };
+            assert_eq!(scroll, "scroll:20");
+            let frame = frame.as_str().unwrap();
+            let (turn, done) = frame
+                .strip_prefix("frame:")
+                .unwrap()
+                .split_once(':')
+                .unwrap();
+            assert_eq!(
+                turn, done,
+                "the rendering turn must see the port checkpoint"
+            );
+            assert!((1..24).contains(&turn.parse::<u32>().unwrap()), "{trace}");
+            assert_eq!(frame_checkpoint, "frame checkpoint");
+            assert_eq!(
+                observation.as_str().unwrap(),
+                format!("observed:242:{turn}")
+            );
+            assert!(trailing.is_empty() || matches!(trailing, [value] if value == "nested frame"));
+            assert_eq!(trace[1], trace[2]);
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
+        fn parser_render_coalesces_only_ready_input_for_one_interval() {
+            let (send, mut input) = tokio::sync::mpsc::channel(2);
+            let now = Instant::now();
+            let mut defer_until = None;
+            assert_eq!(
+                parser_input_render_delay(!input.is_empty(), &mut defer_until, now),
+                None
+            );
+            assert!(defer_until.is_none());
+
+            assert!(
+                send.try_send(NavigationInput::Text(String::from("<p>queued")))
+                    .is_ok()
+            );
+            assert_eq!(
+                parser_input_render_delay(!input.is_empty(), &mut defer_until, now),
+                Some(RENDER_INTERVAL)
+            );
+            let end = now + RENDER_INTERVAL;
+            assert_eq!(defer_until, Some(end));
+            let check = now + RENDER_INTERVAL / 2;
+            assert_eq!(
+                parser_input_render_delay(!input.is_empty(), &mut defer_until, check),
+                Some(end - check)
+            );
+            assert_eq!(
+                parser_input_render_delay(!input.is_empty(), &mut defer_until, end),
+                None
+            );
+            assert!(matches!(input.try_recv(), Ok(NavigationInput::Text(_))));
+            assert_eq!(
+                parser_input_render_delay(!input.is_empty(), &mut defer_until, check),
+                None
+            );
+            assert_eq!(
+                parser_input_render_delay(false, &mut defer_until, now),
+                None
+            );
+        }
+
+        #[test]
+        fn parser_ready_input_keeps_earlier_host_completions_ahead() {
+            let (send, mut input) = tokio::sync::mpsc::channel(2);
+            let (host_sender, mut host) = tokio::sync::mpsc::unbounded_channel();
+
+            // A producer reservation is not a schedulable navigation task.
+            let reserved = send.try_reserve().unwrap();
+            assert!(ReadyNavigationInput::receive(&mut input, || host.len()).is_none());
+            drop(reserved);
+
+            host_sender.send("navigation timing").unwrap();
+            host_sender.send("older resource completion").unwrap();
+            assert!(send.try_send(NavigationInput::Eof).is_ok());
+            let mut captured = ReadyNavigationInput::receive(&mut input, || host.len()).unwrap();
+            // Later traffic cannot keep a ready navigation task behind a
+            // moving cutoff. Complete the earlier tasks without reordering them.
+            host_sender.send("newer resource completion").unwrap();
+            assert!(!captured.ready());
+            assert_eq!(host.try_recv().unwrap(), "navigation timing");
+            captured.dispatched_host();
+            assert!(!captured.ready());
+            assert_eq!(host.try_recv().unwrap(), "older resource completion");
+            captured.dispatched_host();
+            assert!(captured.ready());
+            assert!(matches!(captured.piece, Some(NavigationInput::Eof)));
+            assert_eq!(host.try_recv().unwrap(), "newer resource completion");
+
+            drop(send);
+            let disconnected = ReadyNavigationInput::receive(&mut input, || host.len()).unwrap();
+            assert!(disconnected.ready() && disconnected.piece.is_none());
+        }
+
+        #[test]
+        fn parser_navigation_turn_interleaves_with_finite_message_tasks() {
+            let env = PageEnv::bare(DEFAULT_URL);
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let (host_sender, mut host) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                "<!doctype html><script>0</script><p>parser fixture",
+                env,
+                host_sender,
+                &mut host,
+                interrupt,
+            )
+            .unwrap_or_else(|outcome| panic!("fixture failed: {outcome:?}"));
+
+            // Remove independent readiness tasks left by the initial Page.
+            // This fixture arbitrates only the authored port and parsed input.
+            for _ in 0..32 {
+                if !trust_bool(&mut page, "hasPlatformTask") {
+                    break;
+                }
+                let _ = call_trust(&mut page, "runPlatformTask", &[], "fixture startup task");
+                checkpoint(&mut page, "fixture startup checkpoint");
+            }
+            assert!(!trust_bool(&mut page, "hasPlatformTask"));
+
+            let setup = r#"
+                globalThis.portTurns = 0;
+                globalThis.portCheckpoints = 0;
+                {
+                    const channel = new MessageChannel();
+                    channel.port1.onmessage = () => {
+                        ++portTurns;
+                        queueMicrotask(() => { portCheckpoints = portTurns; });
+                        if (portTurns < 8) channel.port2.postMessage(null);
+                        else { channel.port1.close(); channel.port2.close(); }
+                    };
+                    channel.port2.postMessage(null);
+                }
+            "#;
+            assert!(evaluate_task(&mut page, setup, "queue port tasks").is_some());
+
+            let (sender, mut input) = tokio::sync::mpsc::channel(2);
+            assert!(
+                sender
+                    .try_send(NavigationInput::Text("<p>tail".to_owned()))
+                    .is_ok()
+            );
+            assert!(sender.try_send(NavigationInput::Eof).is_ok());
+            let mut tasks = ParserTasks::new(&mut host, None, &mut page, true);
+            // MessagePort enqueues an ordinary host wake alongside its first
+            // task. Let that wake arrive before either input or the first port
+            // turn, as if the actor had already been parked on native work.
+            while let Ok(task) = tasks.receiver.try_recv() {
+                tasks.dispatch_parser_task(&mut page, task);
+            }
+            let next_input =
+                |tasks: &mut ParserTasks<'_>,
+                 page: &mut TrustJsPage,
+                 input: &mut tokio::sync::mpsc::Receiver<NavigationInput>| {
+                    loop {
+                        match tasks.next_or_input(page, Some(&mut *input), false) {
+                            Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                                tasks.dispatch_parser_task(page, task);
+                            }
+                            wake => return wake,
+                        }
+                    }
+                };
+            let read_turns = |page: &mut TrustJsPage| {
+                let report = evaluate_task(
+                    page,
+                    "JSON.stringify([portTurns, portCheckpoints])",
+                    "observe port progress",
+                )
+                .unwrap();
+                serde_json::from_str::<[u8; 2]>(&test_value_string(&mut page.engine, &report))
+                    .unwrap()
+            };
+
+            assert!(matches!(
+                next_input(&mut tasks, &mut page, &mut input),
+                Some(ParserWake::Input(Some(NavigationInput::Text(text)))) if text == "<p>tail"
+            ));
+            let [text_turns, checkpoint_turns] = read_turns(&mut page);
+            assert_eq!([text_turns, checkpoint_turns], [1, 1]);
+
+            assert!(matches!(
+                next_input(&mut tasks, &mut page, &mut input),
+                Some(ParserWake::Input(Some(NavigationInput::Eof)))
+            ));
+            let [eof_turns, checkpoint_turns] = read_turns(&mut page);
+            assert_eq!([eof_turns, checkpoint_turns], [2, 2]);
+        }
+
+        #[test]
         fn static_frames_restored_root_parse_keeps_its_original_creation_timestamp() {
             let mut env = PageEnv::bare("https://restored-document.test/page");
             let original = crate::performance::now_ms() - 1000.;
             env.document_creation_time = Some(original);
             env.resume_static = true;
             assert_eq!(
-                parse_navigation_document("<body>existing", &env, None).document_creation_time,
+                parse_navigation_document("<body>existing", &env, None, false)
+                    .document_creation_time,
                 original
             );
             // The same native Document can promote immediately when its
             // child has scripts, without first going through deferred use.
             env.resume_static = false;
             assert_eq!(
-                parse_navigation_document("<body>promoted", &env, None).document_creation_time,
+                parse_navigation_document("<body>promoted", &env, None, false)
+                    .document_creation_time,
                 original
             );
             env.document_creation_time = None;
             let before = crate::performance::now_ms();
-            let fresh = parse_navigation_document("<body>new", &env, None).document_creation_time;
+            let fresh =
+                parse_navigation_document("<body>new", &env, None, false).document_creation_time;
             assert!(fresh >= before && fresh <= crate::performance::now_ms());
         }
 
@@ -11566,7 +12677,7 @@ mod desktop {
                     std::thread::sleep(Duration::from_millis(10));
                     let mut env = PageEnv::bare(DEFAULT_URL);
                     let created =
-                        parse_navigation_document(html, &env, None).document_creation_time;
+                        parse_navigation_document(html, &env, None, false).document_creation_time;
                     env.document_creation_time = Some(created);
                     env.resume_static = resumed;
                     if measured_start {
@@ -15942,6 +17053,112 @@ mod desktop {
             .expect("written scripts render timed out");
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn canonical_navigation_replaces_the_writer_before_an_old_deferred_script() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let (release, gate) = tokio::sync::watch::channel(false);
+            let server = tokio::spawn(async move {
+                let mut requests = tokio::task::JoinSet::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let release = release.clone();
+                    let mut gate = gate.clone();
+                    requests.spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buffer = [0; 2048];
+                        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                            let count = stream.read(&mut buffer).await.unwrap();
+                            assert_ne!(count, 0);
+                            request.extend_from_slice(&buffer[..count]);
+                        }
+                        let request = String::from_utf8(request).unwrap();
+                        let body = if request.starts_with("GET /old-defer.js ") {
+                            gate.wait_for(|ready| *ready).await.unwrap();
+                            "throw new Error('retired script');"
+                        } else {
+                            assert!(request.starts_with("GET /writer-ready "), "{request}");
+                            release.send(true).unwrap();
+                            ""
+                        };
+                        stream
+                            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                            .await
+                            .unwrap();
+                    });
+                }
+                while let Some(result) = requests.join_next().await {
+                    result.unwrap();
+                }
+            });
+
+            // HTML #document-open-steps and #dom-document-close. A top
+            // Document replaces its parser in a timer while an original
+            // deferred script cannot yet run. The replacement script
+            // releases that old fetch, whose completion must be discarded.
+            let html = r#"<!doctype html><button id=old onclick="oldCalls++">old</button>
+                <script>
+                    const original = document, prior = document.getElementById('old');
+                    globalThis.oldCalls = 0;
+                    let oldLoad = false;
+                    addEventListener('load', () => { oldLoad = true; });
+                    setTimeout(() => {
+                        if (document.open() !== original || document.documentElement
+                            || document.readyState !== 'loading') throw new Error('open state');
+                        prior.dispatchEvent(new Event('click'));
+                        if (oldCalls || prior.getAttribute('onclick') !== 'oldCalls++')
+                            throw new Error('old handler');
+                        document.write('<!doctype html><output id=result>first ');
+                        setTimeout(() => {
+                            if (document.readyState !== 'loading'
+                                || document.getElementById('result')?.textContent !== 'first ')
+                                throw new Error('first write');
+                            addEventListener('load', () => {
+                                if (oldLoad) throw new Error('old load');
+                                document.getElementById('result').append(' complete');
+                            });
+                            document.write('second</output><scr'+'ipt>fetch("/writer-ready")</scr'+'ipt>');
+                            document.close();
+                            if (document.readyState !== 'interactive') throw new Error('close state');
+                        }, 15);
+                    }, 0);
+                </script><script defer src=/old-defer.js></script>"#;
+            let mut env = PageEnv::bare(&origin);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.into(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match events.recv().await {
+                        Some(
+                            PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome },
+                        ) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if html.contains(">first second complete</output>") {
+                                assert!(!html.contains("id=\"old\""));
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("replacement parser closed before its load event"),
+                    }
+                }
+                server.await.unwrap();
+            })
+            .await
+            .expect("replacement writer stalled with the original deferred script");
+        }
+
         #[tokio::test]
         async fn parser_document_write_uses_the_current_script_insertion_point() {
             // WHATWG HTML §8.4.3 inserts each document.write string immediately
@@ -17218,8 +18435,8 @@ document.body.appendChild(injected);
     }
 }
 
-pub(crate) use desktop::spawn_page;
 pub(crate) use desktop::transform;
+pub(crate) use desktop::{spawn_buffered_navigation, spawn_page, spawn_streamed_navigation};
 pub(crate) use page_spare::{
     prewarm as prewarm_spare_engine, refill as refill_spare_engine,
     set_enabled as set_spare_engine_enabled, shutdown as shutdown_spare_engine,
@@ -17409,6 +18626,7 @@ host_functions! {
     ("__dom_namespace", 1, host_namespace, [0]),
     ("__dom_element_name", 1, host_element_name, [0]),
     ("__dom_get_attr", 2, guarded_get_attr, [0]),
+    ("__dom_handler_attribute", 3, guarded_handler_attribute, [0]),
     ("__dom_input", 3, guarded_input, [0]),
     ("__dom_set_attr", 3, guarded_set_attr, [0]),
     ("__dom_remove_attr", 2, guarded_remove_attr, [0]),
@@ -17471,6 +18689,10 @@ host_functions! {
     ("__http_fetch_observe_end", 2, host_http_fetch_observe_end, []),
     ("__http_fetch_cancel", 1, host_http_fetch_cancel, []),
     ("__stop_loading", 0, host_stop_loading, []),
+    ("__dom_buffered_parser_open", 2, desktop::host_buffered_parser_open, [0]),
+    ("__dom_buffered_parser_reset", 1, desktop::host_buffered_parser_reset, [0]),
+    ("__dom_buffered_parser_write", 2, desktop::host_buffered_parser_write, [0]),
+    ("__dom_buffered_parser_close", 1, desktop::host_buffered_parser_close, [0]),
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
     ("__dom_script_started", 1, guarded_script_started, [0]),
     ("__dom_insertion_resources", 1, guarded_insertion_resources, [0]),
@@ -18444,6 +19666,7 @@ node_access_guards! {
     guarded_adopt = host_adopt, [0, 1], Invalidate;
     guarded_clone = host_clone, [0, 2], Invalidate;
     guarded_get_attr = host_get_attr, [0], Invalidate;
+    guarded_handler_attribute = host_handler_attribute, [0], Invalidate;
     guarded_set_attr = host_set_attr, [0], Invalidate;
     guarded_remove_attr = host_remove_attr, [0], Invalidate;
     guarded_attr_names = host_attr_names, [0], Invalidate;
@@ -20782,15 +22005,21 @@ impl FetchStreamTrace {
         Some(trace)
     }
 
-    fn log(&self, fields: std::fmt::Arguments<'_>) {
+    fn clock() -> (u128, u128) {
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_millis());
+        (crate::http::trace_ms(), wall)
+    }
+
+    fn log(&self, fields: std::fmt::Arguments<'_>) {
+        self.log_at(Self::clock(), fields);
+    }
+
+    fn log_at(&self, (elapsed, wall): (u128, u128), fields: std::fmt::Arguments<'_>) {
         eprintln!(
-            "[fetch-stream] @{:>6}ms wall_ms={wall} stream={} endpoint={:016x} {fields}",
-            crate::http::trace_ms(),
-            self.id,
-            self.endpoint,
+            "[fetch-stream] @{elapsed:>6}ms wall_ms={wall} stream={} endpoint={:016x} {fields}",
+            self.id, self.endpoint,
         );
     }
 }
@@ -20801,6 +22030,7 @@ struct FetchStreamProgress {
     trace: FetchStreamTrace,
     pieces: usize,
     bytes: u64,
+    first_demand_recorded: bool,
 }
 
 impl FetchStreamProgress {
@@ -20809,6 +22039,7 @@ impl FetchStreamProgress {
             trace,
             pieces: 0,
             bytes: 0,
+            first_demand_recorded: false,
         }
     }
 
@@ -20956,25 +22187,44 @@ fn host_http_fetch_pull<'s>(
         ctx.invoke(previous, Value::Undefined, &[Value::Bool(false)])?;
         return Ok(promise);
     }
-    let queue = stream
-        .network_buffer
-        .lock()
-        .unwrap()
-        .request_pull(stream.end.is_some());
-    if queue {
-        let sent = ctx
+    let trace = stream
+        .pull_trace
+        .as_mut()
+        .filter(|progress| progress.trace.detailed && !progress.first_demand_recorded)
+        .map(|progress| {
+            progress.first_demand_recorded = true;
+            progress.trace
+        });
+    let (queue, demand) = {
+        let mut buffer = stream.network_buffer.lock().unwrap();
+        // Observe demand and availability at the normal pull handshake.
+        // The existing networking task logs positive supply separately.
+        let demand = trace.map(|trace| (trace, FetchStreamTrace::clock(), buffer.bytes.len()));
+        (buffer.request_pull(stream.end.is_some()), demand)
+    };
+    let sent = queue
+        && ctx
             .host_mut::<HostState>()
             .and_then(|state| state.task_events.as_ref())
             .is_some_and(|events| events.send(TrustJsHostTask::FetchBodyReady { id }).is_ok());
-        if !sent {
-            if let Some(network) = ctx
-                .host_mut::<HostState>()
-                .and_then(|state| state.network.as_mut())
-            {
-                network.body_streams.remove(&id);
-            }
-            ctx.invoke(resolve, Value::Undefined, &[Value::Bool(false)])?;
+    if let Some((trace, clock, buffered)) = demand {
+        trace.log_at(
+            clock,
+            format_args!(
+                "phase=first_pull_demand buffered={buffered} wake_requested={} wake_enqueued={}",
+                u8::from(queue),
+                u8::from(sent),
+            ),
+        );
+    }
+    if queue && !sent {
+        if let Some(network) = ctx
+            .host_mut::<HostState>()
+            .and_then(|state| state.network.as_mut())
+        {
+            network.body_streams.remove(&id);
         }
+        ctx.invoke(resolve, Value::Undefined, &[Value::Bool(false)])?;
     }
     Ok(promise)
 }
@@ -21196,6 +22446,14 @@ fn abort_document<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
         .is_some_and(|state| context == state.top_context)
     {
         canceled |= abort_active_parser(ctx);
+    } else {
+        let aborted = ctx
+            .host_mut::<HostState>()
+            .is_some_and(|state| desktop::retire_child_writer(state, context));
+        if aborted {
+            call_trust_in_context(ctx, context, "abortParser", &[]);
+            canceled = true;
+        }
     }
     canceled
 }
@@ -21266,7 +22524,7 @@ fn abort_document_fetches<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
 /// active parser, set its active parser was aborted to true and abort that
 /// parser (#abort-a-parser). Returns whether there was one.
 fn abort_active_parser<'s>(ctx: &mut Ctx<'s>) -> bool {
-    let (position, watermark) = {
+    let (position, watermark, buffered, context) = {
         let Some(state) = ctx.host_mut::<HostState>() else {
             return false;
         };
@@ -21275,13 +22533,20 @@ fn abort_active_parser<'s>(ctx: &mut Ctx<'s>) -> bool {
             return false;
         }
         parser.aborted = true;
-        (parser.position, parser.watermark)
+        (
+            parser.position,
+            parser.watermark,
+            parser.buffered.clone(),
+            state.top_context,
+        )
     };
     // #abort-a-parser step 1: throw away any pending content in the input
     // stream. The tree builder already consumed all of it, so remove the
     // nodes it built after the parser's position (the script it last
     // reached): they would not exist yet. Nodes scripts created stay.
-    if let Some(position) = position {
+    if let Some(parser) = buffered {
+        parser.abort();
+    } else if let Some(position) = position {
         let pending = |id: usize| id > position && id < watermark;
         let handle = host_dom(ctx);
         let mut dom = handle.borrow_mut();
@@ -21299,7 +22564,7 @@ fn abort_active_parser<'s>(ctx: &mut Ctx<'s>) -> bool {
     // update the current document readiness to "interactive" and then
     // "complete" (each firing readystatechange) around popping the stack of
     // open elements, which the tree builder already did.
-    let _ = call_trust_in_context(ctx, 0, "abortParser", &[]);
+    let _ = call_trust_in_context(ctx, context, "abortParser", &[]);
     true
 }
 
@@ -21550,16 +22815,28 @@ fn main_window_config(
     )
 }
 
+const WINDOW_PRELUDE_SNAPSHOT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/window-prelude.snapshot"));
+
 fn platform_prelude_snapshot() -> Result<&'static [u8], String> {
-    static SNAPSHOT: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
-    // Web IDL platform functions use NativeFunction source syntax. The bootstrap
-    // is implementation code, not an author script; do not expose its JS bodies.
-    // This policy also follows nested functions created after initial bootstrap.
-    match SNAPSHOT.get_or_init(|| {
-        trust_js::compile_host_snapshot(&crate::js::private_bootstrap(platform_prelude()))
+    static OVERRIDE: std::sync::OnceLock<Option<Result<Vec<u8>, String>>> =
+        std::sync::OnceLock::new();
+    // The build uses the same host snapshot mode so Web IDL platform functions
+    // continue to use NativeFunction syntax under HostHasSourceTextAvailable.
+    match OVERRIDE.get_or_init(|| {
+        let source = platform_prelude_override().or_else(|| {
+            // Same-binary control for the compile-time snapshot benchmark.
+            (std::env::var_os("TRUST_DIAG_RUNTIME_WINDOW_SNAPSHOT").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then_some(crate::js::PRELUDE)
+        })?;
+        Some(trust_js::compile_host_snapshot(
+            &crate::js::private_bootstrap(source),
+        ))
     }) {
-        Ok(snapshot) => Ok(snapshot.as_slice()),
-        Err(error) => Err(error.clone()),
+        None => Ok(WINDOW_PRELUDE_SNAPSHOT),
+        Some(Ok(snapshot)) => Ok(snapshot.as_slice()),
+        Some(Err(error)) => Err(error.clone()),
     }
 }
 
@@ -22721,25 +23998,37 @@ fn send_resource_completion<'s>(
         }
         _ => None,
     };
-    let Some((events, traversable, context)) = ctx.host_mut::<HostState>().and_then(|state| {
-        let events = state.task_events.clone()?;
-        let context =
-            if kind.is_stylesheet() || matches!(kind, TrustJsResourceKind::ModulePreload { .. }) {
+    let Some((events, traversable, context, child_load_delay)) =
+        ctx.host_mut::<HostState>().and_then(|state| {
+            let events = state.task_events.clone()?;
+            let context = if kind.is_stylesheet()
+                || matches!(kind, TrustJsResourceKind::ModulePreload { .. })
+            {
                 node_window_context(state, &state.dom.borrow(), node_id)?
             } else {
                 calling_context
             };
-        if kind.delays_load() {
-            state.pending_resources += 1;
-        } else {
-            state.pending_preloads += 1;
-        }
-        if kind.is_stylesheet() {
-            *state.pending_stylesheets.entry(context).or_default() += 1;
-        }
-        state.dom_gc.start_resource(node_id);
-        Some((events, state.traversables.selected, context))
-    }) else {
+            if kind.delays_load() {
+                state.pending_resources += 1;
+            } else {
+                state.pending_preloads += 1;
+            }
+            if kind.is_stylesheet() {
+                *state.pending_stylesheets.entry(context).or_default() += 1;
+            }
+            state.dom_gc.start_resource(node_id);
+            let child_load_delay = kind
+                .delays_load()
+                .then(|| desktop::start_child_load_delay(state, context, node_id))
+                .flatten();
+            Some((
+                events,
+                state.traversables.selected,
+                context,
+                child_load_delay,
+            ))
+        })
+    else {
         discard_stylesheet_request(ctx, node_id, kind);
         return false;
     };
@@ -22756,6 +24045,7 @@ fn send_resource_completion<'s>(
             sheet: None,
             timing: None,
             external,
+            child_load_delay,
         })
         .is_err()
     {
@@ -23058,6 +24348,7 @@ fn host_modulepreload_link<'s>(
             sheet: None,
             timing,
             external: true,
+            child_load_delay: None,
         });
     });
     Ok(Value::Undefined)
@@ -23230,6 +24521,7 @@ fn spawn_preload_fetch<'s>(
             sheet: None,
             timing,
             external: true,
+            child_load_delay: None,
         });
     });
     true
@@ -23260,7 +24552,7 @@ fn spawn_resource_fetch<'s>(
         .map(|policy| policy.credentials);
     let module = matches!(kind, TrustJsResourceKind::ModuleScript);
     let calling_context = ctx.host_job_context();
-    let Some((handle, cache, events, traversable, context)) =
+    let Some((handle, cache, events, traversable, context, child_load_delay)) =
         ctx.host_mut::<HostState>().and_then(|state| {
             let events = state.task_events.clone()?;
             let network = state.network.as_ref()?;
@@ -23280,6 +24572,7 @@ fn spawn_resource_fetch<'s>(
                 events,
                 state.traversables.selected,
                 context,
+                desktop::start_child_load_delay(state, context, node_id),
             ))
         })
     else {
@@ -23476,6 +24769,7 @@ fn spawn_resource_fetch<'s>(
             sheet,
             timing,
             external: true,
+            child_load_delay,
         });
     });
     true
@@ -26356,18 +27650,24 @@ fn track_module_evaluation_in<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str)
     let Some(promise) = ctx.module_evaluation_promise(name) else {
         return false;
     };
-    if let Some(state) = ctx.host_mut::<HostState>() {
-        state.pending_resources += 1;
-        state.pending_module_evaluations += 1;
-        state.dom_gc.start_resource(node_id);
-    } else {
+    let context = ctx.host_job_context();
+    let Some(state) = ctx.host_mut::<HostState>() else {
         return false;
-    }
+    };
+    state.pending_resources += 1;
+    state.pending_module_evaluations += 1;
+    state.dom_gc.start_resource(node_id);
+    let child_delay = desktop::start_child_load_delay(state, context, node_id)
+        .map(|delay| Rc::new(RefCell::new(Some(delay))));
+    let fulfilled_delay = child_delay.clone();
 
     let fulfilled = ctx.new_native_fn(
         "",
         0,
         move |ctx, _this, _args| {
+            let _child_delay = fulfilled_delay
+                .as_ref()
+                .and_then(|delay| delay.borrow_mut().take());
             let _lease = ctx
                 .host_mut::<HostState>()
                 .map(|state| state.dom_gc.resource_lease(node_id));
@@ -26386,6 +27686,9 @@ fn track_module_evaluation_in<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str)
         "",
         1,
         move |ctx, _this, args| {
+            let _child_delay = child_delay
+                .as_ref()
+                .and_then(|delay| delay.borrow_mut().take());
             let _lease = ctx
                 .host_mut::<HostState>()
                 .map(|state| state.dom_gc.resource_lease(node_id));
@@ -26540,37 +27843,41 @@ fn run_injected_module_task(
         let _ = host_call_trust(cx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
     });
     let result = (|| {
-        let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some((page, handle, cache, fetched)) = snapshot {
-                let loader_page = page.clone();
-                engine.eval_fetched_module_interruptible(
-                    source,
-                    name,
-                    response_url,
-                    move |specifier, referrer, module_type| {
-                        module_dependency_loader(
-                            &loader_page,
-                            &cookie_context,
-                            &handle,
-                            &cache,
-                            &fetched,
-                            Some(&import_map),
-                            &environment,
-                            specifier,
-                            referrer,
-                            module_type,
-                        )
-                    },
-                )
-            } else {
-                engine.eval_fetched_module_interruptible(
-                    source,
-                    name,
-                    response_url,
-                    |_specifier, _referrer, _attributes| None,
-                )
-            }
-        }));
+        // The evaluator drains its script jobs. Element load listeners
+        // are dispatched afterward, outside the destructive-write guard.
+        let evaluated = resource_script_execution(engine, true, |engine| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some((page, handle, cache, fetched)) = snapshot {
+                    let loader_page = page.clone();
+                    engine.eval_fetched_module_interruptible(
+                        source,
+                        name,
+                        response_url,
+                        move |specifier, referrer, module_type| {
+                            module_dependency_loader(
+                                &loader_page,
+                                &cookie_context,
+                                &handle,
+                                &cache,
+                                &fetched,
+                                Some(&import_map),
+                                &environment,
+                                specifier,
+                                referrer,
+                                module_type,
+                            )
+                        },
+                    )
+                } else {
+                    engine.eval_fetched_module_interruptible(
+                        source,
+                        name,
+                        response_url,
+                        |_specifier, _referrer, _attributes| None,
+                    )
+                }
+            }))
+        });
         match evaluated {
             Ok(Ok(trust_js::ExecutionOutcome::Value(_))) => {
                 if !track_module_evaluation(engine, node_id, name) {
@@ -26638,6 +27945,47 @@ fn dom_fallback_encoding(dom: &Dom, node: usize) -> &'static encoding_rs::Encodi
         })
 }
 
+/// HTML #execute-the-script-element sets the preparation Document's
+/// ignore-destructive-writes counter for external classic and module scripts.
+/// A write can continue an existing writer, but cannot implicitly open one.
+fn resource_script_execution<T>(
+    engine: &mut trust_js::Engine,
+    suppress_implicit_open: bool,
+    run: impl FnOnce(&mut trust_js::Engine) -> T,
+) -> T {
+    let context = engine.host_job_context();
+    let incremented = suppress_implicit_open
+        && engine.host_mut::<HostState>().is_some_and(|state| {
+            if state.top_context == context {
+                if !state.parser.resident_allowed {
+                    return false;
+                }
+                state.parser.ignore_destructive_writes += 1;
+            } else {
+                *state
+                    .parser
+                    .child_destructive_writes
+                    .entry(context)
+                    .or_default() += 1;
+            }
+            true
+        });
+    let result = run(engine);
+    if incremented && let Some(state) = engine.host_mut::<HostState>() {
+        if state.top_context == context {
+            state.parser.ignore_destructive_writes -= 1;
+        } else if let std::collections::hash_map::Entry::Occupied(mut counter) =
+            state.parser.child_destructive_writes.entry(context)
+        {
+            *counter.get_mut() -= 1;
+            if *counter.get() == 0 {
+                counter.remove();
+            }
+        }
+    }
+    result
+}
+
 // The completed fetch's parts, as the resource task receives them.
 #[allow(clippy::too_many_arguments)]
 fn run_resource_task(
@@ -26674,7 +28022,9 @@ fn run_resource_task(
                     let fallback = element_fallback_encoding(engine, node_id);
                     crate::document_encoding::decode_classic_script(&content_type, &body, fallback)
                 });
-                run_injected_classic_task(engine, node_id, &name, &name, &source)?;
+                resource_script_execution(engine, external, |engine| {
+                    run_injected_classic_task(engine, node_id, &name, &name, &source)
+                })?;
                 if external {
                     fire_engine_script_event(engine, node_id, "load");
                 }
@@ -26906,6 +28256,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
     let context = match task {
         // The traversable whose count the fetch joined, also when its element
         // has moved to another traversable since.
+        TrustJsHostTask::NavigationTransferDone { .. } => return Some(TraversableId::default()),
         TrustJsHostTask::FontUse { traversable }
         | TrustJsHostTask::FontFaceDone { traversable, .. }
         | TrustJsHostTask::FontDone { traversable, .. }
@@ -26944,6 +28295,23 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
 
 fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> Result<(), String> {
     match task {
+        TrustJsHostTask::NavigationTransferDone { timing } => {
+            if engine.host_job_context() == 0 {
+                let data = timing.navigation_data("");
+                engine.scope(|cx| {
+                    let fields = [
+                        "responseEnd",
+                        "encodedBodySize",
+                        "decodedBodySize",
+                        "transferSize",
+                        "legacy:responseEnd",
+                    ];
+                    let values: [_; 5] =
+                        fields.map(|field| Value::Num(data[field].as_f64().unwrap_or(0.0)));
+                    let _ = host_call_trust(cx, "finishNavigationTransfer", &values);
+                });
+            }
+        }
         TrustJsHostTask::ServiceNotice { context, notice } => {
             service_worker_host::dispatch_notice(engine, context, notice)?
         }
@@ -27276,6 +28644,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             sheet,
             timing,
             external,
+            child_load_delay,
             ..
         } => {
             let _lease = engine
@@ -27292,6 +28661,16 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                 }
                 // A script of an aborted parser: its task is discarded.
                 if state.parser.abandoned.remove(&node_id) {
+                    return Ok(());
+                }
+                // HTML #execute-the-script-element: an adopted script's
+                // result cannot execute in its new Document or the old Realm.
+                if matches!(
+                    kind,
+                    TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
+                ) && child_load_delay.as_ref().is_some_and(|delay| {
+                    state.dom.borrow().owner_document(node_id) != Some(delay.document())
+                }) {
                     return Ok(());
                 }
                 kind.stylesheet_request().is_none_or(|request| {
@@ -29584,6 +30963,31 @@ fn host_attr_ns<'s>(
     }
 }
 
+fn host_handler_attribute<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let name = host_arg_string(ctx, args, 1);
+    let dom = host_dom(ctx);
+    if args
+        .get(2)
+        .is_some_and(|value| matches!(value.kind(), ValueKind::Bool(true)))
+    {
+        let mut dom = dom.borrow_mut();
+        return Ok(Value::Bool(
+            host_arg_node(&dom, args, 0)
+                .is_some_and(|id| dom.reactivate_handler_attribute(id, &name)),
+        ));
+    }
+    let dom = dom.borrow();
+    Ok(host_arg_node(&dom, args, 0)
+        .and_then(|id| dom.handler_attribute_source(id, &name))
+        .map_or(Value::Null, |value| {
+            ctx.string_from_engine_text(value.to_owned())
+        }))
+}
+
 fn host_attr_names<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -31735,7 +33139,19 @@ fn host_resolved_box_size<'s>(
     } else {
         rect.css_height?
     };
-    Some(crate::js_host_boundary::serialize_css_px(value))
+    // CSSOM #resolved-values serializes a used size in canonical CSS pixels.
+    let mut number = format!("{:.4}", value.max(0.0));
+    while number.ends_with('0') {
+        number.pop();
+    }
+    if number.ends_with('.') {
+        number.pop();
+    }
+    if number.is_empty() {
+        number.push('0');
+    }
+    number.push_str("px");
+    Some(number)
 }
 
 /// CSSOM #resolved-values for margins, padding and insets whose used values depend on layout
@@ -32593,6 +34009,11 @@ fn host_load_frame<'s>(
         .and_then(|value| value.as_text())
         .map(|text| text.into_owned());
     if let Some(frame) = host_arg_node(&dom, args, 0) {
+        if let Some(state) = ctx.host_mut::<HostState>()
+            && let Some(&context) = state.frame_contexts.get(&frame)
+        {
+            desktop::retire_child_writer(state, context);
+        }
         if let Some(content_type) = xml_type {
             dom.install_frame_xml_document(
                 frame,
@@ -46151,9 +47572,20 @@ mod tests {
     }
 
     #[test]
+    fn baked_window_snapshot_matches_runtime_host_compilation() {
+        let source = crate::js::private_bootstrap(crate::js::PRELUDE);
+        let runtime = trust_js::compile_host_snapshot(&source).expect("compile Window host script");
+        assert_eq!(runtime.len(), WINDOW_PRELUDE_SNAPSHOT.len());
+        assert!(
+            runtime == WINDOW_PRELUDE_SNAPSHOT,
+            "Window bootstrap uses different build and runtime host snapshots"
+        );
+    }
+
+    #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 283, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 288, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -58211,6 +59643,50 @@ mod tests {
             })()"#
             ),
             "Test Face|700|condensed|condensed|oblique 10deg|swap|90%|\"liga\"|80%|U+0-10FFFF|unloaded|SyntaxError|error|true"
+        );
+    }
+
+    #[test]
+    fn css_connected_font_families_keep_parsed_names_across_resynchronization() {
+        // CSS Font Loading #font-face-css-connection. FontFace exposes its
+        // parsed family while native matching still consumes a CSS descriptor.
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const root = document.createElement("html");
+                    document.appendChild(root);
+                    const style = document.createElement("style");
+                    style.textContent = `@font-face {font-family: "Name, Token"; src: local(UnusedFixture);
+                                                     unicode-range: u+0-10ffff}
+                                         @font-face {font-family: "serif"; src: local(UnusedFixture)}`;
+                    root.appendChild(style);
+                    const set = document.fonts, [first, literal] = Array.from(set);
+                    if (first.family !== "Name, Token" || literal.family !== "serif" ||
+                        first.unicodeRange !== "U+0-10FFFF") return "initial descriptors";
+                    if (set.check('16px "serif"') || !set.check("16px serif")) return "initial matching";
+                    const other = document.createElement("style");
+                    other.textContent = "div { color: teal }";
+                    root.appendChild(other);
+                    const [afterFirst, afterLiteral] = Array.from(set);
+                    if (afterFirst !== first || afterLiteral !== literal || first.family !== "Name, Token" ||
+                        literal.family !== "serif" || first.unicodeRange !== "U+0-10FFFF" ||
+                        set.check('16px "serif"')) return "resynchronization";
+                    const rule = style.sheet.cssRules[0];
+                    rule.style.setProperty("font-family", '"Different Family"');
+                    rule.style.setProperty("font-weight", "700");
+                    rule.style.setProperty("unicode-range", "u+0-7f");
+                    if (Array.from(set)[0] !== first || first.family !== "Different Family" ||
+                        first.weight !== "700" || first.unicodeRange !== "U+0-7F") return "CSSOM update";
+                    first.family = '"fantasy"';
+                    if (first.family !== "fantasy" || rule.style.getPropertyValue("font-family") !== '"fantasy"' ||
+                        set.check('16px "fantasy"') || !set.check("16px fantasy")) return "FontFace update";
+                    rule.style.setProperty("src", "local(NewFixture)");
+                    return !set.has(first) && first.family === "fantasy" && Array.from(set)[0].family === "fantasy";
+                })()"#,
+            ),
+            "true"
         );
     }
 

@@ -122,6 +122,8 @@ struct Step {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
+    /// The class guard comes from a disjunction such as `:is(.a, .b)`.
+    any_class: bool,
     attributes: Vec<String>,
     /// A `HostScope` step's rule (its data's address): only a host whose
     /// own shadow tree holds the rule can match its `:host`.
@@ -140,6 +142,7 @@ impl Step {
             tag: tag.as_ref().filter(|tag| tag.as_str() != "*").cloned(),
             id: None,
             classes: Vec::new(),
+            any_class: false,
             attributes: Vec::new(),
             rule: 0,
             ancestors: Vec::new(),
@@ -150,6 +153,25 @@ impl Step {
         let mut step = Self::new(axis, &compound.tag);
         step.id = compound.id.clone();
         step.classes = compound.classes.clone();
+        // Selectors 4 #matches and #zero-matches: a positive logical
+        // pseudo needs one matching branch. When every branch's subject
+        // requires a class, one class from each is a sound disjunctive
+        // guard. Bound the extra keys and retain the ordinary route for
+        // lists without that proof.
+        if step.classes.is_empty() {
+            for (choices, _) in &compound.selects {
+                if (1..=8).contains(&choices.len())
+                    && let Some(classes) = choices
+                        .iter()
+                        .map(|choice| choice.0.last()?.1.classes.first().cloned())
+                        .collect::<Option<Vec<_>>>()
+                {
+                    step.any_class = classes.len() > 1;
+                    step.classes = classes;
+                    break;
+                }
+            }
+        }
         step.attributes = compound
             .attrs
             .iter()
@@ -166,7 +188,14 @@ impl Step {
                     .id
                     .as_ref()
                     .is_none_or(|id| dom.attr(node, "id") == Some(id)))
-            && (node == changed && name == "class" || dom.matches_classes(node, &self.classes))
+            && (node == changed && name == "class"
+                || if self.any_class {
+                    self.classes
+                        .iter()
+                        .any(|class| dom.matches_classes(node, std::slice::from_ref(class)))
+                } else {
+                    dom.matches_classes(node, &self.classes)
+                })
             && self.attributes.iter().all(|attribute| {
                 node == changed && name == attribute || dom.attr(node, attribute).is_some()
             })
@@ -475,7 +504,16 @@ impl Dependencies {
                     .rev()
                     .map(|i| Step::reverse(&argument.complex.0[i].0, &argument.complex.0[i - 1].1))
                     .collect();
-                reverse.extend_from_slice(&same_subject);
+                // Selectors 4 #relational: the last reversed axis returns
+                // to the anchor, which must satisfy the enclosing compound.
+                // Check its existing guard on that visit instead of first
+                // gathering every possible ancestor or sibling, then
+                // visiting each again to test the same subject.
+                let anchor = reverse.last_mut().expect("relative selector has an anchor");
+                let axis = anchor.axis;
+                anchor.clone_from(&path[0]);
+                anchor.axis = axis;
+                reverse.extend_from_slice(&path[1..]);
                 self.compound(&argument.complex.0[index].1, &reverse, broad);
             }
         }

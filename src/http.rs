@@ -32,6 +32,7 @@ mod body_stream;
 mod content_coding;
 pub(crate) mod cookie_store;
 pub(crate) mod frames;
+pub(crate) mod navigation_stream;
 pub(crate) mod response_cache;
 #[cfg(test)]
 use frames::install_page_frames;
@@ -878,6 +879,39 @@ pub struct DeclarativeRefresh {
     pub delay: Duration,
     pub url: Url,
 }
+
+/// A new HTML document's header directive and whether its metadata can
+/// request automatic navigation. The live parser retains this through load.
+pub(crate) struct ParserRefresh {
+    pub(crate) directive: Option<DeclarativeRefresh>,
+    pub(crate) allow_meta: bool,
+}
+
+impl ParserRefresh {
+    fn take_from_response(response: &mut Response) -> Self {
+        // HTML #initialise-the-document-object processes the header with
+        // the initial UTF-8 encoding, before HTML encoding detection.
+        let directive = response.declarative_refresh.take().or_else(|| {
+            response
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("refresh"))
+                .find_map(|(_, value)| {
+                    resolve_declarative_refresh(
+                        value,
+                        &response.url,
+                        &response.url,
+                        encoding_rs::UTF_8,
+                    )
+                })
+        });
+        Self {
+            directive,
+            allow_meta: !sandbox_blocks_automatic_features(&response.headers),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RenderedPage {
     pub layout: std::sync::Arc<crate::layout2::PixelLayout>,
@@ -1520,6 +1554,8 @@ async fn fetch_cors_page_image(
 pub struct LivePage {
     pub handle: crate::js::PageHandle,
     pub events: tokio::sync::mpsc::Receiver<crate::js::PageEvt>,
+    /// HTML #scripts-may-run-for-the-newly-created-document.
+    pub(crate) navigation_commit: Option<tokio::sync::oneshot::Sender<()>>,
     /// The traversable's presentation the page was created with.
     pub traversable: crate::js::TraversableState,
 }
@@ -2503,6 +2539,31 @@ pub(crate) async fn fetch_navigation_with_type(
     navigation_type: NavigationType,
     replaces_client_id: &str,
 ) -> Result<Response, String> {
+    fetch_navigation_response(
+        url,
+        body,
+        initiator,
+        storage,
+        fallback_http,
+        navigation_type,
+        replaces_client_id,
+        false,
+    )
+    .await
+    .map(|(response, _)| response)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_navigation_response(
+    url: &Url,
+    body: Option<(String, Vec<u8>)>,
+    initiator: Option<&NavigationInitiator>,
+    storage: &crate::js::WebStorage,
+    fallback_http: bool,
+    navigation_type: NavigationType,
+    replaces_client_id: &str,
+    stream: bool,
+) -> Result<(Response, Option<BodyStream>), String> {
     let mut request = navigation_request(url.clone(), body, initiator);
     request.web.reload_navigation = navigation_type == NavigationType::Reload;
     request.web.history_navigation = navigation_type == NavigationType::BackForward;
@@ -2516,7 +2577,7 @@ pub(crate) async fn fetch_navigation_with_type(
     if let Some(document) = request.service_worker.as_ref().and_then(|c| c.document()) {
         document.navigation_reply(initiator.and_then(|i| i.service_worker_reply.clone()));
     }
-    let first = fetch(&request).await;
+    let first = fetch_navigation_exchange(&request, stream).await;
     if first.is_ok() || !fallback_http || url.scheme() != "https" {
         return first;
     }
@@ -2530,7 +2591,23 @@ pub(crate) async fn fetch_navigation_with_type(
         &url,
         None,
     );
-    fetch(&request).await.or(first)
+    fetch_navigation_exchange(&request, stream).await.or(first)
+}
+
+async fn fetch_navigation_exchange(
+    request: &Request,
+    stream: bool,
+) -> Result<(Response, Option<BodyStream>), String> {
+    let mut body = None;
+    fetch_with_timing_into(
+        request,
+        Default::default(),
+        stream.then_some(&mut body),
+        request.web.response_body,
+    )
+    .await
+    .map(|details| (details.response, body))
+    .map_err(|error| error.message)
 }
 
 /// A process-global monotonic origin shared by every trace line (network
@@ -7103,11 +7180,9 @@ fn decode_content_encoding(headers: &Headers, body: Vec<u8>) -> Vec<u8> {
                 body.as_slice(),
                 16384,
             )),
-            // RFC 9659 §3: a zstd decoder must accept frames needing up to an
-            // 8 MB window; ruzstd's limit is higher.
-            "zstd" => match ruzstd::decoding::StreamingDecoder::new(body.as_slice()) {
-                Ok(decoder) => inflate_tolerant(decoder),
-                Err(_) => break,
+            "zstd" => match content_coding::decode_whole_zstd(&body) {
+                Some(decoded) => decoded,
+                None => break,
             },
             // Unknown: can't undo it, so stop and hand back what we have (any
             // remaining leftward codings stay applied).
@@ -7366,6 +7441,7 @@ pub async fn execute_js_for_device(
         crate::js::TraversableState::SHOWN,
         None,
         None,
+        None,
     )
     .await
 }
@@ -7552,8 +7628,156 @@ pub(crate) async fn execute_js_for_window(
         traversable,
         group,
         initial_window,
+        None,
     )
     .await
+}
+
+pub(crate) struct CompleteNavigationPlan {
+    decoded: crate::document_encoding::DecodedDocument,
+    resources: Vec<crate::js::ExternalResource>,
+}
+
+impl CompleteNavigationPlan {
+    /// Only a validated transfer EOF may reach this branch. The ordinary CSS
+    /// preparation can stand in for parsing tasks only when nothing in the
+    /// document can act on the parser-time environment. Reuse its resource
+    /// discovery tree rather than parsing again to discover the same links.
+    pub(crate) fn prepare(
+        response: &Response,
+        body: &[u8],
+        window: crate::core::WindowEnvironment,
+    ) -> Option<Self> {
+        if response.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("refresh") || name.eq_ignore_ascii_case("link")
+        }) || std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_some()
+        {
+            return None;
+        }
+        let decoded = decode_document_body(&response.url, &response.content_type, body);
+        // Keep the actor's ordinary single parse for obvious script-bearing input.
+        if decoded
+            .text
+            .as_bytes()
+            .windows(7)
+            .any(|tag| tag.eq_ignore_ascii_case(b"<script"))
+        {
+            return None;
+        }
+        let (viewport, device_pixel_ratio) = window.page_geometry();
+        let mut dom = crate::js::css_prepare_css(&decoded.text, viewport);
+        dom.set_doc_url(Some(response.url.clone()));
+        dom.set_device_pixel_ratio(device_pixel_ratio);
+        let mut stylesheets = std::collections::HashSet::new();
+        for node in dom.shadow_including_subtree(dom.document()) {
+            let Some(tag) = dom.tag_name(node) else {
+                continue;
+            };
+            let alters_environment = match tag {
+                // Children have their own script and loading lifecycles. A
+                // base or meta policy can also change parser-time requests.
+                "script" | "iframe" | "frame" | "object" | "embed" | "base" => true,
+                "meta" => {
+                    dom.attr(node, "http-equiv").is_some()
+                        || dom
+                            .attr(node, "name")
+                            .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
+                }
+                "link" => {
+                    let rel = dom.attr(node, "rel").unwrap_or("");
+                    if rel
+                        .split_ascii_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case("stylesheet"))
+                        && let Some(href) = dom.attr(node, "href")
+                    {
+                        if href.trim().is_empty() {
+                            // HTML #create-a-link-request expects a nonempty
+                            // href. Let the parser ignore this element.
+                            return None;
+                        }
+                        let mut url = crate::form_encoding::encoding_parse_url(
+                            href,
+                            Some(&response.url),
+                            decoded.encoding,
+                        )
+                        .ok()?;
+                        // The ordinary sheet discovery deduplicates hrefs. Two
+                        // consumers of one network URL can require different
+                        // Fetch settings and independent load outcomes.
+                        // The canonical parser also supports local link bodies.
+                        url.set_fragment(None);
+                        if !matches!(url.scheme(), "http" | "https") || !stylesheets.insert(url) {
+                            return None;
+                        }
+                    }
+                    dom.attr(node, "integrity").is_some()
+                        || rel.split_ascii_whitespace().any(|word| {
+                            word.eq_ignore_ascii_case("modulepreload")
+                                || word.eq_ignore_ascii_case("preload")
+                        })
+                }
+                "a" | "area" => dom
+                    .attr(node, "href")
+                    .or_else(|| dom.attr(node, "xlink:href"))
+                    .is_some_and(|href| {
+                        response
+                            .url
+                            .join(href)
+                            .is_ok_and(|url| url.scheme() == "javascript")
+                    }),
+                _ => false,
+            };
+            if alters_environment
+                || dom.attr(node, "autofocus").is_some()
+                || dom
+                    .attr_names(node)
+                    .iter()
+                    .any(|name| name.starts_with("on"))
+            {
+                return None;
+            }
+        }
+        if crate::js::needs_live_dom(&dom) || crate::js::has_media_elements(&dom) {
+            return None;
+        }
+        let resources = crate::js::external_resources_in(&dom);
+        Some(Self { decoded, resources })
+    }
+
+    pub(crate) async fn present(
+        self,
+        response: Response,
+        storage: crate::js::WebStorage,
+        initial_window: tokio::sync::watch::Receiver<crate::core::WindowEnvironment>,
+    ) -> Response {
+        let crate::core::WindowEnvironment {
+            viewport,
+            device_pixel_ratio,
+            screen_position,
+            fullscreen_supported,
+            traversable,
+            ..
+        } = *initial_window.borrow();
+        let viewport = (
+            viewport.width.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+            viewport.height.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+        );
+        execute_js_with_presentation(
+            response,
+            viewport,
+            (1, 1),
+            device_pixel_ratio,
+            screen_position,
+            storage,
+            false,
+            fullscreen_supported,
+            traversable,
+            None,
+            Some(initial_window),
+            Some(self),
+        )
+        .await
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7569,6 +7793,7 @@ async fn execute_js_with_presentation(
     traversable: crate::js::TraversableState,
     group: Option<crate::js::TraversableLink>,
     initial_window: Option<tokio::sync::watch::Receiver<crate::core::WindowEnvironment>>,
+    complete_plan: Option<CompleteNavigationPlan>,
 ) -> Response {
     // HTML #populating-a-session-history-entry: these responses never create
     // a Document, even when they advertise an HTML media type. The frontend
@@ -7591,6 +7816,15 @@ async fn execute_js_with_presentation(
     if !(media == "text/html" || media == "application/xhtml+xml") {
         return response;
     }
+    // Private A/B of the buffered HTML parser on the ordinary navigation
+    // path. Scope this to new network traversables until the grouped and
+    // child Document paths can share the same driver.
+    let buffered_parser = complete_plan.is_none()
+        && media == "text/html"
+        && group.is_none()
+        && matches!(response.url.scheme(), "http" | "https")
+        && std::env::var_os("TRUST_DIAG_BUFFERED_HTML_PARSER").as_deref() == Some("1".as_ref())
+        && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
     // A Document owns its environment independently of the optional JS actor.
     // Retain an initiating blob store (blob navigations), or the group's store.
     let blobs = response.blobs.clone().unwrap_or_else(|| {
@@ -7612,14 +7846,29 @@ async fn execute_js_with_presentation(
         .service_client
         .as_ref()
         .and_then(crate::trust_js_backend::service_worker_fetch::for_document);
-    let decoded = decode_document_body(&response.url, &response.content_type, &response.body);
+    let (decoded, discovered_resources) = match complete_plan {
+        Some(plan) => (plan.decoded, Some(plan.resources)),
+        None => (
+            decode_document_body(&response.url, &response.content_type, &response.body),
+            None,
+        ),
+    };
     let (html, document_encoding) = (decoded.text, decoded.encoding);
-    if response.declarative_refresh.is_none() {
-        response.declarative_refresh = detect_declarative_refresh(&response, &html);
-    }
+    let parser_refresh = if buffered_parser {
+        Some(ParserRefresh::take_from_response(&mut response))
+    } else {
+        if response.declarative_refresh.is_none() {
+            response.declarative_refresh = detect_declarative_refresh(&response, &html);
+        }
+        None
+    };
     // HTML #meta-referrer: the parser applies the document's referrer
     // metadata before its stylesheets and frames are requested.
-    let referrer_policy = document_referrer_policy(&html, response_referrer_policy(&response));
+    let referrer_policy = if buffered_parser {
+        response_referrer_policy(&response)
+    } else {
+        document_referrer_policy(&html, response_referrer_policy(&response))
+    };
     // Keep the CSS-only path for inert documents. HTML native activation
     // (#the-summary-element, form controls) and Selectors 4 §9.1 hover state
     // need the canonical live DOM even when there are no author scripts.
@@ -7629,20 +7878,27 @@ async fn execute_js_with_presentation(
     // A frame's own scripts or rendering work can need a resident realm.
     // The inert prefetch retains distinct navigation records, which can be
     // handed to the actor if a fetched child turns out to contain scripts.
-    let lower_html = html.to_ascii_lowercase();
+    let lower_html = if buffered_parser {
+        String::new()
+    } else {
+        html.to_ascii_lowercase()
+    };
     let mut frames_need_live_dom = lower_html.contains("<iframe") || lower_html.contains("<frame");
     // A group's traversables keep their Windows for each other: none of its
     // Documents is presented without a page actor.
-    if group.is_none()
+    if !buffered_parser
+        && group.is_none()
         && !lower_html.contains("<script")
         && !service_worker.as_ref().is_some_and(|c| c.controlled())
     {
-        let sheets = fetch_page_sheets_for_client(
+        let sheets = fetch_page_sheets_for_client_recording_failures(
             &html,
             &response.url,
             document_encoding,
             referrer_policy,
             service_worker.clone(),
+            None,
+            discovered_resources,
         )
         .await;
         // This probe is the original root's first parse. Re-layout and a
@@ -7721,19 +7977,23 @@ async fn execute_js_with_presentation(
     // are fetched by the page's parser scheduler: waiting for every script
     // here erases async readiness and incorrectly makes async parser-blocking.
     use crate::js::ExternalResourceKind as Kind;
-    let jobs: Vec<_> = crate::js::external_resources_at(
-        &html,
-        f32::from(viewport.0) * f32::from(cell_px.0.max(1)),
-        f32::from(viewport.1) * f32::from(cell_px.1.max(1)),
-        device_pixel_ratio,
-    )
-    .into_iter()
-    .filter(|job| match job.kind {
-        Kind::Script | Kind::Preload => false,
-        Kind::Sheet => prefetched_sheets.is_none(),
-        Kind::Sprite => true,
-    })
-    .collect();
+    let jobs: Vec<_> = if buffered_parser {
+        Vec::new()
+    } else {
+        crate::js::external_resources_at(
+            &html,
+            f32::from(viewport.0) * f32::from(cell_px.0.max(1)),
+            f32::from(viewport.1) * f32::from(cell_px.1.max(1)),
+            device_pixel_ratio,
+        )
+        .into_iter()
+        .filter(|job| match job.kind {
+            Kind::Script | Kind::Preload => false,
+            Kind::Sheet => prefetched_sheets.is_none(),
+            Kind::Sprite => true,
+        })
+        .collect()
+    };
     if std::env::var_os("TRUST_NET_TRACE").is_some() {
         eprintln!(
             "js : @{:>6}ms prefetch start ({} subresources)",
@@ -7748,7 +8008,11 @@ async fn execute_js_with_presentation(
     // catch-all (every unknown path returns index.html → the scripts parse as
     // "unexpected token '<'" and the app never boots). The SSRF gate still
     // keys off the real page URL.
-    let doc_base = base_with_doc_base(&html, &response.url);
+    let doc_base = if buffered_parser {
+        response.url.clone()
+    } else {
+        base_with_doc_base(&html, &response.url)
+    };
     // The parser, module loader, and page fetches share this resource cache
     // (a group's Documents share their group's).
     let cache = group.as_ref().map_or_else(
@@ -7760,25 +8024,27 @@ async fn execute_js_with_presentation(
     // instead of when the page engine has started. Their timing reports wait
     // in the cache for the document's Window (Fetch #fetch-finale).
     let held = std::sync::Arc::downgrade(&cache);
-    prefetch_parser_scripts(
-        &html,
-        &response.url,
-        (
-            f32::from(viewport.0) * f32::from(cell_px.0.max(1)),
-            f32::from(viewport.1) * f32::from(cell_px.1.max(1)),
-        ),
-        device_pixel_ratio,
-        document_encoding,
-        referrer_policy,
-        &cache,
-        &tokio::runtime::Handle::current(),
-        service_worker.clone(),
-        std::sync::Arc::new(move |timing| {
-            if let Some(cache) = held.upgrade() {
-                cache.report_speculative_timing(timing);
-            }
-        }),
-    );
+    if !buffered_parser {
+        prefetch_parser_scripts(
+            &html,
+            &response.url,
+            (
+                f32::from(viewport.0) * f32::from(cell_px.0.max(1)),
+                f32::from(viewport.1) * f32::from(cell_px.1.max(1)),
+            ),
+            device_pixel_ratio,
+            document_encoding,
+            referrer_policy,
+            &cache,
+            &tokio::runtime::Handle::current(),
+            service_worker.clone(),
+            std::sync::Arc::new(move |timing| {
+                if let Some(cache) = held.upgrade() {
+                    cache.report_speculative_timing(timing);
+                }
+            }),
+        );
+    }
     let results = futures::stream::iter(jobs.into_iter().map(|job| {
         let doc_base = doc_base.clone();
         let page_url = response.url.clone();
@@ -7915,7 +8181,7 @@ async fn execute_js_with_presentation(
             }
         }
     }
-    if !prefetched {
+    if !prefetched && !buffered_parser {
         let inline = fetch_inline_style_imports_for_client(
             &html,
             &response.url,
@@ -7986,9 +8252,12 @@ async fn execute_js_with_presentation(
         response.live = None;
         return response;
     }
-    let (handle, mut events) = match &group {
-        Some(link) => crate::js::spawn_page_in(link, html, env),
-        None => crate::js::spawn_page(html, env),
+    let (handle, mut events) = match (&group, parser_refresh) {
+        (Some(link), _) => crate::js::spawn_page_in(link, html, env),
+        (None, Some(refresh)) => {
+            crate::trust_js_backend::spawn_buffered_navigation(html, env, refresh)
+        }
+        (None, None) => crate::js::spawn_page(html, env),
     };
     let first = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
     if std::env::var_os("TRUST_NET_TRACE").is_some() {
@@ -8050,6 +8319,7 @@ async fn execute_js_with_presentation(
     response.live = is_live.then_some(LivePage {
         handle,
         events,
+        navigation_commit: None,
         traversable,
     });
     response
@@ -8330,6 +8600,7 @@ async fn fetch_page_sheets_for_client(
         referrer_policy,
         service_worker,
         None,
+        None,
     )
     .await
 }
@@ -8341,13 +8612,15 @@ async fn fetch_page_sheets_for_client_recording_failures(
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
     mut failed: Option<&mut Vec<String>>,
+    discovered_resources: Option<Vec<crate::js::ExternalResource>>,
 ) -> Vec<PageSheet> {
     let base = base_with_doc_base(html, page_url);
     let origin = service_worker
         .as_ref()
         .and_then(|context| context.client_url(page_url))
         .unwrap_or_else(|| page_url.clone());
-    let jobs = crate::js::external_resources(html)
+    let jobs = discovered_resources
+        .unwrap_or_else(|| crate::js::external_resources(html))
         .into_iter()
         .filter(|job| job.kind == crate::js::ExternalResourceKind::Sheet);
     let fetched = futures::stream::iter(jobs.map(|job| {
@@ -10160,6 +10433,48 @@ fn parse_declarative_refresh_input(input: &str) -> Option<(Duration, Option<Stri
         Duration::from_secs(seconds),
         Some(input[position..end].to_string()),
     ))
+}
+
+/// HTML #shared-declarative-refresh-steps resolves an explicit target using
+/// the Document's character encoding and base, or uses its URL if omitted.
+pub(crate) fn resolve_declarative_refresh(
+    input: &str,
+    document_url: &Url,
+    base: &Url,
+    encoding: &'static encoding_rs::Encoding,
+) -> Option<DeclarativeRefresh> {
+    let (delay, target) = parse_declarative_refresh_input(input)?;
+    let url = match target {
+        Some(target) => {
+            crate::form_encoding::encoding_parse_url(&target, Some(base), encoding).ok()?
+        }
+        None => document_url.clone(),
+    };
+    (url.scheme() != "javascript").then_some(DeclarativeRefresh { delay, url })
+}
+
+/// The subset of CSP needed for the automatic-features sandbox flag on a
+/// top-level navigation. Per HTML #forced-sandboxing-flag-set, use the last
+/// enforced policy that has a sandbox directive. CSP #parse-serialized-policy
+/// uses the first occurrence of a given directive within one policy.
+fn sandbox_blocks_automatic_features(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .rev()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
+        .flat_map(|(_, serialized)| serialized.rsplit(','))
+        .find_map(|policy| {
+            policy
+                .split(';')
+                .filter(|directive| directive.is_ascii())
+                .find_map(|directive| {
+                    let mut tokens = directive.split_ascii_whitespace();
+                    let name = tokens.next()?;
+                    name.eq_ignore_ascii_case("sandbox")
+                        .then(|| !tokens.any(|token| token == "allow-scripts"))
+                })
+        })
+        .unwrap_or(false)
 }
 
 /// Process the first successful `Refresh` header or `<meta http-equiv>`
@@ -14503,6 +14818,55 @@ mod tests {
     }
 
     #[test]
+    fn canonical_refresh_uses_document_encoding_for_an_explicit_target() {
+        let document = Url::parse("https://example.test/start").unwrap();
+        let base = Url::parse("https://example.test/local/").unwrap();
+        let resolve =
+            |value| resolve_declarative_refresh(value, &document, &base, encoding_rs::WINDOWS_1252);
+        assert_eq!(
+            resolve("2; url=next?word=café").unwrap().url.as_str(),
+            "https://example.test/local/next?word=caf%E9"
+        );
+        assert_eq!(resolve("0").unwrap().url, document);
+        assert!(resolve("0; url=javascript:1").is_none());
+        let mut response = refresh_response(document.as_str(), "");
+        response
+            .headers
+            .push(("Refresh".into(), "0;next?word=café".into()));
+        assert_eq!(
+            ParserRefresh::take_from_response(&mut response)
+                .directive
+                .unwrap()
+                .url
+                .as_str(),
+            "https://example.test/next?word=caf%C3%A9"
+        );
+    }
+
+    #[test]
+    fn canonical_refresh_uses_the_last_enforced_sandbox_directive() {
+        let mut response = refresh_response("https://example.test/", "");
+        response.headers = [
+            ("content-security-policy", "sandbox allow-scripts; sandbox"),
+            ("content-security-policy-report-only", "sandbox"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .to_vec();
+        assert!(ParserRefresh::take_from_response(&mut response).allow_meta);
+        response.headers.push((
+            "Content-Security-Policy".into(),
+            "sandbox allow-scripts, SaNdBoX allow-forms".into(),
+        ));
+        response
+            .headers
+            .push(("Refresh".into(), "0; url=/header".into()));
+        let refresh = ParserRefresh::take_from_response(&mut response);
+        assert!(!refresh.allow_meta);
+        assert_eq!(refresh.directive.unwrap().url.path(), "/header");
+        assert!(response.declarative_refresh.is_none());
+    }
+
+    #[test]
     fn callies_zero_second_meta_refresh_becomes_replacement_navigation() {
         let response = refresh_response(
             "https://callieswebgarden.neocities.org/",
@@ -16804,6 +17168,7 @@ mod tests {
                 crate::js::TraversableState::SHOWN,
                 None,
                 None,
+                None,
             )
             .await;
             assert_eq!(response.live.is_some(), live, "{inner}");
@@ -16866,6 +17231,7 @@ mod tests {
                 false,
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
                 None,
             )
@@ -16952,6 +17318,7 @@ mod tests {
             false,
             true,
             crate::js::TraversableState::SHOWN,
+            None,
             None,
             None,
         )
@@ -17087,6 +17454,7 @@ mod tests {
                 terminal,
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
                 None,
             )

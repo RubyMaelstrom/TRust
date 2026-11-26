@@ -5359,6 +5359,109 @@ mod tests {
     }
 
     #[test]
+    fn live_state_routes_reject_nonmatching_logical_guards_before_visiting_descendants() {
+        use std::fmt::Write;
+
+        let mut html = String::from("<style>");
+        for index in 0..24 {
+            write!(
+                html,
+                ".item-{index}:is(:where(.absent,.group-{index}):active :where(.item-{index})){{width:9px}}\
+                 .item-{index}:is(:where(.group-{index}):focus-within :where(.item-{index})){{height:11px}}"
+            )
+            .unwrap();
+        }
+        for index in 0..44 {
+            write!(
+                html,
+                ".item-{index}:is(:where(.group-{index}):has(:focus) :where(.item-{index})){{margin-top:21px}}"
+            )
+            .unwrap();
+        }
+        html.push_str("</style><aside id=stable>");
+        html.push_str(&"<span></span>".repeat(300));
+        html.push_str("</aside><div class=group-0><div id=item class=item-0></div>");
+        html.push_str(&"<div>".repeat(56));
+        html.push_str("<input id=field>");
+        html.push_str(&"</div>".repeat(57));
+        let mut dom = Dom::parse_document(&html);
+        let stable = cached(&dom, "stable");
+        let epoch = dom.style_value_epoch;
+        let field = dom.get_by_id("field");
+
+        dom.set_active_element(field);
+        dom.set_focused_area(DOCUMENT, field);
+        assert_eq!(dom.style_value_epoch, epoch);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        assert_eq!(value_of(&dom, "item", "width").as_deref(), Some("9px"));
+        assert_eq!(value_of(&dom, "item", "height").as_deref(), Some("11px"));
+        assert_eq!(
+            value_of(&dom, "item", "margin-top").as_deref(),
+            Some("21px")
+        );
+        assert_eq!(
+            value_of(&dom, "field", "outline-style").as_deref(),
+            Some("auto")
+        );
+        assert_matches_full_scan(&dom);
+
+        dom.set_active_element(None);
+        dom.set_focused_area(DOCUMENT, None);
+        assert_eq!(dom.style_value_epoch, epoch);
+        assert!(std::rc::Rc::ptr_eq(&stable, &cached(&dom, "stable")));
+        assert_ne!(value_of(&dom, "item", "width").as_deref(), Some("9px"));
+        assert_ne!(value_of(&dom, "item", "height").as_deref(), Some("11px"));
+        assert_ne!(
+            value_of(&dom, "item", "margin-top").as_deref(),
+            Some("21px")
+        );
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn logical_route_guards_preserve_alternatives_and_class_changes() {
+        let mut dom = Dom::parse_document(
+            "<style>\
+             :where(.group):focus-within .item{height:19px}\
+             :is(.absent, .wrapper > .group):focus-within .item{width:17px}\
+             :is(.absent, [data-special]):focus-within .item{padding-left:29px}\
+             :not(.blocked):focus-within > .item{color:red}\
+             section:has(:is(.focusable):focus) .item{margin-top:23px}\
+             </style><main class=wrapper><section id=group class=group data-special>\
+             <input id=field class=focusable><div class=item id=item></div></section></main>",
+        );
+        let group = dom.get_by_id("group").unwrap();
+        let field = dom.get_by_id("field").unwrap();
+        assert_matches_full_scan(&dom);
+        dom.set_focused_area(DOCUMENT, Some(field));
+        let value = |dom: &Dom, property| value_of(dom, "item", property);
+        assert_eq!(value(&dom, "height").as_deref(), Some("19px"));
+        assert_eq!(value(&dom, "width").as_deref(), Some("17px"));
+        assert_eq!(value(&dom, "padding-left").as_deref(), Some("29px"));
+        assert_eq!(value(&dom, "color").as_deref(), Some("red"));
+        assert_eq!(value(&dom, "margin-top").as_deref(), Some("23px"));
+        assert_matches_full_scan(&dom);
+
+        dom.set_attr(group, "class", "blocked");
+        dom.set_attr(field, "class", "");
+        assert_ne!(value(&dom, "height").as_deref(), Some("19px"));
+        assert_ne!(value(&dom, "width").as_deref(), Some("17px"));
+        assert_eq!(value(&dom, "padding-left").as_deref(), Some("29px"));
+        assert_ne!(value(&dom, "color").as_deref(), Some("red"));
+        assert_ne!(value(&dom, "margin-top").as_deref(), Some("23px"));
+        assert_matches_full_scan(&dom);
+
+        dom.set_attr(group, "class", "group");
+        dom.set_attr(field, "class", "focusable");
+        assert_eq!(value(&dom, "height").as_deref(), Some("19px"));
+        assert_eq!(value(&dom, "width").as_deref(), Some("17px"));
+        assert_eq!(value(&dom, "color").as_deref(), Some("red"));
+        assert_eq!(value(&dom, "margin-top").as_deref(), Some("23px"));
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
     fn focus_changes_restyle_only_focus_dependent_subjects() {
         // Speedometer TodoMVC's `.todo-area :focus` and `.toggle:focus + label`,
         // plus :focus-within ancestors, :has() anchors and :nth-child(of S).

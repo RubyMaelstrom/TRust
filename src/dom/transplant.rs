@@ -92,6 +92,7 @@ impl Dom {
             carry!(
                 input_values,
                 element_states,
+                inactive_handler_attributes,
                 control_selections,
                 shadow_roots,
                 shadow_hosts,

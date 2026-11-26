@@ -40,6 +40,7 @@ mod focus;
 mod gc;
 mod generated;
 mod html_hints;
+pub(crate) mod html_parser;
 mod input;
 mod invalidation;
 pub(crate) mod media;
@@ -698,6 +699,9 @@ pub struct Dom {
     /// Only detached non-HTML documents need an entry. Kept in the arena so
     /// wrapper collection/recreation cannot change a node's document type.
     document_content_types: FxHashMap<NodeId, String>,
+    /// HTML #erase-all-event-listeners-and-handlers can deactivate a raw
+    /// attribute handler while leaving its Attr and Element intact.
+    inactive_handler_attributes: FxHashMap<NodeId, Vec<html5ever::LocalName>>,
     /// HTML's parser selects the mode; omission means DOM's no-quirks default.
     /// Frame document entries use the arena's embedding-frame document root.
     document_modes: FxHashMap<NodeId, QuirksMode>,
@@ -1349,6 +1353,7 @@ impl Dom {
             pending_allocations,
             gc_allocation_leases,
             document_content_types,
+            inactive_handler_attributes,
             document_modes,
             document_encodings,
             downloaded_fonts,
@@ -1539,6 +1544,17 @@ impl Dom {
             }};
         }
         fixed_map!(document_content_types, (NodeId, String));
+        fixed_map!(
+            inactive_handler_attributes,
+            (NodeId, Vec<html5ever::LocalName>)
+        );
+        for attrs in inactive_handler_attributes.values() {
+            bytes = bytes.saturating_add(
+                attrs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<html5ever::LocalName>()),
+            );
+        }
         fixed_map!(document_modes, (NodeId, QuirksMode));
         fixed_map!(document_encodings, (NodeId, &'static encoding_rs::Encoding));
         fixed_map!(
@@ -2030,6 +2046,7 @@ impl Dom {
             pending_allocations: FxHashSet::default(),
             gc_allocation_leases: false,
             document_content_types: FxHashMap::default(),
+            inactive_handler_attributes: FxHashMap::default(),
             document_modes: FxHashMap::default(),
             document_encodings: FxHashMap::default(),
             downloaded_fonts: FxHashMap::default(),
@@ -4086,6 +4103,19 @@ impl Dom {
         }
     }
 
+    pub(crate) fn set_buffered_document_base(&mut self, response: url::Url, base: url::Url) {
+        self.properties
+            .document_bases
+            .insert(self.document(), response);
+        self.set_doc_url(Some(base));
+    }
+
+    pub(crate) fn set_child_writer_document_base(&mut self, document: NodeId, base: url::Url) {
+        if let Some(frame) = self.frame_owner(document) {
+            self.properties.document_bases.insert(frame, base);
+        }
+    }
+
     pub fn doc_url(&self) -> Option<&url::Url> {
         self.doc_url.as_ref()
     }
@@ -4497,10 +4527,13 @@ impl Dom {
         let sink = Sink {
             dom: RefCell::new(Dom::with_identity_source(ids)),
             allow_declarative_shadow_roots,
+            live_effects: None,
         };
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
-        html5ever::parse_document(sink, opts).one(StrTendril::from(html))
+        html5ever::parse_document(sink, opts)
+            .one(StrTendril::from(html))
+            .into_inner()
     }
 
     /// HTML §7.5.5 “Loading text documents”: a no-quirks HTML document with
@@ -4512,12 +4545,13 @@ impl Dom {
         let sink = Sink {
             dom: RefCell::new(Dom::new()),
             allow_declarative_shadow_roots: false,
+            live_effects: None,
         };
         let mut parser = html5ever::parse_document(sink, ParseOpts::default());
         parser.process(StrTendril::from("<!doctype html><pre>\n"));
         parser.tokenizer.set_plaintext_state();
         parser.process(StrTendril::from(text));
-        parser.finish()
+        parser.finish().into_inner()
     }
 
     fn has_input_form_reference(data: &NodeData) -> bool {
@@ -4693,6 +4727,18 @@ impl Dom {
     /// Whether `id`'s node document is in quirks mode (DOM #concept-document-quirks).
     pub(crate) fn in_quirks_mode(&self, id: NodeId) -> bool {
         self.style_view().in_quirks_mode(id)
+    }
+
+    /// HTML #document-open-steps restores no-quirks mode before a script-
+    /// created parser starts using the same Document.
+    pub(crate) fn reset_document_mode(&mut self, document: NodeId) {
+        if self
+            .document_modes
+            .remove(&document)
+            .is_some_and(|mode| mode != QuirksMode::NoQuirks)
+        {
+            self.touch_style_at(document);
+        }
     }
 
     /// DOM creation establishes provenance before publishing a wrapper or invoking a custom
@@ -5746,6 +5792,52 @@ impl Dom {
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn deactivate_handler_attributes(&mut self, id: NodeId) -> bool {
+        let Some(NodeData::Element { name, attrs, .. }) = self.nodes.get(id).map(|node| &node.data)
+        else {
+            return false;
+        };
+        if !(name.ns == ns!(html) || name.ns == ns!(svg) || name.ns == ns!(mathml)) {
+            return false;
+        }
+        let names: Vec<_> = attrs
+            .iter()
+            .filter_map(|attr| {
+                (attr.name.ns.is_empty() && attr.name.local.starts_with("on"))
+                    .then(|| attr.name.local.clone())
+            })
+            .collect();
+        if names.is_empty() {
+            return false;
+        }
+        self.inactive_handler_attributes.insert(id, names);
+        true
+    }
+
+    pub(crate) fn handler_attribute_source(&self, id: NodeId, name: &str) -> Option<&str> {
+        if self
+            .inactive_handler_attributes
+            .get(&id)
+            .is_some_and(|names| names.iter().any(|local| &**local == name))
+        {
+            return None;
+        }
+        self.get_attribute_ns(id, None, name)
+    }
+
+    pub(crate) fn reactivate_handler_attribute(&mut self, id: NodeId, name: &str) -> bool {
+        let Some(names) = self.inactive_handler_attributes.get_mut(&id) else {
+            return false;
+        };
+        let previous_len = names.len();
+        names.retain(|local| &**local != name);
+        let was_inactive = names.len() != previous_len;
+        if names.is_empty() {
+            self.inactive_handler_attributes.remove(&id);
+        }
+        was_inactive
     }
 
     fn write_attribute(
@@ -13525,6 +13617,7 @@ impl Dom {
             // disallowing declarative roots, unlike navigation parsing;
             // setHTMLUnsafe() allows them (#unsafely-set-html).
             allow_declarative_shadow_roots: declarative_shadow_roots,
+            live_effects: None,
         };
         // HTML #html-fragment-parsing-algorithm steps 10–12: the scripting
         // mode is Inert, or Disabled when scripting is disabled for the
@@ -13533,7 +13626,8 @@ impl Dom {
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
         let frag: Dom = html5ever::parse_fragment(sink, opts, context, context_attrs, scripting)
-            .one(StrTendril::from(html));
+            .one(StrTendril::from(html))
+            .into_inner();
         // The fragment's children land under <html> under the document.
         let html_el = frag
             .child_iter(frag.document())
@@ -27596,18 +27690,185 @@ fn json_string(s: &str) -> String {
 
 // ---- html5ever integration ------------------------------------------
 
-struct Sink {
-    dom: RefCell<Dom>,
+struct Sink<A = RefCell<Dom>> {
+    dom: A,
     allow_declarative_shadow_roots: bool,
+    live_effects: Option<html_parser::LiveEffects>,
 }
 
-impl TreeSink for Sink {
-    type Handle = NodeId;
-    type Output = Dom;
-    type ElemName<'a> = Ref<'a, QualName>;
+impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
+    fn arena(&self) -> &RefCell<Dom> {
+        self.dom.borrow()
+    }
 
-    fn finish(self) -> Dom {
-        let mut dom = self.dom.into_inner();
+    fn document(&self, dom: &Dom) -> NodeId {
+        self.live_effects
+            .as_ref()
+            .map_or(dom.document(), |effects| effects.document)
+    }
+
+    fn observing(&self, kind: u8) -> bool {
+        self.live_effects
+            .as_ref()
+            .is_some_and(|effects| effects.observer_kinds.get() & kind != 0)
+    }
+
+    fn flush_pending_text_record(&self) {
+        if let Some(effects) = &self.live_effects {
+            effects.pending_text.set(None);
+        }
+    }
+
+    fn record_mutation(&self, dom: &Dom, target: NodeId, kind: html_parser::MutationKind) {
+        let effects = self.live_effects.as_ref().expect("live parser mutations");
+        let mut ancestors = Vec::new();
+        let mut node = Some(target);
+        while let Some(id) = node {
+            ancestors.push(id);
+            // DOM #queue-a-mutation-record uses the target's inclusive
+            // DOM ancestors. The arena's frame container is a layout edge.
+            if matches!(dom.nodes[id].data, NodeData::Document) {
+                break;
+            }
+            node = dom.nodes[id].parent;
+        }
+        effects
+            .items
+            .borrow_mut()
+            .push(html_parser::Effect::Mutation(html_parser::Mutation {
+                target,
+                ancestors,
+                kind,
+            }));
+    }
+
+    fn record_child(&self, dom: &Dom, node: NodeId, added: bool) {
+        let relevant = if added {
+            self.observing(html_parser::CHILD_LIST)
+        } else {
+            // A subtree registration can use the transient removed tree
+            // even when it has no interest in the child-list record itself.
+            self.observing(
+                html_parser::CHILD_LIST | html_parser::ATTRIBUTES | html_parser::CHARACTER_DATA,
+            )
+        };
+        if relevant && let Some(parent) = dom.nodes[node].parent {
+            self.record_mutation(
+                dom,
+                parent,
+                html_parser::MutationKind::Child {
+                    node,
+                    added,
+                    previous: dom.nodes[node].prev_sibling,
+                    next: dom.nodes[node].next_sibling,
+                },
+            );
+        }
+    }
+
+    fn record_text_append(&self, dom: &Dom, node: NodeId) {
+        if !self.observing(html_parser::CHARACTER_DATA) {
+            return;
+        }
+        let effects = self.live_effects.as_ref().expect("live parser text");
+        if effects.pending_text.replace(Some(node)) != Some(node)
+            && let NodeData::Text(old) = &dom.nodes[node].data
+        {
+            self.record_mutation(
+                dom,
+                node,
+                html_parser::MutationKind::Data { old: old.clone() },
+            );
+        }
+    }
+
+    fn record_new_text(&self, dom: &Dom, node: NodeId) {
+        self.record_child(dom, node, true);
+        if let Some(effects) = &self.live_effects {
+            effects.pending_text.set(Some(node));
+        }
+    }
+
+    fn inherit_new_child_registry(&self, dom: &mut Dom, node: NodeId, parent: NodeId) {
+        if let Some(effects) = &self.live_effects
+            && effects.created.get() == Some(node)
+        {
+            effects.created.set(None);
+            dom.set_element_registry(node, dom.lookup_registry(parent));
+        }
+    }
+
+    fn can_insert_constructed(&self, dom: &Dom, node: NodeId, parent: NodeId) -> bool {
+        let Some(effects) = &self.live_effects else {
+            return true;
+        };
+        // HTML #insert-an-element-at-the-adjusted-insertion-location: a
+        // creation reaction can already parent the element or move its
+        // insertion target under it. Keep the parser's handle without
+        // moving it out of the position chosen by that reaction.
+        if effects.constructed.get() == Some(node)
+            && (dom.nodes[node].parent.is_some()
+                || dom.is_host_including_inclusive_ancestor(node, parent))
+        {
+            effects.constructed.set(None);
+            return false;
+        }
+        true
+    }
+
+    fn inserted(&self, dom: &Dom, node: NodeId) {
+        if let Some(effects) = &self.live_effects {
+            let constructed = effects.constructed.get() == Some(node);
+            if constructed {
+                effects.constructed.set(None);
+            }
+            if dom.owner_document(node) != Some(effects.document) || !dom.is_dom_connected(node) {
+                return;
+            }
+            // HTML #attr-meta-http-equiv-refresh runs on insertion into the
+            // document tree, before a custom element's connection reactions.
+            if dom.tag_name(node) == Some("meta")
+                && dom.namespace_uri(node) == Some(HTML_NAMESPACE)
+                && dom.tree_scope(node) == effects.document
+                && dom
+                    .attr(node, "http-equiv")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
+                && let Some(content) = dom.attr(node, "content").filter(|value| !value.is_empty())
+            {
+                effects
+                    .items
+                    .borrow_mut()
+                    .push(html_parser::Effect::MetaRefresh(content.to_owned()));
+            }
+            if constructed {
+                effects
+                    .items
+                    .borrow_mut()
+                    .push(html_parser::Effect::CustomInserted(node));
+            }
+            let effect = match dom.tag_name(node) {
+                Some("link") => html_parser::Effect::Link(node),
+                Some("base") => html_parser::Effect::Base,
+                Some("img") => html_parser::Effect::Image(node),
+                Some("video" | "audio") => html_parser::Effect::MediaCreated(node),
+                Some("frame" | "iframe") => html_parser::Effect::Frame(node),
+                _ => return,
+            };
+            effects.items.borrow_mut().push(effect);
+        }
+    }
+}
+
+impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
+    type Handle = NodeId;
+    type Output = A;
+    type ElemName<'a>
+        = Ref<'a, QualName>
+    where
+        Self: 'a;
+
+    fn finish(self) -> A {
+        let mut dom = self.arena().borrow_mut();
         // Preserve the initial document's conservative "needs a full render"
         // state without retaining O(nodes) private parser mutation records.
         if dom.nodes.len() > 1 {
@@ -27622,51 +27883,87 @@ impl TreeSink for Sink {
         // Parser handles do not escape this completed parse. Connected trees are native roots;
         // binding-created nodes acquire their own short-lived leases when allocated later.
         dom.clear_gc_allocation_leases();
-        dom
+        drop(dom);
+        self.dom
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> NodeId {
-        self.dom.borrow().document()
+        self.document(&self.arena().borrow())
     }
 
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> Ref<'a, QualName> {
-        Ref::map(self.dom.borrow(), |d| match &d.nodes[*target].data {
+        Ref::map(self.arena().borrow(), |d| match &d.nodes[*target].data {
             NodeData::Element { name, .. } => name,
             _ => panic!("elem_name on a non-element"),
         })
     }
 
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
-        let mut dom = self.dom.borrow_mut();
+        let mut dom = self.arena().borrow_mut();
         // HTML #template-contents: the parse's Document's appropriate
         // template contents owner document owns the contents.
         let contents = flags.template.then(|| {
             let contents = dom.new_template_contents();
-            let document = dom.document();
+            let document = self.document(&dom);
             let owner = dom.appropriate_template_contents_owner(document);
             dom.nodes[contents].owner_document = owner;
             contents
         });
-        dom.new_node(NodeData::Element {
+        let node = dom.new_node(NodeData::Element {
             name,
             attrs,
             template_contents: contents,
-        })
+        });
+        if let Some(effects) = &self.live_effects {
+            dom.nodes[node].owner_document = effects.document;
+            effects.created.set(Some(node));
+        }
+        node
     }
 
     fn create_comment(&self, text: StrTendril) -> NodeId {
-        self.dom.borrow_mut().create_comment(&text)
+        let mut dom = self.arena().borrow_mut();
+        let node = dom.create_comment(&text);
+        if let Some(effects) = &self.live_effects {
+            dom.nodes[node].owner_document = effects.document;
+        }
+        node
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> NodeId {
-        self.dom.borrow_mut().create_comment("")
+        self.create_comment(StrTendril::new())
     }
 
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
-        let mut dom = self.dom.borrow_mut();
+        let mut dom = self.arena().borrow_mut();
         match child {
+            NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
+                self.flush_pending_text_record();
+                if !self.can_insert_constructed(&dom, n, *parent) {
+                    return;
+                }
+                self.inherit_new_child_registry(&mut dom, n, *parent);
+                self.record_child(&dom, n, false);
+                dom.append(*parent, n);
+                self.record_child(&dom, n, true);
+                self.inserted(&dom, n);
+            }
+            NodeOrText::AppendText(t) if self.live_effects.is_some() => {
+                let last_text = dom.nodes[*parent]
+                    .last_child
+                    .filter(|&node| matches!(dom.nodes[node].data, NodeData::Text(_)));
+                if let Some(node) = last_text {
+                    self.record_text_append(&dom, node);
+                }
+                dom.append_text(*parent, &t);
+                if last_text.is_none()
+                    && let Some(node) = dom.nodes[*parent].last_child
+                {
+                    self.record_new_text(&dom, node);
+                }
+            }
             NodeOrText::AppendNode(n) => dom.parser_append(*parent, n),
             NodeOrText::AppendText(t) => dom.parser_append_text(*parent, &t),
         }
@@ -27678,7 +27975,7 @@ impl TreeSink for Sink {
         prev_element: &NodeId,
         child: NodeOrText<NodeId>,
     ) {
-        if self.dom.borrow().nodes[*element].parent.is_some() {
+        if self.arena().borrow().nodes[*element].parent.is_some() {
             self.append_before_sibling(element, child);
         } else {
             self.append(prev_element, child);
@@ -27691,14 +27988,20 @@ impl TreeSink for Sink {
         public_id: StrTendril,
         system_id: StrTendril,
     ) {
-        let mut dom = self.dom.borrow_mut();
+        let mut dom = self.arena().borrow_mut();
         let dt = dom.create_doctype(&name, &public_id, &system_id);
-        let document = dom.document();
-        dom.parser_append(document, dt);
+        let document = self.document(&dom);
+        if self.live_effects.is_some() {
+            self.flush_pending_text_record();
+            dom.append(document, dt);
+            self.record_child(&dom, dt, true);
+        } else {
+            dom.parser_append(document, dt);
+        }
     }
 
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
-        match &self.dom.borrow().nodes[*target].data {
+        match &self.arena().borrow().nodes[*target].data {
             NodeData::Element {
                 template_contents: Some(c),
                 ..
@@ -27717,7 +28020,7 @@ impl TreeSink for Sink {
         template: &NodeId,
         _attrs: &[Attribute],
     ) -> bool {
-        self.dom
+        self.arena()
             .borrow_mut()
             .attach_declarative_shadow(*host, *template)
     }
@@ -27727,31 +28030,75 @@ impl TreeSink for Sink {
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
-        let mut dom = self.dom.borrow_mut();
-        let document = dom.document();
+        let mut dom = self.arena().borrow_mut();
+        let document = self.document(&dom);
         dom.document_modes.insert(document, mode);
     }
 
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
-        let mut dom = self.dom.borrow_mut();
+        let mut dom = self.arena().borrow_mut();
         let Some(parent) = dom.nodes[*sibling].parent else {
             return;
         };
         match new_node {
+            NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
+                self.flush_pending_text_record();
+                if !self.can_insert_constructed(&dom, n, parent) {
+                    return;
+                }
+                self.inherit_new_child_registry(&mut dom, n, parent);
+                self.record_child(&dom, n, false);
+                dom.insert_before(parent, n, Some(*sibling));
+                self.record_child(&dom, n, true);
+                self.inserted(&dom, n);
+            }
+            NodeOrText::AppendText(t) if self.live_effects.is_some() => {
+                if let Some(previous) = dom.nodes[*sibling].prev_sibling
+                    && matches!(dom.nodes[previous].data, NodeData::Text(_))
+                {
+                    self.record_text_append(&dom, previous);
+                    if let NodeData::Text(existing) = &mut dom.nodes[previous].data {
+                        existing.push_str(&t);
+                    }
+                    dom.touch_content(Some(parent), &[previous]);
+                } else {
+                    let node = dom.create_text(&t);
+                    dom.insert_before(parent, node, Some(*sibling));
+                    self.record_new_text(&dom, node);
+                }
+            }
             NodeOrText::AppendNode(n) => dom.parser_insert_before(parent, n, *sibling),
             NodeOrText::AppendText(t) => dom.parser_insert_text_before(*sibling, &t),
         }
     }
 
     fn add_attrs_if_missing(&self, target: &NodeId, new_attrs: Vec<Attribute>) {
-        let mut dom = self.dom.borrow_mut();
+        let mut dom = self.arena().borrow_mut();
         dom.observe_wheel_attributes(&new_attrs);
-        if let NodeData::Element { attrs, .. } = &mut dom.nodes[*target].data {
-            for a in new_attrs {
-                if !attrs.iter().any(|e| e.name == a.name) {
-                    attrs.push(a);
+        for a in new_attrs {
+            if let NodeData::Element { attrs, .. } = &mut dom.nodes[*target].data
+                && !attrs.iter().any(|e| e.name == a.name)
+            {
+                let local_name = a.name.local.clone();
+                let namespace = a.name.ns.clone();
+                attrs.push(a);
+                if self.live_effects.is_some() {
+                    self.flush_pending_text_record();
+                    dom.touch_attr(*target, &local_name);
+                    if self.observing(html_parser::ATTRIBUTES) {
+                        self.record_mutation(
+                            &dom,
+                            *target,
+                            html_parser::MutationKind::Attribute {
+                                local: local_name.to_string(),
+                                namespace: (!namespace.is_empty()).then(|| namespace.to_string()),
+                            },
+                        );
+                    }
                 }
             }
+        }
+        if matches!(dom.nodes[*target].data, NodeData::Element { .. }) {
             dom.refresh_input_form_reference(*target);
         }
     }
@@ -27765,20 +28112,50 @@ impl TreeSink for Sink {
     }
 
     fn remove_from_parent(&self, target: &NodeId) {
-        self.dom.borrow_mut().parser_detach(*target);
+        let mut dom = self.arena().borrow_mut();
+        if self.live_effects.is_some() {
+            self.flush_pending_text_record();
+            self.record_child(&dom, *target, false);
+            dom.detach(*target);
+        } else {
+            dom.parser_detach(*target);
+        }
     }
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
-        let mut dom = self.dom.borrow_mut();
+        let mut dom = self.arena().borrow_mut();
         while let Some(child) = dom.nodes[*node].first_child {
-            dom.parser_append(*new_parent, child);
+            if self.live_effects.is_some() {
+                self.flush_pending_text_record();
+                self.record_child(&dom, child, false);
+                dom.append(*new_parent, child);
+                self.record_child(&dom, child, true);
+                self.inserted(&dom, child);
+            } else {
+                dom.parser_append(*new_parent, child);
+            }
+        }
+    }
+
+    fn pop(&self, target: &NodeId) {
+        self.flush_pending_text_record();
+        if let Some(effects) = &self.live_effects {
+            let dom = self.arena().borrow();
+            if dom.owner_document(*target) == Some(dom.document()) {
+                let effect = match dom.tag_name(*target) {
+                    Some("style") => html_parser::Effect::StyleClosed(*target),
+                    Some("video" | "audio") => html_parser::Effect::MediaClosed(*target),
+                    _ => return,
+                };
+                effects.items.borrow_mut().push(effect);
+            }
         }
     }
 
     /// HTML #parsing-main-incdata: the Inert scripting mode of the fragment
     /// parsing algorithm marks each script it creates already started.
     fn mark_script_already_started(&self, node: &NodeId) {
-        self.dom.borrow_mut().started_scripts.insert(*node);
+        self.arena().borrow_mut().started_scripts.insert(*node);
     }
 }
 

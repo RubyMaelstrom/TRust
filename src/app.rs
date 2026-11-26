@@ -751,6 +751,7 @@ pub struct App {
     /// Due HTML declarative refresh for the committed document. The URL is
     /// followed using replacement-history semantics when its deadline passes.
     declarative_refresh: Option<(tokio::time::Instant, Url)>,
+    declarative_refresh_canceled: bool,
     /// A deep back/forward is refetching an evicted trail entry: the next
     /// fetched document completes the travel (pop the entry, park the
     /// current doc on the opposite stack) instead of pushing history.
@@ -1076,6 +1077,7 @@ impl App {
             page_js_errors: std::collections::HashSet::new(),
             replace_nav: false,
             declarative_refresh: None,
+            declarative_refresh_canceled: false,
             pending_travel: None,
             document_generation: 0,
             current_from_post: false,
@@ -3978,6 +3980,7 @@ impl App {
         // (the deep-travel path itself re-sets the flag after this call).
         self.pending_travel = None;
         self.declarative_refresh = None;
+        self.declarative_refresh_canceled = true;
         if let Link::Http(url) = &target
             && crate::media::is_youtube_video_url(url)
         {
@@ -5654,6 +5657,7 @@ impl App {
             return;
         }
         let declarative_refresh = response.declarative_refresh.take();
+        self.declarative_refresh_canceled = false;
         let live = response.live.take();
         // A challenge response is still a normal HTML navigation. Its body
         // may contain the provider's browser challenge, an interactive
@@ -6614,6 +6618,7 @@ impl App {
             || self.page_busy;
         self.retire_fetch("Incomplete reply: stopped");
         self.declarative_refresh = None;
+        self.declarative_refresh_canceled = true;
         self.pending_travel = None;
         self.abort_image_loads();
         self.retire_live_page();
@@ -6635,6 +6640,7 @@ impl App {
             || self.declarative_refresh.is_some();
         self.retire_fetch("Incomplete reply: stopped");
         self.declarative_refresh = None;
+        self.declarative_refresh_canceled = true;
         self.pending_travel = None;
         let aborted: Vec<String> = self.imgs_in_flight.iter().cloned().collect();
         self.abort_image_loads();
@@ -6788,6 +6794,7 @@ impl App {
                     | PageEvt::Audible(_)
                     | PageEvt::UserEdits(_)
                     | PageEvt::BeforeUnloadListeners(_)
+                    | PageEvt::DeclarativeRefresh { .. }
             )
         };
         let mut answered = false;
@@ -6848,6 +6855,11 @@ impl App {
                     latest_update = Some((rendered, String::new(), outcome));
                 }
                 Some(PageEvt::Trouble(errors)) => trouble.extend(errors),
+                Some(PageEvt::DeclarativeRefresh { due, url }) => {
+                    if !self.declarative_refresh_canceled {
+                        self.declarative_refresh = Some((tokio::time::Instant::from_std(due), url));
+                    }
+                }
                 Some(PageEvt::Settled) => tally_evt(3),
                 Some(
                     PageEvt::KeyDefault { .. }

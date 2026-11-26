@@ -51,6 +51,7 @@ async fn no_content_attachment_disposition_precedes_status_and_mime_classificati
     });
     let (_environment, receiver) = tokio::sync::watch::channel(WindowEnvironment {
         viewport: CssSize::new(800., 600.),
+        viewport_revision: 0,
         device_pixel_ratio: 1.,
         screen_position: (0, 0),
         fullscreen_supported: false,
@@ -68,6 +69,7 @@ async fn no_content_attachment_disposition_precedes_status_and_mime_classificati
             NavigationIntent::New,
             None,
             "",
+            false,
         )
         .await
         .unwrap();

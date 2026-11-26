@@ -10,12 +10,13 @@
 //!
 //! `gzip`, `deflate` and `br` use the same strict incremental decoders as
 //! `DecompressionStream` (`compression_host`); `zstd` (RFC 8878, RFC 9659)
-//! uses ruzstd's frame decoder. Like the whole-body path
-//! (`http::decode_content_encoding`), the end of the body is not required to
-//! complete the compressed data, and bytes after the end of the compressed
-//! data are ignored; corrupt compressed data is a failure.
+//! shares the RFC 8878 frame and block decoder with complete resources.
 
 use crate::compression_host::Decompressor;
+
+mod zstd;
+use zstd::Zstd;
+pub(super) use zstd::decode_whole as decode_whole_zstd;
 
 /// The HTTP `deflate` coding is a zlib stream (RFC 9110 §8.4.1.2), but many
 /// servers send raw DEFLATE. Like the whole-body decoder, accept both: the
@@ -29,95 +30,6 @@ enum Stage {
     Decompress(Decompressor),
     Deflate(Deflate),
     Zstd(Box<Zstd>),
-}
-
-/// RFC 8878 frame decoding over input that arrives in arbitrary pieces.
-struct Zstd {
-    decoder: ruzstd::decoding::FrameDecoder,
-    pending: Vec<u8>,
-    started: bool,
-}
-
-/// Bytes of decoded output drained from the zstd window per step.
-const ZSTD_DRAIN: usize = 64 * 1024;
-
-impl Zstd {
-    fn new() -> Self {
-        let mut decoder = ruzstd::decoding::FrameDecoder::new();
-        // RFC 9659 §3: HTTP zstd decoders must accept windows up to 8 MiB
-        // and may refuse larger ones.
-        decoder.set_max_window_size(8 * 1024 * 1024);
-        Self {
-            decoder,
-            pending: Vec::new(),
-            started: false,
-        }
-    }
-
-    /// The length of the frame header at the start of `bytes`, once enough
-    /// bytes are present to know it (RFC 8878 §3.1.1.1).
-    fn header_length(bytes: &[u8]) -> Option<usize> {
-        let descriptor = *bytes.get(4)?;
-        let single_segment = descriptor & 0x20 != 0;
-        let dictionary = [0, 1, 2, 4][usize::from(descriptor & 3)];
-        let content_size = match descriptor >> 6 {
-            0 if single_segment => 1,
-            0 => 0,
-            1 => 2,
-            2 => 4,
-            _ => 8,
-        };
-        Some(5 + usize::from(!single_segment) + dictionary + content_size)
-    }
-
-    fn write(&mut self, input: &[u8]) -> Result<Vec<u8>, ()> {
-        let mut out = Vec::new();
-        if self.started && self.decoder.is_finished() && self.decoder.can_collect() == 0 {
-            // Bytes after the end of the frame are ignored.
-            return Ok(out);
-        }
-        self.pending.extend_from_slice(input);
-        if !self.started {
-            // The frame decoder cannot resume a partially read frame header;
-            // wait for all of it. A body that ends first decodes to nothing.
-            match Self::header_length(&self.pending) {
-                Some(length) if self.pending.len() >= length => self.started = true,
-                _ => return Ok(out),
-            }
-        }
-        let mut buffer = vec![0u8; ZSTD_DRAIN];
-        loop {
-            // Decode the complete blocks buffered so far. While a finished
-            // frame's checksum is still incomplete, this reports the checksum
-            // as read without draining output; the reads below drain it.
-            let (read, written) = self
-                .decoder
-                .decode_from_to(&self.pending, &mut buffer)
-                .map_err(|_| ())?;
-            let read = read.min(self.pending.len());
-            self.pending.drain(..read);
-            out.extend_from_slice(&buffer[..written]);
-            loop {
-                let drained =
-                    std::io::Read::read(&mut self.decoder, &mut buffer).map_err(|_| ())?;
-                if drained == 0 {
-                    break;
-                }
-                out.extend_from_slice(&buffer[..drained]);
-            }
-            if out.len() > super::MAX_BODY {
-                return Err(());
-            }
-            if read == 0 {
-                break;
-            }
-            if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
-                self.pending.clear();
-                break;
-            }
-        }
-        Ok(out)
-    }
 }
 
 impl Stage {

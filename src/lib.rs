@@ -72,6 +72,7 @@ pub mod http;
 pub mod img;
 mod input;
 pub mod js;
+mod js_bootstrap;
 mod js_host_boundary;
 pub mod layout2;
 mod locale;

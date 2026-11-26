@@ -232,17 +232,26 @@ where
                     },
 
                     Token::Tag(tag @ tag!(<script>)) => {
-                        let elem = create_element_with_flags(
-                            &self.sink,
-                            QualName::new(None, ns!(html), local_name!("script")),
-                            tag.attrs,
-                            tag.had_duplicate_attributes,
-                        );
-                        if self.is_fragment() {
-                            self.sink.mark_script_already_started(&elem);
+                        let fragment = self.is_fragment();
+                        if !fragment && self.element_creation_hook.get().is_some() {
+                            // HTML #parsing-main-inhead creates the script
+                            // for the token before switching to ScriptData.
+                            // A live customized script uses the same creation
+                            // and insertion callbacks as other HTML elements.
+                            self.insert_element_for(tag);
+                        } else {
+                            let elem = create_element_with_flags(
+                                &self.sink,
+                                QualName::new(None, ns!(html), local_name!("script")),
+                                tag.attrs,
+                                tag.had_duplicate_attributes,
+                            );
+                            if fragment {
+                                self.sink.mark_script_already_started(&elem);
+                            }
+                            self.insert_appropriately(AppendNode(elem.clone()), None);
+                            self.open_elems.borrow_mut().push(elem);
                         }
-                        self.insert_appropriately(AppendNode(elem.clone()), None);
-                        self.open_elems.borrow_mut().push(elem);
                         self.to_raw_text_mode(ScriptData)
                     },
 
@@ -273,19 +282,15 @@ where
                                 shadow_host = self.context_elem.borrow().clone().unwrap();
                             }
 
-                            // Step 2. Let template be the result of insert a foreign element for template start tag, with HTML namespace and true.
-                            let template =
-                                self.insert_foreign_element(tag.clone(), ns!(html), true);
-
-                            // Step 3 - 8.
-                            // Attach a shadow root with declarative shadow host element, mode, clonable, serializable, delegatesFocus, and "named".
-                            let succeeded =
-                                self.attach_declarative_shadow(&tag, &shadow_host, &template);
-                            if !succeeded {
-                                // Step 8.1.1. Insert an element at the adjusted insertion location with template.
-                                // Pop the current template element created in step 2 first.
-                                self.pop();
-                                self.insert_element_for(tag);
+                            if !self.insert_customized_shadow_template(&tag, &shadow_host) {
+                                // The ordinary path retains its existing inert
+                                // template and shadow attachment behavior.
+                                let template =
+                                    self.insert_foreign_element(tag.clone(), ns!(html), true);
+                                if !self.attach_declarative_shadow(&tag, &shadow_host, &template) {
+                                    self.pop();
+                                    self.insert_element_for(tag);
+                                }
                             }
                         } else {
                             self.insert_element_for(tag);

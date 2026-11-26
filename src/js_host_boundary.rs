@@ -96,6 +96,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_namespace", 1),
     ("__dom_element_name", 1),
     ("__dom_get_attr", 2),
+    ("__dom_handler_attribute", 3),
     ("__dom_input", 3),
     ("__dom_computed", 2),
     ("__dom_text_transform", 2),
@@ -188,6 +189,10 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__http_fetch_observe_end", 2),
     ("__http_fetch_cancel", 1),
     ("__stop_loading", 0),
+    ("__dom_buffered_parser_open", 2),
+    ("__dom_buffered_parser_reset", 1),
+    ("__dom_buffered_parser_write", 2),
+    ("__dom_buffered_parser_close", 1),
     ("__dom_run_injected_script", 1),
     ("__dom_script_started", 1),
     ("__dom_insertion_resources", 1),
@@ -285,20 +290,3 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__promise_react", 3),
     ("__promise_resolved_with", 1),
 ];
-
-/// Serialize a non-negative CSS pixel length with stable layout precision and
-/// without non-canonical trailing zeroes.
-pub(crate) fn serialize_css_px(value: f64) -> String {
-    let mut number = format!("{:.4}", value.max(0.0));
-    while number.ends_with('0') {
-        number.pop();
-    }
-    if number.ends_with('.') {
-        number.pop();
-    }
-    if number.is_empty() {
-        number.push('0');
-    }
-    number.push_str("px");
-    number
-}

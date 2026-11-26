@@ -37,6 +37,7 @@ pub(crate) fn resume_static_page(
     env.resume_static = true;
     let (handle, events) = crate::js::spawn_page(html, env);
     Some(LivePage {
+        navigation_commit: None,
         handle,
         events,
         traversable: presentation,
@@ -161,6 +162,7 @@ impl FrameDocuments {
             record.policy,
             context,
             Some(&mut failed),
+            None,
         )
         .await;
         let sheets = Arc::new(FrameStyleSheets { sheets, failed });

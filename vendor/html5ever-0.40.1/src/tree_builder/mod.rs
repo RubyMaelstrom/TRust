@@ -42,6 +42,50 @@ mod data;
 mod rules;
 mod types;
 
+pub use self::types::InsertionPoint as ElementPlacement;
+
+/// An embedder's synchronous custom-element steps around native insertion.
+pub enum ElementHookStep<'a, Handle> {
+    Create {
+        placement: &'a ElementPlacement<Handle>,
+        name: &'a QualName,
+        attrs: &'a [Attribute],
+    },
+    AfterPlacement,
+}
+
+type ElementCreationCall<Handle> =
+    unsafe fn(*mut (), ElementHookStep<'_, Handle>) -> Option<Handle>;
+
+struct ElementCreationHook<Handle> {
+    data: *mut (),
+    call: ElementCreationCall<Handle>,
+}
+
+// The pointer is installed only during a shared borrow of its owning
+// TreeBuilder. It cannot be moved to another thread while that borrow is
+// live, and the Cell prevents shared access across threads. Preserve the
+// builder's previous Send behavior when no hook is installed.
+unsafe impl<Handle> Send for ElementCreationHook<Handle> {}
+
+impl<Handle> Copy for ElementCreationHook<Handle> {}
+impl<Handle> Clone for ElementCreationHook<Handle> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+struct RestoreHook<'a, Handle> {
+    cell: &'a Cell<Option<ElementCreationHook<Handle>>>,
+    previous: Option<ElementCreationHook<Handle>>,
+}
+
+impl<Handle> Drop for RestoreHook<'_, Handle> {
+    fn drop(&mut self) {
+        self.cell.set(self.previous);
+    }
+}
+
 /// Tree builder options, with an impl for Default.
 #[derive(Copy, Clone)]
 pub struct TreeBuilderOpts {
@@ -87,6 +131,8 @@ pub struct TreeBuilder<Handle, Sink> {
 
     /// Consumer of tree modifications.
     pub sink: Sink,
+
+    element_creation_hook: Cell<Option<ElementCreationHook<Handle>>>,
 
     /// Insertion mode.
     mode: Cell<InsertionMode>,
@@ -154,6 +200,7 @@ where
         TreeBuilder {
             opts,
             sink,
+            element_creation_hook: Cell::new(None),
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes: Default::default(),
@@ -194,6 +241,7 @@ where
         let tb = TreeBuilder {
             opts,
             sink,
+            element_creation_hook: Cell::new(None),
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes,
@@ -262,6 +310,52 @@ where
 
             _ => tok_state::Data,
         }
+    }
+
+    /// Offer an embedder synchronous element creation before the builder
+    /// chooses the handle it will insert and put on its open-element stack.
+    /// Returning no handle uses the ordinary TreeSink creation path. A
+    /// supplied handle also receives a callback when placement is complete.
+    ///
+    /// The hook is scoped to this call. An embedder running author code must
+    /// obey HTML's parser reentry rules and protect parser handles at GC.
+    pub fn with_element_creation_hook<F, R>(
+        &self,
+        create: &mut F,
+        run: impl FnOnce() -> R,
+    ) -> R
+    where
+        F: FnMut(ElementHookStep<'_, Handle>) -> Option<Handle>,
+    {
+        unsafe fn call<Handle, F>(data: *mut (), step: ElementHookStep<'_, Handle>) -> Option<Handle>
+        where
+            F: FnMut(ElementHookStep<'_, Handle>) -> Option<Handle>,
+        {
+            // SAFETY: the installer borrows its F until the restore guard
+            // drops, and invocation removes the hook before borrowing it.
+            unsafe { (&mut *data.cast::<F>())(step) }
+        }
+        let previous = self.element_creation_hook.replace(Some(ElementCreationHook {
+            data: (create as *mut F).cast(),
+            call: call::<Handle, F>,
+        }));
+        let _restore = RestoreHook {
+            cell: &self.element_creation_hook,
+            previous,
+        };
+        run()
+    }
+
+    fn run_element_hook(&self, step: ElementHookStep<'_, Handle>) -> Option<Handle> {
+        let hook = self.element_creation_hook.get()?;
+        self.element_creation_hook.set(None);
+        let _restore = RestoreHook {
+            cell: &self.element_creation_hook,
+            previous: Some(hook),
+        };
+        // SAFETY: only the scoped installer constructs hooks. Taking the
+        // slot prevents a nested call from borrowing this same closure.
+        unsafe { (hook.call)(hook.data, step) }
     }
 
     /// Call the `Tracer`'s `trace_handle` method on every `Handle` in the tree builder's
@@ -1393,7 +1487,15 @@ where
 
         // By checking whether the form is associatable first, then creating the element
         // we can avoid cloning the attributes.
-        let elem = create_element_with_flags(&self.sink, qname, attrs, had_duplicate_attributes);
+        let supplied = self.run_element_hook(ElementHookStep::Create {
+            placement: &insertion_point,
+            name: &qname,
+            attrs: &attrs,
+        });
+        let run_insertion_reactions = supplied.is_some();
+        let elem = supplied.unwrap_or_else(|| {
+            create_element_with_flags(&self.sink, qname, attrs, had_duplicate_attributes)
+        });
 
         if form_is_associatable {
             let form = self.form_elem.borrow().as_ref().unwrap().clone();
@@ -1401,7 +1503,22 @@ where
                 .associate_with_form(&elem, &form, (&node1, node2.as_ref()));
         }
 
+        // The intended parent used above determined the registry. An
+        // author constructor or attribute reaction can move the table
+        // before #insert-a-foreign-element determines actual placement.
+        let insertion_point = if run_insertion_reactions {
+            self.appropriate_place_for_insertion(None)
+        } else {
+            insertion_point
+        };
         self.insert_at(insertion_point, AppendNode(elem.clone()));
+
+        // HTML #insert-an-element-at-the-adjusted-insertion-location invokes
+        // reactions before #insert-a-foreign-element pushes the new element.
+        // Reentrant document.write still sees the previous current node.
+        if run_insertion_reactions {
+            let _ = self.run_element_hook(ElementHookStep::AfterPlacement);
+        }
 
         match push {
             PushFlag::Push => self.push(&elem),
@@ -1456,6 +1573,31 @@ where
         elem
     }
     //§ END
+
+    /// The live custom template is created once. HTML #parsing-main-inhead
+    /// computes its insertion location before pushing and reuses that exact
+    /// element if declarative shadow attachment is unavailable.
+    fn insert_customized_shadow_template(&self, tag: &Tag, host: &Handle) -> bool {
+        if self.element_creation_hook.get().is_none() {
+            return false;
+        }
+        let intended = self.appropriate_place_for_insertion(None);
+        let name = QualName::new(None, ns!(html), tag.name.clone());
+        let Some(template) = self.run_element_hook(ElementHookStep::Create {
+            placement: &intended,
+            name: &name,
+            attrs: &tag.attrs,
+        }) else {
+            return false;
+        };
+        let placement = self.appropriate_place_for_insertion(None);
+        self.push(&template);
+        if !self.attach_declarative_shadow(tag, host, &template) {
+            self.insert_at(placement, AppendNode(template));
+        }
+        let _ = self.run_element_hook(ElementHookStep::AfterPlacement);
+        true
+    }
 
     /// <https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead>
     ///

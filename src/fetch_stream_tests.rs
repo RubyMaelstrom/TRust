@@ -1400,6 +1400,93 @@ fn fetch_body_wake_pulls_all_decoded_bytes_waiting_at_dispatch() {
 }
 
 #[test]
+fn fetch_first_pull_with_unavailable_wake_queue_errors_without_retry() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (finish, allow_eof) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(read_head(&mut socket).await.starts_with("get /body http/1.1"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n")
+            .await
+            .unwrap();
+        allow_eof.await.unwrap();
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        fetch('/body').then(response => {
+            globalThis.reader = response.body.getReader();
+            reader.closed.then(() => log.push('closed'),
+                error => log.push('closed:' + error.name));
+            log.push('head');
+        });
+        "#,
+        "register observer before closing networking queue",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length >= 1");
+    assert_eq!(log(&mut engine), "head");
+    assert_eq!(streams_in_flight(&mut engine), 1);
+    finish.send(()).unwrap();
+
+    loop {
+        let task = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), tasks.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let ended = matches!(&task, TrustJsHostTask::FetchBodyEnd { ok: true, .. });
+        dispatch_host_task(&mut engine, task).unwrap();
+        run_microtask_checkpoint(&mut engine);
+        if ended {
+            break;
+        }
+    }
+    assert_eq!(log(&mut engine), "head");
+    let streams = &mut engine
+        .host_mut::<HostState>()
+        .unwrap()
+        .network
+        .as_mut()
+        .unwrap()
+        .body_streams;
+    assert_eq!(streams.len(), 1);
+    let stream = streams.values_mut().next().unwrap();
+    assert_eq!(stream.buffered_len(), 3);
+    // Enable the normal detailed host diagnostic for this local control
+    // without changing the process environment used by the other tests.
+    stream.pull_trace = Some(Box::new(FetchStreamProgress::new(FetchStreamTrace {
+        id: 90_001,
+        endpoint: 0,
+        detailed: true,
+    })));
+    tasks.close();
+
+    eval(
+        &mut engine,
+        "reader.read().then(() => log.push('read'), error => log.push('read:' + error.name));",
+        "first demand with networking receiver closed",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    let observed = log(&mut engine);
+    let mut events: Vec<_> = observed.split('|').collect();
+    events.sort_unstable();
+    assert_eq!(events, ["closed:TypeError", "head", "read:TypeError"]);
+    assert_eq!(streams_in_flight(&mut engine), 0);
+    assert!(matches!(
+        tasks.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    ));
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
 fn fetch_normal_eof_closes_default_and_byob_readers_without_another_read() {
     // Fetch #concept-http-network-fetch and Streams #readable-stream-close.
     // Hold the chunked terminator separately from the only data chunk so the

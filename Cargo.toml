@@ -327,6 +327,8 @@ tempfile = "3.27.0"
 wat = "1"
 
 [patch.crates-io]
+# Read decoded Zstandard blocks while retaining their backreference window.
+ruzstd = { path = "vendor/ruzstd-0.9.0" }
 # Preserve cluster offsets in shaping contexts spanning more than 64 KiB.
 # Same pinned release, with one private storage correction; see PATCHES.txt.
 parley = { path = "vendor/parley-0.11.1" }
@@ -397,6 +399,10 @@ wasmi_collections = { path = "vendor/wasmi_collections-2.0.0" }
 # own Pv rewrite (whole bands times six); the fork keeps the version above, which
 # clamps to the source height and emits only the bands between skip and drop.
 ratatui-image = { path = "vendor/ratatui-image-11.1.0" }
+
+[build-dependencies]
+# The snapshot only uses the parser and codec from the same engine source.
+trust-js = { path = "../trust-js/crates/trust-js", default-features = false }
 
 [lints.clippy]
 # Assertions may disappear in release builds; runtime mutations must not.

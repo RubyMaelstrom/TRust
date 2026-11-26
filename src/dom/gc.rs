@@ -172,6 +172,7 @@ impl Dom {
             }
             map_remove!(
                 document_content_types,
+                inactive_handler_attributes,
                 document_modes,
                 document_encodings,
                 script_fonts,
@@ -296,6 +297,7 @@ impl Dom {
         }
         shrink!(
             document_content_types,
+            inactive_handler_attributes,
             document_modes,
             document_encodings,
             script_fonts,
@@ -396,6 +398,7 @@ impl Dom {
         }
         map!(
             document_content_types,
+            inactive_handler_attributes,
             document_modes,
             document_encodings,
             script_fonts,

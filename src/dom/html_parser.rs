@@ -1,0 +1,373 @@
+//! Buffered navigation's single DOM tree builder. The HTML tokenizer is
+//! suspended at script end tags and after tokens that admit a resource.
+//! See WHATWG HTML c4aab9ee, #read-html and #parsing-main-incdata.
+
+use super::{Dom, NodeId, ParseOpts, Sink};
+use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer};
+use html5ever::tree_builder::{ElementHookStep, Tracer, TreeBuilder};
+use html5ever::{TokenizerResult, buffer_queue::BufferQueue};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+pub(crate) enum Effect {
+    Base,
+    MetaRefresh(String),
+    Link(NodeId),
+    Image(NodeId),
+    Frame(NodeId),
+    StyleClosed(NodeId),
+    MediaCreated(NodeId),
+    MediaClosed(NodeId),
+    Mutation(Mutation),
+    CustomInserted(NodeId),
+}
+
+pub(crate) struct Mutation {
+    pub target: NodeId,
+    pub ancestors: Vec<NodeId>,
+    pub kind: MutationKind,
+}
+
+pub(crate) enum MutationKind {
+    Child {
+        node: NodeId,
+        added: bool,
+        previous: Option<NodeId>,
+        next: Option<NodeId>,
+    },
+    Data {
+        old: String,
+    },
+    Attribute {
+        local: String,
+        namespace: Option<String>,
+    },
+}
+
+pub(super) const CHILD_LIST: u8 = 1;
+pub(super) const ATTRIBUTES: u8 = 2;
+pub(super) const CHARACTER_DATA: u8 = 4;
+pub(crate) const PARSER_CUSTOM_ELEMENT: u8 = 8;
+
+#[derive(Default)]
+pub(super) struct LiveEffects {
+    /// The parser's Document may share its arena with parent and sibling
+    /// Documents. The container edge of a frame belongs to presentation.
+    pub document: NodeId,
+    pub items: RefCell<Vec<Effect>>,
+    pub observer_kinds: Cell<u8>,
+    /// Consecutive character writes to one Text share HTML's pending-text
+    /// flush. Native text is already concatenated, and no script runs here,
+    /// so one DOM record describes the resulting append at the boundary.
+    pub pending_text: Cell<Option<NodeId>>,
+    /// The constructor's returned identity still needs insertion reactions.
+    pub constructed: Cell<Option<NodeId>>,
+    /// A native element awaiting first placement, where the live parser
+    /// can assign the ordinary child's intended parent's registry.
+    pub created: Cell<Option<NodeId>>,
+    pub stop_after_token: Cell<bool>,
+}
+
+pub(crate) enum Boundary {
+    Effects,
+    Script(NodeId),
+    InputNeeded,
+}
+
+type Tree = TreeBuilder<NodeId, Sink<Rc<RefCell<Dom>>>>;
+
+struct BoundaryTree(Tree);
+
+impl TokenSink for BoundaryTree {
+    type Handle = Boundary;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<Boundary> {
+        let tag = matches!(token, Token::TagToken(_));
+        match self.0.process_token(token, line) {
+            TokenSinkResult::Continue
+                if tag
+                    && self.0.sink.live_effects.as_ref().is_some_and(|effects| {
+                        effects.stop_after_token.get() || !effects.items.borrow().is_empty()
+                    }) =>
+            {
+                // Only the tokenizer's tag emitter accepts an interruption.
+                // It is already in the Data state on Continue. Text/comments
+                // and tag results that switch to a raw-text mode keep their
+                // tokenizer behavior.
+                TokenSinkResult::Script(Boundary::Effects)
+            }
+            TokenSinkResult::Continue => TokenSinkResult::Continue,
+            TokenSinkResult::Script(node) => TokenSinkResult::Script(Boundary::Script(node)),
+            TokenSinkResult::Plaintext => TokenSinkResult::Plaintext,
+            TokenSinkResult::RawData(kind) => TokenSinkResult::RawData(kind),
+            TokenSinkResult::EncodingIndicator(label) => TokenSinkResult::EncodingIndicator(label),
+        }
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.0
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
+
+    fn end(&self) {
+        self.0.end();
+    }
+}
+
+pub(crate) struct HtmlParser(Tokenizer<BoundaryTree>);
+
+impl HtmlParser {
+    pub(crate) fn new(dom: Rc<RefCell<Dom>>) -> Self {
+        let document = dom.borrow().document();
+        Self::for_document(dom, document)
+    }
+
+    /// HTML #document-open-steps associates the parser with the existing
+    /// owner Document, even when the native arena also contains the frame's
+    /// ancestors (local HTML c4aab9ee and DOM e4f4f4f0).
+    pub(crate) fn for_document(dom: Rc<RefCell<Dom>>, document: NodeId) -> Self {
+        debug_assert!(matches!(
+            dom.borrow().node(document).data,
+            super::NodeData::Document
+        ));
+        let options = ParseOpts::default();
+        let sink = Sink {
+            dom,
+            allow_declarative_shadow_roots: true,
+            live_effects: Some(LiveEffects {
+                document,
+                ..LiveEffects::default()
+            }),
+        };
+        let tree = TreeBuilder::new(sink, options.tree_builder);
+        Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer))
+    }
+
+    pub(crate) fn set_observer_kinds(&self, kinds: u8) {
+        let effects = self
+            .0
+            .sink
+            .0
+            .sink
+            .live_effects
+            .as_ref()
+            .expect("live tree builder");
+        effects.observer_kinds.set(kinds);
+    }
+
+    pub(crate) fn step(&self, input: &BufferQueue) -> Boundary {
+        loop {
+            match self.0.feed(input) {
+                TokenizerResult::Script(boundary) => return boundary,
+                TokenizerResult::Done => return Boundary::InputNeeded,
+                // The buffered document's encoding has already been resolved.
+                TokenizerResult::EncodingIndicator(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn step_with_element_creation(
+        &self,
+        input: &BufferQueue,
+        mut hook: impl FnMut(ElementHookStep<'_, NodeId>) -> Option<NodeId>,
+    ) -> Boundary {
+        self.0
+            .sink
+            .0
+            .with_element_creation_hook(&mut hook, || self.step(input))
+    }
+
+    pub(crate) fn stop_after_token(&self) {
+        self.0
+            .sink
+            .0
+            .sink
+            .live_effects
+            .as_ref()
+            .expect("live tree builder")
+            .stop_after_token
+            .set(true);
+    }
+
+    pub(crate) fn set_constructed_node(&self, node: Option<NodeId>) {
+        self.0
+            .sink
+            .0
+            .sink
+            .live_effects
+            .as_ref()
+            .expect("live tree builder")
+            .constructed
+            .set(node);
+    }
+
+    pub(crate) fn take_effects(&self) -> Vec<Effect> {
+        let effects = self
+            .0
+            .sink
+            .0
+            .sink
+            .live_effects
+            .as_ref()
+            .expect("live tree builder");
+        effects.pending_text.set(None);
+        std::mem::take(&mut *effects.items.borrow_mut())
+    }
+
+    pub(crate) fn end(&self) {
+        self.0.end();
+    }
+
+    pub(crate) fn trace_handles(&self, trace: &mut dyn FnMut(NodeId)) {
+        struct Trace<'a>(RefCell<&'a mut dyn FnMut(NodeId)>);
+        impl Tracer for Trace<'_> {
+            type Handle = NodeId;
+            fn trace_handle(&self, id: &NodeId) {
+                (self.0.borrow_mut())(*id);
+            }
+        }
+        self.0.sink.0.trace_handles(&Trace(RefCell::new(trace)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::NodeData;
+    use html5ever::tendril::StrTendril;
+
+    fn empty_frame_document() -> (Rc<RefCell<Dom>>, NodeId, NodeId) {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><main id=outer>Outer content</main><iframe id=frame></iframe>",
+        );
+        let frame = dom.get_by_id("frame").unwrap();
+        dom.install_frame_document(
+            frame,
+            "<!doctype html><p>Prior content</p>",
+            "http://localhost/",
+        )
+        .unwrap();
+        let document = dom.frame_document(frame).unwrap();
+        for child in dom.children(document) {
+            dom.detach(child);
+        }
+        (Rc::new(RefCell::new(dom)), frame, document)
+    }
+
+    fn consume_until_boundary(parser: &HtmlParser, input: &BufferQueue) -> Boundary {
+        loop {
+            let boundary = parser.step(input);
+            if !matches!(boundary, Boundary::Effects) {
+                return boundary;
+            }
+        }
+    }
+
+    #[test]
+    fn child_tokenizer_preserves_document_scope_through_a_split_script_boundary() {
+        // HTML #document-open-steps creates the new parser on the existing
+        // Document. DOM #queue-a-mutation-record ends at that Document.
+        let (arena, frame, document) = empty_frame_document();
+        let (parent_root, parent_marker, template_owner) = {
+            let mut dom = arena.borrow_mut();
+            let parent_document = dom.document();
+            let parent_owner = dom.appropriate_template_contents_owner(parent_document);
+            let template_owner = dom.appropriate_template_contents_owner(document);
+            assert_ne!(parent_owner, template_owner);
+            (
+                dom.document_element().unwrap(),
+                dom.get_by_id("outer").unwrap(),
+                template_owner,
+            )
+        };
+        let parser = HtmlParser::for_document(arena.clone(), document);
+        parser.set_observer_kinds(CHILD_LIST | ATTRIBUTES);
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from(
+            "<!doctype html><!--before--><link rel=stylesheet href=/child.css>\
+             <template><p>inert</p></template><p id=prefix>child source</p><sc",
+        ));
+        assert!(matches!(
+            consume_until_boundary(&parser, &input),
+            Boundary::InputNeeded
+        ));
+        input.push_back(StrTendril::from(
+            "ript>window.loaded = true;</script><p id=tail>next</p><!--after-->",
+        ));
+        let Boundary::Script(script) = consume_until_boundary(&parser, &input) else {
+            panic!("the split child script did not pause the tokenizer");
+        };
+        {
+            let dom = arena.borrow();
+            assert_eq!(dom.owner_document(script), Some(document));
+            assert_eq!(dom.text_content(script), "window.loaded = true;");
+            assert!(
+                !dom.descendants(document)
+                    .any(|id| dom.attr(id, "id") == Some("tail"))
+            );
+            let children = dom.children(document);
+            assert!(matches!(dom.node(children[0]).data, NodeData::Doctype(_)));
+            assert!(matches!(&dom.node(children[1]).data, NodeData::Comment(c) if c == "before"));
+            assert_eq!(dom.tag_name(children[2]), Some("html"));
+            let contents = dom
+                .descendants(document)
+                .find_map(|id| match dom.node(id).data {
+                    NodeData::Element {
+                        template_contents, ..
+                    } => template_contents,
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(dom.owner_document(contents), Some(template_owner));
+        }
+
+        assert!(matches!(
+            consume_until_boundary(&parser, &input),
+            Boundary::InputNeeded
+        ));
+        parser.end();
+        let effects = parser.take_effects();
+        let dom = arena.borrow();
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::Link(node) if dom.owner_document(*node) == Some(document))));
+        let mut mutation_count = 0;
+        for effect in &effects {
+            if let Effect::Mutation(mutation) = effect {
+                mutation_count += 1;
+                // The separate template contents tree can have its own root.
+                assert!(!mutation.ancestors.contains(&frame));
+                assert!(!mutation.ancestors.contains(&dom.document()));
+                if dom.owner_document(mutation.target) == Some(document) {
+                    assert_eq!(mutation.ancestors.last(), Some(&document));
+                }
+            }
+        }
+        assert!(mutation_count >= 6);
+        assert_eq!(dom.frame_document(frame), Some(document));
+        assert_eq!(dom.document_element(), Some(parent_root));
+        assert_eq!(dom.text_content(parent_marker), "Outer content");
+        assert!(
+            dom.descendants(document)
+                .any(|id| dom.attr(id, "id") == Some("tail"))
+        );
+    }
+
+    #[test]
+    fn child_tokenizer_sets_quirks_mode_on_its_own_document() {
+        let (arena, frame, document) = empty_frame_document();
+        let parser = HtmlParser::for_document(arena.clone(), document);
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from("<p>Missing doctype in child</p>"));
+        assert!(matches!(
+            consume_until_boundary(&parser, &input),
+            Boundary::InputNeeded
+        ));
+        parser.end();
+        let dom = arena.borrow();
+        assert!(dom.in_quirks_mode(document));
+        assert!(!dom.in_quirks_mode(dom.document()));
+        assert_eq!(dom.frame_document(frame), Some(document));
+    }
+}

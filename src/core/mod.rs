@@ -803,14 +803,15 @@ pub struct ActionOutcome {
 /// Latest native geometry, including while a document fetch is in flight.
 #[derive(Clone, Copy)]
 pub(crate) struct WindowEnvironment {
-    viewport: CssSize,
-    device_pixel_ratio: f32,
-    screen_position: (i32, i32),
+    pub(crate) viewport: CssSize,
+    pub(crate) viewport_revision: u64,
+    pub(crate) device_pixel_ratio: f32,
+    pub(crate) screen_position: (i32, i32),
     /// Fullscreen API #fullscreen-is-supported: whether this frontend can
     /// present a page fullscreen (`set_fullscreen_available`).
-    fullscreen_supported: bool,
+    pub(crate) fullscreen_supported: bool,
     /// The traversable's presentation, which a new document starts with.
-    traversable: crate::js::TraversableState,
+    pub(crate) traversable: crate::js::TraversableState,
 }
 
 impl WindowEnvironment {
@@ -882,6 +883,7 @@ pub struct BrowserController {
     pending: Option<PendingNavigation>,
     task: Option<JoinHandle<()>>,
     declarative_refresh_task: Option<JoinHandle<()>>,
+    declarative_refresh_canceled: bool,
     live_task: Option<PageEventForwarder>,
     live_page: Option<crate::js::PageHandle>,
     /// Whether the current document's presentation is final: neither fetch nor
@@ -989,6 +991,7 @@ fn event_variant_name(event: &crate::js::PageEvt) -> &'static str {
         crate::js::PageEvt::Static { .. } => "Static",
         crate::js::PageEvt::Navigate(..) => "Navigate",
         crate::js::PageEvt::Replace(..) => "Replace",
+        crate::js::PageEvt::DeclarativeRefresh { .. } => "DeclarativeRefresh",
         crate::js::PageEvt::Reload(_) => "Reload",
         crate::js::PageEvt::HistoryUpdate { .. } => "HistoryUpdate",
         crate::js::PageEvt::ScrollToFragment(_) => "ScrollToFragment",
@@ -1055,6 +1058,7 @@ impl BrowserController {
             pending: None,
             task: None,
             declarative_refresh_task: None,
+            declarative_refresh_canceled: false,
             live_task: None,
             live_page: None,
             render_is_final: false,
@@ -1104,6 +1108,7 @@ impl BrowserController {
             viewport,
             window_environment: tokio::sync::watch::channel(WindowEnvironment {
                 viewport,
+                viewport_revision: 0,
                 device_pixel_ratio: 1.0,
                 screen_position: (0, 0),
                 fullscreen_supported: false,
@@ -1537,7 +1542,7 @@ impl BrowserController {
             {
                 self.render_is_final = false;
                 self.attach_live_page(self.document_generation, live);
-                self.send_live(crate::js::PageCmd::Viewport(layout_viewport(self.viewport)));
+                self.send_native_viewport();
                 self.send_live(crate::js::PageCmd::DevicePixelRatio(
                     self.device_pixel_ratio,
                 ));
@@ -1878,6 +1883,7 @@ impl BrowserController {
     /// just because it happens to be quiet right now. It is false before any
     /// navigation, and true after a failed one, because no render can arrive
     /// from a document that never committed.
+    /// A pending declarative refresh can still navigate after the actor retires.
     ///
     /// The hover and scroll clauses deserve a warning: a page that merely styles
     /// `a:hover` in a way that can change its render keeps the actor resident
@@ -1897,7 +1903,7 @@ impl BrowserController {
     }
 
     pub fn page_render_is_final(&self) -> bool {
-        self.render_is_final
+        self.render_is_final && self.declarative_refresh_task.is_none()
     }
 
     /// Whether the actor has presented the document and is still processing
@@ -2468,9 +2474,11 @@ impl BrowserController {
                     false
                 } else {
                     self.viewport = size;
-                    self.window_environment
-                        .send_modify(|env| env.viewport = size);
-                    self.send_live(crate::js::PageCmd::Viewport(layout_viewport(size)));
+                    self.window_environment.send_modify(|env| {
+                        env.viewport = size;
+                        env.viewport_revision = env.viewport_revision.wrapping_add(1);
+                    });
+                    self.send_native_viewport();
                     true
                 }
             }
@@ -2861,7 +2869,10 @@ impl BrowserController {
                     }
                 }
                 CoreEvent::DeclarativeRefresh { generation, url } => {
-                    if generation == self.document_generation {
+                    if generation == self.document_generation
+                        && !self.declarative_refresh_canceled
+                        && self.pending.is_none()
+                    {
                         self.declarative_refresh_task = None;
                         if self.page_beforeunload && self.live_page.is_some() {
                             self.begin_unload_check(AfterUnloadCheck::Refresh(url));
@@ -3197,6 +3208,13 @@ impl BrowserController {
             .filter(|page| page.link().shared())
             .map(|page| page.link().clone())
             .or_else(|| self.group_link.clone());
+        let stream_new_document = self.current.is_none()
+            && intent == NavigationIntent::New
+            // Admit the first network Document on a new traversable. The
+            // response still decides MIME, encoding, and complete-body eligibility.
+            && std::env::var_os("TRUST_DIAG_STREAMED_HTML_PARSER")
+                .as_deref()
+                .is_none_or(|value| value == "1");
         let replaces_client_id = self.current_service_client_id();
         self.task = Some(self.runtime.spawn(async move {
             if let Link::Gemini(url) = &target {
@@ -3228,6 +3246,7 @@ impl BrowserController {
                                     screen_position,
                                     fullscreen_supported,
                                     traversable,
+                                    ..
                                 } = *window_environment.borrow();
                                 let size = (
                                     viewport.width.round().clamp(1.0, u16::MAX as f32) as u16,
@@ -3364,6 +3383,7 @@ impl BrowserController {
                 intent,
                 group,
                 &replaces_client_id,
+                stream_new_document,
             )
             .await;
             let event = interactive_fetch_event(generation, result);
@@ -4016,6 +4036,7 @@ impl BrowserController {
                 self.status = page.status.clone();
                 let old = self.current.replace(page);
                 self.document_generation = generation;
+                self.declarative_refresh_canceled = false;
                 self.sync_traversable();
                 match pending.intent {
                     NavigationIntent::New => {
@@ -4056,7 +4077,7 @@ impl BrowserController {
                 self.group_link = None;
                 if let Some(live) = live {
                     self.attach_live_page(generation, live);
-                    self.send_live(crate::js::PageCmd::Viewport(layout_viewport(self.viewport)));
+                    self.send_native_viewport();
                     self.send_live(crate::js::PageCmd::DevicePixelRatio(
                         self.device_pixel_ratio,
                     ));
@@ -4155,26 +4176,45 @@ impl BrowserController {
     }
 
     fn abort_declarative_refresh(&mut self) {
+        self.declarative_refresh_canceled = true;
         if let Some(task) = self.declarative_refresh_task.take() {
             task.abort();
         }
     }
 
-    /// HTML Living Standard, declarative refresh: after the document commits,
-    /// wait for the parsed directive and navigate its navigable with history
-    /// replacement. The generation rejects a retired document's timer.
+    /// Legacy buffered Documents pass the parsed directive at commit.
     fn schedule_declarative_refresh(&mut self, generation: u64, refresh: http::DeclarativeRefresh) {
-        self.abort_declarative_refresh();
+        if let Some(due) = std::time::Instant::now().checked_add(refresh.delay) {
+            self.schedule_declarative_refresh_at(generation, due, refresh.url);
+        }
+    }
+
+    /// HTML #shared-declarative-refresh-steps. The live parser determines a
+    /// due time after complete load. The generation rejects a retired timer.
+    fn schedule_declarative_refresh_at(
+        &mut self,
+        generation: u64,
+        due: std::time::Instant,
+        url: url::Url,
+    ) {
+        if let Some(task) = self.declarative_refresh_task.take() {
+            task.abort();
+        }
         let tx = self.tx.clone();
         self.declarative_refresh_task = Some(self.runtime.spawn(async move {
-            tokio::time::sleep(refresh.delay).await;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
             let _ = tx
-                .send(CoreEvent::DeclarativeRefresh {
-                    generation,
-                    url: refresh.url,
-                })
+                .send(CoreEvent::DeclarativeRefresh { generation, url })
                 .await;
         }));
+    }
+
+    fn send_native_viewport(&mut self) {
+        let environment = *self.window_environment.borrow();
+        self.send_live(crate::js::PageCmd::NativeViewport {
+            viewport: layout_viewport(environment.viewport),
+            revision: environment.viewport_revision,
+        });
     }
 
     /// Enqueue in actor-lane order without blocking the native thread. The
@@ -4198,6 +4238,13 @@ impl BrowserController {
         use crate::js::PageCmd;
         let command = match (self.pending_live_commands.back_mut(), command) {
             (Some(PageCmd::Viewport(previous)), PageCmd::Viewport(next)) => {
+                *previous = next;
+                return true;
+            }
+            (
+                Some(previous @ PageCmd::NativeViewport { .. }),
+                next @ PageCmd::NativeViewport { .. },
+            ) => {
                 *previous = next;
                 return true;
             }
@@ -4454,6 +4501,7 @@ impl BrowserController {
     }
 
     fn attach_live_page(&mut self, generation: u64, mut live: http::LivePage) {
+        let navigation_commit = live.navigation_commit.take();
         self.live_page = Some(live.handle);
         self.live_traversable = Some(live.traversable);
         self.session_history_unsent = true;
@@ -4497,6 +4545,9 @@ impl BrowserController {
             }
         });
         self.live_task = Some(PageEventForwarder { task, detach });
+        if let Some(committed) = navigation_commit {
+            let _ = committed.send(());
+        }
     }
 
     pub fn dict_filter(&mut self, filter: &str) -> bool {
@@ -4681,7 +4732,9 @@ impl BrowserController {
                 self.end_live_page(PageEnd::Retire);
                 self.page_key_defaults = key_defaults;
                 self.page_selection = selection;
-                self.render_is_final = true;
+                // The retired actor's final frame belongs to the current Document.
+                // A replacement navigation already in progress still has to settle.
+                self.render_is_final = self.pending.is_none();
                 self.status = if outcome.errors.is_empty() {
                     String::from("Page updated · JS")
                 } else {
@@ -4727,6 +4780,13 @@ impl BrowserController {
             }
             PageEvt::Replace(address, initiator) => {
                 self.begin_page_address(&address, NavigationIntent::Replace, initiator)
+            }
+            PageEvt::DeclarativeRefresh { due, url } => {
+                if self.declarative_refresh_canceled || self.pending.is_some() {
+                    return false;
+                }
+                self.schedule_declarative_refresh_at(self.document_generation, due, url);
+                true
             }
             PageEvt::HistoryTraverse { delta } => {
                 // An absent target is a silent no-op for the History API.
@@ -5063,7 +5123,9 @@ impl BrowserController {
     /// HTML #shared-declarative-refresh-steps: navigate to the refresh URL,
     /// replacing the current entry.
     fn follow_refresh(&mut self, url: url::Url) {
-        self.begin_page_fetch(Link::Http(url), false, NavigationIntent::Replace, None);
+        if !self.declarative_refresh_canceled && self.pending.is_none() {
+            self.begin_page_fetch(Link::Http(url), false, NavigationIntent::Replace, None);
+        }
     }
 
     /// HTML #the-rules-for-choosing-a-navigable: the page asked for a new
@@ -5144,6 +5206,7 @@ impl BrowserController {
                         js: Some(outcome),
                         blobs: Some(link.blobs()),
                         live: Some(http::LivePage {
+                            navigation_commit: None,
                             handle,
                             events,
                             traversable,
@@ -5386,6 +5449,7 @@ impl BrowserController {
                 NavigationIntent::New,
                 group,
                 &replaces_client_id,
+                false,
             )
             .await;
             let event = interactive_fetch_event(generation, result);
@@ -5485,6 +5549,7 @@ async fn fetch_protocol_interactive(
     intent: NavigationIntent,
     group: Option<crate::js::TraversableLink>,
     replaces_client_id: &str,
+    stream_new_document: bool,
 ) -> Result<InteractiveFetch, String> {
     if let Link::Gopher(url) = target
         && (url.is_image() || url.is_html() || url.is_binary_file())
@@ -5517,6 +5582,7 @@ async fn fetch_protocol_interactive(
             screen_position,
             fullscreen_supported,
             traversable,
+            ..
         } = *window_environment.borrow();
         let size = (
             viewport.width.round().clamp(1.0, u16::MAX as f32) as u16,
@@ -5540,15 +5606,15 @@ async fn fetch_protocol_interactive(
         ))));
     }
     if let Link::Http(url) = target {
-        let mut response = if url.scheme() == "blob" {
+        let (mut response, body) = if url.scheme() == "blob" {
             // Fetch #scheme-fetch: the GET method restriction applies to a
             // blob: form submission too.
             if post_body.is_some() {
                 return Err(String::from("blob URLs accept only GET navigations"));
             }
-            http::blob_navigation_response(url, initiator)?
+            (http::blob_navigation_response(url, initiator)?, None)
         } else {
-            http::fetch_navigation_with_type(
+            http::fetch_navigation_response(
                 url,
                 post_body,
                 initiator,
@@ -5556,11 +5622,49 @@ async fn fetch_protocol_interactive(
                 fallback_http,
                 intent.timing_type(),
                 replaces_client_id,
+                stream_new_document && group.is_none() && matches!(url.scheme(), "http" | "https"),
             )
             .await?
         };
         if let Some(timing) = response.timing.as_mut() {
             timing.navigation_type = intent.timing_type();
+        }
+        if let Some(body) = body {
+            // MIME Sniffing #determining-the-computed-mime-type preserves an
+            // explicitly supplied HTML type. Leave other admission/encoding
+            // cases on their whole-body path without replaying the request.
+            let content_type = response.content_type.split(';').next().unwrap_or("").trim();
+            if content_type.eq_ignore_ascii_case("text/html")
+                && !crate::download::response_is_attachment(&response)
+                && !matches!(response.status, 204 | 205)
+                && response
+                    .service_client
+                    .as_ref()
+                    .is_none_or(|client| client.client().controller().is_none())
+                && let Some(transport) =
+                    crate::document_encoding::transport_encoding(&response.content_type)
+            {
+                let body = http::navigation_stream::BodyPrefix::read(body).await?;
+                let current_window = *window_environment.borrow();
+                let response = if let Some(plan) = body.complete().and_then(|bytes| {
+                    http::CompleteNavigationPlan::prepare(&response, bytes, current_window)
+                }) {
+                    body.install_complete(&mut response);
+                    plan.present(response, storage, window_environment).await
+                } else {
+                    http::navigation_stream::start_page(
+                        response,
+                        body,
+                        transport,
+                        storage,
+                        window_environment,
+                    )
+                };
+                return Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
+                    response,
+                ))));
+            }
+            http::navigation_stream::buffer(&mut response, body).await?;
         }
         // HTML #navigation-as-a-download precedes the no-Document status
         // gate; a 204/205 attachment can still offer its empty response.
@@ -5609,6 +5713,7 @@ async fn fetch_protocol_interactive(
             screen_position,
             fullscreen_supported,
             traversable,
+            ..
         } = *window_environment.borrow();
         let css_viewport = (
             viewport.width.round().clamp(1.0, f32::from(u16::MAX)) as u16,
@@ -6010,6 +6115,7 @@ mod tests {
         .unwrap();
         let (environment, receiver) = tokio::sync::watch::channel(WindowEnvironment {
             viewport: CssSize::new(960., 640.),
+            viewport_revision: 0,
             device_pixel_ratio: 1.,
             screen_position: (0, 0),
             fullscreen_supported: false,
@@ -6024,6 +6130,7 @@ mod tests {
             }
             environment.send_replace(WindowEnvironment {
                 viewport: CssSize::new(1440., 900.),
+                viewport_revision: 1,
                 device_pixel_ratio: 2.,
                 screen_position: (25, 30),
                 fullscreen_supported: false,
@@ -6042,6 +6149,7 @@ mod tests {
             NavigationIntent::New,
             None,
             "",
+            false,
         )
         .await
         .unwrap();
@@ -6091,6 +6199,7 @@ mod tests {
             });
             let (_environment, receiver) = tokio::sync::watch::channel(WindowEnvironment {
                 viewport: CssSize::new(800., 600.),
+                viewport_revision: 0,
                 device_pixel_ratio: 1.,
                 screen_position: (0, 0),
                 fullscreen_supported: false,
@@ -6106,6 +6215,7 @@ mod tests {
                 NavigationIntent::New,
                 None,
                 "",
+                false,
             )
             .await
             .unwrap();
@@ -6947,6 +7057,7 @@ mod tests {
         browser.attach_live_page(
             generation,
             http::LivePage {
+                navigation_commit: None,
                 handle: PageHandle::from_test_sender(commands),
                 events,
                 traversable: browser.traversable_state(),
@@ -7153,6 +7264,35 @@ mod tests {
         assert_eq!(pending.intent, NavigationIntent::Replace);
         assert!(browser.back.is_empty(), "the source is not added twice");
         browser.task.take().unwrap().abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopped_document_ignores_queued_refresh_readiness_and_deadline() {
+        let mut browser = BrowserController::new(
+            tokio::runtime::Handle::current(),
+            || {},
+            CssSize::new(640.0, 480.0),
+        );
+        browser.document_generation = 1;
+        let destination = url::Url::parse("http://127.0.0.1:9/unexpected").unwrap();
+        let ready = || crate::js::PageEvt::DeclarativeRefresh {
+            due: std::time::Instant::now(),
+            url: destination.clone(),
+        };
+        assert!(browser.handle_page_event(ready()));
+        browser.stop_loading();
+        assert!(!browser.handle_page_event(ready()));
+        browser
+            .tx
+            .send(CoreEvent::DeclarativeRefresh {
+                generation: 1,
+                url: destination.clone(),
+            })
+            .await
+            .unwrap();
+        browser.process_async_events();
+        assert!(browser.pending.is_none());
+        assert!(browser.declarative_refresh_task.is_none());
     }
 
     fn desktop_page(
@@ -8684,7 +8824,8 @@ mod tests {
         .expect("command queue failed to wake on actor capacity");
 
         assert!(
-            matches!(received[0], PageCmd::Viewport(v) if v.width == 1024.0 && v.height == 768.0)
+            matches!(received[0], PageCmd::NativeViewport { viewport, revision: 2 }
+                if viewport.width == 1024.0 && viewport.height == 768.0)
         );
         assert!(matches!(
             received[1],
@@ -8694,7 +8835,8 @@ mod tests {
             }
         ));
         assert!(
-            matches!(received[2], PageCmd::Viewport(v) if v.width == 1111.0 && v.height == 777.0)
+            matches!(received[2], PageCmd::NativeViewport { viewport, revision: 3 }
+                if viewport.width == 1111.0 && viewport.height == 777.0)
         );
         assert!(matches!(received[3], PageCmd::SystemVisibility(true)));
         assert!(matches!(received[4], PageCmd::SystemVisibility(false)));
@@ -8827,6 +8969,7 @@ mod tests {
         browser.attach_live_page(
             browser.document_generation,
             http::LivePage {
+                navigation_commit: None,
                 handle: crate::js::PageHandle::from_test_sender(commands),
                 events,
                 traversable: browser.traversable_state(),
@@ -10226,6 +10369,7 @@ mod whois_tests {
             None,
             tokio::sync::watch::channel(WindowEnvironment {
                 viewport: CssSize::new(800.0, 600.0),
+                viewport_revision: 0,
                 device_pixel_ratio: 1.0,
                 screen_position: (0, 0),
                 fullscreen_supported: false,
@@ -10237,6 +10381,7 @@ mod whois_tests {
             NavigationIntent::New,
             None,
             "",
+            false,
         )
         .await
         .unwrap();

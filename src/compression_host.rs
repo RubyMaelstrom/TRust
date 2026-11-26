@@ -558,7 +558,9 @@ impl BrotliDecoder {
     }
 
     fn write(&mut self, input: &[u8], finish: bool) -> Output {
-        use brotli_decompressor::BrotliResult;
+        use brotli_decompressor::{
+            BrotliDecoderHasMoreOutput, BrotliDecoderTakeOutput, BrotliResult,
+        };
         let mut out = Vec::new();
         if self.ended {
             return if input.is_empty() {
@@ -594,7 +596,24 @@ impl BrotliDecoder {
                     break;
                 }
                 BrotliResult::NeedsMoreOutput => continue,
-                BrotliResult::NeedsMoreInput => break,
+                BrotliResult::NeedsMoreInput => {
+                    // The decoder can report exhausted input even when our
+                    // output slice filled while draining its ring. Release
+                    // the decoded prefix before waiting on the next write.
+                    while BrotliDecoderHasMoreOutput(&self.state) {
+                        // Zero requests the complete contiguous span. With
+                        // 5.0.3, a shorter request can advance the cursor
+                        // without returning the slice. RFC 7932 §9.1 bounds
+                        // this strict decoder's ring to 16 MiB.
+                        let mut size = 0;
+                        let pending = BrotliDecoderTakeOutput(&mut self.state, &mut size);
+                        if size == 0 || pending.len() != size {
+                            return Output::failed(Vec::new());
+                        }
+                        out.extend_from_slice(pending);
+                    }
+                    break;
+                }
                 BrotliResult::ResultFailure => return Output::failed(Vec::new()),
             }
         }
@@ -652,6 +671,72 @@ mod tests {
                 Vec::<u8>::new(),
                 "{format} empty"
             );
+        }
+    }
+
+    #[test]
+    fn brotli_drains_flushed_prefixes_and_keeps_the_history_window() {
+        // The same pseudo-random block across flushes encourages backward
+        // references into already published output. The smaller Brotli
+        // window wraps, while the larger one can hold more than 64 KiB of
+        // decoded bytes after exhausting the encoded input.
+        let mut random = 0x5e66_c317_u32;
+        let block: Vec<_> = (0..24_000)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let data = block.repeat(14);
+        let boundaries = [168_000, 264_000, data.len()];
+        for window in [16, 22] {
+            let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, 5, window);
+            writer.write_all(&data[..boundaries[0]]).unwrap();
+            writer.flush().unwrap();
+            let first = std::mem::take(writer.get_mut());
+            writer
+                .write_all(&data[boundaries[0]..boundaries[1]])
+                .unwrap();
+            writer.flush().unwrap();
+            let second = std::mem::take(writer.get_mut());
+            // The second phase fits because the original block is still in
+            // the window. An independent stream needs to encode it again.
+            assert!(second.len() < block.len() / 2);
+            writer.write_all(&data[boundaries[1]..]).unwrap();
+            let final_part = writer.into_inner();
+
+            for piece in [4096, 16_384, usize::MAX] {
+                let mut decoder = BrotliDecoder::new();
+                let mut decoded = Vec::new();
+                for (index, encoded) in [&first, &second, &final_part].into_iter().enumerate() {
+                    for chunk in encoded.chunks(piece) {
+                        let result = decoder.write(chunk, false);
+                        assert!(!result.failed);
+                        decoded.extend(result.bytes);
+                    }
+                    assert_eq!(
+                        decoded.len(),
+                        boundaries[index],
+                        "window {window}, piece {piece}"
+                    );
+                    assert_eq!(decoded, data[..boundaries[index]]);
+                    assert_eq!(decoder.ended, index == 2);
+                    let idle = decoder.write(&[], false);
+                    assert!(!idle.failed && idle.bytes.is_empty());
+                }
+                let eof = decoder.write(&[], true);
+                assert!(!eof.failed && eof.bytes.is_empty());
+                assert!(decoder.write(b"x", false).failed);
+            }
+
+            let mut incomplete = BrotliDecoder::new();
+            let prefix = incomplete.write(&first, false);
+            assert!(!prefix.failed);
+            assert_eq!(prefix.bytes, data[..boundaries[0]]);
+            let eof = incomplete.write(&[], true);
+            assert!(eof.failed && eof.bytes.is_empty());
         }
     }
 

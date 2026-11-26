@@ -730,6 +730,10 @@ displayable content.
 To measure progress within a particular response, set `TRUST_TRACE_FETCH_STREAMS`
 to its 16-digit endpoint fingerprint. Matching transfers also record decoded
 bytes arriving (`chunk_progress`) and leaving the network buffer (`pull_progress`).
+`first_pull_demand` measures the first host pull registration and the decoded
+bytes buffered at that instant. The numeric `wake_requested` and
+`wake_enqueued` fields report that registration's immediate networking wake.
+A value of 1 followed by 0 records an unavailable queue.
 Compare cumulative byte counts across the two boundaries because a pull may take
 several chunks at once. Each boundary logs its first 32 nonempty pieces and then
 counts that are powers of two. `body_end_task` records when the receiving actor

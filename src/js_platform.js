@@ -2017,6 +2017,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // unload handlers.
     let pageShowing = !!cfg.resumedDocument;
     let unloadCounter = 0;
+    let documentStreamGeneration = 0;
     trust.unloading = function () { return unloadCounter > 0; };
     // The event loop's termination nesting level, which the top-level
     // Realm keeps for every Realm of the page.
@@ -2857,6 +2858,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         windowSettingsFrames.delete(state.hostSettingsContext);
         __dom_release_job_context(state.hostSettingsContext);
     }
+    trust.frameDocumentBecameNonInitial = function (frameId) {
+        const frame = wrap(frameId);
+        if (frame) framesWithNonInitialDocuments.add(frame);
+    };
     function resetFrameWindowState(frame) {
         if (!framesWithNonInitialDocuments.has(frame)) {
             framesWithNonInitialDocuments.add(frame);
@@ -3064,7 +3069,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (o.capture) { captureCount++; l.capN++; l.lifetime.captures++; }
         // DOM #add-an-event-listener step 6: the signal's abort steps
         // remove this listener.
-        if (o.signal) abortAPI.add(o.signal, function () { removeL(target, t, fn, { capture: o.capture }); });
+        if (o.signal) abortAPI.add(o.signal, function () {
+            if (!entry.removed) removeL(target, t, fn, { capture: o.capture });
+        });
     }
     function removeL(target, type, fn, options) {
         const capture = (options && options.flattened ? options : lsOpts(options)).capture;
@@ -4548,7 +4555,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const document = !frame || frame === realmRootFrame ? g.document : frameDocument(frame);
             const body = document && document.body;
             if (!body || !reflectsWindowHandlers(body)) return null;
-            const body_ = __dom_get_attr(nodeIds.get(body), "on" + name);
+            const body_ = __dom_handler_attribute(nodeIds.get(body), "on" + name, false);
             return body_ === null ? null : {body: body_, element: null};
         }
         const id = elementIdentity(target);
@@ -4556,7 +4563,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (WINDOW_REFLECTING_BODY_HANDLERS.has(name) && reflectsWindowHandlers(target)) return null;
         const namespace = internalsFor(target).trustNS === undefined ? target.namespaceURI : internalsFor(target).trustNS;
         if (namespace !== HTML_NS && namespace !== SVG_NS && namespace !== MATHML_NS) return null;
-        const body = __dom_get_attr(id, "on" + name);
+        const body = __dom_handler_attribute(id, "on" + name, false);
         return body === null ? null : {body, element: target};
     }
     function eventHandlerRecord(target, name, implicitSource) {
@@ -4582,6 +4589,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (record.listener) removeL(target, name, record.listener, false);
         record.listener = null;
         record.implicit = false;
+    }
+    // HTML #erase-all-event-listeners-and-handlers, DOM #remove-all-event-listeners.
+    function eraseEventListenersAndHandlers(target) {
+        const key = eventHandlerKey(target), handlers = eventHandlerMaps.get(key);
+        if (handlers) {
+            for (const [name, record] of handlers) deactivateEventHandler(target, name, record);
+            eventHandlerMaps.delete(key);
+        }
+        const listeners = getListenerMap(listenerRegistryTarget(target));
+        if (listeners) {
+            for (const [type, list] of listeners) {
+                while (list.length) {
+                    const listener = list[list.length - 1];
+                    removeL(target, type, listener.fn, listener.capture);
+                }
+            }
+        }
     }
     // HTML #activate-an-event-handler.
     function activateEventHandler(target, name, record) {
@@ -4622,11 +4646,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (WINDOW_REFLECTING_BODY_HANDLERS.has(name) && !EVENT_HANDLER_CONTENT_TYPES.has(name) &&
             !reflectsWindowHandlers(element)) return;
         const target = eventHandlerTarget(element, name);
+        const wasInactive = __dom_handler_attribute(nodeIds.get(element), localName, true);
         if (target === null) return;
         // The state before this change: an attribute that existed before any
         // record did activate the handler when its element was created.
         const record = eventHandlerRecord(target, name,
-            target === element && oldValue !== null ? {body: oldValue, element} : undefined);
+            wasInactive ? null
+                : target === element && oldValue !== null ? {body: oldValue, element} : undefined);
         if (value === null) { deactivateEventHandler(target, name, record); return; }
         record.value = {raw: {body: value, element: target === element ? element : null}};
         activateEventHandler(target, name, record);
@@ -5256,9 +5282,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
     }
-    function queueFrameElementLoad(frame, generation) {
+    function fireIframeElementLoad(frame, document) {
+        const flags = internalsFor(document);
+        if (flags.muteIframeLoad) return;
+        // HTML #iframe-load-event-steps: opening this same Document while the
+        // container's load dispatch is in progress mutes its later loads.
+        flags.iframeLoadInProgress = true;
+        try { dispatch(frame, createTrustedEvent(Event, "load"), false); }
+        finally { flags.iframeLoadInProgress = false; }
+    }
+    function queueFrameElementLoad(frame, generation, document, streamGeneration) {
         __queue_dom_task(function () {
-            if (internalsFor(frame).trustLoadGeneration !== generation) {
+            const state = internalsOf(frame);
+            if (state.trustLoadGeneration !== generation || !frame.isConnected) {
+                retireFrameNavigation(frame, generation);
+                return;
+            }
+            if (state.contentDoc !== document ||
+                internalsOf(document).writerGeneration !== streamGeneration) return;
+            if (internalsOf(document).muteIframeLoad) {
                 retireFrameNavigation(frame, generation);
                 return;
             }
@@ -5272,19 +5314,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     startTime:pendingTiming.start, responseEnd:navigationFloorTime(__clockNow()*10)/10,
                     renderBlockingStatus:'non-blocking'});
             }
-            try { dispatch(frame, createTrustedEvent(Event, "load"), false); } catch (e) {}
+            try { fireIframeElementLoad(frame, document); } catch (e) {}
             // Navigation remains load-delaying until the iframe element's
             // load-event steps have run. This is the completion point used by
             // the parent Document's own load-event delay list.
             retireFrameNavigation(frame, generation);
         }, realmRootFrame || frameOwnerForNode(frame) || 0);
     }
-    trust.queueFrameElementLoad = function (frameId, generation) {
+    trust.queueFrameElementLoad = function (frameId, generation, document, streamGeneration) {
         const frame = wrap(Number(frameId));
         if (!frame) return false;
-        queueFrameElementLoad(frame, Number(generation));
+        queueFrameElementLoad(frame, generation, document, streamGeneration);
         return true;
     };
+    function queueFrameContainerLoad(frame, generation, document, streamGeneration) {
+        // The iframe Element is an EventTarget of the containing Document.
+        const ownerTrust = realmRootFrame && cfg.parentWindow && trustOf(cfg.parentWindow);
+        if (ownerTrust && ownerTrust !== trust)
+            ownerTrust.queueFrameElementLoad(nodeIds.get(frame), generation, document, streamGeneration);
+        else queueFrameElementLoad(frame, generation, document, streamGeneration);
+    }
     function fireFrameLoad(frame, generation) {
         // HTML's document lifecycle first queues the child Window's `load` as
         // a global DOM-manipulation task. The navigable-container algorithm
@@ -5296,14 +5345,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.lastFrameLoadState = nodeIds.get(frame) + "/onload=" + typeof frame.onload +
                 "/listeners=" + frameLoadListeners.length + "/generation=" + generation;
         }
+        const document = frameDocument(frame);
+        const streamGeneration = internalsOf(document).writerGeneration;
+        function stillCurrent() {
+            const state = internalsOf(frame);
+            return state.contentDoc === document &&
+                state.trustLoadGeneration === generation &&
+                internalsOf(document).writerGeneration === streamGeneration;
+        }
         __queue_dom_task(function () {
-            // A queued completion belongs to the Document that initiated it.
-            // If `src`/`srcdoc` navigated the element again in the meantime,
-            // that old Document must not fire the new Document's load event.
-            if (internalsFor(frame).trustLoadGeneration !== generation) return;
-            const document = frameDocument(frame);
+            if (!stillCurrent()) return;
             if (linkedStylesheetsPending(document)) {
-                whenLinkedStylesheetsSettle(document, () => fireFrameLoad(frame, generation));
+                whenLinkedStylesheetsSettle(document, () => {
+                    if (stillCurrent()) fireFrameLoad(frame, generation);
+                });
                 return;
             }
             if (frame === realmRootFrame) trust.setDocumentReadiness('complete');
@@ -5311,21 +5366,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 internalsFor(frame).trustReadyState = "complete";
                 internalsFor(frameDocument(frame)).documentReadiness = "complete";
             }
+            if (!stillCurrent()) return;
             try { runInFrame(frame, function () { trust.fire(g, "load", false); }); } catch (e) {}
+            if (!stillCurrent()) return;
             // HTML #the-end: this Realm's Document is showing. (A scoped
             // frame sharing this Realm has no page lifecycle of its own.)
             if (frame === realmRootFrame) {
                 try { showPage(); } catch (e) {}
             }
-            // The iframe element is an EventTarget in its node document's
-            // Realm. Queue its load-event steps only after the child Window
-            // load task has run, so the intervening event-loop checkpoint is
-            // observable. Logical single-Realm frames use the local queue;
-            // real child Realms route the element task to their owner Realm.
-            const ownerTrust = realmRootFrame && cfg.parentWindow && trustOf(cfg.parentWindow);
-            if (ownerTrust && ownerTrust !== trust)
-                ownerTrust.queueFrameElementLoad(nodeIds.get(frame), generation);
-            else queueFrameElementLoad(frame, generation);
+            queueFrameContainerLoad(frame, generation, document, streamGeneration);
         }, realmRootFrame || frame);
     }
     // Install markup as the frame's content navigable, then process any frames
@@ -5447,7 +5496,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // load-event steps against the already-complete initial Document.
         if (fireElementLoad && !internalsFor(frame).trustInitialLoadFired) {
             internalsFor(frame).trustInitialLoadFired = true;
-            try { dispatch(frame, createTrustedEvent(Event, "load"), false); } catch (e) {}
+            try { fireIframeElementLoad(frame, frameDocument(frame)); } catch (e) {}
         }
         return childWindow;
     }
@@ -5603,13 +5652,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // events. Fetch the independent resources together; their load/error
         // events form this compact nested-document implementation's completion
         // boundary.
+        const document = frameDocument(frame);
+        const streamGeneration = internalsOf(document).writerGeneration;
+        const stillCurrent = () => generation === internalsOf(frame).trustLoadGeneration &&
+            internalsOf(frame).contentDoc === document &&
+            internalsOf(document).writerGeneration === streamGeneration;
         let allScriptsDone = false;
         let stylesDone = false;
         let domContentLoaded = false;
         let imagesDone = false;
         function maybeFinishLoad() {
-            if (generation !== internalsFor(frame).trustLoadGeneration ||
-                !domContentLoaded || !allScriptsDone || !stylesDone || !imagesDone) return;
+            if (!stillCurrent() || !domContentLoaded || !allScriptsDone || !stylesDone || !imagesDone) return;
             fireFrameLoad(frame, generation);
         }
         loadFrameStyles(frame, function () {
@@ -5617,7 +5670,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             maybeFinishLoad();
         }, true);
         runFrameScripts(frame, function () {
-            if (generation !== internalsFor(frame).trustLoadGeneration) return;
+            if (!stillCurrent()) return;
             startParserImages(Infinity);
             try {
                 runInFrame(frame, function () {
@@ -5945,21 +5998,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #the-end: the native page actor runs each of these steps as one
     // task through the private control object (never an author script).
     trust.parserFinished = function () {
-        if (cfg.resumedDocument) return;
+        if (cfg.resumedDocument && !documentStreamGeneration) return;
         trust.setDocumentReadiness("interactive");
     };
     trust.fireDOMContentLoaded = function () {
         trust.queueInitialFrameNavigations();
-        if (cfg.resumedDocument) return;
+        if (cfg.resumedDocument && !documentStreamGeneration) return;
         trust.fire(g.document, "DOMContentLoaded", true);
     };
     trust.completeDocumentLoad = function () {
         // An aborted parser never reaches HTML #the-end, whose steps fire load.
         if (trust.activeParserWasAborted) return;
-        if (cfg.resumedDocument) return;
+        if (cfg.resumedDocument && !documentStreamGeneration) return;
+        const generation = documentStreamGeneration;
         trust.setDocumentReadiness("complete");
+        if (generation !== documentStreamGeneration) return;
         trust.fire(g.window, "load", false);
-        showPage();
+        if (generation !== documentStreamGeneration) return;
+        // Opening a writer keeps this Document and its page showing state.
+        if (!pageShowing) showPage();
+        return true;
+    };
+    trust.writerMayCompleteLoad = function () {
+        return !!realmRootFrame && !trust.loadEventDelayed() && !linkedStylesheetsPending(g.document);
+    };
+    trust.completeWriterFrameLoad = function () {
+        const document = g.document;
+        const streamGeneration = internalsOf(document).writerGeneration;
+        const generation = internalsOf(realmRootFrame).trustLoadGeneration;
+        if (trust.completeDocumentLoad() && g.document === document &&
+            internalsOf(document).writerGeneration === streamGeneration) {
+            queueFrameContainerLoad(realmRootFrame, generation, document, streamGeneration);
+        }
     };
     // Lazy realization when a script reads a frame's contentDocument before the
     // load sweep (or for a frame inserted after load). The de-dup guards keep a
@@ -6076,7 +6146,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } else if (name === "textarea") {
             __dom_input(id, "raw-set", null);
         } else if (name === "input") {
-            const type = String(control.type).toLowerCase();
+            const type = __dom_input(id, "type", null);
             if (type === "checkbox" || type === "radio") __dom_input(id, "checked-reset", null);
             if (!["button", "submit", "reset", "image", "file"].includes(type)) __dom_input(id, "reset", null);
             // HTML #the-input-element reset algorithm: empty the list of
@@ -6632,6 +6702,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         __context_menu_result(!event.defaultPrevented);
     }
     // Parser and live DOM insertion share HTML's already-started flag.
+    trust.parserBaseChanged = function () {
+        baseHrefCache = null;
+        return baseHref();
+    };
+    const parserDocumentURL = documentURLs.get.bind(documentURLs);
+    trust.parserRefreshDocumentURL = function () {
+        return parserDocumentURL(g.document) || locState.href;
+    };
+    trust.parserLoadLink = function (id) {
+        maybeLoadStylesheet(wrap(id));
+    };
+    trust.parserFrameInserted = function (id) {
+        const frame = wrap(id);
+        if (frame) maybeProcessInsertedFrames(frame, frame.parentNode);
+    };
     trust.prepareParserScript = function (id) {
         const node = wrap(id);
         if (!node || !node.isConnected || SCRIPTS_STARTED.has(node)) return false;
@@ -10158,11 +10243,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function fontCSS(face) {
         const state = fontFaceState(face);
-        return "font-family:" + state.descriptors.family + ";src:" + (state.source || "url(data:font/ttf,)") + ";" +
+        return "font-family:" + (state.familyCSS ?? state.descriptors.family) + ";src:" + (state.source || "url(data:font/ttf,)") + ";" +
             FONT_FACE_DESCRIPTORS.map(([key, name]) => name + ":" + state.descriptors[key] + ";").join("");
     }
     function newFontFace(face, family, source, descriptors, base) {
-        const state = {descriptors:{}, source:null, binary:null, bytes:null, base,
+        const state = {descriptors:{}, familyCSS:undefined, source:null, binary:null, bytes:null, base,
             status:"unloaded", sets:new Set(), connection:null, promise:null, resolve:null, reject:null,
             realm:fontRealm, load:() => loadFontFace(face)};
         fontSlots(face).fontFace = state;
@@ -10212,10 +10297,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function fontFaceSet(face, attribute, name, value) {
-        const state = fontRefreshConnection(face), parsed = fontFaceDescriptor(name, value);
+        const state = fontRefreshConnection(face), text = fontString(value), parsed = fontFaceDescriptor(name, text);
         if (parsed === null) throw new DOMException("Invalid " + name + " value", "SyntaxError");
         state.descriptors[attribute] = parsed;
-        if (state.connection) fontApply(fontDeclarationSet,fontRead(state.connection.rule).style,[name,parsed]);
+        const rule = state.connection?.rule;
+        if (rule) fontApply(fontDeclarationSet,fontRead(rule).style,[name,attribute === "family" ? text : parsed]);
+        if (attribute === "family") state.familyCSS = rule ? fontRuleDescriptors(rule).family : undefined;
         for (const set of state.sets) installFontSet(set);
     }
     class FontFace {
@@ -10490,10 +10577,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
                 if (!face) {
                     face = newFontFace(Object.create(FontFace.prototype), family, source, values, base);
-                    fontFaceState(face).connection = {rule,set,external,scopes:[],refresh:() => syncFontSet(set)};
+                    const state = fontFaceState(face);
+                    state.familyCSS = family;
+                    state.connection = {rule,set,external,values,scopes:[],refresh:() => syncFontSet(set)};
                     fontMemberAdd(set, face);
                 } else {
-                    const state = fontFaceState(face); state.descriptors = {family,...values}; state.base = base;
+                    // CSS Font Loading #font-face-css-connection: keep parsed
+                    // attributes across synchronization. Native matching still
+                    // needs CSS quotes for a literal generic family name.
+                    const state = fontFaceState(face);
+                    if (state.familyCSS !== family) {
+                        state.descriptors.family = fontFaceDescriptor("font-family", family) ?? "";
+                        state.familyCSS = family;
+                    }
+                    const previous = state.connection.values;
+                    if (previous !== values) {
+                        for (const [key, name, initial] of FONT_FACE_DESCRIPTORS) {
+                            if (previous[key] !== values[key]) {
+                                state.descriptors[key] = fontFaceDescriptor(name, values[key]) ?? initial;
+                            }
+                        }
+                        state.connection.values = values;
+                    }
+                    state.base = base;
                 }
                 if (!next.has(rule)) { fontFaceState(face).connection.scopes = []; connected.push(face); }
                 fontFaceState(face).connection.scopes.push(scope);
@@ -20814,9 +20920,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get visibilityStates() { return ["visible"]; }
         write(...text) { documentWrite(this, text, false); }
         writeln(...text) { documentWrite(this, text, true); }
-        // HTML #dom-document-open / #dom-document-close step 1.
-        open() { rejectXMLDocumentWrite(this); return this; }
-        close() { rejectXMLDocumentWrite(this); }
+        // HTML #dom-document-open and #dom-document-close.
+        open(...args) {
+            rejectXMLDocumentWrite(this);
+            if (this === g.document && !realmRootFrame) {
+                // The three-argument overload is the Window opening API.
+                if (args.length >= 3) {
+                    if (!cfg.bufferedNavigationParser) return this;
+                    if (navigableRecord.closed)
+                        throw new DOMException("The Document is not fully active.", "InvalidAccessError");
+                    return windowOpenSteps(messageApply(stringToWellFormed, domString(args[0]), []),
+                        domString(args[1]), args[2] == null ? "" : domString(args[2]));
+                }
+                openDocumentStream(this);
+            }
+            return this;
+        }
+        close() {
+            rejectXMLDocumentWrite(this);
+            if (this === g.document && !realmRootFrame)
+                __dom_buffered_parser_close(nodeIds.get(this));
+        }
     }
 
     // HTML child navigables have distinct Documents and Window Realms. Their
@@ -20882,14 +21006,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return parsed ? parsed[0] : fallback;
         }
         get [Symbol.toStringTag]() { return "HTMLDocument"; }
-        open() { rejectXMLDocumentWrite(this); const b = this.body; while (b && b.firstChild) b.removeChild(b.firstChild); return this; }
         get currentScript() {
             const script = typeof trust.currentScript === "number" ? wrap(trust.currentScript) : null;
             return script && frameOwnerForNode(script) === internalsOf(this).frame ? script : null;
         }
-        write(...text) { documentWrite(this, text, false); }
-        writeln(...text) { documentWrite(this, text, true); }
-        close() { rejectXMLDocumentWrite(this); }
         // DOM #concept-node-document is established before custom-element constructors run.
         // Invoke the ordinary Document algorithm with this native child Document, never the
         // top Document: detached nodes and their shadow roots already belong to this realm.
@@ -20932,6 +21052,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         removeEventListener(type, fn, options) { return Reflect.apply(EventTarget.prototype.removeEventListener, this, arguments); }
         dispatchEvent(ev) { return dispatchEventSteps(this, ev, arguments.length); }
         hasFocus() { return documentHasFocus(this); }
+    }
+    // The engine supplies the entry global even when a parent calls a child
+    // function, or borrows an operation from another same-origin Realm.
+    for (const operation of ["open", "write", "writeln", "close"]) {
+        const ordinary = Document.prototype[operation];
+        Object.defineProperty(Document.prototype, operation, {
+            value: makeCallbackAPI(function (entry, receiver, args) {
+                const frame = internalsOf(receiver).frame;
+                if (!frame) return messageApply(ordinary, receiver, args);
+                const state = internalsOf(frame);
+                const owner = trustOf(state.contentRealmWindow);
+                if (owner && state.contentDoc === receiver)
+                    return owner.frameDocumentMarkup(operation, entry, receiver, args);
+                rejectXMLDocumentWrite(receiver);
+                return operation === "open" ? receiver : undefined;
+            }, operation, 0, true),
+            writable: true, configurable: true,
+        });
     }
     function frameDocument(frame) {
         return internalsOf(frame).contentDoc || (internalsFor(frame).contentDoc = new FrameDocument(frame));
@@ -21096,11 +21234,112 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #document-write-steps, #dom-document-open and #dom-document-close:
     // an XML document's parser cannot be written to, opened or closed.
+    const parserMarkupCounters = new Map();
     function rejectXMLDocumentWrite(doc) {
         if (isXmlMime(doc.contentType))
             throw new DOMException("The operation is not supported for XML documents.", "InvalidStateError");
+        if (messageApply(mapGet, parserMarkupCounters, [nodeIds.get(doc)]))
+            throw new DOMException("A parser custom element is being constructed.", "InvalidStateError");
     }
-    function documentWrite(doc, values, lineFeed) {
+    trust.parserEnterMarkupConstruction = function (id) {
+        const count = (messageApply(mapGet, parserMarkupCounters, [id]) || 0) + 1;
+        messageApply(mapSet, parserMarkupCounters, [id, count]);
+    };
+    trust.parserLeaveMarkupConstruction = function (id) {
+        const count = (messageApply(mapGet, parserMarkupCounters, [id]) || 1) - 1;
+        if (count > 0) messageApply(mapSet, parserMarkupCounters, [id, count]);
+        else messageApply(mapDelete, parserMarkupCounters, [id]);
+    };
+    function legacyFrameParserScript() {
+        const id = trust.currentScript;
+        return typeof id === "number" && internalsOf(wrap(id)).legacyFrameParserBlocking === true;
+    }
+    trust.frameDocumentMarkup = function (operation, entry, doc, args) {
+        if (doc !== g.document || !realmRootFrame) return;
+        rejectXMLDocumentWrite(doc);
+        const source = windowMessageState(entry);
+        if (!source || source.originKey !== windowMessageState(g).originKey)
+            throw new DOMException("Blocked access to a cross-origin Document", "SecurityError");
+        if (operation === "open") {
+            if (args.length >= 3) {
+                if (navigableRecord.closed)
+                    throw new DOMException("The Document is not fully active.", "InvalidAccessError");
+                return windowOpenSteps(messageApply(stringToWellFormed, domString(args[0]), []),
+                    domString(args[1]), args[2] == null ? "" : domString(args[2]));
+            }
+            if (!legacyFrameParserScript()) openDocumentStream(doc, false, entry);
+            return doc;
+        }
+        if (operation === "close") {
+            __dom_buffered_parser_close(nodeIds.get(doc));
+            return;
+        }
+        documentWrite(doc, args, operation === "writeln", entry);
+    };
+    // HTML #document-open-steps. Replacing the input stream retains the
+    // current Document, Window, and history entry in this navigable.
+    function openDocumentStream(doc, implicit = false, entry = g) {
+        if (unloadCounter > 0 || trust.activeParserWasAborted) return false;
+        const id = nodeIds.get(doc);
+        const entryTrust = trustOf(entry);
+        const entryURL = entryTrust?.parserRefreshDocumentURL();
+        const targets = __dom_buffered_parser_open(id, implicit);
+        if (!targets) return targets;
+        const generation = ++documentStreamGeneration;
+        const flags = internalsFor(doc);
+        if (realmRootFrame) {
+            flags.writerGeneration = generation;
+            // This generation owns further parser lifecycle work for the
+            // same Document. The container's ongoing load may be muted.
+            if (flags.iframeLoadInProgress) flags.muteIframeLoad = true;
+        }
+
+        for (const nodeId of targets) {
+            const target = wrap(nodeId);
+            if (target) eraseEventListenersAndHandlers(target);
+        }
+        eraseEventListenersAndHandlers(g);
+
+        const owner = deferScriptRuns();
+        try {
+            // DOM #concept-node-replace-all with null. The removing steps
+            // retain transient MutationObserver registrations and queue one
+            // record for the whole replacement.
+            const removed = __dom_children(id).map(wrap);
+            baseHrefCache = null;
+            for (const child of removed) removeChildSteps(doc, child, true);
+            if (removed.length && MO.length && moHasChildList)
+                moNotify({type: "childList", target: doc, addedNodes: [],
+                    removedNodes: removed, previousSibling: null, nextSibling: null});
+
+            if (generation !== documentStreamGeneration) return true;
+            if (realmRootFrame) {
+                const frame = internalsFor(realmRootFrame);
+                if (frame.trustInitialAboutBlank) {
+                    frame.trustInitialAboutBlank = false;
+                    trustOf(cfg.parentWindow)?.frameDocumentBecameNonInitial(nodeIds.get(realmRootFrame));
+                }
+                const url = entry === g ? entryURL : stripFragment(entryURL || locState.href);
+                const parsed = __url_parse(url || locState.href, null);
+                if (parsed) {
+                    const record = historyRecord(g.history);
+                    // The URL/history update retains the classic history
+                    // state and scroll-restoration mode of this entry.
+                    commitHistoryEntry(record, parsed[0], true);
+                    record.commit(parsed, true);
+                }
+                const fallback = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(locState.href)
+                    ? flags.fallbackBaseURL : locState.href;
+                __dom_buffered_parser_reset(id, fallback);
+            } else {
+                trust.historyUpdates.push({url: locState.href, replace: true});
+                __dom_buffered_parser_reset(id);
+            }
+            trust.setDocumentReadiness("loading");
+        } finally { finishDeferredInsertion(takeDeferredScriptRuns(owner)); }
+        return true;
+    }
+    function documentWrite(doc, values, lineFeed, entry = g) {
         rejectXMLDocumentWrite(doc);
         // HTML #document-write-steps: nothing is written once the document's
         // active parser was aborted (window.stop() while it was parsing).
@@ -21108,6 +21347,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let markup = "";
         for (const value of values) markup += String(value);
         if (lineFeed) markup += "\n";
+        if (doc === g.document) {
+            const id = nodeIds.get(doc);
+            if (__dom_buffered_parser_write(id, markup)) return;
+            const legacyInserting = realmRootFrame && legacyFrameParserScript();
+            const opened = legacyInserting ? false : openDocumentStream(doc, true, entry);
+            if (opened !== false) {
+                if (opened) __dom_buffered_parser_write(id, markup);
+                return;
+            }
+        }
 
         const rawCurrent = trust.currentScript;
         const script = typeof rawCurrent === "number" ? wrap(rawCurrent) : null;
@@ -21846,9 +22095,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             catch (e) { parserDone(); allDone(); return; }
             ftrace("runFrameScripts found=" + scripts.length);
             const generation = internalsFor(frame).trustLoadGeneration;
+            const document = frameDocument(frame);
+            const streamGeneration = internalsOf(document).writerGeneration;
             const orderedScripts = [];
             let pendingResources = 0, parserFinished = false, loadFinished = false;
-            function active() { return generation === internalsFor(frame).trustLoadGeneration; }
+            function active() {
+                return generation === internalsOf(frame).trustLoadGeneration &&
+                    internalsOf(frame).contentDoc === document &&
+                    internalsOf(document).writerGeneration === streamGeneration;
+            }
             function finishLoad() {
                 if (!active() || loadFinished || !parserFinished || pendingResources) return;
                 loadFinished = true;
@@ -21860,8 +22115,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 parserDone();
                 finishLoad();
             }
-            function startResource(script, settled) {
+            function startResource(script, settled, parserBlocking = false) {
                 markScriptStarted(script);
+                if (parserBlocking) internalsFor(script).legacyFrameParserBlocking = true;
                 pendingResources++;
                 waitForFrameResource(script, function () {
                     __dom_run_injected_script(nodeIds.get(script));
@@ -21874,6 +22130,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             function runInline(script) {
                 markScriptStarted(script);
+                internalsFor(script).legacyFrameParserBlocking = true;
                 try {
                     // ScriptEvaluation retains the Realm's global lexical
                     // environment across sibling classic script elements.
@@ -21911,7 +22168,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         // continue only after its load/error resource task.
                         // The native resource loader applies script status/MIME
                         // checks and executes in the element's relevant Realm.
-                        startResource(script, function () { parseNext(index + 1); });
+                        startResource(script, function () { parseNext(index + 1); }, true);
                         return;
                     } else runInline(script);
                     if (!active()) return;
@@ -22602,14 +22859,137 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (definition) upgradeElement(el, definition, registry);
         else if (is !== null) setCustomElementDefined(el, false);
     }
+    // HTML #create-an-element-for-the-token looks up both the autonomous
+    // name and the token's is value before source attributes are installed.
+    trust.hasParserDefinition = function (docId, registry, name, is) {
+        return !!lookupRegistryDefinition(registryFromCode(registry, wrap(docId)), HTML_NS, name, is);
+    };
+    // DOM #concept-create-element: an autonomous constructor produces the
+    // element's identity, and a failed attempt needs a separate fallback.
+    function constructParserAutonomous(docId, document, registry, name, definition) {
+        const ctor = definition.ctor;
+        const previous = activeConstructorRegistries.get(ctor) || null;
+        let element;
+        activeConstructorRegistries.set(ctor, registry);
+        try {
+            element = reflectConstruct(ctor, []);
+            const node = elementIdentity(element);
+            if (node === undefined || htmlElementName(element) !== name
+                || __dom_owner_document(node) !== docId
+                || __dom_parent(node) !== null || __dom_children(node).length
+                || elementAttributeList(element).length)
+                throw new DOMException("The custom constructor returned an invalid element.", "NotSupportedError");
+            setElementIsValue(element, null);
+            setCreatedElementRegistry(element, registry, registry === documentRegistry(document));
+        } catch (error) {
+            reportException(error, "parser custom element constructor");
+            // A script can retain the object allocated by a failed
+            // constructor. This is a different, newly allocated element.
+            element = wrap(__dom_create_element(name, docId));
+            setParserFallbackPrototype(element, parserUnknownElementPrototype);
+            internalsFor(element).ceFailed = true;
+            setCustomElementDefined(element, false);
+            setCreatedElementRegistry(element, registry, registry === documentRegistry(document));
+        } finally {
+            if (previous === null) activeConstructorRegistries.delete(ctor);
+            else activeConstructorRegistries.set(ctor, previous);
+        }
+        return element;
+    }
+    trust.constructParserDefinedElement = function (docId, registryNumber, name, is, attrs) {
+        const document = wrap(docId);
+        const registry = registryFromCode(registryNumber, document);
+        const definition = lookupRegistryDefinition(registry, HTML_NS, name, is);
+        if (!definition) return null;
+        const customized = definition.localName !== definition.name;
+        let element;
+        if (customized) {
+            // DOM #concept-create-element creates the built-in interface
+            // first. The is value is internal until the parser adds the
+            // attribute. A failed upgrade keeps this same native identity.
+            element = wrap(__dom_create_element(name, docId));
+            setElementIsValue(element, is);
+            setCreatedElementRegistry(element, registry, registry === documentRegistry(document));
+            upgradeElement(element, definition, registry, true);
+        } else {
+            element = constructParserAutonomous(docId, document, registry, name, definition);
+        }
+
+        // Append all source attributes while the creation reaction queue is
+        // active. Attribute callbacks observe the complete list, detached.
+        const id = elementIdentity(element);
+        for (let index = 0; index < attrs.length; index++) {
+            const attr = attrs[index];
+            const ns = attr[0], prefix = attr[1], local = attr[2], value = attr[3];
+            __dom_attr_ns(id, "set", ns, local, prefix, value);
+            attributesChanged(element);
+            moAttr(element, local, null, ns);
+            if (ns === null && local.length >= 2 && local[0] === "o" && local[1] === "n")
+                eventHandlerAttributeChanged(element, local, null, value);
+        }
+        invokeParserAttributeReactions(element, attrs);
+        // HTML #create-an-element-for-the-token resets a built-in control
+        // after the source attribute reactions, before actual insertion.
+        if (customized && (name === "input" || name === "select" || name === "textarea" || name === "output"))
+            resetControl(element);
+        return id;
+    };
+    trust.parserCustomInserted = function (id) {
+        const node = wrap(id);
+        if (node) ceScan(node);
+    };
+
+    // HTML #invoke-custom-element-reactions drains an element's reaction
+    // queue. An attribute callback can run a nested [CEReactions] operation
+    // that enqueues another reaction on the same element. The nested invoke
+    // drains earlier source reactions before the newly enqueued one.
+    function enqueueParserReaction(queue, callbackName, callback, args) {
+        const reaction = { callbackName, callback, args, next: null };
+        if (queue.tail === null) queue.head = reaction;
+        else queue.tail.next = reaction;
+        queue.tail = reaction;
+    }
+    function invokeParserReactionQueue(element, queue) {
+        while (queue.head !== null) {
+            const reaction = queue.head;
+            queue.head = reaction.next;
+            if (queue.head === null) queue.tail = null;
+            try { messageApply(reaction.callback, element, reaction.args); }
+            catch (error) { reportException(error, reaction.callbackName); }
+        }
+    }
+    function invokeParserAttributeReactions(element, attrs) {
+        const slots = internalsOf(element);
+        const definition = slots.ceDefinition;
+        const callback = definition?.callbacks.attributeChangedCallback;
+        if (!slots.ceUpgraded || !callback) return;
+        const callbackName = "attributeChangedCallback";
+        const queue = { head: null, tail: null };
+        for (let index = 0; index < attrs.length; index++) {
+            const attr = attrs[index];
+            if (definition.observedAttributes.has(attr[2]))
+                enqueueParserReaction(queue, callbackName, callback, [attr[2], null, attr[3], attr[0]]);
+        }
+        if (queue.head === null) return;
+        slots.parserReactionQueue = queue;
+        try { invokeParserReactionQueue(element, queue); }
+        finally { slots.parserReactionQueue = undefined; }
+    }
     // HTML #enqueue-a-custom-element-callback-reaction, run synchronously:
     // the definition's callback, invoked with the element as this; an
     // attributeChangedCallback only for an observed attribute.
     function ceInvoke(el, callbackName, args) {
-        const definition = internalsOf(el).ceDefinition;
+        const slots = internalsOf(el);
+        const definition = slots.ceDefinition;
         const callback = definition ? definition.callbacks[callbackName] : null;
         if (!callback) return;
         if (callbackName === "attributeChangedCallback" && !definition.observedAttributes.has(args[0])) return;
+        const queue = slots.parserReactionQueue;
+        if (queue) {
+            enqueueParserReaction(queue, callbackName, callback, args);
+            invokeParserReactionQueue(el, queue);
+            return;
+        }
         try { messageApply(callback, el, args); }
         catch (e) { reportException(e, callbackName); }
     }
@@ -22655,14 +23035,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // constructor succeeds; one that throws leaves the element failed and
     // empties those reactions. The element's registry is the constructor's
     // active registry while it runs (steps 8–9 and the cleanup steps).
-    function upgradeElement(el, definition, registry = elementRegistry(el)) {
+    function upgradeElement(el, definition, registry = elementRegistry(el), parserCreation = false) {
         const internals = internalsFor(el);
         if (internals.ceUpgraded || internals.ceFailed) return;
         internals.ceDefinition = definition;
         internals.ceFailed = true;
         setCustomElementDefined(el, false);
         const ctor = definition.ctor;
-        Object.setPrototypeOf(el, ctor.prototype);
+        // A parser-created built-in keeps its interface until its HTML
+        // constructor consumes the construction stack entry.
+        if (!parserCreation) Object.setPrototypeOf(el, ctor.prototype);
         const changed = [];
         if (definition.callbacks.attributeChangedCallback && definition.observedAttributes.size) {
             const list = elementAttributeList(el);
@@ -22681,7 +23063,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (definition.disableShadow && __dom_shadow_root(elementIdentity(el)) !== null)
                 throw new DOMException("Shadow roots are disabled for this custom element", "NotSupportedError");
             internals.ceConstructing = true;
-            const result = Reflect.construct(ctor, []);
+            const result = parserCreation ? reflectConstruct(ctor, []) : Reflect.construct(ctor, []);
             if (result !== el) throw new TypeError("The custom element constructor did not produce the upgraded element");
         } catch (e) { failure = { error: e }; }
         finally {
@@ -25784,6 +26166,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     HTML_INTERFACE_PROTOTYPES.set(HTMLElement.prototype, "HTMLElement");
     for (const name of new Set(Object.values(HTML_ELEMENT_INTERFACES).concat(["HTMLUnknownElement"])))
         if (name !== "HTMLElement" && typeof g[name] === "function") HTML_INTERFACE_PROTOTYPES.set(g[name].prototype, name);
+    const parserUnknownElementPrototype = g.HTMLUnknownElement.prototype;
+    const setParserFallbackPrototype = Object.setPrototypeOf;
     // HTML #dom-fae-form exposes the same owner used for validation,
     // collection membership, and activation; shadow roots do not change it.
     for (const [C, tag] of [
@@ -29758,6 +30142,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         internalsFor(realmRootFrame).contentDoc = new FrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
+        trust.activeParserWasAborted = false;
+        documentStreamGeneration = 0;
         documentReferrers.set(g.document, referrer);
         documentContentTypes.set(g.document, contentType);
         internalsFor(g.document).trustContentType = undefined;
@@ -34073,13 +34459,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Queue `rec` to every interested observer. `rec.type` is one of
     // "childList" | "attributes" | "characterData"; oldValue is nulled per
     // observer unless one of its matching registrations asked for it (spec).
-    function moNotify(rec) {
-        // DOM #queue-a-mutation-record tests inclusive ancestors. Snapshot
-        // IDs without materializing ancestor wrappers. All matching
-        // registrations contribute to one record per interested observer.
-        const ancestors = [nodeIds.get(rec.target)];
-        for (let id = __dom_parent(nodeIds.get(rec.target)); id !== null; id = __dom_parent(id))
-            ancestors.push(id);
+    function moNotify(rec, parserAncestors = null) {
+        // DOM #queue-a-mutation-record tests inclusive ancestors. Parser
+        // operations retain the ancestor sequence at the native mutation.
+        const ancestors = parserAncestors || [nodeIds.get(rec.target)];
+        if (!parserAncestors)
+            for (let id = __dom_parent(nodeIds.get(rec.target)); id !== null; id = __dom_parent(id))
+                ancestors.push(id);
         // Deferred sibling capture: an insert/remove passes `__sib` (the node)
         // instead of pre-read `previousSibling`/`nextSibling`. We resolve them
         // ONCE, lazily, at the first matching observer — so a childList mutation
@@ -34170,6 +34556,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         finishDeferredInsertion(scripts);
         return old;
     }
+    trust.parserObserverKinds = function () {
+        return (moHasChildList ? 1 : 0) | (moHasAttributes ? 2 : 0)
+            | (moHasCharacterData ? 4 : 0) | (ceDefined ? 8 : 0);
+    };
+    trust.parserMutation = function (kind, id, ancestors, value, extra, nextId) {
+        const target = wrap(id);
+        if (!target || !MO.length) return;
+        if (kind === "insert" || kind === "remove") {
+            const node = wrap(value);
+            if (!node) return;
+            if (kind === "remove") moRetainTransient(target, node, ancestors);
+            if (!moHasChildList) return;
+            moNotify({type:"childList", target, addedNodes:kind === "insert" ? [node] : [],
+                removedNodes:kind === "remove" ? [node] : [],
+                previousSibling:wrap(extra), nextSibling:wrap(nextId)}, ancestors);
+        } else if (kind === "data" && moHasCharacterData) {
+            moNotify({type:"characterData", target, oldValue:value}, ancestors);
+        } else if (kind === "attribute" && moHasAttributes) {
+            moNotify({type:"attributes", target, attributeName:value, attributeNamespace:extra,
+                oldValue:null}, ancestors);
+        }
+    };
     function moChildInsert(parent, node) {        // call AFTER the insert
         if (!MO.length || !moHasChildList) return;
         // `__sib: node` defers prev/next-sibling capture into moNotify (resolved
@@ -34212,7 +34620,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.targets = state.targets.filter(reg => !reg.source);
         moRetainTargets(observer);
     }
-    function moRetainTransient(parent, removed) {
+    function moRetainTransient(parent, removed, parserAncestors = null) {
         const removedId = nodeIds.get(removed);
         let weakRemoved;
         for (let i = 0; i < MO.length; i++) {
@@ -34223,7 +34631,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             let existingSources = null, added = false;
             for (let j = 0; j < length; j++) {
                 const registration = regs[j], target = registration.target.deref();
-                if (!registration.subtree || !target || !(target === parent || moIsAncestor(target, parent))) continue;
+                if (!registration.subtree || !target || !(parserAncestors
+                    ? parserAncestors.includes(registration.id)
+                    : target === parent || moIsAncestor(target, parent))) continue;
                 // DOM #add-transient-registered-observers uses the original
                 // registration even if another detached subtree moved again.
                 const source = registration.source || registration;
@@ -56156,6 +56566,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (state[phase] !== 0) return;
         state[phase] = time; owner.legacyTiming[phase] = floor(owner.timeOrigin + time);
         if (phase === 'loadEventEnd') { state.duration = time; notifyEntry(owner,entry); }
+    };
+    // Fetch #process-response-end-of-body updates the Navigation Timing
+    // record while HTML may still be running its parser tasks.
+    host.finishNavigationTransfer = function (responseEnd, encoded, decoded, transfer, legacyEnd) {
+        if (!owner.navigation) return;
+        const state = read(owner.navigation);
+        state.responseEnd = responseEnd;
+        state.encodedBodySize = encoded;
+        state.decodedBodySize = decoded;
+        state.transferSize = transfer;
+        owner.legacyTiming.responseEnd = legacyEnd;
     };
     host.performanceTimestamp = clockTimestamp;
     host.replaceNavigationTiming = function (data) {

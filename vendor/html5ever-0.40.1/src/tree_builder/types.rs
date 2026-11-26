@@ -97,7 +97,7 @@ pub(crate) enum FormatEntry<Handle> {
     Marker,
 }
 
-pub(crate) enum InsertionPoint<Handle> {
+pub enum InsertionPoint<Handle> {
     /// Insert as last child in this parent.
     LastChild(Handle),
     #[allow(dead_code)] // FIXME
