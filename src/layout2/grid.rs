@@ -2680,6 +2680,8 @@ impl Flow<'_> {
                     .inputs
                     .insert(it.node, input.clone());
             }
+            let item_bt = s.border[TOP] + self.pad(s, TOP, area_w);
+            let item_bb = s.border[BOTTOM] + self.pad(s, BOTTOM, area_w);
             // CSS Grid 1 §6.6 and #algo-overview: a percentage height is of
             // the item's grid area, which the row sizing below determines.
             // Until then it behaves as auto for the item's contributions.
@@ -2688,13 +2690,12 @@ impl Flow<'_> {
             let def_h = if subgrid.is_some() || area_percentage_h {
                 None
             } else {
-                s.height.resolve(def_ch).map(|v| v.max(0.0))
+                // CSS Sizing 3 #box-sizing: item_frag takes a content height.
+                self.height_px(&s.height, s, item_bt, item_bb, def_ch)
             };
             // CSS 2.2 §10.7: min-height/max-height clamp the item's used
             // height whether it is auto or definite (percentages of the not
             // yet sized grid area stay unresolved here).
-            let item_bt = s.border[TOP] + self.pad(s, TOP, area_w);
-            let item_bb = s.border[BOTTOM] + self.pad(s, BOTTOM, area_w);
             let min_h = if subgrid.is_some() {
                 0.
             } else {
@@ -2712,8 +2713,9 @@ impl Flow<'_> {
             let (mut frag, mut anc) = self.item_frag(it, w.max(0.0), area_w, def_h, inl);
             if def_h.is_none() && subgrid.is_none() {
                 let content_h = (frag.h - bp_cross).max(0.0);
-                let clamped = content_h.clamp(min_h, max_h);
-                if (clamped - content_h).abs() > 0.01 {
+                if let Some(clamped) =
+                    self.clamped_item_height(it, w.max(0.0), area_w, content_h, [min_h, max_h], inl)
+                {
                     (frag, anc) = self.item_frag(it, w.max(0.0), area_w, Some(clamped), inl);
                 }
             }
@@ -3028,9 +3030,12 @@ impl Flow<'_> {
                 // the stretched containing block; patching only `frag.h`
                 // leaves their backgrounds and hit regions at the old
                 // intrinsic height.
-                let stretched = (area_h - g.m[TOP] - g.m[BOTTOM] - g.bp_cross)
-                    .max(0.0)
-                    .clamp(g.clamp_h.0, g.clamp_h.1);
+                let space = (area_h - g.m[TOP] - g.m[BOTTOM] - g.bp_cross).max(0.0);
+                let stretched = if Self::horizontal_table_has_captions(g.it) {
+                    space
+                } else {
+                    space.clamp(g.clamp_h.0, g.clamp_h.1)
+                };
                 if let Some(input) = &g.subgrid {
                     let mut input = input.clone();
                     input.tracks = rows[p.rows.clone()].to_vec();
@@ -3047,8 +3052,14 @@ impl Flow<'_> {
                         .inputs
                         .insert(g.it.node, input);
                 }
-                let (frag, anchors) =
-                    self.item_frag(g.it, g.content_w, g.area_w, Some(stretched), inl);
+                let (frag, anchors) = self.item_frag_at_used_size(
+                    g.it,
+                    g.content_w,
+                    g.area_w,
+                    stretched,
+                    Some(area_h),
+                    inl,
+                );
                 if g.subgrid.is_some() {
                     let mut state = self.subgrid_rows.borrow_mut();
                     state.inputs.remove(&g.it.node);
@@ -3236,6 +3247,65 @@ mod tests {
             &Default::default(),
         );
         (dom, layout)
+    }
+
+    #[test]
+    fn grid_item_height_respects_box_sizing_before_row_sizing() {
+        for (size, row, height, content_height, next_row) in [
+            (
+                "box-sizing:border-box;height:100px",
+                "auto",
+                100.,
+                60.,
+                106.,
+            ),
+            (
+                "box-sizing:content-box;height:100px",
+                "auto",
+                140.,
+                100.,
+                146.,
+            ),
+            ("box-sizing:border-box;height:4px", "auto", 40., 0., 46.),
+            (
+                "box-sizing:border-box;height:90px;min-height:120px",
+                "auto",
+                120.,
+                80.,
+                126.,
+            ),
+            (
+                "box-sizing:border-box;height:calc(120px - 10px)",
+                "auto",
+                110.,
+                70.,
+                116.,
+            ),
+            (
+                "box-sizing:border-box;height:130px;max-height:80px",
+                "auto",
+                80.,
+                40.,
+                86.,
+            ),
+            ("box-sizing:border-box;height:50%", "200px", 100., 60., 206.),
+        ] {
+            let (dom, layout) = measured_grid(&format!(
+                "<style>
+                 body {{ margin:0 }}
+                 #grid {{ display:grid; width:300px; grid-template-columns:200px;
+                     grid-template-rows:{row} 10px; row-gap:6px; align-items:start }}
+                 #item {{ width:120px; border:solid; border-width:3px 0 7px;
+                     padding:10% 0 5%; overflow:hidden; {size} }}
+                 #child {{ height:50% }}
+                 </style>
+                 <div id=grid><div id=item><div id=child></div></div><div id=next></div></div>"
+            ));
+            let rect = |id| layout.boxes[&dom.get_by_id(id).unwrap()];
+            assert_eq!(rect("item").height, height, "{size}");
+            assert_eq!(rect("child").height, content_height / 2., "{size}");
+            assert_eq!(rect("next").top, next_row, "{size}");
+        }
     }
 
     #[test]

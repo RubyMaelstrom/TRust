@@ -23,7 +23,7 @@ use parley::{
     OverflowWrap, PositionedLayoutItem, StyleProperty, TextWrapMode, WordBreak,
     editing::PlainEditor,
 };
-use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation as _};
 
 use crate::core::{ImeAction, Key, KeyInput, KeyState};
 
@@ -38,6 +38,7 @@ pub(crate) mod transform;
 pub mod typography;
 pub use crate::font_system::FontSet;
 pub use cells::CellMetrics;
+pub(crate) use outline::append_missing_glyph_boxes;
 pub(crate) use outline::{append_glyph_path, append_text_path, x_height};
 pub use typography::FontTypography;
 
@@ -56,6 +57,8 @@ pub struct TextStyle {
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub line_height: CssLineHeight,
+    /// Author inline layout keeps its baseline and height in CSS pixels.
+    pub css_line_metrics: bool,
     pub underline: bool,
     pub strikethrough: bool,
     /// The element's other CSS Fonts 4 properties; `None` when all have
@@ -75,6 +78,7 @@ impl Default for TextStyle {
             letter_spacing: 0.0,
             word_spacing: 0.0,
             line_height: CssLineHeight::Normal,
+            css_line_metrics: false,
             underline: false,
             strikethrough: false,
             typography: None,
@@ -202,6 +206,13 @@ pub struct ShapedGlyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+}
+
+impl ShapedGlyph {
+    #[inline]
+    pub(crate) fn is_missing_character(self) -> bool {
+        self.id == 0 && self.advance > 0.0
+    }
 }
 
 /// A run sharing one font face, size, variation location, direction, and
@@ -617,6 +628,8 @@ pub struct TextEditor {
     width: Option<f32>,
     breaks: Option<TextBreakStyle>,
     quantized: bool,
+    // GB12/GB13 parity in the last regional-indicator run visited.
+    regional_indicator_run: Option<std::ops::Range<usize>>,
     line_cache: Option<(parley::editing::Generation, bool, u64, Arc<EditorLine>)>,
 }
 
@@ -648,6 +661,7 @@ impl TextEditor {
             width,
             breaks: None,
             quantized: false,
+            regional_indicator_run: None,
             line_cache: None,
         };
         this.move_to_end(false, false);
@@ -740,6 +754,7 @@ impl TextEditor {
     }
 
     pub fn set_text(&mut self, text: &str) {
+        self.regional_indicator_run = None;
         self.editor.set_text(text);
         self.move_to_end(false, false);
     }
@@ -861,11 +876,11 @@ impl TextEditor {
                 .collect::<String>();
             &filtered
         };
-        self.drive(|driver| driver.insert_or_replace_selection(text));
+        self.edit_buffer(|driver| driver.insert_or_replace_selection(text));
     }
 
     pub fn delete_selection(&mut self) {
-        self.drive(|driver| driver.delete_selection());
+        self.edit_buffer(|driver| driver.delete_selection());
     }
 
     pub fn move_to_point(&mut self, x: f32, y: f32, extend: bool) {
@@ -881,11 +896,11 @@ impl TextEditor {
     pub fn handle_ime(&mut self, action: &ImeAction) -> bool {
         match action {
             ImeAction::Preedit { text, cursor } if !text.is_empty() => {
-                self.drive(|driver| driver.set_compose(text, *cursor));
+                self.edit_buffer(|driver| driver.set_compose(text, *cursor));
                 true
             }
             ImeAction::Preedit { .. } => {
-                self.drive(|driver| driver.clear_compose());
+                self.edit_buffer(|driver| driver.clear_compose());
                 true
             }
             ImeAction::Commit(text) => {
@@ -893,14 +908,14 @@ impl TextEditor {
                     // UI Events #event-type-compositionend: the committed
                     // string is the final result, which can differ from the
                     // last preedit (or be empty when composition is canceled).
-                    self.drive(|driver| driver.clear_compose());
+                    self.edit_buffer(|driver| driver.clear_compose());
                 }
                 self.replace_selection(text);
                 true
             }
             ImeAction::Disabled => {
                 if self.editor.is_composing() {
-                    self.drive(|driver| driver.clear_compose());
+                    self.edit_buffer(|driver| driver.clear_compose());
                     true
                 } else {
                     false
@@ -920,30 +935,21 @@ impl TextEditor {
         match &input.key {
             Key::Backspace => {
                 if word {
-                    self.drive(|driver| driver.backdelete_word());
+                    self.edit_buffer(|driver| driver.backdelete_word());
                 } else {
                     self.delete_grapheme_before();
                 }
             }
             Key::Delete => {
                 if word {
-                    self.drive(|driver| driver.delete_word());
+                    self.edit_buffer(|driver| driver.delete_word());
                 } else {
                     self.delete_grapheme_after();
                 }
             }
-            Key::ArrowLeft => self.drive(|driver| match (extend, word) {
-                (true, true) => driver.select_word_left(),
-                (true, false) => driver.select_left(),
-                (false, true) => driver.move_word_left(),
-                (false, false) => driver.move_left(),
-            }),
-            Key::ArrowRight => self.drive(|driver| match (extend, word) {
-                (true, true) => driver.select_word_right(),
-                (true, false) => driver.select_right(),
-                (false, true) => driver.move_word_right(),
-                (false, false) => driver.move_right(),
-            }),
+            Key::ArrowLeft | Key::ArrowRight => {
+                self.move_horizontally(input.key == Key::ArrowRight, extend, word);
+            }
             Key::ArrowUp if self.multiline => self.drive(|driver| {
                 if extend {
                     driver.select_up();
@@ -1059,6 +1065,7 @@ impl TextEditor {
             width: self.width,
             breaks: self.breaks,
             quantized: self.quantized,
+            regional_indicator_run: None,
             line_cache: None,
         };
         let selection = self.editor.raw_selection();
@@ -1149,6 +1156,41 @@ impl TextEditor {
         });
     }
 
+    fn move_horizontally(&mut self, right: bool, extend: bool, word: bool) {
+        let mut regional_indicator_run = self.regional_indicator_run.take();
+        self.drive(|driver| {
+            loop {
+                let previous = *driver.editor.raw_selection();
+                match (right, extend, word) {
+                    (false, true, true) => driver.select_word_left(),
+                    (false, true, false) => driver.select_left(),
+                    (false, false, true) => driver.move_word_left(),
+                    (false, false, false) => driver.move_left(),
+                    (true, true, true) => driver.select_word_right(),
+                    (true, true, false) => driver.select_right(),
+                    (true, false, true) => driver.move_word_right(),
+                    (true, false, false) => driver.move_right(),
+                }
+                let selection = driver.editor.raw_selection();
+                let focus = selection.focus();
+                if word || (focus == previous.focus() && selection.anchor() == previous.anchor()) {
+                    break;
+                }
+                // UAX #29 §3. Fallback shaping may expose an interior cluster
+                // stop. Keep following Parley's visual order and affinity until
+                // the focus reaches an extended grapheme boundary.
+                if editor_grapheme_boundary(
+                    driver.editor.raw_text(),
+                    focus.index(),
+                    &mut regional_indicator_run,
+                ) {
+                    break;
+                }
+            }
+        });
+        self.regional_indicator_run = regional_indicator_run;
+    }
+
     fn delete_grapheme_before(&mut self) {
         let selection = self.selection();
         if !selection.is_empty() {
@@ -1163,7 +1205,7 @@ impl TextEditor {
             return;
         };
         if let Some(bytes) = NonZeroUsize::new(cursor - start) {
-            self.drive(|driver| driver.delete_bytes_before_selection(bytes));
+            self.edit_buffer(|driver| driver.delete_bytes_before_selection(bytes));
         }
     }
 
@@ -1178,7 +1220,7 @@ impl TextEditor {
             return;
         };
         if let Some(bytes) = NonZeroUsize::new(grapheme.len()) {
-            self.drive(|driver| driver.delete_bytes_after_selection(bytes));
+            self.edit_buffer(|driver| driver.delete_bytes_after_selection(bytes));
         }
     }
 
@@ -1191,6 +1233,14 @@ impl TextEditor {
         });
     }
 
+    fn edit_buffer(
+        &mut self,
+        operation: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, ()>),
+    ) {
+        self.regional_indicator_run = None;
+        self.drive(operation);
+    }
+
     fn drive(&mut self, operation: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, ()>)) {
         self.refresh_font_revisions();
         TEXT.with_borrow_mut(|system| {
@@ -1199,6 +1249,41 @@ impl TextEditor {
             operation(&mut driver);
         });
     }
+}
+
+fn editor_grapheme_boundary(
+    text: &str,
+    index: usize,
+    regional_indicator_run: &mut Option<std::ops::Range<usize>>,
+) -> bool {
+    if let Some(run) = regional_indicator_run
+        .as_ref()
+        .filter(|run| run.start < index && index < run.end)
+    {
+        return (index - run.start).is_multiple_of(2 * '🇦'.len_utf8());
+    }
+    let before = text[..index].chars().next_back();
+    let after = text[index..].chars().next();
+    let is_regional_indicator = |ch: char| ('🇦'..='🇿').contains(&ch);
+    if before.is_some_and(is_regional_indicator) && after.is_some_and(is_regional_indicator) {
+        // UAX #29 GB12/GB13 pairs adjacent regional indicators from the
+        // beginning of their run. Retain one proven run between keys so a
+        // long sequence of flags needs one scan, regardless of caret order.
+        let start = text[..index]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, ch)| is_regional_indicator(ch))
+            .last()
+            .map_or(index, |(index, _)| index);
+        let end = text[index..]
+            .char_indices()
+            .find(|&(_, ch)| !is_regional_indicator(ch))
+            .map_or(text.len(), |(offset, _)| index + offset);
+        *regional_indicator_run = Some(start..end);
+        return (index - start).is_multiple_of(2 * '🇦'.len_utf8());
+    }
+    let mut cursor = GraphemeCursor::new(index, text.len(), true);
+    !matches!(cursor.is_boundary(text, 0), Ok(false))
 }
 
 fn editor_ime_rect(editor: &PlainEditor<()>, font_size: f32, width: Option<f32>) -> EditorRect {
@@ -1336,6 +1421,7 @@ struct TextStyleKey {
     letter_spacing: u32,
     word_spacing: u32,
     line_height: (u8, u32),
+    css_line_metrics: bool,
     underline: bool,
     strikethrough: bool,
     typography: Option<Arc<FontTypography>>,
@@ -1362,6 +1448,7 @@ impl From<&TextStyle> for TextStyleKey {
             letter_spacing: style.letter_spacing.to_bits(),
             word_spacing: style.word_spacing.to_bits(),
             line_height,
+            css_line_metrics: style.css_line_metrics,
             underline: style.underline,
             strikethrough: style.strikethrough,
             typography: style.typography.clone(),
@@ -1704,7 +1791,12 @@ impl TextSystem {
         let emoji = self.emoji_presentation(&prepared.text, style, prepared.emoji);
         let build = |system: &mut Self, adjust: &[RunAdjust]| {
             let (layouts, fonts) = system.contexts();
-            let mut builder = layouts.ranged_builder(fonts, &prepared.text, 1.0, quantize);
+            let mut builder = layouts.ranged_builder(
+                fonts,
+                &prepared.text,
+                1.0,
+                quantize && !style.css_line_metrics,
+            );
             configure_prepared(&mut builder, prepared, style, breaks, &emoji, adjust);
             for (range, brush) in brushes {
                 builder.push(StyleProperty::Brush(brush.clone()), range.clone());
@@ -1869,6 +1961,51 @@ impl TextSystem {
                 }
             }
         }
+        if style.css_line_metrics {
+            self.apply_css_line_metrics(shaped, style, source == " ");
+        }
+    }
+
+    /// CSS Inline 3 #inline-height. With normal line-height the line's
+    /// bounds enclose the participating fonts. Explicit heights give each
+    /// side half the leading around the first available font, including
+    /// when that leading is negative.
+    fn apply_css_line_metrics(&mut self, line: &mut ShapedText, style: &TextStyle, strut: bool) {
+        let (height, baseline) =
+            match style.line_height {
+                CssLineHeight::Normal => {
+                    let font_height = line.ascent + line.descent;
+                    let height = line.line_height.max(font_height);
+                    (height, line.ascent + (height - font_height) * 0.5)
+                }
+                height if strut => {
+                    let height = match height {
+                        CssLineHeight::Number(n) => n * style.size,
+                        CssLineHeight::Length(px) => px,
+                        CssLineHeight::Normal => unreachable!(),
+                    }
+                    .max(0.0);
+                    let [ascent, descent, _] = self
+                        .first_available_font_metrics(style)
+                        .unwrap_or([line.ascent, line.descent, 0.0]);
+                    (height, ascent + (height - ascent - descent) * 0.5)
+                }
+                _ => {
+                    // The " " entry in the ordinary shape cache holds the
+                    // element font's strut, independent of the current glyphs.
+                    let primary = self.shape(" ", style);
+                    (primary.line_height, primary.baseline)
+                }
+            };
+        let shift = baseline - line.baseline;
+        if shift != 0.0 {
+            for glyph in line.runs.iter_mut().flat_map(|run| run.glyphs.iter_mut()) {
+                glyph.y += shift;
+            }
+        }
+        line.baseline = baseline;
+        line.line_height = height;
+        line.leading = height - line.ascent - line.descent;
     }
 
     /// The emoji-presentation clusters of `text` and the family list they
@@ -2808,29 +2945,22 @@ pub(crate) fn first_available_metric(
     })
 }
 
-/// CSS Values 4 #lh and CSS Fonts 4 #first-available-font: the normal
-/// line height uses the face selected for U+0020, without shaping any text.
-/// Use the same variation and metric settings as the line layout engine.
-pub(crate) fn first_available_line_height(style: &TextStyle) -> f32 {
-    use parley::fontique::{Attributes, GenericFamily, QueryFamily, QueryStatus};
-    use parley::{FontFamilyName, FontWidth};
-    use skrifa::{FontRef, MetadataProvider, instance::Size};
+impl TextSystem {
+    /// CSS Fonts 4 #first-available-font matches U+0020 against the face
+    /// ranges, even if the font does not provide a glyph for that character.
+    fn first_available_font_metrics(&mut self, style: &TextStyle) -> Option<[f32; 3]> {
+        use parley::fontique::{Attributes, GenericFamily, QueryFamily, QueryStatus};
+        use parley::{FontFamilyName, FontWidth};
+        use skrifa::{FontRef, MetadataProvider, instance::Size};
 
-    if style.size <= 0.0 {
-        return 0.0;
-    }
-    if let Some(fonts) = &style.font_set {
-        fonts.request_fonts(" ", style);
-    }
-    TEXT.with_borrow_mut(|system| {
-        system.select_fonts(style.font_set.as_ref());
+        self.select_fonts(style.font_set.as_ref());
         let space_exclusions = crate::font_system::space_exclusions_for(style.font_set.as_ref());
         let source = font_family_source(&style.family);
         let families: Vec<_> = FontFamilyName::parse_css_list(&source)
             .map_while(Result::ok)
             .collect();
         let selected = {
-            let fonts = &mut system.fonts;
+            let fonts = &mut self.fonts;
             let mut query = fonts.collection.query(&mut fonts.source_cache);
             query.set_attributes(Attributes::new(
                 FontWidth::from_ratio(style.font_width()),
@@ -2859,12 +2989,8 @@ pub(crate) fn first_available_line_height(style: &TextStyle) -> f32 {
             });
             selected
         };
-        let Some(selected) = selected else {
-            return style.size * 1.2;
-        };
-        let Ok(font) = FontRef::from_index(selected.blob.as_ref(), selected.index) else {
-            return style.size * 1.2;
-        };
+        let selected = selected?;
+        let font = FontRef::from_index(selected.blob.as_ref(), selected.index).ok()?;
         let rendering =
             crate::font_system::face_rendering(style.font_set.as_ref(), selected.blob.id());
         let typography = style.typography.as_deref();
@@ -2892,8 +3018,7 @@ pub(crate) fn first_available_line_height(style: &TextStyle) -> f32 {
                 .map(|coord| coord.to_bits())
                 .collect();
             let data = parley::FontData::new(selected.blob.clone(), selected.index);
-            system
-                .face_metric(&data, &coords, metric)
+            self.face_metric(&data, &coords, metric)
                 .filter(|ratio| *ratio > 0.0)
                 .map_or(style.size, |ratio| style.size * aspect / ratio)
         } else {
@@ -2901,7 +3026,26 @@ pub(crate) fn first_available_line_height(style: &TextStyle) -> f32 {
         };
         let location = location(size);
         let metrics = font.metrics(Size::new(size), &location);
-        (metrics.ascent - metrics.descent + metrics.leading).max(0.0)
+        Some([metrics.ascent, -metrics.descent, metrics.leading])
+    }
+}
+
+/// CSS Values 4 #lh and CSS Fonts 4 #first-available-font: the normal
+/// line height uses the face selected for U+0020, without shaping any text.
+/// Use the same variation and metric settings as the line layout engine.
+pub(crate) fn first_available_line_height(style: &TextStyle) -> f32 {
+    if style.size <= 0.0 {
+        return 0.0;
+    }
+    if let Some(fonts) = &style.font_set {
+        fonts.request_fonts(" ", style);
+    }
+    TEXT.with_borrow_mut(|system| {
+        system
+            .first_available_font_metrics(style)
+            .map_or(style.size * 1.2, |[ascent, descent, gap]| {
+                (ascent + descent + gap).max(0.0)
+            })
     })
 }
 
@@ -3211,6 +3355,110 @@ fn retain_line_with_sources<B: parley::Brush>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_missing_glyph_gets_ink_without_changing_advance() {
+        use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
+
+        fn retain(font: &'static [u8], family: &str, text: &str, blocked: bool) -> ShapedText {
+            let mut fonts = FontContext {
+                collection: Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts: false,
+                }),
+                source_cache: SourceCache::default(),
+            };
+            fonts
+                .collection
+                .register_fonts(Blob::new(Arc::new(font)), None);
+            let mut context = LayoutContext::<()>::new();
+            let mut builder = context.ranged_builder(&mut fonts, text, 1.0, false);
+            builder.push_default(StyleProperty::FontFamily(FontFamily::Source(
+                Cow::Borrowed(family),
+            )));
+            builder.push_default(StyleProperty::FontSize(16.0));
+            let mut layout = builder.build(text);
+            layout.break_all_lines(None);
+            let ranges = [0..text.len()];
+            retain_line(
+                text,
+                &layout.lines().next().unwrap(),
+                &SynthesisPolicy::default(),
+                if blocked { &ranges } else { &[] },
+                None,
+            )
+        }
+
+        let empty = include_bytes!("render/fixtures/jetbrains-mono/Bold-ASCII.ttf");
+        let visible = include_bytes!("../assets/fonts/dejavu/DejaVuSans.ttf");
+        let missing = "𐐷";
+        let blank = retain(empty, "JetBrainsMono NF", missing, false);
+        let glyph = blank.runs[0].glyphs[0];
+        assert_eq!(glyph.id, 0);
+        assert_eq!(blank.text, missing);
+        assert_eq!(blank.advance, glyph.advance);
+        assert!(blank.advance > 0.0);
+        let mut fallback = Vec::new();
+        append_glyph_path(&mut fallback, &blank, crate::core::CssPoint::new(0.0, 0.0));
+        assert_eq!(fallback.len(), 10);
+
+        let real = retain(visible, "DejaVu Sans", missing, false);
+        assert_eq!(real.runs[0].glyphs[0].id, 0);
+        let control = [
+            real,
+            retain(empty, "JetBrainsMono NF", "\u{200d}", false),
+            retain(empty, "JetBrainsMono NF", missing, true),
+            retain(empty, "JetBrainsMono NF", "O", false),
+        ];
+        for shaped in control {
+            let mut replacements = Vec::new();
+            for run in &shaped.runs {
+                append_missing_glyph_boxes(
+                    &mut replacements,
+                    run,
+                    crate::core::CssPoint::new(0.0, 0.0),
+                );
+            }
+            assert!(replacements.is_empty());
+        }
+    }
+
+    #[test]
+    fn css_inline_baseline_uses_fractional_font_metrics_and_equal_half_leading() {
+        let mut style = TextStyle {
+            css_line_metrics: true,
+            size: 15.75,
+            ..Default::default()
+        };
+        let [ascent, descent, _] = TEXT.with_borrow_mut(|system| {
+            system
+                .first_available_font_metrics(&style)
+                .expect("test font")
+        });
+        let close = |a: f32, b: f32| (a - b).abs() < 0.001;
+        let normal = shape("Ag", &style);
+        assert!(normal.baseline >= normal.ascent - 0.001);
+        assert!(normal.line_height - normal.baseline >= normal.descent - 0.001);
+
+        // Normal includes the extents of the actual fallback glyphs.
+        let with_fallback = shape("A漢😀g", &style);
+        assert!(with_fallback.baseline >= with_fallback.ascent - 0.001);
+        assert!(
+            with_fallback.line_height - with_fallback.baseline >= with_fallback.descent - 0.001
+        );
+
+        for height in [ascent + descent + 0.2, ascent + descent - 2.2] {
+            style.line_height = CssLineHeight::Length(height);
+            for text in [" ", "Ag", "A漢😀g"] {
+                let explicit = shape(text, &style);
+                assert!(close(explicit.line_height, height));
+                assert!(close(
+                    explicit.baseline,
+                    ascent + (height - ascent - descent) * 0.5
+                ));
+            }
+        }
+    }
 
     #[test]
     fn shaped_text_snapshots_share_until_mutated_and_preserve_value_equality() {
@@ -3837,6 +4085,73 @@ mod tests {
             composing: false,
         }));
         assert_eq!(editor.text(), "x");
+    }
+
+    #[test]
+    fn editor_horizontal_keys_skip_interior_grapheme_stops_in_visual_order() {
+        let select = |key| KeyInput {
+            key,
+            code: String::new(),
+            location: 0,
+            state: KeyState::Pressed,
+            modifiers: crate::core::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            repeat: false,
+            composing: false,
+        };
+        for cluster in ["e\u{301}", "👩🏽‍💻", "🇦🇧"] {
+            let value = format!("q{cluster}r");
+            let mut editor = TextEditor::new(&value, &TextStyle::default(), 300.0, false);
+            let end = value.len() - 1;
+            editor.select_byte_range(end, end);
+            assert!(editor.handle_key(&select(Key::ArrowLeft)));
+            assert_eq!(editor.selected_text(), Some(cluster));
+            assert_eq!(editor.control_selection().direction, -1);
+            editor.select_byte_range(1, 1);
+            assert!(editor.handle_key(&select(Key::ArrowRight)));
+            assert_eq!(editor.selected_text(), Some(cluster));
+            assert_eq!(editor.control_selection().direction, 1);
+        }
+        let mut rtl = TextEditor::new("אבג", &TextStyle::default(), 300.0, false);
+        rtl.select_byte_range('א'.len_utf8(), 'א'.len_utf8());
+        assert!(rtl.handle_key(&select(Key::ArrowLeft)));
+        assert_eq!(rtl.selected_text(), Some("ב"));
+    }
+
+    #[test]
+    fn editor_flag_pair_cache_follows_same_length_buffer_changes() {
+        let mut editor = TextEditor::new("🇦🇧🇨🇩", &TextStyle::default(), 300.0, false);
+        let key = KeyInput {
+            key: Key::ArrowLeft,
+            code: String::new(),
+            location: 0,
+            state: KeyState::Pressed,
+            modifiers: crate::core::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            repeat: false,
+            composing: false,
+        };
+        assert!(editor.handle_key(&key));
+        assert_eq!(editor.selected_text(), Some("🇨🇩"));
+        assert_eq!(editor.regional_indicator_run, Some(0..16));
+
+        editor.set_text("😀🇧🇨🇩");
+        editor.select_byte_range(16, 16);
+        assert!(editor.handle_key(&key));
+        assert_eq!(editor.selected_text(), Some("🇩"));
+        assert_eq!(editor.regional_indicator_run, Some(4..16));
+
+        editor.select_byte_range(0, 4);
+        editor.replace_selection("🇦");
+        assert_eq!(editor.raw_text(), "🇦🇧🇨🇩");
+        editor.select_byte_range(16, 16);
+        assert!(editor.handle_key(&key));
+        assert_eq!(editor.selected_text(), Some("🇨🇩"));
+        assert_eq!(editor.regional_indicator_run, Some(0..16));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! TRust JS engine in every build configuration.
 
 use crate::dom::Dom;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// What a page's scripts did, for status and diagnostics.
@@ -459,6 +460,14 @@ pub struct EditableState {
     pub selection: crate::doc::ControlSelection,
 }
 
+/// One system clipboard offer containing the supported text representations.
+/// An offer without representations is an explicit clear.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClipboardContents {
+    pub text: Option<String>,
+    pub html: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum PageCmd {
     Click(usize),
@@ -485,8 +494,8 @@ pub enum PageCmd {
         request: u64,
         error: Option<String>,
     },
-    /// The frontend's answer to `PageEvt::ClipboardWrite`: whether the text reached its system
-    /// clipboard. A frontend without one answers `false`.
+    /// The frontend's answer to `PageEvt::ClipboardWrite` or `PageEvt::ClipboardWriteFormats`.
+    /// A frontend without the requested clipboard support answers `false`.
     ClipboardResult {
         request: u64,
         ok: bool,
@@ -534,8 +543,18 @@ pub enum PageCmd {
     Discard,
     /// The user's copy action (Clipboard API #copy-action): the page fires
     /// `copy`, then the selection's text, or the data its listeners set,
-    /// reaches the frontend as a `PageEvt::ClipboardWrite`.
+    /// reaches the frontend as a clipboard write.
     Copy,
+    CopyWithEditor {
+        /// A frontend text-selection projection for controls without a DOM text-selection API.
+        editor: EditableState,
+    },
+    /// The Clipboard API paste action on the currently focused navigable.
+    Paste {
+        text: Option<String>,
+        /// The native cursor for controls without a DOM text-selection API.
+        editor: Option<EditableState>,
+    },
     /// The frontend's answer to `PageEvt::FullscreenRequest` (whether its
     /// viewport now fills the screen) or `PageEvt::FullscreenExit`, sent after
     /// the resized viewport.
@@ -559,6 +578,7 @@ pub enum PageCmd {
         dx: f64,
         dy: f64,
     },
+    Wheel(WheelInput),
     /// Actual pointer transitions, before the separate primary click action.
     Touch(crate::touch::TouchInput),
     PointerButton {
@@ -588,6 +608,10 @@ pub enum PageCmd {
         input: crate::core::KeyInput,
         text: Option<String>,
     },
+    /// A native paste shortcut waits for keydown cancellation before reading the clipboard.
+    PasteKey(crate::core::KeyInput),
+    /// A native copy shortcut waits for keydown cancellation before its default action.
+    CopyKey(crate::core::KeyInput),
     SetValue {
         node: usize,
         value: String,
@@ -694,6 +718,7 @@ impl PageCmd {
                 | Self::PointerMotion { .. }
                 | Self::LockedPointerButton { .. }
                 | Self::LockedWheel { .. }
+                | Self::Wheel(_)
                 | Self::PointerButton { .. }
                 | Self::Touch(_)
                 | Self::Focus(_)
@@ -702,6 +727,8 @@ impl PageCmd {
                 | Self::SelectPick { .. }
                 | Self::Key { .. }
                 | Self::EditKey { .. }
+                | Self::PasteKey(_)
+                | Self::CopyKey(_)
                 | Self::SetValue { .. }
                 | Self::EditText { .. }
                 | Self::StepNumber { .. }
@@ -711,6 +738,8 @@ impl PageCmd {
                 | Self::Hover { .. }
                 | Self::SetScroll { .. }
                 | Self::Copy
+                | Self::CopyWithEditor { .. }
+                | Self::Paste { .. }
         )
     }
 }
@@ -783,6 +812,30 @@ pub(crate) struct PageHover {
     pub(crate) x: f64,
     pub(crate) y: f64,
     pub(crate) metadata: PointerMetadata,
+}
+
+/// Normalized native wheel input and the retained scrollport chain under its
+/// pointer. A live page dispatches the event before committing its default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WheelInput {
+    pub target_hint: Option<usize>,
+    pub position: crate::core::CssPoint,
+    pub delta: crate::core::CssPoint,
+    pub metadata: PointerMetadata,
+    pub at: Instant,
+    pub begins: bool,
+    pub ends: bool,
+    /// The frontend observed no possible blocking listener when sampling
+    /// this input and already owns the visual default and its scroll writes.
+    pub frontend_default: bool,
+    pub chain: Vec<WheelScrollport>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelScrollport {
+    pub node: usize,
+    pub axes: [bool; 2],
+    pub contain_overscroll: [bool; 2],
 }
 
 /// Observed native input, kept intact through coalescing and iframe routing.
@@ -1048,16 +1101,24 @@ pub enum PageEvt {
         x: f64,
         y: f64,
     },
+    /// The actor's decision for a wheel default follows its scroll writes.
+    WheelDefaultSettled,
     PointerLock {
         request: u64,
         node: Option<usize>,
         unadjusted: bool,
     },
-    /// Clipboard API #dom-clipboard-writetext after its permission check: place `text` on the
-    /// frontend's system clipboard and answer with `PageCmd::ClipboardResult`.
+    /// Clipboard API: place plain text on the frontend's system clipboard
+    /// and answer with `PageCmd::ClipboardResult`.
     ClipboardWrite {
         request: u64,
         text: String,
+    },
+    /// Clipboard API #to-write-content-to-clipboard: an offer with HTML
+    /// or an explicit clear, answered with `PageCmd::ClipboardResult`.
+    ClipboardWriteFormats {
+        request: u64,
+        contents: ClipboardContents,
     },
     /// HTML #show-the-picker,-if-applicable: display a file prompt and answer with
     /// `PageCmd::FilePickerResult`. A frontend without a picker answers `None` (dismissed).
@@ -1201,6 +1262,39 @@ impl Drop for EngineLife {
     }
 }
 
+/// Synchronous observation of potential nonpassive wheel listeners. Keep
+/// the markup hint and explicit-listener count in one word so the frontend
+/// can observe only a moment at which both were absent.
+#[derive(Debug, Default)]
+pub(crate) struct WheelCancellation(AtomicUsize);
+
+impl WheelCancellation {
+    const INLINE_HANDLER: usize = 1 << (usize::BITS - 1);
+
+    pub(crate) fn has_inline_handler(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & Self::INLINE_HANDLER != 0
+    }
+
+    pub(crate) fn note_inline_handler(&self) {
+        self.0.fetch_or(Self::INLINE_HANDLER, Ordering::Release);
+    }
+
+    pub(crate) fn change_listener_count(&self, change: isize) {
+        let _ = self
+            .0
+            .try_update(Ordering::Release, Ordering::Relaxed, |state| {
+                let count = (state & !Self::INLINE_HANDLER)
+                    .saturating_add_signed(change)
+                    .min(!Self::INLINE_HANDLER);
+                Some((state & Self::INLINE_HANDLER) | count)
+            });
+    }
+
+    fn requires_decision(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+}
+
 /// A browsing context group (HTML #browsing-context-group-set) whose
 /// top-level traversables one page actor's Agent runs: what its frontends
 /// share with the actor. A group begins with the page actor's first
@@ -1218,6 +1312,7 @@ pub struct GroupShared {
     /// presents from.
     cache: std::sync::Arc<crate::http::PageCache>,
     blobs: BlobMap,
+    wheel_cancellation: std::sync::Arc<WheelCancellation>,
 }
 
 impl GroupShared {
@@ -1233,7 +1328,12 @@ impl GroupShared {
             life: std::sync::Arc::downgrade(life),
             cache,
             blobs,
+            wheel_cancellation: Default::default(),
         })
+    }
+
+    pub(crate) fn wheel_cancellation(&self) -> std::sync::Arc<WheelCancellation> {
+        self.wheel_cancellation.clone()
     }
 
     /// The actor's count of the group's traversables changed.
@@ -1374,6 +1474,15 @@ impl PageHandle {
     /// navigation while it shares its browsing context group with others.
     pub fn link(&self) -> &TraversableLink {
         &self.state.link
+    }
+
+    pub(crate) fn wheel_needs_actor_default(&self) -> bool {
+        self.state
+            .link
+            .0
+            .group
+            .wheel_cancellation
+            .requires_decision()
     }
 
     pub fn try_send_user(
@@ -1988,13 +2097,24 @@ fn clickable_set_in(
             .map(|&(node, _)| node)
             .filter(|&node| dom.has_tabindex(node)),
     );
-    let has_forms = walk.iter().any(|&(node, _)| {
-        matches!(
-            dom.tag_name(node),
-            Some("form" | "input" | "button" | "select" | "textarea")
-        ) || dom.is_contenteditable_host(node)
-    });
-    let has_any = !clickable.is_empty() || has_forms;
+    // A handler content attribute enables native wheel input on a page with
+    // no script element or other interactive boxes.
+    let has_any = !clickable.is_empty()
+        || walk.iter().any(|&(node, _)| {
+            matches!(
+                dom.tag_name(node),
+                Some("form" | "input" | "button" | "select" | "textarea")
+            ) || dom.is_contenteditable_host(node)
+                || (dom.get_attribute_ns(node, None, "onwheel").is_some()
+                    && matches!(
+                        dom.namespace_uri(node),
+                        Some(
+                            "http://www.w3.org/1999/xhtml"
+                                | "http://www.w3.org/2000/svg"
+                                | "http://www.w3.org/1998/Math/MathML"
+                        )
+                    ))
+        });
     (clickable, has_any)
 }
 

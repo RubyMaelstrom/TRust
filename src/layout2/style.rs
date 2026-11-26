@@ -1737,6 +1737,7 @@ pub(crate) struct InlineStyle {
     /// optical sizing, synthesis and size adjustment; `None` when initial.
     pub typography: Option<std::sync::Arc<crate::text::FontTypography>>,
     pub line_height: crate::text::CssLineHeight,
+    css_line_metrics: bool,
     pub vertical_align: VerticalAlign,
     /// Within-word break opportunities (`overflow-wrap`/`word-break`).
     pub brk: WordBrk,
@@ -1872,6 +1873,7 @@ impl InlineStyle {
             font_italic: false,
             typography: None,
             line_height: crate::text::CssLineHeight::Normal,
+            css_line_metrics: true,
             vertical_align: VerticalAlign::Baseline,
             brk: WordBrk::Normal,
             keep_all: false,
@@ -1934,7 +1936,15 @@ impl InlineStyle {
         let mut s = parent.clone();
         s.node = id;
         s.pseudo = None;
-        match dom.tag_name(id) {
+        let tag = dom.tag_name(id);
+        // HTML Rendering #form-controls and CSS UI 4 #appearance-switching:
+        // the widget value and insertion caret form one editing surface even
+        // when the author styles that widget. Keep its paint and the native
+        // editor on their shared metrics policy. Ordinary inline text,
+        // including contenteditable, uses CSS Inline bounds.
+        s.css_line_metrics = !(matches!(tag, Some("textarea" | "input"))
+            && dom.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml"));
+        match tag {
             Some("a") => {
                 if let Some(href) = dom.attr(id, "href") {
                     s.link = Some(if dom.render_clickable(id) {
@@ -2135,6 +2145,7 @@ impl InlineStyle {
             letter_spacing: self.letter,
             word_spacing: self.word,
             line_height: self.line_height,
+            css_line_metrics: self.css_line_metrics,
             underline: self.emph.underline,
             strikethrough: self.emph.strike,
             typography: self.typography.clone(),

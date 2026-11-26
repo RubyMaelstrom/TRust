@@ -176,6 +176,7 @@ impl Dom {
                 document_encodings,
                 script_fonts,
                 input_values,
+                form_reference_inputs,
                 element_states,
                 control_selections,
                 shadow_roots,
@@ -415,6 +416,7 @@ impl Dom {
         );
         set!(
             pending_allocations,
+            form_reference_inputs,
             hover_hosts,
             paint_patch_hosts,
             render_clickables,

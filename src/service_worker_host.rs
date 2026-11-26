@@ -29,6 +29,7 @@ pub(super) struct Profile {
     budget: Arc<scripts::Budget>,
     handle: tokio::runtime::Handle,
     storage: Weak<StorageMap>,
+    http_cache: Arc<crate::http::response_cache::Cache>,
     blobs: crate::js::BlobMap,
     ports: Arc<Mutex<message_port_host::Registry>>,
     permissions: PermissionStore,
@@ -37,6 +38,19 @@ pub(super) struct Profile {
 }
 
 static PROFILES: Mutex<Vec<(Weak<StorageMap>, Arc<Profile>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn forget_http_cache_site(storage: &crate::js::WebStorage, site: &str) {
+    let key = Arc::downgrade(storage);
+    let profile = PROFILES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(owner, _)| owner.ptr_eq(&key))
+        .map(|(_, profile)| profile.clone());
+    if let Some(profile) = profile {
+        profile.http_cache.forget_site(site);
+    }
+}
 
 fn profile(state: &HostState) -> Option<Arc<Profile>> {
     let handle = state.network.as_ref()?.handle.clone();
@@ -98,6 +112,7 @@ fn profile_for(
             budget: Arc::default(),
             handle,
             storage: key.clone(),
+            http_cache: Arc::default(),
             blobs,
             ports,
             permissions,

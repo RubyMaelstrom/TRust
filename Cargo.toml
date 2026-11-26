@@ -288,6 +288,9 @@ rustix = { version = "1.1.5", features = ["fs", "thread"] }
 # QueryPointer supplies the drop target's position (HTML DnD's immediate user
 # selection). The same x11rb release winit already uses; pure Rust connection.
 x11rb = { version = "0.13.2", default-features = false }
+# Arboard already links this Wayland backend. HTML-only offers must disable
+# its optional plain text MIME aliases (Clipboard API #writing-to-clipboard).
+wl-clipboard-rs = "0.9.4"
 # Inline media audio output speaks the PulseAudio native protocol (served by
 # PulseAudio and by PipeWire's pipewire-pulse), like Firefox and Chrome, in
 # pure Rust: no libpulse at build or run time (`media::audio::pulse`).

@@ -2574,9 +2574,11 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                     );
                 }
                 let label_hidden = placeholder_paint.as_ref().is_some_and(|p| p.hidden);
-                // A control's label and generated text are not the
-                // document's text; only a Text node's runs are selectable.
-                let mut selection = if form_piece || piece.control_text.is_some() {
+                // Selection API §2 and CSS Pseudo 4 #highlight-bounds:
+                // laid-out DOM Text keeps its source spans even when the
+                // inline context uses a form kind for activation routing.
+                // Native control values and generated labels have no spans.
+                let mut selection = if piece.sources.is_empty() {
                     RunSelection::default()
                 } else {
                     RunSelection {

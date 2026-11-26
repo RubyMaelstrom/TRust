@@ -2,6 +2,7 @@
 //! Parse only authenticated HTTPS advertisements for the final `h3` ALPN.
 //! Alternatives change the connection endpoint, never the HTTP origin.
 
+use super::wire::{split_quoted_fields as split, unquote};
 use super::{FetchTiming, Headers};
 use std::time::{Duration, SystemTime};
 
@@ -20,63 +21,11 @@ impl Alternative {
     }
 }
 
-// HTTP quoted-string, including quoted-pair; commas and semicolons inside
-// quotes are not separators. Reject dangling escapes/unbalanced quotes.
-fn split(value: &str, separator: u8) -> Option<Vec<&str>> {
-    let mut result = Vec::new();
-    let (mut quoted, mut escaped, mut start) = (false, false, 0);
-    for (i, byte) in value.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match byte {
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            b if b == separator && !quoted => {
-                result.push(value[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if quoted || escaped {
-        return None;
-    }
-    result.push(value[start..].trim());
-    Some(result)
-}
-
 fn token(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-fn unquote(value: &str) -> Option<String> {
-    let value = value.strip_prefix('"')?.strip_suffix('"')?;
-    let mut result = Vec::with_capacity(value.len());
-    let mut escaped = false;
-    for b in value.bytes() {
-        if b < 0x20 && b != b'\t' || b == 0x7f {
-            return None;
-        }
-        if escaped {
-            result.push(b);
-            escaped = false;
-        } else if b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
-            return None;
-        } else {
-            result.push(b);
-        }
-    }
-    if escaped {
-        return None;
-    }
-    String::from_utf8(result).ok()
 }
 
 fn authority(value: &str, origin: &str) -> Option<Alternative> {

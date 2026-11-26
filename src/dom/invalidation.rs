@@ -2471,6 +2471,75 @@ impl Dom {
         false
     }
 
+    /// HTML #radio-button-group and #reset-the-form-owner. Moving a form
+    /// or radio can change a group. An ordinary ID can change the first
+    /// element found for an explicit form reference in the same tree.
+    fn structure_may_change_radio_groups(&self, parent: NodeId, changed: &[NodeId]) -> bool {
+        const MAX_EDITED_NODES: usize = 128;
+        const MAX_FORM_REFERENCES: usize = 64;
+        if changed.is_empty() {
+            return true;
+        }
+        let conservative = || {
+            changed
+                .iter()
+                .any(|&node| !self.is_valid(node) || self.subtree_has_radio_group_member(node))
+        };
+        if changed.len() > MAX_EDITED_NODES
+            || changed.iter().any(|&id| id == parent || !self.is_valid(id))
+        {
+            // In-place CharacterData mutations can use the parent as their
+            // own witness. Keep the existing conservative subtree check.
+            return conservative();
+        }
+        let mut targets = None;
+        // Only the changed ordinary subtree can alter this tree's IDs and
+        // radio membership. Nested shadow trees retain their own groups and
+        // are handled by the tree operation's subtree invalidation.
+        let elements = changed
+            .iter()
+            .flat_map(|&root| std::iter::once(root).chain(self.descendants(root)));
+        for (index, node) in elements.enumerate() {
+            if index == MAX_EDITED_NODES {
+                // A large edit that already had a local proof keeps it.
+                return conservative();
+            }
+            match self.tag_name(node) {
+                Some("form") => return true,
+                Some("input") if self.input_type(node) == "radio" => return true,
+                _ => {}
+            }
+            if self.form_reference_inputs.is_empty() {
+                continue;
+            }
+            let Some(id) = self.attr(node, "id").filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if self.form_reference_inputs.len() > MAX_FORM_REFERENCES {
+                return true;
+            }
+            let targets = targets.get_or_insert_with(|| {
+                let view = self.style_view();
+                let root = view.tree_root(parent);
+                let scope = view.tree_scope(parent);
+                self.form_reference_inputs
+                    .iter()
+                    .filter_map(|&input| {
+                        let target = self.attr(input, "form").filter(|form| !form.is_empty())?;
+                        (self.input_type(input) == "radio"
+                            && view.tree_scope(input) == scope
+                            && view.tree_root(input) == root)
+                            .then_some(target)
+                    })
+                    .collect::<FxHashSet<_>>()
+            });
+            if targets.contains(id) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// DOM #find-slotables and CSS Shadow 1 #flattening, #slotted-pseudo: a
     /// child-list change can reassign slottables, which changes `::slotted()`
     /// matches and the flat-tree parent their inherited values come from.
@@ -2530,8 +2599,7 @@ impl Dom {
                     && !(dependencies.text_direction
                         && self.text_may_change_direction(parent))
                     && !(dependencies.indeterminate
-                        && (changed.is_empty()
-                            || changed.iter().any(|&node| self.subtree_has_radio_group_member(node))))
+                        && self.structure_may_change_radio_groups(parent, changed))
                     && !(dependencies.text_placeholder
                         && self.tag_name(parent) == Some("textarea"))
                     && !(dependencies.form_state
@@ -5804,6 +5872,48 @@ mod tests {
         assert_eq!(value(&dom, "status", "color").as_deref(), Some("green"));
         assert_matches_full_scan(&dom);
         assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn ordinary_ids_only_escalate_matching_local_explicit_radio_forms() {
+        let mut dom = Dom::parse_document(
+            "<form id=target></form><section id=edits></section>             <input id=control type=text form=target><div id=shadow></div>",
+        );
+        let edits = dom.get_by_id("edits").unwrap();
+        let control = dom.get_by_id("control").unwrap();
+        let edited = dom.create_element("span");
+        dom.set_attr(edited, "id", "target");
+        assert!(dom.form_reference_inputs.contains(&control));
+        assert!(!dom.structure_may_change_radio_groups(edits, &[edited]));
+
+        dom.set_attr(control, "type", "radio");
+        assert!(dom.structure_may_change_radio_groups(edits, &[edited]));
+        dom.set_attr(edited, "id", "unrelated");
+        assert!(!dom.structure_may_change_radio_groups(edits, &[edited]));
+
+        let shadow = dom.attach_shadow(dom.get_by_id("shadow").unwrap());
+        dom.set_attr(edited, "id", "target");
+        assert!(!dom.structure_may_change_radio_groups(shadow, &[edited]));
+        dom.append(shadow, control);
+        assert!(dom.structure_may_change_radio_groups(shadow, &[edited]));
+        assert!(!dom.structure_may_change_radio_groups(edits, &[edited]));
+
+        dom.remove_attr(control, "form");
+        assert!(!dom.form_reference_inputs.contains(&control));
+        assert!(!dom.structure_may_change_radio_groups(shadow, &[edited]));
+        assert!(dom.structure_may_change_radio_groups(shadow, &[control]));
+        assert!(dom.structure_may_change_radio_groups(edits, &[]));
+        assert!(dom.structure_may_change_radio_groups(edits, &[NodeId::MAX]));
+
+        let instruction = dom.create_processing_instruction("probe", "data");
+        assert!(!dom.structure_may_change_radio_groups(instruction, &[instruction]));
+
+        let wider_edit = dom.create_element("div");
+        for _ in 0..130 {
+            let ordinary = dom.create_element("span");
+            dom.append(wider_edit, ordinary);
+        }
+        assert!(!dom.structure_may_change_radio_groups(edits, &[wider_edit]));
     }
 
     #[test]

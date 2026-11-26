@@ -41,7 +41,7 @@ opening.onupgradeneeded = (event) => {
     check(opening.transaction.mode === "versionchange", "upgrade transaction mode");
     const store = db.createObjectStore("people", { keyPath: "id" });
     store.createIndex("byName", "name", { unique: true });
-    db.createObjectStore("plain", { autoIncrement: true });
+    db.createObjectStore("plain", { autoIncrement: true }).createIndex("label", "label", { unique: true });
 };
 const db = await promised(opening);
 check(db.version === 1 && db.objectStoreNames instanceof DOMStringList && db.objectStoreNames.length === 2 &&
@@ -51,7 +51,7 @@ const write = db.transaction(["people", "plain"], "readwrite");
 const people = write.objectStore("people");
 people.put({ id: 1, name: "ada" });
 people.put({ id: 2, name: "bob" });
-const autoKey = write.objectStore("plain").add({ any: "value" });
+const autoKey = write.objectStore("plain").add({ label: "original" });
 // #request-construct: request -> transaction -> connection. A capture
 // listener on the connection runs first; the error event bubbles back up.
 const path = [];
@@ -64,6 +64,56 @@ await done(write);
 check(path.join() === "db-capture:1:true,request:2:ConstraintError,tx-bubble:3:3,db-bubble:3",
     "request error event path " + path.join());
 check(autoKey.result === 1, "the key generator starts at 1");
+
+// #object-store-storage-operation and #key-generator-construct: rejected
+// writes leave both records and the generator unchanged even if the request's
+// error is canceled and the transaction continues.
+const rollback = db.transaction("plain", "readwrite");
+const generated = rollback.objectStore("plain");
+const failedKeys = [];
+function expectConstraint(request) {
+    request.onerror = (event) => {
+        event.preventDefault();
+        failedKeys.push(request.error.name);
+    };
+}
+expectConstraint(generated.add({ label: "original" }));
+expectConstraint(generated.put({ label: "original" }, 40));
+const valid = generated.add({ label: "next" });
+const overwrite = generated.put({ label: "original", replaced: true }, 1);
+await done(rollback);
+check(failedKeys.join(",") === "ConstraintError,ConstraintError" && valid.result === 2 && overwrite.result === 1,
+    "failed generated and explicit writes do not advance the key generator");
+const keyRollbackRead = db.transaction("plain");
+const keyRollbackStore = keyRollbackRead.objectStore("plain");
+const kept = promised(keyRollbackStore.get(1));
+const rejected = promised(keyRollbackStore.get(40));
+const doneReadingRollback = done(keyRollbackRead);
+check((await kept).replaced === true && await rejected === undefined,
+    "only successful records are visible after request rollback");
+await doneReadingRollback;
+
+// #key-generator-construct: 2^53 is available once. The next generated
+// put must fail instead of overwriting it, and clear does not reset it.
+const maxKey = 9007199254740992;
+const atLimit = db.transaction("plain", "readwrite");
+const limitedStore = atLimit.objectStore("plain");
+limitedStore.put({ label: "before max" }, maxKey - 1);
+const lastKey = limitedStore.add({ label: "max" });
+const cannotOverwrite = limitedStore.put({ label: "bad overwrite" });
+expectConstraint(cannotOverwrite);
+const retained = promised(limitedStore.get(maxKey));
+await done(atLimit);
+check(lastKey.result === maxKey && cannotOverwrite.error.name === "ConstraintError"
+    && (await retained).label === "max", "exhaustion cannot overwrite the maximum key");
+
+const clearAtLimit = db.transaction("plain", "readwrite");
+const clearingStore = clearAtLimit.objectStore("plain");
+clearingStore.clear();
+const stillExhausted = clearingStore.put({ label: "after clear" });
+expectConstraint(stillExhausted);
+await done(clearAtLimit);
+check(stillExhausted.error.name === "ConstraintError", "clear does not restart an exhausted generator");
 
 // A listener exception aborts its transaction with AbortError.
 const throwing = db.transaction("people", "readwrite");
@@ -109,11 +159,23 @@ db.onversionchange = (event) => {
 };
 const upgrade = indexedDB.open(name, 2);
 upgrade.onblocked = (event) => versionLog.push("blocked:" + event.oldVersion + ":" + event.newVersion);
-upgrade.onupgradeneeded = (event) => versionLog.push("upgrade:" + event.oldVersion + ":" + event.newVersion);
+upgrade.onupgradeneeded = (event) => {
+    versionLog.push("upgrade:" + event.oldVersion + ":" + event.newVersion);
+    upgrade.result.createObjectStore("infinite", { autoIncrement: true });
+};
 const upgraded = await promised(upgrade);
 check(versionLog.join() === "versionchange:1:2,blocked:1:2,upgrade:1:2", "version change " + versionLog.join());
 const listed = await indexedDB.databases();
 check(listed.some((info) => info.name === name && info.version === 2), "databases() lists the database");
+const infinite = upgraded.transaction("infinite", "readwrite");
+const infiniteStore = infinite.objectStore("infinite");
+infiniteStore.put("numeric infinity", Infinity);
+const noGeneratedKey = infiniteStore.put("no generated key");
+expectConstraint(noGeneratedKey);
+const infinityValue = promised(infiniteStore.get(Infinity));
+await done(infinite);
+check(noGeneratedKey.error.name === "ConstraintError" && await infinityValue === "numeric infinity",
+    "an explicit positive infinity exhausts the generator and remains a valid key");
 upgraded.close();
 const removed = indexedDB.deleteDatabase(name);
 const removal = await new Promise((resolve) => { removed.onsuccess = (event) => resolve(event); });

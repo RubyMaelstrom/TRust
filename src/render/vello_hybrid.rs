@@ -2334,11 +2334,17 @@ fn paint_glyphs(
                     .map_or(default, |[r, g, b]| PaintColor::Rgba(r, g, b, 255)),
             ));
         }
+        let has_missing_character = std::cell::Cell::new(false);
         let glyphs = || {
-            run.glyphs.iter().map(|glyph| glifo::Glyph {
-                id: glyph.id,
-                x: origin.x + glyph.x,
-                y: origin.y + glyph.y,
+            run.glyphs.iter().map(|glyph| {
+                if glyph.is_missing_character() {
+                    has_missing_character.set(true);
+                }
+                glifo::Glyph {
+                    id: glyph.id,
+                    x: origin.x + glyph.x,
+                    y: origin.y + glyph.y,
+                }
             })
         };
         let skew = run.synthetic_oblique_skew();
@@ -2363,6 +2369,11 @@ fn paint_glyphs(
                 stroke = stroke.glyph_transform(Affine::skew(skew, 0.0));
             }
             let _ = stroke.stroke_glyphs(glyphs());
+        }
+        if has_missing_character.get()
+            && let Some(path) = super::vello_cpu::missing_glyph_path(run, origin)
+        {
+            target.fill_path(&path);
         }
     }
 }

@@ -71,7 +71,9 @@ mod replaced;
 mod session;
 mod spatial;
 mod sticky;
-pub(crate) use overflow::{Overflow, clamp_scroll_axis, scroll_reverse};
+pub(crate) use overflow::{
+    Overflow, clamp_scroll_axis, scroll_reverse, viewport_overflow_disabled,
+};
 mod stretch;
 mod style;
 mod table;
@@ -4139,7 +4141,7 @@ mod tests {
         // effect on the first line box undefined; Gecko and Blink grow a
         // list item's first line to hold a taller marker, which sits on its
         // baseline, and give an item without line boxes one for its marker.
-        // Heights measured in LibreWolf 153 and Chromium.
+        // LibreWolf 153 and Chromium exhibit the same marker participation.
         let html = r#"<!doctype html><body style="margin:0;font:16px/20px sans-serif">
             <ul style="margin:0;padding-left:40px;list-style-image:url(tall.png)">
               <li id=a>a</li><li id=b><p style="margin:0">b</p></li><li id=c></li></ul>
@@ -4154,9 +4156,16 @@ mod tests {
         let layout = lay_graphical(html, 400.0, &images);
         let rect = |id: &str| layout.boxes[&dom.get_by_id(id).unwrap()];
         let heights = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|id| rect(id).height);
-        assert_eq!(heights, [45.0, 45.0, 45.0, 20.0, 20.0, 30.0, 50.0, 20.0]);
+        // CSS Inline 3 #inline-height: the 20px strut gives its font half
+        // the leading on each side. The 40px image raises the ascent alone.
+        let font = crate::text::shape(" ", &crate::text::TextStyle::default());
+        let half_leading = (20.0 - font.ascent - font.descent) * 0.5;
+        let tall_height = f64::from(40.0 + (font.descent + half_leading));
+        assert_eq!(heights[..3], [tall_height; 3]);
+        assert_eq!(heights[3..], [20.0, 20.0, 30.0, 50.0, 20.0]);
         // The tall markers start at their items' tops and stand on the text
-        // baseline; every bullet lies within its item.
+        // baseline in CSS pixels. Replaced image paint snaps its edges to
+        // device pixels at this fixture's device scale of one.
         let markers: Vec<_> = layout
             .paint
             .primitives
@@ -4168,20 +4177,30 @@ mod tests {
             .collect();
         assert_eq!(markers.len(), 3);
         for (marker, id) in markers.iter().zip(["a", "b", "c"]) {
-            assert_eq!(f64::from(marker.y), rect(id).top, "{id}");
+            let top = rect(id).top;
+            assert_eq!(f64::from(marker.y), top.round(), "{id}");
+            assert_eq!(
+                f64::from(marker.y + marker.height),
+                (top + 40.0).round(),
+                "{id}"
+            );
         }
-        let baseline = layout
-            .paint
-            .primitives
-            .iter()
-            .find_map(|primitive| match primitive {
-                crate::render::Primitive::GlyphRun { origin, shaped, .. } if shaped.text == "a" => {
-                    Some(origin.y + shaped.baseline)
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!((markers[0].y + markers[0].height - baseline).abs() < 0.5);
+        for id in ["a", "b"] {
+            let baseline = layout
+                .paint
+                .primitives
+                .iter()
+                .find_map(|primitive| match primitive {
+                    crate::render::Primitive::GlyphRun { origin, shaped, .. }
+                        if shaped.text == id =>
+                    {
+                        Some(origin.y + shaped.baseline)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(f64::from(baseline), rect(id).top + 40.0, "{id}");
+        }
         for id in ["e", "f", "h"] {
             let item = rect(id);
             let bullet = layout
@@ -5658,19 +5677,56 @@ mod tests {
         assert_eq!(layout.boxes[&dom.get_by_id("blk").unwrap()].left, 350.0);
         // #aspect-ratio-minimum: content wider than the ratio still fits.
         assert!(width("txt") > 30.0, "{}", width("txt"));
-        // The generated square paints 15px wide on the line.
-        let blue = crate::render::headless::render_paint(
+        use crate::render::{PaintBrush, PaintColor, PaintShape, Primitive};
+        let mut blue_squares = layout
+            .paint
+            .primitives
+            .iter()
+            .filter_map(|command| match command {
+                Primitive::Fill {
+                    shape: PaintShape::Rect(rect),
+                    brush: PaintBrush::Solid(PaintColor::Rgba(0, 0, 255, 255)),
+                } => Some(*rect),
+                _ => None,
+            });
+        let square = blue_squares.next().expect("generated blue square");
+        assert!(blue_squares.next().is_none());
+        assert_eq!((square.width, square.height), (15.0, 15.0));
+        let frame = crate::render::headless::render_paint(
             &layout.paint,
             crate::core::CssSize::new(800.0, 600.0),
         )
-        .unwrap()
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|p| p[0] < 30 && p[1] < 30 && p[2] > 200)
-        .count();
-        assert_eq!(blue, 15 * 15);
+        .unwrap();
+        let overlap = |start: f32, size: f32, pixel: u32| {
+            let start = f64::from(start);
+            let pixel = f64::from(pixel);
+            ((start + f64::from(size)).min(pixel + 1.0) - start.max(pixel)).max(0.0)
+        };
+        // Compositing 1 #simplealphacompositing: opaque blue on white keeps
+        // blue and alpha at 255. Red and green show the uncovered fraction.
+        // A single rounded 8-bit channel contributes at most half a unit
+        // of error per partially covered pixel. Fully covered pixels are exact.
+        let mut blue_coverage = 0.0;
+        let mut rounding_budget = 0.0;
+        for (index, &[r, g, b, a]) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
+            let [x, y] = [
+                index as u32 % frame.size.width,
+                index as u32 / frame.size.width,
+            ];
+            let coverage = overlap(square.x, square.width, x) * overlap(square.y, square.height, y);
+            if coverage == 0.0 {
+                assert_eq!(r, b, "unexpected blue at {x},{y}");
+                continue;
+            }
+            assert_eq!((r, b, a), (g, 255, 255), "{x},{y}");
+            let channel_error = (f64::from(r) - 255.0 * (1.0 - coverage)).abs();
+            assert!(channel_error <= 0.5, "{x},{y}: {channel_error}");
+            blue_coverage += f64::from(b - r);
+            if coverage < 1.0 {
+                rounding_budget += 0.5;
+            }
+        }
+        assert!((blue_coverage - 225.0 * 255.0).abs() <= rounding_budget);
     }
 
     #[test]
@@ -7185,6 +7241,33 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn document_text_and_native_widgets_use_their_own_line_metrics() {
+        let dom = Dom::parse_document(
+            "<!doctype html><section id=parent style='font-size:15.75px;line-height:1.125'>\
+             <span id=ordinary>Text</span><span id=editable contenteditable>Text</span>\
+             <textarea id=area style='appearance:none'>Text</textarea>\
+             <input id=field type=text value='Text'></section>",
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let parent = style::InlineStyle::derive(
+            &dom,
+            dom.get_by_id("parent").unwrap(),
+            &style::InlineStyle::root(),
+            &base,
+        );
+        for (id, css_metrics) in [
+            ("ordinary", true),
+            ("editable", true),
+            ("area", false),
+            ("field", false),
+        ] {
+            let style =
+                style::InlineStyle::derive(&dom, dom.get_by_id(id).unwrap(), &parent, &base);
+            assert_eq!(style.text_style().css_line_metrics, css_metrics, "{id}");
+        }
+    }
+
+    #[test]
     fn textarea_native_caret_uses_the_painted_word_breaks() {
         // CSS Text 3 #overflow-wrap-property: a long unbroken token wraps
         // when allowed by the widget's line-breaking rules. The native
@@ -7808,6 +7891,7 @@ b</xmp></body>"#;
                 family: "monospace".into(),
                 size: 20.,
                 weight: 700.,
+                css_line_metrics: true,
                 ..Default::default()
             },
         );
@@ -11342,6 +11426,44 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn definite_column_lays_out_content_at_the_used_main_size() {
+        // Flexbox 1 #algo-main-item, #algo-cross-item, and #definite-sizes.
+        // The basis and main-axis limits are known before laying either
+        // subtree. Percentage heights and abspos geometry still use the
+        // resolved sizes after flexing.
+        let dom = Dom::parse_document(
+            r#"<!doctype html><body style="margin:0">
+            <div style="height:200px;width:300px;display:flex;flex-direction:column">
+              <div id="item" style="flex:1 1 25%;overflow:auto;position:relative;padding-left:1.25px;padding-right:2.75px">
+                <div id="half" style="height:50%"></div>
+                <div id="abs" style="position:absolute;top:25%;width:10px;height:20px"></div>
+              </div>
+              <div id="tail" style="flex:0 0 40px;min-height:0">End</div>
+            </div>"#,
+        );
+        let base = Url::parse("http://example.com/").unwrap();
+        let (layout, work) = diagnostics::measure(|| {
+            lay_out_graphical(
+                &dom,
+                &base,
+                Viewport::new(400.0, 300.0),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+        });
+        let box_of = |id| layout.boxes[&dom.get_by_id(id).unwrap()];
+        assert_eq!(
+            (box_of("item").width, box_of("item").height),
+            (300.0, 160.0)
+        );
+        assert_eq!(box_of("half").height, 80.0);
+        assert_eq!(box_of("abs").top, 40.0);
+        assert_eq!((box_of("tail").top, box_of("tail").height), (160.0, 40.0));
+        assert_eq!(work.samples[diagnostics::Op::ItemCompute as usize].calls, 3);
+    }
+
+    #[test]
     fn column_align_items_center_centers_fixed_width_item() {
         // The Steam-login-card shape: a bounded card centered in a column.
         let out = lay(
@@ -13890,6 +14012,87 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn flex_and_grid_used_width_reaches_table_columns() {
+        for (container, table_style, expected_width, fixed) in [
+            ("display:flex;flex-direction:column", "", 600., false),
+            (
+                "display:flex;flex-direction:column",
+                "max-width:300px",
+                300.,
+                false,
+            ),
+            (
+                "display:flex;flex-direction:column;align-items:start",
+                "min-width:300px",
+                300.,
+                false,
+            ),
+            ("display:flex", "flex:1 1 0px", 600., false),
+            ("display:grid", "", 600., false),
+            (
+                "display:flex;flex-direction:column",
+                "table-layout:fixed",
+                600.,
+                false,
+            ),
+            (
+                "display:flex;flex-direction:column",
+                "table-layout:fixed;width:100%",
+                600.,
+                true,
+            ),
+        ] {
+            let (dom, boxes) = collapsed_fixture(&format!(
+                r#"<style>table{{border-spacing:0}}td{{padding:0}}</style>
+                <div style="width:600px;{container}">
+                <table id=table style="{table_style}"><tr><td id=a>long heading</td><td id=b>i</td></tr></table>
+                </div>"#
+            ));
+            let table = rect(&dom, &boxes, "table");
+            let a = rect(&dom, &boxes, "a");
+            let b = rect(&dom, &boxes, "b");
+            assert!(
+                (table.width - expected_width).abs() < 0.01,
+                "{container} {table_style}: {table:?}"
+            );
+            assert!((a.left - table.left).abs() < 0.01, "{a:?} {table:?}");
+            assert!((a.left + a.width - b.left).abs() < 0.01, "{a:?} {b:?}");
+            assert!(
+                (a.width + b.width - expected_width).abs() < 0.01,
+                "{container} {table_style}: {a:?} {b:?}"
+            );
+            if fixed {
+                assert!((a.width - b.width).abs() < 0.01, "{a:?} {b:?}");
+            } else {
+                assert!(a.width > b.width + 1., "{a:?} {b:?}");
+            }
+        }
+
+        for (container, table_style) in [
+            ("display:flex;flex-direction:column;align-items:start", ""),
+            ("display:grid;justify-items:start", ""),
+            ("display:block", ""),
+            (
+                "position:relative;height:80px",
+                "position:absolute;left:0;right:0",
+            ),
+        ] {
+            let (dom, boxes) = collapsed_fixture(&format!(
+                r#"<style>table{{border-spacing:0}}td{{padding:0}}</style>
+                <div style="width:600px;{container}">
+                <table id=table style="{table_style}"><tr><td id=a>long heading</td><td id=b>i</td></tr></table>
+                </div>"#
+            ));
+            let a = rect(&dom, &boxes, "a");
+            let b = rect(&dom, &boxes, "b");
+            assert!(
+                a.width + b.width < 300.,
+                "{container} {table_style}: {a:?} {b:?}"
+            );
+        }
+    }
+
+    #[test]
     fn col_elements_size_their_table_columns() {
         // §17.5.2: a `<col width="10%">` of a width:100% table in a 40-col
         // (320px) band is 32px = 4 cols, so the second column starts at col 4.
@@ -13977,6 +14180,174 @@ b</xmp></body>"#;
             cell_at(&out, "X").0,
             cell_at(&out, "l1").0,
             "CSS top beats the bottom hint"
+        );
+    }
+
+    #[test]
+    fn table_item_reserves_caption_space_before_growing_rows() {
+        for (container, table_css, expected_height, cell_height) in [
+            ("display:flex", "flex-grow:1", 100., 70.),
+            ("display:grid;grid-template-rows:100px", "", 100., 70.),
+            (
+                "display:flex;flex-direction:column",
+                "flex-grow:1",
+                100.,
+                70.,
+            ),
+            ("display:flex", "flex-grow:1;height:60px", 90., 60.),
+            (
+                "display:grid;grid-template-rows:100px",
+                "height:60px",
+                90.,
+                60.,
+            ),
+            (
+                "display:flex;flex-direction:column",
+                "height:60px",
+                90.,
+                60.,
+            ),
+        ] {
+            let (dom, boxes) = collapsed_fixture(&format!(
+                r#"<style>table{{border-spacing:0}}td{{padding:0}}</style>
+                   <div style="width:100px;height:100px;{container}">
+                     <table id=t style="{table_css}">
+                       <caption id=top style="height:10px"></caption>
+                       <caption id=bottom style="height:20px;caption-side:bottom"></caption>
+                       <tr><td id=cell></td></tr>
+                     </table>
+                   </div>"#,
+            ));
+            let [table, top, cell, bottom] =
+                ["t", "top", "cell", "bottom"].map(|id| rect(&dom, &boxes, id));
+            let context = format!("{container};{table_css}");
+            assert_eq!(
+                (table.width, table.height),
+                (100., expected_height),
+                "{context}"
+            );
+            assert_eq!((top.top - table.top, top.height), (0., 10.), "{context}");
+            assert_eq!(
+                (cell.top - table.top, cell.height),
+                (10., cell_height),
+                "{context}"
+            );
+            assert_eq!(
+                (bottom.top - table.top, bottom.height),
+                (cell_height + 10., 20.),
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_item_block_limits_apply_to_the_grid_and_exclude_captions() {
+        for (container, table_css, top, bottom) in [
+            (
+                "display:flex;height:80px",
+                "min-height:60px;flex-grow:1",
+                "10px",
+                "20px",
+            ),
+            (
+                "display:flex;height:100px",
+                "max-height:60%;flex-grow:1",
+                "10%",
+                "20%",
+            ),
+            (
+                "display:flex;flex-direction:column;height:100px",
+                "min-height:60%",
+                "10px",
+                "20px",
+            ),
+            (
+                "display:flex;flex-direction:column;height:110px",
+                "max-height:60px;flex-grow:1",
+                "10px",
+                "20px",
+            ),
+            (
+                "display:grid;height:100px;grid-template-rows:100px",
+                "max-height:60%",
+                "10%",
+                "20%",
+            ),
+        ] {
+            let (dom, boxes) = collapsed_fixture(&format!(
+                r#"<style>table{{border-spacing:0}}td{{padding:0}}</style>
+                   <div style="width:100px;{container}">
+                     <table id=t style="{table_css}">
+                       <caption id=top style="height:{top}"></caption>
+                       <caption id=bottom style="height:{bottom};caption-side:bottom"></caption>
+                       <tr><td id=cell></td></tr>
+                     </table>
+                     <div id=following style="height:1px"></div>
+                   </div>"#,
+            ));
+            let [table, top, cell, bottom, following] =
+                ["t", "top", "cell", "bottom", "following"].map(|id| rect(&dom, &boxes, id));
+            let context = format!("{container};{table_css}");
+            assert_eq!(table.height, 90., "{context}");
+            assert_eq!(top.height, 10., "{context}");
+            assert_eq!(cell.height, 60., "{context}");
+            assert_eq!(bottom.height, 20., "{context}");
+            if container.contains("flex-direction:column") {
+                assert_eq!(following.top, table.top + table.height, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_caption_contains_its_float_in_the_wrapper_size() {
+        let (dom, boxes) = collapsed_fixture(
+            r#"<div style="display:flex;width:100px;height:100px">
+                 <table style="border-spacing:0;flex-grow:1">
+                   <caption id=caption><div style="float:left;width:40px;height:28px"></div></caption>
+                   <tr><td id=cell style="padding:0"></td></tr></table>
+               </div>"#,
+        );
+        let caption = rect(&dom, &boxes, "caption");
+        let cell = rect(&dom, &boxes, "cell");
+        assert_eq!(caption.height, 28.);
+        assert_eq!(cell.top, caption.top + caption.height);
+        assert_eq!((cell.width, cell.height), (100., 72.));
+    }
+
+    #[test]
+    fn table_caption_minimum_contributes_to_used_grid_width() {
+        for (css, expected) in [
+            ("", 80.),
+            // Cyclic preferred size behaves as auto for intrinsic sizing. The
+            // final caption still resolves its percentage against the table.
+            ("width:calc(120px + 25%)", 80.),
+            ("min-width:calc(120px + 25%)", 120.),
+        ] {
+            let (dom, boxes) = collapsed_fixture(&format!(
+                r#"<div style="display:flex;flex-direction:column;align-items:start;width:50px">
+                   <table id=t style="border-spacing:0"><caption style="{css}">
+                     <div style="width:80px;height:10px"></div></caption>
+                   <tr><td id=cell style="padding:0;height:20px"></td></tr></table></div>"#,
+            ));
+            assert_eq!(rect(&dom, &boxes, "t").width, expected, "{css}");
+            assert_eq!(rect(&dom, &boxes, "cell").width, expected, "{css}");
+        }
+    }
+
+    #[test]
+    fn physical_flex_width_does_not_grow_vertical_table_columns() {
+        let (dom, boxes) = collapsed_fixture(
+            r#"<style>table{writing-mode:vertical-rl;border-spacing:0;font:16px/24px monospace}
+               td{padding:0}</style>
+               <table><tr><td id=natural>One</td><td>Two</td></tr></table>
+               <div style="display:flex;flex-direction:column;width:600px">
+                 <table id=t><tr><td id=flex>One</td><td>Two</td></tr></table>
+               </div>"#,
+        );
+        assert_eq!(rect(&dom, &boxes, "t").width, 600.);
+        assert_eq!(
+            rect(&dom, &boxes, "flex").width,
+            rect(&dom, &boxes, "natural").width
         );
     }
 

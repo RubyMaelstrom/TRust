@@ -19,7 +19,7 @@ use crate::layout2::{Units, css_length_px};
 use super::flow::{Flow, Frag, FragKind};
 use super::intrinsic::IMode;
 use super::style::{Align2, BOTTOM, InlineStyle, LEFT, RIGHT, TOP};
-use super::tree::{ColSpec, TableBox, declared_track_width};
+use super::tree::{BoxNode, ColSpec, TableBox, declared_track_width};
 use super::value::{LENGTH_LIMIT, Len, Node};
 
 /// The resolved column geometry of a table.
@@ -39,28 +39,51 @@ pub(super) struct TableCols {
     pub collapsed: Vec<bool>,
 }
 
+/// How the width offered to the table grid was determined.
+#[derive(Clone, Copy)]
+pub(super) enum TableWidth {
+    /// Available content band for an intrinsically-sized table.
+    Auto,
+    /// A flex/grid layout assigned the used width of a table with auto width.
+    Imposed,
+    /// The table's own declared width was resolved before column layout.
+    Specified,
+}
+
+/// Which dimensions an item formatting context assigned to the table wrapper.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TableItemSize {
+    Band,
+    Inline,
+    /// Externally allotted wrapper block size. The limits apply to the grid.
+    Wrapper([f32; 2]),
+}
+
 impl Flow<'_> {
-    /// Resolve the table's column widths (CSS 2.1 §17.5.2). `avail_w` is the
-    /// width available to the table content (its containing block's content
-    /// width, less the table's own margins/border/padding — from §10.3.3);
-    /// `width_auto` means the `width` property is indefinite, so the table
-    /// shrinks to fit rather than filling `avail_w`.
+    /// Resolve column widths within the offered content width (CSS 2 §17.5.2
+    /// and CSS Tables 3 #computing-the-table-width).
     pub(super) fn table_columns(
         &self,
         tb: &TableBox,
-        table_node: NodeId,
+        table: &BoxNode,
         avail_w: f32,
-        width_auto: bool,
+        width: TableWidth,
         inl: &InlineStyle,
     ) -> TableCols {
         let ncols = tb.ncols;
-        let (bs, bs_y) = self.table_border_spacing(table_node);
+        let (bs, bs_y) = self.table_border_spacing(table.node);
+        let caption_min = self.table_caption_min_width(tb, table, inl);
+        let avail_w = avail_w.max(caption_min);
         if ncols == 0 {
             return TableCols {
                 widths: Vec::new(),
                 bs,
                 bs_y,
-                table_w: 0.0,
+                table_w: if matches!(width, TableWidth::Auto) || table.style.vertical.is_some() {
+                    caption_min
+                } else {
+                    avail_w
+                },
                 collapsed: Vec::new(),
             };
         }
@@ -74,7 +97,7 @@ impl Flow<'_> {
                 .sum()
         };
         let spacing = bs * (ncols + 1) as f32;
-        if tb.fixed_layout && !width_auto {
+        if tb.fixed_layout && matches!(width, TableWidth::Specified) {
             let specs = self.fixed_column_specs(tb, bs);
             let widths = fixed_columns(&specs, (avail_w - spacing).max(0.0));
             let table_w = (widths.iter().sum::<f32>() + spacing - hidden(&widths)).max(0.0);
@@ -94,12 +117,12 @@ impl Flow<'_> {
         // shared metrics; a declared px cap clamps to the band for layout).
         let (col_min, col_max, col_w) = self.table_col_metrics(tb, bs, Some(avail), avail, inl);
 
-        let min_sum: f32 = col_min.iter().sum();
+        let min_sum = col_min.iter().sum::<f32>().max(caption_min - spacing);
         let max_sum = percent_expanded_max(&col_max, &col_w);
         // Used table content width (§17.5.2.2): auto uses MAX when it fits the
         // band, else the band; a definite width fills the band (which already
         // equals `width − spacing`); never below MIN.
-        let used = if width_auto {
+        let used = if matches!(width, TableWidth::Auto) {
             if max_sum <= avail {
                 max_sum.max(min_sum)
             } else {
@@ -632,28 +655,47 @@ impl Flow<'_> {
         (col_min, col_max, col_w)
     }
 
-    /// The intrinsic (min-/max-content) width of a whole table, px: the sum of
-    /// its columns' min/max plus border-spacing (CSS 2.1 §17.5.2.2 read as an
-    /// intrinsic query — a table sizes to its column set). Percentages behave
-    /// as auto and declared widths are uncapped (`cap = None`, `pct_basis = 0`).
+    /// The greatest caption min-content contribution (CSS Tables 3 #capmin).
+    /// `contribution` applies CSS Sizing 3 #cyclic-percentage-contribution.
+    fn table_caption_min_width(&self, tb: &TableBox, table: &BoxNode, inl: &InlineStyle) -> f32 {
+        if table.style.vertical.is_some() {
+            return 0.0;
+        }
+        let caption = tb
+            .top_captions
+            .iter()
+            .chain(&tb.bottom_captions)
+            .map(|caption| self.contribution(caption, IMode::Min, inl, None))
+            .fold(0.0, f32::max);
+        // Collapsed captions span the grid's border box (see table_contents).
+        if tb.collapsed.is_some() {
+            (caption - table.style.border[LEFT] - table.style.border[RIGHT]).max(0.0)
+        } else {
+            caption
+        }
+    }
+
+    /// CSS Tables 3 #table-layout-algorithm: intrinsic width is the greater
+    /// of the grid's intrinsic width and the captions' minimum contribution.
     pub(super) fn table_intrinsic(
         &self,
         tb: &TableBox,
-        table_node: NodeId,
+        table: &BoxNode,
         mode: IMode,
         inl: &InlineStyle,
     ) -> f32 {
+        let caption_min = self.table_caption_min_width(tb, table, inl);
         let ncols = tb.ncols;
         if ncols == 0 {
-            return 0.0;
+            return caption_min;
         }
-        let (bs, _) = self.table_border_spacing(table_node);
+        let (bs, _) = self.table_border_spacing(table.node);
         let (col_min, col_max, _) = self.table_col_metrics(tb, bs, None, 0.0, inl);
         let cols = match mode {
             IMode::Min => col_min,
             IMode::Max => col_max,
         };
-        cols.iter().sum::<f32>() + bs * (ncols + 1) as f32
+        (cols.iter().sum::<f32>() + bs * (ncols + 1) as f32).max(caption_min)
     }
 
     /// A cell's min-content and max-content OUTER (border-box) widths (px):

@@ -278,28 +278,72 @@ impl StyleView<'_> {
     /// HTML #radio-button-group: the radio buttons of `id`'s tree with its
     /// form owner and (non-empty) name.
     fn radio_group(&self, id: NodeId) -> Vec<NodeId> {
-        let Some(name) = self.attr(id, "name").filter(|name| !name.is_empty()) else {
-            return vec![id];
-        };
-        let owner = self.form_owner(id);
-        let root = self.tree_root(id);
-        let scope = self.tree_scope(id);
-        let mut group: Vec<NodeId> = self
-            .descendants(root)
-            .filter(|&node| {
-                node == id
-                    || (self.tag_name(node) == Some("input")
-                        && self.is_html_element(node)
-                        && self.attr(node, "name") == Some(name)
-                        && self.input_type(node) == "radio"
-                        && self.tree_scope(node) == scope
-                        && self.form_owner(node) == owner)
+        std::iter::once(id)
+            .chain(self.other_group_radios(id, false))
+            .collect()
+    }
+
+    /// HTML #selector-indeterminate: a checked radio belongs to its own
+    /// group, including when detached or when it has no nonempty name.
+    pub(super) fn radio_group_has_checked(&self, id: NodeId) -> bool {
+        self.checkedness(id) || self.other_group_radios(id, true).next().is_some()
+    }
+
+    fn other_group_radios(
+        &self,
+        id: NodeId,
+        checked_only: bool,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        self.attr(id, "name")
+            .filter(|name| !name.is_empty())
+            .into_iter()
+            .flat_map(move |name| {
+                const MAX_EXTERNAL_REFERENCES: usize = 64;
+                let owner = self.form_owner(id);
+                let tree = self.tree_root(id);
+                let references = self.state.form_reference_inputs;
+                // HTML #reset-the-form-owner: only a connected form with an
+                // ID can own controls beyond its subtree. The directory is a
+                // superset of those explicit inputs, maintained by Dom.
+                let external = owner.filter(|&form| {
+                    !references.is_empty()
+                        && self.attr(form, "id").is_some_and(|id| !id.is_empty())
+                        && self.is_connected(form)
+                });
+                // Large candidate sets keep the exact DOM-tree scan instead
+                // of applying the bounded sparse path to only some candidates.
+                let bounded = references.len() <= MAX_EXTERNAL_REFERENCES;
+                let explicit = external.into_iter().flat_map(move |form| {
+                    let target = self.attr(form, "id");
+                    let sparse = bounded
+                        .then_some(references)
+                        .into_iter()
+                        .flat_map(|candidates| candidates.iter().copied());
+                    let fallback = (!bounded)
+                        .then(|| self.descendants(tree))
+                        .into_iter()
+                        .flatten();
+                    sparse.chain(fallback).filter(move |&node| {
+                        self.nodes.contains(node)
+                            && self.attr(node, "form") == target
+                            && self.tree_root(node) == tree
+                            && !self.is_inclusive_ancestor(form, node)
+                    })
+                });
+                let root = owner.unwrap_or(tree);
+                std::iter::once(root)
+                    .chain(self.descendants(root))
+                    .chain(explicit)
+                    .filter(move |&node| {
+                        node != id
+                            && self.tag_name(node) == Some("input")
+                            && self.is_html_element(node)
+                            && self.attr(node, "name") == Some(name)
+                            && (!checked_only || self.checkedness(node))
+                            && self.input_type(node) == "radio"
+                            && self.form_owner(node) == owner
+                    })
             })
-            .collect();
-        if !group.contains(&id) {
-            group.push(id);
-        }
-        group
     }
 
     /// HTML #placeholder-label-option of a required select.
@@ -1032,6 +1076,54 @@ impl Dom {
 #[cfg(test)]
 mod tests {
     use crate::dom::{Dom, SelectorList};
+
+    #[test]
+    fn radio_group_exactly_includes_the_checked_external_reference() {
+        for extra in [0, 65] {
+            let html = format!(
+                "<!doctype html><main id=tree>\
+                 <form id=owner><input id=subject type=radio name=choice>\
+                 <input id=inside type=radio name=choice form=owner></form>\
+                 <input id=external type=radio name=choice form=owner checked>\
+                 {}</main>",
+                "<input type=text form=other>".repeat(extra),
+            );
+            let mut dom = Dom::parse_document(&html);
+            let subject = dom.get_by_id("subject").unwrap();
+            let owner = dom.get_by_id("owner").unwrap();
+            let inside = dom.get_by_id("inside").unwrap();
+            let checked = dom.get_by_id("external").unwrap();
+            assert_eq!(dom.form_reference_inputs.len(), extra + 2);
+            assert_eq!(
+                dom.style_view().radio_group(subject),
+                [subject, inside, checked]
+            );
+            assert!(dom.style_view().radio_group_has_checked(subject));
+
+            let decoy = dom.create_element("div");
+            dom.set_attr(decoy, "id", "owner");
+            dom.insert_before(dom.get_by_id("tree").unwrap(), decoy, Some(owner));
+            assert_eq!(dom.style_view().radio_group(subject), [subject]);
+            assert!(!dom.style_view().radio_group_has_checked(subject));
+            dom.detach(decoy);
+            assert!(dom.style_view().radio_group_has_checked(subject));
+        }
+    }
+
+    #[test]
+    fn radio_group_includes_a_checked_input_at_its_detached_tree_root() {
+        let mut dom = Dom::new();
+        let parent = dom.create_element("input");
+        let child = dom.create_element("input");
+        for radio in [parent, child] {
+            dom.set_attr(radio, "type", "radio");
+            dom.set_attr(radio, "name", "choice");
+        }
+        dom.set_attr(parent, "checked", "");
+        dom.append(parent, child);
+        assert_eq!(dom.style_view().radio_group(child), [child, parent]);
+        assert!(dom.style_view().radio_group_has_checked(child));
+    }
 
     fn matches(dom: &Dom, id: &str, selector: &str) -> bool {
         let node = dom.get_by_id(id).unwrap_or_else(|| panic!("#{id}"));

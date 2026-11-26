@@ -807,28 +807,46 @@ impl Flow<'_> {
                     .unwrap_or(f32::INFINITY)
                     .max(min_h)
             };
-            let height = if forced[y_axis]
+            let in_area = forced[y_axis]
                 || (matches!(s.height, Len::Auto)
                     && alignments[y_axis] == AlignItem::Stretch
                     && !auto[TOP]
-                    && !auto[BOTTOM])
-            {
-                Some(
-                    (area_h - m[TOP] - m[BOTTOM] - bp[1])
-                        .max(0.)
-                        .clamp(min_h, max_h),
-                )
+                    && !auto[BOTTOM]);
+            let height = if in_area {
+                let space = (area_h - m[TOP] - m[BOTTOM] - bp[1]).max(0.);
+                Some(if Self::horizontal_table_has_captions(item) {
+                    space
+                } else {
+                    space.clamp(min_h, max_h)
+                })
             } else {
                 height_value(&s.height).map(|height| height.clamp(min_h, max_h))
             };
             let (mut fragment, mut item_anchors) =
                 self.with_logical_grid_inputs(item.node, inputs.clone(), || {
-                    self.item_frag(item, width, percentage_basis, height, inl)
+                    if let Some(height) = height.filter(|_| in_area) {
+                        self.item_frag_at_used_size(
+                            item,
+                            width,
+                            percentage_basis,
+                            height,
+                            Some(area_h),
+                            inl,
+                        )
+                    } else {
+                        self.item_frag(item, width, percentage_basis, height, inl)
+                    }
                 });
             if height.is_none() {
                 let actual = (fragment.h - bp[1]).max(0.);
-                let clamped = actual.clamp(min_h, max_h);
-                if (clamped - actual).abs() > 0.01 {
+                if let Some(clamped) = self.clamped_item_height(
+                    item,
+                    width,
+                    percentage_basis,
+                    actual,
+                    [min_h, max_h],
+                    inl,
+                ) {
                     (fragment, item_anchors) =
                         self.with_logical_grid_inputs(item.node, inputs, || {
                             self.item_frag(item, width, percentage_basis, Some(clamped), inl)

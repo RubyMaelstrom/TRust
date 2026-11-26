@@ -364,7 +364,7 @@ impl Flow<'_> {
                     contributions.fold(0.0f32, f32::max)
                 }
             }
-            Content::Table(tb) => self.table_intrinsic(tb, b.node, mode, &here),
+            Content::Table(tb) => self.table_intrinsic(tb, b, mode, &here),
         }
     }
 

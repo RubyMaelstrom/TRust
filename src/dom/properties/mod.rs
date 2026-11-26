@@ -19,7 +19,7 @@ pub(super) use resolution::State;
 pub(super) use resolution::{registry_bytes, substitute};
 
 use super::*;
-use cssparser::{Parser, Token};
+use cssparser::{Delimiter, Parser, Token};
 use std::sync::Arc;
 
 pub(super) type Registry = FxHashMap<String, Arc<Registration>>;
@@ -311,7 +311,7 @@ pub(super) fn ident(text: &str) -> Option<String> {
     Some(name)
 }
 
-fn custom_ident(name: &str) -> bool {
+pub(crate) fn custom_ident(name: &str) -> bool {
     wide_keyword(name).is_none()
         && !matches!(
             name.to_ascii_lowercase().as_str(),
@@ -559,30 +559,109 @@ pub(super) fn valid_transform(text: &str) -> bool {
 /// Scan component values with the CSS Syntax tokenizer. Strings, escaped
 /// identifiers, URL tokens and nested blocks must not be searched as raw text.
 pub(super) fn valid_tokens(text: &str) -> bool {
-    fn scan<'i>(parser: &mut Parser<'i>, depth: usize) -> ParseResult<()> {
-        if depth > MAX_DEPTH {
+    scan_value_tokens::<false>(&mut Parser::new(text), 0).is_ok()
+}
+
+/// CSS Variables #syntax and CSS Values 5 #component-function-commas. Check
+/// var() argument syntax when accepting an authored custom declaration. The
+/// first argument's resolved <custom-property-name> is checked only when
+/// substituted, and unused fallbacks do not contribute dependency edges.
+pub(super) fn valid_custom_property_substitutions(text: &str) -> bool {
+    scan_value_tokens::<true>(&mut Parser::new(text), 0).is_ok()
+}
+
+fn scan_value_tokens<'i, const CHECK_VAR_ARGUMENTS: bool>(
+    parser: &mut Parser<'i>,
+    depth: usize,
+) -> ParseResult<()> {
+    if depth > MAX_DEPTH {
+        return Err(cssparser::ParseError::custom(()));
+    }
+    while !parser.is_exhausted() {
+        let token = parser.next()?.clone();
+        if token.is_parse_error()
+            || depth == 0 && matches!(token, Token::Semicolon | Token::Delim('!'))
+        {
             return Err(cssparser::ParseError::custom(()));
         }
-        while !parser.is_exhausted() {
-            let token = parser.next()?.clone();
-            if token.is_parse_error()
-                || depth == 0 && matches!(token, Token::Semicolon | Token::Delim('!'))
-            {
+        scan_component_contents::<CHECK_VAR_ARGUMENTS>(parser, &token, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn scan_component_contents<'i, const CHECK_VAR_ARGUMENTS: bool>(
+    parser: &mut Parser<'i>,
+    token: &Token<'i>,
+    depth: usize,
+) -> ParseResult<()> {
+    match token {
+        Token::Function(name) if CHECK_VAR_ARGUMENTS && name.eq_ignore_ascii_case("var") => {
+            parser.parse_nested_block(|p| scan_var_arguments(p, depth))
+        }
+        Token::Function(_)
+        | Token::ParenthesisBlock
+        | Token::CurlyBracketBlock
+        | Token::SquareBracketBlock => {
+            parser.parse_nested_block(|p| scan_value_tokens::<CHECK_VAR_ARGUMENTS>(p, depth))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn scan_var_arguments<'i>(parser: &mut Parser<'i>, depth: usize) -> ParseResult<()> {
+    if depth > MAX_DEPTH {
+        return Err(cssparser::ParseError::custom(()));
+    }
+    parser.parse_until_before(Delimiter::Comma, |p| {
+        let mut components = 0;
+        let mut has_curly = false;
+        let mut has_spread = false;
+        let mut consecutive_dots = 0;
+        let mut last_end = p.position().byte_index();
+        while !p.is_exhausted() {
+            p.skip_whitespace();
+            if p.position().byte_index() != last_end {
+                consecutive_dots = 0;
+            }
+            let token = p.next()?.clone();
+            last_end = p.position().byte_index();
+            if token.is_parse_error() || matches!(token, Token::Semicolon | Token::Delim('!')) {
                 return Err(cssparser::ParseError::custom(()));
             }
-            if matches!(
-                token,
-                Token::Function(_)
-                    | Token::ParenthesisBlock
-                    | Token::CurlyBracketBlock
-                    | Token::SquareBracketBlock
-            ) {
-                parser.parse_nested_block(|p| scan(p, depth + 1))?;
+            if matches!(token, Token::Delim('.')) {
+                consecutive_dots += 1;
+            } else {
+                has_spread |= consecutive_dots >= 3 && matches!(token, Token::Function(_));
+                consecutive_dots = 0;
             }
+            if matches!(token, Token::CurlyBracketBlock) {
+                has_curly = true;
+                p.parse_nested_block(|wrapped| {
+                    if components == 0 && wrapped.is_exhausted() {
+                        return Err(cssparser::ParseError::custom(()));
+                    }
+                    scan_value_tokens::<true>(wrapped, depth + 1)
+                })?;
+            } else {
+                scan_component_contents::<true>(p, &token, depth + 1)?;
+            }
+            components += 1;
+        }
+        // The required name argument is either a nonempty sequence without
+        // outer braces or a single nonempty brace wrapper. Early substitution
+        // can change the component sequence and must wait for computation.
+        if components == 0 || has_curly && components != 1 && !has_spread {
+            return Err(cssparser::ParseError::custom(()));
         }
         Ok(())
+    })?;
+    if !parser.is_exhausted() {
+        parser.expect_comma()?;
+        // The legacy fallback may be empty or include more commas and blocks.
+        // Check nested var() syntax here without resolving any references.
+        scan_value_tokens::<true>(parser, depth)?;
     }
-    scan(&mut Parser::new(text), 0).is_ok()
+    Ok(())
 }
 
 fn has_substitution(text: &str) -> bool {

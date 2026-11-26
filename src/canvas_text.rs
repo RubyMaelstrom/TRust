@@ -215,6 +215,49 @@ impl Default for TextState {
     }
 }
 
+/// HTML's Canvas font setter uses the CSS family list. CSS Fonts 4
+/// distinguishes generic keywords from strings with the same spelling.
+/// The SVG shorthand parser exposes the original family tokens in its tail.
+fn serialize_canvas_font_families(value: &str) -> Option<String> {
+    use crate::dom::{is_css_custom_ident, is_generic_font_family};
+    use cssparser::{Parser, Token};
+
+    let mut parser = Parser::new(value);
+    let mut output = String::new();
+    let parsed: Result<_, cssparser::ParseError<()>> = parser.parse_comma_separated(|family| {
+        if !output.is_empty() {
+            output.push_str(", ");
+        }
+        let name = match family.next()?.clone() {
+            Token::QuotedString(name) => name.to_string(),
+            Token::Ident(name) if is_generic_font_family(&name) => {
+                output.push_str(&name.to_ascii_lowercase());
+                return Ok(());
+            }
+            Token::Ident(first) if is_css_custom_ident(&first) => {
+                let mut name = first.to_string();
+                while !family.is_exhausted() {
+                    let word = family.expect_ident_cloned()?;
+                    // Once a family name has started, a word like "Serif" in
+                    // "Noto Serif" cannot start a generic family without a comma.
+                    if !is_css_custom_ident(&word) {
+                        return Err(cssparser::ParseError::custom(()));
+                    }
+                    name.push(' ');
+                    name.push_str(&word);
+                }
+                name
+            }
+            _ => return Err(cssparser::ParseError::custom(())),
+        };
+        // CSSOM #serialize-a-css-component-value serializes a family name
+        // as a string. The generic keyword branch emits a CSS identifier.
+        cssparser::serialize_string(&name, &mut output).expect("writing to a String cannot fail");
+        Ok(())
+    });
+    parsed.ok().map(|_| output)
+}
+
 impl TextState {
     pub fn retained_bytes(&self) -> usize {
         self.style.family.capacity()
@@ -342,12 +385,9 @@ impl TextState {
         if font.font_size.parse::<f32>().is_ok_and(|n| n != 0.) {
             return;
         }
-        let Ok(families) = svgtypes::parse_font_families(font.font_family) else {
+        let Some(family) = serialize_canvas_font_families(font.font_family) else {
             return;
         };
-        if families.is_empty() {
-            return;
-        }
         let size = match font.font_size {
             keyword if crate::dom::absolute_size_px(keyword).is_some() => {
                 crate::dom::absolute_size_px(keyword)
@@ -388,11 +428,6 @@ impl TextState {
             }
             value => crate::layout2::css_font_weight(value).unwrap_or(400.),
         };
-        let family = families
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
         self.font_style = font.font_style.map(str::to_string);
         self.variant_caps = if font.font_variant == Some("small-caps") {
             "small-caps"
@@ -1167,6 +1202,52 @@ mod tests {
         }
         state.set_attribute(LANG, "");
         assert_eq!(state.attribute(LANG), "");
+    }
+
+    #[test]
+    fn canvas_font_families_keep_generic_keywords_and_literal_names_distinct() {
+        let mut state = TextState::default();
+        let set = |state: &mut TextState, value| {
+            state.set_font(value, crate::layout2::Units::default(), 400.);
+        };
+        set(
+            &mut state,
+            r#"16px SYSTEM-UI, sys\74 em-ui, ui-sans-serif, "system-ui", Ahem\, Test, SANS-SERIF"#,
+        );
+        let expected =
+            r#"16px system-ui, system-ui, ui-sans-serif, "system-ui", "Ahem, Test", sans-serif"#;
+        assert_eq!(state.font(), expected);
+        assert_eq!(state.style.family, expected.strip_prefix("16px ").unwrap());
+        set(&mut state, expected);
+        assert_eq!(state.font(), expected);
+
+        for value in [
+            "16px serif,",
+            "16px , serif",
+            "16px initial, serif",
+            "16px serif Name",
+            "16px cursive serif",
+            "16px Name revert-rule",
+        ] {
+            set(&mut state, value);
+            assert_eq!(state.font(), expected, "{value}");
+        }
+        set(
+            &mut state,
+            "16px Noto Serif, Acme system-ui Sans, system-ui",
+        );
+        assert_eq!(
+            state.font(),
+            r#"16px "Noto Serif", "Acme system-ui Sans", system-ui"#
+        );
+        set(
+            &mut state,
+            r#"20px "A\"B", ui-monospace, ui-serif, ui-rounded, math"#,
+        );
+        assert_eq!(
+            state.font(),
+            r#"20px "A\"B", ui-monospace, ui-serif, ui-rounded, math"#
+        );
     }
 
     #[test]

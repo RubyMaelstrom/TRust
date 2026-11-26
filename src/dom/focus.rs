@@ -105,8 +105,13 @@ impl Dom {
                 .map(|area| (area, invalidation::LiveState::Focus)),
         );
         self.system_focus = focused;
+        // The Window still receives its focus steps. With no changed element
+        // state, the focus selectors and UA focus outline keep their values.
+        if changed.is_empty() {
+            return;
+        }
         let index = self.style_index();
-        if changed.is_empty() || !self.invalidate_live_state(&index, &changed, visible) {
+        if !self.invalidate_live_state(&index, &changed, visible) {
             self.touch();
         }
     }
@@ -597,6 +602,123 @@ mod tests {
         assert_eq!(outline(&dom, a), "none");
         dom.set_input_modality(true);
         assert_eq!(outline(&dom, a), "auto");
+    }
+
+    #[test]
+    fn system_focus_without_an_element_focus_delta_keeps_the_cascade() {
+        let mut dom = Dom::parse_document(
+            "<style>input:focus-visible { color:red } \
+             section:focus-within { margin-top:11px }</style>\
+             <section id=group><input id=editor></section><iframe id=frame></iframe>",
+        );
+        let editor = dom.get_by_id("editor").unwrap();
+        let group = dom.get_by_id("group").unwrap();
+        let frame = dom.get_by_id("frame").unwrap();
+        let ordinary_color = dom.cssom_resolved_value(editor, "color");
+        let ordinary_margin = dom.cssom_resolved_value(group, "margin-top");
+        for logical_area in [None, Some(frame)] {
+            dom.set_focused_area(DOCUMENT, logical_area);
+            let revisions = (
+                dom.epoch(),
+                dom.style_value_epoch,
+                dom.top_document_revision(),
+            );
+            for focused in [false, true] {
+                dom.set_system_focus(focused);
+                assert_eq!(dom.system_focus, focused);
+                assert_eq!(dom.focused_area(DOCUMENT), logical_area);
+                assert_eq!(dom.cssom_resolved_value(editor, "color"), ordinary_color);
+                assert_eq!(
+                    dom.cssom_resolved_value(group, "margin-top"),
+                    ordinary_margin
+                );
+                assert_eq!(
+                    (
+                        dom.epoch(),
+                        dom.style_value_epoch,
+                        dom.top_document_revision()
+                    ),
+                    revisions
+                );
+            }
+        }
+
+        dom.set_focused_area(DOCUMENT, Some(editor));
+        assert!(dom.style_view().matches_focus_visible(editor));
+        assert_eq!(
+            dom.cssom_resolved_value(group, "margin-top").as_deref(),
+            Some("11px")
+        );
+        dom.set_system_focus(false);
+        assert!(!dom.style_view().matches_focus_visible(editor));
+        assert_eq!(
+            dom.cssom_resolved_value(group, "margin-top"),
+            ordinary_margin
+        );
+        dom.set_system_focus(true);
+        assert!(dom.style_view().matches_focus_visible(editor));
+        assert_eq!(
+            dom.cssom_resolved_value(group, "margin-top").as_deref(),
+            Some("11px")
+        );
+    }
+
+    #[test]
+    fn system_focus_restyles_focused_shadow_and_child_document_elements() {
+        let mut dom = Dom::parse_document(
+            "<style>#host:focus-within > #indicator { visibility:visible } \
+             #indicator { visibility:hidden } iframe:focus { width:11px }</style>\
+             <x-host id=host><span id=indicator></span></x-host><iframe id=frame></iframe>",
+        );
+        let host = dom.get_by_id("host").unwrap();
+        let indicator = dom.get_by_id("indicator").unwrap();
+        let frame = dom.get_by_id("frame").unwrap();
+        let root = dom.attach_shadow(host);
+        let editor = dom.create_element("input");
+        dom.append(root, editor);
+        let visibility = |dom: &Dom| dom.cssom_resolved_value(indicator, "visibility");
+
+        // A light child uses the flat-tree host's focus-within state even
+        // when the focused input itself lives in the host's shadow tree.
+        dom.set_focused_area(DOCUMENT, Some(editor));
+        assert_eq!(visibility(&dom).as_deref(), Some("visible"));
+        assert!(dom.style_view().matches_focus(host));
+        assert!(dom.style_view().matches_focus_visible(editor));
+        dom.set_system_focus(false);
+        assert_eq!(visibility(&dom).as_deref(), Some("hidden"));
+        assert!(!dom.style_view().matches_focus(host));
+        assert!(!dom.style_view().matches_focus_visible(editor));
+        dom.set_system_focus(true);
+        assert_eq!(visibility(&dom).as_deref(), Some("visible"));
+        assert!(dom.style_view().matches_focus_visible(editor));
+
+        dom.install_frame_document(
+            frame,
+            "<style>main:focus-within { padding-top:17px }</style>\
+             <main id=frame-main><input id=frame-editor></main>",
+            "https://frame.test/",
+        )
+        .unwrap();
+        let find_inside = |name| {
+            dom.descendants(frame)
+                .find(|&id| dom.attr(id, "id") == Some(name))
+                .unwrap()
+        };
+        let main = find_inside("frame-main");
+        let input = find_inside("frame-editor");
+        let child = dom.owner_document(input).unwrap();
+        let padding = |dom: &Dom| dom.cssom_resolved_value(main, "padding-top");
+        dom.set_focused_area(DOCUMENT, Some(frame));
+        let inactive_padding = padding(&dom);
+        dom.set_focused_area(child, Some(input));
+        assert!(!dom.style_view().matches_focus(frame));
+        assert_eq!(padding(&dom).as_deref(), Some("17px"));
+        dom.set_system_focus(false);
+        assert_eq!(dom.focused_area(child), Some(input));
+        assert_eq!(padding(&dom), inactive_padding);
+        dom.set_system_focus(true);
+        assert!(!dom.style_view().matches_focus(frame));
+        assert_eq!(padding(&dom).as_deref(), Some("17px"));
     }
 
     #[test]

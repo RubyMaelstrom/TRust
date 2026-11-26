@@ -33,6 +33,7 @@ use super::style::{
     BOTTOM, BoxStyle, InlineStyle, LEFT, Outline, Pos, RIGHT, TOP, TextSource, block_align,
     legacy_descendant_align,
 };
+use super::table::{TableItemSize, TableWidth};
 use super::tree::{Atom, AtomKind, BoxNode, Content, Inline, SharedBox};
 use super::value::{Len, Vp};
 
@@ -1395,18 +1396,20 @@ impl Flow<'_> {
                                     width.max(1.0)
                                 }
                             };
-                            let (avail_w, width_auto) = if s.width.resolve(Some(cb_w)).is_some() {
-                                (h.content_w, false)
+                            let (avail_w, width) = if s.width.resolve(Some(cb_w)).is_some() {
+                                (h.content_w, TableWidth::Specified)
                             } else {
                                 match super::tree::declared_track_width(self.dom, b.node) {
-                                    Some(super::tree::ColSpec::Px(px)) => (content(px), false),
-                                    Some(super::tree::ColSpec::Pct(p)) => {
-                                        (content(p * cb_w), false)
+                                    Some(super::tree::ColSpec::Px(px)) => {
+                                        (content(px), TableWidth::Specified)
                                     }
-                                    None => (h.content_w, true),
+                                    Some(super::tree::ColSpec::Pct(p)) => {
+                                        (content(p * cb_w), TableWidth::Specified)
+                                    }
+                                    None => (h.content_w, TableWidth::Auto),
                                 }
                             };
-                            let cols = self.table_columns(tb, b.node, avail_w, width_auto, &inl);
+                            let cols = self.table_columns(tb, b, avail_w, width, &inl);
                             // Position a table narrower than its band (§17.4 auto
                             // margins / align). A CSS-definite width already centered
                             // via §10.3.3 auto margins in `horizontal` (its band ==
@@ -1417,6 +1420,7 @@ impl Flow<'_> {
                                 &cols,
                                 (content_x + lead, s.border),
                                 ifc_cb_h,
+                                None,
                                 cur,
                                 &inl,
                                 &mut children,
@@ -1741,6 +1745,7 @@ impl Flow<'_> {
         cols: &super::table::TableCols,
         (grid_x, border): (f32, [f32; 4]),
         cb_h: Option<f32>,
+        grid_limits: Option<[f32; 2]>,
         cur: &mut Cursor,
         inl: &InlineStyle,
         children: &mut Vec<Frag>,
@@ -1758,19 +1763,56 @@ impl Flow<'_> {
         } else {
             edges[TOP]
         };
+        let content_top = cur.y;
         cur.y -= top;
         for cap in &tb.top_captions {
             children.push(self.block(cap, cap_x, cap_w, cb_h, cur, inl, &mut tfc));
         }
         let grid_top = cur.flush() + top;
-        let (frags, gh) = self.table_grid(tb, cols, grid_x, grid_top, cb_h, inl, &mut cur.anchors);
-        children.extend(frags);
-        cur.y = grid_top + gh;
         let bottom = if tb.bottom_captions.is_empty() {
             0.0
         } else {
             edges[BOTTOM]
         };
+        if let (Some([min_grid, max_grid]), Some(wrapper_height)) = (grid_limits, cb_h) {
+            // Flexbox 1 #flex-items: captions occupy part of the distance
+            // from the assigned wrapper edge to the grid's content edge.
+            // Lay out bottom captions once at the provisional grid bottom,
+            // then place them below the actual rows after height distribution.
+            let mut after_grid = Cursor {
+                y: grid_top + bottom,
+                ..Default::default()
+            };
+            let mut captions = Vec::with_capacity(tb.bottom_captions.len());
+            for cap in &tb.bottom_captions {
+                captions.push(self.block(cap, cap_x, cap_w, cb_h, &mut after_grid, inl, &mut tfc));
+            }
+            let end = after_grid.flush() - bottom;
+            let grid_height = (wrapper_height - (end - content_top)).clamp(min_grid, max_grid);
+            let (frags, gh) = self.table_grid(
+                tb,
+                cols,
+                grid_x,
+                grid_top,
+                Some(grid_height),
+                inl,
+                &mut cur.anchors,
+            );
+            let gh = if tb.nrows == 0 || tb.ncols == 0 {
+                grid_height
+            } else {
+                gh
+            };
+            children.extend(frags);
+            Self::offset_contents(&mut captions, &mut after_grid.anchors, gh);
+            children.extend(captions);
+            cur.anchors.extend(after_grid.anchors);
+            cur.y = end + gh;
+            return;
+        }
+        let (frags, gh) = self.table_grid(tb, cols, grid_x, grid_top, cb_h, inl, &mut cur.anchors);
+        children.extend(frags);
+        cur.y = grid_top + gh;
         cur.y += bottom;
         for cap in &tb.bottom_captions {
             children.push(self.block(cap, cap_x, cap_w, cb_h, cur, inl, &mut tfc));
@@ -2795,6 +2837,8 @@ struct FItem<'t> {
     def_h: Option<f32>,
     /// The cross-size property is `auto` (stretch eligibility).
     cross_auto: bool,
+    /// The imposed content width for a column item awaiting its definite main size.
+    deferred_width: Option<f32>,
     frag: Option<Frag>,
     anchors: Vec<(NodeId, f32)>,
     border_x: f32,
@@ -3084,6 +3128,7 @@ impl Flow<'_> {
                 self.flex_col(
                     &fs,
                     &ordered,
+                    b.style.vertical.is_none(),
                     gap_main,
                     gap_cross,
                     content_x,
@@ -3284,6 +3329,7 @@ impl Flow<'_> {
                 align,
                 def_h,
                 cross_auto: matches!(s.height, Len::Auto),
+                deferred_width: None,
                 frag: None,
                 anchors: Vec::new(),
                 border_x: 0.0,
@@ -3337,8 +3383,14 @@ impl Flow<'_> {
                     }
                     .max(min_cross);
                     let natural = (frag.h - fi[i].bp_cross).max(0.0);
-                    let clamped = natural.clamp(min_cross, max_cross);
-                    if (clamped - natural).abs() > 0.01 {
+                    if let Some(clamped) = self.clamped_item_height(
+                        fi[i].b,
+                        used,
+                        content_w,
+                        natural,
+                        [min_cross, max_cross],
+                        inl,
+                    ) {
                         (frag, anc) = self.item_frag(fi[i].b, used, content_w, Some(clamped), inl);
                     }
                 }
@@ -3507,8 +3559,9 @@ impl Flow<'_> {
                     // rows otherwise perform 2^N identical subtree layouts.
                     if (stretched - hypothetical).abs() > 0.01 {
                         let used = calcs[i].target.max(0.0);
-                        let (frag2, anc2) =
-                            self.item_frag(fi[i].b, used, content_w, Some(stretched), inl);
+                        let (frag2, anc2) = self.item_frag_at_used_size(
+                            fi[i].b, used, content_w, stretched, def_ch, inl,
+                        );
                         fi[i].frag = Some(frag2);
                         fi[i].anchors = anc2;
                     }
@@ -3566,6 +3619,7 @@ impl Flow<'_> {
         &self,
         fs: &super::flex::FlexStyle,
         items: &[&BoxNode],
+        horizontal_writing: bool,
         gap_main: f32,
         gap_cross: f32,
         content_x: f32,
@@ -3580,6 +3634,11 @@ impl Flow<'_> {
         let mut fi: Vec<FItem> = Vec::with_capacity(items.len());
         let mut calcs: Vec<FlexCalc> = Vec::with_capacity(items.len());
         let mut post_flex_main_definite: Vec<bool> = Vec::with_capacity(items.len());
+        let may_defer = horizontal_writing
+            && def_ch.is_some_and(f32::is_finite)
+            && matches!(round, Collapse::None)
+            && !self.subgrid_rows.borrow().active()
+            && !self.subgrid_columns.borrow().active();
         for (index, it) in items.iter().enumerate() {
             let collapsed = round.collapsed(index);
             let s = &it.style;
@@ -3641,38 +3700,78 @@ impl Flow<'_> {
             let height_value =
                 |value: &Len| self.height_value(value, it, bp_t, bp_b, def_ch, content_w);
             let def_h = height_value(&s.height);
-            let (frag, anc) = self.item_frag(it, w, content_w, def_h.map(|v| v.max(0.0)), inl);
-            let natural_main = (frag.h - bp_main).max(0.0);
-            let base = match &basis {
-                Len::Auto => def_h,
-                Len::MinContent | Len::MaxContent | Len::FitContent | Len::FitContentLimit(_) => {
-                    None
-                }
-                l => height_value(l),
-            }
-            .unwrap_or(natural_main);
+            let scrollable_auto_minimum = s.min_height.is_auto() && self.scroll_container(it.node);
+            // Flexbox #algo-main-item and #definite-sizes: a resolved flex
+            // basis and a content-independent main-size minimum determine
+            // the hypothetical main size without laying out descendants.
+            // With a definite container and unresolved preferred height,
+            // #algo-cross-item will lay them out at the definite used size.
+            let deferred_basis = (may_defer
+                && def_h.is_none()
+                && s.vertical.is_none()
+                && s.aspect_ratio.is_none()
+                && matches!(
+                    &it.content,
+                    Content::Blocks(_) | Content::Inlines(_) | Content::Flex(_)
+                )
+                && matches!(&basis, Len::Val(_))
+                && (matches!(&s.min_height, Len::Val(_)) || scrollable_auto_minimum)
+                && matches!(&s.max_height, Len::Val(_) | Len::None))
+            .then(|| height_value(&basis))
+            .flatten()
+            .filter(|basis| basis.is_finite());
+            let (frag, anc, deferred_width) = if deferred_basis.is_some() {
+                // Match the content width recovered from item_frag's border
+                // box, including floating-point rounding with fractional padding.
+                (
+                    None,
+                    Vec::new(),
+                    Some(((bp_l + w + bp_r) - bp_cross).max(0.0)),
+                )
+            } else {
+                let (frag, anc) = self.item_frag(it, w, content_w, def_h.map(|v| v.max(0.0)), inl);
+                (Some(frag), anc, None)
+            };
+            let natural_main = frag
+                .as_ref()
+                .map_or(0.0, |frag| (frag.h - bp_main).max(0.0));
+            let wrapper_height =
+                |height| self.table_item_wrapper_height(it, w, content_w, height, inl);
+            let base = deferred_basis
+                .or_else(|| match &basis {
+                    Len::Auto if Self::horizontal_table_has_captions(it) => None,
+                    Len::Auto => def_h,
+                    Len::MinContent
+                    | Len::MaxContent
+                    | Len::FitContent
+                    | Len::FitContentLimit(_) => None,
+                    l => height_value(l).map(wrapper_height),
+                })
+                .unwrap_or(natural_main);
             // Flexbox §9.8: a post-flexing main size is definite when either
             // the container's main size or the item's flex basis is definite.
             // Keep this separate from the numeric target: an auto-height
             // container can produce the same number without making percentage
             // heights inside its item definite.
-            let basis_definite = match &basis {
-                Len::Auto => def_h.is_some(),
-                Len::MinContent | Len::MaxContent | Len::FitContent | Len::FitContentLimit(_) => {
-                    false
-                }
-                value => height_value(value).is_some(),
-            };
+            let basis_definite = deferred_basis.is_some()
+                || match &basis {
+                    Len::Auto => def_h.is_some(),
+                    Len::MinContent
+                    | Len::MaxContent
+                    | Len::FitContent
+                    | Len::FitContentLimit(_) => false,
+                    value => height_value(value).is_some(),
+                };
             post_flex_main_definite.push(def_ch.is_some() || basis_definite);
             let max_main = match &s.max_height {
                 Len::None => f32::INFINITY,
-                l => height_value(l).unwrap_or(f32::INFINITY),
+                l => height_value(l).map(wrapper_height).unwrap_or(f32::INFINITY),
             };
             // §4.5 in the block axis: the content-based minimum is the laid
             // content height; shaped line boxes do not compress after layout.
             let min_main = match &s.min_height {
                 Len::Auto => {
-                    if self.scroll_container(it.node) {
+                    if scrollable_auto_minimum {
                         0.0
                     } else {
                         // Flexbox §4.5 defines the automatic minimum from
@@ -3693,12 +3792,16 @@ impl Flow<'_> {
                             natural_main
                         };
                         if let Some(sp) = def_h {
-                            v = v.min(sp.max(0.0));
+                            v = v.min(if Self::horizontal_table_has_captions(it) {
+                                natural_main
+                            } else {
+                                sp.max(0.0)
+                            });
                         }
                         v.min(max_main)
                     }
                 }
-                l => height_value(l).unwrap_or(0.0),
+                l => height_value(l).map(wrapper_height).unwrap_or(0.0),
             };
             // #algo-visibility: a collapsed item has a zero main size.
             calcs.push(if collapsed {
@@ -3723,7 +3826,8 @@ impl Flow<'_> {
                 align,
                 def_h,
                 cross_auto,
-                frag: Some(frag),
+                deferred_width,
+                frag,
                 anchors: anc,
                 border_x: 0.0,
                 border_y: 0.0,
@@ -3764,26 +3868,23 @@ impl Flow<'_> {
             // sizes here made a zero-basis, scroll-container item contribute zero and
             // collapsed all of its descendants (including modal headers and
             // close controls) while leaving a non-flexing footer visible.
-            let auto_content_outer: f32 = r
-                .clone()
-                .map(|i| {
-                    let natural = fi[i]
-                        .frag
-                        .as_ref()
-                        .map(|frag| (frag.h - fi[i].bp_main).max(0.0))
-                        .unwrap_or(0.0);
-                    // Flexbox §§9.2 and 9.4: intrinsic auto-height sizing uses
-                    // the item's content contribution, but its hypothetical
-                    // main size remains clamped by its used min/max sizes.
-                    // Keeping the natural contribution (rather than a zero
-                    // flex-basis) preserves scroll-content sizing while the
-                    // clamp prevents a max-height child from inflating its
-                    // auto-height column container.
-                    natural.clamp(calcs[i].min, calcs[i].max) + calcs[i].mbp
-                })
-                .sum();
             let avail = def_ch
-                .unwrap_or(auto_content_outer + gaps)
+                .unwrap_or_else(|| {
+                    let content_outer: f32 = r
+                        .clone()
+                        .map(|i| {
+                            let natural = fi[i]
+                                .frag
+                                .as_ref()
+                                .map(|frag| (frag.h - fi[i].bp_main).max(0.0))
+                                .unwrap_or(0.0);
+                            // Use the item’s content contribution for an
+                            // intrinsic main size, clamped by its min/max.
+                            natural.clamp(calcs[i].min, calcs[i].max) + calcs[i].mbp
+                        })
+                        .sum();
+                    content_outer + gaps
+                })
                 .clamp(min_main_c, max_main_c.max(min_main_c));
             let inner = avail - gaps;
             resolve_flexible_lengths(inner, &mut calcs[r.clone()]);
@@ -3823,6 +3924,7 @@ impl Flow<'_> {
                     && fi[i]
                         .def_h
                         .is_none_or(|height| (height - used).abs() > 0.01);
+                debug_assert!(fi[i].deferred_width.is_none() || became_definite);
                 // §9.4 performs hypothetical-cross-size layout with the used
                 // main size. The first pass is already that layout when an
                 // indefinite, auto-height item kept its natural main size.
@@ -3834,13 +3936,22 @@ impl Flow<'_> {
                     // Fragments store border-box widths; item_frag takes a
                     // content-box width. Keep the original cross size when
                     // redoing layout at the post-flexing main size (§9.4).
-                    let w = (fi[i].frag.as_ref().expect("laid above").w - fi[i].bp_cross).max(0.0);
-                    let (frag2, anc2) = self.item_frag(fi[i].b, w, content_w, Some(used), inl);
-                    fi[i].frag = Some(frag2);
-                    fi[i].anchors = anc2;
+                    let item = &mut fi[i];
+                    let w = item.deferred_width.take().unwrap_or_else(|| {
+                        (item.frag.as_ref().expect("laid above").w - item.bp_cross).max(0.0)
+                    });
+                    let (frag2, anc2) =
+                        self.item_frag_at_used_size(item.b, w, content_w, used, def_ch, inl);
+                    item.frag = Some(frag2);
+                    item.anchors = anc2;
                 }
+                let includes_captions = Self::horizontal_table_has_captions(fi[i].b);
                 let frag = fi[i].frag.as_mut().expect("laid above");
-                frag.h = bp_main + used;
+                if includes_captions {
+                    calcs[i].target = (frag.h - bp_main).max(0.0);
+                } else {
+                    frag.h = bp_main + used;
+                }
                 cross = cross.max(frag.w + ml + mr);
             }
             line_main.push(inner + gaps);
@@ -4033,7 +4144,68 @@ impl Flow<'_> {
         def_h: Option<f32>,
         parent_inl: &InlineStyle,
     ) -> (Frag, Vec<(NodeId, f32)>) {
-        self.item_frag_inner(b, content_w, pct_basis, def_h, parent_inl, true)
+        self.item_frag_inner(
+            b,
+            content_w,
+            pct_basis,
+            def_h,
+            parent_inl,
+            true,
+            TableItemSize::Inline,
+        )
+    }
+
+    /// Relayout against an assigned wrapper block size (flex or grid stretch).
+    pub(super) fn item_frag_at_used_size(
+        &self,
+        b: &BoxNode,
+        content_w: f32,
+        pct_basis: f32,
+        height: f32,
+        parent_block_size: Option<f32>,
+        parent_inl: &InlineStyle,
+    ) -> (Frag, Vec<(NodeId, f32)>) {
+        let table_size = if Self::horizontal_table_has_captions(b) {
+            let s = &b.style;
+            let bt = s.border[TOP] + self.pad(s, TOP, pct_basis);
+            let bb = s.border[BOTTOM] + self.pad(s, BOTTOM, pct_basis);
+            let resolve = |size| self.height_value(size, b, bt, bb, parent_block_size, pct_basis);
+            let min = resolve(&s.min_height).unwrap_or(0.0);
+            let max = resolve(&s.max_height).unwrap_or(f32::INFINITY).max(min);
+            TableItemSize::Wrapper([min, max])
+        } else {
+            TableItemSize::Inline
+        };
+        self.item_frag_inner(
+            b,
+            content_w,
+            pct_basis,
+            Some(height),
+            parent_inl,
+            true,
+            table_size,
+        )
+    }
+
+    /// Lay a positioned box, float or atomic inline. Auto table columns in
+    /// these contexts still resolve in their available content band.
+    fn item_frag_in_band(
+        &self,
+        b: &BoxNode,
+        content_w: f32,
+        pct_basis: f32,
+        def_h: Option<f32>,
+        parent_inl: &InlineStyle,
+    ) -> (Frag, Vec<(NodeId, f32)>) {
+        self.item_frag_inner(
+            b,
+            content_w,
+            pct_basis,
+            def_h,
+            parent_inl,
+            true,
+            TableItemSize::Band,
+        )
     }
 
     /// Measure a flex item's content-size suggestion with an indefinite block
@@ -4048,7 +4220,63 @@ impl Flow<'_> {
         pct_basis: f32,
         parent_inl: &InlineStyle,
     ) -> (Frag, Vec<(NodeId, f32)>) {
-        self.item_frag_inner(b, content_w, pct_basis, None, parent_inl, false)
+        self.item_frag_inner(
+            b,
+            content_w,
+            pct_basis,
+            None,
+            parent_inl,
+            false,
+            TableItemSize::Inline,
+        )
+    }
+
+    pub(super) fn horizontal_table_has_captions(b: &BoxNode) -> bool {
+        b.style.vertical.is_none()
+            && matches!(&b.content, Content::Table(tb)
+                if !tb.top_captions.is_empty() || !tb.bottom_captions.is_empty())
+    }
+
+    /// Flexbox 1 #flex-items: a table's specified grid size and limits
+    /// exclude the caption area when determining the wrapper's outer size.
+    fn table_item_wrapper_height(
+        &self,
+        b: &BoxNode,
+        content_w: f32,
+        width_basis: f32,
+        grid_height: f32,
+        inl: &InlineStyle,
+    ) -> f32 {
+        if !Self::horizontal_table_has_captions(b) || !grid_height.is_finite() {
+            return grid_height;
+        }
+        let (frag, _) = self.item_frag(b, content_w, width_basis, Some(grid_height), inl);
+        (frag.h
+            - frag.content_offset[1]
+            - b.style.border[BOTTOM]
+            - self.pad(&b.style, BOTTOM, width_basis))
+        .max(0.0)
+    }
+
+    /// Compare the natural item against its limits in the same box. Return
+    /// the grid limit for captions, since `item_frag` lays the grid at it.
+    pub(super) fn clamped_item_height(
+        &self,
+        b: &BoxNode,
+        width: f32,
+        width_basis: f32,
+        natural: f32,
+        [min, max]: [f32; 2],
+        inl: &InlineStyle,
+    ) -> Option<f32> {
+        let wrapper = |height| self.table_item_wrapper_height(b, width, width_basis, height, inl);
+        if min > 0.0 && natural < wrapper(min) - 0.01 {
+            Some(min)
+        } else if natural > wrapper(max) + 0.01 {
+            Some(max)
+        } else {
+            None
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4060,8 +4288,17 @@ impl Flow<'_> {
         def_h: Option<f32>,
         parent_inl: &InlineStyle,
         transfer_preferred_ratio: bool,
+        table_size: TableItemSize,
     ) -> (Frag, Vec<(NodeId, f32)>) {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::Item);
+        // This table grid places its columns on the physical horizontal axis.
+        // Leave vertical tables on their existing layout path until its
+        // tracks run in the proper axes (CSS Writing Modes 4 #vertical-layout).
+        let table_size = if matches!(b.content, Content::Table(_)) && b.style.vertical.is_none() {
+            table_size
+        } else {
+            TableItemSize::Band
+        };
         let request = super::memo::Request {
             node: b,
             parent: parent_inl,
@@ -4070,6 +4307,7 @@ impl Flow<'_> {
                 basis: pct_basis,
                 height: def_h,
                 ratio: transfer_preferred_ratio,
+                table_size,
             },
         };
         // Subgrid descendants depend on inherited track positions as well as
@@ -4091,6 +4329,7 @@ impl Flow<'_> {
             def_h,
             parent_inl,
             transfer_preferred_ratio,
+            table_size,
         );
         let inputs = inputs.finish();
         if reuse {
@@ -4109,11 +4348,12 @@ impl Flow<'_> {
     fn item_frag_uncached(
         &self,
         b: &BoxNode,
-        content_w: f32,
+        mut content_w: f32,
         pct_basis: f32,
         def_h: Option<f32>,
         parent_inl: &InlineStyle,
         transfer_preferred_ratio: bool,
+        table_size: TableItemSize,
     ) -> (Frag, Vec<(NodeId, f32)>) {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::ItemCompute);
         let s = &b.style;
@@ -4173,6 +4413,7 @@ impl Flow<'_> {
             .then(|| self.resolve_multicol(b.node, content_w))
             .flatten();
         let mut column_rules = None;
+        let mut table_has_captions = false;
         match &b.content {
             // css-multicol-1: a multicol item lays its columns like a block.
             Content::Blocks(_) | Content::Inlines(_) if let Some((n, col_w, gap)) = multicol => {
@@ -4365,22 +4606,40 @@ impl Flow<'_> {
                 self.container_oof(b, &inl, bp_l, bt, &mut children);
             }
             Content::Table(tb) => {
-                // A table as a flex/grid item: the imposed content width is the
-                // item's used width; a width:auto table still shrinks within it.
-                // Any declared width (CSS or the HTML attr) means "fill".
-                let width_auto = s.width.resolve(Some(pct_basis)).is_none()
-                    && super::tree::declared_track_width(self.dom, b.node).is_none();
-                let cols = self.table_columns(tb, b.node, content_w, width_auto, &inl);
-                let lead = if width_auto {
+                // Flexbox 1 #flex-items and Grid 2 #grid-item-sizing: the
+                // assigned used inline size applies to the grid as well as
+                // the wrapper. CSS Tables 3 #table-layout-property still
+                // selects automatic column layout for a declared width:auto.
+                let width = if s.width.resolve(Some(pct_basis)).is_some()
+                    || super::tree::declared_track_width(self.dom, b.node).is_some()
+                {
+                    TableWidth::Specified
+                } else if table_size != TableItemSize::Band {
+                    TableWidth::Imposed
+                } else {
+                    TableWidth::Auto
+                };
+                let cols = self.table_columns(tb, b, content_w, width, &inl);
+                let lead = if matches!(width, TableWidth::Auto) {
                     self.table_lead(b.node, cols.table_w, content_w)
                 } else {
                     0.0
                 };
+                if table_size != TableItemSize::Band {
+                    table_has_captions =
+                        !tb.top_captions.is_empty() || !tb.bottom_captions.is_empty();
+                    content_w = cols.table_w;
+                }
                 self.table_contents(
                     tb,
                     &cols,
                     (bp_l + lead, s.border),
                     def_h,
+                    if let TableItemSize::Wrapper(limits) = table_size {
+                        Some(limits)
+                    } else {
+                        None
+                    },
                     &mut cur,
                     &inl,
                     &mut children,
@@ -4433,8 +4692,14 @@ impl Flow<'_> {
         if def_h.is_none() && s.line_clamp.is_none() && !own_fc.is_empty() {
             content_h = content_h.max((own_fc.bottom() - bt).max(0.0));
         }
-        if let Some(hd) = def_h {
-            content_h = hd;
+        if let Some(hd) = def_h
+            && !matches!(table_size, TableItemSize::Wrapper(_))
+        {
+            content_h = if table_has_captions {
+                content_h.max(hd)
+            } else {
+                hd
+            };
         }
         let mut anchors = std::mem::take(&mut cur.anchors);
         if let Some(align) = self.content_align(b) {
@@ -5314,7 +5579,7 @@ impl Flow<'_> {
                 v.clamp(min_h, max_h)
             }
         });
-        let (mut frag, mut anc) = self.item_frag(b, used_w, cb.w, def_h, ctx);
+        let (mut frag, mut anc) = self.item_frag_in_band(b, used_w, cb.w, def_h, ctx);
         let used_h = match def_h {
             Some(h) => h,
             // §10.7: the content-based height clamps; content overflows the
@@ -5383,10 +5648,8 @@ impl Flow<'_> {
 
     /// Whether `b` establishes a new block formatting context (§9.4.1) — so its
     /// floats are contained and its border box excludes ancestor floats.
-    /// The two statically-resolvable triggers: `display:flow-root`, and a
-    /// non-`visible` used `overflow` on either axis (`overflow:hidden` clearfix,
-    /// scroll containers). Flex/grid/table items and out-of-flow boxes lay
-    /// through `item_frag`, which establishes its own context directly.
+    /// Flex/grid/table items and out-of-flow boxes lay through `item_frag`,
+    /// which establishes its own context directly.
     fn establishes_bfc(&self, b: &BoxNode) -> bool {
         // CSS Containment 2 #containment-layout / #containment-paint.
         if b.style.size_container != 0
@@ -5410,7 +5673,12 @@ impl Flow<'_> {
         {
             return true;
         }
-        if self.dom.effective_display(b.node).as_deref() == Some("flow-root") {
+        // CSS Display 3 #layout-specific-display: captions have a flow-root
+        // inner display type, so their floats contribute to caption height.
+        if matches!(
+            self.dom.effective_display(b.node).as_deref(),
+            Some("flow-root" | "table-caption")
+        ) {
             return true;
         }
         // CSS Box Alignment 3 #distribution-block: `align-content` other than
@@ -5512,12 +5780,14 @@ impl Flow<'_> {
         let def_h = self
             .height_value(&s.height, fb, bt, bb, cb_h, cb_w)
             .map(|height| height.clamp(min_h, max_h));
-        let (mut frag, mut anchors) = self.item_frag(fb, content_w, cb_w, def_h, parent_inl);
+        let (mut frag, mut anchors) =
+            self.item_frag_in_band(fb, content_w, cb_w, def_h, parent_inl);
         if def_h.is_none() {
             let natural = (frag.h - bt - bb).max(0.0);
             let clamped = natural.clamp(min_h, max_h);
             if (clamped - natural).abs() > 0.01 {
-                (frag, anchors) = self.item_frag(fb, content_w, cb_w, Some(clamped), parent_inl);
+                (frag, anchors) =
+                    self.item_frag_in_band(fb, content_w, cb_w, Some(clamped), parent_inl);
             }
         }
         // CSS Positioned Layout 3 §2/§3.3: `position:relative` lays the
@@ -5630,12 +5900,14 @@ impl Flow<'_> {
         let def_h = self
             .height_value(&s.height, ab, bt, bb, cb_h, cb_w)
             .map(|height| height.clamp(min_h, max_h));
-        let (mut frag, mut anchors) = self.item_frag(ab, content_w, cb_w, def_h, parent_inl);
+        let (mut frag, mut anchors) =
+            self.item_frag_in_band(ab, content_w, cb_w, def_h, parent_inl);
         if def_h.is_none() {
             let natural = (frag.h - bt - bb).max(0.0);
             let clamped = natural.clamp(min_h, max_h);
             if (clamped - natural).abs() > 0.01 {
-                (frag, anchors) = self.item_frag(ab, content_w, cb_w, Some(clamped), parent_inl);
+                (frag, anchors) =
+                    self.item_frag_in_band(ab, content_w, cb_w, Some(clamped), parent_inl);
             }
         }
         // CSS 2 §10.8.1, refined by CSS Align 3 #baseline-export: export

@@ -145,6 +145,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__invoke_callback;
     let windowMessageSlots;
     const messageApply = Reflect.apply;
+    const listenerListCopy = Array.prototype.toSpliced;
     const messageWeakGet = WeakMap.prototype.get, messageWeakSet = WeakMap.prototype.set;
     // Web IDL #a-new-promise, #a-promise-resolved-with and
     // #a-promise-rejected-with use the realm's intrinsic %Promise%: the
@@ -1638,6 +1639,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const value = nativeDomRelative(node, edge);
         return typeof value === "number" ? wrap(value) : value;
     }
+    // DOM's tree parent is an internal relationship; an author can override
+    // a Node instance's public parentNode accessor without changing the tree.
+    function nodeTreeParent(node) {
+        if (nativeDomTraversal) return relativeNode(node, 0);
+        const target = formElementTargets.get(node) || node;
+        const type = nodeTypeOf(target);
+        return type === 2 || type === 9 ? null : wrap(__dom_parent(nodeIds.get(target)));
+    }
     // DOM ParentNode.querySelectorAll returns a NEW STATIC NodeList. Preserve
     // the native IDs here and defer wrapper creation until an indexed access or
     // iteration actually consumes a node; `.length`-only queries stay entirely
@@ -2509,21 +2518,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (focusedArea === wasChild) setFocusedArea(null);
         chainFocusWindow("focus");
     }
-    trust.focusPage = function (id) {
+    trust.focusPage = function (id, pointerCaret = false) {
         const childFrame = nativeInputChildFrame(id);
         if (childFrame) {
             trust.focusChildNavigable(childFrame);
-            trustOf(internalsOf(childFrame).contentRealmWindow).focusPage(id);
+            trustOf(internalsOf(childFrame).contentRealmWindow).focusPage(id,pointerCaret);
             return;
         }
         joinParentChain();
         leaveChildNavigable();
-        let target = id === null || id === undefined ? null : wrap(id);
-        for (; target; target = target.parentNode || target.host || null) {
+        const hit = id === null || id === undefined ? null : wrap(id);
+        for (let target = hit; target; target = target.parentNode || target.host || null) {
             if (target.nodeType !== 1) continue;
             if (target === g.document.documentElement && parsedTabIndex(target) === null) break;
             if (elementCanFocus(target)) {
-                focusElement(target, { preventScroll: true });
+                const editor = pointerCaret && editingHostOf(hit);
+                if (editor === target) focusPointerEditor(hit,editor);
+                else focusElement(target, { preventScroll: true });
                 return;
             }
         }
@@ -2634,22 +2645,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "mouseover", "mouseout", "mouseenter", "mouseleave", "mousemove",
         "pointerover", "pointerout", "pointerenter", "pointerleave", "pointermove",
     ];
+    const NATIVE_INPUT_TYPES = ["wheel", "keydown", "keyup", "keypress", "copy", "paste"];
     // The enumerable indexes contain only target-free lifetime records (IDs
     // and counts), not wrappers or callbacks. ECMA-262
     // #sec-finalization-registry.prototype.register holds its held value
     // strongly: putting a listener map or a target in that record would
     // recreate the very retaining cycle that the WeakMap removes.
     // Mutating one subtree need not rescan unrelated event-listener lists.
-    const clickableTargets = new Set(), hoverTargets = new Set();
+    const clickableTargets = new Set(), hoverTargets = new Set(), nativeInputTargets = new Set();
     // Cleanup is host bookkeeping, not an invocation of author-overridable
     // Set methods. IDs are never recycled, and records have no target edge.
     const deleteClickableTarget = clickableTargets.delete.bind(clickableTargets);
     const deleteHoverTarget = hoverTargets.delete.bind(hoverTargets);
+    const deleteNativeInputTarget = nativeInputTargets.delete.bind(nativeInputTargets);
     function releaseListenerLifetime(record) {
         captureCount -= record.captures;
         record.captures = 0;
+        if (record.blockingWheels) {
+            __dom_change_wheel_listener_count(-record.blockingWheels);
+            record.blockingWheels = 0;
+        }
         if (deleteClickableTarget(record)) clickableListenerIds = null;
         if (deleteHoverTarget(record)) hoverListenerIds = null;
+        deleteNativeInputTarget(record);
     }
     const listenerFinalizer = new FinalizationRegistry(releaseListenerLifetime);
     const registerListenerLifetime = listenerFinalizer.register.bind(listenerFinalizer);
@@ -2663,7 +2681,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (type === "change") trackMediaQueryListListeners(target);
         const click = type === undefined || type === "click";
         const hover = type === undefined || HOVER_TYPES.indexOf(type) >= 0;
-        if (!click && !hover) return;
+        const nativeInput = type === undefined || NATIVE_INPUT_TYPES.indexOf(type) >= 0;
+        if (!click && !hover && !nativeInput) return;
         const listeners = getListenerMap(target);
         if (!listeners) return;
         const record = listeners.lifetime;
@@ -2690,6 +2709,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (discoveryMembership(hoverTargets, record, connected && present)) hoverListenerIds = null;
         }
+        if (nativeInput) {
+            let present = false;
+            for (let i = 0; i < NATIVE_INPUT_TYPES.length; i++) {
+                const list = listeners.get(NATIVE_INPUT_TYPES[i]);
+                if (list && list.length) { present = true; break; }
+            }
+            discoveryMembership(nativeInputTargets, record, connected && present);
+        }
     }
     // Detaching a Node never erases or moves its event listener list. Only
     // the presentation indexes change; reattachment uses the same live list.
@@ -2699,6 +2726,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const record = listeners.lifetime;
         if (deleteClickableTarget(record)) clickableListenerIds = null;
         if (deleteHoverTarget(record)) hoverListenerIds = null;
+        deleteNativeInputTarget(record);
     }
     function attachListenerTarget(target) {
         if (target) updateListenerDiscovery(target);
@@ -2706,6 +2734,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Diagnostic-only scalar census: no heap walk, wrapper exposure or timer.
     trust.listenerRegistryState = function () {
         return [captureCount, clickableTargets.size, hoverTargets.size];
+    };
+    // UI Events keyboard dispatch and Clipboard API #copy-action can invoke
+    // a document's listeners long after loading, as can native wheel input.
+    trust.hasNativeInputListeners = function () {
+        if (nativeInputTargets.size) return true;
+        for (const child of renderingChildren()) if (child.hasNativeInputListeners()) return true;
+        return false;
     };
     // HTML §7.2.3: WindowProxy identity survives navigation, but its
     // [[Window]] normally changes with the active Document. TRust multiplexes
@@ -2932,7 +2967,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!m) {
             if (!create) return EMPTY_LISTENERS;
             m = new Map();
-            m.lifetime = { id: undefined, nodeId: null, captures: 0 };
+            m.lifetime = { id: undefined, nodeId: null, captures: 0, blockingWheels: 0 };
             registerListenerLifetime(registryTarget, m.lifetime, m.lifetime);
             setListenerMap(registryTarget, m);
             // Connecting or disconnecting this node's subtree now updates its
@@ -2940,18 +2975,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const listenerNode = nodeIds.get(registryTarget);
             if (listenerNode !== undefined) __dom_note_listener_node(listenerNode);
         }
-        let l = m.get(type);
+        let l = messageApply(mapGet, m, [type]);
         if (!l) {
             if (!create) return EMPTY_LISTENERS;
             l = [];
             l.lifetime = m.lifetime;
-            m.set(type, l);
+            messageApply(mapSet, m, [type, l]);
         }
         return l;
     }
     // Flatten the WebIDL options argument (boolean useCapture, or the
-    // AddEventListenerOptions dict) — capture/once/signal honored, `passive`
-    // accepted and ignored (nothing here has a scroll-blocking default).
+    // AddEventListenerOptions dictionary).
     // DOM #concept-flatten-options / #event-flatten-more: a boolean is the
     // capture flag; AddEventListenerOptions members are read in
     // lexicographic order (Web IDL #es-dictionary). `passive` stays null
@@ -3017,6 +3051,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const entry = { fn: fn, capture: o.capture, once: o.once, removed: false,
                         passive: o.passive === null ? defaultPassiveValue(t, target) : o.passive,
                         frame: trust.__activeFrame || null };
+        if (t === "wheel" && !entry.passive) {
+            // Publish before the listener becomes available to wheel
+            // dispatch. Native input observes this while the page is busy.
+            __dom_change_wheel_listener_count(1);
+            l.lifetime.blockingWheels++;
+        }
         // Entries are pushed HERE only, so `l`/`l.fns`/`l.caps` stay aligned.
         if (!l.fns) { l.fns = []; l.caps = []; l.capN = 0; }
         l.push(entry); l.fns.push(fn); l.caps.push(o.capture);
@@ -3034,6 +3074,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (i < 0) return;
         l[i].removed = true; // in-flight dispatch snapshots skip it (spec)
         if (l[i].capture) { captureCount--; l.capN--; l.lifetime.captures--; }
+        if (t === "wheel" && !l[i].passive) {
+            l.lifetime.blockingWheels--;
+            __dom_change_wheel_listener_count(-1);
+        }
         l.splice(i, 1); l.fns.splice(i, 1); l.caps.splice(i, 1);
         const registryTarget = listenerRegistryTarget(target);
         updateListenerDiscovery(registryTarget, t);
@@ -3140,7 +3184,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
     }
     function listAppend(list, value) {
-        eventDefine(list, list.length, {value, writable: true, enumerable: true, configurable: true});
+        eventDefine(list, list.length, {__proto__: null, value, writable: true, enumerable: true, configurable: true});
     }
     function copyList(list) {
         const copy = [];
@@ -4715,8 +4759,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // passive flag, exception reporting.
     function invokeEventListener(cur, ev, eventSlots, callback, passive, frame) {
         const previousEvent = windowCurrentEvent;
-        if (eventSlots.invocationInShadowTree === undefined)
-            eventSlots.invocationInShadowTree = cur instanceof Node && rootOfNode(cur) instanceof ShadowRoot;
         if (!eventSlots.invocationInShadowTree) windowCurrentEvent = ev;
         if (passive) eventSlots.eventPassive = true;
         try {
@@ -4736,16 +4778,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         eventSlots.eventPassive = false;
         windowCurrentEvent = previousEvent;
     }
-    // "Inner invoke" (DOM §2.9): run `cur`'s listeners for the event's current
-    // phase. phase 1 = capturing (capture listeners only), 2 = at-target (all,
-    // in registration order), 3 = bubbling (non-capture only). A `once`
-    // listener is removed BEFORE its callback runs (spec), so a re-dispatch
-    // from inside it can't re-fire it.
-    function invokeListeners(cur, ev, phase) {
+    // DOM #concept-event-listener-inner-invoke. The listener pass is distinct
+    // from eventPhase: the target and retargeted shadow hosts expose AT_TARGET
+    // during both passes. Each invocation takes its own listener snapshot.
+    function invokeListeners(cur, ev, capture) {
         const eventSlots = internalsFor(ev);
         const type = eventSlots.eventType;
-        eventSlots.invocationInShadowTree = undefined;
-        if (phase !== 1) {
+        const list = lsFor(cur, type);
+        const capN = list.length ? list.capN : 0;
+        const hasListeners = capture ? capN > 0 : capN < list.length;
+        const count = hasListeners ? list.length : 0;
+        // A single entry is itself a stable snapshot. A mixed list can change
+        // during callbacks, including the implicit handler below.
+        const single = count === 1 ? list[0] : null;
+        // ECMA-262 Array.prototype.toSpliced() with no arguments creates an
+        // ordinary Array in source order without consulting Array species.
+        const listeners = count > 1 ? messageApply(listenerListCopy, list, []) : null;
+        if (!capture) {
             const implicit = implicitEventHandler(cur, type);
             if (implicit) {
                 invokeEventListener(cur, ev, eventSlots,
@@ -4753,20 +4802,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (eventSlots.stopNow) return;
             }
         }
-        const list = lsFor(cur, type);
-        if (!list.length) return;
-        // Skip a phase that can't match anything BEFORE slicing/iterating: the
-        // per-list capture count (`capN`, maintained by addL/removeL) makes a
-        // capture pass over an all-bubble list — or a bubble pass over an
-        // all-capture list — free. PERF INVARIANT: a page that floods one
-        // target with listeners (Twitch's walled player re-adds ~20k `load`
-        // handlers on window) pays that list's length on EVERY dispatch that
-        // walks past it otherwise; the interpreted scan of 20k dead entries
-        // per load event was seconds per dispatch.
-        const capN = list.capN || 0;
-        if (phase === 1 && capN === 0) return;
-        if (phase === 3 && capN === list.length) return;
-        for (const entry of list.slice()) {
+        for (let i = 0; i < count; i++) {
+            const entry = single || listeners[i];
             if (entry.removed) continue;
             // Scoped navigables may share this global object, but HTML
             // delivers a MessageEvent only to the Window whose postMessage
@@ -4774,8 +4811,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // message listener also saw top-window traffic and reCAPTCHA
             // interpreted an unrelated message as its own protocol payload.
             if (cur === g && eventSlots.windowTargetSet && entry.frame !== eventSlots.frameTarget) continue;
-            if (phase === 1 && !entry.capture) continue;
-            if (phase === 3 && entry.capture) continue;
+            if (entry.capture !== capture) continue;
             if (entry.once) removeL(cur, type, entry.fn, { capture: entry.capture });
             invokeEventListener(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame);
             if (eventSlots.stopNow) break;
@@ -4786,27 +4822,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // OUTSIDE that tree sees for A (a component's internals appear as the
     // component). Used for the event path's shadow-adjusted targets and for
     // relatedTarget adjustment.
-    function rootOfNode(a) {
-        let r = a;
-        if (nativeDomTraversal) {
-            for (;;) {
-                const parent = relativeNode(r, 0);
-                if (!parent) return r;
-                r = parent;
-            }
-        }
-        for (;;) {
-            const target = formElementTargets.get(r) || r;
-            const parent = target.parentNode;
-            if (!parent) return r;
-            r = parent;
-        }
+    function rootOfNode(node) {
+        for (let parent; (parent = nodeTreeParent(node));) node = parent;
+        return node;
     }
     function shadowInclusiveContains(anc, b) {
         let n = b;
         for (;;) {
             if (n === anc) return true;
-            n = n.parentNode || internalsFor(n).host; // shadow-including: cross root→host
+            n = nodeTreeParent(n) || internalsFor(n).host; // shadow-including: cross root→host
             if (!n) return false;
         }
     }
@@ -4827,14 +4851,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!(node instanceof Element) && !(node instanceof Text)) return null;
         return wrap(__dom_assigned_slot(nodeIds.get(node)));
     }
-    // "Dispatch" (DOM §2.9): capture down the composed path, at-target, then
-    // bubble back up when the event bubbles (or the caller forces it — the
-    // platform events we fire on the document that window listeners must see).
-    // The path is built whenever it can matter: a bubbling event, a forced
-    // one, or ANY event while capture listeners exist (the spec runs the
-    // capture phase even for non-bubbling events — capture-delegated focus
-    // handling depends on it). A non-bubbling event on a page with no capture
-    // listeners keeps the old one-element fast path.
+    // DOM #ref-for-get-the-parent: a Document with no browsing context has
+    // no Window on its event path. The global represents scoped Windows here.
+    function eventDocumentHasWindow(doc) {
+        const id = nodeIds.get(doc);
+        if (id !== undefined && id === topDocumentId) return true;
+        const slots = internalsOf(doc);
+        return !!slots.frame && !slots.destroyed && nodeTypeOf(doc) === 9;
+    }
+    // DOM #concept-event-dispatch: walk the path in reverse for capture, then
+    // forward for noncapture listeners. A target or a retargeted shadow host
+    // participates in both walks even when the event does not bubble.
     //
     // SHADOW RETARGETING (DOM §2.9 "retargeting"): each path entry carries the
     // shadow-adjusted target — inside the target's own shadow tree that is the
@@ -4858,7 +4885,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // adjusted relatedTarget collapse to the same object (a mouseover wholly
     // inside a component, seen from outside), and propagation ends at the tree
     // where a hop makes them collapse mid-walk.
-    function dispatch(target, ev, forceBubble, legacyTargetOverride = false, clickContext = null) {
+    function dispatch(target, ev, forceBubble, legacyTargetOverride = false, clickContext = null,
+        nativeWheel = false) {
         const eventSlots = eventRecord(ev);
         const targetOverride = legacyTargetOverride ? g.document : target;
         // DOM #concept-event-dispatch step 1: set event's dispatch flag.
@@ -4892,7 +4920,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (type === "scroll" || type === "keydown" || type === "keyup" ||
                 type === "pointerup" || type === "click") trust.stopLargestContentfulPaint();
         }
-        eventSlots.eventTarget = targetOverride;
         const origRelated = eventSlots.eventRelatedTarget;
         const hasRelated = origRelated !== null && origRelated !== undefined;
         let relatedAtTarget = null;
@@ -4900,16 +4927,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             relatedAtTarget = retarget(origRelated, target);
             if (target === relatedAtTarget && target !== origRelated) {
                 eventSlots.eventDispatching = false;
+                eventSlots.stop = eventSlots.stopNow = false;
                 return !eventSlots.eventCanceled;
             }
             eventSlots.eventRelatedTarget = relatedAtTarget;
         }
+        eventSlots.eventTarget = targetOverride;
         const isActivationEvent = eventSlots.eventType === "click" && ev instanceof MouseEvent;
-        let path = null; // [{ n, t: shadow-adjusted target, r: adjusted relatedTarget, c: root-of-closed-tree, s: slot-in-closed-tree }], target-first
-        if (forceBubble || eventSlots.eventBubbles || captureCount > 0 || isActivationEvent) {
-            path = [];
+        let path = null; // Target first; h and c record shadow membership and a closed root, s a closed slot.
+        if (forceBubble || eventSlots.eventBubbles || eventSlots.eventComposed || captureCount > 0
+            || isActivationEvent || lsFor(target, eventSlots.eventType).length
+            || implicitEventHandler(target, eventSlots.eventType)) {
             let n = target, t = targetOverride;
-            path.push({ n: n, t: t, r: relatedAtTarget, c: false, s: false });
+            const targetRoot = target instanceof Node ? rootOfNode(target) : null;
+            let inShadow = targetRoot instanceof ShadowRoot;
+            // The DOM path stays private. This indexed list has no inherited
+            // properties, so appending an ancestor needs only an indexed store.
+            path = { __proto__: null, length: 1, 0: {
+                n: n, t: t, r: relatedAtTarget, h: inShadow,
+                c: targetRoot === n && inShadow && internalsFor(n).mode === "closed", s: false
+            } };
             if (n instanceof Node) {
                 let clipped = false; // ended at a shadow root / relatedTarget collapse, not the tree top
                 let assignedSlot = assignedSlotInternal(n);
@@ -4917,7 +4954,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 for (;;) {
                     // Node's get-the-parent result is its assigned slot when
                     // present, otherwise its actual tree parent.
-                    const parent = assignedSlot || n.parentNode;
+                    const parent = assignedSlot || nodeTreeParent(n);
+                    if (assignedSlot) inShadow = true;
                     // A nested Document's nodes live below their embedding
                     // element only in TRust's presentation arena. DOM trees do
                     // not cross browsing-context boundaries: the child root's
@@ -4926,19 +4964,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     // the path escape through the <iframe> into the embedder.
                     if (parent && targetFrame && parent === targetFrame) {
                         n = frameDocument(targetFrame);
-                        path.push({
+                        path[path.length++] = {
                             n: n, t: t,
                             r: hasRelated ? retarget(origRelated, n) : null,
-                            c: false, s: false,
-                        });
+                            h: false, c: false, s: false,
+                        };
                         break;
                     }
                     if (parent) { n = parent; }
                     else if (internalsFor(n).host) {
                         // ShadowRoot's get-the-parent algorithm clips only
                         // when this root owns the original event target.
-                        if (!eventSlots.eventComposed && rootOfNode(target) === n) { clipped = true; break; }
+                        if (!eventSlots.eventComposed && targetRoot === n) { clipped = true; break; }
                         n = internalsFor(n).host;
+                        inShadow = rootOfNode(n) instanceof ShadowRoot;
                         // Internal targets retarget to their host outside the
                         // root; light-tree slottables remain themselves.
                         t = retarget(target, n);
@@ -4960,12 +4999,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     }
                     assignedSlot = assignedSlotInternal(n);
                     if (assignedSlot) slottable = n;
-                    path.push({
+                    path[path.length++] = {
                         n: n, t: t,
                         r: hasRelated ? retarget(origRelated, n) : null,
-                        c: n instanceof ShadowRoot && internalsFor(n).mode === "closed",
+                        h: inShadow, c: n instanceof ShadowRoot && internalsFor(n).mode === "closed",
                         s: slotInClosedTree,
-                    });
+                    };
                 }
                 // DOM: a document's "get the parent" returns NULL for `load`
                 // events — a node-targeted `load` NEVER reaches the Window
@@ -4980,14 +5019,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // anywhere else (detached subtree, shadow clip, relatedTarget
                 // collapse) has no window in its path (DOM: only a document's
                 // "get the parent" returns the global).
-                if (!clipped && n.nodeType === 9 && target !== g && eventSlots.eventType !== "load") {
-                    path.push({ n: g, t: t, r: hasRelated ? retarget(origRelated, g) : null, c: false, s: false });
+                if (!clipped && target !== g && eventSlots.eventType !== "load"
+                    && eventDocumentHasWindow(n)) {
+                    path[path.length++] = { n: g, t: t, r: hasRelated ? retarget(origRelated, g) : null, h: false, c: false, s: false };
                 }
-            } else if (n && n.nodeType === 9 && target !== g && eventSlots.eventType !== "load") {
+            } else if (eventSlots.eventType !== "load" && eventDocumentHasWindow(n)) {
                 // FrameDocument is the nested-document facade rather than a
                 // Node wrapper, but DOM gives its events the same Window parent
                 // as every other Document event path.
-                path.push({ n: g, t: t, r: hasRelated ? retarget(origRelated, g) : null, c: false, s: false });
+                path[path.length++] = { n: g, t: t, r: hasRelated ? retarget(origRelated, g) : null, h: false, c: false, s: false };
             } else {
                 // DOM EventTarget "get the parent" overrides for non-Node
                 // targets. IndexedDB defines request -> transaction ->
@@ -4997,10 +5037,50 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const parent = eventParents.get(n) || null;
                     if (!parent) break;
                     n = parent;
-                    path.push({ n: n, t: target, r: null, c: false, s: false });
+                    path[path.length++] = { n: n, t: target, r: null, h: false, c: false, s: false };
                 }
             }
             eventSlots.path = path; // composedPath() reads it; emptied on unwind (spec)
+        }
+        // DOM #concept-event-dispatch fixes clearTargets before author code can
+        // move nodes. The final eligible invocation updates target/relatedTarget
+        // even when stopPropagation suppresses its listeners.
+        const isShadowNode = node => node instanceof Node && rootOfNode(node) instanceof ShadowRoot;
+        let finalTarget = targetOverride, finalRelated = relatedAtTarget;
+        let clearTargets;
+        if (path) {
+            let i = path.length - 1;
+            while (i > 0 && path[i].n !== path[i].t) i--;
+            const lastTarget = path[i];
+            const finalItem = forceBubble || eventSlots.eventBubbles ? path[path.length - 1] : lastTarget;
+            finalTarget = finalItem.t;
+            finalRelated = finalItem.r;
+            clearTargets = (lastTarget.n === lastTarget.t ? lastTarget.h : isShadowNode(lastTarget.t))
+                || (hasRelated && isShadowNode(lastTarget.r));
+        } else {
+            clearTargets = isShadowNode(targetOverride) || (hasRelated && isShadowNode(relatedAtTarget));
+        }
+        // Pointer Events 4 #cancelability-of-wheel-events, DOM #observing-event-listeners:
+        // only a non-passive listener on the actual path can stop native scroll.
+        if (nativeWheel) {
+            let cancelable = false;
+            for (let i = 0; i < path.length; i++) {
+                const n = path[i].n;
+                const listeners = lsFor(n, "wheel");
+                for (const entry of listeners) {
+                    if (!entry.removed && !entry.passive &&
+                        (n !== g || entry.frame === eventSlots.frameTarget)) {
+                        cancelable = true;
+                        break;
+                    }
+                }
+                // An uncompiled onwheel content attribute is a listener too.
+                if (cancelable || implicitEventHandler(n, "wheel")) {
+                    cancelable = true;
+                    break;
+                }
+            }
+            eventSlots.eventCancelable = cancelable;
         }
         // DOM #concept-event-dispatch chooses the first activation target
         // BEFORE listeners, including for dispatchEvent(new PointerEvent("click"))
@@ -5017,49 +5097,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         const inputActivation = inputLegacyPreActivation(activationTarget);
-        let stopped = false;
         if (path && captureCount > 0) {
-            eventSlots.eventPhase = 1; // CAPTURING_PHASE
-            for (let i = path.length - 1; i >= 1; i--) {
-                eventSlots.eventCurrentTarget = path[i].n;
-                eventSlots.eventTarget = path[i].t;
-                if (hasRelated) eventSlots.eventRelatedTarget = path[i].r;
-                invokeListeners(path[i].n, ev, 1);
-                if (eventSlots.stop) { stopped = true; break; }
+            for (let i = path.length - 1; i >= 0 && !eventSlots.stop; i--) {
+                const item = path[i];
+                eventSlots.eventPhase = i === 0 || item.n === item.t ? 2 : 1;
+                eventSlots.eventCurrentTarget = item.n;
+                eventSlots.invocationInShadowTree = item.h;
+                eventSlots.eventTarget = item.t;
+                if (hasRelated) eventSlots.eventRelatedTarget = item.r;
+                invokeListeners(item.n, ev, true);
             }
         }
-        if (!stopped) {
-            eventSlots.eventPhase = 2; // AT_TARGET
-            eventSlots.eventCurrentTarget = target;
-            eventSlots.eventTarget = targetOverride;
-            if (hasRelated) eventSlots.eventRelatedTarget = relatedAtTarget;
-            invokeListeners(target, ev, 2);
-            if (eventSlots.stop) stopped = true;
-        }
-        if (!stopped && path && (forceBubble || eventSlots.eventBubbles)) {
-            eventSlots.eventPhase = 3; // BUBBLING_PHASE
-            for (let i = 1; i < path.length; i++) {
-                eventSlots.eventCurrentTarget = path[i].n;
-                eventSlots.eventTarget = path[i].t;
-                if (hasRelated) eventSlots.eventRelatedTarget = path[i].r;
-                invokeListeners(path[i].n, ev, 3);
-                if (eventSlots.stop) break;
+        if (path) {
+            for (let i = 0; i < path.length && !eventSlots.stop; i++) {
+                const item = path[i];
+                const atTarget = i === 0 || item.n === item.t;
+                if (!atTarget && !forceBubble && !eventSlots.eventBubbles) continue;
+                eventSlots.eventPhase = atTarget ? 2 : 3;
+                eventSlots.eventCurrentTarget = item.n;
+                eventSlots.invocationInShadowTree = item.h;
+                eventSlots.eventTarget = item.t;
+                if (hasRelated) eventSlots.eventRelatedTarget = item.r;
+                invokeListeners(item.n, ev, false);
             }
         }
-        // DOM #concept-event-dispatch steps 7-10: clear the targets when the
-        // last path entry's shadow-adjusted target or relatedTarget is in a
-        // shadow tree, then reset the phase, current target and path.
-        const last = path ? path[path.length - 1] : null;
-        const inShadowTree = (node) => !!node && node instanceof Node && rootOfNode(node) instanceof ShadowRoot;
-        // Without a built path (no listener could observe one), a composed
-        // event's final shadow-adjusted target is outside every shadow tree.
-        const clearTargets = last ? inShadowTree(last.t) || inShadowTree(last.r)
-            : !eventSlots.eventComposed && (inShadowTree(targetOverride) || inShadowTree(relatedAtTarget));
         eventSlots.eventPhase = 0;
         eventSlots.eventCurrentTarget = null;
         eventSlots.path = null; // spec: "set event's path to the empty list"
-        eventSlots.eventTarget = clearTargets ? null : targetOverride;
-        if (hasRelated) eventSlots.eventRelatedTarget = clearTargets ? null : origRelated;
+        eventSlots.eventTarget = clearTargets ? null : finalTarget;
+        if (hasRelated) eventSlots.eventRelatedTarget = clearTargets ? null : finalRelated;
         eventSlots.eventDispatching = false;
         eventSlots.stop = eventSlots.stopNow = false;
         if (activationTarget) {
@@ -6628,7 +6694,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const pointerInput = pointerLockState.input || (pointerLockState.input = {
         active:false, buttons:0, document:null, capture:null, pending:null,
         position:null, modifiers:0, button:-1, suppress:false, downs:new Map(),
-        series:null, click:null, rangeTasks:[]
+        series:null, click:null, rangeTasks:[], wheelTarget:null
     });
     function nativeModifiers() {
         const bits = pointerInput.modifiers;
@@ -6890,6 +6956,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ...nativeModifiers(),
             bubbles:true, cancelable:true, composed:true, view:g, deltaX:dx, deltaY:dy, deltaZ:0, deltaMode:0}), false);
     };
+    // Pointer Events 4 #wheel-events: the first event establishes one target
+    // for the gesture, even if scrolling or pointer movement exposes another.
+    trust.nativeWheel = function (id, x, y, screenX, screenY, dx, dy, modifiers, begins, ends,
+        canCancel, routed = false) {
+        if (!routed && begins) pointerInput.wheelTarget = null;
+        if (!dx && !dy) {
+            if (ends) pointerInput.wheelTarget = null;
+            return false;
+        }
+        const previous = pointerInput.wheelTarget;
+        const retained = previous !== null && __dom_is_connected(previous);
+        id = retained ? previous : nativeFrameContentHit(pointerHitTest(x, y, id), x, y);
+        const childFrame = nativeInputChildFrame(id);
+        if (childFrame) {
+            const rect = frameContentClientRect(childFrame);
+            return trustOf(internalsOf(childFrame).contentRealmWindow).nativeWheel(
+                id, x - rect.left, y - rect.top, screenX, screenY, dx, dy, modifiers, false, ends,
+                canCancel, true);
+        }
+        const target = nonInertPointerTarget(id == null ? g.document.documentElement : wrap(id));
+        pointerInput.wheelTarget = ends || !target ? null : nodeIds.get(target);
+        if (!target) return true;
+        pointerInput.modifiers = modifiers;
+        return dispatch(target, createTrustedEvent(WheelEvent, "wheel", {
+            clientX:x, clientY:y, screenX, screenY, pageX:x+windowAttributes.scrollX,
+            pageY:y+windowAttributes.scrollY, bubbles:true, cancelable:canCancel, composed:true,
+            view:g, buttons:pointerInput.buttons, ...nativeModifiers(), deltaX:dx, deltaY:dy,
+        }), false, false, null, canCancel);
+    };
     // UI Events native mouse down/up and Pointer Events compatibility mapping.
     // These entry points receive actual frontend transitions, never fabricated
     // press/release events for HTMLElement.click() or keyboard activation.
@@ -6929,7 +7024,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const canceled = trustOf(internalsOf(childFrame).contentRealmWindow).pointerButton(id, pressed,
                 x - rect.left, y - rect.top, screenX, screenY, button, modifiers, true,
                 textId, textOffset, selects, bypassMenu, hitTest, rangeNode, rangeSerial, rangeFraction);
-            if (pressed && !canceled) trust.focusPage(id);
+            if (pressed && !canceled) trust.focusPage(id,selects && button === 0);
             if (!pressed && !pointerInput.buttons) trust.hover(hit,x,y,screenX,screenY,modifiers,false,false);
             return canceled;
         }
@@ -6981,7 +7076,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // A routed child press is focused by the top-level call, which moves
         // the focus chain into this navigable first (HTML focus update steps).
-        if (pressed && !canceled && !routed) trust.focusPage(id);
+        if (pressed && !canceled && !routed) trust.focusPage(id,selects && button === 0);
         // Pointer Events' default actions for the native range control run
         // only for the real, uncanceled press and its accepted gesture.
         if (button === 0) {
@@ -8026,23 +8121,61 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const model = editableModel(host);
         return JSON.stringify({node:elementIdentity(host),text:model.text,selection:editableSelection(model)});
     };
+    // Use the built-in UTF-16 segmenter without consulting an author's
+    // replacements for Intl.Segmenter or its prototypes.
+    const editableSegmenter = new Intl.Segmenter();
+    const editableSegment = Intl.Segmenter.prototype.segment;
+    const editableContaining = Object.getPrototypeOf(messageApply(editableSegment, editableSegmenter, [""])).containing;
+    const editableCharCode = String.prototype.charCodeAt, editableSlice = String.prototype.slice;
+    let editableLastSegments = null;
+    function editableAsciiBoundary(text, index) {
+        const left = ecCall(editableCharCode,text,index-1), right = ecCall(editableCharCode,text,index);
+        // UAX #29 GB3–GB5: the only pair of ASCII code units without a
+        // grapheme boundary is CR followed by LF.
+        return left <= 127 && right <= 127 && (left !== 13 || right !== 10);
+    }
+    function editableUnit(model, index) {
+        const row = segmentAtOrAfter(model,index+1), text = model.text;
+        let start = segmentStart(model,row), end = segmentEnd(model,row);
+        if (segmentKind(model,row) !== EDIT_TEXT) return [start,end];
+        if (editableAsciiBoundary(text,index) && editableAsciiBoundary(text,index+1)) return [index,index+1];
+        // A grapheme can span adjacent Text nodes. Protected content and
+        // authored breaks end the editable run even if their text would join.
+        let first = row, last = row;
+        while (first > 0 && segmentKind(model,first-1) === EDIT_TEXT) first--;
+        while (last+1 < model.count && segmentKind(model,last+1) === EDIT_TEXT) last++;
+        start = segmentStart(model,first); end = segmentEnd(model,last);
+        let segments;
+        const cached = editableLastSegments;
+        if (start === 0 && end === text.length && cached?.span === text) segments = cached.segments;
+        else {
+            // A nearby known break keeps mixed text local. Otherwise use
+            // the whole editable run for UAX #29 context, including RI
+            // parity and arbitrarily long clusters.
+            const leftLimit = index-start > 64 ? index-64 : start;
+            const rightLimit = end-index > 65 ? index+65 : end;
+            let left = index, right = index+1;
+            while (left > leftLimit && !editableAsciiBoundary(text,left)) left--;
+            while (right < rightLimit && !editableAsciiBoundary(text,right)) right++;
+            if (left > leftLimit) start = left;
+            if (right < rightLimit) end = right;
+            const span = start === 0 && end === text.length ? text : ecCall(editableSlice,text,start,end);
+            // Cache one bounded run so repeated caret moves in unchanged
+            // Unicode text reuse the engine's segmentation table.
+            if (cached?.span === span) segments = cached.segments;
+            else {
+                segments = ecCall(editableSegment,editableSegmenter,span);
+                editableLastSegments = span.length <= 65536 ? {span,segments} : null;
+            }
+        }
+        const cluster = ecCall(editableContaining,segments,index-start);
+        const offset = start + cluster.index;
+        return [offset,offset+cluster.segment.length];
+    }
     function editableStep(model, position, direction) {
-        // The protected island the step would enter, if any: the segment
-        // holding position (from its start when moving forward).
-        const i = segmentAtOrAfter(model, direction < 0 ? position : position + 1);
-        if (i < model.count && segmentKind(model, i) === EDIT_PROTECTED) {
-            const start = segmentStart(model, i), end = segmentEnd(model, i);
-            if (direction < 0 ? position > start && position <= end : position >= start && position < end)
-                return direction < 0 ? start : end;
-        }
-        const text = model.text;
-        if (direction < 0) {
-            if (!position) return 0;
-            const low = text.charCodeAt(position-1), high = text.charCodeAt(position-2);
-            return position - (low >= 0xDC00 && low <= 0xDFFF && high >= 0xD800 && high <= 0xDBFF ? 2 : 1);
-        }
-        if (position >= text.length) return text.length;
-        return position + (text.codePointAt(position) > 0xFFFF ? 2 : 1);
+        const index = direction < 0 ? position-1 : position;
+        if (index < 0 || index >= model.text.length) return position;
+        return editableUnit(model,index)[direction < 0 ? 0 : 1];
     }
     function editableMove(host, direction, extend) {
         const model = editableModel(host), state = editableSelection(model);
@@ -8087,16 +8220,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setEditableSelection(editableModel(model.host),start,start);
         return changed;
     }
+    function editableCollapseAfterBreak(document, br) {
+        // Keep the empty line after a terminal BR visible to layout.
+        if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.length)
+            br.parentNode.appendChild(document.createElement("br"));
+        ecCollapse(document,br.parentNode,rangeIndex(br)+1);
+    }
     function editableInsertBreak(host, paragraph) {
         const document = host.ownerDocument;
         const range = selectionState(selectionFor(document)).range;
         if (!paragraph || host.getAttribute("contenteditable")?.toLowerCase() === "plaintext-only") {
             const br = document.createElement("br");
             insertIntoRange(range, br);
-            // Keep the empty line after a terminal BR visible to layout.
-            if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.length)
-                br.parentNode.appendChild(document.createElement("br"));
-            ecCollapse(document,br.parentNode,rangeIndex(br)+1);
+            editableCollapseAfterBreak(document, br);
             return;
         }
         const boundary = rangeState(range);
@@ -8140,8 +8276,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function editableEditOffsets(model, inputType) {
         const state = editableSelection(model);
         if (state.start === state.end) {
-            if (inputType === "deleteContentBackward") state.start = editableStep(model,state.start,-1);
-            if (inputType === "deleteContentForward") state.end = editableStep(model,state.end,1);
+            const index = inputType === "deleteContentBackward" ? state.start-1
+                : inputType === "deleteContentForward" ? state.end : -1;
+            if (index >= 0 && index < model.text.length) {
+                const unit = editableUnit(model,index);
+                state.start = unit[0]; state.end = unit[1];
+            }
         }
         return state;
     }
@@ -8164,7 +8304,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return [createStaticRange(boundary.startNode, boundary.startOffset, boundary.endNode, boundary.endOffset)];
     }
-    function editableEdit(host, inputType, data, composing = false, replacement = null) {
+    function editableEdit(host, inputType, data, composing = false, replacement = null, pasting = false) {
         if (!host.isConnected) return false;
         // execCommand #the-inserttext-command: typed text takes the state and
         // value overrides recorded before the edit.
@@ -8178,13 +8318,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (inputType === "deleteContentBackward" || inputType === "deleteContentForward")
                 model = editableModel(host);
         }
-        const init = {bubbles:true,composed:true,view:g,detail:0,inputType,data,isComposing:composing};
+        const init = {bubbles:true,composed:true,view:g,detail:0,inputType,data:pasting ? null : data,isComposing:composing};
         const targetRanges = editableTargetRanges(rangeState(selection.range), model, inputType);
-        const before = createTrustedEvent(InputEvent,"beforeinput",{...init,cancelable:!composing,targetRanges});
-        dispatch(host,before,false);
-        if (before.defaultPrevented) return null;
+        const clipboardText = pasting ? data : null;
+        if (!dispatchEditingInput(host,"beforeinput",{...init,cancelable:!composing,targetRanges},clipboardText))
+            return null;
         // Handlers can change text, structure, selection or editability. Derive
         // the default from the current live selection after dispatch.
+        if (pasting) {
+            activeElementFor(document);
+            if (!inFocusChain || editingHostOf(focusedArea) !== host) return false;
+        }
         if (!host.isConnected || !editableSelectionInHost(host, selection.range)) return false;
         const history = ecNativeEditBegin(host);
         model = editableModel(host);
@@ -8200,7 +8344,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (currentModel.placeholderOffsets[i] === position) currentModel.placeholders[i].remove();
             const range = selection.range;
             const {startNode:node, startOffset:offset} = rangeState(range);
-            if (node.nodeType === 3) {
+            if (pasting && /[\r\n]/.test(data)) {
+                const fragment = renderedTextFragment(data, document);
+                const last = fragment.lastChild;
+                insertIntoRange(range, fragment);
+                if (last.nodeType === 3) ecCollapse(document, last, last.length);
+                else editableCollapseAfterBreak(document, last);
+            } else if (node.nodeType === 3) {
                 node.insertData(offset,data); ecCollapse(document,node,offset+data.length);
                 ecApplyTypedOverrides(document, overrides, node, offset, offset + data.length);
             } else {
@@ -8211,7 +8361,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             changed = true;
         }
         ecNativeEditEnd(history, inputType);
-        if (changed) dispatch(host,createTrustedEvent(InputEvent,"input",init),false);
+        if (changed) dispatchEditingInput(host,"input",init,clipboardText);
         return changed;
     }
     // Input Events 2 §6: key handlers precede beforeinput, a structural edit
@@ -8301,6 +8451,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             dispatch(select, createTrustedEvent(Event, "change", {bubbles: true}), false);
         });
     }
+    function applyTextControlEdit(el, previous, value, start, end, direction, init) {
+        if (!textEditBaselines.has(el)) textEditBaselines.set(el,previous);
+        userEditedText.add(el);
+        // HTML #the-textarea-element: a user edit changes the raw value
+        // and sets the dirty value flag; the children stay the default.
+        if (el.localName === "textarea") __dom_input(elementIdentity(el), "raw-set", value);
+        else __dom_input(elementIdentity(el),"user",value);
+        valueLastChangedByUser.add(el);
+        noteUserEdits(true);
+        if (controlSelection(el,false) !== null)
+            setControlSelection(el,start == null ? value.length : start,end == null ? value.length : end,direction || 0,false);
+        dispatchEditingInput(el,"input",init);
+        return true;
+    }
     trust.formSet = function (id, value, checked, inputType, data, start, end, direction, composing = false) {
         const frame = nativeInputChildFrame(id);
         if (frame) return trustOf(internalsOf(frame).contentRealmWindow).formSet(id,value,checked,inputType,data,start,end,direction,composing);
@@ -8342,21 +8506,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 start = end = c; direction = 0;
             }
             const init = {bubbles:true,composed:true,view:g,detail:0,inputType,data,isComposing:!!composing};
-            const before = createTrustedEvent(InputEvent,"beforeinput",{...init,cancelable:!composing});
-            dispatch(el,before,false);
-            if (before.defaultPrevented) return null;
-            if (!textEditBaselines.has(el)) textEditBaselines.set(el,previous);
-            userEditedText.add(el);
-            // HTML #the-textarea-element: a user edit changes the raw value
-            // and sets the dirty value flag; the children stay the default.
-            if (el.localName === "textarea") __dom_input(elementIdentity(el), "raw-set", value);
-            else __dom_input(elementIdentity(el),"user",value);
-            valueLastChangedByUser.add(el);
-            noteUserEdits(true);
-            if (controlSelection(el,false) !== null)
-                setControlSelection(el,start == null ? value.length : start,end == null ? value.length : end,direction || 0,false);
-            dispatch(el,createTrustedEvent(InputEvent,"input",init),false);
-            return true;
+            if (!dispatchEditingInput(el,"beforeinput",{...init,cancelable:!composing})) return null;
+            return applyTextControlEdit(el,previous,value,start,end,direction,init);
         }
         const tag = el.localName;
         const type = String(el.type || "").toLowerCase();
@@ -8951,13 +9102,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // base URL of its node document, even when another Window is the
         // incumbent settings object while this getter runs.
         get baseURI() { return nodeBaseHref(this); }
-        get parentNode() {
-            if (nativeDomTraversal) return relativeNode(this, 0);
-            if (this.nodeType === 9) return null;
-            // Real child Documents now form this boundary natively. Ordinary author-created
-            // children of an iframe still have that Element, not its contentDocument, as parent.
-            return wrap(__dom_parent(nodeIds.get(this)));
-        }
+        get parentNode() { return nodeTreeParent(this); }
         get parentElement() { if (nativeDomTraversal) return relativeNode(this, 1); const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
         get childNodes() { return childNodeCollection(this); }
         get children() { return childElementCollection(this); }
@@ -10567,7 +10712,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         pending = { element: el, frame: trust.__activeFrame || null, resolvers: resolve ? [resolve] : [] };
         PENDING_ELEMENT_SCROLLS.set(nodeIds.get(el), pending);
     }
-    trust.runScrollSteps = function () {
+    function runDocumentScrollSteps(records) {
+        let count = 0;
+        for (const [documentTrust, active] of records)
+            if (active()) count += documentTrust.runScrollSteps(true);
+        return count;
+    }
+    trust.runScrollSteps = function (localOnly = false) {
+        // HTML #update-the-rendering runs CSSOM View's scroll steps for
+        // every active Document, including a child viewport that moved.
+        if (!localOnly && childWindowTrusts.size) {
+            const records = [];
+            trust.collectRenderingDocuments(records, () => true);
+            return runDocumentScrollSteps(records);
+        }
         const entries = Array.from(PENDING_ELEMENT_SCROLLS.values());
         PENDING_ELEMENT_SCROLLS.clear();
         for (const pending of entries) {
@@ -23267,8 +23425,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // and feature-detection code (css3test's Supports.atrule/descriptorvalue,
     // CSS-in-JS libraries) read real rules. Distinct classes so
     // `constructor.name`/`instanceof` answer correctly.
-    function parseCss(text, quirks = false) {
-        try { return JSON.parse(__css_parse(String(text || ""), !!quirks)); } catch (e) { return []; }
+    // Materializing an existing sheet is an internal read. Keep its records
+    // internal even if the page replaces JSON.parse or String.
+    const cssomDecode = JSON.parse, cssomString = String, cssomParse = __css_parse;
+    const cssomDefine = Object.defineProperty;
+    function appendCssomRecord(list, record) {
+        cssomDefine(list, list.length, {__proto__: null, value: record, writable: true, enumerable: true, configurable: true});
+    }
+    function parseCss(text, quirks = false, mode) {
+        try { return cssomDecode(cssomParse(cssomString(text || ""), !!quirks, mode)); } catch (e) { return []; }
     }
     // The Document a CSS style sheet belongs to: its owner node's node
     // document, an imported sheet's top-level sheet's, or a constructed
@@ -23922,17 +24087,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // follow another rule (CSS Cascade 5 #at-import: only @layer statements
     // may precede an @import).
     function deferSheetRules(sheet, text, quirks) {
-        const imports = [];
-        let body = false;
-        const rules = parseCss(text, quirks).filter((record) => {
-            if (!RULE_CTORS[record.t]) return false;
-            if (record.t === "import") {
-                if (body) return false;
-                imports.push(record);
-            } else if (record.t !== "layer-statement") body = true;
-            return true;
-        });
-        internalsFor(sheet).pendingRules = {rules, imports, sheet, wrappers: new WeakMap()};
+        const source = parseCss(text, quirks, "associated");
+        const rules = [], imports = [];
+        let body = false, length = 0;
+        for (let index = 0; index < source.length; index++) {
+            const record = source[index];
+            if (record.t === "deferred") {
+                body = true;
+                length += record.n;
+            } else {
+                if (!RULE_CTORS[record.t]) continue;
+                if (record.t === "import") {
+                    if (body) continue;
+                    appendCssomRecord(imports, record);
+                } else if (record.t !== "layer-statement") body = true;
+                length++;
+            }
+            appendCssomRecord(rules, record);
+        }
+        internalsFor(sheet).pendingRules = {rules, imports, length, quirks, sheet, wrappers: new WeakMap()};
     }
     // Create the wrapper when an internal consumer needs it. FontFace and
     // CSSImportRule associations stay connected to these same objects when
@@ -23954,6 +24127,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function collect(records) {
             for (let i = 0; i < records.length; i++) {
                 const record = records[i];
+                if (record.t === "deferred") continue;
                 if (record.t === "font-face" || record.t === "import") {
                     let parent = null, condition = null;
                     for (let k = 0; k < ancestors.length; k++) {
@@ -23976,7 +24150,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const slots = internalsFor(owner), pending = slots.pendingRules;
         if (pending) {
             function fill(records, parent, children) {
-                for (const record of records) {
+                for (let i = 0; i < records.length; i++) {
+                    const record = records[i];
+                    if (record.t === "deferred") {
+                        fill(parseCss(record.s, pending.quirks, "deferred"), parent, children);
+                        continue;
+                    }
                     const rule = pendingCssRule(pending, record, parent, false);
                     if (!rule) continue;
                     const nested = internalsFor(rule).children;
@@ -24098,7 +24277,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             sheetCheck.call(this); if (internalsFor(this).locked) throw new DOMException("Sheet is being replaced", "NotAllowedError");
             if (!arguments.length) throw new TypeError("Rule index is required"); deleteCssRule(this, Number(index) >>> 0);
         }
-        addRule(selector = "undefined", style = "undefined", index = internalsFor(this).pendingRules?.rules.length ?? internalsFor(this).children.length) { this.insertRule(domString(selector) + " { " + domString(style) + " }", index); return -1; }
+        addRule(selector = "undefined", style = "undefined", index = internalsFor(this).pendingRules?.length ?? internalsFor(this).children.length) { this.insertRule(domString(selector) + " { " + domString(style) + " }", index); return -1; }
         removeRule(index = 0) { this.deleteRule(index); }
         get [Symbol.toStringTag]() { return "CSSStyleSheet"; }
     }
@@ -28559,6 +28738,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function createDragDataStore() {
         return {items: [], mode: "p", allowedEffects: "uninitialized", bitmap: null, hotSpot: null, transfers: new Set()};
     }
+    // Clipboard API #privacy-events: the text is private to the dispatched
+    // event. DataTransfer's reusable item metadata never holds the payload.
+    const activeClipboardText = privateSlots();
     const DROP_EFFECTS = ["none", "copy", "link", "move"];
     const EFFECTS_ALLOWED = ["none", "copy", "copyLink", "copyMove", "link", "linkMove", "move", "all", "uninitialized"];
     function dataTransferState(object) {
@@ -28633,6 +28815,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         format = asciiLower(idlDOMString(format));
         return format === "text" ? "text/plain" : format === "url" ? "text/uri-list" : format;
     }
+    // Clipboard API #to-fire-a-clipboard-event keeps the flag and the
+    // requested MIME removals independently of the current item list.
+    function noteClipboardClear(store, type) {
+        const clipboard = store.clipboardWrite;
+        if (!clipboard) return;
+        clipboard.cleared = true;
+        if (type !== undefined) clipboard.typesToClear.add(type);
+    }
+    function noteClipboardItemChange(store, newType) {
+        const clipboard = store.clipboardWrite;
+        if (!clipboard?.cleared) return;
+        if (newType !== undefined) clipboard.typesToClear.delete(newType);
+        if (!clipboard.typesToClear.size) clipboard.cleared = false;
+    }
     class DataTransfer {
         // HTML #dom-datatransfer: a new store in read/write mode;
         // dropEffect and effectAllowed are "none".
@@ -28676,7 +28872,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (format === "url") { format = "text/uri-list"; convertToURL = true; }
             const item = state.store.items.find((entry) => entry.kind === "text" && entry.type === format);
             if (!item) return "";
-            let result = item.data;
+            let result = activeClipboardText.get(item) ?? item.data;
             // RFC 2483 text/uri-list: lines beginning with "#" are comments;
             // the first URL, if any.
             if (convertToURL) {
@@ -28693,6 +28889,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const store = state.store;
             store.items = store.items.filter((item) => !(item.kind === "text" && item.type === format));
             store.items.push({kind: "text", type: format, data});
+            noteClipboardItemChange(store,format);
             syncDragDataStore(store);
         }
         clearData(format = undefined) {
@@ -28700,6 +28897,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (format !== undefined) format = dragDataFormat(format);
             if (!state.store || state.store.mode !== "rw") return;
             const store = state.store;
+            noteClipboardClear(store,format);
             store.items = store.items.filter((item) => item.kind !== "text" || (format !== undefined && item.type !== format));
             syncDragDataStore(store);
         }
@@ -28733,6 +28931,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 item = {kind: "text", type, data};
             }
             state.store.items.push(item);
+            noteClipboardItemChange(state.store,item.type);
             syncDragDataStore(state.store);
             return dataTransferItemObject(state, item);
         }
@@ -28745,6 +28944,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new DOMException("The drag data store is not in read/write mode", "InvalidStateError");
             if (index >= state.store.items.length) return;
             state.store.items.splice(index, 1);
+            noteClipboardItemChange(state.store);
             syncDragDataStore(state.store);
         }
         clear() {
@@ -28752,6 +28952,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!state) throw new TypeError("Illegal invocation");
             if (!state.store || state.store.mode !== "rw") return;
             state.store.items = [];
+            noteClipboardClear(state.store);
             syncDragDataStore(state.store);
         }
     }
@@ -28786,7 +28987,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (mode !== "rw" && mode !== "ro") return;
             const item = internalsOf(this).dataTransferItem.item;
             if (item.kind !== "text") return;
-            const data = item.data;
+            const data = activeClipboardText.get(item) ?? item.data;
             __queue_dom_task(() => {
                 try { messageApply(callback, undefined, [data]); }
                 catch (error) { reportException(error, "DataTransferItem callback"); }
@@ -31958,6 +32159,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         viewportScrollRequest = null;
         return request;
     };
+    trust.nativeWheelViewport = function (dx, dy) {
+        const x = windowAttributes.scrollX, y = windowAttributes.scrollY;
+        trust.setScroll(x + dx, y + dy);
+        if (x !== windowAttributes.scrollX || y !== windowAttributes.scrollY)
+            viewportScrollRequest = [windowAttributes.scrollX, windowAttributes.scrollY];
+    };
     function windowScroll(x, y, relative, count) {
         const options = count < 2 ? (x == null ? {} : x) : {left:x, top:y};
         if (typeof options !== "object" && typeof options !== "function")
@@ -33606,6 +33813,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         dispatch(start[0], event, false);
         return !event.defaultPrevented;
     }
+    // Selection API #user-interactions and #selectstart-event. The native
+    // editor has a caret on an empty line even though the layout has no Text
+    // hit point to send. Place that caret on the actual clicked editor, and
+    // respect a new selection or focus established by an event listener.
+    function focusPointerEditor(hit, host) {
+        const selection = selectionFor(g.document), state = selectionState(selection);
+        const prior = state.range;
+        const boundary = prior && {...rangeState(prior)};
+        const unchanged = () => {
+            if (state.range !== prior) return false;
+            if (!prior) return true;
+            const now = rangeState(prior);
+            return now.startNode === boundary.startNode && now.startOffset === boundary.startOffset &&
+                now.endNode === boundary.endNode && now.endOffset === boundary.endOffset;
+        };
+        focusElement(host, {preventScroll:true});
+        if (focusedArea !== host || !unchanged() ||
+            editableSelectionInHost(host,state.range) || !host.isConnected) return;
+        const model = editableModel(host);
+        if (model.text.length || usedUserSelect(hit) === "none") return;
+        const at = editablePoint(model,0);
+        if (userSelectStart(state,at,at) && unchanged() && focusedArea === host &&
+            at[0].isConnected && editingHostOf(at[0]) === host)
+            userSelect(selection,at,at);
+    }
     function userSelectionUpdate(gesture, point) {
         let anchor = gesture.anchor, focus = point;
         if (gesture.granularity !== "character") {
@@ -34457,6 +34689,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const maxX = Math.max(0, de.scrollWidth - windowViewportDimension("width"));
             if (x > maxX) x = maxX;
         }
+        trust.setUsedViewportScroll(x, y);
+    };
+    trust.setUsedViewportScroll = function (x, y) {
         if (x === windowAttributes.scrollX && y === windowAttributes.scrollY) return;
         windowAttributes.scrollX = x; windowAttributes.scrollY = y;
         queueElementScroll(g.document);
@@ -38485,9 +38720,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // its selected data, leaving out `user-select: none` content as the
     // highlight does (CSS UI 4 #content-selection: "keep the visual
     // selection consistent with what would get copied").
-    function selectionRenderedText(document) {
+    function selectionRenderedText(document, host) {
         const state = selectionState(selectionFor(document));
-        if (!state.range || !selectionVisible(state)) return "";
+        if (!state.range || (host ? !editableSelectionInHost(host,state.range) : !selectionVisible(state))) return "";
         const range = rangeState(state.range);
         if (rangeIsCollapsed(range)) return "";
         let root = rangeCommonAncestor(range);
@@ -38509,25 +38744,133 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Realm of the focused navigable: fire `copy` (#fire-a-clipboard-event)
     // at the focused node or the body; uncanceled, the selected contents
     // reach the clipboard, canceled, what its listeners set.
-    trust.userCopy = function () {
-        const active = g.document.activeElement;
-        const child = active && internalsOf(active).contentRealmWindow;
-        if (child) return trustOf(child).userCopy();
-        const target = ecClipboardTarget(g.document);
-        const data = ecClipboardDataTransfer();
-        const event = createTrustedEvent(ClipboardEvent, "copy", {bubbles: true, cancelable: true, composed: true,
-            clipboardData: data.transfer});
-        dispatch(target, event, false);
-        data.store.mode = "p";
-        if (typeof dissociateDataTransfer === "function") dissociateDataTransfer(data.transfer);
-        if (event.defaultPrevented) {
-            // #write-content-to-the-clipboard: TRust's clipboard holds text.
-            const item = data.store.items.find((entry) => entry.kind === "text" && entry.type === "text/plain");
-            if (item) ecWriteClipboard(String(item.data));
+    trust.userCopy = function (nativeNode, nativeText, nativeStart, nativeEnd) {
+        activeElementFor(g.document);
+        const active = focusedArea;
+        const child = internalsOf(active).contentRealmWindow;
+        if (child) return trustOf(child).userCopy(nativeNode,nativeText,nativeStart,nativeEnd);
+        const target = nativeClipboardTarget(g.document,active);
+        const overridden = ecDispatchClipboardWriteEvent(target,"copy");
+        if (overridden) ecWriteClipboardData(overridden);
+        else topTrust().copyFocusedSelection(nativeNode,nativeText,nativeStart,nativeEnd);
+    };
+    trust.copyFocusedSelection = function (nativeNode, nativeText, nativeStart, nativeEnd) {
+        activeElementFor(g.document);
+        if (!inFocusChain) return;
+        const active = focusedArea;
+        const child = internalsOf(active).contentRealmWindow;
+        if (child) return trustOf(child).copyFocusedSelection(nativeNode,nativeText,nativeStart,nativeEnd);
+        const control = nativeClipboardControlType(active);
+        if (control) {
+            const value = nativeClipboardControlText(active,control);
+            const selection = nativeClipboardControlRange(active,value,nativeNode,nativeText,nativeStart,nativeEnd);
+            if (selection && selection[0] !== selection[1]) ecWriteClipboard(value.slice(selection[0],selection[1]));
             return;
         }
-        const text = selectionRenderedText(g.document);
+        const text = selectionRenderedText(g.document,editingHostOf(active));
         if (text !== "") ecWriteClipboard(text);
+    };
+    function dispatchClipboardTextEvent(target, interfaceType, type, init, member, text) {
+        const store = createDragDataStore();
+        store.mode = "ro";
+        const item = text === null ? null : {kind:"text",type:"text/plain",data:""};
+        if (item) store.items = [item];
+        const transfer = createDataTransfer(store);
+        const event = createTrustedEvent(interfaceType,type,{...init,[member]:transfer});
+        if (item) activeClipboardText.set(item,text);
+        try {
+            dispatch(target,event,false);
+            return !event.defaultPrevented;
+        } finally {
+            if (item) activeClipboardText.set(item,undefined);
+            dissociateDataTransfer(transfer);
+        }
+    }
+    // Input Events 2 #interface-InputEvent-Attributes supplies clipboard
+    // data instead of the data string for rich editing hosts. As with the
+    // paste event, make each event's transfer available only while dispatching.
+    function dispatchEditingInput(target, type, init, clipboardText = null) {
+        if (clipboardText !== null)
+            return dispatchClipboardTextEvent(target,InputEvent,type,init,"dataTransfer",clipboardText);
+        const event = createTrustedEvent(InputEvent,type,init);
+        dispatch(target,event,false);
+        return !event.defaultPrevented;
+    }
+    function nativeClipboardControlType(el) {
+        const tag = htmlElementName(el);
+        if (tag === "textarea") return tag;
+        if (tag !== "input") return null;
+        const type = __dom_input(elementIdentity(el),"type",null);
+        return ["text","search","url","tel","email","password","number"].includes(type) ? type : null;
+    }
+    function nativeClipboardControlText(control, type) {
+        return (type === "number" ? __dom_input(elementIdentity(control),"editing-get",null) : null) ??
+            textControlValue(control);
+    }
+    function nativeClipboardControlRange(control, value, nativeNode, nativeText, nativeStart, nativeEnd) {
+        // Email and Number track a caret in the native widget even though
+        // their public Selection API does not apply. A native projection
+        // belongs only to the same control and value after author callbacks.
+        return controlSelection(control,false) ||
+            (elementIdentity(control) === nativeNode && value === nativeText ? [nativeStart,nativeEnd] : null);
+    }
+    // Clipboard API #to-fire-a-clipboard-event. Only the current editing
+    // host's selection determines the event target in an editable context.
+    function nativeClipboardTarget(document, active) {
+        const fallback = viewportFocusAnchor(document) || document;
+        const host = !nativeClipboardControlType(active) && editingHostOf(active);
+        const range = host && selectionState(selectionFor(document)).range;
+        const start = range && rangeState(range).startNode;
+        if (!host) return active || fallback;
+        if (start && editingHostOf(start) === host)
+            return ecIsElement(start) ? start : parentElementOf(start) || fallback;
+        return fallback;
+    }
+    // Clipboard API #paste-action, #selection-mod and #otherevents. A listener
+    // may move the selection or focus. Only its uncanceled default uses that
+    // new focus, without redispatching paste or asking for the clipboard again.
+    trust.userPaste = function (text, nativeNode, nativeText, nativeStart, nativeEnd) {
+        const document = g.document;
+        activeElementFor(document);
+        const active = focusedArea;
+        const child = internalsOf(active).contentRealmWindow;
+        if (child) return trustOf(child).userPaste(text,nativeNode,nativeText,nativeStart,nativeEnd);
+        const target = nativeClipboardTarget(document,active);
+        const init = {bubbles:true,cancelable:true,composed:true};
+        if (dispatchClipboardTextEvent(target,ClipboardEvent,"paste",init,"clipboardData",text) && text)
+            topTrust().pasteIntoFocus(text,nativeNode,nativeText,nativeStart,nativeEnd);
+    };
+    trust.pasteIntoFocus = function (text, nativeNode, nativeText, nativeStart, nativeEnd) {
+        activeElementFor(g.document);
+        if (!inFocusChain) return;
+        const active = focusedArea;
+        const child = internalsOf(active).contentRealmWindow;
+        if (child) return trustOf(child).pasteIntoFocus(text,nativeNode,nativeText,nativeStart,nativeEnd);
+        const type = nativeClipboardControlType(active);
+        if (!type) {
+            const host = editingHostOf(active);
+            if (host && editableSelectionInHost(host, selectionState(selectionFor(g.document)).range))
+                editableEdit(host,"insertFromPaste",text,false,null,true);
+            return;
+        }
+        const id = elementIdentity(active);
+        if (isActuallyDisabled(active) || active.hasAttribute("readonly")) return;
+        // HTML #the-textarea-element normalizes its API value's line endings.
+        // The input Text states' value sanitization strips CR and LF.
+        const data = type === "textarea" ? text.replace(/\r\n?/g,"\n") : text.replace(/[\r\n]/g,"");
+        if (!data) return;
+        const init = {bubbles:true,composed:true,view:g,detail:0,inputType:"insertFromPaste",data,isComposing:false};
+        if (!dispatchEditingInput(active,"beforeinput",{...init,cancelable:true})) return;
+        activeElementFor(g.document);
+        if (!inFocusChain || focusedArea !== active || isActuallyDisabled(active) || active.hasAttribute("readonly")
+            || nativeClipboardControlType(active) !== type) return;
+        const previous = nativeClipboardControlText(active,type);
+        const selection = nativeClipboardControlRange(active,previous,nativeNode,nativeText,nativeStart,nativeEnd) ||
+            [previous.length,previous.length];
+        const next = previous.slice(0,selection[0]) + data + previous.slice(selection[1]);
+        const caret = selection[0] + data.length;
+        if (type === "number") trust.formSet(id,next,null);
+        else applyTextControlEdit(active,previous,next,caret,caret,0,init);
     };
     // HTML #rendered-text-fragment.
     function renderedTextFragment(input, document) {
@@ -39249,7 +39592,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // HTML #update-the-rendering: flush autofocus candidates for the
             // top-level Document, before the resize and scroll steps.
             trust.flushAutofocusCandidates(records);
-            trust.runScrollSteps();
+            runDocumentScrollSteps(records);
             // HTML #update-the-rendering / Web Animations #animation-frame-loop:
             // sample effects and dispatch their events before invoking rAF.
             sampleDocumentTimelines(frameTime, records);
@@ -45194,6 +45537,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const streamsAPI = g.__streams_api, abortAPI = g.__abort_api, fileAPI = g.__file_api;
     const urlParse = __url_parse, httpFetchAsync = __http_fetch_async, httpFetchSync = __http_fetch;
     const httpFetchPull = __http_fetch_pull, httpFetchCancel = __http_fetch_cancel;
+    const httpFetchTake = __http_fetch_take, httpFetchObserveEnd = __http_fetch_observe_end;
     const isArray = Array.isArray;
     const apply = Reflect.apply, construct = Reflect.construct, define = Object.defineProperty;
     const getOwn = Object.getOwnPropertyDescriptor, ownKeys = Reflect.ownKeys, objectCreate = Object.create;
@@ -45739,7 +46083,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function bodyFromHost(id, keepalive) {
         const body = bodyFromStream(null, null, null);
         const token = {};
-        let pending = null, settled = false, stream = null;
+        let settled = false, stream = null;
         // Until its body has been transmitted the fetch is ongoing: it stays
         // in the fetch group, where stopping the document aborts it. The
         // group holds the abort steps weakly, so a body nobody can read any
@@ -45766,28 +46110,47 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const abortSteps = function () {
             if (!settle()) return;
             httpFetchCancel(id);
-            pending = null;
             if (streamsAPI.readable(stream)) streamsAPI.error(stream, domException("The fetch was aborted", "AbortError"));
             done();
         };
         body.abortSteps = abortSteps;
         record.abort = weakRefDeref === null ? abortSteps : weakSteps(new WeakRefCtor(abortSteps));
-        stream = streamsAPI.setUpBytes(function () {
-            if (pending !== null && byteCount(pending)) {
-                pending = streamsAPI.pullFromBytes(stream, pending);
-                return undefined;
+        // Fetch #concept-http-network-fetch and Streams #readable-stream-close:
+        // reader.closed settles on normal completion without a further read.
+        const close = function () {
+            if (!settle()) return;
+            try {
+                if (streamsAPI.readable(stream)) streamsAPI.close(stream);
+            } catch (error) {
+                // A partial BYOB element errors both of the reader's
+                // promises. Keep that Stream error out of the host task.
+                if (!streamsAPI.errored(stream)) throw error;
+            } finally {
+                done();
             }
-            return react(httpFetchPull(id), function (chunk) {
-                if (chunk === null) {
-                    settle();
-                    if (streamsAPI.readable(stream)) streamsAPI.close(stream);
-                    done();
-                } else if (isArrayBuffer(chunk)) {
-                    if (streamsAPI.readable(stream)) pending = streamsAPI.pullFromBytes(stream, new Uint8ArrayCtor(chunk));
-                } else {
-                    // A network error after the response: a TypeError.
-                    settle();
-                    if (streamsAPI.readable(stream)) streamsAPI.error(stream, new TypeErrorCtor("Failed to fetch"));
+        };
+        stream = streamsAPI.setUpBytes(function () {
+            return react(httpFetchPull(id), function (available) {
+                if (!streamsAPI.readable(stream)) return;
+                if (available === true) {
+                    // Use the view at delivery, including after releaseLock
+                    // and acquisition by a different reader.
+                    const view = streamsAPI.currentBYOBRequestView(stream);
+                    const limit = view === null ? undefined : apply(serviceViewLength, view, []);
+                    const chunk = httpFetchTake(id, limit);
+                    if (isArrayBuffer(chunk)) {
+                        try {
+                            streamsAPI.pullFromBytes(stream, new Uint8ArrayCtor(chunk));
+                        } catch (error) {
+                            body.terminate();
+                            throw error;
+                        }
+                        return;
+                    }
+                }
+                if (available === null) close();
+                else if (settle()) {
+                    streamsAPI.error(stream, new TypeErrorCtor("Failed to fetch"));
                     done();
                 }
             });
@@ -45797,6 +46160,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         body.stream = stream;
         if (hostBodyRelease !== null) apply(registryRegister, hostBodyRelease, [stream, id, token]);
+        httpFetchObserveEnd(id, close);
         return body;
     }
     // Abort or terminate the transfer behind a body, if it is still running.
@@ -48123,7 +48487,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const keysOf = Object.keys, hasOwn = Object.prototype.hasOwnProperty, setPrototypeOf = Object.setPrototypeOf;
     const ArrayCtor = Array, StringCtor = String, arraySort = Array.prototype.sort;
     const PromiseCtor = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject;
-    const min = Math.min, max = Math.max;
+    const min = Math.min, max = Math.max, floor = Math.floor;
     // IndexedDB #clone-value / #object-store-storage-operation keep serialized
     // Records private, including WebCrypto [[Handle]]. A database envelope
     // must not re-expose a safely serialized value through JSON/prototype hooks.
@@ -48186,10 +48550,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return list;
     }
     function listSort(list, compare) { return apply(arraySort,list,[compare]); }
-    function assignRecord(target, source) {
-        const keys=keysOf(source);
-        for (let i=0; i<keys.length; i++) put(target,keys[i],source[keys[i]]);
-    }
     const isView = ArrayBuffer.isView, DateCtor = Date;
     const dateGetTime = Date.prototype.getTime;
     const bufferByteLength = getOwn(ArrayBuffer.prototype, "byteLength").get;
@@ -48218,6 +48578,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const idbToken = {};
     const idbDataKind = "indexed-database:" + storageKey;
     const idbQuota = 64 * 1024 * 1024;
+    const idbMaxGeneratedKey = 9007199254740992;
 
     // --- the host database coordinator --------------------------------------
     // This realm's database access task source (#queue-a-database-task): one
@@ -48308,6 +48669,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // The committed database named `name` in this storage key, or null.
     function idbLoadData(name) { return idbParseData(__storage_get(idbDataKind, name)); }
+    function idbNormalizeLegacyGenerators(data, scope) {
+        // Legacy writes clamped the generator to 2^53. A surviving numeric
+        // key at or above the limit proves exhaustion. Without that evidence
+        // the stored number still denotes an available key.
+        for (let i = 0; i < data.stores.length; i++) {
+            const store = data.stores[i];
+            if (!store?.autoIncrement || store.nextKey !== idbMaxGeneratedKey
+                || (scope !== null && !listSome(scope, (name) => name === store.name))
+                || !isArray(store.records)) continue;
+            if (listSome(store.records, (record) => record?.key?.t === "n"
+                && idbDecodeNumber(record.key.v) >= idbMaxGeneratedKey)) {
+                store.nextKey = null;
+            }
+        }
+    }
     function idbCheckQuota(name, size) {
         let total = size;
         const count = __storage_len(idbDataKind);
@@ -48682,6 +49058,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (record.started || record.state === "finished") return;
         record.started = true;
         record.data = idbLoadData(record.connection.name) || idbDefaultData();
+        if (record.mode !== "readonly") idbNormalizeLegacyGenerators(record.data, record.scope);
         idbProcess(transaction);
     }
     function idbCommit(transaction) {
@@ -48950,8 +49327,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new TypeError("The count is outside the unsigned long range.");
         return number;
     }
-    function idbStoreKey(store, serialized, keyGiven, suppliedKey) {
-        let key;
+    function idbGenerateKey(nextKey) {
+        // IndexedDB #key-generator-construct: 2^53 + 1 is the exhausted
+        // state. Preserve it as null because Number cannot represent it.
+        if (nextKey === null)
+            throw idbException("ConstraintError", "The object store's key generator is exhausted.");
+        return { t: "n", v: nextKey };
+    }
+    function idbPrepareStoreRecord(store, serialized, keyGiven, suppliedKey) {
+        let key, nextKey = store.nextKey;
         if (store.keyPath !== null) {
             if (keyGiven) throw idbException("DataError", "An explicit key is not allowed for an inline-key store.");
             const value = adapter.deserialize(serialized);
@@ -48959,36 +49343,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (extracted !== undefined) key = idbKey(extracted);
             else if (!store.autoIncrement) throw idbException("DataError", "The inline key path produced no key.");
             else {
-                key = { t: "n", v: store.nextKey };
+                key = idbGenerateKey(nextKey);
                 if (!idbInjectPath(value, store.keyPath, key))
                     throw idbException("DataError", "The generated key could not be injected into the value.");
                 serialized = adapter.serialize(value);
             }
         } else if (keyGiven) key = idbKey(suppliedKey);
-        else if (store.autoIncrement) key = { t: "n", v: store.nextKey };
+        else if (store.autoIncrement) key = idbGenerateKey(nextKey);
         else throw idbException("DataError", "An out-of-line key is required.");
-        if (store.autoIncrement) {
-            const numeric = key.t === "n" ? idbDecodeNumber(key.v) : NaN;
-            if (Number.isFinite(numeric) && numeric >= store.nextKey)
-                store.nextKey = Math.min(Math.floor(numeric) + 1, 9007199254740992);
+        if (store.autoIncrement && nextKey !== null && key.t === "n") {
+            const numeric = floor(min(idbDecodeNumber(key.v), idbMaxGeneratedKey));
+            if (numeric >= nextKey)
+                nextKey = numeric === idbMaxGeneratedKey ? null : numeric + 1;
         }
-        return { key: key, value: serialized };
+        return { record: { key: key, value: serialized }, nextKey };
     }
     // #object-store-storage-operation over a store handle's object store.
     function idbStoreRecordOperation(handle, serialized, keyGiven, key, noOverwrite) {
         return () => {
             const store = idbStoreForHandle(handle);
-            // A failed request reverts every change made by that operation
-            // (§5.6), including key-generator advancement. Stage against a
-            // private store copy and publish only after all constraints pass.
-            const staged = idbCloneData(store);
-            const record = idbStoreKey(staged, serialized, keyGiven, key);
-            const index = listFindIndex(staged.records,(item) => idbCompare(item.key, record.key) === 0);
+            // IndexedDB #async-execute-request and
+            // #key-generator-construct roll back failed operations. The
+            // generator and replacement stay provisional until all checks pass.
+            const { record, nextKey } = idbPrepareStoreRecord(store, serialized, keyGiven, key);
+            const index = listFindIndex(store.records,(item) => idbCompare(item.key, record.key) === 0);
             if (index >= 0 && noOverwrite) throw idbException("ConstraintError", "The key already exists.");
-            idbValidateUniqueIndexes(staged, record, index >= 0 ? record.key : null);
-            if (index >= 0) staged.records[index] = record; else listPush(staged.records,record);
-            assignRecord(store,staged);
-            return idbKeyValue(record.key);
+            idbValidateUniqueIndexes(store, record, index >= 0 ? record.key : null);
+            const result = idbKeyValue(record.key);
+            if (index >= 0) store.records[index] = record; else listPush(store.records,record);
+            if (store.nextKey !== nextKey) store.nextKey = nextKey;
+            return result;
         };
     }
     function objectStoreAddOrPut(value, key, keyGiven, noOverwrite) {
@@ -49549,6 +49933,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
         const data = idbLoadData(name) || idbDefaultData();
+        idbNormalizeLegacyGenerators(data, null);
         data.version = version;
         const transaction = new IDBTransaction(idbToken, connection,
             listMap(data.stores,(store) => store.name), "versionchange", "default", 0, data, request);
@@ -58845,10 +59230,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function ecClipboardDataTransfer() {
         const store = createDragDataStore();
         store.mode = "rw";
+        store.clipboardWrite = {cleared:false,typesToClear:new Set()};
         return {store, transfer: createDataTransfer(store)};
     }
-    function ecWriteClipboard(text) {
-        __clipboard_write(text, () => {});
+    function ecWriteClipboard(text, html = null) {
+        __clipboard_write(text, () => {}, html);
+    }
+    function ecDispatchClipboardWriteEvent(target, action) {
+        const {store,transfer} = ecClipboardDataTransfer();
+        const event = createTrustedEvent(ClipboardEvent,action,{bubbles:true,cancelable:true,composed:true,
+            clipboardData:transfer});
+        try {
+            return dispatch(target,event,false) ? null : store;
+        } finally {
+            store.mode = "p";
+            dissociateDataTransfer(transfer);
+        }
+    }
+    // Clipboard API #to-write-content-to-clipboard. Publish both supported
+    // representations together. Canceling with no supplied data leaves the
+    // old offer in place unless the listener explicitly clears it.
+    function ecWriteClipboardData(store) {
+        let text = null, html = null;
+        for (const item of store.items) {
+            if (item.kind !== "text") continue;
+            if (item.type === "text/plain") text = item.data;
+            if (item.type === "text/html") html = item.data;
+        }
+        const {cleared,typesToClear} = store.clipboardWrite;
+        // The system clipboard adapter can replace or clear an offer. It
+        // cannot remove just some types from another application's offer.
+        if (text !== null || html !== null || !store.items.length && cleared && !typesToClear.size)
+            ecWriteClipboard(text,html);
     }
     // The copy and cut actions with the script-triggered flag set: the
     // script may access the clipboard only when it is allowed to modify it,
@@ -58856,18 +59269,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function ecClipboardAction(document, action) {
         if (!hasTransientActivation()) return false;
         const target = ecClipboardTarget(document);
-        const data = ecClipboardDataTransfer();
-        const event = createTrustedEvent(ClipboardEvent, action, {bubbles: true, cancelable: true, composed: true,
-            clipboardData: data ? data.transfer : null});
-        dispatch(target, event, false);
-        if (data && typeof dissociateDataTransfer === "function") {
-            data.store.mode = "p";
-            dissociateDataTransfer(data.transfer);
-        }
-        if (event.defaultPrevented) {
-            // #write-content-to-the-clipboard: TRust's clipboard holds text.
-            const item = data && data.store.items.find((entry) => entry.kind === "text" && entry.type === "text/plain");
-            if (item) ecWriteClipboard(String(item.data));
+        const overridden = ecDispatchClipboardWriteEvent(target,action);
+        if (overridden) {
+            ecWriteClipboardData(overridden);
             return true;
         }
         const selection = ecSelectionOf(document);

@@ -229,6 +229,137 @@ fn registered_properties_cycles_and_token_boundaries() {
 }
 
 #[test]
+fn substitution_uses_only_required_fallbacks_and_preserves_invalid_inheritance() {
+    let mut dom = Dom::parse_document(
+        r#"<style>
+        @property --token { syntax: "*"; inherits: true; initial-value: seed }
+        @property --local { syntax: "*"; inherits: false; initial-value: local-seed }
+        @property --typed { syntax: "<length>"; inherits: true; initial-value: 2px }
+        #outer { --plain: outer; --token: outer; --typed: 13px }
+        #mid { --token: var(--absent); --plain: var(--absent); --local: var(--local, blue);
+               --typed: var(--absent); --base: 7px; --skip: var(--base, var(--skip));
+               --indirect: var(--skip); padding-left: var(--indirect, 19px) }
+        #mid::before { content: "test"; --local: inherit; margin-left: var(--local, 11px) }
+        #reset { --local: initial; --token: unset }
+        </style><div id=outer><div id=mid><p id=child></p><p id=reset></p></div></div>"#,
+    );
+    let mid = dom.get_by_id("mid").unwrap();
+    let child = dom.get_by_id("child").unwrap();
+    let reset = dom.get_by_id("reset").unwrap();
+    for name in ["--plain", "--token"] {
+        assert_eq!(dom.custom_prop(mid, name), None);
+        assert_eq!(dom.custom_prop(child, name), None);
+    }
+    assert_eq!(dom.custom_prop(mid, "--local"), None);
+    assert_eq!(
+        dom.custom_prop(child, "--local").as_deref(),
+        Some("local-seed")
+    );
+    assert_eq!(
+        dom.custom_prop(reset, "--local").as_deref(),
+        Some("local-seed")
+    );
+    assert_eq!(dom.custom_prop(reset, "--token"), None);
+    assert!(ComputeView(&dom).matches_custom_style(child, "--token", Some("inherit"), None));
+    assert!(
+        !dom.cssom_computed_names(child, None)
+            .iter()
+            .any(|name| name == "--token")
+    );
+    assert_eq!(dom.custom_prop(mid, "--typed").as_deref(), Some("13px"));
+    assert_eq!(
+        dom.cssom_pseudo_resolved_value(mid, PseudoEl::Before, "margin-left")
+            .as_deref(),
+        Some("11px")
+    );
+    assert_eq!(dom.custom_prop(mid, "--skip").as_deref(), Some("7px"));
+    assert_eq!(
+        dom.computed_value_resolved(mid, "padding-left").as_deref(),
+        Some("7px")
+    );
+
+    // The same fallback becomes live, so it now closes a real self-cycle.
+    dom.set_attr(mid, "style", "--base:initial");
+    assert_eq!(dom.custom_prop(mid, "--indirect"), None);
+    assert_eq!(
+        dom.computed_value_resolved(mid, "padding-left").as_deref(),
+        Some("19px")
+    );
+    dom.set_attr(mid, "style", "--base:9px");
+    assert_eq!(
+        dom.computed_value_resolved(mid, "padding-left").as_deref(),
+        Some("9px")
+    );
+    assert_eq!(dom.custom_prop(mid, "--skip").as_deref(), Some("9px"));
+}
+
+#[test]
+fn custom_declaration_var_argument_syntax_preserves_earlier_values() {
+    let invalid = [
+        "var()",
+        "var(, 10px)",
+        "var({})",
+        "var({}, 10px)",
+        "var(--base {--name})",
+        "var({--name} --base)",
+        "var(--base, VAR())",
+        r"VAR(--base, V\41 R(,10px))",
+        r"var(--base, \76 ar({/* empty */}))",
+        "var(--base, calc(var(,10px) + 1px))",
+    ];
+    for value in invalid {
+        assert!(!cssom::supports("--probe", value), "{value}");
+        assert_eq!(
+            cssom::operation("expand", "--probe", value),
+            serde_json::json!([]),
+            "a setter leaves the existing declaration alone: {value}"
+        );
+        let declarations = cssom::tests_parse(&format!("--probe:17px; --probe:{value}!important"));
+        assert_eq!(
+            cssom::tests_get("--probe", &declarations),
+            "17px",
+            "{value}"
+        );
+    }
+    // Name substitution and parsing are separate. Validate the provisional
+    // argument without requiring it to already be a <custom-property-name>.
+    for value in [
+        "var(--base,)",
+        "var(--base ())",
+        "var({--base, --other})",
+        "var(var(--name), 10px)",
+        "var({var(--name)})",
+        "var(attr(data-name type(*)), 10px)",
+        "var(...var(--empty) {--name})",
+        "var(--base, var(not-a-name))",
+        "var(--base, red, {blue})",
+        r"VAR(--base, \76 ar(--other,))",
+        r#"var(--base, "var()")"#,
+        "var/**/()",
+    ] {
+        assert!(cssom::supports("--probe", value), "{value}");
+    }
+
+    let dom = Dom::parse_document(
+        r#"<style>
+        #sheet { --base:7px; --probe:17px; --probe:var(--base, var()) !important;
+                 width:var(--probe) }
+        </style>
+        <div id=sheet></div>
+        <div id=inline style="--base:7px; --probe:17px; --probe:VAR(--base, var(,10px));
+                              width:var(--probe)"></div>"#,
+    );
+    for name in ["sheet", "inline"] {
+        let id = dom.get_by_id(name).unwrap();
+        assert_eq!(dom.custom_prop(id, "--probe").as_deref(), Some("17px"));
+        assert_eq!(
+            dom.computed_value_resolved(id, "width").as_deref(),
+            Some("17px")
+        );
+    }
+}
+
+#[test]
 fn registered_rules_optional_descriptors_and_multiple_names() {
     let rule=PropertyRule::parse("--a, --b", "syntax:'<length>'; syntax:'bad |'; inherits:false;inherits:banana;initial-value:1in;initial-value:red;unknown:yes;").unwrap();
     assert_eq!(rule.names, ["--a", "--b"]);

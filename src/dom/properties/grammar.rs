@@ -872,7 +872,14 @@ fn single_animation(p: &mut Parser) -> bool {
 /// CSS Fonts 4 `<family-name> | <generic-family>`: a string, or a sequence
 /// of identifiers (none of them a CSS-wide keyword or `default`).
 fn family_name(p: &mut Parser) -> bool {
-    if string(p) {
+    // A leading generic keyword completes one <generic-font-family>. A
+    // subsequent family must start after a comma (CSS Fonts 4 §2.1).
+    if string(p)
+        || attempt(p, |p| {
+            p.expect_ident()
+                .is_ok_and(|name| crate::dom::is_generic_font_family(name))
+        })
+    {
         return true;
     }
     let mut idents = 0;
@@ -1457,6 +1464,8 @@ mod tests {
             ),
             ("animation-duration", "1s, 200ms", "-1s"),
             ("color-scheme", "light dark only", "only only"),
+            ("font-family", "Noto Serif, serif", "cursive serif"),
+            ("font-family", "Acme system-ui Sans", "Noto initial"),
             (
                 "font-family",
                 "\"Fira Sans\", Helvetica Neue, serif",

@@ -7,10 +7,10 @@
 use crate::dom::custom_registry::CeRegistry as CustomElementRegistryRef;
 use crate::dom::{AdoptError, Dom, NodeData, SelectorList};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use trust_js::Tier;
 use trust_js::embed::{
@@ -55,6 +55,7 @@ mod private_response_host;
 mod service_worker_host;
 pub(crate) use service_worker_host::document as prepare_service_worker_document;
 pub(crate) use service_worker_host::fetch as service_worker_fetch;
+pub(crate) use service_worker_host::forget_http_cache_site;
 #[path = "svg_geometry_host.rs"]
 mod svg_geometry_host;
 #[path = "text_decoder_host.rs"]
@@ -537,12 +538,14 @@ enum TrustJsHostTask {
     FetchHead {
         id: usize,
         result: TrustJsFetchResult,
-        flow: Arc<crate::http::BodyFlow>,
+        flow: FetchBodyFlowOwner,
+        network_buffer: Arc<Mutex<FetchBodyBuffer>>,
         trace: Option<FetchStreamTrace>,
     },
-    FetchBodyChunk {
+    /// A pending pull can take buffered bytes or receive an already known
+    /// terminal state. The task itself carries no bytes.
+    FetchBodyReady {
         id: usize,
-        bytes: Vec<u8>,
     },
     /// `ok` is false when a network error ended the body. The resource timing
     /// entry reports at the end of the body (Fetch #fetch-finale).
@@ -639,6 +642,60 @@ struct TrustJsNetwork {
     body_streams: HashMap<usize, TrustJsBodyStream>,
 }
 
+/// The consumer owns cancellation starting with the queued response head.
+/// A discarded head must also release a producer suspended by backpressure.
+struct FetchBodyFlowOwner(Arc<crate::http::BodyFlow>);
+
+impl std::ops::Deref for FetchBodyFlowOwner {
+    type Target = crate::http::BodyFlow;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for FetchBodyFlowOwner {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Fetch #concept-http-network-fetch's in-parallel decoded bytes. The lock
+/// couples each append with either a recorded demand or an already queued
+/// task. Neither a JS value nor a handle crosses to the network producer.
+#[derive(Default)]
+struct FetchBodyBuffer {
+    bytes: VecDeque<u8>,
+    /// A pull found neither bytes nor a dispatched end-of-body task. The
+    /// first append takes this flag and queues a networking task. When the
+    /// transfer ends empty, the end-of-body task takes it instead.
+    waiting: bool,
+}
+
+impl FetchBodyBuffer {
+    fn append(&mut self, bytes: Vec<u8>) -> bool {
+        if self.bytes.is_empty() {
+            self.bytes = bytes.into();
+        } else {
+            self.bytes.extend(bytes);
+        }
+        std::mem::take(&mut self.waiting)
+    }
+
+    fn request_pull(&mut self, ended: bool) -> bool {
+        self.waiting = self.bytes.is_empty() && !ended;
+        !self.waiting
+    }
+
+    fn take_bytes(&mut self, limit: usize) -> Vec<u8> {
+        if limit >= self.bytes.len() {
+            std::mem::take(&mut self.bytes).into()
+        } else {
+            self.bytes.drain(..limit).collect()
+        }
+    }
+}
+
 /// Fetch #concept-http-network-fetch's network buffer for one response body:
 /// bytes the transfer delivered that the body's stream has not yet pulled.
 /// The transfer suspends while more than `http::BODY_FLOW_UPPER` bytes wait
@@ -646,10 +703,13 @@ struct TrustJsNetwork {
 struct TrustJsBodyStream {
     /// The environment whose Realm owns the response body's stream.
     context: u64,
-    flow: Arc<crate::http::BodyFlow>,
-    buffer: Vec<u8>,
+    flow: FetchBodyFlowOwner,
+    network_buffer: Arc<Mutex<FetchBodyBuffer>>,
     /// None while the transfer runs; then whether it ended normally.
     end: Option<bool>,
+    /// Notification for a completed body with no outstanding read. The
+    /// stream's pull algorithm owns the callback while the stream is live.
+    close: Option<WeakHandle>,
     /// The resolve function of the stream's pending pullAlgorithm promise.
     pull: Option<Handle>,
     /// Optional measurements of bytes handed to the stream's pull algorithm.
@@ -657,8 +717,16 @@ struct TrustJsBodyStream {
 }
 
 impl TrustJsBodyStream {
-    fn take_buffered_bytes(&mut self) -> Vec<u8> {
-        let bytes = std::mem::take(&mut self.buffer);
+    fn buffered_len(&self) -> usize {
+        self.network_buffer.lock().unwrap().bytes.len()
+    }
+
+    fn buffer_capacity(&self) -> usize {
+        self.network_buffer.lock().unwrap().bytes.capacity()
+    }
+
+    fn take_buffered_bytes(&mut self, limit: usize) -> Vec<u8> {
+        let bytes = self.network_buffer.lock().unwrap().take_bytes(limit);
         self.flow.taken(bytes.len());
         if let Some(progress) = self.pull_trace.as_mut() {
             progress.record("pull", bytes.len());
@@ -674,7 +742,18 @@ impl TrustJsBodyStream {
                 "phase={phase} pulls={} total={} buffered={}",
                 progress.pieces,
                 progress.bytes,
-                self.buffer.len()
+                self.buffered_len()
+            ));
+        }
+    }
+
+    fn trace_delivery_task(&self, phase: &str) {
+        if let Some(progress) = self.pull_trace.as_ref()
+            && progress.trace.detailed
+        {
+            progress.trace.log(format_args!(
+                "phase={phase} buffered={}",
+                self.buffered_len()
             ));
         }
     }
@@ -683,14 +762,6 @@ impl TrustJsBodyStream {
     /// waiting for script to pull.
     fn transferring(&self) -> bool {
         self.end.is_none() && !self.flow.suspended()
-    }
-}
-
-impl Drop for TrustJsBodyStream {
-    /// A body nobody can pull any more (its environment or agent is gone)
-    /// stops its transfer, including one suspended waiting for a pull.
-    fn drop(&mut self) {
-        self.flow.cancel();
     }
 }
 
@@ -1195,6 +1266,12 @@ struct ParserProgress {
     abandoned: std::collections::HashSet<usize>,
 }
 
+struct WheelTransaction {
+    document: crate::dom::NodeId,
+    at: Instant,
+    chain: Vec<crate::js::WheelScrollport>,
+}
+
 struct HostState {
     private_responses: private_response_host::Agent,
     cookie_subscriptions: HashMap<u64, crate::http::cookie_store::Subscription>,
@@ -1205,6 +1282,7 @@ struct HostState {
     indexed_db: indexed_db_host::Agent,
     dom: Rc<RefCell<Dom>>,
     dom_gc: DomGcRegistry,
+    wheel_transaction: Option<WheelTransaction>,
     clock: Rc<RealmClock>,
     /// Last rendering update's time in seconds on the CSS animation timeline.
     animation_sample: f64,
@@ -1300,7 +1378,7 @@ struct HostState {
     permission_store: PermissionStore,
     /// Clipboard API writes that passed their permission check, awaiting delivery to the
     /// frontend, and the platform callbacks that settle each request's promise.
-    clipboard_requests: Vec<(u64, String)>,
+    clipboard_requests: Vec<(u64, crate::js::ClipboardContents)>,
     clipboard_settlers: HashMap<u64, Handle>,
     next_clipboard_request: u64,
     /// Selection API §2 for the frontend: a Document's selection changed
@@ -1436,7 +1514,7 @@ struct TraversableHost {
     context_menus: Vec<bool>,
     fullscreen_requests: Vec<(u64, bool)>,
     file_picker_requests: Vec<crate::js::FilePickerRequest>,
-    clipboard_requests: Vec<(u64, String)>,
+    clipboard_requests: Vec<(u64, crate::js::ClipboardContents)>,
     history_traversals: Vec<(u64, i32)>,
     navigation_blob: Option<(String, Arc<crate::blob_url_store::BlobUrlEntry>)>,
     in_flight_imports: std::collections::HashSet<String>,
@@ -1572,6 +1650,7 @@ impl HostState {
             service_scope: None,
             dom,
             dom_gc: DomGcRegistry::default(),
+            wheel_transaction: None,
             clock,
             animation_sample: 0.,
             base: url::Url::parse(DEFAULT_URL).expect("static default URL parses"),
@@ -2258,6 +2337,7 @@ impl RetainedMemory for HostState {
             history_slots: _,
             history_traversals,
             pointer_lock_state: _,
+            wheel_transaction,
             navigator_slots: _,
             screen_slots: _,
             performance_slots: _,
@@ -2283,7 +2363,13 @@ impl RetainedMemory for HostState {
             traversables,
             test_hooks: _,
         } = self;
-
+        if let Some(gesture) = wheel_transaction {
+            visitor.allocation(RetainedManagedAllocation::new(
+                "trust.native-wheel-transaction",
+                gesture.chain.as_ptr() as usize,
+                gesture.chain.capacity() * std::mem::size_of::<crate::js::WheelScrollport>(),
+            ));
+        }
         let _ = (
             viewport,
             device_pixel_ratio,
@@ -2521,7 +2607,7 @@ impl RetainedMemory for HostState {
                     network
                         .body_streams
                         .values()
-                        .map(|stream| stream.buffer.capacity())
+                        .map(TrustJsBodyStream::buffer_capacity)
                         .sum(),
                 );
             if network.pending_fetches.capacity() != 0 {
@@ -2694,7 +2780,8 @@ impl RetainedMemory for HostState {
         }
         let clipboard_bytes: usize = clipboard_requests
             .iter()
-            .map(|(_, text)| text.capacity())
+            .flat_map(|(_, contents)| contents.text.iter().chain(&contents.html))
+            .map(String::capacity)
             .sum();
         if clipboard_bytes != 0 {
             visitor.allocation(RetainedManagedAllocation::new(
@@ -4129,6 +4216,9 @@ mod desktop {
                     return;
                 }
             };
+        page.dom
+            .borrow_mut()
+            .observe_wheel_cancellation(group.wheel_cancellation());
         page.group = Some(group);
         page.group_commands = Some(group_commands);
         page.traversables[0].channels = Some(TraversableChannels {
@@ -4380,6 +4470,9 @@ mod desktop {
         {
             let mut dom = dom.borrow_mut();
             dom.set_doc_url(Some(base.clone()));
+            if let Some(group) = &page.group {
+                dom.observe_wheel_cancellation(group.wheel_cancellation());
+            }
             // Its script-created nodes join the joint DOM/JavaScript heap.
             dom.enable_gc_allocation_leases();
         }
@@ -5540,7 +5633,7 @@ mod desktop {
                     for _ in 0..HOST_TASK_RENDER_BURST {
                         let Some(task) = next.take() else { break };
                         let preload = task.is_modulepreload();
-                        let body_chunk = matches!(task, TrustJsHostTask::FetchBodyChunk { .. });
+                        let body_chunk = matches!(task, TrustJsHostTask::FetchBodyReady { .. });
                         if let Some(trace) = page.task_trace.as_mut() {
                             trace.host_tasks += 1;
                         }
@@ -7335,6 +7428,9 @@ mod desktop {
         let host_work = page.engine.host_mut::<HostState>().is_some_and(|state| {
             state.service_workers.keep_native_windows
                     || state.private_responses.transferring()
+                    // A once listener can be the page's last native input
+                    // registration. Wait for its pending clipboard reply.
+                    || !state.clipboard_settlers.is_empty()
                     || state.pending_resources > 0
                     || state.pending_preloads > 0
                     || state.pending_fonts > 0
@@ -7371,6 +7467,7 @@ mod desktop {
             || trust_bool(page, "hasPlatformTask")
             || trust_bool(page, "hasIdleRequest")
             || trust_bool(page, "hasScrollWork")
+            || trust_bool(page, "hasNativeInputListeners")
             || trust_bool(page, "hasTouchInput")
             || trust_bool(page, "hasResizeObserver")
             // Intersection Observer §3.3: observed targets can change at a
@@ -8689,13 +8786,33 @@ mod desktop {
     // extraction helpers so every task follows the same task → checkpoint →
     // rendering-update sequence from HTML §8.1.7.3.
 
+    enum KeyDefault {
+        Page,
+        Edit(Option<String>),
+        Clipboard,
+    }
+
+    fn append_clipboard_editor(
+        args: &mut Vec<TrustValue>,
+        editor: Option<crate::js::EditableState>,
+    ) {
+        if let Some(editor) = editor {
+            args.extend([
+                TrustValue::Num(editor.node as f64),
+                TrustValue::from_text(editor.text),
+                TrustValue::Num(f64::from(editor.selection.start)),
+                TrustValue::Num(f64::from(editor.selection.end)),
+            ]);
+        }
+    }
+
     fn dispatch_key_command(
         page: &mut TrustJsPage,
         events: &tokio::sync::mpsc::Sender<PageEvt>,
         interrupt: &Arc<trust_js::RuntimeInterrupt>,
         node: Option<usize>,
         input: crate::core::KeyInput,
-        edit_key: Option<Option<String>>,
+        default: KeyDefault,
     ) -> bool {
         prepare_interaction(page, interrupt);
         // Selectors 4 #the-focus-visible-pseudo: keyboard interaction
@@ -8703,11 +8820,12 @@ mod desktop {
         page.dom.borrow_mut().set_input_modality(true);
         let key = key_name(&input.key);
         let released = input.state == crate::core::KeyState::Released;
-        let actor_owns_default = edit_key.is_some();
+        let actor_owns_default = matches!(&default, KeyDefault::Edit(_));
+        let uses_live_focus = !matches!(&default, KeyDefault::Page);
         // UI Events #events-keyboard-event-order: keyboard events resolve
         // current focus when dispatched. For actor-owned keys, the supplied
         // editor identifies the origin of native feedback.
-        let target_node = if actor_owns_default { None } else { node };
+        let target_node = if uses_live_focus { None } else { node };
         // HTML #selector-active: pressing Space on an element with activation
         // behavior holds it in a formal activation state until the key is
         // released.
@@ -8755,8 +8873,8 @@ mod desktop {
         let mut editable_handled = false;
         let mut first_edit = None;
         if !released && !prevented && !input.composing {
-            match edit_key {
-                Some(Some(text)) => {
+            match default {
+                KeyDefault::Edit(Some(text)) => {
                     // Resolve the editing default after the key handlers and
                     // their checkpoint, against the live focus and selection.
                     let empty_editor = page
@@ -8781,8 +8899,8 @@ mod desktop {
                     });
                     checkpoint(page, "text key default");
                 }
-                Some(None) => {}
-                None => {
+                KeyDefault::Edit(None) | KeyDefault::Clipboard => {}
+                KeyDefault::Page => {
                     editable_handled = call_trust(
                         page,
                         "editableKeyDefault",
@@ -8810,7 +8928,7 @@ mod desktop {
         // edits need their input checkpoint, but no frontend editing default
         // needs a fresh painted snapshot. Present these at the ordinary render
         // opportunity. Other native form keys retain their presentation barrier.
-        let finished = if actor_owns_default || editable_handled {
+        let finished = if uses_live_focus || editable_handled {
             finish_internal_task(page, events)
         } else {
             finish_task_with_ack(page, events, click_submit.is_none())
@@ -8984,13 +9102,28 @@ mod desktop {
                 checkpoint(page, "freeze");
                 false
             }
-            PageCmd::Copy => {
+            copy @ (PageCmd::Copy | PageCmd::CopyWithEditor { .. }) => {
                 // Clipboard API #copy-action, user-initiated: the prelude
                 // fires `copy` and queues what the clipboard receives.
                 prepare_interaction(page, interrupt);
-                let _ = call_trust(page, "userCopy", &[], "copy");
+                let mut args = Vec::new();
+                if let PageCmd::CopyWithEditor { editor } = copy {
+                    append_clipboard_editor(&mut args, Some(editor));
+                }
+                let _ = call_trust(page, "userCopy", &args, "copy");
                 checkpoint(page, "copy");
                 finish_task_with_ack(page, events, false)
+            }
+            PageCmd::Paste { text, editor } => {
+                prepare_interaction(page, interrupt);
+                let mut args = vec![text.map_or(TrustValue::Null, TrustValue::from_text)];
+                append_clipboard_editor(&mut args, editor);
+                let _ = call_trust(page, "userPaste", &args, "paste");
+                checkpoint(page, "paste");
+                if let Some((url, replace)) = take_navigation(page) {
+                    return send_navigation(page, events, url, replace);
+                }
+                finish_internal_task(page, events)
             }
             PageCmd::FullscreenResult { request, ok } => {
                 prepare_interaction(page, interrupt);
@@ -9148,6 +9281,15 @@ mod desktop {
                     finish_task_with_ack(page, events, false)
                 }
             }
+            PageCmd::Wheel(input) => {
+                let actor_default = !input.frontend_default;
+                prepare_interaction(page, interrupt);
+                run_wheel_input(page, input);
+                checkpoint(page, "wheel");
+                finish_internal_task(page, events)
+                    && (!actor_default
+                        || events.blocking_send(PageEvt::WheelDefaultSettled).is_ok())
+            }
             PageCmd::PointerButton {
                 node,
                 pressed,
@@ -9179,10 +9321,13 @@ mod desktop {
                 run_click(page, events, node)
             }
             PageCmd::Key { node, input } => {
-                dispatch_key_command(page, events, interrupt, node, input, None)
+                dispatch_key_command(page, events, interrupt, node, input, KeyDefault::Page)
             }
             PageCmd::EditKey { node, input, text } => {
-                dispatch_key_command(page, events, interrupt, node, input, Some(text))
+                dispatch_key_command(page, events, interrupt, node, input, KeyDefault::Edit(text))
+            }
+            PageCmd::PasteKey(input) | PageCmd::CopyKey(input) => {
+                dispatch_key_command(page, events, interrupt, None, input, KeyDefault::Clipboard)
             }
             PageCmd::SelectPick {
                 select,
@@ -9868,6 +10013,120 @@ mod desktop {
         let _ = call_trust(page, "touchInput", &[argument], "touch input");
     }
 
+    fn run_wheel_input(page: &mut TrustJsPage, input: crate::js::WheelInput) {
+        let document = page.dom.borrow().document();
+        let (begins, chain) = page.engine.scope(|ctx| {
+            let state = ctx.host_mut::<HostState>().expect("resident page host");
+            let previous = state.wheel_transaction.take().filter(|gesture| {
+                !input.begins
+                    && gesture.document == document
+                    && input.at.saturating_duration_since(gesture.at) <= Duration::from_millis(450)
+            });
+            let begins = previous.is_none();
+            let chain = previous.map_or(input.chain, |gesture| gesture.chain);
+            if !input.ends {
+                state.wheel_transaction = Some(WheelTransaction {
+                    document,
+                    at: input.at,
+                    chain: chain.clone(),
+                });
+            }
+            (begins, chain)
+        });
+        let x = f64::from(input.position.x);
+        let y = f64::from(input.position.y);
+        let args = [
+            input
+                .target_hint
+                .map_or(TrustValue::Null, |id| TrustValue::Num(id as f64)),
+            TrustValue::Num(x),
+            TrustValue::Num(y),
+            TrustValue::Num(input.metadata.screen.map_or(x, |p| p.0)),
+            TrustValue::Num(input.metadata.screen.map_or(y, |p| p.1)),
+            TrustValue::Num(f64::from(input.delta.x)),
+            TrustValue::Num(f64::from(input.delta.y)),
+            TrustValue::Num(f64::from(input.metadata.modifier_bits())),
+            TrustValue::Bool(begins),
+            TrustValue::Bool(input.ends),
+            TrustValue::Bool(!input.frontend_default),
+        ];
+        let uncanceled = call_trust(page, "nativeWheel", &args, "wheel event")
+            .is_some_and(|value| value.truthy());
+        if input.frontend_default || !uncanceled {
+            return;
+        }
+        use crate::core::CssPoint;
+        let mut remaining = input.delta;
+        for container in chain {
+            let node = container.node;
+            remaining = page.engine.scope(|ctx| {
+                let position = || {
+                    let dom = page.dom.borrow();
+                    CssPoint::new(
+                        dom.scroll_metric(node, 1).unwrap_or(0.) as f32,
+                        dom.scroll_metric(node, 0).unwrap_or(0.) as f32,
+                    )
+                };
+                if !page.dom.borrow().is_dom_connected(node) {
+                    return remaining;
+                }
+                let before = position();
+                let requested = CssPoint::new(
+                    before.x + if container.axes[0] { remaining.x } else { 0. },
+                    before.y + if container.axes[1] { remaining.y } else { 0. },
+                );
+                if requested != before {
+                    let values = [
+                        Value::Num(node as f64),
+                        Value::Num(f64::from(requested.y)),
+                        Value::Num(f64::from(requested.x)),
+                    ];
+                    let _ = host_scroll_set(ctx, Value::Undefined, &values);
+                }
+                let actual = position();
+                if actual != before {
+                    queue_element_scroll(ctx, node);
+                }
+                CssPoint::new(
+                    if container.axes[0] && container.contain_overscroll[0] {
+                        0.
+                    } else {
+                        remaining.x - (actual.x - before.x)
+                    },
+                    if container.axes[1] && container.contain_overscroll[1] {
+                        0.
+                    } else {
+                        remaining.y - (actual.y - before.y)
+                    },
+                )
+            });
+            if remaining.x.abs() <= f32::EPSILON && remaining.y.abs() <= f32::EPSILON {
+                return;
+            }
+        }
+        // CSS Overflow 3 #overflow-propagation distinguishes user scrolling
+        // from script scrollTo(): overflow:hidden still permits the latter.
+        let [locked_x, locked_y] = crate::layout2::viewport_overflow_disabled(&page.dom.borrow());
+        if locked_x {
+            remaining.x = 0.;
+        }
+        if locked_y {
+            remaining.y = 0.;
+        }
+        if remaining.x == 0. && remaining.y == 0. {
+            return;
+        }
+        let _ = call_trust(
+            page,
+            "nativeWheelViewport",
+            &[
+                TrustValue::Num(f64::from(remaining.x)),
+                TrustValue::Num(f64::from(remaining.y)),
+            ],
+            "wheel viewport default",
+        );
+    }
+
     fn range_pointer_args(range: Option<crate::js::RangePointer>) -> [TrustValue; 3] {
         range.map_or(
             [TrustValue::Null, TrustValue::Null, TrustValue::Null],
@@ -10315,11 +10574,15 @@ mod desktop {
             .host_mut::<HostState>()
             .map(|state| std::mem::take(&mut state.clipboard_requests))
             .unwrap_or_default();
-        for (request, text) in clipboard_writes {
-            if events
-                .blocking_send(PageEvt::ClipboardWrite { request, text })
-                .is_err()
-            {
+        for (request, contents) in clipboard_writes {
+            let event = match contents {
+                crate::js::ClipboardContents {
+                    text: Some(text),
+                    html: None,
+                } => PageEvt::ClipboardWrite { request, text },
+                contents => PageEvt::ClipboardWriteFormats { request, contents },
+            };
+            if events.blocking_send(event).is_err() {
                 return false;
             }
         }
@@ -12176,6 +12439,281 @@ mod desktop {
             })
             .await
             .expect("click scroll animation timed out");
+        }
+
+        #[tokio::test]
+        async fn native_wheel_dispatch_controls_default_scroll() {
+            // Pointer Events 4 wheel transaction/default action, DOM
+            // observing event listeners, CSSOM View scroll steps. The wheel
+            // listeners are the only input handlers keeping the page live.
+            let html = r#"<!doctype html><body style="margin:0;height:1200px">
+                <div id=box style="width:110px;height:120px;overflow:auto">
+                  <div id=inner style="height:800px;background:skyblue">Inner</div>
+                </div>
+                <div id=block style="position:absolute;left:150px;top:0;width:100px;height:120px;background:tan">Block</div>
+                <div id=flat style="position:absolute;left:300px;top:0;width:100px;height:120px;background:pink">Flat</div>
+                <output id=result></output><script>
+                const records = [];
+                const get = id => document.getElementById(id);
+                const box = get('box'), block = get('block');
+                block.addEventListener('wheel', event => event.preventDefault(), {passive:false});
+                document.addEventListener('wheel', event => {
+                    event.preventDefault();
+                    const before = [event.target.id, +event.isTrusted, +event.bubbles,
+                        +event.composed, +event.cancelable, +event.defaultPrevented,
+                        event.deltaY, event.deltaMode, +event.ctrlKey, event.clientX,
+                        event.screenY, box.scrollTop, scrollY];
+                    records.push(before.join(':'));
+                    if (records.length === 5) {
+                        document.body.style.overflowY = 'hidden';
+                        requestAnimationFrame(() => {
+                        get('result').textContent = 'WHEEL:' + records.join('|') +
+                            ' DEFAULT:' + [box.scrollTop, scrollY].join(':');
+                        });
+                    }
+                }, {passive:true});
+                </script></body>"#;
+            let dom = Dom::parse_document(html);
+            let box_node = dom.get_by_id("box").unwrap();
+            let scrollport = crate::js::WheelScrollport {
+                node: box_node,
+                axes: [false, true],
+                contain_overscroll: [false; 2],
+            };
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { .. }) => break,
+                        Some(PageEvt::Static { .. }) | None => panic!("wheel-only page retired"),
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                let first = Instant::now();
+                for (index, (id, x, begins, chain)) in [
+                    ("inner", 20., true, vec![scrollport]),
+                    ("block", 170., false, vec![]),
+                    ("block", 170., true, vec![]),
+                    ("flat", 320., true, vec![]),
+                    ("flat", 320., true, vec![]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    handle
+                        .try_send_user(PageCmd::Wheel(crate::js::WheelInput {
+                            target_hint: dom.get_by_id(id),
+                            position: crate::core::CssPoint::new(x, 20.),
+                            delta: crate::core::CssPoint::new(0., 40.),
+                            metadata: crate::js::PointerMetadata {
+                                screen: Some((f64::from(x), 50.)),
+                                modifiers: crate::core::Modifiers {
+                                    control: index == 1,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                            at: first + Duration::from_millis(10 * index as u64),
+                            begins,
+                            ends: false,
+                            frontend_default: false,
+                            chain,
+                        }))
+                        .unwrap();
+                }
+                let mut scrolls = Vec::new();
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            let expected = concat!(
+                                ">WHEEL:",
+                                "inner:1:1:1:0:0:40:0:0:20:50:0:0|",
+                                "inner:1:1:1:0:0:40:0:1:170:50:40:0|",
+                                "block:1:1:1:1:1:40:0:0:170:50:80:0|",
+                                "flat:1:1:1:0:0:40:0:0:320:50:80:0|",
+                                "flat:1:1:1:0:0:40:0:0:320:50:80:40",
+                                " DEFAULT:80:40</output>",
+                            );
+                            if html.contains(expected) {
+                                break;
+                            }
+                            assert!(!html.contains(">WHEEL:"), "{html}");
+                        }
+                        Some(PageEvt::Scrolled { node, top, left }) => {
+                            assert_eq!((node, left), (box_node, 0.));
+                            scrolls.push(top);
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(PageEvt::Static { .. }) | None => panic!("wheel-only page retired"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(scrolls, [40., 80.]);
+            })
+            .await
+            .expect("native wheel timed out");
+        }
+
+        #[test]
+        fn inline_wheel_handler_requires_a_live_dom() {
+            let html = r#"<main onwheel="return false"><p>Wheel</p></main>"#;
+            assert!(crate::js::needs_live_dom(&Dom::parse_document(html)));
+        }
+
+        #[tokio::test]
+        async fn copy_only_article_keeps_its_once_handler_and_pending_clipboard_write() {
+            // Clipboard API #copy-action and DOM #concept-event-listener:
+            // a still-active document can receive Copy after loading. Its
+            // last once listener is removed before writing to the clipboard.
+            let html = r#"<!doctype html><p>Plain article</p><script>
+                document.addEventListener('copy', event => {
+                    if (!event.isTrusted || !event.composed) throw Error('copy flags');
+                    event.clipboardData.setData('text/plain', 'article copy é你');
+                    event.preventDefault();
+                }, {once:true});
+                </script>"#;
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { .. }) => break,
+                        Some(PageEvt::Static { .. }) | None => {
+                            panic!("copy listener retired at load")
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                let quiet = tokio::time::Instant::now() + Duration::from_millis(250);
+                while let Ok(event) = tokio::time::timeout_at(quiet, events.recv()).await {
+                    match event {
+                        Some(PageEvt::Static { .. }) | None => panic!("idle copy listener retired"),
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                handle.try_send_user(PageCmd::Copy).unwrap();
+                let request = loop {
+                    match events.recv().await {
+                        Some(PageEvt::ClipboardWrite { request, text }) => {
+                            assert_eq!(text, "article copy é你");
+                            break request;
+                        }
+                        Some(PageEvt::Static { .. }) | None => {
+                            panic!("copy listener retired before its offer")
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                };
+                let quiet = tokio::time::Instant::now() + Duration::from_millis(250);
+                while let Ok(event) = tokio::time::timeout_at(quiet, events.recv()).await {
+                    match event {
+                        Some(PageEvt::Static { .. }) | None => {
+                            panic!("clipboard request still awaits a reply")
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                handle
+                    .try_send_user(PageCmd::ClipboardResult { request, ok: true })
+                    .unwrap();
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Static { outcome, .. }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            break;
+                        }
+                        Some(PageEvt::ClipboardWrite { .. }) => panic!("duplicated the copy"),
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        None => panic!("actor ended without its settled presentation"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the clipboard-only article did not complete");
+        }
+
+        #[tokio::test]
+        async fn native_wheel_targets_and_scrolls_the_child_viewport() {
+            let html = r#"<!doctype html><body style="margin:0">
+                <iframe id=frame style="display:block;width:220px;height:140px;border:0"
+                 srcdoc='<!doctype html><body style="margin:0;height:800px">
+                 <div id=hit style="height:100px;background:tan">Child target</div>
+                 <script>
+                 let record = "";
+                 window.addEventListener("wheel", event => {
+                    record = [event.target.id, event.isTrusted, event.cancelable, event.clientX,
+                        event.clientY, scrollY].join(":");
+                 }, {passive:true});
+                 document.addEventListener("scroll", event => {
+                    parent.postMessage("FRAME:" + record + ":" + scrollY + ":" + event.isTrusted, "*");
+                 });
+                 window.addEventListener("load", () => parent.postMessage("ready", "*"));
+                 </script>'></iframe>
+                <output id=result></output>
+                <script>
+                const result = document.getElementById('result');
+                window.addEventListener('message', e => result.textContent = e.data);
+                window.addEventListener('wheel', () => {throw Error('child wheel escaped')}, {passive:false});
+                </script></body>"#;
+            let frame = Dom::parse_document(html).get_by_id("frame").unwrap();
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let mut sent = false;
+                let mut moved = false;
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if html.contains(">ready</output>") && !sent {
+                                handle
+                                    .try_send_user(PageCmd::Wheel(crate::js::WheelInput {
+                                        target_hint: Some(frame),
+                                        position: crate::core::CssPoint::new(25., 20.),
+                                        delta: crate::core::CssPoint::new(0., 40.),
+                                        metadata: Default::default(),
+                                        at: Instant::now(),
+                                        begins: true,
+                                        ends: true,
+                                        frontend_default: false,
+                                        chain: vec![crate::js::WheelScrollport {
+                                            node: frame,
+                                            axes: [false, true],
+                                            contain_overscroll: [false; 2],
+                                        }],
+                                    }))
+                                    .unwrap();
+                                sent = true;
+                            }
+                            if html.contains(">FRAME:hit:true:false:25:20:0:40:true</output>") {
+                                assert!(moved, "the retained frame received its new offset");
+                                break;
+                            }
+                            assert!(!html.contains(">FRAME:"), "{html}");
+                        }
+                        Some(PageEvt::Scrolled { node, left, top }) => {
+                            assert_eq!((node, left, top), (frame, 0., 40.));
+                            moved = true;
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(PageEvt::Static { .. }) | None => panic!("child scroll page retired"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("child wheel timed out");
         }
 
         #[tokio::test]
@@ -15935,9 +16473,8 @@ document.body.appendChild(injected);
                 .await
                 .unwrap();
 
-                // The actor cannot drain its host queue while this synchronous
-                // request waits. Keep the records in distinct HTTP chunks even if
-                // the transport happens to read several chunks from one packet.
+                // Hold script until the producer has received all records. The
+                // consumer's BYOB view below sets the size of each pull.
                 let mut hold = accept_request(&listener, "/hold").await;
                 for record in 1..=RECORDS {
                     body.write_all(format!("3\r\n{record:02}\n\r\n").as_bytes())
@@ -15947,7 +16484,7 @@ document.body.appendChild(injected);
                 body.write_all(b"0\r\n\r\n").await.unwrap();
 
                 // The HTTP/1 reader closes its non-reusable socket at the chunked
-                // message boundary, after the pump has queued every data piece.
+                // message boundary, after the pump has buffered the records.
                 // Wait for that client EOF before releasing the actor.
                 assert_eq!(body.read(&mut [0; 1]).await.unwrap(), 0);
                 hold.write_all(
@@ -15979,11 +16516,13 @@ document.body.appendChild(injected);
                         if (hold.status !== 200) throw Error('gate failed');
 
                         frame = requestAnimationFrame(observe);
-                        const reader = response.body.getReader();
+                        // Streams #readablestream-pull-from-bytes: each view holds one
+                        // three-byte record, independent of the HTTP chunk boundaries.
+                        const reader = response.body.getReader({mode: 'byob'});
                         const decoder = new TextDecoder();
                         let pending = '';
                         for (;;) {
-                            const {value, done: ended} = await reader.read();
+                            const {value, done: ended} = await reader.read(new Uint8Array(3));
                             if (ended) break;
                             pending += decoder.decode(value, {stream: true});
                             let split;
@@ -16891,6 +17430,7 @@ host_functions! {
     ("__dom_ce_candidates", 2, guarded_ce_candidates, [0]),
     ("__dom_listener_subtree", 1, host_listener_subtree, [0]),
     ("__dom_note_listener_node", 1, host_note_listener_node, [0]),
+    ("__dom_change_wheel_listener_count", 1, host_change_wheel_listener_count, []),
     ("__dom_rendering_frames", 1, host_rendering_frames, [0]),
     ("__dom_has_frames", 1, host_has_frames, [0]),
     ("__dom_slot_scope", 1, host_slot_scope, [0]),
@@ -16927,6 +17467,8 @@ host_functions! {
     ("__http_navigate_async", 4, host_http_navigate_async, []),
     ("__http_fetch_async", 5, host_http_fetch_async, []),
     ("__http_fetch_pull", 1, host_http_fetch_pull, []),
+    ("__http_fetch_take", 2, host_http_fetch_take, []),
+    ("__http_fetch_observe_end", 2, host_http_fetch_observe_end, []),
     ("__http_fetch_cancel", 1, host_http_fetch_cancel, []),
     ("__stop_loading", 0, host_stop_loading, []),
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
@@ -19535,7 +20077,8 @@ fn host_http_fetch<'s>(
         );
         prepared.map(|(handle, cache, mut request)| {
             request.web = web;
-            request.service_worker = service_worker_host::fetch::for_context(state, context);
+            request.service_worker =
+                service_worker_host::fetch::for_network_request(state, context);
             request.cookie_context = Some(cookie_context);
             request.use_cors_preflight = use_cors_preflight;
             request.redirect = redirect;
@@ -20061,7 +20604,8 @@ fn host_http_fetch_async<'s>(
             )
             .map(|(_, _, mut request)| {
                 request.web = web;
-                request.service_worker = service_worker_host::fetch::for_context(state, context);
+                request.service_worker =
+                    service_worker_host::fetch::for_network_request(state, context);
                 request.cookie_context = Some(cookie_context);
                 request.use_cors_preflight = use_cors_preflight;
                 request.redirect = redirect;
@@ -20288,10 +20832,10 @@ impl FetchStreamProgress {
 }
 
 /// Fetch #concept-http-network-fetch's in-parallel body steps for a response
-/// that has been handed to script: queue the head, then each decoded piece
-/// of the body, then its end, as networking tasks for the fetch's global.
-/// The transfer suspends while the body's stream leaves too many bytes
-/// unpulled, and stops when the fetch is aborted or its stream canceled.
+/// that has been handed to script: queue the head, append decoded bytes in
+/// parallel, and wake a waiting pull on the fetch's networking task source.
+/// The transfer suspends while too many bytes remain unpulled, and stops
+/// when the fetch is aborted or its stream canceled.
 async fn stream_fetch_body(
     id: usize,
     result: TrustJsFetchResult,
@@ -20318,12 +20862,14 @@ async fn stream_fetch_body(
             }
         }
     }
+    let network_buffer = Arc::new(Mutex::new(FetchBodyBuffer::default()));
     let flow = crate::http::BodyFlow::new();
     if events
         .send(TrustJsHostTask::FetchHead {
             id,
             result,
-            flow: flow.clone(),
+            flow: FetchBodyFlowOwner(flow.clone()),
+            network_buffer: network_buffer.clone(),
             trace,
         })
         .is_err()
@@ -20339,9 +20885,8 @@ async fn stream_fetch_body(
         if let Some(progress) = progress.as_mut() {
             progress.record("chunk", bytes.len());
         }
-        events
-            .send(TrustJsHostTask::FetchBodyChunk { id, bytes })
-            .is_ok()
+        let wake = network_buffer.lock().unwrap().append(bytes);
+        !wake || events.send(TrustJsHostTask::FetchBodyReady { id }).is_ok()
     })
     .await;
     guard.events = None;
@@ -20386,58 +20931,127 @@ fn body_stream_id<'s>(args: &[Value<'s>]) -> Option<usize> {
 }
 
 /// The response body stream's pullAlgorithm (Fetch #concept-http-network-fetch):
-/// a promise for the bytes buffered for fetch `id` (an ArrayBuffer), once there
-/// are any; `null` at the end of the body; `false` after a network error or
-/// when the transfer no longer exists.
+/// Wait for bytes for fetch `id`. The networking task signals `true` when
+/// they can be taken, `null` at EOF or `false` when the transfer failed.
 fn host_http_fetch_pull<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    enum Ready {
-        Bytes(Vec<u8>),
-        End(bool),
-        Wait(Option<Handle>),
-    }
     let (promise, resolve, _reject) = ctx.new_promise_with_resolvers();
     let resolve_handle = hold(ctx, &resolve);
-    let id = body_stream_id(args);
-    let ready = match ctx
+    let request = ctx
         .host_mut::<HostState>()
         .and_then(|state| state.network.as_mut())
-        .zip(id)
-    {
-        None => Ready::End(false),
-        Some((network, id)) => match network.body_streams.get_mut(&id) {
-            None => Ready::End(false),
-            Some(stream) if !stream.buffer.is_empty() => Ready::Bytes(stream.take_buffered_bytes()),
-            Some(stream) => match stream.end {
-                Some(ok) => {
-                    stream.trace_end("reader_end");
-                    network.body_streams.remove(&id);
-                    Ready::End(ok)
-                }
-                None => Ready::Wait(stream.pull.replace(resolve_handle)),
-            },
-        },
+        .zip(body_stream_id(args))
+        .and_then(|(network, id)| network.body_streams.get_mut(&id).map(|stream| (stream, id)));
+    let Some((stream, id)) = request else {
+        ctx.invoke(resolve, Value::Undefined, &[Value::Bool(false)])?;
+        return Ok(promise);
     };
-    match ready {
-        Ready::Bytes(bytes) => {
-            let value = ctx.make_array_buffer(&bytes).unwrap_or(Value::Bool(false));
-            ctx.invoke(resolve, Value::Undefined, &[value])?;
+    // Streams' controller keeps one pull in flight. A superseded request
+    // can use the wake already registered for the current body.
+    if let Some(previous) = stream.pull.replace(resolve_handle) {
+        let previous = held(ctx, &previous);
+        ctx.invoke(previous, Value::Undefined, &[Value::Bool(false)])?;
+        return Ok(promise);
+    }
+    let queue = stream
+        .network_buffer
+        .lock()
+        .unwrap()
+        .request_pull(stream.end.is_some());
+    if queue {
+        let sent = ctx
+            .host_mut::<HostState>()
+            .and_then(|state| state.task_events.as_ref())
+            .is_some_and(|events| events.send(TrustJsHostTask::FetchBodyReady { id }).is_ok());
+        if !sent {
+            if let Some(network) = ctx
+                .host_mut::<HostState>()
+                .and_then(|state| state.network.as_mut())
+            {
+                network.body_streams.remove(&id);
+            }
+            ctx.invoke(resolve, Value::Undefined, &[Value::Bool(false)])?;
         }
-        Ready::End(ok) => {
-            let value = if ok { Value::Null } else { Value::Bool(false) };
-            ctx.invoke(resolve, Value::Undefined, &[value])?;
-        }
-        // A stream has one pull in flight; a superseded one fails.
-        Ready::Wait(Some(previous)) => {
-            let previous = held(ctx, &previous);
-            ctx.invoke(previous, Value::Undefined, &[Value::Bool(false)])?;
-        }
-        Ready::Wait(None) => {}
     }
     Ok(promise)
+}
+
+/// Register the stream's normal completion steps, including the case where
+/// the network already finished before the response body was constructed.
+fn host_http_fetch_observe_end<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    if let Some(id) = body_stream_id(args)
+        && let Some(callback) = args.get(1).filter(|value| value.is_callable())
+    {
+        let close = hold_weakly(ctx, callback);
+        if let Some(state) = ctx.host_mut::<HostState>()
+            && let Some(stream) = state
+                .network
+                .as_mut()
+                .and_then(|net| net.body_streams.get_mut(&id))
+        {
+            stream.close = Some(close);
+            if stream.end == Some(true)
+                && stream.buffered_len() == 0
+                && let Some(events) = &state.task_events
+            {
+                let _ = events.send(TrustJsHostTask::FetchBodyReady { id });
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+/// Streams #readablestream-pull-from-bytes: compute the limit in the
+/// consuming Realm, where a BYOB reader may have changed since asking for
+/// progress. Leave any remainder in the network buffer and under its quota.
+fn host_http_fetch_take<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let Some(id) = body_stream_id(args) else {
+        return Ok(Value::Bool(false));
+    };
+    let limit = args
+        .get(1)
+        .and_then(Value::as_num_opt)
+        .map_or(usize::MAX, |value| value as usize);
+    let bytes = ctx.host_mut::<HostState>().and_then(|state| {
+        let stream = state.network.as_mut()?.body_streams.get_mut(&id)?;
+        if limit == 0 {
+            return None;
+        }
+        let bytes = stream.take_buffered_bytes(limit);
+        // The JavaScript part of this pull enqueues these bytes before the
+        // next networking task can close the underlying stream.
+        if stream.end == Some(true)
+            && stream.buffered_len() == 0
+            && let Some(events) = &state.task_events
+        {
+            let _ = events.send(TrustJsHostTask::FetchBodyReady { id });
+        }
+        Some(bytes)
+    });
+    if let Some(bytes) = bytes
+        && !bytes.is_empty()
+        && let Ok(value) = ctx.make_array_buffer(&bytes)
+    {
+        return Ok(value);
+    }
+    if let Some(network) = ctx
+        .host_mut::<HostState>()
+        .and_then(|state| state.network.as_mut())
+    {
+        network.body_streams.remove(&id);
+    }
+    Ok(Value::Bool(false))
 }
 
 /// Abort or terminate fetch `id`'s transfer: its body's stream was canceled,
@@ -20712,9 +21326,42 @@ fn run_in_context_realm(
     }
 }
 
+/// A clean EOF after the last data read can arrive with no pending pull.
+fn close_drained_fetch_body(engine: &mut trust_js::Engine, id: usize) -> Result<(), String> {
+    let Some(network) = engine
+        .host_mut::<HostState>()
+        .and_then(|state| state.network.as_mut())
+    else {
+        return Ok(());
+    };
+    let Some(stream) = network.body_streams.get_mut(&id) else {
+        return Ok(());
+    };
+    if stream.end != Some(true) || stream.pull.is_some() || stream.buffered_len() != 0 {
+        return Ok(());
+    }
+    let Some(close) = stream.close.take() else {
+        return Ok(());
+    };
+    let context = stream.context;
+    stream.trace_end("reader_end");
+    network.body_streams.remove(&id);
+    run_in_context_realm(engine, context, "fetch body completion", move |cx| {
+        if let Some(close) = live_owner(cx, Some(close)) {
+            cx.call_function_interruptible(&close, Value::Undefined, &[])
+                .map_err(|error| describe_eval_error(cx, error, "fetch body completion"))?;
+        }
+        Ok(())
+    })
+}
+
 /// Settle fetch `id`'s pending body pull when bytes or the end are available
 /// (#concept-http-network-fetch pullAlgorithm: pull from bytes into stream).
 fn settle_body_pull(engine: &mut trust_js::Engine, id: usize) -> Result<(), String> {
+    enum PullValue {
+        Ready,
+        End(bool),
+    }
     let ready = {
         let Some(network) = engine
             .host_mut::<HostState>()
@@ -20728,14 +21375,12 @@ fn settle_body_pull(engine: &mut trust_js::Engine, id: usize) -> Result<(), Stri
         let context = stream.context;
         match stream.pull.take() {
             None => return Ok(()),
-            Some(pull) if !stream.buffer.is_empty() => {
-                (context, pull, Ok(stream.take_buffered_bytes()))
-            }
+            Some(pull) if stream.buffered_len() != 0 => (context, pull, PullValue::Ready),
             Some(pull) => match stream.end {
                 Some(ok) => {
                     stream.trace_end("reader_end");
                     network.body_streams.remove(&id);
-                    (context, pull, Err(ok))
+                    (context, pull, PullValue::End(ok))
                 }
                 None => {
                     stream.pull = Some(pull);
@@ -20747,9 +21392,9 @@ fn settle_body_pull(engine: &mut trust_js::Engine, id: usize) -> Result<(), Stri
     let (context, pull, ready) = ready;
     run_in_context_realm(engine, context, "fetch body task", move |cx| {
         let value = match ready {
-            Ok(bytes) => cx.make_array_buffer(&bytes).unwrap_or(Value::Bool(false)),
-            Err(true) => Value::Null,
-            Err(false) => Value::Bool(false),
+            PullValue::Ready => Value::Bool(true),
+            PullValue::End(true) => Value::Null,
+            PullValue::End(false) => Value::Bool(false),
         };
         let pull = held(cx, &pull);
         cx.call_function_interruptible(&pull, Value::Undefined, &[value])
@@ -21539,6 +22184,9 @@ fn host_create_auxiliary_traversable<'s>(
         let viewport = state.viewport.get();
         let creator_dom = state.dom.borrow();
         let mut dom = dom.borrow_mut();
+        if let Some(cancellation) = creator_dom.wheel_cancellation() {
+            dom.observe_wheel_cancellation(cancellation);
+        }
         // Its script-created nodes join the joint DOM/JavaScript heap.
         dom.enable_gc_allocation_leases();
         dom.set_viewport_px(viewport.width, viewport.height);
@@ -23729,6 +24377,12 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
         ("__http_fetch", 5, host_http_fetch as NativeFn),
         ("__http_fetch_async", 5, host_http_fetch_async as NativeFn),
         ("__http_fetch_pull", 1, host_http_fetch_pull as NativeFn),
+        ("__http_fetch_take", 2, host_http_fetch_take as NativeFn),
+        (
+            "__http_fetch_observe_end",
+            2,
+            host_http_fetch_observe_end as NativeFn,
+        ),
         ("__http_fetch_cancel", 1, host_http_fetch_cancel as NativeFn),
         ("__ws_open", 2, host_ws_open as NativeFn),
         ("__ws_send", 3, host_ws_send as NativeFn),
@@ -26274,7 +26928,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::PrivateResponseReady { id, .. }
         | TrustJsHostTask::FetchDone { id, .. }
         | TrustJsHostTask::FetchHead { id, .. }
-        | TrustJsHostTask::FetchBodyChunk { id, .. }
+        | TrustJsHostTask::FetchBodyReady { id, .. }
         | TrustJsHostTask::FetchBodyEnd { id, .. }
         | TrustJsHostTask::NavigateDone { id, .. } => fetch(id)?,
         TrustJsHostTask::Worker { id, .. } | TrustJsHostTask::WorkerExited { id } => {
@@ -26491,6 +27145,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             id,
             result,
             flow,
+            network_buffer,
             trace,
         } => {
             let pending = engine
@@ -26519,7 +27174,8 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                     TrustJsBodyStream {
                         context,
                         flow,
-                        buffer: Vec::new(),
+                        network_buffer,
+                        close: None,
                         end: None,
                         pull: None,
                         pull_trace: trace.map(|trace| Box::new(FetchStreamProgress::new(trace))),
@@ -26544,25 +27200,19 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                     .map_err(|error| describe_eval_error(cx, error, "fetch networking task"))
             })?;
         }
-        TrustJsHostTask::FetchBodyChunk { id, bytes } => {
-            let Some(network) = engine
+        TrustJsHostTask::FetchBodyReady { id } => {
+            if let Some(stream) = engine
                 .host_mut::<HostState>()
-                .and_then(|state| state.network.as_mut())
-            else {
-                return Ok(());
-            };
-            let Some(stream) = network.body_streams.get_mut(&id) else {
-                return Ok(());
-            };
-            if stream.buffer.is_empty() {
-                stream.buffer = bytes;
-            } else {
-                stream.buffer.extend_from_slice(&bytes);
+                .and_then(|state| state.network.as_ref())
+                .and_then(|network| network.body_streams.get(&id))
+            {
+                stream.trace_delivery_task("ready_task");
             }
             settle_body_pull(engine, id)?;
+            close_drained_fetch_body(engine, id)?;
         }
         TrustJsHostTask::FetchBodyEnd { id, ok, timing } => {
-            let context = {
+            let (context, wake) = {
                 let Some(network) = engine
                     .host_mut::<HostState>()
                     .and_then(|state| state.network.as_mut())
@@ -26574,13 +27224,20 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                 };
                 stream.end = Some(ok);
                 stream.trace_end("body_end_task");
-                stream.context
+                // The end task can finish a pull still waiting for the
+                // producer. A pull with a queued readiness task belongs to
+                // that task, including when a late read found buffered bytes.
+                let wake = std::mem::take(&mut stream.network_buffer.lock().unwrap().waiting);
+                (stream.context, wake)
             };
             run_in_context_realm(engine, context, "fetch task", move |cx| {
                 record_resource_timing(cx, timing);
                 Ok(())
             })?;
-            settle_body_pull(engine, id)?;
+            if wake {
+                settle_body_pull(engine, id)?;
+            }
+            close_drained_fetch_body(engine, id)?;
         }
         TrustJsHostTask::FetchDone { id, result, timing } => {
             let pending = engine
@@ -28771,6 +29428,9 @@ fn host_input<'s>(
         _ if dom.tag_name(id) != Some("input") => Value::Null,
         "type" => ctx.string_from_engine_text(dom.input_type(id)),
         "get" => ctx.string_from_engine_text(dom.input_value(id)),
+        "editing-get" => dom.input_editing_value(id).map_or(Value::Null, |text| {
+            ctx.string_from_engine_text(text.to_owned())
+        }),
         "set" | "user" => {
             let value = host_arg_string(ctx, args, 2);
             Value::Bool(dom.set_input_value(id, &value, op == "user"))
@@ -29411,6 +30071,19 @@ fn host_listener_subtree<'s>(
 }
 
 /// Record that the node's wrapper now owns an event-listener list (see `host_listener_subtree`).
+fn host_change_wheel_listener_count<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    if let Some(delta) = args.first().and_then(Value::as_num_opt)
+        && let Some(cancellation) = host_dom(ctx).borrow().wheel_cancellation()
+    {
+        cancellation.change_listener_count(delta as isize);
+    }
+    Ok(Value::Undefined)
+}
+
 fn host_note_listener_node<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -29919,7 +30592,16 @@ fn host_css_parse<'s>(
         args.get(1).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
     );
-    Ok(ctx.string_from_engine_text(crate::dom::parse_cssom_json(&css, quirks)))
+    let json = match args.get(2).map(|arg| arg.kind()) {
+        Some(ValueKind::Str(mode)) if mode.as_engine_text().as_ref() == "associated" => {
+            crate::dom::pending_cssom_json(&css, quirks)
+        }
+        Some(ValueKind::Str(mode)) if mode.as_engine_text().as_ref() == "deferred" => {
+            crate::dom::cssom_rules_json(&css, quirks)
+        }
+        _ => crate::dom::parse_cssom_json(&css, quirks),
+    };
+    Ok(ctx.string_from_engine_text(json))
 }
 
 /// CSSOM #dom-window-getcomputedstyle / CSS Conditional 5 #container-lengths:
@@ -31706,16 +32388,43 @@ fn resolve_textarea_scroll(
 
 fn queue_element_scroll(ctx: &mut Ctx<'_>, node: crate::dom::NodeId) {
     let dom = host_dom(ctx);
+    let (target, viewport) = {
+        let dom = dom.borrow();
+        if matches!(dom.tag_name(node), Some("iframe" | "frame"))
+            && let Some(document) = dom.frame_document(node)
+        {
+            (
+                document,
+                Some((
+                    dom.scroll_metric(node, 1).unwrap_or(0.),
+                    dom.scroll_metric(node, 0).unwrap_or(0.),
+                )),
+            )
+        } else {
+            (node, None)
+        }
+    };
     let context = ctx
         .host_mut::<HostState>()
-        .and_then(|state| node_window_context(state, &dom.borrow(), node));
+        .and_then(|state| node_window_context(state, &dom.borrow(), target));
     if let Some(context) = context {
-        let _ = call_trust_in_context(
-            ctx,
-            context,
-            "fireElementScroll",
-            &[Value::Num(node as f64)],
-        );
+        if let Some((left, top)) = viewport {
+            // CSSOM View #scrolling-events fires the viewport event at the
+            // child Document. Its retained offset is already clamped.
+            let _ = call_trust_in_context(
+                ctx,
+                context,
+                "setUsedViewportScroll",
+                &[Value::Num(left), Value::Num(top)],
+            );
+        } else {
+            let _ = call_trust_in_context(
+                ctx,
+                context,
+                "fireElementScroll",
+                &[Value::Num(node as f64)],
+            );
+        }
     }
 }
 
@@ -32195,15 +32904,23 @@ fn host_storage_len<'s>(
     Ok(Value::Num(len as f64))
 }
 
-/// Clipboard API #dom-clipboard-writetext / #dom-clipboard-write, after the prelude's permission
-/// check: queue `text` for the frontend's system clipboard. `settle` is called with the
+/// Clipboard API #to-write-content-to-clipboard and #dom-clipboard-writetext:
+/// queue an accepted write for the frontend's system clipboard. The settle callback gets the
 /// frontend's answer and settles the operation's promise in its own Realm.
 fn host_clipboard_write<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let text = host_arg_usv(ctx, args, 0);
+    let mut text_at = |index: usize| {
+        args.get(index)
+            .filter(|value| !matches!(value.kind(), ValueKind::Null | ValueKind::Undefined))
+            .map(|_| host_arg_usv(ctx, args, index))
+    };
+    let contents = crate::js::ClipboardContents {
+        text: text_at(0),
+        html: text_at(2),
+    };
     let settle = args.get(1).cloned().unwrap_or(Value::Undefined);
     if !settle.is_callable() {
         return Err(ctx.make_error("TypeError", "clipboard writes require a settle callback"));
@@ -32214,7 +32931,7 @@ fn host_clipboard_write<'s>(
     };
     let request = state.next_clipboard_request;
     state.next_clipboard_request = request.wrapping_add(1);
-    state.clipboard_requests.push((request, text));
+    state.clipboard_requests.push((request, contents));
     state.clipboard_settlers.insert(request, settle);
     Ok(Value::Undefined)
 }
@@ -36608,7 +37325,7 @@ mod tests {
                 .map(|state| std::mem::take(&mut state.clipboard_requests))
                 .unwrap()
                 .into_iter()
-                .map(|(_, text)| text)
+                .map(|(_, contents)| contents)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -36629,17 +37346,422 @@ mod tests {
         );
         assert_eq!(
             written(&mut engine),
-            vec!["ne two words\n\nThree\nfo".to_string()]
+            vec![crate::js::ClipboardContents {
+                text: Some("ne two words\n\nThree\nfo".into()),
+                html: None
+            }]
         );
-        string_value(
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                let transfer, trusted;
+                document.addEventListener('copy', e => {
+                    transfer = e.clipboardData;
+                    trusted = e.isTrusted && e.bubbles && e.cancelable && e.composed && transfer.types.length === 0;
+                    transfer.setData('text/plain', 'mine\n\n你');
+                    transfer.setData('text/html', '<p>mine</p><p>你</p>');
+                    e.preventDefault();
+                });
+                const before = getSelection().toString();
+                __trust.userCopy();
+                return String(trusted && transfer.types.length === 0 && transfer.getData('text') === '' &&
+                    getSelection().toString() === before);
+            })()"#
+            ),
+            "true"
+        );
+        assert_eq!(
+            written(&mut engine),
+            vec![crate::js::ClipboardContents {
+                text: Some("mine\n\n你".into()),
+                html: Some("<p>mine</p><p>你</p>".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn trusted_copy_resolves_the_live_control_and_preserves_an_unwritten_offer() {
+        // Clipboard API #selection-mod and #to-write-content-to-clipboard.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                document.body.innerHTML = '<div contenteditable id=a><p>old</p></div>' +
+                    '<textarea id=b>aé你b</textarea><div id=t tabindex=0>Focus</div>';
+                const a=document.getElementById('a'), b=document.getElementById('b'), t=document.getElementById('t');
+                const targets = [];
+                document.addEventListener('copy', e => targets.push(e.target.id || e.target.localName));
+                const select = () => {
+                    a.focus();
+                    const text = a.firstChild.firstChild;
+                    getSelection().setBaseAndExtent(text,0,text,3);
+                };
+                select();
+                b.focus();
+                b.setSelectionRange(0,1);
+                b.addEventListener('copy', () => b.setSelectionRange(1,3), {once:true});
+                __trust.userCopy();
+                select();
+                a.addEventListener('copy', () => {
+                    b.focus();
+                    b.setSelectionRange(2,3);
+                }, {once:true});
+                __trust.userCopy();
+                t.focus();
+                t.addEventListener('copy', e => e.preventDefault(), {once:true});
+                __trust.userCopy();
+                t.addEventListener('copy', e => { e.clipboardData.clearData(); e.preventDefault(); }, {once:true});
+                __trust.userCopy();
+                t.addEventListener('copy', e => {
+                    const data = e.clipboardData;
+                    data.clearData();
+                    data.setData('text/plain','unused');
+                    data.items.remove(0);
+                    e.preventDefault();
+                }, {once:true});
+                __trust.userCopy();
+                t.addEventListener('copy', e => {
+                    const data = e.clipboardData;
+                    data.items.clear();
+                    data.items.add('unused','text/plain');
+                    data.items.remove(0);
+                    e.preventDefault();
+                }, {once:true});
+                __trust.userCopy();
+                t.addEventListener('copy', e => { e.clipboardData.items.clear(); e.preventDefault(); }, {once:true});
+                __trust.userCopy();
+                t.addEventListener('copy', e => {
+                    e.clipboardData.setData('text/html','<b>only</b>');
+                    e.preventDefault();
+                }, {once:true});
+                __trust.userCopy();
+                return targets.join(',');
+            })()"#
+            ),
+            "b,p,t,t,t,t,t,t"
+        );
+        let contents =
+            std::mem::take(&mut engine.host_mut::<HostState>().unwrap().clipboard_requests)
+                .into_iter()
+                .map(|(_, contents)| contents)
+                .collect::<Vec<_>>();
+        assert_eq!(
+            contents,
+            [
+                crate::js::ClipboardContents {
+                    text: Some("é你".into()),
+                    html: None
+                },
+                crate::js::ClipboardContents {
+                    text: Some("你".into()),
+                    html: None
+                },
+                crate::js::ClipboardContents {
+                    text: None,
+                    html: None
+                },
+                crate::js::ClipboardContents {
+                    text: None,
+                    html: None
+                },
+                crate::js::ClipboardContents {
+                    text: None,
+                    html: Some("<b>only</b>".into())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn trusted_copy_tracks_typed_clears_and_new_item_types_in_order() {
+        // Clipboard API #to-fire-a-clipboard-event: the platform offer and
+        // the event's editable store have independent lifetimes. A partial
+        // native clear is unsupported, while the event's typed removals
+        // must still constrain later clear and set operations.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const apply = change => {
+                        document.addEventListener('copy', event => {
+                            change(event.clipboardData);
+                            event.preventDefault();
+                        }, {once:true});
+                        __trust.userCopy();
+                    };
+                    apply(data => data.clearData('text/html'));
+                    apply(data => { data.clearData(); data.clearData('text/html'); });
+                    apply(data => { data.clearData('text/html'); data.items.clear(); });
+                    apply(data => {
+                        data.clearData('text/plain');
+                        data.clearData('text/html');
+                        data.setData('text', 'temporary');
+                        data.items.remove(0);
+                        data.clearData();
+                    });
+                    apply(data => {
+                        data.clearData('text/html');
+                        data.items.add('<b>temporary</b>', 'text/html');
+                        data.items.remove(0);
+                        data.items.clear();
+                    });
+                    let kept;
+                    apply(data => {
+                        data.setData('text/plain','keep');
+                        data.setData('text/html','<b>remove</b>');
+                        data.clearData('text/html');
+                        kept = data.types.join() === 'text/plain' && data.getData('text') === 'keep';
+                    });
+                    return String(kept);
+                })()"#
+            ),
+            "true"
+        );
+        let written =
+            std::mem::take(&mut engine.host_mut::<HostState>().unwrap().clipboard_requests)
+                .into_iter()
+                .map(|(_, contents)| contents)
+                .collect::<Vec<_>>();
+        assert_eq!(
+            written,
+            [
+                crate::js::ClipboardContents {
+                    text: None,
+                    html: None
+                },
+                crate::js::ClipboardContents {
+                    text: Some("keep".into()),
+                    html: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn native_input_listener_lifetime_follows_connection_and_registration() {
+        // DOM #add-an-event-listener, #remove-an-event-listener, the
+        // once removal in #concept-event-listener-inner-invoke, and
+        // #in-a-shadow-including-document.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const present = () => __trust.hasNativeInputListeners();
+                const results = [present()], article = document.createElement('article');
+                const listener = () => {};
+                article.addEventListener('copy', listener);
+                results.push(present());
+                document.body.append(article);
+                results.push(present());
+                article.remove();
+                results.push(present());
+                document.body.append(article);
+                results.push(present());
+                article.removeEventListener('copy', listener);
+                results.push(present());
+                const abort = new AbortController();
+                window.addEventListener('keydown', listener, {signal:abort.signal});
+                results.push(present());
+                abort.abort();
+                results.push(present());
+                document.addEventListener('paste', listener, {once:true});
+                results.push(present());
+                document.dispatchEvent(new Event('paste'));
+                results.push(present());
+                article.onkeyup = listener;
+                results.push(present());
+                article.onkeyup = null;
+                results.push(present());
+                return results.map(Number).join('');
+            })()"#
+            ),
+            "001010101010"
+        );
+    }
+
+    #[test]
+    fn trusted_paste_respects_clipboard_and_beforeinput_cancellation() {
+        // Clipboard API #paste-action, #selection-mod and #privacy-events;
+        // Input Events 2 #event-order-when-using-insertfrompaste.
+        let mut engine = platform_engine_with_body();
+        let observed = string_value(
             &mut engine,
             r#"(() => {
-                document.addEventListener('copy', (e) => { e.clipboardData.setData('text/plain', 'mine'); e.preventDefault(); });
-                __trust.userCopy();
-                return '';
+                document.body.innerHTML = '<div id=a contenteditable><p>ab</p></div>' +
+                    '<div id=b contenteditable><p>xy</p></div><button id=button>Button</button>';
+                const a = document.getElementById('a'), b = document.getElementById('b');
+                const select = (element, start, end = start) => {
+                    element.focus();
+                    const text = element.firstChild.firstChild;
+                    getSelection().setBaseAndExtent(text, start, text, end);
+                };
+                let mode = 'cancel-paste', saved, savedInput;
+                const result = [];
+                a.addEventListener('paste', event => {
+                    saved = event.clipboardData;
+                    saved.setData('text/plain', 'changed');
+                    saved.clearData();
+                    result.push(event.target === a.firstChild && event instanceof ClipboardEvent &&
+                        event.isTrusted && event.bubbles && event.composed && event.cancelable &&
+                        saved.types.join() === 'text/plain' && saved.getData('text') === 'é\r\n你');
+                    if (mode === 'cancel-paste') event.preventDefault();
+                    else select(b, 0, 1);
+                });
+                b.addEventListener('beforeinput', event => {
+                    savedInput = event.dataTransfer;
+                    const range = event.getTargetRanges()[0];
+                    result.push(event.isTrusted && event.cancelable && event.data === null &&
+                        event.inputType === 'insertFromPaste' && !event.isComposing &&
+                        saved.getData('text') === '' && savedInput.getData('text/plain') === 'é\r\n你' &&
+                        range instanceof StaticRange && range.startContainer === b.firstChild.firstChild &&
+                        range.startOffset === 0 && range.endOffset === 1);
+                    if (mode === 'cancel-beforeinput') event.preventDefault();
+                    else getSelection().collapse(b.firstChild.firstChild, 1);
+                });
+                b.addEventListener('input', event => {
+                    const transfer = event.dataTransfer;
+                    result.push(event.isTrusted && !event.cancelable && event.data === null &&
+                        event.inputType === 'insertFromPaste' && event.getTargetRanges().length === 0 &&
+                        savedInput.getData('text') === '' && transfer.getData('text') === 'é\r\n你');
+                    savedInput = transfer;
+                });
+                select(a, 1);
+                a.dispatchEvent(new KeyboardEvent('keydown', {key:'v',ctrlKey:true,bubbles:true}));
+                result.push(result.length === 0 && a.textContent === 'ab');
+                __trust.userPaste('é\r\n你');
+                result.push(a.textContent === 'ab' && b.textContent === 'xy' && saved.types.length === 0);
+                mode = 'cancel-beforeinput';
+                __trust.userPaste('é\r\n你');
+                result.push(a.textContent === 'ab' && b.textContent === 'xy' && savedInput.items.length === 0);
+                mode = 'default';
+                select(a, 1);
+                __trust.userPaste('é\r\n你');
+                const range = getSelection();
+                result.push(a.textContent === 'ab' && b.innerHTML === '<p>xé<br>你y</p>' &&
+                    range.isCollapsed && range.anchorNode.data === '你' && range.anchorOffset === 1 &&
+                    savedInput.getData('text') === '');
+                const button = document.getElementById('button');
+                button.focus();
+                button.addEventListener('paste', event => {
+                    result.push(event.isTrusted && event.clipboardData.types.length === 0);
+                });
+                __trust.userPaste(null);
+                return result.join(',');
             })()"#,
         );
-        assert_eq!(written(&mut engine), vec!["mine".to_string()]);
+        assert_eq!(
+            observed,
+            std::iter::repeat_n("true", 11)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+
+    #[test]
+    fn trusted_paste_sanitizes_text_controls_and_uses_current_selection() {
+        let mut engine = platform_engine_with_body();
+        let observed = string_value(
+            &mut engine,
+            r#"(() => {
+                document.body.innerHTML = '<input id=a value=abc><textarea id=b>abc</textarea>' +
+                    '<input id=c type=email value=abcd><input id=n type=number value=123>';
+                const controls = ['a','b','c','n'].map(id => document.getElementById(id));
+                const result = [];
+                let move = false;
+                for (const el of controls) {
+                    el.addEventListener('paste', event => {
+                        result.push(event.target === el && event.isTrusted && event.clipboardData.getData('text') ===
+                            (el.id === 'n' ? '9' : 'é\r\n你\rZ'));
+                    });
+                    el.addEventListener('beforeinput', event => {
+                        result.push(event.isTrusted && event.cancelable && event.dataTransfer === null &&
+                            event.inputType === 'insertFromPaste' && event.getTargetRanges().length === 0 &&
+                            event.data === (el.id === 'b' ? 'é\n你\nZ' : el.id === 'n' ? '9' : 'é你Z'));
+                        if (el.id === 'a') {
+                            if (move) controls[1].focus();
+                            else el.setSelectionRange(1, 2);
+                        }
+                    });
+                    el.addEventListener('input', event => {
+                        result.push(event.isTrusted && !event.cancelable &&
+                            (el.id === 'n' || (event.dataTransfer === null && event.inputType === 'insertFromPaste')));
+                    });
+                    el.focus();
+                    if (el.selectionStart !== null) el.setSelectionRange(0, 1);
+                    __trust.userPaste(el.id === 'n' ? '9' : 'é\r\n你\rZ', el.__id, el.value, 1, 2);
+                }
+                const [a,b,c,n] = controls;
+                result.push(a.value === 'aé你Zc' && a.selectionStart === 4 &&
+                    b.value === 'é\n你\nZbc' && b.selectionStart === 5 && b.defaultValue === 'abc' &&
+                    c.value === 'aé你Zcd' && c.selectionStart === null && n.value === '193');
+                move = true;
+                a.focus();
+                __trust.userPaste('é\r\n你\rZ');
+                result.push(a.value === 'aé你Zc' && b.value === 'é\n你\nZbc' && document.activeElement === b);
+                a.readOnly = true;
+                a.focus();
+                __trust.userPaste('é\r\n你\rZ');
+                result.push(a.value === 'aé你Zc');
+                return result.join(',');
+            })()"#,
+        );
+        assert_eq!(
+            observed,
+            std::iter::repeat_n("true", 18)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+
+    #[test]
+    fn trusted_paste_uses_empty_editor_pointer_caret_without_overwriting_author_selection() {
+        // Selection API #user-interactions and #selectstart-event. A trusted
+        // press places the empty editor's native caret in the DOM; a later
+        // script-only focus move neither copies that caret nor edits its host.
+        let mut engine = platform_engine_with_body();
+        let observed = string_value(
+            &mut engine,
+            r#"(() => {
+                document.body.innerHTML = ['a','b','c'].map(id =>
+                    '<div contenteditable id="' + id + '"><p><br></p></div>').join('');
+                const [a,b,c] = ['a','b','c'].map(id => document.getElementById(id));
+                const selection = getSelection(), results = [];
+                const press = el => {
+                    const target = el.firstChild.__id;
+                    __trust.pointerButton(target,true,5,5,5,5,0,0,false,null,0,true);
+                    __trust.pointerButton(target,false,5,5,5,5,0,0,false,null,0,true);
+                };
+                const caret = el => selection.isCollapsed && selection.anchorNode === el.firstChild && selection.anchorOffset === 0;
+                a.addEventListener('selectstart', event => results.push(event.isTrusted && event.cancelable &&
+                    event.target === a.firstChild), {once:true});
+                press(a);
+                results.push(document.activeElement === a && caret(a));
+                b.addEventListener('selectstart', event => event.preventDefault(), {once:true});
+                press(b);
+                results.push(document.activeElement === b && caret(a));
+                c.addEventListener('focus', () => selection.collapse(a.firstChild, 1), {once:true});
+                press(c);
+                results.push(document.activeElement === c && selection.anchorNode === a.firstChild && selection.anchorOffset === 1);
+                press(a);
+                let pastes = 0;
+                b.addEventListener('paste', () => pastes++);
+                a.addEventListener('keydown', event => { if (event.isTrusted && event.ctrlKey) b.focus(); });
+                __trust.key(null,'v','KeyV',false,false,false,true,false,false);
+                __trust.userPaste('wrong');
+                results.push(document.activeElement === b && a.textContent === '' && b.textContent === '' &&
+                    a.contains(selection.anchorNode) && pastes === 0);
+                press(b);
+                results.push(caret(b));
+                __trust.userPaste('é\n你');
+                results.push(a.textContent === '' && b.innerHTML === '<p>é<br>你</p>' && pastes === 1);
+                return results.join(',');
+            })()"#,
+        );
+        assert_eq!(observed, "true,true,true,true,true,true,true");
     }
 
     #[test]
@@ -36673,6 +37795,16 @@ mod tests {
         );
         assert_eq!(seen, "a|1|\"mouse\"|b|1|\"mouse\"|body|-1|\"\"");
         assert_eq!(results(&mut engine), vec![true, false, true]);
+    }
+
+    #[test]
+    fn event_target_capture_precedes_a_fresh_noncapture_invocation() {
+        let mut engine = platform_engine_with_body();
+        let failures = string_value(
+            &mut engine,
+            include_str!("fixtures/event_target_listener_phases.mjs"),
+        );
+        assert_eq!(failures, "[]");
     }
 
     #[test]
@@ -37396,7 +38528,7 @@ mod tests {
         assert_eq!(
             written
                 .into_iter()
-                .map(|(_, text)| text)
+                .map(|(_, contents)| contents.text.unwrap())
                 .collect::<Vec<_>>(),
             ["aßb"]
         );
@@ -43025,6 +44157,103 @@ mod tests {
         .expect("editing host did not receive input");
     }
 
+    #[tokio::test]
+    async fn native_paste_follows_the_trusted_key_checkpoint_and_precedes_keyup() {
+        let html = r#"<div id=editor contenteditable><p id=line><br></p></div><output id=events></output><script>
+            const editor = document.getElementById('editor'), line = document.getElementById('line');
+            editor.addEventListener('focus', () => getSelection().collapse(line, 0));
+            const seen = [];
+            for (const type of ['keydown','paste','beforeinput','input','keyup'])
+                editor.addEventListener(type, event => {
+                    if (!event.isTrusted) throw new Error('Untrusted ' + type);
+                    seen.push(type);
+                    document.getElementById('events').textContent = seen.join(',');
+                });
+            editor.addEventListener('keydown', () => queueMicrotask(() => seen.push('microtask')));
+            editor.addEventListener('paste', event => {
+                if (event.clipboardData.getData('text/plain') !== 'é\n你') throw new Error('Clipboard text');
+            });
+            </script>"#;
+        let editor = Dom::parse_document(html).get_by_id("editor").unwrap();
+        let mut env = crate::js::PageEnv::bare(DEFAULT_URL);
+        env.terminal_presentation = false;
+        let (handle, mut events) = spawn_page(html.into(), env);
+        let key = |state| crate::core::KeyInput {
+            key: crate::core::Key::Character("v".into()),
+            code: "KeyV".into(),
+            location: 0,
+            state,
+            modifiers: crate::core::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            repeat: false,
+            composing: false,
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !matches!(
+                events.recv().await,
+                Some(crate::js::PageEvt::Updated { .. })
+            ) {}
+            handle
+                .try_send_user(crate::js::PageCmd::Focus(Some(editor)))
+                .unwrap();
+            handle
+                .try_send_user(crate::js::PageCmd::PasteKey(key(
+                    crate::core::KeyState::Pressed,
+                )))
+                .unwrap();
+            loop {
+                match events.recv().await {
+                    Some(crate::js::PageEvt::KeyDefault { prevented, .. }) => {
+                        assert!(!prevented);
+                        break;
+                    }
+                    Some(crate::js::PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor ended before the keyboard default"),
+                }
+            }
+            handle
+                .try_send_user(crate::js::PageCmd::Paste {
+                    text: Some("é\n你".into()),
+                    editor: None,
+                })
+                .unwrap();
+            handle
+                .try_send_user(crate::js::PageCmd::Key {
+                    node: None,
+                    input: key(crate::core::KeyState::Released),
+                })
+                .unwrap();
+            let mut rendered = false;
+            let mut caret = false;
+            while !rendered || !caret {
+                match events.recv().await {
+                    Some(crate::js::PageEvt::Updated { html, outcome }) => {
+                        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                        if html.contains("keydown,microtask,paste,beforeinput,input,keyup") {
+                            assert!(html.contains("é<br>你"), "{html}");
+                            rendered = true;
+                        }
+                    }
+                    Some(crate::js::PageEvt::EditableState(Some(state)))
+                        if state.text == "é\n你" =>
+                    {
+                        assert_eq!(state.node, editor);
+                        assert_eq!((state.selection.start, state.selection.end), (3, 3));
+                        caret = true;
+                    }
+                    Some(crate::js::PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor ended before painting the paste"),
+                }
+            }
+        })
+        .await
+        .expect("trusted paste did not reach rendering");
+    }
+
     #[test]
     fn selection_range_keeps_boundary_points_and_deletes_contained_nodes() {
         // DOM §4.2 and Selection API §3: scripts see the selected Range by
@@ -43117,6 +44346,90 @@ mod tests {
                 "#,
             ),
             "false|protected"
+        );
+    }
+
+    #[test]
+    fn contenteditable_native_keys_keep_extended_graphemes_and_utf16_boundaries() {
+        // Input Events 2 #interface-InputEvent-Attributes: actual target
+        // code points, measured in DOM UTF-16 offsets. Use the same UAX #29
+        // default for native editing and keyboard selection.
+        let mut engine = configured_engine(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::parse_document(
+                    "<div id=editor contenteditable></div>",
+                ))),
+                Rc::new(RealmClock::new()),
+            ),
+            DEFAULT_URL,
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const editor = document.getElementById('editor');
+                const selection = getSelection(), observations = [];
+                const check = (ok, label) => { if (!ok) throw new Error(label); };
+                let canceled = false, retarget = false;
+                editor.addEventListener('beforeinput', e => {
+                    const range = e.getTargetRanges()[0];
+                    observations.push([e.inputType, range.startContainer, range.startOffset,
+                        range.endContainer, range.endOffset, e.isTrusted]);
+                    if (canceled) e.preventDefault();
+                    if (retarget) selection.collapse(editor.lastChild, editor.lastChild.length);
+                });
+                editor.addEventListener('input', e => observations.push(e.inputType));
+                const key = (name, shift = false) =>
+                    __trust.editableKeyDefault(null, name, shift, false, false, false);
+                editor.focus();
+                const segmenter = new Intl.Segmenter();
+                Object.getPrototypeOf(segmenter.segment('')).containing = () => { throw new Error('author containing'); };
+                Intl.Segmenter.prototype.segment = () => { throw new Error('author segment'); };
+                Intl.Segmenter = () => { throw new Error('author Segmenter'); };
+                const emoji = '👩🏽‍💻';
+                const run = (text, offset, method, start, end, expected, after, type) => {
+                    editor.textContent = text;
+                    const node = editor.firstChild;
+                    selection.collapse(node, offset);
+                    observations.length = 0;
+                    key(method);
+                    const [target, input] = observations;
+                    check(target && target[0] === type && target[1] === node &&
+                        target[2] === start && target[3] === node && target[4] === end && target[5], 'target range');
+                    check(input === type && observations.length === 2, 'one input');
+                    check(editor.textContent === expected && selection.anchorOffset === after, 'result');
+                };
+                run('q😀r', 2, 'Backspace', 1, 3, 'qr', 1, 'deleteContentBackward');
+                run('q' + emoji + 'r', 1, 'Delete', 1, 8, 'qr', 1, 'deleteContentForward');
+                run('qe\u0301', 3, 'Backspace', 1, 3, 'q', 1, 'deleteContentBackward');
+                editor.textContent = 'q' + emoji + 'r';
+                selection.collapse(editor.firstChild, 8);
+                key('ArrowLeft', true);
+                check(selection.toString() === emoji && selection.focusOffset === 1, 'selection');
+                selection.collapse(editor.firstChild, 8);
+                canceled = true;
+                observations.length = 0;
+                key('Backspace');
+                check(observations.length === 1 && observations[0][2] === 1 &&
+                    selection.anchorOffset === 8 && editor.textContent === 'q' + emoji + 'r', 'cancel');
+                canceled = false;
+                retarget = true;
+                observations.length = 0;
+                key('Backspace');
+                check(observations.length === 2 && observations[0][2] === 1 && observations[0][4] === 8 &&
+                    editor.textContent === 'q' + emoji && selection.anchorOffset === 8, 'retarget');
+                retarget = false;
+                editor.innerHTML = '<b>x🇦🇧</b><i>🇨</i><span>🇩</span>';
+                const start = editor.children[1].firstChild, end = editor.children[2].firstChild;
+                selection.collapse(end, 2);
+                observations.length = 0;
+                key('Backspace');
+                check(editor.textContent === 'x🇦🇧' && observations[0][1] === start &&
+                    observations[0][2] === 0 && observations[0][3] === end && observations[0][4] === 2, 'split RI');
+                'ok';
+                "#,
+            ),
+            "ok"
         );
     }
 
@@ -44840,7 +46153,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 280, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 283, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -45952,7 +47265,7 @@ mod tests {
             assert_eq!(
                 requests
                     .iter()
-                    .map(|(_, text)| text.as_str())
+                    .map(|(_, contents)| contents.text.as_deref().unwrap())
                     .collect::<Vec<_>>(),
                 ["foo", "foo"],
                 "{tier:?}"
@@ -56943,6 +58256,72 @@ mod tests {
     }
 
     #[test]
+    fn large_associated_sheet_preserves_font_identity_and_cssom_edits() {
+        let filler = ".a { color: red; } .b { color: blue; }".repeat(450);
+        let dom = Rc::new(RefCell::new(Dom::parse_document(&format!(
+            r#"<!doctype html><style id="first">{filler}
+              @media all {{ @supports (display: block) {{ @font-face {{
+                font-family: Initially; src: local(Missing); }} }} }}
+              @layer last {{ p {{ color: blue }} }} @import url(late.css);</style>
+              <style id="append">{filler} @layer tail;</style>
+              <style id="append-unread">{filler} @layer tail;</style>"#
+        ))));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const [face] = document.fonts;
+            if (face.family !== "Initially") return "missing face";
+            const appended = document.getElementById("append").sheet;
+            const parse = JSON.parse, stringify = String;
+            let intercepted = 0;
+            // A CSSOM read invokes no author conversion or JSON decoder
+            // when materializing an already associated sheet.
+            JSON.parse = function(value, ...args) {
+                if (typeof value === "string" && value.startsWith('[{"t":"style","sel":".a"')) {
+                    intercepted++;
+                    throw Error("observed CSSOM representation");
+                }
+                return parse(value, ...args);
+            };
+            globalThis.String = function(value) {
+                if (typeof value === "string" && value.startsWith(".a { color: red; } .b { color: blue; }") && value.length > 16000) {
+                    intercepted++;
+                    throw Error("observed CSSOM source");
+                }
+                return stringify(value);
+            };
+            let appendedCount;
+            try { appendedCount = appended.cssRules.length; }
+            finally { JSON.parse = parse; globalThis.String = stringify; }
+            if (intercepted || appendedCount !== 901) return "author conversion during CSSOM read";
+            const sheet = document.getElementById("first").sheet;
+            face.weight = "800";
+            const rules = sheet.cssRules;
+            const media = rules[900], group = media.cssRules[0], font = group.cssRules[0];
+            if (rules !== sheet.cssRules || rules.length !== 902 || rules[0].selectorText !== ".a" ||
+                  rules[899].selectorText !== ".b" || rules[901].name !== "last" ||
+                  font.style.getPropertyValue("font-weight") !== "800" ||
+                  font.parentStyleSheet !== sheet || font.parentRule !== group ||
+                  Array.from(document.fonts)[0] !== face) return "rule order or identity";
+            // A second associated sheet still has an unmaterialized range.
+            const lateAppend = document.getElementById("append-unread").sheet;
+            lateAppend.addRule(".last", "color: lime");
+            if (lateAppend.cssRules.length !== 902 || lateAppend.cssRules[901].selectorText !== ".last")
+                return "legacy append index";
+            sheet.deleteRule(900);
+            if (document.fonts.has(face) || font.parentStyleSheet !== null ||
+                rules.length !== 901 || rules[900].name !== "last") return "remove";
+            return "ok";
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
     fn style_sheet_font_discovery_preserves_live_cssom_rule_identity() {
         // CSS Font Loading #font-face-css-connection and CSSOM
         // #dom-cssstylesheet-cssrules: loading fonts before reading cssRules
@@ -59701,7 +61080,7 @@ mod tests {
         assert_eq!(
             requests
                 .iter()
-                .map(|(_, text)| text.as_str())
+                .map(|(_, contents)| contents.text.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             ["copied", "refused", "item text"]
         );

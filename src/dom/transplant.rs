@@ -79,6 +79,9 @@ impl Dom {
             };
             // The node document is still this arena's: `into` adopts it below.
             into.nodes.insert_moved(id, node);
+            if self.form_reference_inputs.remove(&id) {
+                into.form_reference_inputs.insert(id);
+            }
             macro_rules! carry {
                 ($($table:ident),* $(,)?) => {
                     $(if let Some(value) = self.$table.remove(&id) {
@@ -306,6 +309,7 @@ mod tests {
         }
         members!(
             pending_allocations,
+            form_reference_inputs,
             hover_hosts,
             paint_patch_hosts,
             render_clickables,
@@ -331,6 +335,22 @@ mod tests {
         let updates = dom.take_style_block_updates();
         assert!(!updates.iter().any(named));
         dom.restore_style_block_updates(updates);
+    }
+
+    #[test]
+    fn explicit_input_form_reference_moves_and_is_collected_with_its_node() {
+        let (mut source, mut into) = group(
+            "<input id=source type=radio form=target>",
+            "<form id=target></form>",
+        );
+        let input = source.get_by_id("source").unwrap();
+        let document = into.document();
+        assert!(source.form_reference_inputs.contains(&input));
+        assert!(source.transplant_subtree(input, &mut into, document));
+        assert!(!source.form_reference_inputs.contains(&input));
+        assert!(into.form_reference_inputs.contains(&input));
+        assert_eq!(into.sweep_gc_nodes(&|id| id != input), [input]);
+        assert!(!into.form_reference_inputs.contains(&input));
     }
 
     #[test]

@@ -76,6 +76,7 @@ pub(super) enum Constraint {
         basis: f32,
         height: Option<f32>,
         ratio: bool,
+        table_size: super::table::TableItemSize,
     },
 }
 
@@ -1827,6 +1828,7 @@ pub(super) mod tests {
                     basis: 640.,
                     height: None,
                     ratio: true,
+                    table_size: super::super::table::TableItemSize::Band,
                 },
             };
             cache.store_intrinsic(

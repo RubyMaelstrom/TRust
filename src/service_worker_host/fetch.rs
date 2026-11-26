@@ -52,6 +52,22 @@ pub(in crate::trust_js_backend) fn for_context(state: &HostState, context: u64) 
     })
 }
 
+/// A service worker has no client to intercept its own Fetch, but it can
+/// still invalidate HTTP responses in its profile when it writes to an origin.
+pub(in crate::trust_js_backend) fn for_network_request(
+    state: &HostState,
+    context: u64,
+) -> Option<Context> {
+    if state.service_scope.is_none() {
+        return for_context(state, context);
+    }
+    Some(Context {
+        profile: profile(state)?,
+        client: None,
+        reserved: None,
+    })
+}
+
 pub(crate) fn navigation(
     storage: &crate::js::WebStorage,
     handle: tokio::runtime::Handle,
@@ -75,6 +91,14 @@ pub(crate) fn navigation(
 }
 
 impl Context {
+    pub(crate) fn http_cache(&self) -> Arc<crate::http::response_cache::Cache> {
+        self.profile.http_cache.clone()
+    }
+
+    pub(crate) fn http_cache_reload(&self) -> Option<bool> {
+        self.client.as_ref()?.http_cache_reload()
+    }
+
     /// HTML Document creation stores the response origin separately from
     /// creationURL. A navigation context's client remains its initiator;
     /// the reserved destination is not the request's origin.

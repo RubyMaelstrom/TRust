@@ -135,7 +135,7 @@ pub(super) fn viewport_overflow_source_for(dom: &Dom, root: NodeId) -> Option<No
 }
 
 /// CSS Overflow 3 #overflow-propagation, including the HTML body fallback.
-pub(super) fn viewport_overflow_disabled(dom: &Dom) -> [bool; 2] {
+pub(crate) fn viewport_overflow_disabled(dom: &Dom) -> [bool; 2] {
     viewport_overflow_source(dom).map_or([false; 2], |node| {
         overflow_axes(dom, node).map(|v| matches!(v, Overflow::Hidden | Overflow::Clip))
     })

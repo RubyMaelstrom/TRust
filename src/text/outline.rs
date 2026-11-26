@@ -1,7 +1,7 @@
 //! Glyph geometry for CSS Backgrounds 4 #background-clip. Use the same font
 //! face, glyph IDs, size and normalized variation location as normal painting.
 
-use super::{ShapedText, TextStyle};
+use super::{ShapedGlyph, ShapedRun, ShapedText, TextStyle};
 use crate::core::CssPoint;
 use crate::render::{DecorationStyle, PathElement};
 use skrifa::{
@@ -73,6 +73,7 @@ pub(crate) fn append_glyph_path(
         let Ok(font) =
             FontRef::from_index(run.font.data().data.as_ref(), run.font.collection_index())
         else {
+            append_missing_glyph_boxes(path, run, origin);
             continue;
         };
         let outlines = font.outline_glyphs();
@@ -82,7 +83,14 @@ pub(crate) fn append_glyph_path(
             .copied()
             .map(NormalizedCoord::from_bits)
             .collect();
+        let mut blank_missing_outline = None;
         for glyph in &run.glyphs {
+            if glyph.is_missing_character()
+                && *blank_missing_outline.get_or_insert_with(|| missing_glyph_has_no_ink(run))
+            {
+                append_missing_glyph_box(path, run, glyph, origin);
+                continue;
+            }
             let Some(outline) = outlines.get(skrifa::GlyphId::new(glyph.id)) else {
                 continue;
             };
@@ -103,6 +111,80 @@ pub(crate) fn append_glyph_path(
             }
         }
     }
+}
+
+fn missing_glyph_has_no_ink(run: &ShapedRun) -> bool {
+    let Ok(font) = FontRef::from_index(run.font.data().data.as_ref(), run.font.collection_index())
+    else {
+        return true;
+    };
+    let glyph = skrifa::GlyphId::new(0);
+    let size = Size::new(run.font_size);
+    let coords: Vec<_> = run
+        .normalized_coords
+        .iter()
+        .map(|&coord| NormalizedCoord::from_bits(coord))
+        .collect();
+    font.color_glyphs().get(glyph).is_none()
+        && font.bitmap_strikes().glyph_for_size(size, glyph).is_none()
+        && !font
+            .glyph_metrics(size, coords.as_slice())
+            .bounds(glyph)
+            .is_some_and(|b| b.x_min < b.x_max && b.y_min < b.y_max)
+}
+
+/// CSS Fonts 4 #font-style-matching: a face can retain .notdef's advance with
+/// an empty outline. Draw a missing-character symbol inside that advance.
+pub(crate) fn append_missing_glyph_boxes(
+    path: &mut Vec<PathElement>,
+    run: &ShapedRun,
+    origin: CssPoint,
+) {
+    let mut missing = run
+        .glyphs
+        .iter()
+        .filter(|glyph| glyph.is_missing_character());
+    let Some(first) = missing.next() else {
+        return;
+    };
+    if missing_glyph_has_no_ink(run) {
+        for glyph in std::iter::once(first).chain(missing) {
+            append_missing_glyph_box(path, run, glyph, origin);
+        }
+    }
+}
+
+fn append_missing_glyph_box(
+    path: &mut Vec<PathElement>,
+    run: &ShapedRun,
+    glyph: &ShapedGlyph,
+    origin: CssPoint,
+) {
+    let mut rectangle = |points: [CssPoint; 4]| {
+        let [first, rest @ ..] = points;
+        path.push(PathElement::MoveTo(first));
+        path.extend(rest.into_iter().map(PathElement::LineTo));
+        path.push(PathElement::Close);
+    };
+    let width = (glyph.advance * 0.8).min(run.font_size);
+    let height = run.font_size * 0.72;
+    let border = (run.font_size * 0.065).min(width * 0.25);
+    let x = origin.x + glyph.x + (glyph.advance - width) * 0.5;
+    let y = origin.y + glyph.y - height;
+    let (r, b) = (x + width, y + height);
+    rectangle([
+        CssPoint::new(x, y),
+        CssPoint::new(r, y),
+        CssPoint::new(r, b),
+        CssPoint::new(x, b),
+    ]);
+    // The inset has the opposite winding for the nonzero-fill path.
+    rectangle([
+        CssPoint::new(x + border, y + border),
+        CssPoint::new(x + border, b - border),
+        CssPoint::new(r - border, b - border),
+        CssPoint::new(r - border, y + border),
+    ]);
 }
 
 pub(crate) fn append_text_path(

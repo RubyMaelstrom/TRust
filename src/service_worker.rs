@@ -511,6 +511,9 @@ struct ClientState {
     // opaque origin (URL #concept-url-origin / Fetch #scheme-fetch).
     // Sandbox/data origins cannot acquire it from a file base URL.
     local_file_access: bool,
+    // The native top-level navigation supplied its actual Fetch client.
+    // Initial/reserved frame and worker contexts have no HTTP cache tier.
+    http_cache_reload: Option<bool>,
     kind: ClientKind,
     window: WindowState,
     presentation: Option<(bool, bool)>,
@@ -946,6 +949,7 @@ impl Client {
                         .unwrap_or_else(|| source.initial_key.clone()),
                     source_state.secure,
                     source_state.local_file_access,
+                    source_state.http_cache_reload,
                 )
             });
             drop(source_state);
@@ -953,12 +957,14 @@ impl Client {
             let previous = if state.discarded {
                 None
             } else {
-                if let Some((url, origin, key, secure, local_file_access)) = document {
+                if let Some((url, origin, key, secure, local_file_access, cache_reload)) = document
+                {
                     state.document_url = Some(url);
                     state.document_origin = Some(origin);
                     state.storage_key = Some(key);
                     state.secure = secure;
                     state.local_file_access = local_file_access;
+                    state.http_cache_reload = cache_reload;
                     state.execution_ready = false;
                 }
                 std::mem::replace(&mut state.controller, controller)
@@ -1252,6 +1258,18 @@ impl Client {
     pub(crate) fn set_secure_context(&self, secure: bool) {
         self.state.lock().unwrap().secure = secure;
     }
+    pub(crate) fn http_cache_reload(&self) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        if state.discarded {
+            return None;
+        }
+        state.http_cache_reload
+    }
+
+    pub(crate) fn set_http_cache_reload(&self, reload: bool) {
+        self.state.lock().unwrap().http_cache_reload = Some(reload);
+    }
+
     pub(crate) fn local_file_access(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.local_file_access && !state.discarded
@@ -1641,6 +1659,7 @@ impl Registry {
                 execution_ready: false,
                 secure,
                 local_file_access: false,
+                http_cache_reload: None,
                 kind: ClientKind::Window,
                 window: WindowState::default(),
                 presentation: None,

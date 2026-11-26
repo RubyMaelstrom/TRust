@@ -1330,6 +1330,304 @@ fn fetch_body_chunks_reach_script_before_the_response_completes() {
 }
 
 #[test]
+fn fetch_body_wake_pulls_all_decoded_bytes_waiting_at_dispatch() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (send_body, start_body) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_head(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        start_body.await.unwrap();
+        for bytes in [b"first", b"secon", b"d-end"] {
+            socket.write_all(&chunk(bytes)).await.unwrap();
+        }
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        fetch('/body').then(async response => {
+            const reader = response.body.getReader();
+            const next = reader.read();
+            log.push('head');
+            log.push(new TextDecoder().decode((await next).value));
+            log.push((await reader.read()).done ? 'end' : 'partial');
+        }).catch(error => log.push(String(error)));
+    "#,
+        "buffered fetch",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('head')");
+    let state = engine
+        .host::<HostState>()
+        .unwrap()
+        .network
+        .as_ref()
+        .unwrap();
+    let stream = state.body_streams.values().next().unwrap();
+    assert!(stream.pull.is_some());
+    let buffer = stream.network_buffer.clone();
+    assert!(buffer.lock().unwrap().waiting);
+    send_body.send(()).unwrap();
+    // Leave the actor stopped until the *decoded* bytes, not just socket
+    // writes, are visible to it. No timing threshold decides this condition.
+    let first = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = tasks.recv().await.unwrap();
+            while buffer.lock().unwrap().bytes.len() != 15 {
+                tokio::task::yield_now().await;
+            }
+            first
+        })
+        .await
+        .unwrap()
+    });
+    assert!(matches!(first, TrustJsHostTask::FetchBodyReady { .. }));
+    dispatch_host_task(&mut engine, first).unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(log(&mut engine), "head|firstsecond-end");
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('end')");
+    assert_eq!(log(&mut engine), "head|firstsecond-end|end");
+    assert_eq!(streams_in_flight(&mut engine), 0);
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
+fn fetch_normal_eof_closes_default_and_byob_readers_without_another_read() {
+    // Fetch #concept-http-network-fetch and Streams #readable-stream-close.
+    // Hold the chunked terminator separately from the only data chunk so the
+    // network's normal end can be made to precede or follow the last read.
+    for byob in [false, true] {
+        for eof_before_read in [false, true] {
+            let runtime = runtime();
+            let (listener, base) = listen(&runtime);
+            let (finish, allow_eof) = tokio::sync::oneshot::channel();
+            let server = runtime.spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_head(&mut socket).await;
+                assert!(request.starts_with("get /body http/1.1"));
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n")
+                    .await
+                    .unwrap();
+                allow_eof.await.unwrap();
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+            });
+            let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+            assert_eq!(
+                string_value(&mut engine, "typeof __http_fetch_observe_end"),
+                "undefined"
+            );
+            eval(
+                &mut engine,
+                if byob {
+                    "globalThis.byob = true"
+                } else {
+                    "globalThis.byob = false"
+                },
+                "reader mode",
+            )
+            .unwrap();
+            eval(
+                &mut engine,
+                r#"
+                globalThis.readBody = size => {
+                    const read = byob ? reader.read(new Uint8Array(size)) : reader.read();
+                    read.then(({value, done}) => log.push(done
+                        ? 'eof:' + (value === undefined ? 'none' : value.byteLength)
+                        : new TextDecoder().decode(value)), error => log.push(error.name));
+                };
+                fetch('/body').then(response => {
+                    globalThis.reader = byob ? response.body.getReader({mode: 'byob'}) : response.body.getReader();
+                    reader.closed.then(() => log.push('closed'), error => log.push(error.name));
+                    log.push('head');
+                });
+                "#,
+                "ordinary fetch completion",
+            )
+            .unwrap();
+            run_until(&runtime, &mut engine, &mut tasks, "log.length >= 1");
+            assert_eq!(log(&mut engine), "head");
+
+            if eof_before_read {
+                finish.send(()).unwrap();
+                loop {
+                    let task = runtime.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(5), tasks.recv())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    });
+                    let ended = matches!(&task, TrustJsHostTask::FetchBodyEnd { ok: true, .. });
+                    dispatch_host_task(&mut engine, task).unwrap();
+                    run_microtask_checkpoint(&mut engine);
+                    if ended {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    log(&mut engine),
+                    "head",
+                    "unread bytes prevent stream closure"
+                );
+                engine.collect_garbage_at_idle();
+                if byob {
+                    eval(&mut engine, "readBody(2)", "read only a BYOB prefix").unwrap();
+                    run_until(&runtime, &mut engine, &mut tasks, "log.length >= 2");
+                    assert_eq!(
+                        log(&mut engine),
+                        "head|ab",
+                        "the unread byte keeps the body open"
+                    );
+                    assert_eq!(streams_in_flight(&mut engine), 1);
+                    engine.collect_garbage_at_idle();
+                }
+                eval(&mut engine, "readBody(8)", "drain the completed body").unwrap();
+            } else {
+                eval(&mut engine, "readBody(8)", "read before clean network EOF").unwrap();
+                run_until(&runtime, &mut engine, &mut tasks, "log.length >= 2");
+                assert_eq!(
+                    log(&mut engine),
+                    "head|abc",
+                    "the terminator is still withheld"
+                );
+                engine.collect_garbage_at_idle();
+                assert_eq!(streams_in_flight(&mut engine), 1);
+                finish.send(()).unwrap();
+            }
+
+            run_until(&runtime, &mut engine, &mut tasks, "log.includes('closed')");
+            let expected = if byob && eof_before_read {
+                "head|ab|c|closed"
+            } else {
+                "head|abc|closed"
+            };
+            assert_eq!(log(&mut engine), expected);
+            assert_eq!(streams_in_flight(&mut engine), 0);
+            eval(&mut engine, "readBody(8)", "read the already closed stream").unwrap();
+            run_microtask_checkpoint(&mut engine);
+            let empty_value = if byob { "0" } else { "none" };
+            assert_eq!(log(&mut engine), format!("{expected}|eof:{empty_value}"));
+            runtime.block_on(server).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fetch_normal_eof_finishes_partially_filled_byob_minimum_read() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server = serve_each(&runtime, listener, 1, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec()
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        fetch('/body').then(async response => {
+            const reader = response.body.getReader({mode:'byob'});
+            const {value,done} = await reader.read(new Uint8Array(8), {min:4});
+            log.push('read:' + done + ':' + new TextDecoder().decode(value));
+            await reader.closed;
+            log.push('closed');
+        }).catch(error => log.push(error.name));
+        "#,
+        "partial BYOB minimum at normal EOF",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length >= 2");
+    assert_eq!(log(&mut engine), "read:true:abc|closed");
+    assert_eq!(streams_in_flight(&mut engine), 0);
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
+fn fetch_normal_eof_errors_an_unaligned_byob_minimum_without_a_host_task_failure() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server = serve_each(&runtime, listener, 1, |_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec()
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        fetch('/body').then(async response => {
+            const reader = response.body.getReader({mode:'byob'});
+            const closed = reader.closed.then(() => 'closed', error => error.name);
+            const read = await reader.read(new Uint16Array(2), {min:2}).then(() => 'read', error => error.name);
+            log.push('read:' + read, 'closed:' + await closed);
+        }).catch(error => log.push('failure:' + error.name));
+        "#,
+        "unaligned BYOB minimum at normal EOF",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length != 0");
+    assert_eq!(log(&mut engine), "read:TypeError|closed:TypeError");
+    assert_eq!(streams_in_flight(&mut engine), 0);
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
+fn dropping_a_queued_fetch_head_cancels_a_backpressured_producer() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server = runtime.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_head(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let piece = chunk(&vec![0x5a; 64 * 1024]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while socket.write_all(&piece).await.is_ok() {}
+        })
+        .await
+        .unwrap();
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        "globalThis.waiting = fetch('/body');",
+        "fetch head discard",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    let head = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), tasks.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let TrustJsHostTask::FetchHead { flow, .. } = &head else {
+        panic!("the fetch head arrives before its body");
+    };
+    let body_flow = flow.0.clone();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !body_flow.suspended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    drop(head);
+    assert!(body_flow.is_cancelled());
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
 fn response_text_and_clone_read_a_streamed_body_to_its_end() {
     // #concept-body-consume-body and #concept-body-clone over a body whose
     // bytes arrive in delayed pieces, decoded from gzip as they arrive.
@@ -1476,7 +1774,7 @@ fn an_unread_body_suspends_its_transfer_within_the_buffer_limit() {
         .host_mut::<HostState>()
         .and_then(|state| state.network.as_ref())
         .and_then(|network| network.body_streams.values().next())
-        .map(|stream| (stream.buffer.len(), stream.flow.suspended()))
+        .map(|stream| (stream.buffered_len(), stream.flow.suspended()))
         .unwrap();
     assert!(suspended, "the transfer waits for the body to be read");
     assert!(

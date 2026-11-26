@@ -51,10 +51,19 @@ pub(crate) fn document_timing_data(
     data
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum HttpCacheState {
+    #[default]
+    None,
+    Local,
+    Validated,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FetchTiming {
     pub navigation_type: NavigationType,
     pub connection_reused: bool,
+    pub(crate) http_cache_state: HttpCacheState,
     pub start_time: f64,
     pub redirect_start: f64,
     pub redirect_end: f64,
@@ -202,6 +211,16 @@ impl FetchTiming {
             })
         };
         let body_size = |value| if self.resource_body_exposed { value } else { 0 };
+        // Resource Timing #dom-performanceresourcetiming-transfersize.
+        let transfer_size = if self.resource_timing_allowed && self.resource_body_exposed {
+            match self.http_cache_state {
+                HttpCacheState::Local => 0,
+                HttpCacheState::Validated => 300,
+                HttpCacheState::None => self.encoded_body_size.saturating_add(300),
+            }
+        } else {
+            0
+        };
         serde_json::json!({
             "name": name,
             "initiatorType": initiator,
@@ -224,12 +243,12 @@ impl FetchTiming {
             "decodedBodySize": body_size(self.decoded_body_size),
             // Resource Timing #sec-timing-allow-origin permits retaining the
             // cross-origin size restriction even when TAO grants timestamps.
-            "transferSize": if self.resource_timing_allowed && self.resource_body_exposed { self.encoded_body_size.saturating_add(300) } else { 0 },
+            "transferSize": transfer_size,
             "responseStatus": self.resource_response_status,
             "nextHopProtocol": if self.resource_timing_allowed { self.next_hop_protocol } else { "" },
             "contentType": if self.resource_body_exposed { crate::download::minimized_mime_type(&self.content_type) } else { String::new() },
             "contentEncoding": if self.resource_body_exposed { self.content_encoding.as_str() } else { "" },
-            "deliveryType": "",
+            "deliveryType": if self.resource_timing_allowed && self.http_cache_state != HttpCacheState::None { "cache" } else { "" },
             "renderBlockingStatus": if self.render_blocking { "blocking" } else { "non-blocking" },
         })
     }

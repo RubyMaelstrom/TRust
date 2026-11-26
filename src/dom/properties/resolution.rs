@@ -479,8 +479,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let initial = || self.custom_initial_value(id, None, registration.as_deref());
         let inherited = || {
             self.style_parent(id)
-                .and_then(|parent| self.custom_prop(parent, name))
-                .or_else(initial)
+                .map_or_else(initial, |parent| self.custom_prop(parent, name))
         };
         let current = self.custom_prop(id, name);
         let Some(expected) = expected else {
@@ -538,24 +537,30 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let registration = self.property_registration(id, name);
         let inherits = registration.as_ref().is_none_or(|r| r.inherits);
         let initial = || self.custom_initial_value(id, pseudo, registration.as_deref());
-        let inherited = || {
-            match pseudo {
-                Some(which) => match which.style_parent() {
-                    Some(parent) => match self.registered_custom_value(id, Some(parent), name) {
-                        VarResult::Resolved(value) => Some(value),
-                        _ => None,
-                    },
-                    None => self.custom_prop(id, name),
+        // Inherit the parent's computed token stream, including a
+        // guaranteed-invalid value. Only a missing parent uses our initial.
+        let inherited = || match pseudo {
+            Some(which) => match which.style_parent() {
+                Some(parent) => match self.registered_custom_value(id, Some(parent), name) {
+                    VarResult::Resolved(value) => Some(value),
+                    _ => None,
                 },
-                None => self
-                    .style_parent(id)
-                    .and_then(|parent| self.custom_prop(parent, name)),
-            }
-            .or_else(initial)
+                None => self.custom_prop(id, name),
+            },
+            None => self
+                .style_parent(id)
+                .map_or_else(initial, |parent| self.custom_prop(parent, name)),
         };
         let defaulted = || if inherits { inherited() } else { initial() };
+        // CSS Properties and Values #calculation-of-computed-values: a
+        // universal registration has the substitution behavior of an
+        // unregistered property, even when the rule declares an initial value.
+        let typed = registration
+            .as_deref()
+            .filter(|r| !matches!(r.syntax, Syntax::Universal));
+        let invalid = || if typed.is_some() { defaulted() } else { None };
         if guard.cyclic() {
-            return defaulted().map_or(VarResult::Undefined, VarResult::Resolved);
+            return invalid().map_or(VarResult::Undefined, VarResult::Resolved);
         }
         let raw = match pseudo {
             Some(which) => self
@@ -574,15 +579,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             Some(_) => defaulted(),
             None => {
                 if let Some(raw) = raw {
-                    // CSS Variables #cycles includes references in unused fallbacks.
-                    // Visit those edges before selecting which fallback to substitute.
-                    let refs = variable_references(&raw);
-                    if let Some(refs) = &refs {
-                        for referenced in refs {
-                            let _ = self.registered_custom_value(id, pseudo, referenced);
-                        }
-                    }
-                    let value = refs.and_then(|_| substitute(self, id, pseudo, &raw));
+                    // CSS Variables #using-variables and CSS Values 5
+                    // #substitution guard only the contexts actually entered.
+                    // A usable first argument leaves its fallback unevaluated.
+                    let value = substitute(self, id, pseudo, &raw);
                     let value = value.map(|value| {
                         // CSS Values 5 #substitution: a substituted CSS-wide
                         // keyword acts exactly like an authored one.
@@ -592,7 +592,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                             Some(_) => return defaulted(),
                             None => {}
                         }
-                        if let Some(r) = &registration {
+                        if let Some(r) = typed {
                             let maps = self.cascaded_maps(id);
                             let base = maps.custom_bases.get(&(pseudo, name.to_owned()));
                             r.syntax
@@ -615,9 +615,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                         }
                     });
                     if guard.cyclic() {
-                        defaulted()
+                        invalid()
                     } else {
-                        value.unwrap_or_else(defaulted)
+                        value.unwrap_or_else(invalid)
                     }
                 } else {
                     defaulted()
@@ -657,51 +657,6 @@ impl Dom {
         let new = self.adopted_styles[&scope].clone();
         self.touch_adopted_styles(scope, old.as_deref(), &new);
     }
-}
-
-/// Every var() edge, including nested and unused fallback arguments.
-fn variable_references(text: &str) -> Option<Vec<String>> {
-    fn scan<'i>(p: &mut Parser<'i>, depth: usize, refs: &mut Vec<String>) -> ParseResult<()> {
-        if depth > MAX_DEPTH || refs.len() > MAX_COMPONENTS {
-            return Err(cssparser::ParseError::custom(()));
-        }
-        while !p.is_exhausted() {
-            let token = p.next()?.clone();
-            if token.is_parse_error() {
-                return Err(cssparser::ParseError::custom(()));
-            }
-            if let Token::Function(name) = &token
-                && name.eq_ignore_ascii_case("var")
-            {
-                p.parse_nested_block(|p| {
-                    let name = p.expect_ident_cloned()?.to_string();
-                    if !name.starts_with("--") || name == "--" {
-                        return Err(cssparser::ParseError::custom(()));
-                    }
-                    refs.push(name);
-                    if !p.is_exhausted() {
-                        p.expect_comma()?;
-                        scan(p, depth + 1, refs)?;
-                    }
-                    Ok(())
-                })?;
-            } else if matches!(
-                token,
-                Token::Function(_)
-                    | Token::ParenthesisBlock
-                    | Token::SquareBracketBlock
-                    | Token::CurlyBracketBlock
-            ) {
-                p.parse_nested_block(|p| scan(p, depth + 1, refs))?;
-            }
-        }
-        Ok(())
-    }
-    let mut refs = Vec::new();
-    scan(&mut Parser::new(text), 0, &mut refs).ok()?;
-    refs.sort();
-    refs.dedup();
-    Some(refs)
 }
 
 pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
@@ -745,15 +700,17 @@ pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
                     } else {
                         p.expect_comma()?;
                         let start = p.position();
-                        p.expect_no_error_token()?;
-                        Some(p.slice_from(start).trim().to_owned())
+                        // Check the tokens without evaluating references in
+                        // the fallback. Keep the normal component-depth limit.
+                        scan_value_tokens::<false>(p, depth + 1)?;
+                        Some(p.slice_from(start).trim())
                     };
                     match dom.registered_custom_value(id, pseudo, &name) {
                         VarResult::Resolved(v) => Ok(v),
                         VarResult::Undefined => {
                             let fallback =
                                 fallback.ok_or_else(|| cssparser::ParseError::custom(()))?;
-                            scan(&mut Parser::new(&fallback), dom, id, pseudo, depth + 1)
+                            scan(&mut Parser::new(fallback), dom, id, pseudo, depth + 1)
                                 .map_err(|_| cssparser::ParseError::custom(()))
                         }
                         VarResult::Cycle => Err(cssparser::ParseError::custom(())),

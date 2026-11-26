@@ -1430,13 +1430,17 @@ fn paint_glyphs(
                     .map_or(default, |[r, g, b]| PaintColor::Rgba(r, g, b, 255)),
             ));
         }
+        let mut has_missing_character = false;
         let glyphs: Vec<vello_cpu::Glyph> = run
             .glyphs
             .iter()
-            .map(|glyph| vello_cpu::Glyph {
-                id: glyph.id,
-                x: origin.x + glyph.x,
-                y: origin.y + glyph.y,
+            .map(|glyph| {
+                has_missing_character |= glyph.is_missing_character();
+                vello_cpu::Glyph {
+                    id: glyph.id,
+                    x: origin.x + glyph.x,
+                    y: origin.y + glyph.y,
+                }
             })
             .collect();
         let skew = run.synthetic_oblique_skew();
@@ -1463,7 +1467,19 @@ fn paint_glyphs(
             }
             let _ = stroke.stroke_glyphs(glyphs.into_iter());
         }
+        if has_missing_character && let Some(path) = missing_glyph_path(run, origin) {
+            context.fill_path(&path);
+        }
     }
+}
+
+pub(super) fn missing_glyph_path(
+    run: &crate::text::ShapedRun,
+    origin: crate::core::CssPoint,
+) -> Option<BezPath> {
+    let mut elements = Vec::new();
+    crate::text::append_missing_glyph_boxes(&mut elements, run, origin);
+    (!elements.is_empty()).then(|| shape_path(&PaintShape::Path(elements)))
 }
 
 /// Synthetic bold (CSS Fonts 4 #font-synthesis-weight) as a fill plus an

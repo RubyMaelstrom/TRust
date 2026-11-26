@@ -118,6 +118,7 @@ impl DesktopWindow {
     }
 
     pub(super) fn clear_text_selection(&mut self) {
+        self.tab.browser.clear_static_page_selection();
         let selection = &mut self.tab.text_selection;
         selection.anchor = None;
         selection.focus = None;
@@ -128,6 +129,7 @@ impl DesktopWindow {
     }
 
     fn set_local_selection(&mut self, anchor: TextPoint, focus: TextPoint) {
+        self.tab.browser.clear_static_page_selection();
         let selection = &mut self.tab.text_selection;
         selection.anchor = Some(anchor);
         selection.focus = Some(focus);
@@ -156,7 +158,7 @@ impl DesktopWindow {
         }
         self.tab.text_selection.report_generation = report_generation;
         let Some(report) = report else {
-            // The live page went away, and its Document's selection.
+            // The Document selection report has been cleared.
             if matches!(
                 self.tab.text_selection.paint,
                 Some(PageSelection::Document(_))
@@ -209,6 +211,7 @@ impl DesktopWindow {
         }
         let Some(point) = point else {
             // §2: a user action collapses a selection rather than emptying it.
+            self.tab.browser.clear_static_page_selection();
             if self.tab.text_selection.selects() {
                 self.tab.text_selection.paint = None;
                 self.request_redraw();
@@ -255,6 +258,7 @@ impl DesktopWindow {
         });
         if form {
             self.selection_page()?;
+            self.tab.browser.clear_static_page_selection();
             self.tab.text_selection.gesture = None;
             if self.tab.text_selection.selects() {
                 self.tab.text_selection.paint = None;

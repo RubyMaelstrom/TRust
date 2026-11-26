@@ -1395,6 +1395,85 @@ mod tests {
     }
 
     #[test]
+    fn live_form_activation_keeps_authored_text_selectable() {
+        let mut dom = crate::dom::Dom::parse_document(
+            r#"<style>
+              #host,button {font:16px/20px monospace}
+              #host::selection {background:#f3848d;color:#302761}
+              #host::before {content:"generated"}
+              #blocked {user-select:none}
+              button {user-select:text}
+            </style>
+            <div id=host contenteditable>direct<span id=nested>nested</span><span id=blocked>blocked</span></div>
+            <button id=button>act</button><input value="native input"><textarea>native area</textarea>"#,
+        );
+        let host = dom.get_by_id("host").unwrap();
+        let direct = text_of(&dom, "host", 0);
+        let nested = text_of(&dom, "nested", 0);
+        let blocked = text_of(&dom, "blocked", 0);
+        let button = text_of(&dom, "button", 0);
+        dom.set_render_clickables(Default::default(), true);
+        let rendered = crate::http::render_arena(
+            &dom,
+            &url::Url::parse("https://example.test/").unwrap(),
+            crate::layout2::Viewport::new(640.0, 400.0),
+            1.0,
+            None,
+            &Default::default(),
+        );
+        assert!(rendered.controls.contains_key(&host));
+        let page = &rendered.layout.paint;
+        let glyph_run = |value: &str| {
+            page.primitives
+                .iter()
+                .find_map(|command| match command {
+                    DisplayCommand::GlyphRun {
+                        shaped,
+                        selection,
+                        link,
+                        ..
+                    } if shaped.text == value => Some((selection, link)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing glyph run for {value:?}"))
+        };
+        for (text, node) in [("direct", direct), ("nested", nested), ("act", button)] {
+            let (run, link) = glyph_run(text);
+            assert_eq!(
+                run.spans().first().map(|span| span.node),
+                Some(node),
+                "{text:?}"
+            );
+            if node == direct {
+                assert!(matches!(link, Some(crate::doc::Link::Form { .. })));
+            }
+        }
+        for label in ["generated", "blocked", "native input", "native area"] {
+            assert!(!glyph_run(label).0.selectable(), "{label:?}");
+        }
+        assert!(glyph_run("blocked").0.unselectable);
+
+        let background = PaintColor::Rgba(243, 132, 141, 255);
+        let foreground = PaintColor::Rgba(48, 39, 97, 255);
+        for (node, expected) in [(direct, "rec"), (nested, "ste"), (blocked, "")] {
+            let selection = PageSelection::Document(Arc::new(SelectionSegments {
+                text: HashMap::from([(node, vec![(2, 5)])]),
+                ..Default::default()
+            }));
+            let scene = compose(page, Some(&selection));
+            let tinted = runs(&scene)
+                .into_iter()
+                .filter(|(_, _, color)| *color == foreground)
+                .map(|(_, text, _)| text)
+                .collect::<String>();
+            assert_eq!(tinted, expected);
+            let backgrounds = fills(&scene, background);
+            assert_eq!(backgrounds.len(), usize::from(!expected.is_empty()));
+            assert!(backgrounds.iter().all(|(_, rect)| rect.width > 0.0));
+        }
+    }
+
+    #[test]
     fn a_highlight_spans_the_space_between_inline_elements() {
         // #highlight-bounds: the collapsed space laid out as a gap between
         // two selected runs is highlighted with them, without a seam.

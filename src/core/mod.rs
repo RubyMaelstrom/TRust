@@ -245,7 +245,7 @@ pub enum UserAction {
         request: u64,
         error: Option<String>,
     },
-    /// The frontend's answer to a page clipboard write from `take_clipboard_write`.
+    /// The frontend's answer to a page clipboard write.
     ClipboardResult {
         request: u64,
         ok: bool,
@@ -287,6 +287,16 @@ pub enum UserAction {
     /// #copy-action): its `copy` listeners decide what reaches the
     /// clipboard, delivered like a page clipboard write.
     Copy,
+    /// Supply a text-selection projection for controls without a DOM text-selection API.
+    CopyWithEditor {
+        editor: crate::js::EditableState,
+    },
+    /// The user's native paste action, with the text representation supplied
+    /// by the frontend after its key default (Clipboard API #paste-action).
+    Paste {
+        text: Option<String>,
+        editor: Option<crate::js::EditableState>,
+    },
     /// A close request (HTML #close-requests: the Escape key). With a live
     /// page the page runs the close request steps first; when nothing there
     /// consumes it, the controller stops loading ("alternative processing").
@@ -331,6 +341,7 @@ pub enum UserAction {
         metadata: crate::js::PointerMetadata,
     },
     PageTouch(crate::touch::TouchInput),
+    PageWheel(crate::js::WheelInput),
     PagePointerButton {
         actor: Option<usize>,
         position: CssPoint,
@@ -392,6 +403,10 @@ pub enum UserAction {
         input: KeyInput,
         text: Option<String>,
     },
+    /// Dispatch the shortcut before the frontend reads a native clipboard.
+    PagePasteKey(KeyInput),
+    /// Dispatch the shortcut before the frontend requests Copy.
+    PageCopyKey(KeyInput),
     /// Submit through the live actor first, falling back to HTML's native
     /// application/x-www-form-urlencoded submission when not canceled.
     SubmitForm {
@@ -550,9 +565,11 @@ pub struct BrowserPage {
     /// Latest canonical actor render. Native frontends consume this typed
     /// CSS-pixel product directly; it is the presentation authority.
     rendered: Option<http::RenderedPage>,
-    /// Revision of the latest complete typed actor render. Pure interaction
-    /// transforms can advance `revision` without replacing this pixel product.
+    /// Revision of the typed presentation or its static reflow inputs.
+    /// Pure interaction changes can advance `revision` independently.
     rendered_revision: u64,
+    /// Static source or base changed without a corresponding typed layout.
+    static_render_invalidated: bool,
     revision: u64,
 }
 
@@ -574,6 +591,15 @@ impl BrowserPage {
 
     pub fn rendered_revision(&self) -> u64 {
         self.rendered_revision
+    }
+
+    pub fn static_render_invalidated(&self) -> bool {
+        self.static_render_invalidated
+    }
+
+    fn adopt_rendered_page(&mut self, rendered: http::RenderedPage) {
+        self.rendered = Some(rendered);
+        self.static_render_invalidated = false;
     }
 
     pub fn target(&self) -> &Link {
@@ -876,6 +902,7 @@ pub struct BrowserController {
     /// Preserve native input FIFO while the actor's bounded channel is full.
     pending_user_input: VecDeque<(crate::js::PageCmd, bool)>,
     user_input_retry: Option<JoinHandle<()>>,
+    wheel_defaults_in_flight: usize,
     /// Preserve ordering on the actor's bounded command lane, including
     /// viewport-before-fullscreen and successive visibility transitions.
     pending_live_commands: VecDeque<crate::js::PageCmd>,
@@ -899,7 +926,7 @@ pub struct BrowserController {
     /// Clipboard API writes for the embedding frontend's system clipboard. A frontend that
     /// has one opts in with `set_clipboard_available`; otherwise requests are refused here.
     clipboard_available: bool,
-    pending_clipboard_writes: VecDeque<(u64, String)>,
+    pending_clipboard_writes: VecDeque<(u64, crate::js::ClipboardContents)>,
     /// The live page's selections as it last reported them (Selection API
     /// §2), and a generation that changes with each report.
     page_selection: Option<crate::js::SelectionReport>,
@@ -966,6 +993,7 @@ fn event_variant_name(event: &crate::js::PageEvt) -> &'static str {
         crate::js::PageEvt::HistoryUpdate { .. } => "HistoryUpdate",
         crate::js::PageEvt::ScrollToFragment(_) => "ScrollToFragment",
         crate::js::PageEvt::ViewportScrolled { .. } => "ViewportScrolled",
+        crate::js::PageEvt::WheelDefaultSettled => "WheelDefaultSettled",
         crate::js::PageEvt::PointerLock { .. } => "PointerLock",
         crate::js::PageEvt::Trouble(_) => "Trouble",
         crate::js::PageEvt::Settled => "Settled",
@@ -1039,6 +1067,7 @@ impl BrowserController {
             pending_form_values: Default::default(),
             pending_user_input: VecDeque::new(),
             user_input_retry: None,
+            wheel_defaults_in_flight: 0,
             pending_live_commands: VecDeque::new(),
             live_command_retry: None,
             live_page_epoch: 0,
@@ -1818,6 +1847,16 @@ impl BrowserController {
         self.live_page.is_some()
     }
 
+    /// The resident actor published a possible nonpassive wheel listener
+    /// before making it observable to page code.
+    pub fn wheel_needs_actor_default(&self) -> bool {
+        self.wheel_defaults_in_flight != 0
+            || self
+                .live_page
+                .as_ref()
+                .is_some_and(crate::js::PageHandle::wheel_needs_actor_default)
+    }
+
     /// Whether the current presentation is final, so a caller can stop waiting
     /// for renders without guessing from silence.
     ///
@@ -2209,17 +2248,50 @@ impl BrowserController {
         self.clipboard_available = available;
     }
 
-    /// The next page clipboard write for a frontend that declared a system clipboard. Answer
-    /// it with `UserAction::ClipboardResult`.
+    /// The next page clipboard write for a plain-text frontend. Answer with
+    /// `UserAction::ClipboardResult`. Requests without plain text are rejected here.
     pub fn take_clipboard_write(&mut self) -> Option<(u64, String)> {
+        while let Some((request, contents)) = self.take_clipboard_write_formats() {
+            if let Some(text) = contents.text {
+                return Some((request, text));
+            }
+            self.send_user(crate::js::PageCmd::ClipboardResult { request, ok: false });
+        }
+        None
+    }
+
+    /// The next page clipboard offer, including HTML and requests to clear
+    /// the clipboard. Answer with `UserAction::ClipboardResult`.
+    pub fn take_clipboard_write_formats(&mut self) -> Option<(u64, crate::js::ClipboardContents)> {
         self.pending_clipboard_writes.pop_front()
     }
 
-    /// The live page's selection as last reported, with the generation of
-    /// that report (it changes whenever the report does, including when the
-    /// live page goes away).
+    fn receive_clipboard_write(
+        &mut self,
+        request: u64,
+        contents: crate::js::ClipboardContents,
+    ) -> bool {
+        if self.clipboard_available {
+            self.pending_clipboard_writes.push_back((request, contents));
+            true
+        } else {
+            self.send_user(crate::js::PageCmd::ClipboardResult { request, ok: false });
+            false
+        }
+    }
+
+    /// The Document selection reported for the current presentation, with
+    /// the generation of that report.
     pub fn page_selection(&self) -> (u64, Option<&crate::js::SelectionReport>) {
         (self.page_selection_generation, self.page_selection.as_ref())
+    }
+
+    /// Clear a retained selection report when the static frontend changes
+    /// the selection it owns.
+    pub fn clear_static_page_selection(&mut self) {
+        if self.live_page.is_none() && self.page_selection.take().is_some() {
+            self.page_selection_generation = self.page_selection_generation.wrapping_add(1);
+        }
     }
 
     /// The live page's next answer to a context menu request: whether the
@@ -2353,6 +2425,14 @@ impl BrowserController {
                 self.send_user(crate::js::PageCmd::Copy);
                 false
             }
+            UserAction::CopyWithEditor { editor } => {
+                self.send_user(crate::js::PageCmd::CopyWithEditor { editor });
+                false
+            }
+            UserAction::Paste { text, editor } => {
+                self.send_user(crate::js::PageCmd::Paste { text, editor });
+                false
+            }
             UserAction::CloseRequest(modifiers) => {
                 if self.live_page.is_some() && self.pending.is_none() && self.prompt.is_none() {
                     self.close_requests_in_flight = self.close_requests_in_flight.saturating_add(1);
@@ -2442,6 +2522,13 @@ impl BrowserController {
             }
             UserAction::PageTouch(input) => {
                 self.send_user(crate::js::PageCmd::Touch(input));
+                false
+            }
+            UserAction::PageWheel(input) => {
+                let actor_default = !input.frontend_default;
+                if self.send_user(crate::js::PageCmd::Wheel(input)) && actor_default {
+                    self.wheel_defaults_in_flight += 1;
+                }
                 false
             }
             UserAction::PagePointerButton {
@@ -2572,6 +2659,14 @@ impl BrowserController {
                 // The actor acknowledges canonical value/selection with the
                 // key result, independently of full-page rendering.
                 self.send_user(crate::js::PageCmd::EditKey { node, input, text });
+                false
+            }
+            UserAction::PagePasteKey(input) => {
+                self.send_user(crate::js::PageCmd::PasteKey(input));
+                false
+            }
+            UserAction::PageCopyKey(input) => {
+                self.send_user(crate::js::PageCmd::CopyKey(input));
                 false
             }
             UserAction::StepNumber {
@@ -3913,6 +4008,7 @@ impl BrowserController {
                     document,
                     rendered: initial_rendered.clone(),
                     rendered_revision: u64::from(initial_rendered.is_some()),
+                    static_render_invalidated: false,
                     revision: 1,
                 };
                 self.live_regions.clear();
@@ -4323,6 +4419,7 @@ impl BrowserController {
             retry.abort();
         }
         self.pending_user_input.clear();
+        self.wheel_defaults_in_flight = 0;
         self.live_page_epoch = self.live_page_epoch.wrapping_add(1);
         if let Some(retry) = self.live_command_retry.take() {
             retry.abort();
@@ -4537,7 +4634,7 @@ impl BrowserController {
                 if let Some(page) = &mut self.current {
                     page.update_referrer_policy(outcome.referrer_policy);
                     if let Some(rendered) = rendered {
-                        page.rendered = Some(*rendered);
+                        page.adopt_rendered_page(*rendered);
                     }
                     page.revision = page.revision.wrapping_add(1);
                     page.rendered_revision = page.revision;
@@ -4567,15 +4664,23 @@ impl BrowserController {
                         && !html.is_empty()
                     {
                         response.body = html.into_bytes();
+                        page.static_render_invalidated = true;
                     }
                     if let Some(rendered) = rendered {
-                        page.rendered = Some(*rendered);
+                        page.adopt_rendered_page(*rendered);
                     }
                     page.revision = page.revision.wrapping_add(1);
                     page.rendered_revision = page.revision;
                 }
-                // The actor has ended by itself.
+                // The actor has ended by itself, but the same Document's
+                // completed key defaults still belong to the frontend.
+                let key_defaults = std::mem::take(&mut self.page_key_defaults);
+                // Selection API §2: the Document's existing selection
+                // remains associated with its final rendered presentation.
+                let selection = self.page_selection.take();
                 self.end_live_page(PageEnd::Retire);
+                self.page_key_defaults = key_defaults;
+                self.page_selection = selection;
                 self.render_is_final = true;
                 self.status = if outcome.errors.is_empty() {
                     String::from("Page updated · JS")
@@ -4597,7 +4702,7 @@ impl BrowserController {
                 if let Some(page) = &mut self.current {
                     page.update_referrer_policy(outcome.referrer_policy);
                     if let Some(rendered) = rendered {
-                        page.rendered = Some(*rendered);
+                        page.adopt_rendered_page(*rendered);
                         page.revision = page.revision.wrapping_add(1);
                         page.rendered_revision = page.revision;
                     } else {
@@ -4713,14 +4818,15 @@ impl BrowserController {
                 self.page_selection_generation = self.page_selection_generation.wrapping_add(1);
                 true
             }
-            PageEvt::ClipboardWrite { request, text } => {
-                if self.clipboard_available {
-                    self.pending_clipboard_writes.push_back((request, text));
-                    true
-                } else {
-                    self.send_user(crate::js::PageCmd::ClipboardResult { request, ok: false });
-                    false
-                }
+            PageEvt::ClipboardWrite { request, text } => self.receive_clipboard_write(
+                request,
+                crate::js::ClipboardContents {
+                    text: Some(text),
+                    html: None,
+                },
+            ),
+            PageEvt::ClipboardWriteFormats { request, contents } => {
+                self.receive_clipboard_write(request, contents)
             }
             PageEvt::Trouble(errors) => {
                 if let Some(error) = errors.first() {
@@ -4741,6 +4847,10 @@ impl BrowserController {
             }
             PageEvt::UserEdits(edits) => {
                 self.page_user_edits = edits;
+                false
+            }
+            PageEvt::WheelDefaultSettled => {
+                self.wheel_defaults_in_flight = self.wheel_defaults_in_flight.saturating_sub(1);
                 false
             }
             PageEvt::Settled => {
@@ -5118,6 +5228,7 @@ impl BrowserController {
         if address_changed && !live {
             page.revision = page.revision.wrapping_add(1);
             page.rendered_revision = page.revision;
+            page.static_render_invalidated = true;
         }
         page.target = Link::Http(url.clone());
         if let FetchedDocument::Http(response) = &mut page.document {
@@ -5786,6 +5897,7 @@ mod tests {
                     status: String::from("Ready"),
                     rendered: None,
                     rendered_revision: 1,
+                    static_render_invalidated: false,
                     revision: 1,
                 });
                 let dom = crate::dom::Dom::parse_document(
@@ -7074,6 +7186,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         }
     }
@@ -7577,6 +7690,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         });
         browser.generation = 7;
@@ -7837,8 +7951,8 @@ mod tests {
             request: 8,
             text: "copied".into(),
         });
-        assert!(rx.try_recv().is_err());
         assert_eq!(browser.take_clipboard_write(), Some((8, "copied".into())));
+        assert!(rx.try_recv().is_err());
         browser.handle_action(UserAction::ClipboardResult {
             request: 8,
             ok: true,
@@ -7850,6 +7964,56 @@ mod tests {
                 ok: true
             })
         ));
+    }
+
+    #[test]
+    fn page_clipboard_writes_keep_offer_formats_or_use_the_plain_projection() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut browser =
+            BrowserController::new(runtime.handle().clone(), || {}, CssSize::new(640., 480.));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        browser.live_page = Some(crate::js::PageHandle::from_test_sender(tx));
+        browser.set_clipboard_available(true);
+        for (request, text, html) in [
+            (1, None, Some("<p>HTML only</p>")),
+            (2, None, None),
+            (3, Some("plain alternate"), Some("<p>HTML alternate</p>")),
+            (4, Some("retained plain"), Some("<p>retained HTML</p>")),
+        ] {
+            browser.handle_page_event(crate::js::PageEvt::ClipboardWriteFormats {
+                request,
+                contents: crate::js::ClipboardContents {
+                    text: text.map(str::to_owned),
+                    html: html.map(str::to_owned),
+                },
+            });
+        }
+        assert_eq!(
+            browser.take_clipboard_write(),
+            Some((3, "plain alternate".into()))
+        );
+        for request in [1, 2] {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(crate::js::PageCmd::ClipboardResult { request: reply, ok: false })
+                    if request == reply
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            browser.take_clipboard_write_formats(),
+            Some((
+                4,
+                crate::js::ClipboardContents {
+                    text: Some("retained plain".into()),
+                    html: Some("<p>retained HTML</p>".into()),
+                }
+            ))
+        );
+        assert!(browser.take_clipboard_write_formats().is_none());
     }
 
     #[test]
@@ -8137,6 +8301,72 @@ mod tests {
         assert_eq!(browser.take_page_key_default(), Some(true));
         assert_eq!(browser.take_page_key_default(), Some(false));
         assert_eq!(browser.take_page_key_default(), None);
+    }
+
+    #[test]
+    fn terminal_presentation_delivers_completed_key_defaults_until_navigation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut browser =
+            BrowserController::new(runtime.handle().clone(), || {}, CssSize::new(640.0, 480.0));
+        browser.open_internal_gemtext("about:original", b"Original document".to_vec());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        browser.live_page = Some(crate::js::PageHandle::from_test_sender(tx));
+        for prevented in [true, false] {
+            browser.handle_page_event(crate::js::PageEvt::KeyDefault {
+                prevented,
+                state: None,
+            });
+        }
+        browser.handle_page_event(crate::js::PageEvt::Static {
+            html: String::new(),
+            outcome: crate::js::Outcome::default(),
+        });
+        assert!(!browser.page_is_live());
+        assert_eq!(browser.take_page_key_default(), Some(true));
+        browser.open_internal_gemtext("about:next", b"New document".to_vec());
+        assert_eq!(browser.address(), "about:next");
+        assert_eq!(browser.take_page_key_default(), None);
+    }
+
+    #[test]
+    fn terminal_presentation_retains_selection_until_clear_or_navigation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut browser =
+            BrowserController::new(runtime.handle().clone(), || {}, CssSize::new(640.0, 480.0));
+        browser.open_internal_gemtext("about:selected", b"Selected document".to_vec());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let report = crate::js::SelectionReport {
+            segments: Arc::new(crate::render::SelectionSegments {
+                text: std::collections::HashMap::from([(3, vec![(0, 3)])]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for clear_on_same_document in [true, false] {
+            browser.live_page = Some(crate::js::PageHandle::from_test_sender(tx.clone()));
+            browser.handle_page_event(crate::js::PageEvt::Selection(report.clone()));
+            let generation = browser.page_selection().0;
+            browser.clear_static_page_selection();
+            assert_eq!(browser.page_selection(), (generation, Some(&report)));
+            browser.handle_page_event(crate::js::PageEvt::Static {
+                html: String::new(),
+                outcome: crate::js::Outcome::default(),
+            });
+            assert!(!browser.page_is_live());
+            assert_eq!(browser.page_selection(), (generation, Some(&report)));
+            if clear_on_same_document {
+                browser.clear_static_page_selection();
+            } else {
+                browser.open_internal_gemtext("about:next", b"New document".to_vec());
+            }
+            assert_eq!(browser.page_selection(), (generation + 1, None));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8640,6 +8870,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         });
 
@@ -8647,6 +8878,7 @@ mod tests {
             html: String::from("<html><body><p>settled DOM</p></body></html>"),
             outcome: Default::default(),
         }));
+        assert!(browser.current_page().unwrap().static_render_invalidated());
         let FetchedDocument::Http(response) = &browser.current.as_ref().unwrap().document else {
             panic!("expected HTTP document");
         };
@@ -8728,7 +8960,9 @@ mod tests {
             };
             assert!(browser.handle_page_event(event));
 
-            let page = browser.current_page().unwrap().rendered_page().unwrap();
+            let page = browser.current_page().unwrap();
+            assert!(!page.static_render_invalidated(), "kind {kind}");
+            let page = page.rendered_page().unwrap();
             assert!(std::ptr::eq(
                 expected_layout.as_ptr(),
                 Arc::as_ptr(&page.layout)
@@ -8750,6 +8984,26 @@ mod tests {
                 Some(crate::referrer_policy::ReferrerPolicy::Origin)
             );
         }
+
+        // A genuine static source-input change invalidates the old render.
+        // An authoritative render subsequently delivered for that input
+        // satisfies the request even if it reuses the same layout data.
+        let transferred = browser
+            .current_page()
+            .unwrap()
+            .rendered_page()
+            .unwrap()
+            .clone();
+        assert!(browser.apply_same_document_history_update("https://example.com/changed", true));
+        assert!(browser.current_page().unwrap().static_render_invalidated());
+        assert!(browser.handle_page_event(crate::js::PageEvt::Static {
+            html: "settled at the new address".into(),
+            outcome: crate::js::Outcome {
+                rendered: Some(Box::new(transferred)),
+                ..Default::default()
+            },
+        }));
+        assert!(!browser.current_page().unwrap().static_render_invalidated());
 
         // An event without a new rendering retains the current presentation.
         let previous = Arc::downgrade(
@@ -8796,6 +9050,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         });
         assert!(!browser.page_render_is_final());
@@ -8968,6 +9223,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 7,
+            static_render_invalidated: false,
             revision: 7,
         });
 
@@ -9090,6 +9346,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -9235,6 +9492,7 @@ mod tests {
             status: "Ready".into(),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         });
         browser.activate(Link::Http(target.clone()));
@@ -9309,6 +9567,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 1,
+            static_render_invalidated: false,
             revision: 1,
         });
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -9360,6 +9619,7 @@ mod tests {
             status: "Ready".into(),
             rendered: None,
             rendered_revision: 0,
+            static_render_invalidated: false,
             revision: 1,
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -9427,6 +9687,7 @@ mod tests {
             status: "Ready".into(),
             rendered: None,
             rendered_revision: 0,
+            static_render_invalidated: false,
             revision: 1,
         });
         for n in 1..=3 {
@@ -9467,6 +9728,7 @@ mod tests {
             status: String::from("Ready"),
             rendered: None,
             rendered_revision: 0,
+            static_render_invalidated: false,
             revision: 1,
         });
         browser.interaction.scroll.y = 80.0;

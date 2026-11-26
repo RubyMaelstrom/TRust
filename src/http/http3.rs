@@ -637,9 +637,10 @@ async fn receive(
     timing: &mut FetchTiming,
     clock: &io::ResponseClock,
 ) -> Result<ResponseParts, Error> {
-    let (status, headers, cookies) = response_head(&mut recv, timing, clock)
+    let (status, headers, mut cookies) = response_head(&mut recv, timing, clock)
         .await
         .inspect_err(|error| recv.stop_sending(error.code))?;
+    super::response_cache::observe_head(request, status, &headers, &mut cookies);
     receive_body(recv, (status, headers, cookies), request, timing).await
 }
 
@@ -764,7 +765,7 @@ pub(super) async fn exchange_streaming(
         },
     };
     drop(head_future);
-    let head = match head {
+    let mut head = match head {
         Ok(head) => head,
         Err(error) => {
             drop(upload_future);
@@ -773,6 +774,7 @@ pub(super) async fn exchange_streaming(
             return Err(error);
         }
     };
+    super::response_cache::observe_head(request, head.0, &head.1, &mut head.2);
     if !uploaded {
         // An early final response: read it whole while the upload continues,
         // exactly as `exchange` does.

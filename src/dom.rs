@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
+use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -54,6 +55,7 @@ mod style_pool;
 mod style_records;
 mod style_sharing;
 mod style_view;
+pub(crate) use properties::custom_ident as is_css_custom_ident;
 pub(crate) use query_collections::CollectionQuery;
 pub(crate) use style_load::{CriticalSubresources, ImportState};
 pub(crate) use style_records::BoxContext;
@@ -686,6 +688,8 @@ pub struct Dom {
     /// traversables' arenas of its browsing context group, so that no node
     /// identity names nodes of two arenas.
     shared_ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Shared with the frontend while this arena has a resident actor.
+    wheel_cancellation: Option<Arc<crate::js::WheelCancellation>>,
     /// Numeric IDs may briefly be held by binding code before its JS owner registers them.
     /// Keep new allocations until that handoff or the host's end-of-job boundary.
     pending_allocations: FxHashSet<NodeId>,
@@ -718,6 +722,9 @@ pub struct Dom {
     /// obtained them (`svg_external`), for the page actor to fetch.
     svg_resource_requests: RefCell<svg_external::Requests>,
     input_values: FxHashMap<NodeId, input::InputValue>,
+    /// Inputs with a possible explicit form owner. Membership follows element
+    /// data, so it also covers a later type change or adoption into a tree.
+    form_reference_inputs: FxHashSet<NodeId>,
     /// Element state that is not a content attribute: form control
     /// checkedness, option selectedness and textarea raw values, and custom
     /// element definedness and states sets (`input::ElementState`).
@@ -1338,6 +1345,7 @@ impl Dom {
             nodes,
             document: _,
             shared_ids: _,
+            wheel_cancellation: _, // shared browsing-context-group flag
             pending_allocations,
             gc_allocation_leases,
             document_content_types,
@@ -1350,6 +1358,7 @@ impl Dom {
             import_requests,
             svg_resource_requests,
             input_values,
+            form_reference_inputs,
             element_states,
             media_fallbacks,
             control_selections,
@@ -1575,6 +1584,7 @@ impl Dom {
             opaque |= hashed;
         }
         fixed_map!(input_values, (NodeId, input::InputValue));
+        fixed_map!(form_reference_inputs, NodeId);
         fixed_map!(element_states, (NodeId, input::ElementState));
         for state in element_states.values() {
             bytes = bytes.saturating_add(state.retained_bytes());
@@ -2016,6 +2026,7 @@ impl Dom {
             nodes: arena::DenseIdMap::default(),
             document: 0,
             shared_ids,
+            wheel_cancellation: None,
             pending_allocations: FxHashSet::default(),
             gc_allocation_leases: false,
             document_content_types: FxHashMap::default(),
@@ -2028,6 +2039,7 @@ impl Dom {
             import_requests: RefCell::default(),
             svg_resource_requests: RefCell::default(),
             input_values: FxHashMap::default(),
+            form_reference_inputs: FxHashSet::default(),
             element_states: FxHashMap::default(),
             media_fallbacks: RefCell::new(media::MediaFallbacks::default()),
             control_selections: FxHashMap::default(),
@@ -4508,13 +4520,72 @@ impl Dom {
         parser.finish()
     }
 
+    fn has_input_form_reference(data: &NodeData) -> bool {
+        matches!(
+            data,
+            NodeData::Element { name, attrs, .. }
+                if name.ns == ns!(html)
+                    && name.local == local_name!("input")
+                    && attrs.iter().any(|attr| {
+                        str::eq_ignore_ascii_case(&attr.name.local, "form") && !attr.value.is_empty()
+                    })
+        )
+    }
+
+    fn refresh_input_form_reference(&mut self, id: NodeId) {
+        if Self::has_input_form_reference(&self.nodes[id].data) {
+            self.form_reference_inputs.insert(id);
+        } else if !self.form_reference_inputs.is_empty() {
+            self.form_reference_inputs.remove(&id);
+        }
+    }
+
+    pub(crate) fn observe_wheel_cancellation(
+        &mut self,
+        cancellation: Arc<crate::js::WheelCancellation>,
+    ) {
+        if !cancellation.has_inline_handler()
+            && self.nodes.iter().any(|node| {
+                matches!(&node.data,
+                NodeData::Element { attrs, .. } if Self::has_inline_wheel(attrs))
+            })
+        {
+            cancellation.note_inline_handler();
+        }
+        self.wheel_cancellation = Some(cancellation);
+    }
+
+    pub(crate) fn wheel_cancellation(&self) -> Option<Arc<crate::js::WheelCancellation>> {
+        self.wheel_cancellation.clone()
+    }
+
+    fn has_inline_wheel(attrs: &[Attribute]) -> bool {
+        attrs.iter().any(|attribute| {
+            attribute.name.ns.is_empty()
+                && str::eq_ignore_ascii_case(&attribute.name.local, "onwheel")
+        })
+    }
+
+    fn observe_wheel_attributes(&self, attrs: &[Attribute]) {
+        if let Some(cancellation) = &self.wheel_cancellation
+            && !cancellation.has_inline_handler()
+            && Self::has_inline_wheel(attrs)
+        {
+            cancellation.note_inline_handler();
+        }
+    }
+
     fn new_node(&mut self, data: NodeData) -> NodeId {
+        if let NodeData::Element { attrs, .. } = &data {
+            self.observe_wheel_attributes(attrs);
+        }
         if let NodeData::Element { name, .. } = &data
             && name.local == local_name!("dialog")
             && name.ns == ns!(html)
         {
             self.dialog_elements = self.dialog_elements.saturating_add(1);
         }
+        let input_form_reference = Self::has_input_form_reference(&data);
         let node = Node {
             parent: None,
             first_child: None,
@@ -4530,6 +4601,9 @@ impl Dom {
                 .allocate_at(ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed), node),
             None => self.nodes.allocate(node),
         };
+        if input_form_reference {
+            self.form_reference_inputs.insert(id);
+        }
         if self.gc_allocation_leases {
             self.pending_allocations.insert(id);
         }
@@ -5692,6 +5766,11 @@ impl Dom {
         // Renderer-side effects observe attributes by qualified name.
         let qualified = target.qualified_name();
         let name = qualified.as_ref();
+        if name.eq_ignore_ascii_case("onwheel")
+            && let Some(cancellation) = &self.wheel_cancellation
+        {
+            cancellation.note_inline_handler();
+        }
         let old_class = name
             .eq_ignore_ascii_case("class")
             .then(|| self.attr(id, "class").unwrap_or("").to_owned());
@@ -5723,25 +5802,30 @@ impl Dom {
             // and left reads (case-insensitive, first match) on the stale
             // value — a D3-style `setAttribute("viewBox", …)` never took.
             let target = target.folded(qname.ns == ns!(html) && html_document);
-            let identity = if let Some(a) = attrs.iter_mut().find(|a| target.matches(&a.name)) {
-                let identity = different_identity(&a.name);
-                let cssom_reset =
-                    is_inline_style_attribute(&a.name) && self.cssom_inline.remove(&id).is_some();
-                // Idempotent writes are free: no dirty, no redraw.
-                if *a.value == *value && !canvas_reset && !cssom_reset && !input_reset {
-                    return identity;
-                }
-                a.value = StrTendril::from(value);
-                identity
-            } else {
-                let name = target.new_name();
-                let identity = different_identity(&name);
-                attrs.push(Attribute {
-                    name,
-                    value: StrTendril::from(value),
-                });
-                identity
-            };
+            let (identity, form_attribute) =
+                if let Some(a) = attrs.iter_mut().find(|a| target.matches(&a.name)) {
+                    let identity = different_identity(&a.name);
+                    let cssom_reset = is_inline_style_attribute(&a.name)
+                        && self.cssom_inline.remove(&id).is_some();
+                    // Idempotent writes are free: no dirty, no redraw.
+                    if *a.value == *value && !canvas_reset && !cssom_reset && !input_reset {
+                        return identity;
+                    }
+                    a.value = StrTendril::from(value);
+                    (identity, str::eq_ignore_ascii_case(&a.name.local, "form"))
+                } else {
+                    let name = target.new_name();
+                    let identity = different_identity(&name);
+                    let form_attribute = str::eq_ignore_ascii_case(&name.local, "form");
+                    attrs.push(Attribute {
+                        name,
+                        value: StrTendril::from(value),
+                    });
+                    (identity, form_attribute)
+                };
+            if form_attribute {
+                self.refresh_input_form_reference(id);
+            }
             if sheet_el {
                 self.note_cssom_sheet_attribute(id, invalidated_attribute);
                 self.touch_style_at(id);
@@ -5838,6 +5922,9 @@ impl Dom {
             if let Some(removed) = removed {
                 if is_inline_style_attribute(&removed.name) {
                     self.cssom_inline.remove(&id);
+                }
+                if str::eq_ignore_ascii_case(&removed.name.local, "form") {
+                    self.refresh_input_form_reference(id);
                 }
                 if sheet_el {
                     self.note_cssom_sheet_attribute(id, name);
@@ -8786,6 +8873,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     && self.attr(id, "href").is_some() =>
             {
                 "#0000ee"
+            }
+            // HTML Rendering #tables-2: `th { font-weight: bold }`.
+            "font-weight"
+                if tag == "th"
+                    && self.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml") =>
+            {
+                "bold"
             }
             // HTML Rendering #sections-and-headings: heading weight belongs
             // to the UA cascade, so author font-weight still overrides it.
@@ -16543,6 +16637,9 @@ impl<'a> StyleView<'a> {
             // HTML #selector-indeterminate: a checkbox whose indeterminate
             // IDL attribute is true, a radio button whose group has no
             // checked button, and a progress bar without a value.
+            StatePseudo::Indeterminate if self.nodes.namespace_uri(id) != Some(HTML_NAMESPACE) => {
+                false
+            }
             StatePseudo::Indeterminate => match tag {
                 "input" if self.input_type(id) == "checkbox" => self.indeterminate(id),
                 "input" => self.input_type(id) == "radio" && !self.radio_group_has_checked(id),
@@ -16653,37 +16750,6 @@ impl<'a> StyleView<'a> {
             && self
                 .attr(id, "type")
                 .is_some_and(|value| value.eq_ignore_ascii_case("range"))
-    }
-
-    /// Whether some radio in `id`'s radio button group is checked (HTML
-    /// §4.10.5.1.16: the group is the radios sharing a `name` under the same
-    /// form owner; a nameless radio forms a group of one).
-    fn radio_group_has_checked(&self, id: NodeId) -> bool {
-        let name = self.attr(id, "name").unwrap_or("");
-        if name.is_empty() {
-            return self.checkedness(id);
-        }
-        let root = self.nearest_form(id);
-        self.descendants(root).any(|c| {
-            self.tag_name(c) == Some("input")
-                && self.input_type(c) == "radio"
-                && self.attr(c, "name") == Some(name)
-                && self.nearest_form(c) == root
-                && self.checkedness(c)
-        })
-    }
-
-    /// The nearest `<form>` ancestor (the form owner for grouping; the `form`
-    /// content attribute's id indirection is not modeled), else the document.
-    fn nearest_form(&self, id: NodeId) -> NodeId {
-        let mut cur = self.nodes.parent(id);
-        while let Some(a) = cur {
-            if self.tag_name(a) == Some("form") {
-                return a;
-            }
-            cur = self.nodes.parent(a);
-        }
-        self.state.document
     }
 
     /// HTML's "actually disabled": a disableable element with the `disabled`
@@ -24499,6 +24565,9 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
             (v, false)
         };
     let v = v.trim();
+    if custom && needs_var_substitution(v) && !properties::valid_custom_property_substitutions(v) {
+        return None;
+    }
     // CSS Syntax 3 #parse-a-declaration: a value that does not match its
     // property's grammar invalidates the declaration, and no property's
     // grammar has a top-level `:` token. A missing semicolon
@@ -25297,7 +25366,7 @@ fn normalize_css_value(value: &str) -> String {
 /// and `<generic-font-incomplete>` keywords. Any other identifier sequence
 /// in a family list is a family name (the script-specific generics are the
 /// `generic()` function).
-fn is_generic_font_family(name: &str) -> bool {
+pub(crate) fn is_generic_font_family(name: &str) -> bool {
     [
         "serif",
         "sans-serif",
@@ -25537,10 +25606,23 @@ fn strip_css_comments(css: &str) -> Cow<'_, str> {
     if !css.contains("/*") {
         return Cow::Borrowed(css);
     }
-    // CSS Syntax comments are tokens, not substrings inside a string or URL.
+    // Bound the fast reverse search for URLs containing dense slash runs.
+    // The fallback still finds the exact last literal opener.
+    let Some(last_opener) = css
+        .rmatch_indices('/')
+        .take(8 * 1024)
+        .find_map(|(index, _)| (css.as_bytes().get(index + 1) == Some(&b'*')).then_some(index))
+        .or_else(|| css.rfind("/*"))
+    else {
+        return Cow::Borrowed(css);
+    };
+    // CSS Syntax #consume-comment requires a literal `/*`. Tokenize up to
+    // the last possible opener so strings, URLs, and escapes still decide
+    // which candidates are comments. The parser keeps the original input.
     fn collect<'i>(
         p: &mut cssparser::Parser<'i>,
         spans: &mut Vec<std::ops::Range<usize>>,
+        last_opener: usize,
         depth: usize,
     ) -> Result<(), cssparser::ParseError<()>> {
         if depth > 128 {
@@ -25548,6 +25630,9 @@ fn strip_css_comments(css: &str) -> Cow<'_, str> {
         }
         loop {
             let start = p.position().byte_index();
+            if start > last_opener {
+                break;
+            }
             let Ok(token) = p.next_including_whitespace_and_comments().cloned() else {
                 break;
             };
@@ -25557,7 +25642,7 @@ fn strip_css_comments(css: &str) -> Cow<'_, str> {
                 | cssparser::Token::ParenthesisBlock
                 | cssparser::Token::CurlyBracketBlock
                 | cssparser::Token::SquareBracketBlock => {
-                    let _ = p.parse_nested_block(|p| collect(p, spans, depth + 1));
+                    let _ = p.parse_nested_block(|p| collect(p, spans, last_opener, depth + 1));
                 }
                 _ => {}
             }
@@ -25565,7 +25650,7 @@ fn strip_css_comments(css: &str) -> Cow<'_, str> {
         Ok(())
     }
     let mut spans = Vec::new();
-    let _ = collect(&mut cssparser::Parser::new(css), &mut spans, 0);
+    let _ = collect(&mut cssparser::Parser::new(css), &mut spans, last_opener, 0);
     if spans.is_empty() {
         return Cow::Borrowed(css);
     }
@@ -27216,35 +27301,93 @@ pub fn parse_cssom_json(css: &str, quirks: bool) -> String {
     cssom_rules_json(css.as_ref(), quirks)
 }
 
-/// One JSON array of rules from a chunk of stylesheet text (recurses for
-/// grouping at-rules like `@media`).
-fn cssom_rules_json(css: &str, quirks: bool) -> String {
-    let mut out = String::from("[");
-    let mut rest = css;
-    let mut first = true;
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            break;
+/// An associated sheet immediately supplies its active imports and CSS-connected
+/// font faces. Its other rules are first observed through a live CSSRuleList
+/// or a CSSOM edit (#font-face-css-connection, #dom-cssstylesheet-cssrules).
+/// For a large sheet
+/// retain runs of their original CSS and parse them through the same rule
+/// reader on first observation. The layout engine parses the cascade as usual.
+pub(crate) fn pending_cssom_json(css: &str, quirks: bool) -> String {
+    let css = strip_css_comments(css);
+    cssom_rule_list(&css, quirks, css.len() >= 16 * 1024)
+}
+
+enum CssomRule<'a> {
+    At(CssAtRule<'a>),
+    Style { selector: &'a str, block: &'a str },
+}
+
+impl<'a> CssomRule<'a> {
+    fn consume(source: &'a str) -> Option<(Self, &'a str)> {
+        if source.starts_with('@') {
+            let rule = consume_at_rule(source);
+            let tail = rule.tail;
+            return Some((Self::At(rule), tail));
         }
-        if rest.starts_with('@') {
-            let rule = consume_at_rule(rest);
-            rest = rule.tail;
-            let json = at_rule_json(rule, quirks);
-            if let Some(j) = json {
-                push_item(&mut out, &mut first, &j);
+        let brace = source.find('{')?;
+        let selector = source[..brace].trim();
+        let (block, tail) = take_block(&source[brace..]);
+        Some((Self::Style { selector, block }, tail))
+    }
+
+    fn can_defer(&self) -> bool {
+        // Only defer rules known to count as one ordinary rule, including
+        // for Cascade 5's ordering of leading @import and @layer statements.
+        let block = match self {
+            Self::Style { selector, block } if !selector.is_empty() => block,
+            Self::At(rule)
+                if ["media", "supports", "layer", "document"]
+                    .iter()
+                    .any(|name| rule.name.eq_ignore_ascii_case(name)) =>
+            {
+                let Some(block) = rule.block else {
+                    return false;
+                };
+                block
             }
-            continue;
-        }
-        let Some(brace) = rest.find('{') else { break };
-        let sel = rest[..brace].trim().to_string();
-        let (block, tail) = take_block(&rest[brace..]);
-        rest = tail;
-        // Keep every braced rule with a non-empty prelude: CSSOM is a text
-        // view, so `selectorText` is preserved even for selectors the
-        // engine can't evaluate (the cascade drops those separately).
-        if sel.is_empty() {
-            continue;
+            _ => return false,
+        };
+        // CSS Syntax 3 §4.3. An at-keyword starts with a literal '@'. Read its
+        // decoded name, including escapes. Checking occurrences even inside
+        // strings or selectors can only make this test more conservative.
+        !block.match_indices('@').any(|(i, _)| {
+            // CSS Syntax 3 #consume-token and #consume-escaped-code-point:
+            // an odd run of backslashes consumes the @ itself. Only an
+            // unescaped @ can introduce a separate at-keyword.
+            if block.as_bytes()[..i]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count()
+                % 2
+                == 1
+            {
+                return false;
+            }
+            let remaining = &block[i..];
+            // An arbitrarily long escaped identifier is inconclusive. Bound
+            // every inspection even if it contains many escaped '@' signs.
+            let sample = &remaining[..remaining.floor_char_boundary(96)];
+            let mut parser = cssparser::Parser::new(sample);
+            let name = at_keyword(&mut parser);
+            if sample.len() < remaining.len() && parser.position().byte_index() == sample.len() {
+                return true;
+            }
+            ["font-face", "import"].iter().any(|suffix| {
+                name.get(name.len().saturating_sub(suffix.len())..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+            })
+        })
+    }
+
+    fn json(self, quirks: bool) -> Option<String> {
+        let (selector, block) = match self {
+            Self::At(rule) => return at_rule_json(rule, quirks),
+            Self::Style { selector, block } => (selector, block),
+        };
+        // Preserve every nonempty selector in the CSSOM text view.
+        if selector.is_empty() {
+            return None;
         }
         let (decls, nested) = split_block(block);
         let nested = nested
@@ -27252,14 +27395,49 @@ fn cssom_rules_json(css: &str, quirks: bool) -> String {
             .map(|(selector, body)| format!("{selector} {{{body}}}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let item = format!(
+        Some(format!(
             "{{\"t\":\"style\",\"sel\":{},\"d\":{},\"r\":{}}}",
-            json_string(&sel),
+            json_string(selector),
             decls_json(&decls, quirks),
             cssom_rules_json(&nested, quirks)
-        );
-        push_item(&mut out, &mut first, &item);
+        ))
     }
+}
+
+/// Rules from an already comment-normalized sheet or a run of text in it.
+/// A deferred run retains that lexical context across the later CSSOM read.
+pub(crate) fn cssom_rules_json(css: &str, quirks: bool) -> String {
+    cssom_rule_list(css, quirks, false)
+}
+
+fn cssom_rule_list(css: &str, quirks: bool, defer: bool) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    let mut rest = css.trim_start();
+    let mut pending: Option<(&str, usize)> = None;
+    let flush =
+        |pending: &mut Option<(&str, usize)>, rest: &str, out: &mut String, first: &mut bool| {
+            if let Some((start, count)) = pending.take() {
+                let source = &start[..start.len() - rest.len()];
+                let item = format!(
+                    r#"{{"t":"deferred","n":{count},"s":{}}}"#,
+                    json_string(source)
+                );
+                push_item(out, first, &item);
+            }
+        };
+    while let Some((rule, tail)) = CssomRule::consume(rest) {
+        if defer && rule.can_defer() {
+            pending.get_or_insert((rest, 0)).1 += 1;
+        } else {
+            flush(&mut pending, rest, &mut out, &mut first);
+            if let Some(json) = rule.json(quirks) {
+                push_item(&mut out, &mut first, &json);
+            }
+        }
+        rest = tail.trim_start();
+    }
+    flush(&mut pending, rest, &mut out, &mut first);
     out.push(']');
     out
 }
@@ -27567,12 +27745,14 @@ impl TreeSink for Sink {
 
     fn add_attrs_if_missing(&self, target: &NodeId, new_attrs: Vec<Attribute>) {
         let mut dom = self.dom.borrow_mut();
+        dom.observe_wheel_attributes(&new_attrs);
         if let NodeData::Element { attrs, .. } = &mut dom.nodes[*target].data {
             for a in new_attrs {
                 if !attrs.iter().any(|e| e.name == a.name) {
                     attrs.push(a);
                 }
             }
+            dom.refresh_input_form_reference(*target);
         }
     }
 
@@ -28444,6 +28624,69 @@ mod tests {
             !dom.inert_positioned_attr(f("im")),
             "abs box with img paints"
         );
+    }
+
+    #[test]
+    fn cssom_discovery_preserves_only_plausible_at_sign_candidates() {
+        let can_defer = |body: &str| {
+            let css = format!("@layer trial {{{body}}}");
+            CssomRule::consume(&css).unwrap().0.can_defer()
+        };
+        let long = "escaped-class-β😀".repeat(12);
+        for count in 0..8 {
+            let css = format!(".{}@{long} {{ color: green }}", "\\".repeat(count));
+            assert_eq!(can_defer(&css), count % 2 == 1, "{css}");
+        }
+        let style = format!(r#".\@{long} {{ --image: url(a\@{long}); --text: "\@{long}"; }}"#);
+        assert!(can_defer(&style));
+        for at_rule in [
+            r"@\66 ont-face {}",
+            "@\\66\r\nont-face {}",
+            "@\\66\u{000c}ont-face {}",
+            r"@\69 mport url(file.css);",
+            r"\5c@font-face {}",
+        ] {
+            assert!(!can_defer(&format!("{style} {at_rule}")), "{at_rule:?}");
+        }
+    }
+
+    #[test]
+    fn pending_cssom_rules_preserve_order_counts_and_decoded_font_names() {
+        fn parse(value: &str) -> Vec<serde_json::Value> {
+            serde_json::from_str(value).unwrap()
+        }
+        let mut css = String::from(r#"@layer before; @import url(first.css); @unknown ignored;"#);
+        css.push_str(
+            &r#".a { width: 5; content: "b{c}"; } .c { &.matched { color: red } }"#.repeat(360),
+        );
+        css.push_str(r#"@media all { @supports (display: block) { @\66 ont-face { font-family: B; src: local(B); } } }
+          @layer later { div { --image: url('/@media'); } }
+          @media (width > 1px) { @-webkit-font-face { font-family: C; src: local(C); } }
+          @layer final; @import url(late.css); p { color: blue } @unknown anything {} "#);
+        // The whole-sheet tokenizer retains comment-like characters in a
+        // URL. Re-tokenizing comments on a deferred slice in isolation can
+        // lose the enclosing lexical context.
+        css.push_str(
+            r#".x { content:"@font-face"; background-image:url(x}/*{probe}*/y); } .z {color:red}"#,
+        );
+        for quirks in [true, false] {
+            let full = parse(&parse_cssom_json(&css, quirks));
+            let pending = parse(&pending_cssom_json(&css, quirks));
+            assert!(pending.len() < 15);
+            let mut expanded = Vec::new();
+            for record in pending {
+                if record["t"] != "deferred" {
+                    expanded.push(record);
+                    continue;
+                }
+                let source = record["s"].as_str().unwrap();
+                let parsed = parse(&cssom_rules_json(source, quirks));
+                assert_eq!(record["n"].as_u64().unwrap() as usize, parsed.len());
+                assert!(!source.contains("ont-face"));
+                expanded.extend(parsed);
+            }
+            assert_eq!(expanded, full);
+        }
     }
 
     #[test]
@@ -37312,6 +37555,28 @@ mod tests {
     }
 
     #[test]
+    fn table_header_bold_default_respects_author_weight_and_alignment() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html><body>
+                <table><tr><th id=default>heading</th><td id=data>value</td>
+                <th id=normal style="font-weight:normal;text-align:right">heading</th>
+                <th id=initial style="font-weight:initial">heading</th>
+                <th id=revert style="font-weight:revert">heading</th></tr>
+                <tr style="text-align:left"><th id=inherit>heading</th></tr>
+                </table></body>"#,
+        );
+        let value = |id, property| dom.computed_value(dom.get_by_id(id).unwrap(), property);
+        assert_eq!(value("default", "font-weight").as_deref(), Some("bold"));
+        assert_eq!(value("default", "text-align").as_deref(), Some("center"));
+        assert_eq!(value("data", "font-weight"), None);
+        assert_eq!(value("normal", "font-weight").as_deref(), Some("normal"));
+        assert_eq!(value("normal", "text-align").as_deref(), Some("right"));
+        assert_eq!(value("initial", "font-weight"), None);
+        assert_eq!(value("revert", "font-weight").as_deref(), Some("bold"));
+        assert_eq!(value("inherit", "text-align").as_deref(), Some("left"));
+    }
+
+    #[test]
     fn css_wide_keywords_resolve_in_the_cascade() {
         let dom = Dom::parse_document(
             "<head><style>\
@@ -37477,6 +37742,56 @@ mod tests {
             !hidden("r4"),
             "grouping is per form owner — the sibling form's radios don't leak"
         );
+    }
+
+    #[test]
+    fn radio_group_indeterminate_respects_explicit_form_ownership() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>#status{width:24px}\
+             #witness:has(> input:indeterminate) + #status{width:68px}</style>\
+             <main id=main><form id=owner><input type=radio name=topic checked></form>\
+             <section id=witness><input id=remote type=radio name=topic form=owner></section>\
+             <div id=status></div></main>",
+        );
+        let owner = dom.get_by_id("owner").unwrap();
+        let remote = dom.get_by_id("remote").unwrap();
+        let status = dom.get_by_id("status").unwrap();
+        let width = |dom: &Dom| dom.computed_value_resolved(status, "width");
+        assert_eq!(dom.form_owner(remote), Some(owner));
+        assert_eq!(width(&dom).as_deref(), Some("24px"));
+
+        // HTML #reset-the-form-owner uses the first matching element in
+        // tree order even when that element isn't a form.
+        let decoy = dom.create_element("div");
+        dom.set_attr(decoy, "id", "owner");
+        dom.insert_before(dom.get_by_id("main").unwrap(), decoy, Some(owner));
+        assert_eq!(dom.form_owner(remote), None);
+        assert_eq!(width(&dom).as_deref(), Some("68px"));
+        dom.detach(decoy);
+        assert_eq!(dom.form_owner(remote), Some(owner));
+        assert_eq!(width(&dom).as_deref(), Some("24px"));
+    }
+
+    #[test]
+    fn radio_group_indeterminate_uses_the_detached_tree_and_includes_the_radio() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><input type=radio name=topic checked><input type=radio name=topic>",
+        );
+        let first = dom.create_element("input");
+        let second = dom.create_element("input");
+        for radio in [first, second] {
+            dom.set_attr(radio, "type", "radio");
+            dom.set_attr(radio, "name", "topic");
+        }
+        assert!(!dom.style_view().radio_group_has_checked(first));
+        dom.set_attr(second, "checked", "");
+        assert!(dom.style_view().radio_group_has_checked(second));
+        let detached = dom.create_element("div");
+        dom.append(detached, first);
+        dom.append(detached, second);
+        assert!(dom.style_view().radio_group_has_checked(first));
+        dom.remove_attr(second, "checked");
+        assert!(!dom.style_view().radio_group_has_checked(first));
     }
 
     #[test]
@@ -37825,6 +38140,33 @@ mod tests {
         assert_eq!(
             cv("gta", "grid-template-columns").as_deref(),
             Some("1fr 2fr")
+        );
+    }
+
+    #[test]
+    fn css_comment_bound_preserves_literals_and_nested_comments() {
+        let input = concat!(
+            "/*header*/",
+            r#"a{content:"/*quoted*/";--accent:/*nested*/red;"#,
+            "background:url(x/*literal*/y);padding:1px}b{margin:2px}",
+        );
+        let expected = concat!(
+            " ",
+            r#"a{content:"/*quoted*/";--accent: red;"#,
+            "background:url(x/*literal*/y);padding:1px}b{margin:2px}",
+        );
+        assert_eq!(strip_css_comments(input).as_ref(), expected);
+        assert_eq!(
+            strip_css_comments("a{padding:1px;/*unclosed").as_ref(),
+            "a{padding:1px; "
+        );
+
+        let slashes = "/".repeat(8 * 1024 + 2);
+        let tail = format!("a{{background:url(data:text/plain,{slashes})}}");
+        assert!(matches!(strip_css_comments(&tail), Cow::Borrowed(_)));
+        assert_eq!(
+            strip_css_comments(&format!("/*header*/{tail}")).as_ref(),
+            format!(" {tail}").as_str()
         );
     }
 

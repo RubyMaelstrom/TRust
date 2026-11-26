@@ -649,7 +649,8 @@ async fn receive_head(
     timing: &mut FetchTiming,
     clock: &ResponseClock,
 ) -> Result<Head, Error> {
-    let (status, headers, cookies, recv) = response_head(response, timing, clock).await?;
+    let (status, headers, mut cookies, recv) = response_head(response, timing, clock).await?;
+    super::response_cache::observe_head(request, status, &headers, &mut cookies);
     let no_content =
         request.method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 205 | 304);
     let skip = !no_content

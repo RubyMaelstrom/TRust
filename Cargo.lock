@@ -95,6 +95,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "winit",
+ "wl-clipboard-rs",
  "wuff",
  "x11rb",
  "xml",

@@ -15,7 +15,7 @@
 //! selected backend and lays out what they built.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -32,6 +32,7 @@ mod body_stream;
 mod content_coding;
 pub(crate) mod cookie_store;
 pub(crate) mod frames;
+pub(crate) mod response_cache;
 #[cfg(test)]
 use frames::install_page_frames;
 use frames::{FrameDocuments, install_page_frames_with_clients, prefetch_frame_documents};
@@ -366,6 +367,7 @@ pub struct Request {
 #[derive(Clone, Debug)]
 pub(crate) struct WebRequestOptions {
     pub cache: &'static str,
+    pub(crate) cache_access: response_cache::Access,
     pub integrity: String,
     pub keepalive: bool,
     pub priority: &'static str,
@@ -391,6 +393,7 @@ impl Default for WebRequestOptions {
     fn default() -> Self {
         Self {
             cache: "default",
+            cache_access: Default::default(),
             integrity: String::new(),
             keepalive: false,
             priority: "auto",
@@ -644,6 +647,24 @@ impl Request {
 
     /// Fetch #concept-fetch chooses the default Accept from the destination;
     /// navigations send the #document-accept-header-value.
+    fn header_override(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .filter(|(_, value)| !value.contains(['\r', '\n']))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn accept(&self) -> &str {
+        self.header_override("accept")
+            .unwrap_or_else(|| self.default_accept())
+    }
+
+    fn accept_language(&self) -> &str {
+        self.header_override("accept-language")
+            .unwrap_or(crate::locale::ACCEPT_LANGUAGE)
+    }
+
     fn default_accept(&self) -> &'static str {
         match self.fetch_metadata.map(|metadata| metadata.destination) {
             Some("document" | "frame" | "iframe") => DOCUMENT_ACCEPT,
@@ -2555,8 +2576,8 @@ pub(crate) async fn fetch_with_metadata(
         .map_err(|error| error.message)
 }
 
-/// Keep transport failures distinct from rejected Fetch preconditions. Only
-/// actual network attempts may produce an opaque failure timing entry.
+/// Keep HTTP Fetch failures with opaque timing distinct from rejected Fetch
+/// preconditions. An HTTP cache miss records the failure without transport times.
 #[derive(Debug)]
 pub(crate) struct TimedFetchError {
     pub message: String,
@@ -3307,8 +3328,14 @@ async fn fetch_redirecting_inner(
             .any(|(name, _)| name.eq_ignore_ascii_case("referer"));
     let mut request = request.clone();
     request.web.response_body = response_body;
+    let mut cache_reload = None;
     if let Some(context) = request.service_worker.clone() {
         context.apply_client_origin(&mut request);
+        request.web.cache_access = response_cache::Access::from_owner(context.http_cache());
+        cache_reload = request
+            .fetch_metadata
+            .filter(|metadata| matches!(metadata.destination, "style" | "script"))
+            .and_then(|_| context.http_cache_reload());
     }
     let mut url_list = vec![request.url.clone()];
     let client = request.timing_client.clone().or_else(|| {
@@ -3369,6 +3396,19 @@ async fn fetch_redirecting_inner(
             }
             response
         } else {
+            // Fetch #http-network-or-cache-fetch: a cache-only miss is a
+            // network error before any request is sent. The caller serves
+            // eligible page-cache hits and the service worker has run above.
+            if request.web.cache == "only-if-cached"
+                && matches!(request.url.scheme(), "http" | "https")
+            {
+                // Fetch #fetch-finale records opaque Resource Timing for an
+                // HTTP response that is a network error, even on this local miss.
+                return Err(TimedFetchError::network(
+                    String::from("HTTP cache miss for only-if-cached request"),
+                    navigation_start,
+                ));
+            }
             if let Some(fetch_policy) = &request.fetch_policy
                 && fetch_policy.mode == RequestMode::Cors
                 && !same_origin(&fetch_policy.origin, &request.url)
@@ -3383,13 +3423,38 @@ async fn fetch_redirecting_inner(
             if mode != "navigate" {
                 request.service_worker = None;
             }
-            tokio::time::timeout(
-                FETCH_TIMEOUT,
-                fetch_once_into(&request, origin.as_deref(), sink.as_deref_mut()),
-            )
-            .await
-            .map_err(|_| TimedFetchError::network(String::from("timed out"), navigation_start))?
-            .map_err(|error| TimedFetchError::network(error, navigation_start))?
+            let cached = if redirect_count == 0 && sink.is_none() {
+                response_cache::select(&mut request, origin.as_deref(), cache_reload)
+            } else {
+                None
+            };
+            if let Some(cached) = cached {
+                cached
+            } else {
+                let network =
+                    if let Some(conditional) = response_cache::conditional_request(&request) {
+                        tokio::time::timeout(
+                            FETCH_TIMEOUT,
+                            response_cache::revalidate_or_refetch(
+                                &mut request,
+                                &conditional,
+                                origin.as_deref(),
+                            ),
+                        )
+                        .await
+                    } else {
+                        tokio::time::timeout(
+                            FETCH_TIMEOUT,
+                            fetch_once_into(&request, origin.as_deref(), sink.as_deref_mut()),
+                        )
+                        .await
+                    };
+                network
+                    .map_err(|_| {
+                        TimedFetchError::network(String::from("timed out"), navigation_start)
+                    })?
+                    .map_err(|error| TimedFetchError::network(error, navigation_start))?
+            }
         };
         if let Some(client) = &client {
             cross_origin_response |= !same_origin(client, &request.url);
@@ -3517,6 +3582,20 @@ async fn fetch_redirecting_inner(
             if let Some(client) = &response.service_client {
                 if mode == "navigate" {
                     client.client().set_document_origin(response.url.origin());
+                    // Admit only a known native top-level environment. An
+                    // inert nested sheet can have a synthesized cookie client
+                    // before its frame is attached and must not pick a cache
+                    // partition from that temporary URL.
+                    if !from_service_worker
+                        && request
+                            .fetch_metadata
+                            .is_some_and(|m| m.destination == "document")
+                        && request.cookie_context.as_ref().is_some_and(|c| c.top_level)
+                    {
+                        client
+                            .client()
+                            .set_http_cache_reload(request.web.reload_navigation);
+                    }
                     client.client().set_secure_context(
                         client.client().secure_context() && potentially_trustworthy(&response.url),
                     );
@@ -3665,6 +3744,7 @@ async fn fetch_redirecting_inner(
         }
         redirect_end = crate::performance::now_ms();
         url_list.push(target.clone());
+        request.web.cache_access.clear_admission();
         request.url = target;
         if mode == "navigate"
             && let Some(context) = &navigation_context
@@ -4753,7 +4833,9 @@ mod cookie_policy_tests {
 
 static COOKIE_JAR: std::sync::LazyLock<std::sync::Mutex<Vec<Cookie>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-static COOKIES_ENABLED: AtomicBool = AtomicBool::new(true);
+// Keep the setting and its revision in one atomic so a cache admission can
+// detect any intervening preference change, including a change and reversal.
+static COOKIE_PREFERENCE: AtomicU64 = AtomicU64::new(1);
 
 const COOKIE_JAR_MAX: usize = 1000;
 // RFC6265bis #cookie-lifetime-limits (local http-extensions snapshot
@@ -4913,11 +4995,18 @@ pub(crate) static COOKIE_TEST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
 pub(crate) fn set_cookies_enabled(enabled: bool) {
-    COOKIES_ENABLED.store(enabled, Ordering::Relaxed);
+    let flag = u64::from(enabled);
+    let _ = COOKIE_PREFERENCE.try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+        (previous & 1 != flag).then(|| (previous & !1).wrapping_add(2) | flag)
+    });
+}
+
+fn cookie_preference() -> u64 {
+    COOKIE_PREFERENCE.load(Ordering::Relaxed)
 }
 
 pub(crate) fn cookies_enabled() -> bool {
-    COOKIES_ENABLED.load(Ordering::Relaxed)
+    cookie_preference() & 1 != 0
 }
 
 fn cookie_trace_enabled() -> bool {
@@ -5962,12 +6051,9 @@ type ResponseParts = (u16, Headers, Vec<u8>, Vec<String>);
 fn finish_response_parts(
     request: &Request,
     (status, headers, body, set_cookies): ResponseParts,
-    mut timing: crate::performance::FetchTiming,
+    timing: crate::performance::FetchTiming,
 ) -> Result<Response, String> {
     http3::remember(request, status, &headers, &timing);
-    timing.response_status = status;
-    timing.content_type = headers.get("content-type").cloned().unwrap_or_default();
-    timing.content_encoding = headers.get("content-encoding").cloned().unwrap_or_default();
     let url = &request.url;
     if cookie_trace_enabled() {
         trace_cookie_counts(
@@ -5984,6 +6070,28 @@ fn finish_response_parts(
     for line in &set_cookies {
         response_cookie(request, line);
     }
+    if status == 304 {
+        if let Some(validated) = response_cache::validated_response(request, &headers, &timing) {
+            return Ok(validated);
+        }
+    } else {
+        response_cache::store(request, status, &headers, &body, &set_cookies, &timing);
+    }
+    Ok(response_from_parts(url, status, headers, body, timing))
+}
+
+/// Construct the same internal response for the network and local byte cache.
+/// Cookie, alternative service, and cache invalidation effects are network-only.
+fn response_from_parts(
+    url: &Url,
+    status: u16,
+    headers: Headers,
+    body: Vec<u8>,
+    mut timing: FetchTiming,
+) -> Response {
+    timing.response_status = status;
+    timing.content_type = headers.get("content-type").cloned().unwrap_or_default();
+    timing.content_encoding = headers.get("content-encoding").cloned().unwrap_or_default();
     // Redirect processing also consumes response headers (notably
     // Referrer-Policy). Preserve those, in order and with duplicates (Fetch
     // #concept-header-list), while still hiding the forbidden response-header
@@ -5998,7 +6106,7 @@ fn finish_response_parts(
     // not HTML. Top-level navigation computes its type from the bounded
     // resource header before deciding whether to render or download.
     let content_type = headers.get("content-type").cloned().unwrap_or_default();
-    Ok(Response {
+    Response {
         internal: None,
         service_client: None,
         url: url.clone(),
@@ -6018,7 +6126,7 @@ fn finish_response_parts(
         timing: Some(Box::new(timing)),
         referrer: String::new(),
         referrer_policy: None,
-    })
+    }
 }
 
 /// Infra #isomorphic-decode: one char per byte, U+0000 to U+00FF. Header
@@ -6207,18 +6315,6 @@ fn request_headers(request: &Request, origin: Option<&str>) -> Vec<(String, Stri
         "sec-fetch-user",
         "upgrade-insecure-requests",
     ];
-    let page_accept = request
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("accept"))
-        .filter(|(_, v)| !v.contains(['\r', '\n']))
-        .map(|(_, v)| v.as_str());
-    let page_accept_language = request
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
-        .filter(|(_, v)| !v.contains(['\r', '\n']))
-        .map(|(_, v)| v.as_str());
     // Client Hints Infrastructure #fetch: appended in HTTP-network-or-cache
     // fetch, so every hop of a redirect chain recomputes them for its URL.
     let mut headers: Vec<(String, String)> = client_hints(
@@ -6230,18 +6326,8 @@ fn request_headers(request: &Request, origin: Option<&str>) -> Vec<(String, Stri
     .collect();
     headers.extend([
         ("User-Agent".into(), user_agent().into()),
-        (
-            "Accept".into(),
-            page_accept
-                .unwrap_or_else(|| request.default_accept())
-                .into(),
-        ),
-        (
-            "Accept-Language".into(),
-            page_accept_language
-                .unwrap_or(crate::locale::ACCEPT_LANGUAGE)
-                .into(),
-        ),
+        ("Accept".into(), request.accept().into()),
+        ("Accept-Language".into(), request.accept_language().into()),
         ("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()),
     ]);
     if GLOBAL_PRIVACY_CONTROL {
@@ -6424,13 +6510,15 @@ async fn exchange_head(
     }
     io.flush().await.map_err(|e| e.to_string())?;
 
-    read_response_head(
+    let mut head = read_response_head(
         io,
         request.method.eq_ignore_ascii_case("HEAD"),
         request.may_omit_navigation_download_body(),
         Some(timing),
     )
-    .await
+    .await?;
+    response_cache::observe_head(request, head.status, &head.headers, &mut head.set_cookies);
+    Ok(head)
 }
 
 /// One CRLF-terminated line, sans terminator. Err on EOF-before-line.
@@ -13628,6 +13716,43 @@ mod tests {
         .unwrap();
         assert_eq!(response.headers[0].1, "/caf\u{c3}\u{a9}");
         assert!(response.content_type.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_only_if_cached_miss_rejects_before_opening_a_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{addr}/uncached")).unwrap();
+        let mut request = Request::get(url.clone());
+        request.fetch_policy = Some(FetchPolicy {
+            origin: url,
+            mode: RequestMode::SameOrigin,
+            credentials: CredentialsMode::SameOrigin,
+        });
+        request.web.cache = "only-if-cached";
+
+        for streaming in [false, true] {
+            let result = tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("cache-only Fetch opened a connection"),
+                result = async {
+                    if streaming {
+                        fetch_script_streaming(&request).await.map(|(response, _)| response)
+                    } else {
+                        fetch_script_with_timing(&request).await
+                    }
+                } => result,
+            };
+            let Err(error) = result else {
+                panic!("uncached Fetch unexpectedly returned a response");
+            };
+            assert!(error.message.contains("HTTP cache miss"));
+            let timing = error.timing.expect("opaque HTTP Fetch failure timing");
+            assert!(timing.response_end >= timing.start_time);
+            assert!(!timing.resource_timing_allowed);
+            assert!(!timing.resource_body_exposed);
+            assert_eq!(timing.resource_response_status, 0);
+        }
     }
 
     #[tokio::test]

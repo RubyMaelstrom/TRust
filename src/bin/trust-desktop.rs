@@ -851,6 +851,13 @@ struct PendingPageKey {
     text: Option<String>,
     actor_default: bool,
     previewed: bool,
+    clipboard: Option<ClipboardDefault>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClipboardDefault {
+    Copy,
+    Paste,
 }
 
 enum FormInput {
@@ -3189,6 +3196,7 @@ impl DesktopWindow {
             // so both it and the focused editor follow the same DOM node.
             if self.tab.pending_page_keys.front().is_some_and(|key| {
                 !key.actor_default
+                    && key.clipboard.is_none()
                     && key.input.state == KeyState::Pressed
                     && key.form.is_some_and(|(form, field)| {
                         self.tab.focus == (FocusTarget::Form { form, field })
@@ -3199,6 +3207,15 @@ impl DesktopWindow {
             let Some(pending) = self.tab.pending_page_keys.pop_front() else {
                 continue;
             };
+            if let Some(action) = pending.clipboard {
+                if !prevented && self.live_page_has_clipboard_focus() {
+                    match action {
+                        ClipboardDefault::Copy => self.copy(false),
+                        ClipboardDefault::Paste => self.paste(),
+                    }
+                }
+                continue;
+            }
             if std::env::var_os("TRUST_DESKTOP_TRACE").is_some() {
                 eprintln!(
                     "desktop: key default key={:?} state={:?} prevented={prevented} form={:?} focus={:?}",
@@ -3788,17 +3805,22 @@ impl DesktopWindow {
             .as_ref()
             .filter(|cache| cache.generation == generation)
             .map(|cache| cache.document.forms.clone());
-        let force_static_reflow = !page_is_live
-            && self.tab.page_layout.as_ref().is_some_and(|cache| {
-                cache.generation == generation && cache.rendered_revision != rendered_revision
-            });
+        let static_inputs_changed = self.tab.page_layout.as_ref().is_some_and(|cache| {
+            cache.generation == generation && cache.rendered_revision == u64::MAX
+        });
         let typed = self.tab.browser.current_page().and_then(|page| {
             let FetchedDocument::Http(response) = &page.document else {
                 return None;
             };
             let mut rendered = page.rendered_page()?.clone();
+            // The actor's final typed render still represents the document
+            // after it retires. A new revision alone is a new payload, not
+            // a request to reparse the static source and lose live styling.
+            // CSSOM View #resizing-viewports: real environment changes still
+            // need layout against the new viewport or device-pixel density.
             if !page_is_live
-                && (force_static_reflow
+                && (static_inputs_changed
+                    || page.static_render_invalidated()
                     || rendered.viewport.width != viewport.width
                     || rendered.viewport.height != viewport.height
                     || rendered.device_pixel_ratio != device_pixel_ratio)
@@ -4555,10 +4577,12 @@ impl DesktopWindow {
                 // editing host stays focused. Keep its selection and any IME
                 // composition while updating the geometry used for painting.
                 editor.set_style(&presentation.style);
-                // DOM text uses the page shaper's quantized line metrics;
-                // native controls keep their existing unquantized editor.
+                // Follow the page layout's CSS-pixel line metrics when
+                // reconstructing a caret or replacement for authored text.
                 editor.set_quantize(
-                    control.kind == FieldKind::Textarea && control.selection.is_none(),
+                    !presentation.style.css_line_metrics
+                        && control.kind == FieldKind::Textarea
+                        && control.selection.is_none(),
                 );
                 if let Some(textarea) = &presentation.textarea {
                     editor.set_line_breaks(presentation.width, textarea.breaks);
@@ -5262,7 +5286,11 @@ impl DesktopWindow {
             page.document.rich_editors.get(&node),
         ) {
             editor.set_style(&presentation.style);
-            editor.set_quantize(control.kind == FieldKind::Textarea && control.selection.is_none());
+            editor.set_quantize(
+                !presentation.style.css_line_metrics
+                    && control.kind == FieldKind::Textarea
+                    && control.selection.is_none(),
+            );
             if let Some(textarea) = &presentation.textarea {
                 editor.set_line_breaks(presentation.width, textarea.breaks);
             } else {
@@ -5280,6 +5308,15 @@ impl DesktopWindow {
                 !terminal.char_mode() && terminal.view.terminal.remote_echo()
             })
         {
+            return;
+        }
+        if !cut && self.live_page_has_clipboard_focus() {
+            let action = self
+                .clipboard_editor_state()
+                .map_or(UserAction::Copy, |editor| UserAction::CopyWithEditor {
+                    editor,
+                });
+            self.dispatch(action);
             return;
         }
         let selected = self
@@ -5304,12 +5341,50 @@ impl DesktopWindow {
         }
     }
 
+    fn live_page_has_clipboard_focus(&self) -> bool {
+        matches!(self.tab.focus, FocusTarget::Page | FocusTarget::Form { .. })
+            && self.tab.terminal.is_none()
+            && self.pointer_lock.is_none()
+            && self.tab.browser.page_is_live()
+    }
+
+    fn clipboard_editor_state(&self) -> Option<trust::js::EditableState> {
+        let FocusTarget::Form { form, field } = self.tab.focus else {
+            return None;
+        };
+        let control = self
+            .tab
+            .page_layout
+            .as_ref()?
+            .document
+            .forms
+            .get(form)?
+            .fields
+            .get(field)?;
+        if control.selection.is_some()
+            || !matches!(control.kind, FieldKind::Text | FieldKind::Number)
+        {
+            return None;
+        }
+        let editor = self.tab.form_editor.as_ref()?;
+        Some(trust::js::EditableState {
+            node: control.live_node?,
+            text: editor.text(),
+            selection: editor.control_selection(),
+        })
+    }
+
     fn paste(&mut self) {
-        let Some(text) = self
+        let text = self
             .clipboard
             .as_mut()
-            .and_then(|clipboard| clipboard.get_text().ok())
-        else {
+            .and_then(|clipboard| clipboard.get_text().ok());
+        if self.live_page_has_clipboard_focus() {
+            let editor = self.clipboard_editor_state();
+            self.dispatch(UserAction::Paste { text, editor });
+            return;
+        }
+        let Some(text) = text else {
             return;
         };
         if self.tab.focus == FocusTarget::Page
@@ -5510,14 +5585,23 @@ impl DesktopWindow {
             // A slider has no text editor or frontend keyboard default. Let
             // the actor target current focus and apply an uncanceled key
             // against the live range, without waiting on a paint acknowledgement.
-            self.tab.pending_page_keys.push_back(PendingPageKey {
+            let pending = PendingPageKey {
                 form: Some((form, field)),
                 input: input.clone(),
                 text: None,
                 actor_default: true,
                 previewed: false,
-            });
-            self.dispatch(UserAction::Key(input.clone()));
+                clipboard: None,
+            };
+            if self.clipboard_key_pending() || !self.tab.queued_form_input.is_empty() {
+                self.tab
+                    .queued_form_input
+                    .push_back(FormInput::Key(pending));
+                self.dispatch_next_form_input();
+            } else {
+                self.tab.pending_page_keys.push_back(pending);
+                self.dispatch(UserAction::Key(input.clone()));
+            }
             return true;
         }
         self.sync_focused_form_style();
@@ -5582,11 +5666,15 @@ impl DesktopWindow {
         let previewed = (native_text_feedback_key(input, text.as_deref(), &control)
             || plain_contenteditable)
             && self.tab.form_editor.is_some()
+            && !self.clipboard_key_pending()
             && !self
                 .tab
                 .queued_form_input
                 .iter()
-                .any(|action| matches!(action, FormInput::Ime(_)));
+                .any(|action| match action {
+                    FormInput::Ime(_) => true,
+                    FormInput::Key(key) => key.clipboard.is_some(),
+                });
         if previewed {
             apply_editor_key(
                 self.tab.form_editor.as_mut().unwrap(),
@@ -5603,6 +5691,7 @@ impl DesktopWindow {
                 text,
                 actor_default,
                 previewed,
+                clipboard: None,
             }));
         self.dispatch_next_form_input();
         true
@@ -5610,6 +5699,13 @@ impl DesktopWindow {
 
     fn can_queue_form_input(&self) -> bool {
         self.tab.queued_form_input.len() + self.tab.pending_page_keys.len() < 4096
+    }
+
+    fn clipboard_key_pending(&self) -> bool {
+        self.tab
+            .pending_page_keys
+            .back()
+            .is_some_and(|key| key.clipboard.is_some())
     }
 
     fn dispatch_next_form_input(&mut self) {
@@ -5656,6 +5752,18 @@ impl DesktopWindow {
                     pending.form = target;
                     pending.previewed = false;
                 }
+            }
+            if let Some(clipboard) = pending.clipboard {
+                let input = pending.input.clone();
+                self.tab.pending_page_keys.push_back(pending);
+                // Resolve keydown in the actor's focused realm. As with an
+                // actor-owned edit, there is no paint dependency, but the
+                // frontend holds later keys until this default is known.
+                self.dispatch(match clipboard {
+                    ClipboardDefault::Copy => UserAction::PageCopyKey(input),
+                    ClipboardDefault::Paste => UserAction::PagePasteKey(input),
+                });
+                break;
             }
             let node = pending.form.and_then(|(form, field)| {
                 self.tab
@@ -5848,10 +5956,6 @@ impl DesktopWindow {
                 self.dispatch(UserAction::Reload);
                 return;
             }
-            if character.eq_ignore_ascii_case("c") {
-                self.copy(false);
-                return;
-            }
             // Select-all of a page without a live Document; a live page
             // selects its own as the key's default action.
             if character.eq_ignore_ascii_case("a")
@@ -5863,10 +5967,6 @@ impl DesktopWindow {
             }
             if character.eq_ignore_ascii_case("x") {
                 self.copy(true);
-                return;
-            }
-            if character.eq_ignore_ascii_case("v") {
-                self.paste();
                 return;
             }
         }
@@ -5911,6 +6011,42 @@ impl DesktopWindow {
             repeat: event.repeat,
             composing: self.composing,
         };
+        let clipboard = if pressed && local_shortcut && command {
+            match &input.key {
+                Key::Character(key) if key.eq_ignore_ascii_case("c") => {
+                    Some(ClipboardDefault::Copy)
+                }
+                Key::Character(key) if key.eq_ignore_ascii_case("v") => {
+                    Some(ClipboardDefault::Paste)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(action) = clipboard {
+            if !self.live_page_has_clipboard_focus() {
+                match action {
+                    ClipboardDefault::Copy => self.copy(false),
+                    ClipboardDefault::Paste => self.paste(),
+                }
+            } else if self.can_queue_form_input() {
+                self.tab
+                    .queued_form_input
+                    .push_back(FormInput::Key(PendingPageKey {
+                        form: None,
+                        input,
+                        text: None,
+                        actor_default: false,
+                        previewed: false,
+                        clipboard: Some(action),
+                    }));
+                self.dispatch_next_form_input();
+            } else {
+                self.stop_current_page();
+            }
+            return;
+        }
         if self.pointer_lock.is_some() {
             self.dispatch(UserAction::Key(input));
             return;
@@ -6018,14 +6154,27 @@ impl DesktopWindow {
         {
             // UI Events keydown/keyup target live DOM focus. Wait for cancellation before
             // running page scrolling/activation defaults; UA shortcuts above remain native.
-            self.tab.pending_page_keys.push_back(PendingPageKey {
+            let pending = PendingPageKey {
                 form: None,
                 input: input.clone(),
                 text: None,
                 actor_default: false,
                 previewed: false,
-            });
-            self.dispatch(UserAction::Key(input));
+                clipboard: None,
+            };
+            if !self.tab.queued_form_input.is_empty() || self.clipboard_key_pending() {
+                if self.can_queue_form_input() {
+                    self.tab
+                        .queued_form_input
+                        .push_back(FormInput::Key(pending));
+                    self.dispatch_next_form_input();
+                } else {
+                    self.stop_current_page();
+                }
+            } else {
+                self.tab.pending_page_keys.push_back(pending);
+                self.dispatch(UserAction::Key(input));
+            }
             return;
         }
         if self.tab.focus == FocusTarget::Page
@@ -8487,18 +8636,47 @@ impl DesktopWindow {
         true
     }
 
-    /// Clipboard API writes that passed the page's permission check (transient
-    /// activation) go to the native system clipboard; the page learns the result.
+    /// Accepted Clipboard API writes go to the native system clipboard, with
+    /// all supplied text representations published as one clipboard offer.
     fn sync_clipboard_writes(&mut self) {
-        while let Some((request, text)) = self.tab.browser.take_clipboard_write() {
-            let ok = self
-                .clipboard
-                .as_mut()
-                .is_some_and(|clipboard| clipboard.set_text(text).is_ok());
+        while let Some((request, contents)) = self.tab.browser.take_clipboard_write_formats() {
+            let ok = self.clipboard.as_mut().is_some_and(|clipboard| {
+                match (contents.text, contents.html) {
+                    (None, Some(html)) => Self::write_html_clipboard(clipboard, html),
+                    (Some(text), Some(html)) => clipboard.set_html(html, Some(text)).is_ok(),
+                    (Some(text), None) => clipboard.set_text(text).is_ok(),
+                    (None, None) => clipboard.clear().is_ok(),
+                }
+            });
             self.tab
                 .browser
                 .handle_action(UserAction::ClipboardResult { request, ok });
         }
+    }
+
+    fn write_html_clipboard(clipboard: &mut arboard::Clipboard, html: String) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            use wl_clipboard_rs::copy::{Error, MimeType, Options, Source};
+            // Clipboard API #writing-to-clipboard: arboard's Wayland
+            // defaults would advertise text/plain with the raw HTML bytes
+            // when there is no authored plain text alternate.
+            let mut options = Options::new();
+            options.omit_additional_text_mime_types(true);
+            match options.copy(
+                Source::Bytes(Box::from(html.as_bytes())),
+                MimeType::Specific(String::from("text/html")),
+            ) {
+                Ok(()) => return true,
+                // As when arboard initializes, give X11 a chance when
+                // Wayland data control isn't available.
+                Err(
+                    Error::WaylandConnection(_) | Error::MissingProtocol { .. } | Error::NoSeats,
+                ) => {}
+                Err(_) => return false,
+            }
+        }
+        clipboard.set_html(html, None).is_ok()
     }
 
     /// HTML #show-the-picker,-if-applicable: show a page's file prompt in the native dialog
@@ -9541,7 +9719,7 @@ impl DesktopWindow {
         // the selection gesture began with the page's press above.
     }
 
-    fn handle_scroll(&mut self, delta: MouseScrollDelta) {
+    fn handle_scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
         if self.pointer_lock.is_some() {
             let (dx, dy) = match delta {
                 MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * 40.0, -f64::from(y) * 40.0),
@@ -9597,16 +9775,56 @@ impl DesktopWindow {
             .scene
             .as_ref()
             .map_or_else(Vec::new, |scene| scene.scroll_chain_at(self.pointer));
+        if self.tab.browser.page_is_live() {
+            let Some(scene) = &self.scene else { return };
+            if !scene.content_viewport.contains(self.pointer) {
+                return;
+            }
+            let actor_default = self.tab.browser.wheel_needs_actor_default();
+            let input = trust::js::WheelInput {
+                target_hint: scene.page_hit_at(self.pointer).and_then(|hit| hit.actor),
+                position: CssPoint::new(
+                    self.pointer.x - scene.content_viewport.x,
+                    self.pointer.y - scene.content_viewport.y,
+                ),
+                delta: remaining,
+                metadata: self.pointer_metadata(),
+                at: std::time::Instant::now(),
+                begins: phase == TouchPhase::Started,
+                ends: matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled),
+                frontend_default: !actor_default,
+                chain: chain
+                    .iter()
+                    .filter_map(|container| {
+                        Some(trust::js::WheelScrollport {
+                            node: container.actor?,
+                            axes: [container.horizontal, container.vertical],
+                            contain_overscroll: container.contain_overscroll,
+                        })
+                    })
+                    .collect(),
+            };
+            // A proven uncancelable event still runs in the actor's input
+            // order ahead of the canonical scroll positions. The existing
+            // retained default can update pixels without waiting for JS.
+            self.dispatch(UserAction::PageWheel(input));
+            if actor_default {
+                return;
+            }
+        }
         for mut container in chain {
             // Accumulate wheel samples even before their first redraw, including
             // static documents which have no actor.
             let key = container.actor.unwrap_or(container.node);
-            if let Some(offset) = self
-                .tab
-                .page_layout
-                .as_ref()
-                .and_then(|cache| cache.scroll_offsets.get(&key))
-            {
+            let committed = container
+                .actor
+                .and_then(|id| self.tab.browser.interaction().nested_scroll.get(&id));
+            if let Some(offset) = committed.or_else(|| {
+                self.tab
+                    .page_layout
+                    .as_ref()
+                    .and_then(|cache| cache.scroll_offsets.get(&key))
+            }) {
                 container.offset = *offset;
             }
             let (next, residual) = scroll_container_delta(&container, remaining);
@@ -10501,7 +10719,7 @@ impl DesktopWindow {
                 }
                 native_pointer::release();
             }
-            WindowEvent::MouseWheel { delta, .. } => self.handle_scroll(delta),
+            WindowEvent::MouseWheel { delta, phase, .. } => self.handle_scroll(delta, phase),
             WindowEvent::Touch(touch) => {
                 self.rollback_editor_preview_for_pointer();
                 self.handle_touch(touch);
@@ -11623,6 +11841,7 @@ mod tests {
             text: text.map(str::to_owned),
             actor_default: text.is_some() || state == KeyState::Released,
             previewed: false,
+            clipboard: None,
         };
         let keys = || {
             [
@@ -11785,6 +12004,7 @@ mod tests {
                 text: Some(text.into()),
                 actor_default: true,
                 previewed: true,
+                clipboard: None,
             })
             .collect();
         // No actor/task/paint acknowledgement is needed to show this burst.
@@ -12831,6 +13051,114 @@ mod tests {
         recompose(&mut app);
         app.set_focus(FocusTarget::Page);
         app
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn static_actor_handoff_adopts_pixels_and_reflows_changed_inputs() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        let mut app = static_page_app(&event_loop, "<p>Before</p>");
+        app.tab.page_layout = None;
+        app.scene = None;
+        const PAGE: &str = r#"<!doctype html>
+            <div id=probe style="width:25vw;height:30px;background:#156b48">Before</div>
+            <script>
+            const probe = document.getElementById('probe');
+            probe.addEventListener('click', () => { probe.textContent = 'Settled'; }, { once:true });
+            </script>"#;
+        static PAGES: [(&str, &str); 1] = [("/retire", PAGE)];
+        let (base, requests) = serve_pages(&PAGES).await;
+        let viewport = app.browser_viewport();
+        app.tab.browser.handle_action(UserAction::Resize(viewport));
+        app.navigate(format!("{base}/retire"));
+        wait_for_app(&mut app, "the resident page", |app| {
+            app.tab.browser.page_is_live()
+                && app
+                    .tab
+                    .browser
+                    .current_page()
+                    .and_then(|page| page.rendered_page())
+                    .is_some()
+        })
+        .await;
+        app.ensure_page_layout(viewport);
+        let generation = app.tab.browser.document_generation();
+        let cached = app.tab.page_layout.as_ref().unwrap();
+        let before = cached.layout.clone();
+        let activation = before
+            .paint
+            .primitives
+            .iter()
+            .find_map(|command| {
+                let DisplayCommand::HitRegion(region) = command else {
+                    return None;
+                };
+                region
+                    .link
+                    .as_ref()
+                    .filter(|link| matches!(link, Link::JsClick { .. }))
+                    .cloned()
+            })
+            .unwrap();
+        app.tab
+            .browser
+            .handle_action(UserAction::Activate(activation));
+        wait_for_app(&mut app, "the final actor handoff", |app| {
+            !app.tab.browser.page_is_live() && app.tab.browser.page_render_is_final()
+        })
+        .await;
+        let final_page = app
+            .tab
+            .browser
+            .current_page()
+            .unwrap()
+            .rendered_page()
+            .unwrap();
+        assert_eq!(final_page.viewport.width, viewport.width);
+        assert_eq!(final_page.viewport.height, viewport.height);
+        let final_layout = final_page.layout.clone();
+        assert!(!Arc::ptr_eq(&before, &final_layout));
+        assert!(final_layout.paint.primitives.iter().any(|command| {
+            matches!(command, DisplayCommand::GlyphRun {shaped, ..} if shaped.text == "Settled")
+        }));
+        app.ensure_page_layout(viewport);
+        assert!(Arc::ptr_eq(
+            &app.tab.page_layout.as_ref().unwrap().layout,
+            &final_layout
+        ));
+
+        app.relayout_cached_page();
+        app.ensure_page_layout(viewport);
+        let input_relayout = app.tab.page_layout.as_ref().unwrap().layout.clone();
+        assert!(!Arc::ptr_eq(&input_relayout, &final_layout));
+
+        // A same-document fragment updates the static source URL even at the
+        // same viewport. That stale presentation must be rebuilt.
+        app.tab
+            .browser
+            .handle_action(UserAction::Navigate(format!("{base}/retire#probe")));
+        assert_eq!(app.tab.browser.document_generation(), generation);
+        app.ensure_page_layout(viewport);
+        let fragment_page = app.tab.page_layout.as_ref().unwrap();
+        assert_eq!(fragment_page.document.base.fragment(), Some("probe"));
+        assert!(!Arc::ptr_eq(&fragment_page.layout, &input_relayout));
+
+        let resized = CssSize::new(viewport.width / 2.0, viewport.height);
+        app.tab.browser.handle_action(UserAction::Resize(resized));
+        app.ensure_page_layout(resized);
+        let rebuilt = app.tab.page_layout.as_ref().unwrap();
+        assert_eq!(rebuilt.viewport, resized);
+        assert!(rebuilt.layout.paint.primitives.iter().any(|command| {
+            matches!(command, DisplayCommand::Fill {
+                shape: PaintShape::Rect(rect),
+                brush: PaintBrush::Solid(PaintColor::Rgba(21, 107, 72, 255)),
+            } if (rect.width - resized.width / 4.0).abs() < 0.01)
+        }));
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     fn recompose(app: &mut DesktopWindow) {
