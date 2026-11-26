@@ -1464,7 +1464,7 @@ fn initial_navigation<'s>(
         referrer_policy: policy,
         service_worker: fetch::for_context(state, context),
         origin: Some(origin_client),
-        window_context: Some(context),
+        module_context: Some(context),
     };
     if let Some(loader) = state.early_imports.borrow_mut().get_mut(&context) {
         loader.page = creation;

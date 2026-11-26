@@ -1424,7 +1424,7 @@ impl SelectorDependencies {
         top.map(|(_, root)| root)
     }
 
-    fn structure_impact(&self, dom: &Dom, parent: NodeId) -> (bool, bool) {
+    fn structure_impact(&self, dom: &Dom, parent: NodeId, changed: &[NodeId]) -> (bool, bool) {
         let (mut siblings, mut children) = (false, false);
         self.empty_keys.any(dom, parent, |index| {
             if let StructureDependency::Empty {
@@ -1439,6 +1439,23 @@ impl SelectorDependencies {
             siblings
         });
         if children {
+            // Selectors 4 #the-empty-pseudo: a direct element child
+            // outside a known edit keeps the parent nonempty on both sides.
+            // Detach can still see the departing node, so exclude it and
+            // bound the search across runs of comments or text. Only cancel
+            // the sibling escalation. The local restyle still covers child
+            // ranks and adjacency without another scan of the child list.
+            const MAX_EMPTY_WITNESS_CHILDREN: usize = 32;
+            if siblings
+                && let [edited] = changed
+                && *edited != parent
+                && dom
+                    .child_iter(parent)
+                    .take(MAX_EMPTY_WITNESS_CHILDREN)
+                    .any(|node| node != *edited && dom.tag_name(node).is_some())
+            {
+                siblings = false;
+            }
             return (siblings, children);
         }
         // Each remaining form only adds `children`; stop at the first proof.
@@ -1944,7 +1961,6 @@ impl Dom {
         self.mark_dom_revision_attributed();
         for &subject in &subjects {
             self.paint_journal.note(subject);
-            self.dirty_nodes.push((subject, DirtyKind::Attr));
             self.record_geometry_dirty(subject, DirtyKind::Attr);
         }
         true
@@ -2012,7 +2028,6 @@ impl Dom {
         }
         self.invalidate_style_subtree(host, true);
         self.paint_journal.note(host);
-        self.dirty_nodes.push((host, DirtyKind::Attr));
         self.record_geometry_dirty(host, DirtyKind::Attr);
     }
 
@@ -2523,7 +2538,7 @@ impl Dom {
                         && self.structure_may_change_validity(parent, changed)))
                 .then(|| {
                     let (empty_siblings, restyle_children) =
-                        dependencies.structure_impact(self, parent);
+                        dependencies.structure_impact(self, parent, changed);
                     let relational_root =
                         dependencies.relational_root(self, parent, changed, text_only);
                     (empty_siblings, restyle_children, relational_root)
@@ -2652,7 +2667,6 @@ impl Dom {
         self.invalidate_layout_ancestors(node);
         self.mark_dom_revision_attributed();
         self.paint_journal.note(node);
-        self.dirty_nodes.push((node, DirtyKind::Content));
         self.record_geometry_dirty(node, DirtyKind::Content);
     }
 
@@ -2695,7 +2709,6 @@ impl Dom {
         self.invalidate_layout_paths(roots);
         self.mark_dom_revision_keeping_slots_attributed();
         self.paint_journal.note_self(parent);
-        self.dirty_nodes.push((parent, DirtyKind::Content));
         // CSS Lists 3 #inheriting-counters / Content 3 #quote-values:
         // counters and quote depth follow elements and generated content.
         // This text-only change preserves their tree order and styles, so
@@ -3102,12 +3115,22 @@ mod tests {
             "a resource hint expired styles"
         );
         assert!(std::rc::Rc::ptr_eq(&stable, &dom.cascaded_maps(p)));
-        // Alternate and disabled sheets still change the set (CSSOM can
-        // enable them), and so does a hint that becomes a style sheet.
+        // HTML #rel-stylesheet creates a sheet on successful processing.
+        // CSSOM includes an associated alternate sheet in the sheet list.
         let alternate = dom.create_element("link");
         dom.set_attr(alternate, "rel", "alternate STYLESHEET");
+        dom.set_attr(alternate, "href", "/alternate.css");
+        dom.set_attr(alternate, "title", "Fixture alternate");
         dom.append(head, alternate);
+        assert_eq!(dom.style_epoch, sheets);
+        assert_eq!(dom.cssom_sheet_version(alternate), None);
+        dom.attach_sheet_to_link(
+            alternate,
+            crate::http::PageSheet::link("/alternate.css", "p{width:9px}"),
+            vec![],
+        );
         assert_ne!(dom.style_epoch, sheets);
+        assert!(dom.cssom_sheet_version(alternate).is_some());
         dom.computed_value(p, "width");
         let sheets = dom.style_epoch;
         dom.set_attr(hints[0], "rel", "stylesheet");
@@ -3208,6 +3231,57 @@ mod tests {
             }
             assert_style_values_match_cold(&mut dom);
         }
+    }
+
+    #[test]
+    fn nonempty_parent_keeps_sibling_styles_across_a_known_child_edit() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>
+             .dependent:is(:where(.peer):empty ~ :where(.dependent)){display:none}
+             .peer > :last-child{padding-left:7px}
+             </style><div><section id=peer class=peer><span id=existing>one</span></section>
+             <main id=dependent class=dependent>following sibling</main></div>",
+        );
+        let peer = dom.get_by_id("peer").unwrap();
+        let existing = dom.get_by_id("existing").unwrap();
+        let dependent = dom.get_by_id("dependent").unwrap();
+        let probe = dom.create_element("span");
+        let padding = |dom: &Dom, id| dom.computed_value_resolved(id, "padding-left");
+        let display = |dom: &Dom| dom.computed_value_resolved(dependent, "display");
+        let index = dom.style_index();
+        let dependencies = index.selector_dependencies.for_node(&dom, peer);
+        assert_eq!(dependencies.structure_impact(&dom, peer, &[]), (true, true));
+        assert_eq!(
+            dependencies.structure_impact(&dom, peer, &[peer]),
+            (true, true)
+        );
+        assert_eq!(padding(&dom, existing).as_deref(), Some("7px"));
+        assert_eq!(display(&dom).as_deref(), Some("block"));
+        let untouched = dom.cascaded_maps(dependent);
+
+        dom.append(peer, probe);
+        assert!(std::rc::Rc::ptr_eq(
+            &untouched,
+            &dom.cascaded_maps(dependent)
+        ));
+        assert_ne!(padding(&dom, existing).as_deref(), Some("7px"));
+        assert_eq!(padding(&dom, probe).as_deref(), Some("7px"));
+
+        dom.detach(probe);
+        assert!(std::rc::Rc::ptr_eq(
+            &untouched,
+            &dom.cascaded_maps(dependent)
+        ));
+        assert_eq!(padding(&dom, existing).as_deref(), Some("7px"));
+
+        // Removing the last element still changes the matching sibling, as
+        // does inserting the first element after the parent became empty.
+        dom.detach(existing);
+        assert_eq!(display(&dom).as_deref(), Some("none"));
+        assert_style_values_match_cold(&mut dom);
+        dom.append(peer, probe);
+        assert_eq!(display(&dom).as_deref(), Some("block"));
+        assert_style_values_match_cold(&mut dom);
     }
 
     #[test]

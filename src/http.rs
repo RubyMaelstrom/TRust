@@ -7414,16 +7414,16 @@ pub(crate) fn prefetch_parser_scripts(
                         return;
                     };
                     if module_script_response_allowed(response.status, &response.content_type)
+                        && response.url_list.last().is_none_or(|base| base == &url)
                         && cache.claim_module_import_scan(&url)
                     {
-                        let base = response.url_list.last().cloned().unwrap_or(url);
                         let fetched = cache.fetch_count();
                         crate::trust_js_backend::speculate_module_graph(
                             page,
                             runtime,
                             cache,
                             fetched,
-                            base,
+                            url,
                             &response.body,
                             service_worker,
                         );

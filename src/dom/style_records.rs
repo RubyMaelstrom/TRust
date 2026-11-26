@@ -150,7 +150,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 || index.has_container_units
                 || index.has_revert_layer
                 || self
-                    .attr(id, "style")
+                    .inline_style_attr(id)
                     .is_some_and(super::mentions_container_unit)
             {
                 return None;

@@ -321,7 +321,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             && !index.has_container_queries
             && !index.has_container_units
             && !self
-                .attr(id, "style")
+                .inline_style_attr(id)
                 .is_some_and(super::mentions_container_unit)
             && index.slotted_rules.is_empty()
             // CSS Shadow 1 #part: an element's part names (and exported
@@ -330,7 +330,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             && (index.part_rules.is_empty()
                 || (self.attr(id, "part").is_none() && self.attr(id, "exportparts").is_none()))
             && !self
-                .attr(id, "style")
+                .inline_style_attr(id)
                 .is_some_and(|text| text.to_ascii_lowercase().contains("revert-layer"))
             && !self
                 .style_view()
@@ -358,7 +358,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         depth.set(depth.get() + 1);
         let _preparing = Preparing(depth);
         if self
-            .attr(id, "style")
+            .inline_style_attr(id)
             .is_some_and(|text| text.len() > MAX_KEY_BYTES)
             || self
                 .style_view()
@@ -388,7 +388,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 .style_parent(id)
                 .map(|parent| Identity(Rc::downgrade(&self.prepare_computed_row(parent, 0)))),
             rules: self.matched_rules(id),
-            inline_text: self.attr(id, "style").map(str::to_owned),
+            inline_text: self.inline_style_attr(id).map(str::to_owned),
             inline_declarations: self.style_view().state.cssom_inline.get(&id).cloned(),
             hints,
         })

@@ -8258,8 +8258,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const tag = htmlElementName(el);
         if (tag !== "input" && tag !== "textarea") {
             const host = editingHostOf(el);
-            if (host) editableEdit(host, "insertText", text);
-            return;
+            // Report the edited host only for an accepted native insertion.
+            return host && editableEdit(host, "insertText", text) ? elementIdentity(host) : null;
         }
         const selection = controlSelection(el, false);
         if (!selection) return;
@@ -9500,8 +9500,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return names;
     }
     const declarationState = new WeakMap();
-    function declarationData(style) {
-        const state = declarationState.get(style);
+    function declarationData(style, state = declarationState.get(style)) {
         if (!state) throw new TypeError("Illegal invocation");
         if (state.read) {
             const raw = state.read();
@@ -9521,8 +9520,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return cssOp(internal ? "source" : "serialize", JSON.stringify(state.pairs));
     }
     function declarationChanged(state) {
+        if (state.owner) {
+            // CSSOM #update-style-attribute-for. Install the serialized attribute
+            // and its ordered declarations together before observable reactions.
+            setAttributeSteps(state.owner, "style", state, readInlineStyle, writeInlineStyle);
+            return;
+        }
         state.raw = cssOp("serialize", JSON.stringify(state.pairs));
         state.write(state.raw, state.pairs);
+    }
+    function declarationValue(state, name) {
+        const direct = state.pairs.find((v) => v[0] === name);
+        if (direct) {
+            const value = direct[1];
+            if (value.startsWith("\0trust-pending-box:") || value.startsWith("\0trust-pending-background:")) return "";
+            // CSSOM #serialize-a-css-component-value: <string>s, <url>s
+            // and numbers as #serialize-a-string, #serialize-a-url and
+            // <number> make them (`.5` reads back as `0.5`).
+            return name.startsWith("--") || !/["'(0-9]/.test(value)
+                ? value : cssOp("public-value", name, value);
+        }
+        return state.descriptors ? "" : cssOp("get", name, JSON.stringify(state.pairs));
+    }
+    function removeDeclaration(state, name) {
+        const names = state.descriptors ? [name] : cssNames(name);
+        const next = state.pairs.filter((v) => !names.includes(v[0]));
+        if (next.length !== state.pairs.length) {
+            state.pairs = next;
+            declarationChanged(state);
+        }
     }
     function cssLogicalGroup(name) {
         const edge = /^(margin|padding|border)-(top|right|bottom|left|inline-start|inline-end|block-start|block-end)(-width|-style|-color)?$/.exec(name);
@@ -9539,47 +9565,53 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class CSSStyleDeclaration {
         constructor(token) { if (token !== declarationState) throw new TypeError("Illegal constructor"); }
         get length() { return declarationData(this).pairs.length; }
-        item(index) { return declarationData(this).pairs[Number(index) >>> 0]?.[0] || ""; }
+        item(index) {
+            const state = declarationState.get(this);
+            if (!state) throw new TypeError("Illegal invocation");
+            if (!arguments.length) throw new TypeError("Index is required");
+            // Web IDL #js-unsigned-long: ToNumber rejects BigInt, then wrap to
+            // 32 bits. Conversion can replace the declarations before lookup.
+            index = +index >>> 0;
+            return declarationData(this, state).pairs[index]?.[0] || "";
+        }
         get parentRule() { return declarationData(this).parent; }
         get cssText() {
             return declarationText(this);
         }
         set cssText(value) {
-            const state = declarationData(this);
-            state.pairs = declarationParse(state, value == null ? "" : domString(value));
+            const state = declarationState.get(this);
+            if (!state) throw new TypeError("Illegal invocation");
+            state.pairs = declarationParse(state, domString(value));
             declarationChanged(state);
         }
         getPropertyValue(name) {
+            const state = declarationState.get(this);
+            if (!state) throw new TypeError("Illegal invocation");
             if (!arguments.length) throw new TypeError("Property name is required");
             name = cssPropertyName(domString(name));
-            const state = declarationData(this);
-            const direct = state.pairs.find((v) => v[0] === name);
-            if (direct) {
-                const value = direct[1];
-                if (value.startsWith("\0trust-pending-box:") || value.startsWith("\0trust-pending-background:")) return "";
-                // CSSOM #serialize-a-css-component-value: <string>s, <url>s
-                // and numbers as #serialize-a-string, #serialize-a-url and
-                // <number> make them (`.5` reads back as `0.5`).
-                return name.startsWith("--") || !/["'(0-9]/.test(value)
-                    ? value : cssOp("public-value", name, value);
-            }
-            return state.descriptors ? "" : cssOp("get", name, JSON.stringify(state.pairs));
+            return declarationValue(declarationData(this, state), name);
         }
         getPropertyPriority(name) {
+            const state = declarationState.get(this);
+            if (!state) throw new TypeError("Illegal invocation");
             if (!arguments.length) throw new TypeError("Property name is required");
             name = cssPropertyName(domString(name));
-            const state = declarationData(this);
+            declarationData(this, state);
             const names = state.descriptors ? [name] : cssNames(name);
             return names.length && names.every((n) => state.pairs.some((v) => v[0] === n && v[2])) ? "important" : "";
         }
         setProperty(name, value, priority = "") {
+            const state = declarationState.get(this);
+            if (!state) throw new TypeError("Illegal invocation");
             if (arguments.length < 2) throw new TypeError("Property name and value are required");
-            const state = declarationData(this);
+            // Web IDL #dfn-create-operation-function: argument conversion can
+            // run author code, so synchronize the declaration block after it.
             name = cssPropertyName(domString(name));
-            value = value == null ? "" : domString(value);
-            priority = priority == null ? "" : domString(priority);
-            if (!value) { this.removeProperty(name); return; }
+            value = value === null ? "" : domString(value);
+            priority = priority === null ? "" : domString(priority);
+            if (!value) { removeDeclaration(declarationData(this, state), name); return; }
             if (priority && asciiLower(priority) !== "important") return;
+            declarationData(this, state);
             let pairs;
             if (state.descriptors) {
                 if (!state.descriptors.includes(name)) return;
@@ -9606,31 +9638,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (changed) declarationChanged(state);
         }
         removeProperty(name) {
+            const state = declarationState.get(this);
+            if (!state) throw new TypeError("Illegal invocation");
             if (!arguments.length) throw new TypeError("Property name is required");
             name = cssPropertyName(domString(name));
-            const state = declarationData(this), previous = this.getPropertyValue(name);
-            const names = state.descriptors ? [name] : cssNames(name);
-            const next = state.pairs.filter((v) => !names.includes(v[0]));
-            if (next.length !== state.pairs.length) { state.pairs = next; declarationChanged(state); }
+            declarationData(this, state);
+            const previous = declarationValue(state, name);
+            removeDeclaration(state, name);
             return previous;
         }
         get [Symbol.toStringTag]() { return "CSSStyleDeclaration"; }
     }
     // `quirks` reports whether the block's Document is in quirks mode, where
     // CSS Values 4 #deprecated-quirky-length lets `el.style.left = 90` mean 90px.
-    function declarationFor(read, write, parent = null, descriptors = null, quirks = () => false) {
+    const setDeclaration = Function.prototype.call.bind(CSSStyleDeclaration.prototype.setProperty);
+    function declarationFor(read, write, parent = null, descriptors = null, quirks = () => false, owner = null) {
         const target = new CSSStyleDeclaration(declarationState);
-        const state = { read, write, parent, descriptors, quirks, raw: undefined, pairs: [] };
+        const state = { read, write, parent, descriptors, quirks, owner, raw: undefined, pairs: [] };
         const proxy = new Proxy(target, {
             get(t, p, receiver) {
                 if (p in t || typeof p !== "string") return Reflect.get(t, p, receiver);
                 if (/^(0|[1-9]\d*)$/.test(p)) return declarationData(receiver).pairs[Number(p)]?.[0];
-                return receiver.getPropertyValue(kebab(p));
+                const name = cssPropertyName(kebab(p));
+                return declarationValue(declarationData(receiver), name);
             },
             set(t, p, v, receiver) {
                 if (p in t || typeof p !== "string") return Reflect.set(t, p, v, receiver);
                 if (/^(0|[1-9]\d*)$/.test(p)) return false;
-                receiver.setProperty(kebab(p), v); return true;
+                setDeclaration(receiver, kebab(p), v); return true;
             },
             has(t, p) { return p in t || typeof p === "string" && cssNames(kebab(p)).length > 0; },
             ownKeys() { return declarationData(proxy).pairs.map((_, i) => String(i)); },
@@ -9645,9 +9680,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         declarationState.set(target, state); declarationState.set(proxy, state);
         return proxy;
     }
+    function writeInlineStyle(element, _name, state) {
+        state.raw = __css_style("inline-update", String(nodeIds.get(element)), JSON.stringify(state.pairs));
+        return state.raw;
+    }
+    const inlineStyleAttribute = Symbol();
+    function readInlineStyle(element) {
+        // CSSOM declaration initialization and attribute change steps use
+        // (null, "style"), independently of qualified getAttribute("style").
+        const record = internalsFor(element);
+        const cache = record.ac || (record.ac = Object.create(null));
+        const value = cache[inlineStyleAttribute];
+        return value === undefined
+            ? (cache[inlineStyleAttribute] = __dom_attr_ns(nodeIds.get(element), "get", null, "style", null, null))
+            : value;
+    }
     function styleFor(el) {
-        return declarationFor(() => el.getAttribute("style") || "", (raw, pairs) => { el.setAttribute("style", raw); cssOp("inline-write", String(nodeIds.get(el)), JSON.stringify([raw, pairs])); },
-            null, null, () => __dom_document_quirks(nodeIds.get(el.ownerDocument)));
+        return declarationFor(() => readInlineStyle(el) || "", null, null, null,
+            () => __dom_document_quirks(nodeIds.get(el)), el);
     }
     // Web IDL #js-iterable: CSSOM's `getter CSSOMString item(unsigned long
     // index)` is an indexed property getter, so the interface prototype's
@@ -10098,6 +10148,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function fontSetLoading(set) {
         const own = fontSetState(set);
+        // DOM #concept-event-fire creates the event in the target's relevant
+        // realm. A shared face can update a set belonging to another Window.
+        if (own.realm !== fontRealm) return own.beginLoading();
         own.status = "loading";
         if (own.readyDone) {
             own.readyDone = false;
@@ -10114,6 +10167,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function fontSetLoaded(set, discovered = false) {
         const own = fontSetState(set);
         if (own.readyDone || own.syncing || own.checking || own.loading.size) return;
+        if (own.realm !== fontRealm) return own.finishLoading(discovered);
         // CSS Font Loading 3 #pending-on-the-environment and
         // #switch-the-fontfaceset-to-loaded (CSSWG 5e83e63e7561). A pending
         // document or stylesheet already prevents settlement, so a readiness
@@ -10138,7 +10192,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const own = {document, members:new Map(), css:new Map(), loading:new Set(), loaded:new Set(), failed:new Set(),
             status:"loaded", ready:null, resolveReady:null, readyDone:false, syncing:false, epoch:-1,
             installed:"", sentBytes:new Map(), checking:false, handlers:{}, realm:fontRealm,
-            sync:() => syncFontSet(set), use:() => loadUsedFonts(set)};
+            sync:() => syncFontSet(set), use:() => loadUsedFonts(set),
+            beginLoading:() => fontSetLoading(set), finishLoading:discovered => fontSetLoaded(set, discovered)};
         fontSlots(set).fontFaceSet = own;
         own.ready = new fontPromise(resolve => {own.resolveReady = resolve;});
         if (document) fontSources.add(new WeakRef(set));
@@ -10325,14 +10380,32 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return pending;
         } finally { own.checking = false; }
     }
-    fontControl.refreshFontSources = function () {
+    fontControl.refreshFontSources = function (settleReady = true) {
         fontSource(fontAdapter ? g : g.document);
         for (const reference of fontSources) {
             const set = reference.deref();
             if (!set) {fontSources.delete(reference); continue;}
-            if (!loadUsedFonts(set)) fontSetLoaded(set, true);
+            if (!loadUsedFonts(set) && settleReady) fontSetLoaded(set, true);
         }
     };
+    if (!fontAdapter) {
+        // HTML #update-the-rendering runs animation callbacks before layout.
+        // Synchronize CSS-connected faces without measuring here. A script
+        // reading FontFaceSet.ready still requests current layout directly.
+        fontControl.prepareRenderingFonts = function (localOnly = false) {
+            if (!localOnly) return updateDocumentObservers("prepareRenderingFonts");
+            fontSource(g.document);
+            return 0;
+        };
+        // CSS Font Loading #pending-on-the-environment and #font-face-set-ready:
+        // each layout round may discover new used faces, including fallback.
+        // Settle readiness after the rendering update's final layout.
+        fontControl.updateRenderingFonts = function (localOnly = false, settleReady = true) {
+            if (!localOnly) return updateDocumentObservers("updateRenderingFonts", settleReady);
+            fontControl.refreshFontSources(settleReady);
+            return 0;
+        };
+    }
     fontControl.fontStylesheetSettled = function () {
         // Only a stylesheet completing can clear this readiness condition
         // (HTML #link-type-stylesheet and #link-type-preload). Rendering
@@ -10801,23 +10874,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             value = String(value);
             const id = nodeIds.get(this);
             const read = () => __dom_attr_ns(id, "get", ns, localName, null, null);
-            const write = () => __dom_attr_ns(id, "set", ns, localName, prefix, value);
-            if (ns === null) return setAttributeSteps(this, localName, value, read, write, true);
+            const write = () => {
+                __dom_attr_ns(id, "set", ns, localName, prefix, value);
+                return value;
+            };
+            if (ns === null) return setAttributeSteps(this, localName, value, read, write);
             const old = read();
             write();
             attributesChanged(this);
-            ceAttrChanged(this, localName, old, value, ns);
             moAttr(this, localName, old, ns);
+            ceAttrChanged(this, localName, old, value, ns);
         }
         removeAttribute(n) {
             n = String(n);
             const id = nodeIds.get(this);
-            removeAttributeSteps(this, n, () => this.getAttribute(n), () => {
+            const entry = attributeEntryByName(this, n);
+            if (!entry) return;
+            const [namespace, , localName] = entry;
+            removeAttributeSteps(this, localName, () => readAttributeByName(this, n), () => {
                 // The removed attribute's Attr node keeps its value, detached.
-                const entry = attributeEntryByName(this, n);
-                if (entry) detachAttrNode(this, entry[0], entry[2]);
+                detachAttrNode(this, namespace, localName);
                 __dom_remove_attr(id, n);
-            });
+            }, namespace);
         }
         // DOM #dom-element-removeattributens.
         removeAttributeNS(namespace, localName) {
@@ -10825,18 +10903,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const ns = namespace == null || namespace === "" ? null : domString(namespace);
             localName = domString(localName);
             const id = nodeIds.get(this);
-            const read = () => __dom_attr_ns(id, "get", ns, localName, null, null);
-            const remove = () => {
+            const old = __dom_attr_ns(id, "get", ns, localName, null, null);
+            if (old === null) return;
+            removeAttributeSteps(this, localName, () => old, () => {
                 detachAttrNode(this, ns, localName);
                 __dom_attr_ns(id, "remove", ns, localName, null, null);
-            };
-            if (ns === null) return removeAttributeSteps(this, localName, read, remove, true);
-            const old = read();
-            if (old === null) return;
-            remove();
-            attributesChanged(this);
-            ceAttrChanged(this, localName, old, null, ns);
-            moAttr(this, localName, old, ns);
+            }, ns);
         }
         hasAttribute(n) { return this.getAttribute(n) !== null; }
         // DOM #dom-element-getattributens.
@@ -11383,6 +11455,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (__dom_scroll_set(nodeIds.get(this), this.scrollTop, v)) queueElementScroll(this);
         }
     }
+    const readAttributeByName = Function.prototype.call.bind(Element.prototype.getAttribute);
 
     // --- per-interface element prototypes (the DOM IDL hierarchy) -------------
     // Each type-specific IDL accessor (options on <select>, the media state on
@@ -24215,25 +24288,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const entry = elementAttributeEntries(element)[index];
         return entry ? elementAttrNode(element, entry[0], entry[1], entry[2]) : null;
     }
-    // The attribute change steps of setAttribute and null-namespace
-    // setAttributeNS (DOM #concept-element-attributes-change, then HTML's
-    // steps for the element's own attributes). `read` returns the attribute's
-    // current value and `write` changes it in the arena. setAttribute reports
-    // the folded name to attributeChangedCallback; setAttributeNS its exact
-    // local name.
-    // setAttribute's old-value read and its write; the steps below pass the
-    // element, name and value, which per-call closures used to capture.
-    function readAttributeByName(element, name) { return element.getAttribute(name); }
-    function writeAttributeByName(element, name, value) { __dom_set_attr(nodeIds.get(element), name, value); }
-    function setAttributeSteps(element, n, v, read, write, exactName = false) {
+    // DOM #handle-attribute-changes. A qualified write normally sets the
+    // null-namespace name provided by the caller. Otherwise the host returns
+    // the actual namespace and local name (including HTML ASCII folding).
+    function writeAttributeByName(element, name, value) {
+        return __dom_set_attr(nodeIds.get(element), name, value) ?? value;
+    }
+    function setAttributeSteps(element, n, v, read, write) {
         const lower = n.toLowerCase();
         // The element's own local name (never changes) selects the
         // element-specific attribute change steps below.
         const localName = nodeLocalName(element);
-        // HTMLScriptElement's force-async flag is cleared whenever its
-        // async content attribute is added. Removing it later must not
-        // restore force-async (HTML "prepare the script element").
-        if (lower === "async" && localName === "script") internalsFor(element).trustForceAsync = false;
         const old = (internalsFor(element).ceUpgraded || MO.length) ? read(element, n) : null;
         const linkOld = ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(lower) &&
             localName === "link" ? read(element, n) : undefined;
@@ -24243,8 +24308,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML's dialog `open` and popover attribute change steps.
         const topLayerOld = (lower === "open" && localName === "dialog") || lower === "popover"
             ? read(element, n) : undefined;
-        write(element, n, v);
+        const changed = write(element, n, v);
         attributesChanged(element);
+        if (typeof changed === "string") {
+            v = changed;
+        } else {
+            const namespace = changed[0];
+            n = changed[1];
+            if (namespace !== null) {
+                moAttr(element, n, old, namespace);
+                ceAttrChanged(element, n, old, v, namespace);
+                return;
+            }
+        }
+        // HTMLScriptElement's force-async flag is cleared when the async
+        // content attribute is added (HTML "prepare the script element").
+        if (lower === "async" && localName === "script") internalsFor(element).trustForceAsync = false;
+        // DOM #handle-attribute-changes queues this record before reactions.
+        // A custom element callback can mutate again or synchronously take it.
+        moAttr(element, n, old);
         if (topLayerOld !== undefined) topLayerAttributeChanged(element, lower, topLayerOld, v);
         if (handlerOld !== undefined) eventHandlerAttributeChanged(element, lower, handlerOld, v);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
@@ -24254,8 +24336,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             inputCheckedAttributeChanged(element, true);
         if (n === "href" && localName === "base") baseHrefCache = null;
         if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
-        ceAttrChanged(element, exactName ? n : lower, old, v);
-        moAttr(element, n, old);
+        ceAttrChanged(element, n, old, v);
         // DOM §4.2.2.4: changing a light child's `slot`, or a slot's
         // `name`, can change the assigned-node lists and must signal the
         // affected slots at the next microtask checkpoint.
@@ -24277,7 +24358,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // The removal counterpart of setAttributeSteps; `remove` detaches the
     // attribute's Attr node and removes the attribute from the arena.
-    function removeAttributeSteps(element, n, read, remove, exactName = false) {
+    function removeAttributeSteps(element, n, read, remove, namespace) {
+        if (namespace !== null) {
+            const old = read();
+            remove();
+            attributesChanged(element);
+            moAttr(element, n, old, namespace);
+            ceAttrChanged(element, n, old, null, namespace);
+            return;
+        }
         const lower = n.toLowerCase();
         const localName = nodeLocalName(element);
         const old = (internalsFor(element).ceUpgraded || MO.length) ? read() : null;
@@ -24289,6 +24378,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ? read() : undefined;
         remove();
         attributesChanged(element);
+        moAttr(element, n, old);
         if (linkOld !== undefined && linkOld !== null) linkAttributeChanged(element, lower, linkOld);
         if (topLayerOld !== undefined && topLayerOld !== null)
             topLayerAttributeChanged(element, lower, topLayerOld, null);
@@ -24302,8 +24392,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             inputCheckedAttributeChanged(element, false);
         if (n === "href" && localName === "base") baseHrefCache = null;
         if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
-        ceAttrChanged(element, exactName ? n : lower, old, null);
-        moAttr(element, n, old);
+        ceAttrChanged(element, n, old, null);
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
         // Removing src/srcdoc re-runs "process the iframe attributes".
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element); }
@@ -32842,20 +32931,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_set_inner_html(nodeIds.get(fragment), html, false, element ? nodeIds.get(element) : null);
             return fragment;
         }
-        // CSSOM View #dom-range-getclientrects: the border boxes of the
-        // selected elements whose parents are not selected, then the boxes
-        // of the selected Text. Text geometry is not attributed to DOM text
-        // offsets by layout, so a Text boundary contributes the selected
-        // elements around it only.
+        // CSSOM View #dom-range-getclientrects.
         getClientRects() { return createDOMRectList(rangeClientRects(liveRangeState(this))); }
         // CSSOM View #dom-range-getboundingclientrect.
         getBoundingClientRect() {
             const rects = rangeClientRects(liveRangeState(this));
             if (!rects.length) return createDOMRect(0, 0, 0, 0);
-            const nonEmpty = rects.filter((r) => r.width !== 0 && r.height !== 0);
-            if (!nonEmpty.length) return createDOMRect(rects[0].x, rects[0].y, rects[0].width, rects[0].height);
+            if (!rects.some((r) => r.width !== 0 && r.height !== 0)) return rects[0];
             let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-            for (const r of nonEmpty) {
+            for (const r of rects) {
+                if (r.width === 0 && r.height === 0) continue;
                 left = Math.min(left, r.left); top = Math.min(top, r.top);
                 right = Math.max(right, r.right); bottom = Math.max(bottom, r.bottom);
             }
@@ -32874,18 +32959,73 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         Object.defineProperty(Range, name, descriptor);
         Object.defineProperty(Range.prototype, name, descriptor);
     }
-    // CSSOM View #dom-range-getclientrects step 1: empty when the range is
-    // not in the document.
+    // CSSOM View #dom-range-getclientrects. Each boundary path limits a
+    // child interval. Siblings wholly between those paths need no separate
+    // DOM boundary-point comparison or repeated sibling indexing.
+    function rangeRectBoundaryPath(node, ancestor) {
+        const path = new Map();
+        while (!rangeSame(node, ancestor)) {
+            const parent = rangeParent(node);
+            path.set(nodeIds.get(parent), node);
+            node = parent;
+        }
+        return path;
+    }
     function rangeClientRects(state) {
-        if (!state.startNode.isConnected || !state.endNode.isConnected) return [];
+        const {startNode, startOffset, endNode, endOffset} = state;
+        if (!startNode.isConnected || !endNode.isConnected) return [];
         const rects = [];
-        (function visit(node) {
-            for (const child of nodeChildren(node)) {
-                if (rangeContainsNode(state, child)) {
-                    if (child.nodeType === 1) for (const r of Element.prototype.getClientRects.call(child)) rects.push(r);
-                } else if (rangeContains(child, state.startNode) || rangeContains(child, state.endNode)) visit(child);
+        const document = rangeNodeDocument(startNode);
+        const view = document.defaultView || g;
+        const scrollX = view.scrollX || 0, scrollY = view.scrollY || 0;
+        function appendText(node, from, to) {
+            const boxes = __dom_text_rects(nodeIds.get(node), from, to, scrollX, scrollY);
+            if (boxes) for (let i = 0; i < boxes.length; i += 4)
+                rects.push(createDOMRect(boxes[i], boxes[i + 1], boxes[i + 2], boxes[i + 3]));
+        }
+        const ancestor = rangeCommonAncestor(state);
+        if (ancestor.nodeType === 3 || ancestor.nodeType === 4) {
+            appendText(ancestor, startOffset, endOffset);
+            return rects;
+        }
+        const startPath = rangeRectBoundaryPath(startNode, ancestor);
+        const endPath = rangeRectBoundaryPath(endNode, ancestor);
+        const stack = [[ancestor, false]];
+        while (stack.length) {
+            const [node, selectedParent] = stack.pop();
+            const type = node.nodeType;
+            // Comments, processing instructions and doctypes have no
+            // selectable box descendants. Their offsets can be data offsets.
+            if (type !== 1 && type !== 3 && type !== 4 && type !== 9 && type !== 11) continue;
+            const first = rangeSame(node, startNode), last = rangeSame(node, endNode);
+            const fromChild = startPath.get(nodeIds.get(node)), toChild = endPath.get(nodeIds.get(node));
+            const selected = !first && !last && !fromChild && !toChild;
+            if (type === 3 || type === 4) {
+                // A range across multiple nodes cannot have a caret at a
+                // Text endpoint whose local selection has length zero.
+                // The host clips the open upper bound to laid-out Text.
+                if (!last || endOffset > 0)
+                    appendText(node, first ? startOffset : 0, last ? endOffset : 0xffffffff);
+                continue;
             }
-        })(rangeCommonAncestor(state));
+            let parentBoxSelected = selectedParent;
+            if (type === 1 && selected && !parentBoxSelected) {
+                const rect = clientBoxRect(node);
+                if (rect) {
+                    rects.push(rect);
+                    parentBoxSelected = true;
+                } else {
+                    // CSS Display #box-generation: display:contents hoists
+                    // its children. A selected transparent wrapper has no
+                    // border area to stand in for its child boxes.
+                    parentBoxSelected = computedOf(node, "display") !== "contents";
+                }
+            }
+            const children = nodeChildren(node);
+            const from = first ? startOffset : fromChild ? rangeIndex(fromChild) : 0;
+            const to = last ? endOffset : toChild ? rangeIndex(toChild) + 1 : children.length;
+            for (let i = to - 1; i >= from; i--) stack.push([children[i], parentBoxSelected]);
+        }
         return rects;
     }
     g.AbstractRange = AbstractRange;
@@ -39123,9 +39263,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const now = Math.max(currentTime(), frameTime);
         timers.now = now;
         __clockSync();
+        trust.prepareRenderingFonts(true);
         // HTML #update-the-rendering: "run the fullscreen steps" precedes the
         // animation frame callbacks.
-        trust.refreshFontSources();
         runFullscreenSteps();
         // HTML #update-the-rendering: the context lost steps run after the
         // fullscreen steps and before the animation frame callbacks.

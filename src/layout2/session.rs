@@ -43,6 +43,7 @@ pub(crate) struct LayoutFragments {
     pub(super) viewport: Viewport,
     pub(super) anchors: Vec<(NodeId, f32)>,
     single_boxes: OnceLock<measure::SingleBoxIndex>,
+    range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
     client_metrics: OnceLock<rustc_hash::FxHashMap<NodeId, [f32; 4]>>,
     used_bases: OnceLock<rustc_hash::FxHashMap<NodeId, super::UsedBasis>>,
@@ -76,6 +77,7 @@ impl LayoutFragments {
                 viewport,
                 anchors,
                 single_boxes: OnceLock::new(),
+                range_text: OnceLock::new(),
                 layout_boxes: OnceLock::new(),
                 client_metrics: OnceLock::new(),
                 used_bases: OnceLock::new(),
@@ -89,6 +91,38 @@ impl LayoutFragments {
         self.single_boxes
             .get_or_init(|| measure::SingleBoxIndex::new(&self.root, &self.fixed, &self.top_layer))
             .get(node)
+    }
+
+    pub(crate) fn text_range_rects(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        data: &str,
+        units: std::ops::Range<u32>,
+        viewport_scroll: crate::core::CssPoint,
+        frame_origin: crate::core::CssPoint,
+    ) -> Vec<crate::render::CssRect> {
+        self.range_text
+            .get_or_init(|| range_text::Index::new(&self.root, &self.fixed, &self.top_layer))
+            .rects(node, data, units, |owner| {
+                let (offset, pinned) =
+                    owner.map_or((crate::core::CssPoint::default(), false), |owner| {
+                        let tree = self.scroll_tree(dom);
+                        (
+                            tree.content_offset_at(dom, owner, viewport_scroll),
+                            tree.viewport_fixed(owner),
+                        )
+                    });
+                let scroll = if pinned {
+                    crate::core::CssPoint::default()
+                } else {
+                    viewport_scroll
+                };
+                crate::core::CssPoint::new(
+                    offset.x - frame_origin.x - scroll.x,
+                    offset.y - frame_origin.y - scroll.y,
+                )
+            })
     }
 
     /// Whether the complete projection can give `node` a border box
@@ -354,6 +388,7 @@ impl LayoutFragments {
             viewport,
             anchors: anchors.to_vec(),
             single_boxes: OnceLock::new(),
+            range_text: OnceLock::new(),
             layout_boxes: OnceLock::new(),
             client_metrics: OnceLock::new(),
             used_bases: OnceLock::new(),
@@ -430,6 +465,10 @@ impl LayoutFragments {
                 .single_boxes
                 .get()
                 .map_or(0, measure::SingleBoxIndex::retained_bytes)
+            + self
+                .range_text
+                .get()
+                .map_or(0, range_text::Index::retained_bytes)
             + self.fixed.capacity() * std::mem::size_of::<flow::Frag>()
             + self.top_layer.capacity() * std::mem::size_of::<flow::TopFrag>()
             + self.anchors.capacity() * std::mem::size_of::<(NodeId, f32)>()

@@ -37,6 +37,7 @@ struct Entry {
     // The live index installs these into the actual consuming tree scope.
     parsed: StyleIndex,
     fonts: Vec<crate::http::CssFontFace>,
+    hidden_subjects: Option<content_visibility::HiddenSubjects>,
     orders: usize,
     /// The last build that used this entry.
     used: u64,
@@ -46,6 +47,30 @@ struct Entry {
 impl Cache {
     pub fn retained_bytes(&self) -> usize {
         self.bytes + self.entries.capacity() * std::mem::size_of::<Entry>()
+    }
+
+    /// Necessary subjects depend on the parsed selectors and declaration
+    /// names, not on layer precedence or the base of a declaration URL.
+    /// Media conditions and quirks do determine which rules were parsed.
+    pub(super) fn hidden_subjects(
+        &mut self,
+        css: &str,
+        media: MediaEnvironment,
+    ) -> Option<&content_visibility::HiddenSubjects> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.media == media && entry.css.as_ref() == css)?;
+        if entry.hidden_subjects.is_none() {
+            let subjects = content_visibility::HiddenSubjects::from_rules(
+                &entry.parsed.scopes[&DOCUMENT_SCOPE],
+            );
+            let bytes = subjects.retained_bytes();
+            entry.bytes += bytes;
+            self.bytes += bytes;
+            entry.hidden_subjects = Some(subjects);
+        }
+        entry.hidden_subjects.as_ref()
     }
 
     /// Starts assembling a new sheet list.
@@ -113,6 +138,7 @@ impl Cache {
                 after,
                 parsed,
                 fonts: parsed_fonts,
+                hidden_subjects: None,
                 orders,
                 used: self.build,
                 bytes: 0,
@@ -310,6 +336,135 @@ mod tests {
             );
         }
         assert_eq!(cache.misses, 6);
+    }
+
+    #[test]
+    fn metadata_only_sheet_changes_keep_indexes_and_replace_name_registries() {
+        // Cascade 5 #cascade-order, CSS Animations #keyframes, and CSS
+        // Properties and Values #determining-registration use current sheet
+        // order for named declarations; selector indexes alone are reusable.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+              .fixture:has(> .trigger) { width: 40px; }
+              @keyframes pulse { to { opacity: .5; } }
+              @property --size { syntax: "<length>"; inherits: false; initial-value: 10px; }
+              @font-face { font-family: OldFace; src: local("Fixture Missing Face"); }
+              @counter-style base { system: cyclic; symbols: "x"; }
+              </style><div id="target" class="fixture"><span id="child"></span></div>"#,
+        );
+        let target = dom.get_by_id("target").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let head = dom
+            .descendants(DOCUMENT)
+            .find(|&id| dom.tag_name(id) == Some("head"))
+            .unwrap();
+        let initial_bucket = dom.style_index().buckets[&DOCUMENT].by_class["fixture"].as_ptr();
+        assert_eq!(
+            dom.computed_value(target, "--size").as_deref(),
+            Some("10px")
+        );
+        assert_ne!(dom.computed_value(target, "width").as_deref(), Some("40px"));
+
+        let suffix = dom.create_element("style");
+        dom.set_text(
+            suffix,
+            r#"
+            @keyframes pulse { to { opacity: .8; } }
+            @property --size { syntax: "<length>"; inherits: false; initial-value: 22px; }
+            @font-face { font-family: NewFace; src: local("Fixture Missing Face"); }
+            @counter-style badge { system: cyclic; symbols: "y"; }
+        "#,
+        );
+        dom.append(head, suffix);
+        let updated = dom.style_index();
+        assert_eq!(
+            updated.buckets[&DOCUMENT].by_class["fixture"].as_ptr(),
+            initial_bucket
+        );
+        assert_eq!(
+            updated.keyframes["pulse"].properties["opacity"][0]
+                .value
+                .parse::<f64>(),
+            Ok(0.8)
+        );
+        assert_eq!(
+            dom.computed_value(target, "--size").as_deref(),
+            Some("22px")
+        );
+        assert_eq!(
+            updated.font_faces[&DOCUMENT]
+                .iter()
+                .map(|f| f.family.as_str())
+                .collect::<Vec<_>>(),
+            ["OldFace", "NewFace"]
+        );
+        assert!(updated.counter_styles[&DOCUMENT].contains_key("badge"));
+        drop(updated);
+        dom.set_attr(child, "class", "trigger");
+        assert_eq!(dom.computed_value(target, "width").as_deref(), Some("40px"));
+
+        // CSSOM active-set and CSS Cascade order changes continue to take the
+        // full path when a newly applicable style rule would change the index.
+        dom.set_text(suffix, ".fixture:has(> .trigger) { width: 80px; }");
+        assert_eq!(dom.computed_value(target, "width").as_deref(), Some("80px"));
+        assert_eq!(
+            dom.computed_value(target, "--size").as_deref(),
+            Some("10px")
+        );
+        dom.set_attr(suffix, "media", "not all");
+        assert_eq!(dom.computed_value(target, "width").as_deref(), Some("40px"));
+        dom.set_attr(suffix, "media", "all");
+        assert_eq!(dom.computed_value(target, "width").as_deref(), Some("80px"));
+    }
+
+    #[test]
+    fn adopting_a_styled_shadow_tree_updates_selector_dependency_owner() {
+        let mut dom =
+            Dom::parse_document("<!doctype html><body id=body><iframe id=frame></iframe></body>");
+        let url = "https://same.test/";
+        dom.set_doc_url(Some(url::Url::parse(url).unwrap()));
+        let body = dom.get_by_id("body").unwrap();
+        let frame = dom.get_by_id("frame").unwrap();
+        dom.install_frame_document(frame, "<!doctype html><body></body>", url)
+            .unwrap();
+        let child_document = dom.frame_document(frame).unwrap();
+        let child_body = dom.frame_body(frame).unwrap();
+        let host = dom.create_element("div");
+        dom.append(body, host);
+        let shadow = dom.attach_shadow(host);
+        let sheet = dom.create_element("style");
+        dom.set_text(sheet, "div:has(> .trigger) { width: 40px; }");
+        dom.append(shadow, sheet);
+        let target = dom.create_element("div");
+        let trigger = dom.create_element("span");
+        dom.append(shadow, target);
+        dom.append(target, trigger);
+        assert_eq!(dom.style_index().rule_scope_documents[&shadow], DOCUMENT);
+        assert_ne!(dom.computed_value(target, "width").as_deref(), Some("40px"));
+
+        dom.adopt_node(child_document, host).unwrap();
+        dom.append(child_body, host);
+        assert_eq!(
+            dom.style_index().rule_scope_documents[&shadow],
+            child_document
+        );
+        assert_ne!(dom.computed_value(target, "width").as_deref(), Some("40px"));
+        dom.set_attr(trigger, "class", "trigger");
+        assert_eq!(dom.computed_value(target, "width").as_deref(), Some("40px"));
+    }
+
+    #[test]
+    fn keyframe_content_visibility_changes_recompute_visibility_flags() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style id="changing">@keyframes fade {to {opacity:.5}}</style>
+                <style> .example {width:10px;} </style><div class="example"></div>"#,
+        );
+        let style = dom.get_by_id("changing").unwrap();
+        assert!(!dom.style_index().has_content_visibility);
+        dom.set_text(style, "@keyframes fade {to {content-visibility:hidden}}");
+        assert!(dom.style_index().has_content_visibility);
+        dom.set_text(style, "@keyframes fade {to {opacity:0.5}}");
+        assert!(!dom.style_index().has_content_visibility);
     }
 
     #[test]

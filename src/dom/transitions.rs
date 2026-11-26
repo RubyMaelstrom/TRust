@@ -1544,7 +1544,7 @@ impl Dom {
                 self.hidden_cache.get_mut().slots.clear();
                 self.unattributed_geometry_change();
                 self.dirty_attributed = false;
-                self.dirty = true;
+                self.mark_presentation_dirty();
             }
         }
         state.values = values;

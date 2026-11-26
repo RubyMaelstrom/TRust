@@ -200,7 +200,11 @@ impl Worklet for AudioWorkletScope {
             return Ok(String::from("[]"));
         }
         let launch = &self.launch;
-        let Some((resolved, source)) = module_dependency_loader(
+        let Some(trust_js::FetchedModule {
+            request_url: resolved,
+            response_url,
+            source,
+        }) = module_dependency_loader(
             &launch.page,
             &launch.cookie_context,
             &launch.handle,
@@ -211,7 +215,8 @@ impl Worklet for AudioWorkletScope {
             url,
             launch.page.as_str(),
             None,
-        ) else {
+        )
+        else {
             return Err(String::from("AbortError:The module could not be fetched"));
         };
         let (page, cookie_context, handle, cache, fetched, environment) = (
@@ -222,9 +227,10 @@ impl Worklet for AudioWorkletScope {
             launch.fetched.clone(),
             launch.environment.clone(),
         );
-        let outcome = self.engine.eval_module_attrs_interruptible(
+        let outcome = self.engine.eval_fetched_module_interruptible(
             &source,
             &resolved,
+            response_url.as_deref(),
             move |specifier, referrer, module_type| {
                 module_dependency_loader(
                     &page,

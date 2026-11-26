@@ -1027,7 +1027,7 @@ impl Dom {
     /// cascaded box/font properties and SVG presentation property winners.
     fn svg_element_declarations(&self, id: NodeId) -> Vec<(String, String)> {
         let mut style = String::new();
-        if let Some(authored) = self.attr(id, "style") {
+        if let Some(authored) = self.inline_style_attr(id) {
             style.push_str(authored);
             style.push(';');
         }

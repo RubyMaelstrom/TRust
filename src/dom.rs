@@ -269,6 +269,10 @@ fn attribute_name_matches(name: &QualName, qualified: &str) -> bool {
     }
 }
 
+fn is_inline_style_attribute(name: &QualName) -> bool {
+    name.ns.is_empty() && name.local == local_name!("style")
+}
+
 /// DOM #concept-doctype: a document type node's name, public ID and system
 /// ID (empty strings when absent).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -765,9 +769,12 @@ pub struct Dom {
     /// HTML #update-a-style-block: style block updates awaiting the
     /// platform's load processing (see `style_load`).
     style_load: style_load::State,
-    /// Set by every tree/attribute mutation; the living page takes it
-    /// to decide whether a dispatch warrants re-extraction at all.
+    /// Set by every tree/attribute mutation or other paint-affecting update.
     dirty: bool,
+    /// The revision reached a presented tree, or its cause was unattributed.
+    presentation_dirty: bool,
+    /// First raw target that was disconnected when it was recorded.
+    detached_dirty_from: Option<usize>,
     /// Monotonic mutation counter (bumped with `dirty`); synchronous geometry
     /// and content-dependent visibility observe every mutation.
     epoch: u64,
@@ -1364,6 +1371,8 @@ impl Dom {
             autofocus,
             style_load,
             dirty,
+            presentation_dirty: _,
+            detached_dirty_from: _,
             epoch,
             window_names_epoch,
             style_value_epoch,
@@ -2040,6 +2049,8 @@ impl Dom {
             autofocus: autofocus::State::default(),
             style_load: style_load::State::default(),
             dirty: false,
+            presentation_dirty: false,
+            detached_dirty_from: None,
             epoch: 0,
             window_names_epoch: 0,
             style_value_epoch: 0,
@@ -2263,7 +2274,7 @@ impl Dom {
                 // ordinary tree-scope subject bucket. Preserve their full lookup.
                 let inline_cursor = self.cssom_inline.get(&id).map_or_else(
                     || {
-                        self.attr(id, "style").is_some_and(|style| {
+                        self.inline_style_attr(id).is_some_and(|style| {
                             // A `cursor` declaration spells the name, ASCII
                             // case-insensitively, unless it is escaped (CSS
                             // Syntax 3 #consume-escaped-code-point): parse
@@ -3061,7 +3072,6 @@ impl Dom {
             self.paint_journal.note(node);
             self.record_geometry_dirty(node, kind);
         }
-        self.dirty_nodes.extend(changed);
         true
     }
 
@@ -3122,12 +3132,42 @@ impl Dom {
 
     /// True when anything mutated since the last call; resets the flag.
     pub fn take_dirty(&mut self) -> bool {
+        self.presentation_dirty = false;
         std::mem::take(&mut self.dirty)
+    }
+
+    /// HTML #update-the-rendering can omit an update with no visible effect.
+    /// Keep DOM revisions and the synchronous geometry journal independent of
+    /// the page actor's presentation request.
+    pub(crate) fn take_presentation_dirty(&mut self) -> bool {
+        let needs_presentation = self.has_unpresented_changes();
+        self.take_dirty();
+        if let Some(start) = self.detached_dirty_from.take() {
+            // Inspect only from the first possibly detached write onward.
+            // Earlier targets were connected when recorded. If one moved,
+            // its removal also recorded its old parent. The presentation
+            // consumer may still need that parent and the pending fallback.
+            let mut targets = std::mem::take(&mut self.dirty_nodes);
+            debug_assert!(start <= targets.len());
+            let mut retained = start;
+            for index in start..targets.len() {
+                let target = targets[index];
+                if self.is_connected(target.0) {
+                    targets[retained] = target;
+                    retained += 1;
+                }
+            }
+            targets.truncate(retained);
+            if !targets.is_empty() {
+                self.dirty_nodes = targets;
+            }
+        }
+        needs_presentation
     }
 
     /// Observe pending DOM changes without consuming the next paint's flag.
     pub(crate) fn has_unpresented_changes(&self) -> bool {
-        self.dirty
+        self.dirty && self.presentation_dirty
     }
 
     /// Number of live native nodes, not an identity upper bound.
@@ -3184,6 +3224,7 @@ impl Dom {
     fn mark_dom_revision(&mut self) {
         self.paint_journal.global();
         self.mark_dom_revision_core();
+        self.presentation_dirty = true;
     }
 
     fn mark_dom_revision_core(&mut self) {
@@ -3200,6 +3241,13 @@ impl Dom {
         if *NET_TRACE.get_or_init(|| std::env::var_os("TRUST_NET_TRACE").is_some()) {
             LAST_MUTATION_MS.with(|c| c.set(crate::http::trace_ms()));
         }
+    }
+
+    /// A resource or used-value change can request presentation without
+    /// changing the DOM epoch.
+    fn mark_presentation_dirty(&mut self) {
+        self.dirty = true;
+        self.presentation_dirty = true;
     }
 
     /// `mark_dom_revision_attributed` for a change that leaves every tree's
@@ -3227,7 +3275,7 @@ impl Dom {
                 entry.check_retained_layout
             });
         if check_generated
-            || self.attr(id, "style").is_some_and(|v| {
+            || self.inline_style_attr(id).is_some_and(|v| {
                 let v = v.to_ascii_lowercase();
                 v.contains("counter-") || v.contains("quotes:")
             })
@@ -3247,10 +3295,31 @@ impl Dom {
 
     /// Coalesce per-node invalidations after accounting for nonlocal generated
     /// content dependencies. Attribute changes dominate content, then paint.
-    /// The queue stays bounded by the DOM even without intervening layout.
+    /// The CSSOM journal stays bounded by the DOM without intervening layout.
     fn record_local_geometry_dirty(&mut self, id: NodeId, kind: DirtyKind) {
-        if self.change_reaches_top_document(id, kind) {
-            self.top_document_revision = self.top_document_revision.wrapping_add(1);
+        // Detached attributes or child-list edits have no presented box.
+        // An insertion records its connected parent and revalidates the whole
+        // subtree. Removal likewise records the old parent. Use the composed
+        // tree so a nested Document or a shadow-tree target can request paint.
+        let connected = self.is_connected(id);
+        // The raw consumer receives concrete targets only for attributed batches.
+        if self.dirty_attributed {
+            if !connected {
+                self.detached_dirty_from
+                    .get_or_insert(self.dirty_nodes.len());
+            }
+            self.dirty_nodes.push((id, kind));
+        }
+        if connected {
+            self.presentation_dirty = true;
+            // An iframe's active Document has its own geometry. Its changes
+            // do not invalidate the container's border box.
+            if self.frame_owner(id).is_none()
+                && !(kind == DirtyKind::Content
+                    && matches!(self.tag_name(id), Some("iframe" | "frame")))
+            {
+                self.top_document_revision = self.top_document_revision.wrapping_add(1);
+            }
         }
         let strength = |kind| match kind {
             DirtyKind::Paint => 0,
@@ -3265,18 +3334,6 @@ impl Dom {
                 }
             })
             .or_insert(kind);
-    }
-
-    /// Whether a geometry invalidation of `id` can reach the top-level
-    /// Document. As for cached top-level iframe rectangles: a disconnected
-    /// node has no box (its later insertion invalidates its new parent), a
-    /// node of a nested Document cannot change its container Document, and a
-    /// navigable container's child list is its nested Document.
-    fn change_reaches_top_document(&self, id: NodeId, kind: DirtyKind) -> bool {
-        if kind == DirtyKind::Content && matches!(self.tag_name(id), Some("iframe" | "frame")) {
-            return false;
-        }
-        self.is_connected(id) && self.frame_owner(id).is_none()
     }
 
     /// A geometry change no single element names; see `top_document_revision`.
@@ -3341,7 +3398,6 @@ impl Dom {
             self.mark_dom_revision_keeping_slots_attributed();
         }
         self.paint_journal.note(id);
-        self.dirty_nodes.push((id, DirtyKind::Attr));
         self.record_geometry_dirty(id, DirtyKind::Attr);
     }
 
@@ -3415,7 +3471,7 @@ impl Dom {
     /// Bump the style epoch when a tree mutation involving `child` (being
     /// appended/inserted under, or detached from, `parent`) can change the
     /// sheet set: the node is — or its subtree contains — a `<style>` or
-    /// style sheet `<link>`, or it's a text node directly under a `<style>`
+    /// associated style sheet `<link>`, or it's a text node directly under a `<style>`
     /// (HTML §4.2.6: the style element's sheet re-creates when its child
     /// nodes change or it enters/leaves the document). The dominant append
     /// (a fresh leaf node) pays one tag check; only subtree attaches walk,
@@ -3457,7 +3513,7 @@ impl Dom {
     }
 
     /// Whether `root`'s composed subtree (inclusive) contains a `<style>`
-    /// element, a `<link>` that may hold a style sheet, a shadow root with
+    /// element, a `<link>` holding a style sheet, a shadow root with
     /// adopted style sheets, or a `<meta name=color-scheme>` (HTML
     /// #meta-color-scheme re-runs on insertion and removal). Early-exits on
     /// the first hit; a childless node is a single tag check.
@@ -3465,7 +3521,7 @@ impl Dom {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if self.tag_name(id) == Some("style")
-                || self.link_may_hold_sheet(id)
+                || self.link_has_sheet_record(id)
                 || (self.tag_name(id) == Some("meta") && self.is_color_scheme_meta(id))
                 // CSSOM #dom-documentorshadowroot-adoptedstylesheets: a shadow
                 // root's adopted sheets join the connected sheet set with it.
@@ -3493,7 +3549,7 @@ impl Dom {
                 _ => return false,
             }
             if self.tag_name(id) == Some("style")
-                || self.link_may_hold_sheet(id)
+                || self.link_has_sheet_record(id)
                 || (self.tag_name(id) == Some("meta") && self.is_color_scheme_meta(id))
             {
                 return false;
@@ -3509,19 +3565,14 @@ impl Dom {
         true
     }
 
-    /// HTML link type "stylesheet": only that keyword creates an external
-    /// resource link that contributes to the styling processing model
-    /// (alternate and disabled ones included, which CSSOM can enable).
-    /// `preload`, `modulepreload`, `icon` and other links never join the
-    /// sheet set, so inserting one (bundlers add a modulepreload link for
-    /// each dynamic import) changes no style. A link still holding a CSSOM
-    /// sheet record counts too.
-    fn link_may_hold_sheet(&self, id: NodeId) -> bool {
+    /// HTML #rel-stylesheet creates the associated sheet when it processes a
+    /// successful response. A fresh or pending link can affect structural
+    /// selectors, but does not move any rule in the cascade. Keep both kinds
+    /// of existing record, including inactive sheets and a concurrent href
+    /// replacement that still has its earlier sheet.
+    fn link_has_sheet_record(&self, id: NodeId) -> bool {
         self.tag_name(id) == Some("link")
-            && (self.attr(id, "rel").is_some_and(|rel| {
-                rel.split_ascii_whitespace()
-                    .any(|word| word.eq_ignore_ascii_case("stylesheet"))
-            }) || self.cssom_sheets.contains_key(&id))
+            && (self.external_sheets.contains_key(&id) || self.cssom_sheets.contains_key(&id))
     }
 
     /// A childList/text change whose content lives under `id` (the parent whose
@@ -3555,7 +3606,6 @@ impl Dom {
             // subtrees that were inserted, removed or moved.
             self.paint_journal.note_self(i);
             self.paint_journal.note_all(changed);
-            self.dirty_nodes.push((i, DirtyKind::Content));
             self.record_geometry_dirty(i, DirtyKind::Content);
         }
     }
@@ -3563,14 +3613,38 @@ impl Dom {
     /// Take the element nodes mutated since the last call, for incremental
     /// layout. `None` = an unattributed mutation occurred this cycle ⇒ the caller
     /// MUST do a full relayout. `Some(targets)` = every mutation named a node
-    /// (possibly empty, meaning only no-op detaches happened).
+    /// (possibly empty, meaning only no-op detaches happened). This records
+    /// detached tree edits until the actor consumes its presentation batch.
     pub fn take_dirty_targets(&mut self) -> Option<Vec<(NodeId, DirtyKind)>> {
+        self.detached_dirty_from = None;
         let attributed = std::mem::replace(&mut self.dirty_attributed, true);
         let nodes = std::mem::take(&mut self.dirty_nodes);
         // A local width change can alter query results in a descendant's
         // subtree; retain the full style/layout interleave until incremental
         // boundaries carry container-query dependencies too.
         (attributed && !self.style_depends_on_layout()).then_some(nodes)
+    }
+
+    /// Retire dead or transplanted targets without moving the cutoff past any
+    /// surviving detached entries.
+    fn retain_dirty_targets(
+        targets: &mut Vec<(NodeId, DirtyKind)>,
+        detached_from: &mut Option<usize>,
+        keep: impl Fn(NodeId) -> bool,
+    ) {
+        let Some(start) = *detached_from else {
+            targets.retain(|&(id, _)| keep(id));
+            return;
+        };
+        let mut index = 0;
+        let mut prefix = 0;
+        targets.retain(|&(id, _)| {
+            let retained = keep(id);
+            prefix += usize::from(retained && index < start);
+            index += 1;
+            retained
+        });
+        *detached_from = Some(prefix);
     }
 
     /// Consume geometry invalidations accumulated since the last full CSSOM View measure pass.
@@ -4118,7 +4192,7 @@ impl Dom {
                 self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
                 self.invalidate_transition_layout(&[id]);
                 self.dirty_attributed = false;
-                self.dirty = true;
+                self.mark_presentation_dirty();
             }
         }
         if record && changed {
@@ -5464,6 +5538,12 @@ impl Dom {
         style_view::NodesRef::new(&self.nodes).attr(id, name)
     }
 
+    fn inline_style_attr(&self, id: NodeId) -> Option<&str> {
+        #[cfg(test)]
+        crate::layout2::paint_audit_read(id, "attr");
+        style_view::NodesRef::new(&self.nodes).inline_style_attr(id)
+    }
+
     /// Whether `attr` finds any of `names`, in one pass over the element's
     /// attributes rather than one per name.
     pub(crate) fn has_any_attr(&self, id: NodeId, names: &[&str]) -> bool {
@@ -5521,6 +5601,17 @@ impl Dom {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         self.write_attribute(id, AttributeTarget::Qualified(name), value);
+    }
+
+    /// Return the actual attribute identity if a qualified write matched a
+    /// different local spelling or a non-null namespace.
+    pub(crate) fn set_attr_with_identity(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        value: &str,
+    ) -> Option<QualName> {
+        self.write_attribute(id, AttributeTarget::Qualified(name), value)
     }
 
     /// DOM #concept-element-attributes-set-value: change the attribute with
@@ -5583,10 +5674,21 @@ impl Dom {
             .collect()
     }
 
-    fn write_attribute(&mut self, id: NodeId, target: AttributeTarget<'_>, value: &str) {
+    fn write_attribute(
+        &mut self,
+        id: NodeId,
+        target: AttributeTarget<'_>,
+        value: &str,
+    ) -> Option<QualName> {
         if !self.is_valid(id) {
-            return;
+            return None;
         }
+        let different_identity = |actual: &QualName| match target {
+            AttributeTarget::Qualified(name) if !actual.ns.is_empty() || &*actual.local != name => {
+                Some(actual.clone())
+            }
+            _ => None,
+        };
         // Renderer-side effects observe attributes by qualified name.
         let qualified = target.qualified_name();
         let name = qualified.as_ref();
@@ -5598,8 +5700,6 @@ impl Dom {
                 .iter()
                 .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
-        let cssom_reset =
-            name.eq_ignore_ascii_case("style") && self.cssom_inline.remove(&id).is_some();
         let html_document =
             self.document_content_type(self.nodes[id].owner_document) == "text/html";
         let invalidated_attribute = name;
@@ -5623,18 +5723,25 @@ impl Dom {
             // and left reads (case-insensitive, first match) on the stale
             // value — a D3-style `setAttribute("viewBox", …)` never took.
             let target = target.folded(qname.ns == ns!(html) && html_document);
-            if let Some(a) = attrs.iter_mut().find(|a| target.matches(&a.name)) {
+            let identity = if let Some(a) = attrs.iter_mut().find(|a| target.matches(&a.name)) {
+                let identity = different_identity(&a.name);
+                let cssom_reset =
+                    is_inline_style_attribute(&a.name) && self.cssom_inline.remove(&id).is_some();
                 // Idempotent writes are free: no dirty, no redraw.
                 if *a.value == *value && !canvas_reset && !cssom_reset && !input_reset {
-                    return;
+                    return identity;
                 }
                 a.value = StrTendril::from(value);
+                identity
             } else {
+                let name = target.new_name();
+                let identity = different_identity(&name);
                 attrs.push(Attribute {
-                    name: target.new_name(),
+                    name,
                     value: StrTendril::from(value),
                 });
-            }
+                identity
+            };
             if sheet_el {
                 self.note_cssom_sheet_attribute(id, invalidated_attribute);
                 self.touch_style_at(id);
@@ -5651,6 +5758,9 @@ impl Dom {
             {
                 self.note_referrer_meta(id);
             }
+            identity
+        } else {
+            None
         }
     }
 
@@ -5706,9 +5816,6 @@ impl Dom {
                 .iter()
                 .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
-        if name.eq_ignore_ascii_case("style") {
-            self.cssom_inline.remove(&id);
-        }
         let html_document =
             self.document_content_type(self.nodes[id].owner_document) == "text/html";
         let sheet_el = matches!(self.tag_name(id), Some("style" | "link"));
@@ -5728,7 +5835,10 @@ impl Dom {
             // Idempotent removes are free (like `set_attr`): a redundant
             // `removeAttribute` must not dirty the page or bust the epoch
             // caches — frameworks call it unconditionally per render pass.
-            if removed.is_some() {
+            if let Some(removed) = removed {
+                if is_inline_style_attribute(&removed.name) {
+                    self.cssom_inline.remove(&id);
+                }
                 if sheet_el {
                     self.note_cssom_sheet_attribute(id, name);
                     self.touch_style_at(id);
@@ -5862,7 +5972,7 @@ impl Dom {
             // HTML #the-canvas-element: drawing changes bitmap pixels, not the
             // element tree, selectors, or natural dimensions. Width/height
             // attributes still use touch_attr and invalidate geometry normally.
-            self.dirty = true;
+            self.mark_presentation_dirty();
             self.layout_paint_epoch = self.layout_paint_epoch.wrapping_add(1);
             self.paint_journal.note(id);
             if !self.dirty_nodes.iter().any(|(node, _)| *node == id) {
@@ -5878,7 +5988,7 @@ impl Dom {
     #[track_caller]
     pub(crate) fn resource_changed(&mut self) {
         self.paint_journal.global();
-        self.dirty = true;
+        self.mark_presentation_dirty();
         self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
     }
 
@@ -5891,12 +6001,11 @@ impl Dom {
             // child list, selector truth, inherited style, or counter state.
             // Layout's observed resource reads invalidate the computations
             // which consumed the changed image. Keep the formatting tree.
-            self.dirty = true;
+            self.mark_presentation_dirty();
             self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
             self.paint_journal.note(id);
             // The element's OWN box may resize, so use the outer-box scope
             // rather than Content's potentially self-contained patch boundary.
-            self.dirty_nodes.push((id, DirtyKind::Attr));
             self.record_local_geometry_dirty(id, DirtyKind::Attr);
         }
     }
@@ -6007,7 +6116,7 @@ impl Dom {
         }
         let computed = if authored
             || self
-                .attr(id, "style")
+                .inline_style_attr(id)
                 .is_some_and(|style| style.contains("user-select"))
         {
             self.computed_value_resolved(id, "user-select")
@@ -6217,7 +6326,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// slideshow reveal. Gated so a page with no `opacity` rules pays nothing.
     pub fn paint_suppressed(&self, id: NodeId) -> bool {
         let has_inline_opacity = || {
-            self.attr(id, "style")
+            self.inline_style_attr(id)
                 .is_some_and(|s| s.contains("opacity"))
         };
         (self.style_index().has_opacity || has_inline_opacity())
@@ -9144,6 +9253,52 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    /// CSS Values 5 #resolve-property: a substituted CSS-wide keyword
+    /// acts as an authored one only after replacement under the property's
+    /// own substitution context. A fallback cannot rescue a participant in
+    /// the cycle that activated it.
+    fn candidate_reverts_layer(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        property: &str,
+        raw: &str,
+    ) -> bool {
+        if !may_substitute_layer_rollback(raw) {
+            return false;
+        }
+        let raw = pending_shorthand(raw).map_or(raw, |(_, value)| value);
+        let replaces_with_rollback = || {
+            match pseudo {
+                None => self.resolve_vars(id, raw),
+                Some(which) => self.resolve_pseudo_vars(id, which, raw),
+            }
+            .trim()
+            .eq_ignore_ascii_case("revert-layer")
+        };
+        // Most declarations retain their provisional winner. Only open this
+        // dependency context for values that might actually roll it back.
+        if !replaces_with_rollback() {
+            return false;
+        }
+        let Some(guard) = self.property_guard(id, pseudo, property) else {
+            return false;
+        };
+        !guard.cyclic() && replaces_with_rollback() && !guard.cyclic()
+    }
+
+    /// CSS Cascade 5 #revert-layer selects a new cascaded value. Computed
+    /// values read from the outgoing provisional maps cannot participate in
+    /// substitution or resolve font-relative lengths for the new winners.
+    fn discard_provisional_cascade_values(&self, id: NodeId) {
+        self.computed_cache().borrow_mut().1.clear_node(id);
+        self.custom_prop_cache().borrow_mut().1.remove(&id);
+        self.font_cache().borrow_mut().invalidate(id);
+        self.font_units_cache().borrow_mut().invalidate(id);
+        self.decoration_cache().borrow_mut().invalidate(id);
+        self.0.properties().discard_provisional_values(id);
+    }
+
     /// ONE pass over the element's author sources — its inline `style`
     /// (parsed once, where it used to be re-parsed per property read), its
     /// matched rules (each rule's declarations land in the map for the box
@@ -9263,28 +9418,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 }
             }
         }
-        let mut maps = CascadedMaps {
-            elem: strip_winners(&elem),
-            before: strip_winners(&before),
-            after: strip_winners(&after),
-            first_letter: strip_winners(&first_letter),
-            marker: strip_winners(&marker),
-            placeholder: strip_winners(&placeholder),
-            backdrop: strip_winners(&backdrop),
-            selection: strip_winners(&selection),
-            slider: (!slider_thumb.is_empty()
-                || !slider_track.is_empty()
-                || !slider_fill.is_empty())
-            .then(|| {
-                Box::new(SliderMaps {
-                    thumb: strip_winners(&slider_thumb),
-                    track: strip_winners(&slider_track),
-                    fill: strip_winners(&slider_fill),
-                })
-            }),
-            custom_bases: Default::default(),
-        };
-        for (pseudo, name, order) in custom_property_sources([
+        let targets = [
             (None, &elem),
             (Some(PseudoEl::Before), &before),
             (Some(PseudoEl::After), &after),
@@ -9296,114 +9430,39 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             (Some(PseudoEl::SliderThumb), &slider_thumb),
             (Some(PseudoEl::SliderTrack), &slider_track),
             (Some(PseudoEl::SliderFill), &slider_fill),
-        ]) {
+        ];
+        let mut maps = CascadedMaps::default();
+        let mut rollbacks = targets.map(|_| LayerRollbackCandidates::default());
+        for ((pseudo, winners), candidates) in targets.into_iter().zip(&mut rollbacks) {
+            if !winners.is_empty() {
+                *maps.target_mut(pseudo) =
+                    strip_winners(winners, preserve_layers.then_some(candidates));
+            }
+        }
+        for (pseudo, name, order) in custom_property_sources(targets) {
             if let Some(base) = index.rule_bases.get(&order) {
                 maps.custom_bases.insert((pseudo, name), base.clone());
             }
         }
-        if preserve_layers {
-            // A var() fallback can supply a cascade-dependent keyword at
-            // computed-value time (CSS Values 5 #substitution). Install the
-            // provisional maps so custom-property dependency resolution uses
-            // this element's cascade, then settle custom properties before
-            // ordinary declarations and the generated boxes that inherit them.
-            for (pseudo, winners) in [
-                (None, &elem),
-                (Some(PseudoEl::Before), &before),
-                (Some(PseudoEl::After), &after),
-                (Some(PseudoEl::FirstLetter), &first_letter),
-                (Some(PseudoEl::Marker), &marker),
-                (Some(PseudoEl::Placeholder), &placeholder),
-                (Some(PseudoEl::Backdrop), &backdrop),
-                (Some(PseudoEl::Selection), &selection),
-                (Some(PseudoEl::SliderThumb), &slider_thumb),
-                (Some(PseudoEl::SliderTrack), &slider_track),
-                (Some(PseudoEl::SliderFill), &slider_fill),
-            ] {
-                if winners.is_empty() {
-                    continue;
-                }
-                let custom_count = winners.keys().filter(|k| k.starts_with("--")).count();
-                for pass in 0..=custom_count + 1 {
-                    self.cascaded_cache().borrow_mut().put(
-                        id,
-                        self.style_value_epoch(),
-                        std::rc::Rc::new(maps.clone()),
-                    );
-                    let mut changed = false;
-                    for (property, winner) in winners {
-                        if pass <= custom_count && !property.starts_with("--") {
-                            continue;
-                        }
-                        let selected = winner.resolve_with_key(|raw| {
-                            find_var_function(raw).is_some()
-                                && match pseudo {
-                                    None => self.resolve_vars(
-                                        id,
-                                        pending_shorthand(raw).map_or(raw, |(_, v)| v),
-                                    ),
-                                    Some(which) => self.resolve_pseudo_vars(
-                                        id,
-                                        which,
-                                        pending_shorthand(raw).map_or(raw, |(_, v)| v),
-                                    ),
-                                }
-                                .trim()
-                                .eq_ignore_ascii_case("revert-layer")
-                        });
-                        if property.starts_with("--") {
-                            let source_key = (pseudo, property.clone());
-                            maps.custom_bases.remove(&source_key);
-                            if let Some((key, _)) = selected
-                                && let Some(base) = index.rule_bases.get(&key.6)
-                            {
-                                maps.custom_bases.insert(source_key, base.clone());
-                            }
-                        }
-                        let value = selected.map_or("revert", |(_, value)| value);
-                        let target = maps.target_mut(pseudo);
-                        if target.get(property).is_none_or(|old| old != value) {
-                            target.insert(property.clone(), value.to_owned());
-                            changed = true;
-                        }
-                    }
-                    if pass > custom_count {
-                        break;
-                    }
-                    if !changed {
-                        // Dependencies are settled; ordinary properties still
-                        // need one pass through the same resolved environment.
-                        self.cascaded_cache().borrow_mut().put(
-                            id,
-                            self.style_value_epoch(),
-                            std::rc::Rc::new(maps.clone()),
-                        );
-                        for (property, winner) in
-                            winners.iter().filter(|(k, _)| !k.starts_with("--"))
-                        {
-                            let value = winner.resolve(|raw| {
-                                find_var_function(raw).is_some()
-                                    && match pseudo {
-                                        None => self.resolve_vars(
-                                            id,
-                                            pending_shorthand(raw).map_or(raw, |(_, v)| v),
-                                        ),
-                                        Some(which) => self.resolve_pseudo_vars(
-                                            id,
-                                            which,
-                                            pending_shorthand(raw).map_or(raw, |(_, v)| v),
-                                        ),
-                                    }
-                                    .trim()
-                                    .eq_ignore_ascii_case("revert-layer")
-                            });
-                            maps.target_mut(pseudo)
-                                .insert(property.clone(), value.to_owned());
-                        }
-                        break;
-                    }
-                }
+        for ((pseudo, _), candidates) in targets.into_iter().zip(rollbacks) {
+            if candidates.winners.is_empty() {
+                continue;
             }
+            // With no custom declaration to substitute, the provisional
+            // custom map is already settled when ordinary winners need it.
+            let first_pass = if candidates.has_custom {
+                0
+            } else {
+                candidates.custom_count + 1
+            };
+            self.settle_layer_rollbacks(
+                (id, pseudo),
+                &index,
+                &mut maps,
+                candidates.winners.iter().copied(),
+                candidates.custom_count,
+                first_pass,
+            );
         }
         // CSS Logical 1 #box: compute axes before pairing declarations.
         // Keep every layer candidate, including a physical fallback below a
@@ -9485,22 +9544,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 }
                 for name in physical {
                     let value = winners[&name]
-                        .resolve(|raw| {
-                            find_var_function(raw).is_some()
-                                && match pseudo {
-                                    None => self.resolve_vars(
-                                        id,
-                                        pending_shorthand(raw).map_or(raw, |(_, v)| v),
-                                    ),
-                                    Some(which) => self.resolve_pseudo_vars(
-                                        id,
-                                        which,
-                                        pending_shorthand(raw).map_or(raw, |(_, v)| v),
-                                    ),
-                                }
-                                .trim()
-                                .eq_ignore_ascii_case("revert-layer")
-                        })
+                        .resolve(|raw| self.candidate_reverts_layer(id, pseudo, &name, raw))
                         .to_owned();
                     maps.target_mut(pseudo).insert(name, value);
                 }
@@ -9512,6 +9556,82 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             }
         }
         maps
+    }
+
+    /// Install the provisional map while resolving possible substituted
+    /// rollback. Custom properties settle before ordinary declarations and
+    /// the generated boxes that inherit them (CSS Values 5 #substitution).
+    fn settle_layer_rollbacks<'w>(
+        &self,
+        (id, pseudo): StyleTarget,
+        index: &StyleIndex,
+        maps: &mut CascadedMaps,
+        winners: impl Iterator<Item = (&'w String, &'w CascadeWinner)> + Clone,
+        custom_count: usize,
+        first_pass: usize,
+    ) {
+        for pass in first_pass..=custom_count + 1 {
+            self.cascaded_cache().borrow_mut().put(
+                id,
+                self.style_value_epoch(),
+                std::rc::Rc::new(maps.clone()),
+            );
+            let mut changed = false;
+            for (property, winner) in winners.clone() {
+                if pass <= custom_count && !property.starts_with("--") {
+                    continue;
+                }
+                let selected = winner.resolve_with_key(|raw| {
+                    self.candidate_reverts_layer(id, pseudo, property, raw)
+                });
+                if property.starts_with("--") {
+                    let source_key = (pseudo, property.clone());
+                    let base = selected.and_then(|(key, _)| index.rule_bases.get(&key.6));
+                    if maps.custom_bases.get(&source_key) != base {
+                        changed = true;
+                        if let Some(base) = base {
+                            maps.custom_bases.insert(source_key, base.clone());
+                        } else {
+                            maps.custom_bases.remove(&source_key);
+                        }
+                    }
+                }
+                let value = selected.map_or("revert", |(_, value)| value);
+                let target = maps.target_mut(pseudo);
+                if target.get(property).is_none_or(|old| old != value) {
+                    target.insert(property.clone(), value.to_owned());
+                    changed = true;
+                }
+            }
+            if changed {
+                self.discard_provisional_cascade_values(id);
+            }
+            if pass > custom_count {
+                break;
+            }
+            if !changed {
+                // Dependencies are settled; ordinary properties still
+                // need one pass through the same resolved environment.
+                self.cascaded_cache().borrow_mut().put(
+                    id,
+                    self.style_value_epoch(),
+                    std::rc::Rc::new(maps.clone()),
+                );
+                for (property, winner) in winners.filter(|(k, _)| !k.starts_with("--")) {
+                    let value = winner
+                        .resolve(|raw| self.candidate_reverts_layer(id, pseudo, property, raw));
+                    let target = maps.target_mut(pseudo);
+                    if target.get(property).is_none_or(|old| old != value) {
+                        target.insert(property.clone(), value.to_owned());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.discard_provisional_cascade_values(id);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -9695,7 +9815,12 @@ impl Dom {
         }
         assigned_slots.iter().any(|&(slot_scope, slot)| {
             slot_scope == scope
-                && (parts.len() == 1 || self.matches_complex(slot, &parts[..parts.len() - 1], None))
+                && self.style_view().matches_complex_subject(
+                    slot,
+                    parts,
+                    self.selector_context(slot, None),
+                    true,
+                )
         })
     }
 
@@ -11084,7 +11209,10 @@ impl Dom {
         if casc_diag_on() {
             eprintln!("DIAGINVALID style-index rebuild epoch={}", self.style_epoch);
         }
-        let built = self.build_style_index();
+        let previous = cache
+            .take()
+            .and_then(|(_, index)| std::rc::Rc::try_unwrap(index).ok());
+        let built = self.build_style_index(previous);
         let rules = built.scopes.values().map(|v| v.len() as u64).sum::<u64>();
         let us = t.elapsed().as_micros() as u64;
         casc_bump(|d| {
@@ -11097,7 +11225,7 @@ impl Dom {
         idx
     }
 
-    fn build_style_index(&self) -> StyleIndex {
+    fn build_style_index(&self, previous: Option<StyleIndex>) -> StyleIndex {
         let mut index = StyleIndex::default();
         let mut font_faces: FxHashMap<NodeId, Vec<crate::http::CssFontFace>> = FxHashMap::default();
         let mut order = 0;
@@ -11119,50 +11247,8 @@ impl Dom {
                 // including when it declares no downloadable fonts at all.
                 font_faces.entry(id).or_default();
             }
-            // CSS Cascade 5 #at-import: imported sheets cascade in place of
-            // their `@import` rules. A CSSOM-modified sheet's text already
-            // holds the imported rules its rule objects expose; any import
-            // left in it is spliced from the fetched sheets like the source.
-            let css: Cow<str> = match self.tag_name(id) {
-                Some("style") if self.style_sheet_applies(id) => {
-                    // Imports resolve against the document base URL,
-                    // including `<base href>`, as they were fetched.
-                    let base = || {
-                        self.doc_url
-                            .as_ref()
-                            .map(|page| self.resource_base_url(id, page))
-                    };
-                    match self.cssom_sheets.get(&id) {
-                        Some(sheet) => self
-                            .splice_imported_sheets(&sheet.text, base().as_ref(), None, Some(id))
-                            .map_or(Cow::Borrowed(sheet.text.as_str()), Cow::Owned),
-                        None => {
-                            let text = self.text_content(id);
-                            Cow::Owned(
-                                self.splice_imported_sheets(&text, base().as_ref(), None, Some(id))
-                                    .unwrap_or(text),
-                            )
-                        }
-                    }
-                }
-                Some("link") if self.style_sheet_applies(id) => {
-                    let linked = self.external_sheets.get(&id);
-                    match (self.cssom_sheets.get(&id), linked) {
-                        (Some(sheet), _) => {
-                            let base = linked.and_then(|linked| url::Url::parse(&linked.base).ok());
-                            self.splice_imported_sheets(
-                                &sheet.text,
-                                base.as_ref(),
-                                linked.map(|linked| linked.location.as_str()),
-                                Some(id),
-                            )
-                            .map_or(Cow::Borrowed(sheet.text.as_str()), Cow::Owned)
-                        }
-                        (None, Some(linked)) => Cow::Borrowed(linked.cascade.as_str()),
-                        (None, None) => continue,
-                    }
-                }
-                _ => continue,
+            let Some(css) = self.sheet_cascade_text(id) else {
+                continue;
             };
             let scope = self.tree_scope(id);
             let document = self.registration_document(id);
@@ -11258,6 +11344,42 @@ impl Dom {
         }
         self.build_font_sets(font_faces.clone(), &mut index.font_sets);
         index.font_faces = font_faces;
+        index.rule_scope_documents = index
+            .scopes
+            .iter()
+            .filter(|(_, rules)| !rules.is_empty())
+            .map(|(&scope, _)| (scope, self.nodes[scope].owner_document))
+            .collect();
+        // CSS Cascade 5 #cascade-order/#layer-ordering: the parser cache
+        // supplies each rule's immutable selector, declarations, media and
+        // layer result. Assemble the active sheets in current document/shadow
+        // order first. A sheet can change @font-face, @keyframes or a custom
+        // property registration while leaving every selector position and
+        // Document dependency union identical. Keep those selector indexes;
+        // all name registries and rule base URLs still come from this build.
+        if let Some(previous) = previous.filter(|previous| {
+            previous.rule_scope_documents == index.rule_scope_documents
+                && previous.scopes.len() == index.scopes.len()
+                && previous.scopes.iter().all(|(scope, rules)| {
+                    index.scopes.get(scope).is_some_and(|current| {
+                        rules.len() == current.len()
+                            && rules.iter().zip(current).all(|(a, b)| {
+                                a.order == b.order && std::sync::Arc::ptr_eq(&a.data, &b.data)
+                            })
+                    })
+                })
+                && previous.animates_content_visibility() == index.animates_content_visibility()
+        }) {
+            return StyleIndex {
+                font_sets: index.font_sets,
+                font_faces: index.font_faces,
+                keyframes: index.keyframes,
+                counter_styles: index.counter_styles,
+                properties: index.properties,
+                rule_bases: index.rule_bases,
+                ..previous
+            };
+        }
         let mut seen = FxHashSet::default();
         let unique = index
             .scopes
@@ -11265,10 +11387,7 @@ impl Dom {
             .flatten()
             .filter(|rule| seen.insert(std::sync::Arc::as_ptr(&rule.data)))
             .collect::<Vec<_>>();
-        let animates_content_visibility = index
-            .keyframes
-            .values()
-            .any(|kf| kf.properties.contains_key("content-visibility"));
+        let animates_content_visibility = index.animates_content_visibility();
         index.has_content_visibility = animates_content_visibility;
         index.has_auto_content_visibility = animates_content_visibility;
         for (_, (_, value)) in unique
@@ -11551,6 +11670,54 @@ impl Dom {
         let is_sheet = words.clone().any(|w| w.eq_ignore_ascii_case("stylesheet"));
         let is_alternate = words.any(|w| w.eq_ignore_ascii_case("alternate"));
         is_sheet && !is_alternate && self.attr(id, "disabled").is_none()
+    }
+
+    fn sheet_cascade_text(&self, id: NodeId) -> Option<Cow<'_, str>> {
+        // CSS Cascade 5 #at-import: imported sheets cascade in place of
+        // their `@import` rules. A CSSOM-modified sheet's text already
+        // holds the imported rules its rule objects expose; any import
+        // left in it is spliced from the fetched sheets like the source.
+        Some(match self.tag_name(id) {
+            Some("style") if self.style_sheet_applies(id) => {
+                // Imports resolve against the document base URL,
+                // including `<base href>`, as they were fetched.
+                let base = || {
+                    self.doc_url
+                        .as_ref()
+                        .map(|page| self.resource_base_url(id, page))
+                };
+                match self.cssom_sheets.get(&id) {
+                    Some(sheet) => self
+                        .splice_imported_sheets(&sheet.text, base().as_ref(), None, Some(id))
+                        .map_or(Cow::Borrowed(sheet.text.as_str()), Cow::Owned),
+                    None => {
+                        let text = self.text_content(id);
+                        Cow::Owned(
+                            self.splice_imported_sheets(&text, base().as_ref(), None, Some(id))
+                                .unwrap_or(text),
+                        )
+                    }
+                }
+            }
+            Some("link") if self.style_sheet_applies(id) => {
+                let linked = self.external_sheets.get(&id);
+                match (self.cssom_sheets.get(&id), linked) {
+                    (Some(sheet), _) => {
+                        let base = linked.and_then(|linked| url::Url::parse(&linked.base).ok());
+                        self.splice_imported_sheets(
+                            &sheet.text,
+                            base.as_ref(),
+                            linked.map(|linked| linked.location.as_str()),
+                            Some(id),
+                        )
+                        .map_or(Cow::Borrowed(sheet.text.as_str()), Cow::Owned)
+                    }
+                    (None, Some(linked)) => Cow::Borrowed(linked.cascade.as_str()),
+                    (None, None) => return None,
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// Whether an author stylesheet's `media` condition applies to this
@@ -12461,7 +12628,7 @@ impl Dom {
         // then normalize only the replacement div's display, used dimensions,
         // and viewport clip. Dropping those outer declarations made fixed
         // frames participate in parent flow.
-        let mut style = self.attr(id, "style").unwrap_or("").to_string();
+        let mut style = self.inline_style_attr(id).unwrap_or("").to_string();
         append_style(&mut style, &self.baked_element_style(id, false));
         append_style(
             &mut style,
@@ -12480,7 +12647,7 @@ impl Dom {
     /// only the body's children is not equivalent: it loses flex/grid/block
     /// layout, alignment, sizing, overflow, and the inherited style context.
     fn serialized_frame_body_style(&self, body: NodeId) -> String {
-        let mut style = self.attr(body, "style").unwrap_or("").to_string();
+        let mut style = self.inline_style_attr(body).unwrap_or("").to_string();
         // The child <html> cannot be emitted inside the parent document, but
         // inherited values that reached <body> through it still belong to the
         // child document's styling context. Materialize those values here.
@@ -12576,7 +12743,7 @@ impl Dom {
             out.push('"');
         }
         out.push_str(" style=\"");
-        let mut style = self.attr(root, "style").unwrap_or("").to_string();
+        let mut style = self.inline_style_attr(root).unwrap_or("").to_string();
         append_style(&mut style, &self.baked_element_style(root, true));
         out.push_str(&escape_attr(&style));
         out.push_str("\">");
@@ -15982,12 +16149,22 @@ impl<'a> StyleView<'a> {
         &self,
         id: NodeId,
         parts: &[(Combinator, Compound)],
+        scope: SelectorContext<'_>,
+    ) -> bool {
+        self.matches_complex_subject(id, parts, scope, false)
+    }
+
+    fn matches_complex_subject(
+        &self,
+        id: NodeId,
+        parts: &[(Combinator, Compound)],
         mut scope: SelectorContext<'_>,
+        slotted_origin: bool,
     ) -> bool {
         let Some(((comb, compound), rest)) = parts.split_last() else {
             return false;
         };
-        if !self.matches_compound_in(id, compound, scope) {
+        if !self.matches_compound_subject(id, compound, scope, slotted_origin) {
             return false;
         }
         if rest.is_empty() {
@@ -16189,6 +16366,16 @@ impl<'a> StyleView<'a> {
     }
 
     fn matches_compound_in(&self, id: NodeId, c: &Compound, scope: SelectorContext<'_>) -> bool {
+        self.matches_compound_subject(id, c, scope, false)
+    }
+
+    fn matches_compound_subject(
+        &self,
+        id: NodeId,
+        c: &Compound,
+        scope: SelectorContext<'_>,
+        slotted_origin: bool,
+    ) -> bool {
         if c.never {
             return false;
         }
@@ -16213,10 +16400,11 @@ impl<'a> StyleView<'a> {
         } else if c.host {
             return false;
         }
-        // `::slotted()` is matched by `slotted_rule_matches` against the
-        // assigned light-DOM node and its originating slot; it is not a
-        // normal selector on either tree's ordinary element walk.
-        if c.slotted.is_some() {
+        // CSS Shadow 1 #slotted-pseudo: the shadow cascade separately checks
+        // the argument against the assigned element. Its terminal compound
+        // still has to match the originating slot. Ordinary element matching
+        // and the preceding compounds cannot match this pseudo-element.
+        if c.slotted.is_some() && !slotted_origin {
             return false;
         }
         if c.pseudo.is_some_and(PseudoEl::is_slider) && !self.is_range_control(id) {
@@ -22682,12 +22870,43 @@ fn consider_winner(
     }
 }
 
-/// The winning value per property, without any `revert-layer` rollback
-/// through substituted values.
-fn strip_winners(map: &FxHashMap<String, CascadeWinner>) -> FxHashMap<String, String> {
-    map.iter()
-        .map(|(k, v)| (k.clone(), v.resolve(|_| false).to_owned()))
-        .collect()
+#[derive(Default)]
+struct LayerRollbackCandidates<'w> {
+    winners: Vec<(&'w String, &'w CascadeWinner)>,
+    custom_count: usize,
+    has_custom: bool,
+}
+
+fn may_substitute_layer_rollback(value: &str) -> bool {
+    find_var_function(value).is_some()
+}
+
+/// Resolve literal layer rollbacks and collect survivors that can still
+/// change after substitution. If the first surviving value has no
+/// substitution, the resolver stops there at the same key and value and
+/// cannot reach any lower declaration (CSS Cascade 5 #revert-layer).
+fn strip_winners<'w>(
+    map: &'w FxHashMap<String, CascadeWinner>,
+    candidates: Option<&mut LayerRollbackCandidates<'w>>,
+) -> FxHashMap<String, String> {
+    if let Some(candidates) = candidates {
+        map.iter()
+            .map(|(property, winner)| {
+                let value = winner.resolve(|_| false);
+                let custom = property.starts_with("--");
+                candidates.custom_count += usize::from(custom);
+                if may_substitute_layer_rollback(value) {
+                    candidates.winners.push((property, winner));
+                    candidates.has_custom |= custom;
+                }
+                (property.clone(), value.to_owned())
+            })
+            .collect()
+    } else {
+        map.iter()
+            .map(|(property, winner)| (property.clone(), winner.resolve(|_| false).to_owned()))
+            .collect()
+    }
 }
 
 /// The source order (`StyleRule::order`) of each custom property's winning
@@ -22844,7 +23063,8 @@ impl StyleView<'_> {
         type Winners = FxHashMap<String, CascadeWinner>;
         let preserve_layers = sources.revert_layer
             || self
-                .attr(id, "style")
+                .nodes
+                .inline_style_attr(id)
                 .is_some_and(|s| s.to_ascii_lowercase().contains("revert-layer"))
             || self.state.cssom_inline.get(&id).is_some_and(|ds| {
                 ds.iter()
@@ -22879,7 +23099,7 @@ impl StyleView<'_> {
                 &value,
             );
         });
-        if let Some(style) = self.attr(id, "style") {
+        if let Some(style) = self.nodes.inline_style_attr(id) {
             let parsed;
             let declarations = match self.state.cssom_inline.get(&id) {
                 Some(declarations) => declarations,
@@ -22953,12 +23173,20 @@ impl StyleView<'_> {
                 );
             }
         }
-        // `::slotted()` declarations keep the shadow tree's encapsulation
-        // context (CSS Shadow 1 §3.2.4), an inner one.
+        // CSS Shadow 1 #slotted-pseudo: carry the inner encapsulation
+        // context to the assigned element or its tree-abiding pseudo tail.
         for &(r, depth) in sources.slotted {
+            let target = match rule_pseudo(r) {
+                None => &mut elem,
+                Some(PseudoEl::Before) => &mut before,
+                Some(PseudoEl::After) => &mut after,
+                Some(PseudoEl::Marker) => &mut marker,
+                Some(PseudoEl::Placeholder) => &mut placeholder,
+                _ => continue,
+            };
             for (pk, (imp, v)) in &r.decls {
                 consider_into(
-                    &mut elem,
+                    target,
                     pk,
                     (
                         *imp,
@@ -23265,6 +23493,8 @@ struct StyleIndex {
     has_container_units: bool,
     has_revert_layer: bool,
     selector_dependencies: invalidation::SelectorDependencyIndex,
+    /// Each non-empty rule scope's owner when the dependency union was built.
+    rule_scope_documents: FxHashMap<NodeId, NodeId>,
     scopes: FxHashMap<NodeId, Vec<StyleRule>>,
     /// Per-scope rule index, keyed by each rule's rightmost-compound key
     /// (id/class/tag/universal) — the standard browser "rule hash" so an
@@ -23526,6 +23756,12 @@ impl RuleBuckets {
 }
 
 impl StyleIndex {
+    fn animates_content_visibility(&self) -> bool {
+        self.keyframes
+            .values()
+            .any(|rule| rule.properties.contains_key("content-visibility"))
+    }
+
     fn slotted_assignments(&self, dom: &Dom, id: NodeId) -> Vec<(NodeId, NodeId)> {
         if self.slotted_rules.is_empty() {
             return Vec::new();
@@ -23569,6 +23805,7 @@ impl StyleIndex {
             has_container_units,
             has_revert_layer,
             selector_dependencies,
+            rule_scope_documents,
             scopes,
             buckets,
             slotted_rules,
@@ -23607,6 +23844,7 @@ impl StyleIndex {
         let mut bytes = scopes
             .capacity()
             .saturating_mul(std::mem::size_of::<(NodeId, Vec<StyleRule>)>());
+        bytes += rule_scope_documents.capacity() * std::mem::size_of::<(NodeId, NodeId)>();
         bytes += properties.capacity() * std::mem::size_of::<(NodeId, properties::Registry)>();
         bytes += properties
             .values()
@@ -29635,6 +29873,74 @@ mod tests {
     }
 
     #[test]
+    fn slotted_rules_match_the_originating_slot_and_its_selector_prefix() {
+        let mut dom = Dom::parse_document(
+            "<div id=host><article id=picked class=marked slot=show></article>
+             <article id=other slot=hide></article></div>",
+        );
+        let host = dom.get_by_id("host").unwrap();
+        let picked = dom.get_by_id("picked").unwrap();
+        let other = dom.get_by_id("other").unwrap();
+        let root = dom.attach_shadow(host);
+        let group = dom.create_element("div");
+        let shown = dom.create_element("slot");
+        let hidden = dom.create_element("slot");
+        dom.append(root, group);
+        dom.append(group, shown);
+        dom.append(group, hidden);
+        dom.set_attr(group, "class", "group");
+        dom.set_attr(shown, "name", "show");
+        dom.set_attr(hidden, "name", "hide");
+        dom.set_attr(hidden, "class", "folded");
+        dom.set_adopted_styles(
+            root,
+            ".group > slot.folded[name=hide]::slotted(article.marked) {content-visibility:hidden}",
+        );
+
+        let state = |dom: &Dom, id| dom.cssom_resolved_value(id, "content-visibility");
+        assert_eq!(state(&dom, picked).as_deref(), Some("visible"));
+        assert_eq!(state(&dom, other).as_deref(), Some("visible"));
+        dom.set_attr(picked, "slot", "hide");
+        assert_eq!(state(&dom, picked).as_deref(), Some("hidden"));
+        dom.remove_attr(hidden, "class");
+        assert_eq!(state(&dom, picked).as_deref(), Some("visible"));
+        dom.set_attr(hidden, "class", "folded");
+        assert_eq!(state(&dom, picked).as_deref(), Some("hidden"));
+        dom.remove_attr(group, "class");
+        assert_eq!(state(&dom, picked).as_deref(), Some("visible"));
+    }
+
+    #[test]
+    fn slotted_tree_abiding_pseudo_uses_the_assigned_element() {
+        let mut dom = Dom::parse_document(
+            "<div id=host class=active><span id=assigned class=marked slot=answer>light</span></div>",
+        );
+        let host = dom.get_by_id("host").unwrap();
+        let assigned = dom.get_by_id("assigned").unwrap();
+        let root = dom.attach_shadow(host);
+        let section = dom.create_element("section");
+        let slot = dom.create_element("slot");
+        dom.set_attr(slot, "name", "answer");
+        dom.append(root, section);
+        dom.append(section, slot);
+        dom.set_adopted_styles(
+            root,
+            r#":host(.active) > section > slot[name=answer]::slotted(span.marked)::before {
+                 content: "slot marker";
+             }"#,
+        );
+
+        assert_eq!(
+            dom.pseudo_content(assigned, PseudoEl::Before).as_deref(),
+            Some("slot marker")
+        );
+        assert!(dom.cascaded(assigned, "content").is_none());
+        assert!(dom.pseudo_content(slot, PseudoEl::Before).is_none());
+        dom.remove_attr(host, "class");
+        assert!(dom.pseudo_content(assigned, PseudoEl::Before).is_none());
+    }
+
+    #[test]
     fn slotted_shadow_rules_style_flattened_assigned_elements() {
         // CSS Shadow 1 §3.2.4: ::slotted() is an alias for the flattened
         // elements assigned to its originating slot. It must not style
@@ -30232,6 +30538,72 @@ mod tests {
         assert_eq!(dom.stylesheet_links(), vec![String::from("/a.css")]);
         dom.attach_external_sheets(&[crate::http::PageSheet::link("/a.css", ".x{display:none}")]);
         assert!(!dom.serialize(DOCUMENT).contains("linked hide"));
+    }
+
+    #[test]
+    fn pending_link_tree_mutations_keep_the_sheet_index_and_update_selectors() {
+        let mut dom = Dom::parse_document(
+            "<head id=head><style>\
+             #witness {color:blue}\
+             html:has(head > link[data-pending] + meta) #witness {color:green}\
+             </style><meta id=marker></head><body><p id=witness>test</p></body>",
+        );
+        let head = dom.get_by_id("head").unwrap();
+        let marker = dom.get_by_id("marker").unwrap();
+        let probe = dom.get_by_id("witness").unwrap();
+        let link = dom.create_element("link");
+        dom.set_attr(link, "rel", "stylesheet");
+        dom.set_attr(link, "href", "/pending.css");
+        dom.set_attr(link, "data-pending", "");
+        let style_epoch = dom.style_epoch;
+        let index = dom.style_index();
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("blue"));
+
+        dom.append(head, link);
+        assert_eq!(dom.cssom_sheet_version(link), None);
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("blue"));
+        dom.move_before(link, head, Some(marker)).unwrap();
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("green"));
+        dom.detach(link);
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("blue"));
+        assert_eq!(dom.style_epoch, style_epoch);
+        assert!(std::rc::Rc::ptr_eq(&index, &dom.style_index()));
+
+        dom.append(head, link);
+        dom.attach_sheet_to_link(
+            link,
+            crate::http::PageSheet::link("/pending.css", "#witness {color:red}"),
+            vec![],
+        );
+        assert!(dom.cssom_sheet_version(link).is_some());
+        assert!(dom.style_epoch > style_epoch);
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("red"));
+    }
+
+    #[test]
+    fn associated_link_moves_preserve_its_sheet_and_reorder_cascade() {
+        let mut dom = Dom::parse_document(
+            "<head id=head><style id=inline>#witness {color:green}</style>\
+             <link id=linked rel=stylesheet href='/loaded.css'></head>\
+             <body><p id=witness>test</p></body>",
+        );
+        let head = dom.get_by_id("head").unwrap();
+        let inline = dom.get_by_id("inline").unwrap();
+        let link = dom.get_by_id("linked").unwrap();
+        let probe = dom.get_by_id("witness").unwrap();
+        dom.attach_external_sheets(&[crate::http::PageSheet::link(
+            "/loaded.css",
+            "#witness {color:red}",
+        )]);
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("red"));
+        let version = dom.cssom_sheet_version(link).unwrap();
+        let before_move = dom.style_epoch;
+        dom.move_before(link, head, Some(inline)).unwrap();
+        assert!(dom.style_epoch > before_move);
+        assert_eq!(dom.cssom_sheet_version(link), Some(version));
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("green"));
+        dom.move_before(link, head, None).unwrap();
+        assert_eq!(dom.computed_value(probe, "color").as_deref(), Some("red"));
     }
 
     #[test]
@@ -30889,6 +31261,125 @@ mod tests {
     }
 
     #[test]
+    fn detached_tree_changes_preserve_dom_revisions_and_defer_presentation() {
+        let mut dom = Dom::parse_document(
+            r#"<style>main:has(.ready) { color: red }</style>
+                <body><main id=target></main></body>"#,
+        );
+        let target = dom.get_by_id("target").unwrap();
+        assert!(dom.take_presentation_dirty());
+        let _ = dom.take_dirty_targets();
+        let _ = dom.take_geometry_dirty_targets();
+        let epoch = dom.epoch();
+        let top_revision = dom.top_document_revision();
+        let parent = dom.create_element("section");
+        let child = dom.create_element("p");
+        dom.set_attr(child, "class", "ready");
+        dom.append(parent, child);
+        assert!(dom.epoch() > epoch);
+        assert_eq!(dom.top_document_revision(), top_revision);
+        assert_eq!(dom.attr(child, "class"), Some("ready"));
+        assert!(!dom.has_unpresented_changes());
+        assert!(dom.take_dirty());
+        assert_eq!(
+            dom.take_dirty_targets(),
+            Some(vec![(child, DirtyKind::Attr), (parent, DirtyKind::Content)])
+        );
+        assert!(
+            dom.take_geometry_dirty_targets()
+                .unwrap()
+                .contains(&(parent, DirtyKind::Content))
+        );
+
+        dom.append(target, parent);
+        let off_tree = dom.create_element("i");
+        dom.set_attr(off_tree, "class", "off-tree");
+        assert!(dom.take_presentation_dirty());
+        assert!(dom.top_document_revision() > top_revision);
+        assert_eq!(dom.computed_value(target, "color").as_deref(), Some("red"));
+        dom.detach(parent);
+        assert!(dom.take_presentation_dirty());
+        dom.set_attr(child, "class", "changed-while-detached");
+        assert!(!dom.take_presentation_dirty());
+        dom.append(target, parent);
+        assert!(dom.take_presentation_dirty());
+        assert_ne!(dom.computed_value(target, "color").as_deref(), Some("red"));
+    }
+
+    #[test]
+    fn actor_discards_detached_damage_without_consuming_connected_targets() {
+        let mut dom = Dom::parse_document("<body><main id=live></main></body>");
+        let live = dom.get_by_id("live").unwrap();
+        let detached = dom.create_element("section");
+        let children: Vec<_> = (0..512)
+            .map(|_| {
+                let child = dom.create_element("p");
+                dom.append(live, child);
+                child
+            })
+            .collect();
+        let _ = dom.take_presentation_dirty();
+        let _ = dom.take_dirty_targets();
+        let _ = dom.take_geometry_dirty_targets();
+
+        // A connected edit and one in a draft can share a task.
+        dom.set_attr(detached, "data-edit", "mixed");
+        for &child in &children {
+            dom.set_attr(child, "data-edit", "connected");
+        }
+        assert!(dom.take_presentation_dirty());
+        assert_eq!(dom.dirty_nodes.len(), children.len());
+
+        // Removing a once-connected target records its old parent. Keeping
+        // that earlier record until its consumer drains it witnesses that
+        // processing each later task skips the prior prefix.
+        let removed = children[0];
+        dom.detach(removed);
+        assert!(dom.take_presentation_dirty());
+        assert!(!dom.is_connected(removed));
+        let prefix_len = children.len() + 1;
+
+        // The controller might owe this frame for a while, for example while
+        // hidden. Repeated detached-only tasks do not grow its pending queue
+        // or take away the old parent's connected record.
+        for step in 0..128 {
+            dom.set_attr(detached, "data-edit", &step.to_string());
+            assert_eq!(dom.detached_dirty_from, Some(prefix_len));
+            assert!(!dom.take_presentation_dirty());
+            assert_eq!(dom.dirty_nodes.len(), prefix_len);
+            assert_eq!(dom.dirty_nodes[0], (removed, DirtyKind::Attr));
+        }
+        assert_eq!(dom.dirty_nodes.last(), Some(&(live, DirtyKind::Content)));
+
+        // Collection between a mutation and its task's finish removes an
+        // entry from the prior prefix. The detached suffix stays eligible
+        // for pruning, and CSSOM retains its own live named damage.
+        dom.set_attr(detached, "data-edit", "before collector");
+        dom.forget_nodes(&[removed], &[removed].into_iter().collect(), false);
+        assert_eq!(dom.detached_dirty_from, Some(prefix_len - 1));
+        assert!(!dom.take_presentation_dirty());
+        let connected_targets = dom.take_dirty_targets().unwrap();
+        assert_eq!(connected_targets.len(), prefix_len - 1);
+        assert!(
+            connected_targets
+                .iter()
+                .all(|&(node, _)| dom.is_connected(node))
+        );
+        assert!(
+            dom.take_geometry_dirty_targets()
+                .unwrap()
+                .contains(&(detached, DirtyKind::Attr))
+        );
+
+        dom.set_adopted_styles(DOCUMENT, "main { color: green }");
+        assert!(dom.take_presentation_dirty());
+        dom.set_attr(detached, "data-edit", "after stylesheet");
+        assert!(!dom.take_presentation_dirty());
+        assert!(dom.dirty_nodes.is_empty());
+        assert!(dom.take_dirty_targets().is_none());
+    }
+
+    #[test]
     fn geometry_dirty_log_retains_nested_document_scope_across_render_drains() {
         // HTML §7.3.1.3 gives an iframe's content navigable a distinct active Document even
         // though TRust stores its nodes below the iframe in one arena. The geometry queue must
@@ -30906,10 +31397,14 @@ mod tests {
         dom.append(child_document, html);
         dom.append(html, body);
         dom.append(body, child);
+        assert!(dom.take_presentation_dirty());
         let _ = dom.take_dirty_targets();
         let _ = dom.take_geometry_dirty_targets();
 
+        let top_revision = dom.top_document_revision();
         dom.set_attr(child, "class", "updated");
+        assert!(dom.take_presentation_dirty());
+        assert_eq!(dom.top_document_revision(), top_revision);
         let _ = dom.take_dirty_targets();
         let child_changes = dom
             .take_geometry_dirty_targets()
@@ -35806,6 +36301,64 @@ mod tests {
                     .map(String::as_str),
                 Some("2px"),
                 "{name} pseudo rollback"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_rollback_starts_at_the_first_surviving_declaration() {
+        let mut dom = Dom::parse_document(
+            r#"<style>
+              @layer base, choice, reset;
+              @layer base {
+                p { letter-spacing:2px; margin-left:3px }
+                #generated::before { content:"x"; --length:12px }
+              }
+              @layer choice {
+                #winner, #fixed { letter-spacing:var(--available,revert-layer) }
+                #logical { margin-inline-start:var(--available,revert-layer) }
+                #generated::before {
+                    --length:var(--length,revert-layer);
+                    padding-left:var(--length,33px);
+                }
+              }
+              @layer reset {
+                #winner { letter-spacing:revert-layer }
+                #fixed { letter-spacing:7px }
+                #logical { margin-inline-start:revert-layer }
+              }
+            </style>
+            <p id=winner></p><p id=fixed></p><p id=logical></p><p id=generated></p>"#,
+        );
+        let winner = dom.get_by_id("winner").unwrap();
+        let fixed = dom.get_by_id("fixed").unwrap();
+        let logical = dom.get_by_id("logical").unwrap();
+        let generated = dom.get_by_id("generated").unwrap();
+        for (inline, spacing, margin) in [
+            ("", "2px", "3px"),
+            ("--available:11px", "11px", "11px"),
+            ("", "2px", "3px"),
+        ] {
+            for id in [winner, fixed, logical] {
+                dom.set_attr(id, "style", inline);
+            }
+            assert_eq!(
+                dom.cssom_resolved_value(winner, "letter-spacing")
+                    .as_deref(),
+                Some(spacing)
+            );
+            assert_eq!(
+                dom.cssom_resolved_value(fixed, "letter-spacing").as_deref(),
+                Some("7px")
+            );
+            assert_eq!(
+                dom.cssom_resolved_value(logical, "margin-left").as_deref(),
+                Some(margin)
+            );
+            assert_eq!(
+                dom.cssom_pseudo_resolved_value(generated, PseudoEl::Before, "padding-left")
+                    .as_deref(),
+                Some("33px")
             );
         }
     }

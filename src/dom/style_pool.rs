@@ -79,10 +79,14 @@ pub(super) fn pool() -> Option<&'static Pool> {
         .as_ref()
 }
 
-/// CPUs whose `cpu_capacity` is within 10% of the largest (Linux exposes the
+/// Allowed CPUs whose `cpu_capacity` is within 10% of the largest (Linux exposes the
 /// relative compute capacity of each core on heterogeneous systems). Empty
 /// when the information is unavailable or every core is alike.
 fn fast_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    let Ok(allowed) = rustix::thread::sched_getaffinity(None) else {
+        return Vec::new();
+    };
     let mut capacities = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
         return Vec::new();
@@ -96,6 +100,10 @@ fn fast_cpus() -> Vec<usize> {
         else {
             continue;
         };
+        #[cfg(target_os = "linux")]
+        if index >= rustix::thread::CpuSet::MAX_CPU || !allowed.is_set(index) {
+            continue;
+        }
         let Some(capacity) = std::fs::read_to_string(entry.path().join("cpu_capacity"))
             .ok()
             .and_then(|c| c.trim().parse::<u32>().ok())
@@ -334,9 +342,14 @@ fn set_affinity(cpus: &[usize]) {
     if cpus.is_empty() {
         return;
     }
+    // pthread_create inherits the creating thread's mask. sched_setaffinity
+    // replaces that mask, so a placement hint may only narrow it.
+    let Ok(inherited) = rustix::thread::sched_getaffinity(None) else {
+        return;
+    };
     let mut set = rustix::thread::CpuSet::new();
     for &cpu in cpus {
-        if cpu < rustix::thread::CpuSet::MAX_CPU {
+        if cpu < rustix::thread::CpuSet::MAX_CPU && inherited.is_set(cpu) {
             set.set(cpu);
         }
     }
@@ -350,6 +363,37 @@ fn set_affinity(_cpus: &[usize]) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn placement_keeps_an_inherited_cpu_restriction() {
+        // A private thread makes this independent of the test runner's placement.
+        std::thread::spawn(|| {
+            use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+            let Ok(original) = sched_getaffinity(None) else {
+                return;
+            };
+            let available: Vec<_> = (0..CpuSet::MAX_CPU)
+                .filter(|&cpu| original.is_set(cpu))
+                .collect();
+            if available.len() < 2 {
+                return;
+            }
+            let allowed_cpu = available[0];
+            let mut restricted = CpuSet::new();
+            restricted.set(allowed_cpu);
+            if sched_setaffinity(None, &restricted).is_err() {
+                return;
+            }
+            assert!(fast_cpus().iter().all(|&cpu| cpu == allowed_cpu));
+            set_affinity(&available);
+            let after = sched_getaffinity(None).unwrap();
+            assert!(after.is_set(allowed_cpu));
+            assert!(available[1..].iter().all(|&cpu| !after.is_set(cpu)));
+        })
+        .join()
+        .unwrap();
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[test]

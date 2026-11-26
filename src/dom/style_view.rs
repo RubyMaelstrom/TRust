@@ -159,6 +159,18 @@ impl<'a> NodesRef<'a> {
         }
     }
 
+    /// CSSOM #update-style-attribute-for uses the exact null-namespace name.
+    #[inline]
+    pub(super) fn inline_style_attr(self, id: NodeId) -> Option<&'a str> {
+        let NodeData::Element { attrs, .. } = &self.0.get(id)?.data else {
+            return None;
+        };
+        attrs
+            .iter()
+            .find(|attribute| is_inline_style_attribute(&attribute.name))
+            .map(|attribute| &*attribute.value)
+    }
+
     /// Every attribute in no namespace, as (local name, value) in source
     /// order.
     #[inline]

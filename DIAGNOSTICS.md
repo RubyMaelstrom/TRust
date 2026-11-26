@@ -614,8 +614,8 @@ scripts, dynamically inserted scripts and `fetch`/XHR requests fail offline. TRu
 | `TRUST_DIAG_FRAME` | presence flag | Enables the terminal frame report (`DIAGFRAME`) and related page/layout reports (`DIAGGEOM`, `DIAGROUTE`, `DIAGRELAY`). It includes redraws, draw time, page-event work, full replacements, image relayout/render counts, load phases, scroll state, and cascade/layout costs. `DIAGINVALID` lines name each whole-document style invalidation (`all-styles caller=FILE:LINE`) and the attribute, child-list or live-state change that could not prove a narrower one. `DIAGGEOM projection` names the geometry read (and its element) that needed every box projected because the single-border-box index could not answer it. |
 | `TRUST_DIAG_PATCH` | presence flag | Adds timing output for incremental region/subtree layout patches. |
 | `TRUST_DIAG_INVALID_ROOTS` | presence flag | Adds bounded `DIAGINVALID` reports for queued and coalesced local style roots, large relational-selector invalidations, and input-name dependency fallbacks. Includes node IDs, tags and truncated class hints, but no input values. Use with `TRUST_DIAG_FRAME` to distinguish a cheap local edit from a local root that covers most of the document. |
-| `TRUST_STYLE_THREADS` | non-negative integer | Participants in parallel selector-matching passes, including the page thread. `0` disables the passes (every element is matched lazily on first style read); `1` runs them on the page thread alone. Default: the number of highest-capacity cores of a heterogeneous CPU (else all cores), at most 8. `DIAGGEOM`'s `pmatch=` field reports passes, elements, distinct rule lists, candidates, participants, and collect/match/merge wall times plus the participants' summed busy time. |
-| `TRUST_STYLE_CORES` | `all` | Lets style worker threads run on any CPU. By default, on a heterogeneous CPU (Linux `cpu_capacity`), they are confined to the highest-capacity cores. |
+| `TRUST_STYLE_THREADS` | non-negative integer | Participants in parallel selector-matching passes, including the page thread. `0` disables the passes (every element is matched lazily on first style read); `1` runs them on the page thread alone. Default: the number of allowed highest-capacity cores of a heterogeneous CPU, or the available parallelism when there is no placement preference, at most 16. `DIAGGEOM`'s `pmatch=` field reports passes, elements, distinct rule lists, candidates, participants, and collect/match/merge wall times plus the participants' summed busy time. |
+| `TRUST_STYLE_CORES` | `all` | Keeps style worker threads on their inherited CPU mask. By default, on a heterogeneous Linux CPU, workers prefer the highest-capacity cores within that mask. |
 | `TRUST_STYLE_VERIFY` | presence flag | After each parallel selector-matching pass, recomputes every result on the serial path and prints `STYLEVERIFY checked=N mismatches=M` (plus the first differing elements). Diagnostic only; doubles matching work. |
 | `TRUST_PAINT_CACHE` | `off`, `shadow`, `on` | The retained graphical display list (`layout2/graphics/paint_cache.rs`) reuses a live page's per-fragment paint when the fragment, the Dom state it names and the table lookups it made are all unchanged. Default `on`; `off` paints every fragment afresh; `shadow` validates chunks but always paints them again, comparing the fresh output with the cached one. With `TRUST_DIAG_FRAME` each cached paint reports `DIAGPAINTCACHE` (`reset=` why the cache was dropped, `hit/new/dirty/reads/tainted` leaf outcomes, `roots`/`dirty_nodes` journal size, replayed and painted command counts) and `DIAGPAINTGLOBAL` names the call sites that advanced the paint journal's global stamp since the last paint. `taints=` counts the uncacheable leaves by cause (form, canvas, media, frame, svg, collapsed, pseudo, text-clip, pinned, unbalanced); `TRUST_DIAG_PAINT_MISSES` also prints the first misses of each paint as `PAINTCACHE miss`. |
 | `TRUST_PAINT_VERIFY` | presence flag | After each cached paint, paints the page in full with a fresh builder and compares the complete outputs (always on under `cfg(test)`). A difference prints `PAINTCACHE MISMATCH` with the first differing command and the chunk that produced it, uses the full result and drops the cache. Doubles paint work. |
@@ -720,6 +720,15 @@ ID is process-unique. The endpoint is the first 16 hexadecimal digits of
 SHA-256 over the serialized URL origin followed by the path. These lines
 contain timing, status and byte counts. The first decoded chunk may precede
 displayable content.
+
+To measure progress within a particular response, set `TRUST_TRACE_FETCH_STREAMS`
+to its 16-digit endpoint fingerprint. Matching transfers also record decoded
+bytes arriving (`chunk_progress`) and leaving the network buffer (`pull_progress`).
+Compare cumulative byte counts across the two boundaries because a pull may take
+several chunks at once. Each boundary logs its first 32 nonempty pieces and then
+counts that are powers of two. `body_end_task` records when the receiving actor
+processes the transfer's end, and `reader_end` when a pull observes the end.
+Both include the bytes handed to the stream and those still buffered.
 
 ### Dedicated worker resources
 

@@ -265,7 +265,9 @@ impl Dom {
         self.retain_slotting(&|id| !dead.contains(&id));
         self.ce_registries.retain(&|id| !dead.contains(&id));
         self.top_layer_removed.retain(|id| !dead.contains(id));
-        self.dirty_nodes.retain(|(id, _)| !dead.contains(id));
+        Self::retain_dirty_targets(&mut self.dirty_nodes, &mut self.detached_dirty_from, |id| {
+            !dead.contains(&id)
+        });
         self.created_images.retain(|(id, _)| !dead.contains(id));
         self.autofocus.retain(|id| !dead.contains(&id));
         self.style_load.retain(|id| !dead.contains(&id));
@@ -428,7 +430,7 @@ impl Dom {
         self.ce_registries.retain(&valid);
         self.focused_areas
             .retain(|&doc, node| valid(doc) && valid(*node));
-        self.dirty_nodes.retain(|(id, _)| valid(*id));
+        Self::retain_dirty_targets(&mut self.dirty_nodes, &mut self.detached_dirty_from, valid);
         self.scroll_changes.retain(|(id, _, _)| valid(*id));
         self.created_images.retain(|(id, _)| valid(*id));
         self.import_requests

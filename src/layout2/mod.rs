@@ -66,6 +66,7 @@ mod intrinsic;
 mod measure;
 mod memo;
 mod overflow;
+mod range_text;
 mod replaced;
 mod session;
 mod spatial;

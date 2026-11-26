@@ -2338,6 +2338,91 @@ fn a_module_scripts_static_graph_is_fetched_as_its_responses_arrive() {
 }
 
 #[test]
+fn redirected_module_graph_resolves_the_final_scope_before_fetching_its_dependencies() {
+    // HTML #fetch-a-single-module-script creates the script from the response
+    // URL, while the initial URL still identifies the module-map entry.
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let server = runtime.spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            let path = head.split_whitespace().nth(1).unwrap().to_owned();
+            seen.lock().unwrap().push(head);
+            let response = match path.as_str() {
+                "/request.js" | "/blocked.js" => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /redirected{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                _ => {
+                    let (status, body) = match path.as_str() {
+                        "/redirected/request.js" => (
+                            "200 OK",
+                            r#"import {answer} from "./dep.js"; export {answer}; export const url = import.meta.url;"#,
+                        ),
+                        "/redirected/blocked.js" => ("200 OK", r#"import "./forbidden.js";"#),
+                        "/mapped.js" => ("200 OK", "export const answer = 42;"),
+                        _ => ("404 Not Found", ""),
+                    };
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            };
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        const map = document.createElement('script');
+        map.type = 'importmap';
+        map.textContent = JSON.stringify({scopes: {
+          '/redirected/': {'/redirected/dep.js': '/mapped.js', '/redirected/forbidden.js': null}
+        }});
+        head.append(map);
+        globalThis.done = false;
+        (async () => {
+          const first = await import('/request.js');
+          log.push(first === await import('/request.js'), first.answer, new URL(first.url).pathname);
+          log.push(await import('/blocked.js').catch(error => error.name));
+        })().catch(error => log.push(error.name)).finally(() => done = true);
+        "#,
+        "redirected module scope",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "done");
+    assert_eq!(log(&mut engine), "true|42|/redirected/request.js|TypeError");
+
+    let requests = requests.lock().unwrap();
+    let paths: Vec<&str> = requests
+        .iter()
+        .map(|head| head.split_whitespace().nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/request.js",
+            "/redirected/request.js",
+            "/mapped.js",
+            "/blocked.js",
+            "/redirected/blocked.js",
+        ]
+    );
+    assert!(
+        requests[2].contains(&format!("referer: {base}/redirected/request.js\r\n")),
+        "{}",
+        requests[2]
+    );
+    server.abort();
+}
+
+#[test]
 fn an_unreachable_streamed_body_still_cancels_its_transfer() {
     // The fetch group holds a body's abort steps weakly: a response nobody
     // can read is collected, which cancels its transfer and ends its fetch
@@ -2907,6 +2992,65 @@ fn font_demand_loads_used_faces_in_layout_and_canvas_only() {
     {
         assert!(request.starts_with(&format!("get {path} ")), "{request}");
     }
+}
+
+#[test]
+fn shared_font_face_notifies_each_font_sets_relevant_realm() {
+    // CSS Font Loading #FontFaceSet-events and DOM #concept-event-fire.
+    let runtime = runtime();
+    let (mut engine, mut tasks) = page(&runtime, "https://example.test/page");
+    engine.scope(|cx| {
+        let bytes = cx
+            .make_array_buffer(include_bytes!("../assets/fonts/dejavu/DejaVuSans.ttf"))
+            .unwrap_or_else(|_| panic!("font buffer"));
+        let global = cx.global_this();
+        cx.member_set(&global, "fontBytes", bytes)
+            .unwrap_or_else(|_| panic!("font global"));
+    });
+    eval(
+        &mut engine,
+        r#"
+        (async () => {
+            const html = document.createElement('html'), body = document.createElement('body');
+            document.appendChild(html); html.appendChild(body);
+            const frame = document.createElement('iframe'); body.appendChild(frame);
+            const url = location.origin + '/frame';
+            __dom_load_frame(frame.__id, '<body></body>', url);
+            frame.__contentDoc = undefined;
+            const child = __dom_create_window_realm(__dom_allocate_job_context(), frame.__id, url,
+                __trust_cfg, window, window, frame, 0, '');
+            __trust.setDocumentReadiness('complete');
+            child.eval("__trust.setDocumentReadiness('complete')");
+
+            const realms = [window,child], sets = [document.fonts,child.document.fonts];
+            const initial = sets.map(set => set.ready);
+            await Promise.all(initial);
+            const face = new FontFace('Shared', fontBytes);
+            const events = sets.map((set, i) => {
+                set.add(face);
+                return Promise.all(['loading', 'loadingdone'].map(type => new Promise(resolve => {
+                    set.addEventListener(type, event => resolve(event.isTrusted && event.target === set &&
+                        event.currentTarget === set && event instanceof realms[i].FontFaceSetLoadEvent &&
+                        (type === 'loading' ? event.fontfaces.length === 0 : event.fontfaces[0] === face)),
+                        {once:true});
+                })));
+            });
+            await face.loaded;
+            const current = sets.map(set => set.ready);
+            if (!current.every((ready, i) => ready !== initial[i] && ready instanceof realms[i].Promise)) {
+                throw Error('incorrect ready promise realm');
+            }
+            const ready = await Promise.all(current);
+            const delivered = await Promise.all(events);
+            log.push(ready.every((set, i) => set === sets[i]) &&
+                delivered.every(pair => pair.every(Boolean)) ? 'ok' : 'incorrect font notification');
+        })().catch(error => log.push(String(error)));
+        "#,
+        "shared FontFaceSet events",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(log(&mut engine), "ok");
 }
 
 #[test]

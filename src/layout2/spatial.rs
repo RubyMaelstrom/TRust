@@ -605,8 +605,27 @@ impl ScrollTree {
     }
 
     pub fn offset_at(&self, dom: &Dom, node: NodeId, viewport_scroll: CssPoint) -> CssPoint {
+        self.offset_for_space(dom, node, viewport_scroll, false)
+    }
+
+    pub(super) fn content_offset_at(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        viewport_scroll: CssPoint,
+    ) -> CssPoint {
+        self.offset_for_space(dom, node, viewport_scroll, true)
+    }
+
+    fn offset_for_space(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        viewport_scroll: CssPoint,
+        content: bool,
+    ) -> CssPoint {
         let mut delta = CssPoint::default();
-        for link in self.chain(node, false) {
+        for link in self.chain(node, content) {
             if link.viewport {
                 break;
             }

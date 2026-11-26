@@ -115,6 +115,9 @@ pub(super) trait StyleBackend {
     fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
         self.style_view().nodes.attr(id, name)
     }
+    fn inline_style_attr(&self, id: NodeId) -> Option<&str> {
+        self.style_view().nodes.inline_style_attr(id)
+    }
     fn namespace_uri(&self, id: NodeId) -> Option<&str> {
         self.style_view().nodes.namespace_uri(id)
     }

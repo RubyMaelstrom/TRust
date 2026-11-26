@@ -252,7 +252,7 @@ impl Dom {
             let value = self
                 .cascaded(node, property)
                 .or_else(|| {
-                    self.attr(node, "style").and_then(|style| {
+                    self.inline_style_attr(node).and_then(|style| {
                         style.split(';').rev().find_map(|declaration| {
                             let (name, value) = declaration.split_once(':')?;
                             name.trim().eq_ignore_ascii_case(property).then(|| {

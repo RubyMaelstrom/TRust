@@ -1142,7 +1142,7 @@ impl Dom {
         let (id, pseudo) = target;
         let mut out = FxHashSet::default();
         if pseudo.is_none()
-            && let Some(style) = self.attr(id, "style")
+            && let Some(style) = self.inline_style_attr(id)
         {
             let parsed;
             let declarations = match self.cssom_inline.get(&id) {

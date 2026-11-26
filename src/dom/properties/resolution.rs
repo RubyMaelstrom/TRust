@@ -4,6 +4,8 @@ use super::*;
 type Key = (NodeId, Option<PseudoEl>, String);
 type AdoptedSource = (std::ops::Range<usize>, Option<url::Url>);
 
+const MAX_RESOLUTION_DEPTH: usize = 256;
+
 #[derive(Default)]
 pub(in crate::dom) struct State {
     pub javascript: FxHashMap<NodeId, Registry>,
@@ -18,6 +20,7 @@ pub(in crate::dom) struct State {
 #[derive(Default)]
 struct Resolving {
     active: Vec<Key>,
+    preparing_cascade: usize,
     cyclic: FxHashMap<NodeId, FxHashSet<Key>>,
     steps: usize,
     stamp: (u64, u64),
@@ -25,10 +28,22 @@ struct Resolving {
 }
 
 impl Resolving {
+    fn at_depth_limit(&self) -> bool {
+        self.active.len() + self.preparing_cascade >= MAX_RESOLUTION_DEPTH
+    }
+
     fn is_cyclic(&self, key: &Key) -> bool {
         self.cyclic
             .get(&key.0)
             .is_some_and(|keys| keys.contains(key))
+    }
+}
+
+struct CascadePreparation<'a>(&'a RefCell<Resolving>);
+
+impl Drop for CascadePreparation<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().preparing_cascade -= 1;
     }
 }
 
@@ -129,6 +144,21 @@ impl State {
         state.cyclic.remove(&id);
         state.memo.clear();
     }
+    pub(in crate::dom) fn discard_provisional_values(&self, id: NodeId) {
+        let mut state = self.resolving.borrow_mut();
+        state.cyclic.remove(&id);
+        state.memo.retain(|(node, _, _), _| *node != id);
+    }
+
+    fn prepare_cascade(&self) -> Option<CascadePreparation<'_>> {
+        let mut state = self.resolving.borrow_mut();
+        if state.at_depth_limit() {
+            return None;
+        }
+        state.preparing_cascade += 1;
+        Some(CascadePreparation(&self.resolving))
+    }
+
     pub fn enter(
         &self,
         id: NodeId,
@@ -157,7 +187,7 @@ impl State {
             return None;
         }
         state.steps += 1;
-        if state.active.len() >= 256 || state.steps > 16384 {
+        if state.at_depth_limit() || state.steps > 16384 {
             return None;
         }
         state.active.push(key.clone());
@@ -240,6 +270,19 @@ impl<'a, B: StyleBackend + ?Sized> ComputeView<'a, B> {
         name: &str,
     ) -> Option<Guard<'a>> {
         self.flush_style_invalidations();
+        // CSS Values 5 #substitution guards replacement in a property's
+        // value. A cold cascade can read provisional values while selecting
+        // revert-layer winners. Settle it before opening the dependency
+        // context, and keep nested cascade preparation depth-bounded.
+        let cold = self
+            .cascaded_cache()
+            .borrow()
+            .get(id, self.style_value_epoch())
+            .is_none();
+        if cold {
+            let _prepare = self.0.properties().prepare_cascade()?;
+            self.cascaded_maps(id);
+        }
         self.0.properties().enter(
             id,
             pseudo,
@@ -759,6 +802,137 @@ pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_rollback_preparation_keeps_custom_property_reads_order_independent() {
+        let html = r#"
+          <style>
+            @layer theme {
+              :root { --base:24px; --derived:var(--base); }
+              :root:focus-within { padding-left:var(--derived); }
+            }
+            .absent { color:revert-layer; }
+          </style>
+          <input id=target>
+        "#;
+        for warm_first in [false, true] {
+            let mut dom = Dom::parse_document(html);
+            let root = dom.document_element().unwrap();
+            let target = dom.get_by_id("target").unwrap();
+            dom.set_focused_area(dom.document(), Some(target));
+            if warm_first {
+                let _ = dom.computed_value_resolved(root, "display");
+            }
+            assert_eq!(dom.custom_prop(root, "--base").as_deref(), Some("24px"));
+            assert_eq!(dom.custom_prop(root, "--derived").as_deref(), Some("24px"));
+            assert_eq!(
+                dom.computed_value_resolved(root, "padding-left").as_deref(),
+                Some("24px")
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_preparation_keeps_registered_font_dependencies_order_independent() {
+        for (font, expected_font, expected_length) in
+            [("20px", 20., "40px"), ("var(--size)", 16., "3px")]
+        {
+            let html = format!(
+                "<style>@property --size {{ syntax:'<length>'; inherits:false; initial-value:3px }} \
+                 :root {{font-size:{font};--size:2em; padding-left:var(--size)}} \
+                 .absent {{color:revert-layer}}</style>"
+            );
+            for warm_first in [false, true] {
+                let dom = Dom::parse_document(&html);
+                let root = dom.document_element().unwrap();
+                if warm_first {
+                    let _ = dom.computed_value_resolved(root, "display");
+                }
+                assert_eq!(dom.font_px(root), expected_font);
+                assert_eq!(
+                    dom.custom_prop(root, "--size").as_deref(),
+                    Some(expected_length)
+                );
+                assert_eq!(
+                    dom.computed_value_resolved(root, "padding-left").as_deref(),
+                    Some(expected_length)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn computed_relative_lengths_use_the_font_after_substituted_layer_rollback() {
+        let html = r#"<style>
+            @property --size { syntax:'<length>'; inherits:false; initial-value:3px }
+            @layer base { :root { font-size:20px; } }
+            @layer higher {
+                :root { font-size:var(--missing,revert-layer); --size:2em; padding-left:var(--size); }
+            }
+        </style>"#;
+        for first in ["font-size", "--size", "display"] {
+            let dom = Dom::parse_document(html);
+            let root = dom.document_element().unwrap();
+            let _ = dom.cssom_resolved_value(root, first);
+            assert_eq!(dom.font_px(root), 20., "first read: {first}");
+            assert_eq!(dom.custom_prop(root, "--size").as_deref(), Some("40px"));
+            assert_eq!(
+                dom.computed_value_resolved(root, "padding-left").as_deref(),
+                Some("40px")
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_fallback_cannot_rescue_a_cycle_participant() {
+        // CSS Values 5 #substitution invalidates each participant. A
+        // declaration outside the cycle can use a CSS-wide fallback.
+        for (declarations, expected) in [
+            ("--a:var(--a,revert-layer);", None),
+            ("--a:var(--b,revert-layer);--b:var(--a);", None),
+            (
+                "--a:var(--b,revert-layer);--b:var(--c);--c:var(--b);",
+                Some("12px"),
+            ),
+        ] {
+            for (selector, pseudo) in [
+                ("#target", None),
+                ("#target::before", Some(PseudoEl::Before)),
+            ] {
+                let html = format!(
+                    "<style>@layer base {{ {selector} {{ --a:12px; }} }}
+                     @layer above {{ {selector} {{
+                        content:'text'; {declarations} padding-left:var(--a,33px);
+                     }} }}</style><p id=target>Text</p>"
+                );
+                let dom = Dom::parse_document(&html);
+                let id = dom.get_by_id("target").unwrap();
+                let resolved = |property| match pseudo {
+                    Some(which) => dom.cssom_pseudo_resolved_value(id, which, property),
+                    None => dom.cssom_resolved_value(id, property),
+                };
+                assert_eq!(
+                    resolved("--a").as_deref(),
+                    expected,
+                    "{selector} {declarations}"
+                );
+                assert_eq!(resolved("--b"), None, "{selector} {declarations}");
+                assert_eq!(resolved("--c"), None, "{selector} {declarations}");
+                assert_eq!(
+                    resolved("padding-left").as_deref(),
+                    Some(expected.unwrap_or("33px"))
+                );
+                let winner = match pseudo {
+                    Some(which) => dom.pseudo_style(id, which, "--a"),
+                    None => dom.computed_style(id, "--a"),
+                };
+                assert_eq!(
+                    winner.as_deref().is_some_and(|raw| raw.starts_with("var(")),
+                    expected.is_none()
+                );
+            }
+        }
+    }
 
     #[test]
     fn registered_dependency_cycles_survive_font_registry_revisions() {

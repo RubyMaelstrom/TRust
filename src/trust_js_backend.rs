@@ -596,7 +596,7 @@ enum TrustJsHostTask {
     DynamicModule {
         context: u64,
         request_id: u64,
-        result: Option<(String, String)>,
+        result: Option<trust_js::FetchedModule>,
     },
     WebSocket {
         id: usize,
@@ -652,18 +652,31 @@ struct TrustJsBodyStream {
     end: Option<bool>,
     /// The resolve function of the stream's pending pullAlgorithm promise.
     pull: Option<Handle>,
-    /// Consumed when the first nonempty bytes leave the network buffer for a pull.
-    first_pull_trace: Option<FetchStreamTrace>,
+    /// Optional measurements of bytes handed to the stream's pull algorithm.
+    pull_trace: Option<Box<FetchStreamProgress>>,
 }
 
 impl TrustJsBodyStream {
     fn take_buffered_bytes(&mut self) -> Vec<u8> {
         let bytes = std::mem::take(&mut self.buffer);
         self.flow.taken(bytes.len());
-        if let Some(trace) = self.first_pull_trace.take() {
-            trace.log(format_args!("phase=first_pull decoded={}", bytes.len()));
+        if let Some(progress) = self.pull_trace.as_mut() {
+            progress.record("pull", bytes.len());
         }
         bytes
+    }
+
+    fn trace_end(&self, phase: &str) {
+        if let Some(progress) = self.pull_trace.as_ref()
+            && progress.trace.detailed
+        {
+            progress.trace.log(format_args!(
+                "phase={phase} pulls={} total={} buffered={}",
+                progress.pieces,
+                progress.bytes,
+                self.buffer.len()
+            ));
+        }
     }
 
     /// The transfer still runs on its own: it will queue more tasks without
@@ -725,7 +738,7 @@ struct ModuleFetchEnvironment {
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<service_worker_host::fetch::Context>,
     origin: Option<url::Url>,
-    window_context: Option<u64>,
+    module_context: Option<u64>,
 }
 
 impl ModuleFetchEnvironment {
@@ -750,7 +763,7 @@ impl ModuleFetchEnvironment {
             referrer_policy: environment_referrer_policy(state, context),
             service_worker: service_worker_host::fetch::for_context(state, context),
             origin: Some(client),
-            window_context: state.worker_self.is_none().then_some(context),
+            module_context: Some(context),
         }
     }
 
@@ -805,9 +818,9 @@ impl ModuleFetchEnvironment {
         request
     }
 
-    /// The document module map is authoritative for Window imports. Dedicated
-    /// workers use their own existing loader and byte cache.
-    fn window_module_fetch(
+    /// An authoritative module map per Window settings object or per worker.
+    /// Each worker owns its resource cache, independently of its owner's.
+    fn fetch_module(
         &self,
         cache: &Arc<crate::http::PageCache>,
         handle: &tokio::runtime::Handle,
@@ -818,7 +831,7 @@ impl ModuleFetchEnvironment {
         module_type: Option<&str>,
         integrity: &str,
     ) -> Option<(crate::http::SharedFetch, bool)> {
-        let context = self.window_context?;
+        let context = self.module_context?;
         let destination = match module_type {
             Some("json") => "json",
             Some("css") => "style",
@@ -1989,7 +2002,7 @@ impl HostState {
             blobs: self.blobs.clone(),
             storage_key: blob_storage_key(&origin),
             origin: Some(client),
-            window_context: self.worker_self.is_none().then_some(context),
+            module_context: Some(context),
             referrer_policy: environment_referrer_policy(self, context),
             service_worker: service_worker_host::fetch::for_context(self, context),
         };
@@ -2050,7 +2063,7 @@ impl HostState {
                 .get(&self.top_context)
                 .cloned()
                 .unwrap_or_default();
-            engine.set_module_loader_attrs(move |specifier, referrer, module_type| {
+            engine.set_fetched_module_loader(move |specifier, referrer, module_type| {
                 module_dependency_loader(
                     &page,
                     &cookie_context,
@@ -3677,6 +3690,9 @@ mod desktop {
         /// next rendering opportunity. Ordinary task completion only sets this
         /// bit; it never runs style/layout or rendering observers itself.
         render_pending: bool,
+        /// A native insertion made the focused editing host nonempty. Its first
+        /// canonical text should get the next eligible rendering opportunity.
+        first_edit_render: Option<usize>,
         /// Native edits run their input events and microtasks in order, but
         /// acknowledge presentation only after the next rendering opportunity.
         pending_form_acknowledgements: Vec<usize>,
@@ -3747,6 +3763,7 @@ mod desktop {
         boundary_render: HashMap<usize, String>,
         render_environment_dirty: bool,
         render_pending: bool,
+        first_edit_render: Option<usize>,
         pending_form_acknowledgements: Vec<usize>,
         hidden: bool,
         system_focus: bool,
@@ -3776,6 +3793,7 @@ mod desktop {
                 boundary_render,
                 render_environment_dirty,
                 render_pending,
+                first_edit_render,
                 pending_form_acknowledgements,
                 hidden,
                 system_focus,
@@ -3811,6 +3829,7 @@ mod desktop {
                 boundary_render: HashMap::new(),
                 render_environment_dirty: false,
                 render_pending: false,
+                first_edit_render: None,
                 pending_form_acknowledgements: Vec::new(),
                 hidden,
                 system_focus,
@@ -4676,6 +4695,7 @@ mod desktop {
         timer_due: bool,
         animation_wake: Option<Instant>,
         render_due: bool,
+        first_edit_render_due: bool,
         platform_ready: bool,
         idle_deadline: Option<f64>,
         load_ready: bool,
@@ -4703,6 +4723,18 @@ mod desktop {
         let animation_wake = css_animation_wake(page, &mut schedule);
         page.animation_schedule = schedule;
         let animation_due = animation_wake.is_some_and(|at| at <= Instant::now());
+        // Focus or text can change in a later task before the next frame.
+        if page.hidden
+            || !page.render_pending
+            || page.first_edit_render.is_some_and(|node| {
+                page.last_sent_editable_state
+                    .as_ref()
+                    .is_none_or(|state| state.node != node || state.text.is_empty())
+            })
+        {
+            page.first_edit_render = None;
+        }
+        let prefer_input_frame = interaction_burst || page.first_edit_render.is_some();
         if !page.render_pending && !animation_due {
             // An animation frame queued before the animation became
             // throttled (scrolled away, occluded) is no longer needed.
@@ -4713,13 +4745,13 @@ mod desktop {
             // rendering opportunity; its rendering waits until shown.
             page.render_deadline = None;
         } else if (page.render_pending || animation_due)
-            && (page.render_deadline.is_none() || interaction_burst)
+            && (page.render_deadline.is_none() || prefer_input_frame)
         {
             // Input need not wait an extra frame after its task finishes.
             // Promote an already queued background rendering deadline too.
             // Keep the ordinary-task coalescing interval for background
             // messages/resources (HTML #event-loop-processing-model).
-            page.render_deadline = Some(if interaction_burst {
+            page.render_deadline = Some(if prefer_input_frame {
                 page.last_render_opportunity + RENDER_INTERVAL
             } else {
                 (Instant::now() + RENDER_INTERVAL).max(page.render_not_before)
@@ -4744,6 +4776,7 @@ mod desktop {
             timer_due,
             animation_wake,
             render_due,
+            first_edit_render_due: render_due && page.first_edit_render.is_some(),
             platform_ready,
             idle_deadline,
             load_ready,
@@ -5133,6 +5166,10 @@ mod desktop {
                 .iter()
                 .find(|plan| plan.render_due)
                 .map(|plan| plan.index);
+            let first_edit_render_index = plans
+                .iter()
+                .find(|plan| plan.first_edit_render_due)
+                .map(|plan| plan.index);
             let platform_index = plans
                 .iter()
                 .find(|plan| plan.platform_ready)
@@ -5176,6 +5213,11 @@ mod desktop {
                 // That Document's frontend leaving comes first.
             } else if page.engine.has_pending_jobs() {
                 immediate = Some(Wake::Checkpoint);
+            } else if let Some(index) = first_edit_render_index {
+                // HTML #event-loop-processing-model permits selecting the due rendering
+                // task after the editing task's checkpoint. Use the regular frame update
+                // so rAF, observations and the canonical presentation stay together.
+                immediate = Some(Wake::Render(index));
             } else if !yield_interactions
                 && let Some((index, command)) = take_any_interaction(page, turn_order(page))
             {
@@ -5498,6 +5540,7 @@ mod desktop {
                     for _ in 0..HOST_TASK_RENDER_BURST {
                         let Some(task) = next.take() else { break };
                         let preload = task.is_modulepreload();
+                        let body_chunk = matches!(task, TrustJsHostTask::FetchBodyChunk { .. });
                         if let Some(trace) = page.task_trace.as_mut() {
                             trace.host_tasks += 1;
                         }
@@ -5505,10 +5548,12 @@ mod desktop {
                         dispatch_page_host_task(page, task);
                         checkpoint(page, "host task");
                         next = host_rx.try_recv().ok();
-                        // A networking task's promise reactions can also be long. HTML
-                        // #event-loop-processing-model: give rendering and other sources
-                        // a turn after the checkpoint when the frame interval has elapsed.
-                        if started.elapsed() >= RENDER_INTERVAL
+                        // Fetch #concept-http-network-fetch exposes the body's decoded
+                        // pieces as they arrive. A consumer's promise reactions can
+                        // spend several frame intervals processing queued pieces; give
+                        // rendering a turn after the checkpoint in that case. Keep the
+                        // existing coalescing of unrelated script and stylesheet loads.
+                        if (body_chunk && started.elapsed() >= RENDER_INTERVAL)
                             || preload
                             || next.as_ref().is_some_and(TrustJsHostTask::is_modulepreload)
                             || trust_bool(page, "hasPlatformTask")
@@ -6162,6 +6207,7 @@ mod desktop {
             boundary_render: HashMap::new(),
             render_environment_dirty: false,
             render_pending: false,
+            first_edit_render: None,
             pending_form_acknowledgements: Vec::new(),
             hidden: env.traversable.hidden,
             system_focus: env.traversable.focused,
@@ -7996,7 +8042,7 @@ mod desktop {
         }
     }
 
-    fn record_contain_intrinsic_sizes(page: &mut TrustJsPage) {
+    fn prepare_resize_observation_layout(page: &mut TrustJsPage) {
         if !page.dom.borrow().has_contain_intrinsic_observations()
             && !trust_bool(page, "hasResizeObserver")
         {
@@ -8008,6 +8054,14 @@ mod desktop {
         if let Some(layout) = &geometry.borrow().fragments {
             page.dom.borrow().record_contain_intrinsic_sizes(layout);
         }
+        // ResizeObserver can query the FontFaceSet in this callback. Publish
+        // demand from its layout round now; later rounds may find more faces.
+        let _ = call_trust(
+            page,
+            "updateRenderingFonts",
+            &[TrustValue::Bool(false), TrustValue::Bool(false)],
+            "rendering fonts for resize observation",
+        );
     }
 
     fn render_with_observers(page: &mut TrustJsPage) -> (String, crate::http::RenderedPage, bool) {
@@ -8016,12 +8070,18 @@ mod desktop {
         // the observers read geometry), and only then paint. The geometry
         // the observers read comes from the same lazily maintained layout
         // transaction the paint below reuses.
+        // rAF and other rendering callbacks can change CSS-connected font
+        // membership. Prepare it before the first observer can force layout.
+        let _ = trust_number(page, "prepareRenderingFonts");
         let interaction = install_interaction_metadata(page);
         // CSSOM View §13.1 compares each nested Document's viewport after the
         // layout pass that established its iframe dimensions. The parent
         // resize task updates the top-level viewport first; run the nested
         // resize steps here, before the document's own observations.
         let mut observed = trust_number(page, "updateFrameResizes").unwrap_or(0.0) > 0.0;
+        if observed {
+            let _ = trust_number(page, "prepareRenderingFonts");
+        }
         let mut pending_visibility = false;
         for _ in 0..6 {
             if page.dom.borrow().may_have_auto_content_visibility() {
@@ -8043,13 +8103,14 @@ mod desktop {
                 page.dom.borrow_mut().reset_auto_content_observations();
                 pending_visibility = false;
             }
-            record_contain_intrinsic_sizes(page);
+            prepare_resize_observation_layout(page);
             let resized = trust_number(page, "updateResizes").unwrap_or(0.0);
             checkpoint(page, "rendering observers");
             if resized <= 0.0 || page.outcome.panicked {
                 break;
             }
             observed = true;
+            let _ = trust_number(page, "prepareRenderingFonts");
         }
         // Observer callbacks may have changed the activation and hover sets.
         let interaction = if observed {
@@ -8060,8 +8121,12 @@ mod desktop {
         // If no observer needed to lay out this Document yet, the rendering
         // layout may discover its first intrinsic-size observation here.
         let rendered = paint_live(page, interaction, true);
+        // Paint's geometry and font demand come from the same final layout.
+        // Font readiness can use this retained geometry after author callbacks
+        // instead of forcing a second layout before the frame has begun.
+        let _ = trust_number(page, "updateRenderingFonts");
         let _ = trust_number(page, "updateIntersections");
-        page.render_pending |= pending_visibility;
+        page.render_pending |= pending_visibility || page.dom.borrow().has_unpresented_changes();
         start_font_fetches(page);
         start_style_import_fetches(page);
         start_svg_resource_fetches(page);
@@ -8688,17 +8753,32 @@ mod desktop {
             return send_navigation(page, events, url, replace);
         }
         let mut editable_handled = false;
+        let mut first_edit = None;
         if !released && !prevented && !input.composing {
             match edit_key {
                 Some(Some(text)) => {
                     // Resolve the editing default after the key handlers and
                     // their checkpoint, against the live focus and selection.
-                    let _ = call_trust(
+                    let empty_editor = page
+                        .last_sent_editable_state
+                        .as_ref()
+                        .filter(|state| state.text.is_empty())
+                        .map(|state| state.node);
+                    first_edit = call_trust(
                         page,
                         "insertTypedText",
                         &[TrustValue::from_text(text)],
                         "text key default",
-                    );
+                    )
+                    .and_then(|result| result.as_num_opt())
+                    .map(|node| node as usize)
+                    .filter(|&node| {
+                        empty_editor == Some(node)
+                            && page
+                                .last_render
+                                .as_ref()
+                                .is_some_and(|last| last.rich_editors.contains_key(&node))
+                    });
                     checkpoint(page, "text key default");
                 }
                 Some(None) => {}
@@ -8754,6 +8834,16 @@ mod desktop {
                 return sent;
             }
             return finish_internal_task(page, events);
+        }
+        if let Some(node) = first_edit
+            && page.render_pending
+            && !page.hidden
+            && page
+                .last_sent_editable_state
+                .as_ref()
+                .is_some_and(|state| state.node == node && !state.text.is_empty())
+        {
+            page.first_edit_render = Some(node);
         }
         let state = if node.is_some() {
             node.and_then(|node| {
@@ -10100,6 +10190,9 @@ mod desktop {
         // HTML #update-the-rendering: a hidden Document's rendering waits
         // for a rendering opportunity it gets only once shown.
         let render_now = render_now && !page.hidden;
+        if render_now {
+            page.first_edit_render = None;
+        }
         let run_scroll_steps = run_scroll_steps && !page.hidden;
         if page.outcome.panicked {
             let errors = std::mem::take(&mut page.outcome.errors);
@@ -10281,7 +10374,7 @@ mod desktop {
         }
         let submission = take_form_submit(page);
         let mut sent_primary = false;
-        let dom_dirty = page.dom.borrow_mut().take_dirty();
+        let dom_dirty = page.dom.borrow_mut().take_presentation_dirty();
         let focus_relevancy = page.dom.borrow_mut().take_auto_content_focus_change();
         let environment_dirty = std::mem::take(&mut page.render_environment_dirty);
         let (animation_paint, animation_layout) =
@@ -12497,6 +12590,121 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn first_empty_rich_edit_paints_after_its_checkpoint_before_queued_keyup() {
+            // HTML #event-loop-processing-model: a due rendering opportunity
+            // can follow the first accepted edit before the queued keyup. Its
+            // rAF and ResizeObserver still see the input's completed checkpoint.
+            let html = r#"<!doctype html><div id=editor contenteditable></div>
+                <div id=box style="width:10px;height:10px"></div><output id=result></output>
+                <script>
+                const editor=document.getElementById('editor'), box=document.getElementById('box');
+                const result=document.getElementById('result');
+                let checkpoint=false, released=false;
+                function spend(milliseconds) {
+                    const until=performance.now()+milliseconds;
+                    while(performance.now()<until) {}
+                }
+                editor.focus();
+                addEventListener('load',()=>requestAnimationFrame(()=>{
+                    // Raise the normal coalescing budget above one input task.
+                    spend(135); result.textContent='PRIMED';
+                }));
+                editor.onkeydown=()=>spend(25);
+                editor.oninput=event=>{
+                    if(!event.isTrusted || event.data!=='a') throw Error('trusted native input');
+                    queueMicrotask(()=>{checkpoint=true; box.style.width='20px'});
+                    requestAnimationFrame(()=>{
+                        if(!checkpoint || editor.textContent!=='a') throw Error('input checkpoint');
+                        box.style.width='30px';
+                        result.textContent=released?'FRAME_AFTER_RELEASE':'FRAME_BEFORE_RELEASE';
+                    });
+                };
+                editor.onkeyup=()=>{released=true};
+                new ResizeObserver(entries=>{
+                    const width=entries[0].contentRect.width;
+                    if(width===20) throw Error('layout overtook animation callback');
+                    if(width===30) result.textContent+='|OBSERVED';
+                }).observe(box);
+                </script>"#;
+            let node = Dom::parse_document(html).get_by_id("editor").unwrap();
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let mut primed = false;
+                let mut empty = false;
+                while !(primed && empty) {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            primed |= html.contains(">PRIMED</output>");
+                        }
+                        Some(PageEvt::EditableState(Some(state))) if state.node == node => {
+                            empty = state.text.is_empty();
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("page closed while preparing the empty editor"),
+                    }
+                }
+                for state in [
+                    crate::core::KeyState::Pressed,
+                    crate::core::KeyState::Released,
+                ] {
+                    handle
+                        .try_send_user(PageCmd::EditKey {
+                            node: Some(node),
+                            input: crate::core::KeyInput {
+                                key: crate::core::Key::Character("a".into()),
+                                code: "KeyA".into(),
+                                location: 0,
+                                state,
+                                modifiers: Default::default(),
+                                repeat: false,
+                                composing: false,
+                            },
+                            text: (state == crate::core::KeyState::Pressed).then(|| "a".into()),
+                        })
+                        .unwrap();
+                }
+                let mut acknowledged = 0;
+                let mut canonical_frame = false;
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            assert!(!html.contains(">FRAME_AFTER_RELEASE"), "{html}");
+                            if html.contains(">FRAME_BEFORE_RELEASE|OBSERVED</output>") {
+                                let rendered = outcome.rendered.unwrap();
+                                let edit =
+                                    rendered.rich_editors[&node].pending_text.as_ref().unwrap();
+                                assert_eq!(edit.text, "a");
+                                canonical_frame = true;
+                            }
+                        }
+                        Some(PageEvt::KeyDefault { prevented, state }) => {
+                            assert!(prevented);
+                            assert_eq!(state.unwrap().text, "a");
+                            acknowledged += 1;
+                            if acknowledged == 2 {
+                                assert!(
+                                    canonical_frame,
+                                    "keyup overtook the first canonical editor frame"
+                                );
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("page closed during the first native edit"),
+                    }
+                }
+            })
+            .await
+            .expect("first native editing frame timed out");
+        }
+
+        #[tokio::test]
         async fn native_text_bursts_preserve_timer_and_message_progress() {
             // HTML #event-loop-processing-model: selecting short background
             // tasks between native input bursts must preserve FIFO within each
@@ -14606,6 +14814,207 @@ mod desktop {
         }
 
         #[test]
+        fn rendering_font_discovery_reuses_layout_after_animation_callbacks() {
+            // HTML #update-the-rendering and CSS Font Loading
+            // #font-face-set-ready: the normal frame can collect font demand
+            // from layout after rAF, while author geometry and ready access
+            // still see the current style during a callback.
+            let (host_tx, mut host_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                "<div id=box style='width:80px'>Text</div><script>globalThis.fixture = true</script>",
+                PageEnv::bare(DEFAULT_URL),
+                host_tx,
+                &mut host_rx,
+                Arc::new(trust_js::RuntimeInterrupt::default()),
+            )
+            .unwrap_or_else(|outcome| panic!("font layout fixture: {outcome:?}"));
+            let _ = call_trust(&mut page, "completeDocumentLoad", &[], "load");
+            checkpoint(&mut page, "load");
+            render_with_observers(&mut page);
+
+            let passes = crate::layout2::layout_pass_count();
+            evaluate_task(
+                &mut page,
+                r#"const box = document.getElementById('box');
+                   box.style.width = '90px';
+                   requestAnimationFrame(() => { box.style.width = '100px'; });"#,
+                "animation with pending layout",
+            )
+            .unwrap();
+            let now = trust_number(&mut page, "now").unwrap();
+            assert_eq!(run_frame_callbacks(&mut page, now, "frame"), Some(1.0));
+            checkpoint(&mut page, "frame");
+            assert_eq!(crate::layout2::layout_pass_count(), passes);
+            render_with_observers(&mut page);
+            assert_eq!(crate::layout2::layout_pass_count(), passes + 1);
+
+            let passes = crate::layout2::layout_pass_count();
+            evaluate_task(
+                &mut page,
+                r#"box.style.width = '110px';
+                    let observed;
+                    requestAnimationFrame(() => {
+                        box.style.width = '120px';
+                        document.fonts.ready.then(() => {
+                            observed = box.getBoundingClientRect().width;
+                        });
+                        box.style.width = '130px';
+                    });"#,
+                "explicit font readiness in an animation callback",
+            )
+            .unwrap();
+            let now = trust_number(&mut page, "now").unwrap();
+            assert_eq!(run_frame_callbacks(&mut page, now, "frame"), Some(1.0));
+            checkpoint(&mut page, "frame");
+            assert_eq!(crate::layout2::layout_pass_count(), passes + 2);
+            render_with_observers(&mut page);
+            assert_eq!(crate::layout2::layout_pass_count(), passes + 2);
+            let snapshot = evaluate_task(&mut page, "observed", "ready geometry").unwrap();
+            assert_eq!(snapshot.as_num_opt(), Some(130.0));
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
+        fn detached_message_jobs_only_request_presentation_when_attached() {
+            // HTML #update-the-rendering: the disconnected draft has no visible
+            // effect, but author tasks, observers and later visible attachment
+            // continue through the ordinary event loop and rendering paths.
+            let interrupt = Arc::new(trust_js::RuntimeInterrupt::default());
+            let (host_tx, mut host_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let mut page = load_page(
+                "<!doctype html><body><main>Already visible</main><script>void 0</script>",
+                env,
+                host_tx,
+                &mut host_rx,
+                interrupt.clone(),
+            )
+            .unwrap_or_else(|outcome| panic!("fixture load failed: {outcome:?}"));
+            let (_, rendered, _) = render_with_observers(&mut page);
+            page.last_render = Some(rendered);
+            assert!(!page.render_pending);
+            let (events, mut output) = tokio::sync::mpsc::channel(16);
+            evaluate_task(
+                &mut page,
+                r#"
+                    const draft = document.createElement('article');
+                    const mutations = [];
+                    new MutationObserver(records => mutations.push(records.length))
+                        .observe(draft, {attributes:true, childList:true});
+                    const messages = new MessageChannel();
+                    messages.port1.onmessage = event => {
+                        draft.textContent = 'Draft ' + event.data;
+                        draft.style.width = (30 + event.data) + 'px';
+                    };
+                    messages.port2.postMessage(1);
+                    messages.port2.postMessage(2);
+                "#,
+                "queue the draft mutations",
+            )
+            .unwrap();
+            for expected in [1, 2] {
+                assert!(
+                    call_trust(&mut page, "runPortMessageTask", &[], "posted message")
+                        .is_some_and(|result| result.truthy())
+                );
+                checkpoint(&mut page, "posted message");
+                assert!(finish_internal_task(&mut page, &events));
+                assert!(!page.render_pending, "a detached edit requested a frame");
+                let now = trust_number(&mut page, "now").unwrap();
+                assert!(!plan_turn(&mut page, 0, now, false).render_due);
+                assert!(page.render_deadline.is_none());
+                let result = evaluate_task(
+                    &mut page,
+                    "[draft.isConnected, draft.getBoundingClientRect().width, draft.style.width, mutations.join(',')].join(':')",
+                    "observe the disconnected draft",
+                )
+                .unwrap();
+                let records = if expected == 1 { "2" } else { "2,2" };
+                assert_eq!(
+                    test_value_string(&mut page.engine, &result),
+                    format!("false:0:{}px:{records}", 30 + expected)
+                );
+            }
+            assert!(dispatch_command(
+                &mut page,
+                PageCmd::SystemVisibility(true),
+                &events,
+                &interrupt,
+            ));
+            evaluate_task(
+                &mut page,
+                r#"
+                    const sizes = [], intersections = [], frames = [];
+                    new ResizeObserver(entries => sizes.push(entries[0].contentRect.width))
+                        .observe(draft);
+                    new IntersectionObserver(entries => intersections.push(entries[0].isIntersecting))
+                        .observe(draft);
+                    requestAnimationFrame(() => frames.push(draft.isConnected));
+                    document.body.append(draft);
+                "#,
+                "attach while the Document is hidden",
+            )
+            .unwrap();
+            checkpoint(&mut page, "attachment");
+            assert!(finish_internal_task(&mut page, &events));
+            let now = trust_number(&mut page, "now").unwrap();
+            assert!(page.render_pending);
+            assert!(!plan_turn(&mut page, 0, now, false).render_due);
+            assert_eq!(
+                evaluate_task(
+                    &mut page,
+                    "frames.length + sizes.length + intersections.length",
+                    "hidden observations"
+                )
+                .and_then(|result| result.as_num_opt()),
+                Some(0.0)
+            );
+            while let Ok(event) = output.try_recv() {
+                assert!(!matches!(event, PageEvt::Updated { .. }));
+            }
+            assert!(dispatch_command(
+                &mut page,
+                PageCmd::SystemVisibility(false),
+                &events,
+                &interrupt,
+            ));
+            let now = trust_number(&mut page, "now").unwrap();
+            run_frame_callbacks(&mut page, now + 20.0, "visible rendering opportunity");
+            checkpoint(&mut page, "rendering");
+            assert!(finish_task_maybe_render(
+                &mut page, &events, false, true, false
+            ));
+            for _ in 0..8 {
+                if !trust_bool(&mut page, "hasPlatformTask") {
+                    break;
+                }
+                assert!(
+                    call_trust(&mut page, "runPlatformTask", &[], "rendering notification")
+                        .is_some_and(|result| result.truthy())
+                );
+                checkpoint(&mut page, "rendering notification");
+            }
+            let result = evaluate_task(
+                &mut page,
+                "[frames.at(-1), sizes.at(-1), intersections.at(-1), draft.getBoundingClientRect().width].join(':')",
+                "observe the painted draft",
+            )
+            .unwrap();
+            assert_eq!(
+                test_value_string(&mut page.engine, &result),
+                "true:32:true:32"
+            );
+            assert!(
+                std::iter::from_fn(|| output.try_recv().ok()).any(
+                    |event| matches!(event, PageEvt::Updated { html, .. } if html.contains("Draft 2"))
+                ),
+                "attaching the draft must publish a new frame"
+            );
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
         fn decoded_images_share_the_next_rendering_opportunity() {
             let html = r#"<!doctype html><style>img{display:block;width:40px;height:auto}</style>
                 <img id="first" src="/first.png"><img id="second" src="/second.png">
@@ -16560,6 +16969,7 @@ host_functions! {
     ("__eme", 5, media_host::eme, []),
     ("__match_media", 3, host_match_media, []),
     ("__dom_rect", 1, guarded_rect, [0]),
+    ("__dom_text_rects", 5, guarded_text_rects, [0]),
     ("__dom_observer_boxes", 4, guarded_observer_boxes, [0, 1]),
     ("__dom_content_visibility_update", 10, guarded_content_visibility_update, [0]),
     ("__dom_content_visibility_focus", 1, guarded_content_visibility_focus, [0]),
@@ -17515,6 +17925,7 @@ node_access_guards! {
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
+    guarded_text_rects = host_text_rects, [0], Invalidate;
     guarded_observer_boxes = host_observer_boxes, [0, 1], Invalidate;
     guarded_content_visibility_update = content_visibility_host::update, [0, 6, 8], Invalidate;
     guarded_content_visibility_focus = content_visibility_host::focus, [0], Invalidate;
@@ -19797,6 +20208,7 @@ fn host_http_fetch_async<'s>(
 struct FetchStreamTrace {
     id: u64,
     endpoint: u64,
+    detailed: bool,
 }
 
 impl FetchStreamTrace {
@@ -19804,18 +20216,23 @@ impl FetchStreamTrace {
         use sha2::{Digest, Sha256};
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static CONFIG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if !*ENABLED.get_or_init(|| std::env::var_os("TRUST_TRACE_FETCH_STREAMS").is_some()) {
-            return None;
-        }
+        let config = CONFIG
+            .get_or_init(|| {
+                std::env::var_os("TRUST_TRACE_FETCH_STREAMS")
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
+            .as_ref()?;
         let mut hash = Sha256::new();
         hash.update(url.origin().ascii_serialization());
         hash.update(url.path());
         let digest = hash.finalize();
+        let endpoint = u64::from_be_bytes(digest[..8].try_into().unwrap());
         let trace = Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            endpoint: u64::from_be_bytes(digest[..8].try_into().unwrap()),
+            endpoint,
+            detailed: config.len() == 16 && u64::from_str_radix(config, 16) == Ok(endpoint),
         };
         trace.log(format_args!("phase=headers status={status}"));
         Some(trace)
@@ -19831,6 +20248,42 @@ impl FetchStreamTrace {
             self.id,
             self.endpoint,
         );
+    }
+}
+
+/// Correlate monotonically increasing decoded-byte offsets at the network and
+/// consumer boundaries without retaining bytes or assuming matching chunk sizes.
+struct FetchStreamProgress {
+    trace: FetchStreamTrace,
+    pieces: usize,
+    bytes: u64,
+}
+
+impl FetchStreamProgress {
+    fn new(trace: FetchStreamTrace) -> Self {
+        Self {
+            trace,
+            pieces: 0,
+            bytes: 0,
+        }
+    }
+
+    fn record(&mut self, phase: &str, length: usize) {
+        if length == 0 || (self.pieces > 0 && !self.trace.detailed) {
+            return;
+        }
+        self.pieces += 1;
+        self.bytes += length as u64;
+        if self.pieces == 1 {
+            self.trace
+                .log(format_args!("phase=first_{phase} decoded={length}"));
+        }
+        if self.trace.detailed && (self.pieces <= 32 || self.pieces.is_power_of_two()) {
+            self.trace.log(format_args!(
+                "phase={phase}_progress count={} decoded={length} total={}",
+                self.pieces, self.bytes
+            ));
+        }
     }
 }
 
@@ -19881,12 +20334,10 @@ async fn stream_fetch_body(
         id,
         events: Some(events.clone()),
     };
-    let mut first_chunk = trace.as_ref();
+    let mut progress = trace.map(FetchStreamProgress::new);
     let outcome = crate::http::pump(&mut body, &flow, |bytes| {
-        if !bytes.is_empty()
-            && let Some(trace) = first_chunk.take()
-        {
-            trace.log(format_args!("phase=first_chunk decoded={}", bytes.len()));
+        if let Some(progress) = progress.as_mut() {
+            progress.record("chunk", bytes.len());
         }
         events
             .send(TrustJsHostTask::FetchBodyChunk { id, bytes })
@@ -19962,6 +20413,7 @@ fn host_http_fetch_pull<'s>(
             Some(stream) if !stream.buffer.is_empty() => Ready::Bytes(stream.take_buffered_bytes()),
             Some(stream) => match stream.end {
                 Some(ok) => {
+                    stream.trace_end("reader_end");
                     network.body_streams.remove(&id);
                     Ready::End(ok)
                 }
@@ -20281,6 +20733,7 @@ fn settle_body_pull(engine: &mut trust_js::Engine, id: usize) -> Result<(), Stri
             }
             Some(pull) => match stream.end {
                 Some(ok) => {
+                    stream.trace_end("reader_end");
                     network.body_streams.remove(&id);
                     (context, pull, Err(ok))
                 }
@@ -20885,7 +21338,7 @@ fn host_create_window_realm<'s>(
             blobs: state.blobs.clone(),
             storage_key: blob_storage_key(&realm_origin(state, context)),
             origin: Some(origin_client),
-            window_context: Some(context),
+            module_context: Some(context),
             referrer_policy: policy,
             service_worker: service_worker_host::fetch::for_context(state, context),
         };
@@ -22340,6 +22793,7 @@ fn spawn_resource_fetch<'s>(
         if let (Some((page, fetched, runtime, graph_cache)), Some((status, content_type, body, _))) =
             (module_graph, &result)
             && crate::http::module_script_response_allowed(*status, content_type)
+            && response_url == request.url
             && graph_cache.claim_module_import_scan(&request.url)
         {
             speculate_module_graph(
@@ -22347,7 +22801,7 @@ fn spawn_resource_fetch<'s>(
                 runtime,
                 graph_cache,
                 fetched,
-                response_url.clone(),
+                request.url.clone(),
                 body,
                 request.service_worker.clone(),
             );
@@ -23510,8 +23964,15 @@ fn fetch_trust_js_worker_script(
         return None;
     }
 
+    let module = launch.kind == TrustJsWorkerKind::Module;
+    let destination = if module && launch.shared {
+        "sharedworker"
+    } else {
+        "worker"
+    };
+    let credentials = crate::http::CredentialsMode::SameOrigin;
     let mut request = crate::http::Request::get(launch.script_url.clone());
-    crate::http::set_fetch_metadata(&mut request, &launch.owner_page, "worker", "same-origin");
+    crate::http::set_fetch_metadata(&mut request, &launch.owner_page, destination, "same-origin");
     request.cookie_context = Some(launch.cookie_context.clone());
     request.service_worker = launch.client.clone();
     // HTML #fetch-a-classic-worker-script: the request's client is the outside settings, so
@@ -23525,8 +23986,42 @@ fn fetch_trust_js_worker_script(
     request.fetch_policy = Some(crate::http::FetchPolicy {
         origin: launch.owner_page.clone(),
         mode: crate::http::RequestMode::SameOrigin,
-        credentials: crate::http::CredentialsMode::SameOrigin,
+        credentials,
     });
+    if module {
+        // HTML #fetch-a-module-worker-script-tree uses the worker's settings
+        // object for module identity and the outside settings for this fetch.
+        // A later import of the constructor URL joins this accepted response.
+        let (shared, _) = cache.fetch_module_script(
+            handle,
+            0,
+            launch.script_url.clone(),
+            None,
+            String::new(),
+            || {
+                cache.fetch_prepared_resource(
+                    handle,
+                    request,
+                    &launch.owner_page,
+                    destination,
+                    Some(credentials),
+                )
+            },
+        );
+        let response = crate::http::PageCache::block_on_fetch(Some(handle), shared)?;
+        let url = response.url_list.last().unwrap_or(&launch.script_url);
+        if !trust_js_same_origin(&launch.owner_page, url) {
+            return None;
+        }
+        return Some(TrustJsWorkerScript {
+            url: url.clone(),
+            source: crate::document_encoding::decode_utf8(&response.body),
+            referrer_policy: Some(
+                crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers)
+                    .unwrap_or_default(),
+            ),
+        });
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
     cache.spawn(handle, async move {
         let result = crate::http::fetch(&request).await.ok().map(|response| {
@@ -23651,6 +24146,7 @@ fn eval_trust_js_worker_classic(
 fn eval_trust_js_worker_module(
     engine: &mut trust_js::Engine,
     script: &TrustJsWorkerScript,
+    request_url: &url::Url,
     fetch: TrustJsWorkerModuleFetch,
     events: &TrustJsTaskSender,
     id: usize,
@@ -23665,9 +24161,10 @@ fn eval_trust_js_worker_module(
     // result: #run-a-worker then fires a plain error event, not a report.
     let missing_dependency = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let loader_missing = missing_dependency.clone();
-    match engine.eval_module_attrs_interruptible(
+    match engine.eval_fetched_module_interruptible(
         &script.source,
-        script.url.as_str(),
+        request_url.as_str(),
+        (&script.url != request_url).then_some(script.url.as_str()),
         move |specifier, referrer, module_type| {
             let loaded = module_dependency_loader(
                 &loader_page,
@@ -24230,6 +24727,7 @@ fn run_trust_js_worker(
                 eval_trust_js_worker_module(
                     &mut engine,
                     &script,
+                    &launch.script_url,
                     TrustJsWorkerModuleFetch {
                         page: launch.owner_page.clone(),
                         cookie_context: launch.cookie_context.clone(),
@@ -24477,7 +24975,7 @@ fn install_context_module_loader(engine: &mut trust_js::Engine, context: u64) {
             .map(|n| (n.handle.clone(), n.cache.clone(), n.fetched.clone()))
     });
     if let Some((handle, cache, fetched)) = work {
-        engine.set_module_loader_attrs(move |specifier, referrer, module_type| {
+        engine.set_fetched_module_loader(move |specifier, referrer, module_type| {
             module_dependency_loader(
                 &page,
                 &cookie_context,
@@ -24515,7 +25013,7 @@ fn module_dependency_loader(
     specifier: &str,
     referrer: &str,
     module_type: Option<&str>,
-) -> Option<(String, String)> {
+) -> Option<trust_js::FetchedModule> {
     let base = url::Url::parse(referrer).unwrap_or_else(|_| page.clone());
     let resolved = if let Some(map) = import_map {
         map.lock()
@@ -24534,14 +25032,11 @@ fn module_dependency_loader(
         .unwrap_or_default();
     if matches!(resolved.scheme(), "data" | "blob")
         && let Some(shared) = environment
-            .window_context
+            .module_context
             .and_then(|context| cache.module_script_fetch(context, &resolved, module_type))
     {
         let response = crate::http::PageCache::block_on_fetch(Some(handle), shared)?;
-        return Some((
-            resolved.into(),
-            crate::document_encoding::decode_utf8(&response.body),
-        ));
+        return Some(fetched_module(&resolved, &response));
     }
     if resolved.scheme() == "data" {
         let content_type = data_url_content_type(resolved.as_str());
@@ -24552,13 +25047,18 @@ fn module_dependency_loader(
         if !crate::import_maps::integrity_matches(&integrity, &body) {
             return None;
         }
-        return Some((
-            resolved.to_string(),
-            crate::document_encoding::decode_utf8(&body),
-        ));
+        return Some(
+            (
+                resolved.to_string(),
+                crate::document_encoding::decode_utf8(&body),
+            )
+                .into(),
+        );
     }
     if resolved.scheme() == "blob" {
-        return environment.blob_module(&resolved, &integrity, module_type);
+        return environment
+            .blob_module(&resolved, &integrity, module_type)
+            .map(Into::into);
     }
     let client = environment.client(page);
     if !matches!(resolved.scheme(), "http" | "https")
@@ -24566,7 +25066,7 @@ fn module_dependency_loader(
     {
         return None;
     }
-    let window_fetch = environment.window_module_fetch(
+    let module_fetch = environment.fetch_module(
         cache,
         handle,
         &resolved,
@@ -24576,8 +25076,8 @@ fn module_dependency_loader(
         module_type,
         &integrity,
     );
-    let approved = window_fetch.is_some();
-    let shared = if let Some((shared, began)) = window_fetch {
+    let approved = module_fetch.is_some();
+    let shared = if let Some((shared, began)) = module_fetch {
         if began {
             fetched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -24623,27 +25123,42 @@ fn module_dependency_loader(
         }
         return None;
     };
-    Some({
-        // A JSON module imports nothing.
-        if module_type.is_none()
-            && !cookie_context.cross_site_ancestor
-            && cache.claim_module_import_scan(&resolved)
-        {
-            speculate_module_imports(
-                page,
-                handle,
-                cache,
-                fetched,
-                &resolved,
-                &response.body,
-                environment.service_worker.as_ref(),
-            );
-        }
-        (
-            resolved.to_string(),
-            crate::document_encoding::decode_utf8(&response.body),
-        )
-    })
+    // Only JavaScript can have imports. Leave redirected scripts' descendants
+    // to the ordinary loader, which resolves them with the referrer and map.
+    if module_type.is_none()
+        && !cookie_context.cross_site_ancestor
+        && response
+            .url_list
+            .last()
+            .is_none_or(|base| base == &resolved)
+        && cache.claim_module_import_scan(&resolved)
+    {
+        speculate_module_imports(
+            page,
+            handle,
+            cache,
+            fetched,
+            &resolved,
+            &response.body,
+            environment.service_worker.as_ref(),
+        );
+    }
+    Some(fetched_module(&resolved, &response))
+}
+
+fn fetched_module(
+    request: &url::Url,
+    response: &crate::http::CachedResp,
+) -> trust_js::FetchedModule {
+    trust_js::FetchedModule {
+        request_url: request.to_string(),
+        response_url: response
+            .url_list
+            .last()
+            .filter(|url| *url != request)
+            .map(ToString::to_string),
+        source: crate::document_encoding::decode_utf8(&response.body),
+    }
 }
 
 /// Resolve a module specifier without an import map. HTML's resolve-a-module-specifier algorithm
@@ -24712,7 +25227,7 @@ fn queue_dynamic_module_load(
         .filter(|(url, _)| *url == resolved)
         .map(|(_, shared)| shared)
         .or_else(|| {
-            let context = loader.environment.window_context?;
+            let context = loader.environment.module_context?;
             loader
                 .network
                 .as_ref()?
@@ -24728,7 +25243,7 @@ fn queue_dynamic_module_load(
         let _ = loader.events.send(TrustJsHostTask::DynamicModule {
             context: loader.context,
             request_id,
-            result,
+            result: result.map(Into::into),
         });
         return;
     }
@@ -24740,7 +25255,7 @@ fn queue_dynamic_module_load(
         let _ = loader.events.send(TrustJsHostTask::DynamicModule {
             context: loader.context,
             request_id,
-            result,
+            result: result.map(Into::into),
         });
         return;
     }
@@ -24767,10 +25282,10 @@ fn queue_dynamic_module_load(
         return;
     }
 
-    let approved = loader.environment.window_context.is_some();
+    let approved = loader.environment.module_context.is_some();
     let shared = if let Some(shared) = fetch {
         shared
-    } else if let Some((shared, began)) = loader.environment.window_module_fetch(
+    } else if let Some((shared, began)) = loader.environment.fetch_module(
         &network.cache,
         &network.handle,
         &resolved,
@@ -24831,12 +25346,7 @@ fn queue_dynamic_module_load(
                     &response.content_type,
                     module_type.as_deref(),
                 ) && crate::import_maps::integrity_matches(&integrity, &response.body)))
-            .then(|| {
-                (
-                    resolved.to_string(),
-                    crate::document_encoding::decode_utf8(&response.body),
-                )
-            })
+            .then(|| fetched_module(&resolved, &response))
         });
         // HTML #fetch-a-single-module-script: a failed fetch or unsupported
         // module response is retryable. Keep parse/evaluation errors in the
@@ -24873,7 +25383,7 @@ fn begin_dynamic_module_fetch(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .resolve(specifier, &base)?;
-    if let Some(context) = loader.environment.window_context
+    if let Some(context) = loader.environment.module_context
         && let Some(shared) = network
             .cache
             .module_script_fetch(context, &resolved, module_type)
@@ -24885,7 +25395,7 @@ fn begin_dynamic_module_fetch(
     {
         return None;
     }
-    if loader.environment.window_context.is_none()
+    if loader.environment.module_context.is_none()
         && !loader.cookie_context.cross_site_ancestor
         && let Some(shared) = network.cache.peek_resource_for_client(
             &resolved,
@@ -24909,7 +25419,7 @@ fn begin_dynamic_module_fetch(
         .unwrap_or_else(|error| error.into_inner())
         .integrity(&resolved)
         .to_owned();
-    let shared = if let Some((shared, began)) = loader.environment.window_module_fetch(
+    let shared = if let Some((shared, began)) = loader.environment.fetch_module(
         &network.cache,
         &network.handle,
         &resolved,
@@ -24954,6 +25464,10 @@ fn begin_dynamic_module_fetch(
             return;
         };
         if crate::http::module_script_response_allowed(response.status, &response.content_type)
+            && response
+                .url_list
+                .last()
+                .is_none_or(|base| base == &resolved)
             && cache.claim_module_import_scan(&resolved)
         {
             speculate_module_graph(
@@ -25004,8 +25518,10 @@ fn speculate_engine_imports(engine: &mut trust_js::Engine, base: &url::Url, body
 /// intentionally stays synchronous and atomic, so warm every statically named dependency in the
 /// shared page cache before that loader asks for them in source order.
 ///
-/// Returns each statically named dependency's shared fetch, whether this
-/// started it or found it in the cache.
+/// This heuristic has no referring module's import map or fetch options.
+/// For a redirected script the ordinary loader resolves and fetches the
+/// descendants, so guessing at either base cannot add unauthorized requests.
+/// Returns each statically named dependency's shared fetch.
 fn speculate_module_imports(
     page: &url::Url,
     handle: &tokio::runtime::Handle,
@@ -25114,6 +25630,7 @@ pub(crate) fn speculate_module_graph(
                 return;
             };
             if crate::http::module_script_response_allowed(response.status, &response.content_type)
+                && response.url_list.last().is_none_or(|base| base == &url)
                 && graph_cache.claim_module_import_scan(&url)
             {
                 speculate_module_graph(
@@ -25338,6 +25855,7 @@ fn run_injected_module_task(
     node_id: usize,
     name: &str,
     source: &str,
+    response_url: Option<&str>,
 ) -> Result<(), String> {
     let context = engine
         .scope(|cx| {
@@ -25371,9 +25889,10 @@ fn run_injected_module_task(
         let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some((page, handle, cache, fetched)) = snapshot {
                 let loader_page = page.clone();
-                engine.eval_module_attrs_interruptible(
+                engine.eval_fetched_module_interruptible(
                     source,
                     name,
+                    response_url,
                     move |specifier, referrer, module_type| {
                         module_dependency_loader(
                             &loader_page,
@@ -25390,9 +25909,10 @@ fn run_injected_module_task(
                     },
                 )
             } else {
-                engine.eval_module_attrs_interruptible(
+                engine.eval_fetched_module_interruptible(
                     source,
                     name,
+                    response_url,
                     |_specifier, _referrer, _attributes| None,
                 )
             }
@@ -25524,10 +26044,11 @@ fn run_resource_task(
                     speculate_engine_imports(engine, &import_base, &body);
                 }
                 let source = crate::document_encoding::decode_utf8(&body);
-                if let Some(base) = module_base.as_deref().filter(|base| *base != name) {
+                let response_url = module_base.as_deref().filter(|base| *base != name);
+                if let Some(base) = response_url {
                     engine.prepare_module_source(&name, base, &source);
                 }
-                run_injected_module_task(engine, node_id, &name, &source)?;
+                run_injected_module_task(engine, node_id, &name, &source, response_url)?;
             }
             _ => {
                 if let Some(state) = engine.host_mut::<HostState>() {
@@ -26001,7 +26522,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                         buffer: Vec::new(),
                         end: None,
                         pull: None,
-                        first_pull_trace: trace,
+                        pull_trace: trace.map(|trace| Box::new(FetchStreamProgress::new(trace))),
                     },
                 );
             }
@@ -26052,6 +26573,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                     return Ok(());
                 };
                 stream.end = Some(ok);
+                stream.trace_end("body_end_task");
                 stream.context
             };
             run_in_context_realm(engine, context, "fetch task", move |cx| {
@@ -26226,7 +26748,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                 );
             }
             install_context_module_loader(engine, context);
-            let _ = engine.finish_dynamic_module_load(request_id, result);
+            let _ = engine.finish_dynamic_fetched_module(request_id, result);
             let top_context = engine
                 .host_mut::<HostState>()
                 .map_or(0, |state| state.top_context);
@@ -26632,7 +27154,11 @@ fn host_document_quirks<'s>(
     let dom = host_dom(ctx);
     let dom = dom.borrow();
     Ok(Value::Bool(host_arg_node(&dom, args, 0).is_some_and(
-        |id| dom.document_mode(id) == html5ever::tree_builder::QuirksMode::Quirks,
+        |id| {
+            dom.owner_document(id).is_some_and(|doc| {
+                dom.document_mode(doc) == html5ever::tree_builder::QuirksMode::Quirks
+            })
+        },
     )))
 }
 
@@ -27300,13 +27826,20 @@ fn host_focus<'s>(
     let Some(document) = host_arg_node(&dom, args, 0) else {
         return Ok(Value::Null);
     };
-    if args.len() > 1 {
+    let setting_focus = args.len() > 1;
+    if setting_focus {
         let target = host_arg_node(&dom, args, 1);
         dom.set_focused_area(document, target);
     }
     Ok(dom
         .focused_area(document)
-        .filter(|&node| !dom.inside_hidden_contents(node))
+        .filter(|&node| {
+            if setting_focus {
+                !dom.inside_hidden_contents(node)
+            } else {
+                !dom.focused_area_inside_hidden_contents(node)
+            }
+        })
         .map_or(Value::Null, |node| Value::Num(node as f64)))
 }
 
@@ -28294,10 +28827,18 @@ fn host_set_attr<'s>(
     let value = host_arg_string(ctx, args, 2);
     let dom = host_dom(ctx);
     let mut dom = dom.borrow_mut();
-    if let Some(id) = host_arg_node(&dom, args, 0) {
-        dom.set_attr(id, &name, &value);
-    }
-    Ok(Value::Undefined)
+    let identity =
+        host_arg_node(&dom, args, 0).and_then(|id| dom.set_attr_with_identity(id, &name, &value));
+    let Some(identity) = identity else {
+        return Ok(Value::Undefined);
+    };
+    let namespace = if identity.ns.is_empty() {
+        Value::Null
+    } else {
+        ctx.string_from_engine_text(identity.ns.to_string())
+    };
+    let local_name = ctx.string_from_engine_text(identity.local.to_string());
+    Ok(ctx.make_array(vec![namespace, local_name]))
 }
 
 fn host_remove_attr<'s>(
@@ -29624,6 +30165,18 @@ fn host_css_style<'s>(
         };
         return Ok(ctx.string_from_engine_text(serde_json::to_string(&result.err()).unwrap()));
     }
+    if op == "inline-update" {
+        // CSSOM #update-style-attribute-for: complete the arena write before
+        // the platform delivers attribute changes or custom element reactions.
+        let dom = host_dom(ctx);
+        let serialized = text
+            .parse::<usize>()
+            .ok()
+            .zip(serde_json::from_str::<crate::dom::cssom::Declarations>(&extra).ok())
+            .map(|(id, declarations)| dom.borrow_mut().set_cssom_inline(id, declarations))
+            .unwrap_or_default();
+        return Ok(ctx.string_from_engine_text(serialized));
+    }
     if op == "inline-write" {
         // `extra` is `[serialization, declarations]`: the prelude's single
         // CSSOM #serialize-a-css-declaration-block result for this block.
@@ -29633,7 +30186,7 @@ fn host_css_style<'s>(
         ) {
             let dom = host_dom(ctx);
             let mut dom = dom.borrow_mut();
-            dom.set_cssom_inline_serialized(id, declarations, serialized);
+            dom.set_cssom_inline_serialized(id, declarations, &serialized);
         }
         return Ok(ctx.string_from_engine_text("null".to_string()));
     }
@@ -30683,6 +31236,52 @@ fn host_image_current_src<'s>(
             |selected| ctx.string(selected.source),
         ),
     )
+}
+
+/// CSSOM View #dom-range-getclientrects. This is layout geometry in
+/// the owning Document's viewport, even for unpainted or clipped text.
+fn host_text_rects<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::core::CssPoint;
+    use crate::dom::NodeData;
+
+    let dom = host_dom(ctx);
+    let Some(node) = ({
+        let dom = dom.borrow();
+        host_arg_node(&dom, args, 0).filter(|&node| {
+            matches!(dom.node(node).data, NodeData::Text(_) | NodeData::CData(_))
+                && dom.is_connected(node)
+        })
+    }) else {
+        return Ok(ctx.make_array(Vec::new()));
+    };
+    let number = |index: usize| args.get(index).and_then(Value::as_num_opt).unwrap_or(0.);
+    let units = number(1) as u32..number(2) as u32;
+    let scroll = CssPoint::new(number(3) as f32, number(4) as f32);
+    let cache = ensure_host_geometry(ctx, "text range rects", None);
+
+    let rects = {
+        let cache = cache.borrow();
+        let dom = dom.borrow();
+        let origin = dom
+            .frame_owner(node)
+            .and_then(|frame| cache.frame_viewports.get(&frame));
+        let origin = origin.map_or(CssPoint::default(), |rect| CssPoint::new(rect.x, rect.y));
+        match (&cache.fragments, &dom.node(node).data) {
+            (Some(fragments), NodeData::Text(data) | NodeData::CData(data)) => {
+                fragments.text_range_rects(&dom, node, data, units, scroll, origin)
+            }
+            _ => Vec::new(),
+        }
+    };
+    let mut values = Vec::with_capacity(rects.len() * 4);
+    for rect in rects {
+        values.extend([rect.x, rect.y, rect.width, rect.height].map(|n| Value::Num(f64::from(n))));
+    }
+    Ok(ctx.make_array(values))
 }
 
 /// CSSOM View §6 bounding-box backing, sourced directly from canonical layout fragments.
@@ -35690,6 +36289,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn range_client_rects_use_laid_text_geometry_and_utf16_offsets() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                include_str!("fixtures/range_text_geometry.mjs")
+            ),
+            "ok"
+        );
+    }
+
     /// A Window realm whose Document has `<html><head></head><body></body>`,
     /// for tests that need connected elements.
     fn platform_engine_with_body() -> trust_js::Engine {
@@ -37749,6 +38360,304 @@ mod tests {
         platform_fixture_in_window_and_secure_worker(
             "XMLHttpRequest",
             include_str!("fixtures/xhr_requests.mjs"),
+        );
+    }
+
+    #[test]
+    fn css_property_idl_access_uses_internal_declaration_and_attribute_operations() {
+        // CSSOM #the-cssstyleproperties-interface and #update-style-attribute-for:
+        // internal IDL operations use their bound declaration and attribute algorithms.
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const el = document.createElement('div'), declaration = el.style;
+                const proto = CSSStyleDeclaration.prototype;
+                const get = proto.getPropertyValue;
+                const set = proto.setProperty;
+                let hooks = 0;
+                const unexpected = () => { hooks++; throw Error('author operation'); };
+                proto.setProperty = proto.getPropertyValue = proto.removeProperty = unexpected;
+                el.getAttribute = el.setAttribute = unexpected;
+                Object.defineProperty(el,'ownerDocument',{get:unexpected});
+                declaration.marginLeft = '3px';
+                const before = declaration.marginLeft;
+                set.call(declaration, 'margin-left', '');
+                [hooks,before,get.call(declaration,'margin-left'),
+                 Element.prototype.getAttribute.call(el,'style')].join('|')
+            "#
+            ),
+            "0|3px||"
+        );
+    }
+
+    #[test]
+    fn cssom_inline_reentrant_attribute_reaction_keeps_newest_declaration_block() {
+        // CSSOM #update-style-attribute-for and HTML #custom-element-reactions:
+        // the callback sees the committed declaration and may replace it immediately.
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                class ReactingStyle extends HTMLElement {
+                    static get observedAttributes() { return ['style']; }
+                    attributeChangedCallback(name, old, value) {
+                        if (this.changed) return;
+                        this.changed = true;
+                        this.seen = this.style.opacity + '/' + this.getAttribute(name);
+                        this.setAttribute('style','color: green');
+                    }
+                }
+                customElements.define('reacting-style', ReactingStyle);
+                const el = document.createElement('reacting-style');
+                const observer = new MutationObserver(() => {});
+                observer.observe(el,{attributes:true,attributeOldValue:true});
+                const declaration = el.style;
+                declaration.opacity = '.75';
+                const records = observer.takeRecords();
+                [el.seen,el.getAttribute('style'),declaration.color,declaration.opacity,
+                 records.length,records[0].oldValue === null,
+                 records[1].oldValue === 'opacity: 0.75;'].join('|')
+            "#
+            ),
+            "0.75/opacity: 0.75;|color: green|green||2|true|true"
+        );
+    }
+
+    #[test]
+    fn attribute_mutation_record_precedes_each_reentrant_custom_element_callback() {
+        // DOM #handle-attribute-changes: takeRecords inside a reaction can
+        // observe the triggering record before a nested setter enqueues another.
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const seen = [];
+                let observer;
+                class OrderedCSS extends HTMLElement {
+                    static get observedAttributes() { return ['style','title']; }
+                    attributeChangedCallback(name, old, value, namespace) {
+                        const records = observer.takeRecords();
+                        seen.push(records.length === 1 && records[0].attributeName === name &&
+                            records[0].attributeNamespace === namespace && records[0].oldValue === old);
+                        if (name === 'style' && value && !this.replaced) {
+                            this.replaced = true;
+                            this.setAttribute('style','color: green');
+                        }
+                    }
+                }
+                customElements.define('ordered-css', OrderedCSS);
+                const el = document.createElement('ordered-css');
+                observer = new MutationObserver(()=>{});
+                observer.observe(el,{attributes:true,attributeOldValue:true});
+                el.style.opacity = '.75';
+                el.removeAttribute('style');
+                el.setAttributeNS('urn:local','x:title','abc');
+                el.removeAttributeNS('urn:local','title');
+                [seen.length,seen.every(Boolean),observer.takeRecords().length].join('|')
+            "#
+            ),
+            "5|true|0"
+        );
+    }
+
+    #[test]
+    fn cssom_inline_and_qualified_attribute_mutations_use_the_actual_namespaces() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><body></body>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const ns = 'urn:foreign', notices = [];
+                class StylesByNamespace extends HTMLElement {
+                    static get observedAttributes() { return ['style', 'STYLE']; }
+                    attributeChangedCallback(name, old, value, namespace) {
+                        notices.push([name, old, namespace, this.style.opacity].join('/'));
+                    }
+                }
+                customElements.define('styles-by-namespace', StylesByNamespace);
+                const el = document.createElement('styles-by-namespace');
+                document.body.append(el);
+                el.setAttributeNS(ns, 'style', 'opacity:.81');
+                el.setAttributeNS(null, 'style', 'opacity:.23');
+                notices.length = 0;
+                const observer = new MutationObserver(()=>{});
+                observer.observe(el, {attributes:true, attributeOldValue:true});
+                const initial = [el.getAttribute('style'), el.style.opacity,
+                    getComputedStyle(el).opacity].join('/');
+                el.setAttribute('style', 'opacity:.61');
+                el.style.opacity = '.75';
+                el.removeAttribute('style');
+                el.setAttributeNS(null, 'STYLE', 'opacity:.38');
+                const after = [el.getAttributeNS(ns, 'style') === null,
+                    el.getAttributeNS(null, 'STYLE'), el.style.opacity, getComputedStyle(el).opacity].join('/');
+                const records = observer.takeRecords().map(
+                    r => [r.attributeName, r.oldValue, r.attributeNamespace].join('/'));
+                [initial,after,records.join('|'),notices.join('|')].join('~')
+                "#
+            ),
+            "opacity:.81/0.23/0.23~true/opacity:.38/0.75/0.75~\
+             style/opacity:.81/urn:foreign|style/opacity:.23/|style/opacity:.61/urn:foreign|STYLE//~\
+             style/opacity:.81/urn:foreign/0.23|style/opacity:.23//0.75|\
+             style/opacity:.61/urn:foreign/0.75|STYLE///0.75"
+        );
+    }
+
+    #[test]
+    fn cssom_declaration_methods_apply_web_idl_before_reading_current_values() {
+        // CSSOM #the-cssstyledeclaration-interface and Web IDL
+        // #dfn-create-operation-function, including unsigned long conversion.
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const el = document.createElement('div');
+                const style = el.style, prototype = CSSStyleDeclaration.prototype;
+                const observer = new MutationObserver(() => {});
+                observer.observe(el, {attributes:true, attributeOldValue:true});
+                const observeOld = () => observer.takeRecords().map(r => r.oldValue);
+                const typeError = (operation) => { try { operation(); return false; } catch (error) { return error instanceof TypeError; } };
+
+                style.cssText = 'color:red';
+                const itemFromAttribute = style.item({valueOf() {
+                    el.setAttribute('style','margin-left: 6px');
+                    return 0;
+                }});
+                const itemFromCssText = style.item({valueOf() {
+                    style.cssText = 'padding-left: 7px';
+                    return 0;
+                }});
+                style.cssText = 'color:red; top:3px';
+                const indexes = [style.item(undefined),style.item(2 ** 32),style.item(2 ** 32 + 1),
+                    style.item(-1),style.item(1.8),typeError(() => style.item()),
+                    typeError(() => style.item(0n)),typeError(() => style.item({valueOf() { return 0n; }}))];
+                let received = null;
+                const intended = new Error('conversion');
+                try { style.item({valueOf() { style.cssText = 'opacity: .8'; throw intended; }}); }
+                catch (error) { received = error; }
+                const throwingIndex = [received === intended, style.item(0), style.opacity];
+
+                const probes = ['item','getPropertyValue','getPropertyPriority','removeProperty'];
+                const conversions = [];
+                const branded = probes.map(name => {
+                    const arg = {valueOf() { conversions.push(name); return 0; },
+                                 toString() { conversions.push(name); return 'color'; }};
+                    return typeError(() => prototype[name].call({}, arg));
+                });
+                const omitted = probes.map(name => typeError(() => style[name]()));
+
+                style.cssText = 'color: red';
+                observeOld();
+                const value = style.getPropertyValue({toString() { el.setAttribute('style','color:green'); return 'color'; }});
+                const priority = style.getPropertyPriority({toString() { style.cssText = 'color:green!important'; return 'color'; }});
+                const removed = style.removeProperty({toString() { style.cssText = 'color:blue; top:4px'; return 'color'; }});
+                const names = [value,priority,removed,style.cssText,observeOld()];
+
+                style.cssText = 'color:red';
+                observeOld();
+                style.cssText = {toString() { style.cssText='color:green'; return 'opacity:.6'; }};
+                const cssText = [style.cssText,observeOld()];
+                [itemFromAttribute,itemFromCssText,indexes.join('/'),throwingIndex.join('/'),
+                    branded.every(Boolean),conversions.length,omitted.every(Boolean),
+                    names.slice(0,4).join('/'),names[4].join('/'),cssText[0],cssText[1].join('/')].join('|')
+                "#
+            ),
+            "margin-left|padding-left|color/color/top//top/true/true/true|true/opacity/0.8|\
+             true|0|true|green/important/blue/top: 4px;|\
+             color: red;/color:green/color: green !important;/color: blue; top: 4px;|\
+             opacity: 0.6;|color: red;/color: green;"
+        );
+    }
+
+    #[test]
+    fn cssom_set_property_converts_arguments_before_reading_current_declarations() {
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const el = document.createElement('div'), style = el.style;
+                el.setAttribute('style', 'color:red');
+                const observer = new MutationObserver(()=>{});
+                observer.observe(el,{attributes:true,attributeOldValue:true});
+                const conversions = [];
+                const coerced = (label, css, value) => ({
+                    toString() {
+                        conversions.push(label);
+                        if (css) el.setAttribute('style', css);
+                        return value;
+                    }
+                });
+                style.setProperty(coerced('name','color:blue','margin-left'),
+                    coerced('value','color:green','3px'),coerced('priority',null,'important'));
+                const writes = observer.takeRecords().map(r=>r.oldValue);
+                const result = [style.color,style.marginLeft,style.getPropertyPriority('margin-left')];
+                let brand = false, propagated = false;
+                try { style.setProperty.call({},coerced('illegal',null,'color'),'red'); }
+                catch (error) { brand = error instanceof TypeError; }
+                const thrown = new Error('conversion');
+                try {
+                    style.setProperty('color',{
+                        toString() {
+                            el.setAttribute('style','color:purple');
+                            throw thrown;
+                        }
+                    },coerced('unreached',null,'important'));
+                } catch (error) { propagated = error === thrown; }
+                const afterThrow = [style.color, style.marginLeft];
+                const failedWrites = observer.takeRecords().map(r=>r.oldValue);
+                style.setProperty('--value', undefined);
+                const explicitUndefined = style.getPropertyValue('--value');
+                style.setProperty('--value', null);
+                [conversions.join('/'), result.join('/'), writes.join('/'), brand,
+                    propagated, afterThrow.join('/'), failedWrites.join('/'),
+                    explicitUndefined, style.getPropertyValue('--value')].join('|')
+                "#
+            ),
+            "name/value/priority|green/3px/important|color:red/color:blue/color:green|true|\
+             true|purple/|color: green; margin-left: 3px !important;|undefined|"
+        );
+    }
+
+    #[test]
+    fn cssom_set_property_conversion_can_adopt_its_owner() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document("<body></body>")));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+                const inert = document.implementation.createHTMLDocument('inert');
+                const el = document.createElement('div'), style = el.style;
+                style.setProperty('color','red');
+                style.setProperty('top',{
+                    toString() {
+                        inert.adoptNode(el);
+                        el.setAttribute('style','color:green');
+                        return '13';
+                    }
+                });
+                const inInert = [style.color,style.top,el.ownerDocument === inert].join('/');
+                style.setProperty('left',{
+                    toString() {
+                        document.adoptNode(el);
+                        el.setAttribute('style','color:blue');
+                        return '12';
+                    }
+                });
+                [inInert,style.color,style.left,el.ownerDocument === document].join('|')
+                "#
+            ),
+            "green//true|blue|12px|true"
         );
     }
 
@@ -43931,7 +44840,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 279, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 280, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -55153,6 +56062,7 @@ mod tests {
             node_id,
             DEFAULT_URL,
             "await import('./dep.js'); globalThis.awaitedEntryBody = 'done';",
+            None,
         )
         .unwrap();
         assert_eq!(string_value(&mut engine, "awaitedModuleEvent"), "pending");
@@ -59128,7 +60038,7 @@ mod tests {
             storage_key: key.to_string(),
             referrer_policy: Default::default(),
             origin: None,
-            window_context: None,
+            module_context: None,
         };
         let url = url::Url::parse("blob:https://a.test/1").unwrap();
         assert_eq!(

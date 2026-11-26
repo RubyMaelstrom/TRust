@@ -120,21 +120,19 @@ impl Dom {
         flags
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_cssom_inline(&mut self, id: NodeId, declarations: Declarations) {
+    pub(crate) fn set_cssom_inline(&mut self, id: NodeId, declarations: Declarations) -> String {
         let text = serialize(&declarations, false);
-        self.set_cssom_inline_serialized(id, declarations, text);
+        self.set_cssom_inline_serialized(id, declarations, &text);
+        text
     }
 
-    /// CSSOM #update-style-attribute-for with the block's serialization
-    /// already in hand: the platform serializes once for the `style`
-    /// attribute it sets and passes that same text, so a write need not
-    /// serialize twice.
+    /// Install the public serialization and its ordered longhand declarations
+    /// in one DOM mutation (CSSOM #update-style-attribute-for).
     pub(crate) fn set_cssom_inline_serialized(
         &mut self,
         id: NodeId,
         declarations: Declarations,
-        text: String,
+        text: &str,
     ) {
         if !self.is_valid(id) || self.tag_name(id).is_none() {
             return;
@@ -143,14 +141,18 @@ impl Dom {
         // serializes to the attribute value it already has. Neither the
         // cascade's declarations nor the attribute change, so nothing is
         // invalidated (as for an idempotent setAttribute).
-        if self.cssom_inline.get(&id) == Some(&declarations)
-            && self.get_attribute(id, "style") == Some(text.as_str())
-        {
+        let same_text = self.inline_style_attr(id) == Some(text);
+        if same_text && self.cssom_inline.get(&id) == Some(&declarations) {
             return;
         }
-        self.set_attr(id, "style", &text);
+        // Replacing this attribute invalidates a changed value or prior block.
+        // Identical text can also gain an authoritative ordered declaration block.
+        let first_block_with_same_text = same_text && !self.cssom_inline.contains_key(&id);
+        self.set_attribute_ns(id, None, None, "style", text);
         self.cssom_inline.insert(id, declarations);
-        self.touch_attr(id, "style");
+        if first_block_with_same_text {
+            self.touch_attr(id, "style");
+        }
     }
 
     pub(super) fn reset_cssom_sheet(&mut self, id: NodeId) {
@@ -2596,6 +2598,40 @@ mod tests {
         assert_eq!(
             dom.computed_value_resolved(p, "width").as_deref(),
             Some("50px")
+        );
+    }
+
+    #[test]
+    fn cssom_inline_cache_tracks_only_the_null_namespace_style_attribute() {
+        let mut dom = Dom::parse_document("<div id=box></div>");
+        let box_id = dom.get_by_id("box").unwrap();
+        let namespace = Some("urn:foreign");
+        dom.set_attribute_ns(box_id, namespace, None, "style", "width:80px");
+        dom.set_attribute_ns(box_id, None, None, "style", "width:20px");
+        assert_eq!(dom.get_attribute(box_id, "style"), Some("width:80px"));
+        assert_eq!(
+            dom.computed_value_resolved(box_id, "width").as_deref(),
+            Some("20px")
+        );
+
+        let declarations = parse("width:40px");
+        let serialized = dom.set_cssom_inline(box_id, declarations.clone());
+        dom.set_attr(box_id, "style", "width:60px");
+        dom.set_attribute_ns(box_id, None, None, "STYLE", "width:70px");
+        dom.remove_attribute_ns(box_id, namespace, "style");
+        assert_eq!(dom.cssom_inline.get(&box_id), Some(&declarations));
+        assert_eq!(dom.inline_style_attr(box_id), Some(serialized.as_str()));
+        assert_eq!(
+            dom.computed_value_resolved(box_id, "width").as_deref(),
+            Some("40px")
+        );
+
+        dom.remove_attribute_ns(box_id, None, "style");
+        assert_eq!(dom.cssom_inline.get(&box_id), None);
+        assert_eq!(dom.inline_style_attr(box_id), None);
+        assert_eq!(
+            dom.get_attribute_ns(box_id, None, "STYLE"),
+            Some("width:70px")
         );
     }
 
