@@ -6,7 +6,7 @@
 
 use super::display::{Phase, Timeline};
 use super::*;
-use parley::fontique::{Attributes, FontStyle, FontWeight, FontWidth, QueryFamily, QueryStatus};
+use parley::fontique::{Attributes, FontStyle, FontWeight, FontWidth, QueryStatus};
 use std::{ops::Range, time::Instant};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -344,6 +344,7 @@ impl FontDemands {
 pub(crate) struct FontSelection {
     pub sources: Vec<FontCandidate>,
     pub demands: Arc<FontDemands>,
+    family_sources: HashMap<String, Vec<usize>>,
     installed: OnceLock<Mutex<FontContext>>,
     revision: u64,
     canvas: bool,
@@ -360,10 +361,21 @@ impl FontSelection {
         demands: Arc<FontDemands>,
         canvas: bool,
     ) -> Arc<Self> {
+        // CSS Fonts 4 #localized-name-matching uses Unicode Default Caseless
+        // Matching without normalization. Index the declarations in order
+        // so later rules still win after descriptor matching.
+        let mut family_sources = HashMap::<_, Vec<_>>::new();
+        for (index, source) in sources.iter().enumerate() {
+            family_sources
+                .entry(fold(&source.face.family))
+                .or_default()
+                .push(index);
+        }
         Arc::new(Self {
             sources,
             revision: demands.revision(),
             demands,
+            family_sources,
             installed: OnceLock::new(),
             canvas,
         })
@@ -444,24 +456,13 @@ impl FontSelection {
         let selected: Vec<_> = families
             .iter()
             .map(|family| {
-                let named = match family {
-                    svgtypes::FontFamily::Named(name) => Some(fold(name)),
-                    _ => None,
-                };
-                let candidates: Vec<_> = named
-                    .as_ref()
-                    .map(|name| {
-                        self.sources
-                            .iter()
-                            .filter(|source| fold(&source.face.family) == *name)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if candidates.is_empty() {
+                let svgtypes::FontFamily::Named(name) = family else {
                     return None;
-                }
+                };
+                let candidates = self.family_sources.get(&fold(name))?;
                 let available: Vec<_> = candidates
-                    .into_iter()
+                    .iter()
+                    .map(|&index| &self.sources[index])
                     .filter(|source| {
                         !source.failed && (self.canvas || !self.demands.failed(source.key))
                     })
@@ -484,6 +485,16 @@ impl FontSelection {
                 )
             })
             .collect();
+        // Installed faces can prevent a later web-font request. After the
+        // last eligible declaration, installed glyph coverage cannot change
+        // the demand journal or which clusters are blocked.
+        let Some(last_declared) = selected
+            .iter()
+            .rposition(|sources| sources.as_ref().is_some_and(|sources| !sources.is_empty()))
+        else {
+            return Vec::new();
+        };
+        let mut installed = vec![None; last_declared + 1];
         let mut seen = HashMap::new();
         let mut hidden: Vec<Range<usize>> = Vec::new();
         for (at, cluster) in text.grapheme_indices(true) {
@@ -492,7 +503,9 @@ impl FontSelection {
             }
             let blocked =
                 *seen.entry(cluster).or_insert_with(|| {
-                    for (family, sources) in families.iter().zip(&selected) {
+                    for ((family, sources), installed) in
+                        families.iter().zip(&selected).zip(&mut installed)
+                    {
                         if let Some(sources) = sources {
                             for source in sources {
                                 if !cluster.chars().filter(|&c| !ignorable(c)).any(|c| {
@@ -515,7 +528,7 @@ impl FontSelection {
                                     return phase == Phase::Block;
                                 }
                             }
-                        } else if self.installed_supports(family, attributes, cluster) {
+                        } else if self.installed_supports(family, installed, attributes, cluster) {
                             return false;
                         }
                     }
@@ -535,6 +548,7 @@ impl FontSelection {
     fn installed_supports(
         &self,
         family: &svgtypes::FontFamily,
+        ids: &mut Option<Vec<FamilyId>>,
         attributes: Attributes,
         text: &str,
     ) -> bool {
@@ -549,34 +563,36 @@ impl FontSelection {
             collection,
             source_cache,
         } = &mut *context;
-        let named = match family {
-            svgtypes::FontFamily::Named(name) => {
-                let quoted = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
-                Some(expand_css_family_list(&quoted, catalog()))
-            }
-            _ => None,
-        };
-        let names = named
-            .as_ref()
-            .and_then(|names| svgtypes::parse_font_families(names).ok());
-        let mut query = collection.query(source_cache);
-        query.set_attributes(attributes);
-        if let Some(names) = &names {
-            query.set_families(names.iter().filter_map(|name| match name {
-                svgtypes::FontFamily::Named(name) => Some(QueryFamily::Named(name)),
-                _ => None,
-            }));
-        } else {
+        // Resolve aliases and names only when this family is reached, then
+        // reuse their ordered IDs for the remaining clusters in this run.
+        let ids = ids.get_or_insert_with(|| {
             let generic = match family {
                 svgtypes::FontFamily::Serif => GenericFamily::Serif,
                 svgtypes::FontFamily::SansSerif => GenericFamily::SansSerif,
                 svgtypes::FontFamily::Monospace => GenericFamily::Monospace,
                 svgtypes::FontFamily::Cursive => GenericFamily::Cursive,
                 svgtypes::FontFamily::Fantasy => GenericFamily::Fantasy,
-                svgtypes::FontFamily::Named(_) => return false,
+                svgtypes::FontFamily::Named(name) => {
+                    let names = expand_css_family_list(&quote_css_family(name), catalog());
+                    return svgtypes::parse_font_families(&names)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|family| match family {
+                            svgtypes::FontFamily::Named(name) => collection.family_id(&name),
+                            _ => None,
+                        })
+                        .collect();
+                }
             };
-            query.set_families([generic]);
+            collection.generic_families(generic).collect()
+        });
+        if ids.is_empty() {
+            return false;
         }
+        let mut query = collection.query(source_cache);
+        query.set_attributes(attributes);
+        query.set_families(ids.iter().copied());
         let mut found = false;
         query.matches_with(|font| {
             found = supports(font.blob.as_ref(), font.index, text);
@@ -675,6 +691,29 @@ mod tests {
         assert_eq!(pending(&demands), [4]);
         fonts.request("A A Ж", "Web, Unused", 1., FontStyle::Normal, 400.);
         assert!(pending(&demands).is_empty());
+    }
+
+    #[test]
+    fn font_demand_family_index_preserves_unicode_casing_and_rule_order() {
+        let demands = Arc::new(FontDemands::default());
+        let fonts = selection(
+            vec![
+                candidate(1, "font-family:'Straße';src:url(old)"),
+                candidate(2, "font-family:'STRASSE';src:url(new)"),
+                candidate(3, "font-family:'Straße';src:url(italic);font-style:italic"),
+                candidate(4, "font-family:'A\u{030a}';src:url(decomposed)"),
+                candidate(5, "font-family:'Å';src:url(composed)"),
+            ],
+            &demands,
+        );
+        fonts.request("A", "'straße'", 1., FontStyle::Normal, 400.);
+        assert_eq!(pending(&demands), [2]);
+        fonts.request("A", "'Strasse'", 1., FontStyle::Italic, 400.);
+        assert_eq!(pending(&demands), [3]);
+        fonts.request("A", "'a\u{030a}'", 1., FontStyle::Normal, 400.);
+        assert_eq!(pending(&demands), [4]);
+        fonts.request("A", "'å'", 1., FontStyle::Normal, 400.);
+        assert_eq!(pending(&demands), [5]);
     }
 
     #[test]

@@ -1193,6 +1193,9 @@ impl Dom {
                 }
             })
             .unwrap_or_else(|| "unset".into());
+        let value =
+            properties::resolve_line_height_units(&ComputeView(self), id, pseudo, property, &value)
+                .unwrap_or(value);
         let inherited = prop_index(property).is_some_and(|index| PROPS[index].inherited);
         // A tree-abiding pseudo-element inherits from its originating
         // element (CSS Pseudo 4 #treelike).

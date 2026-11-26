@@ -114,6 +114,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__eme", 5),
     ("__match_media", 3),
     ("__dom_rect", 1),
+    ("__dom_observer_boxes", 4),
     ("__geometry_bind", 2),
     ("__geometry_parse_matrix", 1),
     ("__svg_geometry", 5),

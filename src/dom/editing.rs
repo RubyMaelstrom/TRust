@@ -126,6 +126,27 @@ impl Dom {
         )
     }
 
+    /// A paragraph separator in the caret projection falls between nodes on
+    /// separate branches. If the host contains just a chain of wrappers,
+    /// every block boundary is at the beginning or end of the projection.
+    /// Its text, placeholders and live boundary points are independent of CSS.
+    pub(crate) fn editable_model_without_style(
+        &self,
+        host: NodeId,
+        points: &[Point],
+    ) -> Option<EditableModel> {
+        let mut node = host;
+        loop {
+            let mut children = self.dom_children(node);
+            let Some(child) = children.next() else { break };
+            if children.next().is_some() {
+                return None;
+            }
+            node = child;
+        }
+        Some(self.editable_model(host, points, &|_| None))
+    }
+
     /// Project `host` (see the module documentation) and map `points` to
     /// offsets. `display` resolves an element's `display` value.
     pub(crate) fn editable_model(

@@ -15421,11 +15421,13 @@ mod tests {
         let mut dom = crate::dom::Dom::parse_document("<body><x-logo id=h></x-logo></body>");
         let host = dom.get_by_id("h").unwrap();
         let shadow = dom.attach_shadow(host);
-        let svg = dom.create_element("svg");
+        // DOM #dom-document-createelementns: programmatic SVG elements need
+        // the SVG namespace, including those inserted into a shadow root.
+        let svg = dom.create_element_ns("http://www.w3.org/2000/svg", None, "svg");
         dom.set_attr(svg, "width", "24");
         dom.set_attr(svg, "height", "24");
         dom.set_attr(svg, "viewBox", "0 0 24 24");
-        let path = dom.create_element("path");
+        let path = dom.create_element_ns("http://www.w3.org/2000/svg", None, "path");
         dom.set_attr(path, "d", "M1 1h22v22H1z");
         dom.append(svg, path);
         dom.append(shadow, svg);
@@ -19743,7 +19745,7 @@ mod tests {
                     };
                     let command = if text_control {
                         crate::js::PageCmd::EditKey {
-                            node,
+                            node: Some(node),
                             input,
                             text: Some(character.to_string()),
                         }

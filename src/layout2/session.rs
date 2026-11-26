@@ -47,6 +47,7 @@ pub(crate) struct LayoutFragments {
     client_metrics: OnceLock<rustc_hash::FxHashMap<NodeId, [f32; 4]>>,
     used_bases: OnceLock<rustc_hash::FxHashMap<NodeId, super::UsedBasis>>,
     scroll_tree: OnceLock<spatial::ScrollTree>,
+    scroll_areas: OnceLock<overflow::ScrollAreas>,
 }
 
 impl LayoutFragments {
@@ -79,6 +80,7 @@ impl LayoutFragments {
                 client_metrics: OnceLock::new(),
                 used_bases: OnceLock::new(),
                 scroll_tree: OnceLock::new(),
+                scroll_areas: OnceLock::new(),
             })
         })
     }
@@ -159,6 +161,46 @@ impl LayoutFragments {
                 },
             )
         })
+    }
+
+    pub(super) fn scroll_areas(&self, dom: &Dom) -> &overflow::ScrollAreas {
+        self.scroll_areas.get_or_init(|| {
+            overflow::ScrollAreas::for_layout(dom, &self.root, &self.fixed, &self.top_layer)
+        })
+    }
+
+    /// CSSOM can share the exact retained area of an ordinary scrolling box
+    /// with graphical paint. Other box kinds use its complete projection.
+    pub(crate) fn element_scrolling_area(&self, dom: &Dom, node: NodeId) -> Option<PxRect> {
+        self.scroll_tree(dom)
+            .scrollport(node)
+            .filter(|port| port.axes[0] || port.axes[1])?;
+        self.scroll_areas(dom).nodes.get(&node).copied()
+    }
+
+    /// Reconcile an ordinary scrolling box with its current layout range.
+    /// Textarea offsets use the control's own laid-out value.
+    pub(crate) fn clamp_element_scroll(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        top: f64,
+        left: f64,
+    ) -> Option<(f64, f64)> {
+        let tree = self.scroll_tree(dom);
+        let port = tree
+            .scrollport(node)
+            .filter(|port| port.axes[0] || port.axes[1])?;
+        let area = self.scroll_areas(dom).nodes.get(&node)?;
+        let reverse = super::scroll_reverse(dom, node);
+        let clamp = |axis: usize, value, extent| {
+            if port.axes[axis] {
+                super::clamp_scroll_axis(value, extent - f64::from(port.size[axis]), reverse[axis])
+            } else {
+                0.
+            }
+        };
+        Some((clamp(1, top, area.height), clamp(0, left, area.width)))
     }
 
     #[cfg(test)]
@@ -265,6 +307,7 @@ impl LayoutFragments {
             client_metrics: OnceLock::new(),
             used_bases: OnceLock::new(),
             scroll_tree: OnceLock::new(),
+            scroll_areas: OnceLock::new(),
         }))
     }
 
@@ -320,6 +363,9 @@ impl LayoutFragments {
                 .scroll_tree
                 .get()
                 .map_or(0, spatial::ScrollTree::retained_bytes)
+            + self.scroll_areas.get().map_or(0, |areas| {
+                areas.nodes.capacity() * std::mem::size_of::<(NodeId, PxRect)>()
+            })
             + self.client_metrics.get().map_or(0, |metrics| {
                 metrics.capacity() * std::mem::size_of::<(NodeId, [f32; 4])>()
             })

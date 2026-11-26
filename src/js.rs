@@ -563,11 +563,11 @@ pub enum PageCmd {
         node: Option<usize>,
         input: crate::core::KeyInput,
     },
-    /// A text-control key whose insertion default runs against the actor's
-    /// current value/UTF-16 selection. Releases have no insertion text.
-    /// This retains keyboard/input ordering without a presentation round trip.
+    /// A native insertion or release resolved against live focus. The node
+    /// identifies the originating editor for its preview acknowledgement.
+    /// Actor-owned defaults run before later keys without waiting for paint.
     EditKey {
-        node: usize,
+        node: Option<usize>,
         input: crate::core::KeyInput,
         text: Option<String>,
     },

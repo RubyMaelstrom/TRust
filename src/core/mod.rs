@@ -388,7 +388,7 @@ pub enum UserAction {
         input: KeyInput,
     },
     PageEditKey {
-        node: usize,
+        node: Option<usize>,
         input: KeyInput,
         text: Option<String>,
     },
@@ -7483,12 +7483,12 @@ mod tests {
             );
             let text = (state == KeyState::Pressed).then(|| String::from("z"));
             browser.handle_action(UserAction::PageEditKey {
-                node: 42,
+                node: Some(42),
                 input: input.clone(),
                 text: text.clone(),
             });
             assert!(
-                matches!(rx.try_recv(), Ok(crate::js::PageCmd::EditKey { node: 42, input: actual, text: inserted }) if actual == input && inserted == text)
+                matches!(rx.try_recv(), Ok(crate::js::PageCmd::EditKey { node: Some(42), input: actual, text: inserted }) if actual == input && inserted == text)
             );
             assert!(!browser.form_value_pending(42));
         }

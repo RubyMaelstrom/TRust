@@ -78,6 +78,7 @@ static FONT_SOURCES: OnceLock<SourceCache> = OnceLock::new();
 /// downloadable faces, by font resource id; `PAGE_HAS_RENDERINGS` lets
 /// shaping skip the lookup for the common page that has none.
 static PAGE_RENDERINGS: Mutex<Option<Renderings>> = Mutex::new(None);
+static PAGE_SPACE_EXCLUSIONS: Mutex<Option<Arc<HashSet<u64>>>> = Mutex::new(None);
 
 /// Face renderings by font resource id.
 type Renderings = Arc<HashMap<u64, Arc<FaceRendering>>>;
@@ -104,6 +105,9 @@ pub struct FontSet {
     /// The per-face shaping settings of the set's downloadable faces, by
     /// font resource id.
     renderings: Arc<HashMap<u64, Arc<FaceRendering>>>,
+    /// CSS Fonts 4 #first-available-font tests the descriptor, independently
+    /// of whether the font has a cmap entry for space.
+    space_exclusions: Arc<HashSet<u64>>,
     selection: Option<Arc<FontSelection>>,
     /// Canvas uses every loaded font, even after CSS's display deadline.
     /// HTML #canvastextdrawingstyles also paints pending fallback normally.
@@ -151,6 +155,11 @@ impl FontSet {
             )
         };
         let mut renderings: Option<HashMap<u64, Arc<FaceRendering>>> = None;
+        let mut space_exclusions = match parent {
+            Some(parent) => parent.space_exclusions.clone(),
+            None if foreground => space_exclusions_for(None),
+            None => Arc::default(),
+        };
         let mut declared = HashSet::new();
         for font in fonts {
             // CSS Shadow 1 #shadow-names: a local @font-face family hides
@@ -174,6 +183,9 @@ impl FontSet {
             }
             let bytes = Arc::new(font.bytes);
             let blob = Blob::new(bytes.clone());
+            if font.excludes_space {
+                Arc::make_mut(&mut space_exclusions).insert(blob.id());
+            }
             if let Some(rendering) = font.descriptors.rendering() {
                 renderings
                     .get_or_insert_with(|| (*inherited_renderings).clone())
@@ -206,6 +218,7 @@ impl FontSet {
             collection,
             svg,
             renderings: renderings.map_or(inherited_renderings, Arc::new),
+            space_exclusions,
             selection: parent.and_then(|parent| parent.selection.clone()),
             canvas: None,
         })
@@ -358,6 +371,7 @@ pub(crate) struct PageFont {
     pub bytes: Vec<u8>,
     /// The rule's other descriptors (CSS Fonts 4 #font-prop-desc).
     pub descriptors: FaceDescriptors,
+    pub(crate) excludes_space: bool,
 }
 
 impl PageFont {
@@ -377,7 +391,7 @@ impl PageFont {
         Some(Self {
             family,
             bytes,
-            descriptors: FaceDescriptors::default(),
+            ..Self::default()
         })
     }
 
@@ -386,7 +400,7 @@ impl PageFont {
         Some(Self {
             family,
             bytes: local_face(name)?,
-            descriptors: FaceDescriptors::default(),
+            ..Self::default()
         })
     }
 
@@ -455,6 +469,10 @@ impl PageFont {
     /// the initial range, all of Unicode; a font this cannot rewrite (a
     /// collection) keeps its full map.
     pub(crate) fn restrict_to(mut self, ranges: &[(u32, u32)]) -> Self {
+        self.excludes_space = !ranges.is_empty()
+            && !ranges
+                .iter()
+                .any(|&(start, end)| (start..=end).contains(&0x20));
         if !ranges.is_empty()
             && let Some(bytes) = restrict_cmap(&self.bytes, ranges)
         {
@@ -667,7 +685,7 @@ pub(crate) fn install_page_fonts(fonts: Vec<PageFont>) {
     // and inline SVG text, which is document text as well (CSS Fonts 4
     // #font-face-rule: the rules define fonts "for use within the documents
     // that contain these rules").
-    let (faces, descriptors): (Vec<SvgPageFace>, Vec<FaceDescriptors>) = fonts
+    let (faces, metadata): (Vec<SvgPageFace>, Vec<(FaceDescriptors, bool)>) = fonts
         .into_iter()
         .filter(|font| !font.family.trim().is_empty() && !font.bytes.is_empty())
         .map(|font| {
@@ -676,17 +694,21 @@ pub(crate) fn install_page_fonts(fonts: Vec<PageFont>) {
                     family: font.family.trim().to_string(),
                     bytes: Arc::new(font.bytes),
                 },
-                font.descriptors,
+                (font.descriptors, font.excludes_space),
             )
         })
         .unzip();
     let mut renderings = HashMap::new();
+    let mut space_exclusions = HashSet::new();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         let catalog = catalog();
         let mut collection = catalog.base_text_collection.clone();
-        for (face, descriptors) in faces.iter().zip(&descriptors) {
+        for (face, (descriptors, excludes_space)) in faces.iter().zip(&metadata) {
             let blob = Blob::new(face.bytes.clone());
+            if *excludes_space {
+                space_exclusions.insert(blob.id());
+            }
             if let Some(rendering) = descriptors.rendering() {
                 renderings.insert(blob.id(), Arc::new(rendering));
             }
@@ -706,11 +728,14 @@ pub(crate) fn install_page_fonts(fonts: Vec<PageFont>) {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = collection;
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    let _ = &descriptors;
+    let _ = (&metadata, &mut space_exclusions);
     PAGE_HAS_RENDERINGS.store(!renderings.is_empty(), Ordering::Release);
     *PAGE_RENDERINGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(renderings));
+    *PAGE_SPACE_EXCLUSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(space_exclusions));
     *PAGE_SVG_FONTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -745,6 +770,17 @@ fn page_renderings() -> Arc<HashMap<u64, Arc<FaceRendering>>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .unwrap_or_default()
+}
+
+pub(crate) fn space_exclusions_for(set: Option<&Arc<FontSet>>) -> Arc<HashSet<u64>> {
+    match set {
+        Some(set) => set.space_exclusions.clone(),
+        None => PAGE_SPACE_EXCLUSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default(),
+    }
 }
 
 /// Whether text shaped in `set` (`None`: the foreground page's installed
@@ -2535,6 +2571,33 @@ mod tests {
             .restrict_to(&[]);
         let face = ttf_parser::Face::parse(&all.bytes, 0).unwrap();
         assert!(face.glyph_index('1').is_some());
+    }
+
+    #[test]
+    fn line_height_units_normal_face_needs_space_in_range_but_no_glyph() {
+        let source = include_bytes!("../assets/fonts/dejavu/DejaVuSerif.ttf");
+        let letters_only = restrict_cmap(source, &[(0x41, 0x5a)]).unwrap();
+        let face = ttf_parser::Face::parse(&letters_only, 0).unwrap();
+        assert!(face.glyph_index(' ').is_none());
+        let primary = PageFont {
+            family: "Letters Only".into(),
+            bytes: letters_only,
+            ..Default::default()
+        }
+        .with_descriptors(FaceDescriptors {
+            ascent_override: Some(1.2),
+            descent_override: Some(0.3),
+            line_gap_override: Some(0.0),
+            ..Default::default()
+        });
+        let style = crate::text::TextStyle {
+            family: "Letters Only, sans-serif".into(),
+            font_set: Some(FontSet::new(vec![primary], None, false)),
+            size: 20.0,
+            ..Default::default()
+        };
+        let normal = crate::text::first_available_line_height(&style);
+        assert!((normal - 30.0).abs() < 0.02, "{normal}");
     }
 
     #[test]

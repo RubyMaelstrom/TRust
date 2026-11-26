@@ -351,6 +351,7 @@ pub(in crate::dom) fn computed(
         id,
         pseudo,
         base: None,
+        property: Some(property),
         independent: false,
     };
     rewrite(property, value, &ctx, false, Format::Computed)

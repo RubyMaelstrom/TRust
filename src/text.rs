@@ -2808,6 +2808,108 @@ pub(crate) fn first_available_metric(
     })
 }
 
+/// CSS Values 4 #lh and CSS Fonts 4 #first-available-font: the normal
+/// line height uses the face selected for U+0020, without shaping any text.
+/// Use the same variation and metric settings as the line layout engine.
+pub(crate) fn first_available_line_height(style: &TextStyle) -> f32 {
+    use parley::fontique::{Attributes, GenericFamily, QueryFamily, QueryStatus};
+    use parley::{FontFamilyName, FontWidth};
+    use skrifa::{FontRef, MetadataProvider, instance::Size};
+
+    if style.size <= 0.0 {
+        return 0.0;
+    }
+    if let Some(fonts) = &style.font_set {
+        fonts.request_fonts(" ", style);
+    }
+    TEXT.with_borrow_mut(|system| {
+        system.select_fonts(style.font_set.as_ref());
+        let space_exclusions = crate::font_system::space_exclusions_for(style.font_set.as_ref());
+        let source = font_family_source(&style.family);
+        let families: Vec<_> = FontFamilyName::parse_css_list(&source)
+            .map_while(Result::ok)
+            .collect();
+        let selected = {
+            let fonts = &mut system.fonts;
+            let mut query = fonts.collection.query(&mut fonts.source_cache);
+            query.set_attributes(Attributes::new(
+                FontWidth::from_ratio(style.font_width()),
+                style.font_style(),
+                FontWeight::new(style.weight.clamp(1.0, 1000.0)),
+            ));
+            query.set_families(
+                families
+                    .iter()
+                    .map(|family| match family {
+                        FontFamilyName::Named(name) => QueryFamily::Named(name),
+                        FontFamilyName::Generic(generic) => QueryFamily::Generic(*generic),
+                    })
+                    .chain(std::iter::once(QueryFamily::Generic(
+                        GenericFamily::SansSerif,
+                    ))),
+            );
+            let mut selected = None;
+            query.matches_with(|font| {
+                if space_exclusions.contains(&font.blob.id()) {
+                    QueryStatus::Continue
+                } else {
+                    selected = Some(font.clone());
+                    QueryStatus::Stop
+                }
+            });
+            selected
+        };
+        let Some(selected) = selected else {
+            return style.size * 1.2;
+        };
+        let Ok(font) = FontRef::from_index(selected.blob.as_ref(), selected.index) else {
+            return style.size * 1.2;
+        };
+        let rendering =
+            crate::font_system::face_rendering(style.font_set.as_ref(), selected.blob.id());
+        let typography = style.typography.as_deref();
+        let location = |size| {
+            let css_variations = typography.map_or_else(
+                || vec![(*b"opsz", size)],
+                |typography| typography.variations(size),
+            );
+            let matched = selected
+                .synthesis
+                .variation_settings()
+                .iter()
+                .map(|(tag, value)| (skrifa::Tag::new(&tag.to_be_bytes()), *value));
+            let declared = rendering
+                .iter()
+                .flat_map(|face| face.variations.iter().copied())
+                .chain(css_variations)
+                .map(|(tag, value)| (skrifa::Tag::new(&tag), value));
+            font.axes().location(matched.chain(declared))
+        };
+        let size = if let Some((metric, aspect)) = typography.and_then(|t| t.size_adjust) {
+            let coords: Vec<_> = location(style.size)
+                .coords()
+                .iter()
+                .map(|coord| coord.to_bits())
+                .collect();
+            let data = parley::FontData::new(selected.blob.clone(), selected.index);
+            system
+                .face_metric(&data, &coords, metric)
+                .filter(|ratio| *ratio > 0.0)
+                .map_or(style.size, |ratio| style.size * aspect / ratio)
+        } else {
+            style.size * rendering.as_ref().map_or(1.0, |face| face.size_adjust)
+        };
+        let location = location(size);
+        let metrics = font.metrics(Size::new(size), &location);
+        (metrics.ascent - metrics.descent + metrics.leading).max(0.0)
+    })
+}
+
+pub(crate) fn initial_normal_line_height() -> f32 {
+    static INITIAL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *INITIAL.get_or_init(|| first_available_line_height(&TextStyle::default()))
+}
+
 /// CSS `ch` basis: advance measure of U+0030 ZERO in the element's font.
 pub fn zero_advance(style: &TextStyle) -> f32 {
     TEXT.with_borrow_mut(|system| match system.cells {

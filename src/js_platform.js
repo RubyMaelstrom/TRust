@@ -6429,7 +6429,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (Object.prototype.hasOwnProperty.call(legacyPhysicalCodes, code)) return legacyPhysicalCodes[code];
         return 0;
     }
-    trust.key = function (id, key, code, repeat, composing, shift, ctrl, alt, meta, released = false, location = 0) {
+    function fireLegacyKeypress(target, init) {
+        const event = createTrustedEvent(KeyboardEvent, "keypress", { ...init, view: g });
+        dispatch(target, event, false);
+        return event.defaultPrevented;
+    }
+    // UI Events #event-type-keypress and #handle-native-key-press resolve
+    // current focus again after keydown. Follow the active navigable chain
+    // so focus may move into or out of a child Document.
+    trust.focusedKeypress = function (init) {
+        activeElementFor(g.document);
+        const target = focusedArea || viewportFocusAnchor(g.document);
+        if (!target) return [false, null];
+        const child = internalsOf(target).contentRealmWindow;
+        if (child) return trustOf(child).focusedKeypress(init);
+        const wasDispatching = trust.keyDispatch, previousSubmit = trust.lastClickSubmit;
+        trust.keyDispatch = true;
+        trust.lastClickSubmit = null;
+        try {
+            return [fireLegacyKeypress(target, init), trust.lastClickSubmit];
+        } finally {
+            trust.keyDispatch = wasDispatching;
+            trust.lastClickSubmit = previousSubmit;
+        }
+    };
+    trust.key = function (id, key, code, repeat, composing, shift, ctrl, alt, meta, released = false, location = 0, resolveKeypress = null) {
         trust.lastClickSubmit = null;
         // UI Events #events-keyboard-event-order / native-key-up and HTML's
         // focused-area model: resolve each event against *current* focus. Keep
@@ -6438,10 +6462,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const t = id === null || id === undefined
             ? focusedArea || viewportFocusAnchor(g.document) : wrap(id);
         if (!t) return false;
+        if (id == null && !resolveKeypress) resolveKeypress = trust.focusedKeypress;
         if ((id === null || id === undefined) && internalsOf(t).contentRealmWindow) {
             const childTrust = trustOf(internalsOf(t).contentRealmWindow);
             const prevented = childTrust.key(null, key, code, repeat, composing,
-                shift, ctrl, alt, meta, released, location);
+                shift, ctrl, alt, meta, released, location, resolveKeypress);
             trust.lastClickSubmit = childTrust.lastClickSubmit;
             childTrust.lastClickSubmit = null;
             return prevented;
@@ -6483,11 +6508,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const character = init.key === "Enter" ? 13
                 : Array.from(init.key).length === 1 ? init.key.codePointAt(0) : 0;
             if (!prevented && !composing && !ctrl && !meta && character) {
-                const press = createTrustedEvent(KeyboardEvent, "keypress", {
-                    ...init, charCode: character, keyCode: character, which: character,
-                });
-                dispatch(t, press, false);
-                prevented = press.defaultPrevented;
+                const press = { ...init, charCode: character, keyCode: character, which: character };
+                if (resolveKeypress) {
+                    const [canceled, submit] = resolveKeypress(press);
+                    prevented = canceled;
+                    if (submit) trust.lastClickSubmit = submit;
+                } else {
+                    prevented = fireLegacyKeypress(t, press);
+                }
             }
             // HTML #implicit-submission applies only to an actual form owner.
             // Frontends group formless editors for presentation, but submitting
@@ -8181,13 +8209,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const text = textControlValue(el);
         return JSON.stringify({node:id,text,selection:{start:selection[0],end:selection[1],direction:selection[2]}});
     };
-    trust.formInsertText = function (id, text) {
-        const frame = nativeInputChildFrame(id);
-        if (frame) return trustOf(internalsOf(frame).contentRealmWindow).formInsertText(id,text);
-        const el = wrap(id), selection = el && controlSelection(el, false);
-        if (!selection || !__dom_is_connected(id)) return null;
+    trust.insertTypedText = function (text) {
+        activeElementFor(g.document);
+        const el = focusedArea;
+        if (!el) return;
+        const frame = internalsOf(el).contentRealmWindow;
+        if (frame) return trustOf(frame).insertTypedText(text);
+        const tag = htmlElementName(el);
+        if (tag !== "input" && tag !== "textarea") {
+            const host = editingHostOf(el);
+            if (host) editableEdit(host, "insertText", text);
+            return;
+        }
+        const selection = controlSelection(el, false);
+        if (!selection) return;
+        const id = elementIdentity(el);
         const value = textControlValue(el);
-        text = String(text);
         const next = value.slice(0, selection[0]) + text + value.slice(selection[1]);
         const caret = selection[0] + text.length;
         return trust.formSet(id, next, null, "insertText", text, caret, caret, 0, false);
@@ -33785,10 +33822,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             internalsFor(this).cb = cb;
             internalsFor(this).windowState = activeWindowState();
             opts = opts || {};
-            // An element root (scroll container) isn't modelled — the terminal
-            // has one scroll, the document's — so any root is treated as the
-            // viewport. rootMargin/threshold are honoured.
-            this.root = opts.root || null;
+            const root = opts.root == null ? null : opts.root;
+            const rootType = root === null ? 0 : nodeTypeOf(root);
+            if (root !== null && rootType !== 1 && rootType !== 9) {
+                throw new TypeError("IntersectionObserver root must be an Element or Document");
+            }
+            internalsFor(this).root = root;
+            internalsFor(this).rootType = rootType;
             this.rootMargin = opts.rootMargin == null ? "0px 0px 0px 0px" : String(opts.rootMargin);
             internalsFor(this).rm = ioParseRootMargin(opts.rootMargin);
             this.thresholds = ioNormThresholds(opts.threshold);
@@ -33799,6 +33839,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             internalsFor(this).targets = [];
             internalsFor(this).queuedEntries = [];
         }
+        get root() { return internalsFor(this).root; }
         observe(el) {
             if (!el) return;
             for (let i = 0; i < internalsFor(this).targets.length; i++) if (internalsFor(this).targets[i].el === el) return;
@@ -33883,12 +33924,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }});
     }
 
-    // The spec's "update intersection observations" step: for each observer ×
-    // target, intersect the target's DOCUMENT-space box with the viewport
-    // expanded by rootMargin, then queue an entry ONLY when the threshold index
-    // or isIntersecting changed (edge-triggered, per spec — not a flood). Entry
-    // recording queues the separate IntersectionObserver notification task;
-    // callbacks never run synchronously inside this rendering-update step.
     // HTML #lazy-load-root-margin is implementation-defined: two viewport
     // heights above and below and one width beside, so images load before
     // they scroll into view (the frontends' presentation look-ahead).
@@ -33914,6 +33949,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }});
         return resume.length;
     }
+    // Intersection Observer §§3.2.7–3.2.8: containing block overflow clips
+    // affect intersectionRect/ratio, while the target's own bounding box
+    // and the observer root bounds determine isIntersecting.
     trust.updateIntersections = function (localOnly = false) {
         if (!localOnly) return updateDocumentObservers("updateIntersections");
         ioInitialUpdatePending = false;
@@ -33922,45 +33960,46 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let queued = lazyQueued;
         const sx = windowAttributes.scrollX, sy = windowAttributes.scrollY;
         const vw = windowViewportDimension("width"), vh = windowViewportDimension("height");
+        const viewport = [0, 0, vw, vh];
         const observers = IO.slice();
         for (let oi = 0; oi < observers.length; oi++) {
             const o = observers[oi];
             const rm = internalsFor(o).rm;
-            const mT = rm[0].pct ? (rm[0].v / 100) * vh : rm[0].v;
-            const mR = rm[1].pct ? (rm[1].v / 100) * vw : rm[1].v;
-            const mB = rm[2].pct ? (rm[2].v / 100) * vh : rm[2].v;
-            const mL = rm[3].pct ? (rm[3].v / 100) * vw : rm[3].v;
-            // Root intersection rectangle in DOCUMENT coords (the viewport window
-            // at the current scroll, dilated by rootMargin).
-            const rL = sx - mL, rT = sy - mT, rR = sx + vw + mR, rB = sy + vh + mB;
-            const rootBounds = {
-                x: -mL, y: -mT, left: -mL, top: -mT, right: vw + mR, bottom: vh + mB,
-                width: vw + mR + mL, height: vh + mT + mB,
-            };
+            const state = internalsFor(o);
+            const elementRoot = state.rootType === 1;
+            const rootId = elementRoot ? nodeIds.get(state.root) : null;
+            const documentId = state.rootType === 9 ? nodeIds.get(state.root) : null;
             const ths = o.thresholds;
             const entries = [];
             const targets = internalsFor(o).targets.slice();
             for (let ti = 0; ti < targets.length; ti++) {
                 const rec = targets[ti];
-                let dr = null;
-                try { dr = __dom_rect(nodeIds.get(rec.el)); } catch (e) { dr = null; }
-                // dr = [left, top, width, height] (document coords), or null only
-                // when the target has NO laid-out box (display:none / detached) ⇒
-                // honestly NOT intersecting. Every real element — including an
-                // empty infinite-scroll sentinel — now gets a real (zero-height)
-                // box from the layout measurement pass, so honest intersection
-                // works for the IntersectionObserver standard without guesswork.
-                const tL = dr ? dr[0] : 0, tT = dr ? dr[1] : 0, tW = dr ? dr[2] : 0, tH = dr ? dr[3] : 0;
+                const targetId = nodeIds.get(rec.el);
+                const geometry = documentId !== null && __dom_owner_document(targetId) !== documentId ? null
+                    : __dom_observer_boxes(targetId, rootId, sx, sy);
+                const dr = geometry && geometry[0];
+                const clip = geometry && geometry[1];
+                const root = elementRoot ? (geometry && geometry[2]) : viewport;
+                const [rX, rY, rW, rH] = root || [0, 0, 0, 0];
+                const margin = entry => entry.pct ? (entry.v / 100) * rW : entry.v;
+                const rL = rX - margin(rm[3]), rT = rY - margin(rm[0]);
+                const rR = rX + rW + margin(rm[1]), rB = rY + rH + margin(rm[2]);
+                const rootBounds = {
+                    x: rL, y: rT, left: rL, top: rT, right: rR, bottom: rB,
+                    width: rR - rL, height: rB - rT,
+                };
+                const [tL, tT, tW, tH] = dr || [0, 0, 0, 0];
                 const tR = tL + tW, tB = tT + tH;
-                const iL = Math.max(tL, rL), iT = Math.max(tT, rT);
-                const iR = Math.min(tR, rR), iB = Math.min(tB, rB);
-                // isIntersecting: rects intersect or are edge-adjacent (zero area
-                // still counts, per spec).
-                const isIx = !!dr && iR >= iL && iB >= iT;
+                const isIx = !!dr && !!root && tR >= rL && tL <= rR && tB >= rT && tT <= rB;
+                const [cL, cT, cW, cH] = clip || [0, 0, 0, 0];
+                const iL = Math.max(cL, rL), iT = Math.max(cT, rT);
+                const iR = Math.min(cL + cW, rR), iB = Math.min(cT + cH, rB);
+                const hasIntersection = !!clip && !!root && iR >= iL && iB >= iT;
                 const iW = Math.max(0, iR - iL), iH = Math.max(0, iB - iT);
                 const targetArea = tW * tH;
-                let ratio = 0;
-                if (isIx) ratio = targetArea > 0 ? Math.min(1, (iW * iH) / targetArea) : 1;
+                const ratio = targetArea > 0
+                    ? (hasIntersection ? Math.min(1, (iW * iH) / targetArea) : 0)
+                    : (isIx ? 1 : 0);
                 // thresholdIndex = index of first threshold strictly greater than
                 // ratio, else thresholds.length.
                 let idx = ths.length;
@@ -33968,11 +34007,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (idx === rec.lastIndex && isIx === rec.lastIx) continue;
                 rec.lastIndex = idx; rec.lastIx = isIx;
                 const bcr = {
-                    x: tL - sx, y: tT - sy, left: tL - sx, top: tT - sy,
-                    right: tR - sx, bottom: tB - sy, width: tW, height: tH,
+                    x: tL, y: tT, left: tL, top: tT,
+                    right: tR, bottom: tB, width: tW, height: tH,
                 };
-                const ir = isIx
-                    ? { x: iL - sx, y: iT - sy, left: iL - sx, top: iT - sy, right: iR - sx, bottom: iB - sy, width: iW, height: iH }
+                const ir = hasIntersection
+                    ? { x: iL, y: iT, left: iL, top: iT, right: iR, bottom: iB, width: iW, height: iH }
                     : { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
                 entries.push(new g.IntersectionObserverEntry({
                     target: rec.el, isIntersecting: isIx, intersectionRatio: ratio,
@@ -55353,7 +55392,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Keep native activation, editing, and their default-action bookkeeping in
     // the same Realm as the target. HTMLElement.click() remains synthetic and
     // never enters this host-only routing layer.
-    for (const name of ["click", "key", "editableKeyDefault", "numberStep", "formInsertText", "formSet", "formCommit", "formSubmit", "formSubmission", "followAnchorDefault"]) {
+    for (const name of ["click", "key", "editableKeyDefault", "numberStep", "formSet", "formCommit", "formSubmit", "formSubmission", "followAnchorDefault"]) {
         const local = trust[name];
         trust[name] = function (...args) {
             const frame = nativeInputChildFrame(args[0]);

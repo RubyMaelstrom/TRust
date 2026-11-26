@@ -35,6 +35,7 @@ pub(crate) struct Replaced {
 /// high, as wide as is necessary to expose the user agent's user interface
 /// features"); the size Chrome's audio controls have.
 pub(crate) const AUDIO_CONTROLS: (f32, f32) = (300.0, 54.0);
+pub(super) const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 
 /// Resource-dependent inputs to replaced-image sizing. Keeping the selected
 /// dimension source, density-corrected natural size, and selected URL together
@@ -82,6 +83,7 @@ pub(crate) fn size(
         url,
     } = image;
     let replacement = dom.content_replacement_image(node).is_some();
+    let inline_svg = !replacement && is_inline_svg(dom, node);
     // HTML #the-video-element: a video's natural dimensions are the video's
     // when available, else the poster frame's (`natural`, the poster
     // image); an audio element's controls are one line high.
@@ -180,13 +182,13 @@ pub(crate) fn size(
     };
     let css_w = css("width", cb_w);
     let css_h = css("height", cb_h);
-    let spec_w = if dom.author_declares(node, "width") {
+    let spec_w = if inline_svg || dom.author_declares(node, "width") {
         css_w
     } else {
         attr("width", cb_w)
     }
     .map(content_w);
-    let spec_h = if dom.author_declares(node, "height") {
+    let spec_h = if inline_svg || dom.author_declares(node, "height") {
         css_h
     } else {
         attr("height", cb_h)
@@ -218,54 +220,79 @@ pub(crate) fn size(
     // axis can use its metadata. Min/max still clamp those axes below, and
     // object-fit still receives the decoded natural size independently.
     // Test the resolved dimensions: an indefinite percentage remains auto.
-    let svg_ratio = if !size_contained && (spec_w.is_none() || spec_h.is_none()) {
+    let inline_ratio = if inline_svg && !size_contained {
+        inline_svg_ratio(dom, node)
+    } else {
+        None
+    };
+    let svg_ratio = if !inline_svg && !size_contained && (spec_w.is_none() || spec_h.is_none()) {
         svg_view_box_ratio(url)
     } else {
         None
     };
-    let ratio_only = (spec_w.is_none() && spec_h.is_none() && cb_w.is_some())
-        .then_some(svg_ratio)
-        .flatten();
     // Prefer the exact viewBox ratio for a ratio-only image. A decoder may
     // supply a rasterized fallback size whose ratio differs slightly from the
     // vector's author-provided viewBox.
     // SVG 2 §8.12: an inline SVG retains its exact viewBox ratio when only
     // one CSS dimension is definite. Baking that dimension into the image
     // resource must not hide the ratio before asynchronous raster decoding.
-    let ratio = svg_ratio
-        .or_else(|| inline_svg_ratio(dom, node))
-        .or_else(|| {
+    // SVG 2 #SizingSVGInCSS obtains intrinsic dimensions from the SVG
+    // element's width and height properties. Decoding its vector contents
+    // can choose a rasterization size, but cannot change the SVG viewport.
+    let sizing_natural = if inline_svg && !size_contained {
+        None
+    } else {
+        natural
+    };
+    let ratio = if inline_svg {
+        preferred_svg_ratio(dom, node, inline_ratio)
+    } else {
+        svg_ratio.or_else(|| {
             ratio_of(
                 dom,
                 node,
                 dimension_source,
-                natural.filter(|_| !size_contained),
+                sizing_natural.filter(|_| !size_contained),
             )
         })
-        .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+    }
+    .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+    let ratio_only = if spec_w.is_none()
+        && spec_h.is_none()
+        && cb_w.is_some()
+        && svg_ratio.or(inline_ratio).is_some()
+    {
+        ratio
+    } else {
+        None
+    };
 
-    // §10.3.2/§10.6.2 auto resolution. The 300×150/2:1 caps are the spec's
-    // own last resort for a ratio-less axis.
+    // §10.3.2/§10.6.2 auto resolution. SVG 2 #SizingSVGInCSS uses the CSS
+    // Images 3 #default-sizing algorithm for the SVG viewport: an auto axis
+    // with neither an intrinsic size nor a ratio uses the default object size.
+    let (default_w, default_h) = DEFAULT_OBJECT_SIZE;
     let auto_size = |spec_w: Option<f32>, spec_h: Option<f32>| -> Option<(f32, f32)> {
         Some(match (spec_w, spec_h) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => {
-                let h = match (ratio, natural) {
+                let h = match (ratio, sizing_natural) {
                     (Some(r), _) if r > 0.0 => w / r,
                     (None, Some((_, nh))) => nh,
+                    _ if inline_svg => default_h,
                     _ => (w / 2.0).min(150.0),
                 };
                 (w, h)
             }
             (None, Some(h)) => {
-                let w = match (ratio, natural) {
+                let w = match (ratio, sizing_natural) {
                     (Some(r), _) => h * r,
                     (None, Some((nw, _))) => nw,
+                    _ if inline_svg => default_w,
                     _ => (h * 2.0).min(300.0),
                 };
                 (w, h)
             }
-            (None, None) => match (ratio_only, natural, ratio) {
+            (None, None) => match (ratio_only, sizing_natural, ratio) {
                 // Rule 3: block-constraint width from the containing block; the
                 // height follows the ratio.
                 (Some(r), _, _) => {
@@ -273,10 +300,15 @@ pub(crate) fn size(
                     (w, w / r)
                 }
                 (None, Some(n), _) => n,
+                (None, None, Some(r)) if inline_svg => {
+                    let w = default_w.min(default_h * r);
+                    (w, w / r)
+                }
                 (None, None, Some(r)) if r > 0.0 => (300.0, 300.0 / r),
-                // CSS Images 3 #default-object-size: a video with neither a
-                // video nor a poster to size it is 300×150.
-                (None, None, _) if media == Some("video") => (300.0, 150.0),
+                // CSS Images 3 #default-object-size applies to an SVG with
+                // neither intrinsic dimensions nor a ratio, or a video with
+                // neither a video frame nor a poster to size it.
+                (None, None, _) if inline_svg || media == Some("video") => (default_w, default_h),
                 (None, None, _) => return None, // fallback-content representation
             },
         })
@@ -500,14 +532,34 @@ fn svg_view_box_ratio(url: Option<&str>) -> Option<f32> {
         .filter(|&r| r > 0.0)
 }
 
+pub(super) fn is_inline_svg(dom: &Dom, node: NodeId) -> bool {
+    dom.tag_name(node) == Some("svg")
+        && dom.namespace_uri(node) == Some("http://www.w3.org/2000/svg")
+}
+
 /// SVG 2 §8.12: an inline `svg` retains its exact `viewBox` ratio.
 fn inline_svg_ratio(dom: &Dom, node: NodeId) -> Option<f32> {
-    (dom.tag_name(node) == Some("svg"))
+    is_inline_svg(dom, node)
         .then(|| {
             dom.attr(node, "viewBox")
                 .and_then(crate::img::view_box_ratio)
         })
         .flatten()
+}
+
+/// CSS Sizing 4 #aspect-ratio: a specified ratio is preferred unless
+/// combined with auto and the SVG viewport has a natural ratio.
+fn preferred_svg_ratio(dom: &Dom, node: NodeId, natural: Option<f32>) -> Option<f32> {
+    let value = dom.computed_value_resolved(node, "aspect-ratio");
+    let explicit = value.as_deref().and_then(parse_ratio);
+    let auto = value
+        .as_deref()
+        .is_some_and(|value| value.split_ascii_whitespace().any(|part| part == "auto"));
+    if auto {
+        natural.or(explicit)
+    } else {
+        explicit.or(natural)
+    }
 }
 
 /// The natural ratio `size` uses: a ratio-only SVG's `viewBox` before the
@@ -527,10 +579,12 @@ pub(crate) fn natural_ratio(
     url: Option<&str>,
     natural: Option<(f32, f32)>,
 ) -> Option<f32> {
-    svg_view_box_ratio(url)
-        .or_else(|| inline_svg_ratio(dom, node))
-        .or_else(|| ratio_of(dom, node, dimension_source, natural))
-        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+    if is_inline_svg(dom, node) && dom.content_replacement_image(node).is_none() {
+        preferred_svg_ratio(dom, node, inline_svg_ratio(dom, node))
+    } else {
+        svg_view_box_ratio(url).or_else(|| ratio_of(dom, node, dimension_source, natural))
+    }
+    .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
 
 /// The natural-ratio chain a replaced element sizes through: intrinsic,
@@ -598,8 +652,13 @@ fn constrain_ratio(w: f32, h: f32, min_w: f32, max_w: f32, min_h: f32, max_h: f3
 /// ratio uses the ratio for boxes without a natural one — our caller only
 /// consults this when no natural ratio exists, which is that exact rule).
 pub(crate) fn parse_ratio(value: &str) -> Option<f32> {
-    let v = value.trim().trim_start_matches("auto").trim();
-    if v.is_empty() || v == "auto" {
+    let value = value.trim();
+    let v = value
+        .strip_prefix("auto")
+        .or_else(|| value.strip_suffix("auto"))
+        .unwrap_or(value)
+        .trim();
+    if v.is_empty() {
         return None;
     }
     let ratio = if let Some((a, b)) = v.split_once('/') {

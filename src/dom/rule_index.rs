@@ -14,11 +14,22 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Key<'a> {
-    Id(&'a str),
-    Class(&'a str),
-    Tag(&'a str),
-    Attribute(&'a str),
+pub(super) enum Key<T> {
+    Id(T),
+    Class(T),
+    Tag(T),
+    Attribute(T),
+}
+
+impl Key<&str> {
+    pub(super) fn into_owned(self) -> Key<Box<str>> {
+        match self {
+            Self::Id(value) => Key::Id(value.into()),
+            Self::Class(value) => Key::Class(value.into()),
+            Self::Tag(value) => Key::Tag(value.into()),
+            Self::Attribute(value) => Key::Attribute(value.into()),
+        }
+    }
 }
 
 // Bound both retained bucket fanout and extra analysis of adversarial nesting.
@@ -27,12 +38,16 @@ const MAX_KEYS: usize = 64;
 const MAX_DEPTH: usize = 16;
 const MAX_VISITS: usize = 256;
 
-pub(super) fn subject_keys(compound: &Compound) -> Option<Vec<Key<'_>>> {
+pub(super) fn subject_keys(compound: &Compound) -> Option<Vec<Key<&str>>> {
     let mut remaining = MAX_VISITS;
     keys(compound, 0, &mut remaining)
 }
 
-fn keys<'a>(compound: &'a Compound, depth: usize, remaining: &mut usize) -> Option<Vec<Key<'a>>> {
+fn keys<'a>(
+    compound: &'a Compound,
+    depth: usize,
+    remaining: &mut usize,
+) -> Option<Vec<Key<&'a str>>> {
     if depth >= MAX_DEPTH || *remaining == 0 {
         return None;
     }

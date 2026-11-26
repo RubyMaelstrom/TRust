@@ -177,6 +177,160 @@ fn inline_svg_geometry_and_hit_testing_follow_its_painted_box() {
 }
 
 #[test]
+fn inline_svg_viewport_survives_an_unresolved_reference() {
+    let mut dom = Dom::parse_document(
+        r##"<!doctype html><style>
+        body { margin:0 }
+        main { display:flex; align-items:center; width:200px; height:44px }
+        .control { display:flex; align-items:center; padding:0 8px; height:36px }
+        .icon { width:20px; height:20px }
+        #editor { flex:1 }
+        </style>
+        <svg style="display:none"><symbol id="symbol" viewBox="0 0 20 20">
+          <path d="M0 0h20v20H0z"/>
+        </symbol></svg>
+        <main>
+          <div id="control" class="control"><svg id="icon" class="icon" viewBox="0 0 20 20">
+            <use id="reference" href="#pending"/>
+          </svg></div>
+          <div id="editor">Editor</div>
+        </main>"##,
+    );
+    let icon = dom.get_by_id("icon").unwrap();
+    let control = dom.get_by_id("control").unwrap();
+    let editor = dom.get_by_id("editor").unwrap();
+    let measure = |dom: &Dom| {
+        crate::layout2::lay_out_graphical(
+            dom,
+            &base(),
+            crate::layout2::Viewport::new(SIZE.0, SIZE.1),
+            &[],
+            &HashMap::new(),
+            &crate::layout2::ImageSizes::new(),
+        )
+    };
+    let image_is_painted = |commands: &[DisplayCommand]| {
+        commands
+            .iter()
+            .any(|command| matches!(command, DisplayCommand::Image { node, .. } if *node == icon))
+    };
+    let pending = measure(&dom);
+    assert_eq!(
+        (pending.boxes[&icon].width, pending.boxes[&icon].height),
+        (20., 20.)
+    );
+    assert_eq!(pending.boxes[&control].width, 36.);
+    assert_eq!(pending.boxes[&editor].width, 164.);
+    assert!(!image_is_painted(&pending.paint.primitives));
+
+    dom.set_attr(dom.get_by_id("reference").unwrap(), "href", "#symbol");
+    let ready = measure(&dom);
+    for node in [icon, control, editor] {
+        assert_eq!(pending.boxes[&node], ready.boxes[&node]);
+    }
+    assert!(image_is_painted(&ready.paint.primitives));
+}
+
+#[test]
+fn empty_inline_svg_paints_and_hits_its_box_without_an_image() {
+    let dom = Dom::parse_document(
+        r##"<!doctype html><style>
+        body {margin:0;background:white;line-height:0}
+        svg {vertical-align:top;width:40px;height:20px;padding:4px;cursor:pointer;
+             background:#00ff00;border:2px solid #0000ff}
+        </style><svg id="icon"><use href="#missing"/></svg>"##,
+    );
+    let icon = dom.get_by_id("icon").unwrap();
+    let scene = crate::render::headless::scene_for_dom(
+        &dom,
+        &base(),
+        CssSize::new(SIZE.0, SIZE.1),
+        &[],
+        &HashMap::new(),
+        &crate::layout2::ImageSizes::new(),
+        Default::default(),
+    );
+    let frame = VelloCpuRenderer::new().render_rgba(&scene).unwrap();
+    assert_eq!(pixel(&frame, 26, 16), GREEN);
+    assert_eq!(pixel(&frame, 1, 16), BLUE);
+    assert_eq!(pixel(&frame, 54, 16), WHITE);
+    assert_eq!(
+        scene
+            .page_hit_at(CssPoint::new(26., 16.))
+            .map(|hit| hit.node),
+        Some(icon)
+    );
+}
+
+#[test]
+fn inline_svg_sizing_does_not_depend_on_drawable_contents() {
+    let dom = Dom::parse_document(
+        r#"<style>body {margin:0} div {width:400px; height:200px}</style>
+        <div><svg id="empty"></svg></div>
+        <div><svg id="pending" style="width:44px"><use href="missing.svg#symbol"/></svg></div>
+        <div><svg id="ready" style="width:44px"><rect width="10" height="10"/></svg></div>
+        <div><svg id="height" height="30"></svg></div>
+        <div><svg id="viewBox" viewBox="0 0 60 20"></svg></div>
+        <div><svg id="ratio" style="height:30px" viewBox="0 0 20 10"></svg></div>
+        <div><svg id="preferred" style="height:30px;aspect-ratio:3" viewBox="0 0 20 10"></svg></div>
+        <div><svg id="natural" style="height:30px;aspect-ratio:3 auto" viewBox="0 0 20 10"></svg></div>
+        <div><svg id="overridden" width="50" height="50" style="width:auto;height:auto"></svg></div>
+        <div style="display:flex;align-items:start;height:auto">
+          <svg id="flex-empty" style="width:44px"></svg>
+          <svg id="flex-ready" style="width:44px"><rect width="10" height="10"/></svg>
+        </div>
+        <div><svg id="hidden" style="display:none;width:20px;height:20px"></svg></div>
+        <div><svg id="contents" style="display:contents">
+          <svg id="nested" width="20" height="20"><rect width="10" height="10"/></svg>
+        </svg></div>
+        <div style="display:contents">
+          <svg id="inherit" style="display:inherit" width="20" height="20"></svg>
+        </div>"#,
+    );
+    let layout = crate::layout2::lay_out_graphical(
+        &dom,
+        &base(),
+        crate::layout2::Viewport::new(500., 1200.),
+        &[],
+        &HashMap::new(),
+        &crate::layout2::ImageSizes::new(),
+    );
+    for (id, expected) in [
+        ("empty", (300., 150.)),
+        ("pending", (44., 150.)),
+        ("ready", (44., 150.)),
+        ("height", (300., 30.)),
+        ("viewBox", (400., 400. / 3.)),
+        ("ratio", (60., 30.)),
+        ("preferred", (90., 30.)),
+        ("natural", (60., 30.)),
+        ("overridden", (300., 150.)),
+        ("flex-empty", (44., 150.)),
+        ("flex-ready", (44., 150.)),
+    ] {
+        let rect = layout.boxes[&dom.get_by_id(id).unwrap()];
+        assert!(
+            (rect.width - expected.0).abs() < 0.001 && (rect.height - expected.1).abs() < 0.001,
+            "{id}: {rect:?}, expected {expected:?}"
+        );
+    }
+    for id in ["hidden", "contents", "nested", "inherit"] {
+        assert!(
+            !layout.boxes.contains_key(&dom.get_by_id(id).unwrap()),
+            "{id}"
+        );
+    }
+    for id in ["contents", "inherit"] {
+        assert_eq!(
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), "display")
+                .as_deref(),
+            Some("none"),
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn terminal_inline_svg_sits_in_its_content_box() {
     // The terminal's static renderer lays the same replaced box out in
     // 8×16 cells: border 8px + padding 16px = 3 columns, border 8px +

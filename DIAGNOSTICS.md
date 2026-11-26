@@ -708,6 +708,15 @@ own by design.
 | `TRUST_JS_TRACE_CODE_POINT_ERRORS` | presence flag | Logs the already-converted invalid number, argument index and argument count for at most 32 `String.fromCodePoint` errors per process. Does not repeat coercion or alter exception behavior. Diagnostic numeric inputs may be private; keep captures local. |
 | `TRUST_TRACE_FETCH` | presence flag | Logs every page fetch to stderr as `[fetch-trace] @<ms>ms sync|async <METHOD> <url>` (the time the request reached the host, on the `TRUST_NET_TRACE` timeline), followed by `[fetch-trace] result status=<N> type=<TYPE> len=<N>` when the response resolves through the unbuffered result path (`len=0` for a body that streams), and `[fetch-trace] body id=<N> end=<outcome> encoded=<N> decoded=<N>` when a streamed body ends. With `TRUST_NET_TRACE`, a response whose body streams is marked `(body streams)` and its line is printed at the header section. Pair with `TRUST_JS_TRACE` and `--js-diagnostics` to reconstruct a page's script/fetch timeline. |
 
+For streamed Fetch responses, set `TRUST_TRACE_FETCH_STREAMS=1`. Each
+`[fetch-stream]` line records the headers, first nonempty decoded chunk, or
+body completion on the shared `TRUST_NET_TRACE` clock. The Unix millisecond
+timestamp aligns these readings with external screen captures. The stream
+ID is process-unique. The endpoint is the first 16 hexadecimal digits of
+SHA-256 over the serialized URL origin followed by the path. These lines
+contain timing, status and byte counts. The first decoded chunk may precede
+displayable content.
+
 ### Dedicated worker resources
 
 Dedicated workers have no fixed count quota. Each has its own native thread and

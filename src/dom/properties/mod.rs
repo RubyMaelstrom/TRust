@@ -128,14 +128,72 @@ pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
         id,
         pseudo: None,
         base: None,
+        property: None,
         independent: false,
     };
+    rewrite_lengths(value, |unit| {
+        matches!(unit, "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
+            .then(|| values::length_scale(unit, &ctx))
+            .flatten()
+    })
+}
+
+/// CSS Values 4 #font-relative-lengths. Resolve line-height units before
+/// layout parses the declaration, while it still has the originating element.
+pub(super) fn resolve_line_height_units(
+    dom: &dyn Host,
+    id: NodeId,
+    pseudo: Option<PseudoEl>,
+    property: &str,
+    value: &str,
+) -> Option<String> {
+    if !may_have_line_height_units(value) {
+        return None;
+    }
+    let ctx = Context {
+        dom: Some(dom),
+        id,
+        pseudo,
+        base: None,
+        property: Some(property),
+        independent: false,
+    };
+    let mut lh = None;
+    let mut rlh = None;
+    rewrite_lengths(value, |unit| {
+        let basis = match unit {
+            "lh" => &mut lh,
+            "rlh" => &mut rlh,
+            _ => return None,
+        };
+        *basis.get_or_insert_with(|| values::length_scale(unit, &ctx))
+    })
+}
+
+pub(super) fn may_have_line_height_units(value: &str) -> bool {
+    value
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair.eq_ignore_ascii_case(b"lh"))
+        || value.contains('\\')
+}
+
+/// Substitute only dimension tokens, leaving strings, URLs, and identifiers
+/// unchanged. Walk nested blocks so a declaration's CSS math keeps its type.
+pub(super) fn rewrite_lengths(
+    value: &str,
+    mut scale: impl FnMut(&str) -> Option<f64>,
+) -> Option<String> {
     fn rewrite<'i>(
         p: &mut Parser<'i>,
-        ctx: &Context<'_>,
+        scale: &mut impl FnMut(&str) -> Option<f64>,
         out: &mut String,
         changed: &mut bool,
+        depth: usize,
     ) -> ParseResult<cssparser::SourcePosition> {
+        if depth > MAX_DEPTH {
+            return Err(cssparser::ParseError::custom(()));
+        }
         let mut start = p.position();
         loop {
             let before = p.position();
@@ -145,11 +203,7 @@ pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
             match token.clone() {
                 Token::Dimension { value, unit, .. } => {
                     let unit = unit.to_ascii_lowercase();
-                    if matches!(
-                        unit.as_str(),
-                        "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax"
-                    ) && let Some(scale) = values::length_scale(&unit, ctx)
-                    {
+                    if let Some(scale) = scale(&unit) {
                         out.push_str(p.slice(start..before));
                         out.push_str(&math::number(f64::from(value) * scale));
                         out.push_str("px");
@@ -162,7 +216,7 @@ pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
                 | Token::SquareBracketBlock
                 | Token::CurlyBracketBlock => {
                     out.push_str(p.slice_from(start));
-                    start = p.parse_nested_block(|p| rewrite(p, ctx, out, changed))?;
+                    start = p.parse_nested_block(|p| rewrite(p, scale, out, changed, depth + 1))?;
                 }
                 _ => {}
             }
@@ -173,7 +227,7 @@ pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
     let mut parser = Parser::new(value);
     let mut out = String::with_capacity(value.len());
     let mut changed = false;
-    rewrite(&mut parser, &ctx, &mut out, &mut changed).ok()?;
+    rewrite(&mut parser, &mut scale, &mut out, &mut changed, 0).ok()?;
     changed.then_some(out)
 }
 
@@ -197,6 +251,7 @@ pub(in crate::dom) fn computed_length_percentage<B: StyleBackend + ?Sized>(
         id,
         pseudo,
         base: None,
+        property: None,
         independent: false,
     };
     let mut parser = Parser::new(value);
@@ -378,6 +433,7 @@ pub(in crate::dom) trait Host {
     fn document(&self) -> NodeId;
     fn style_scope_root_element(&self, id: NodeId) -> Option<NodeId>;
     fn font_px(&self, id: NodeId) -> f32;
+    fn line_height_px(&self, id: NodeId, pseudo: Option<PseudoEl>) -> f32;
     fn root_font_px(&self) -> f32;
     fn pseudo_layout_value(&self, id: NodeId, which: PseudoEl, name: &str) -> Option<String>;
     fn computed_value_resolved(&self, id: NodeId, name: &str) -> Option<String>;
@@ -397,6 +453,9 @@ impl<B: StyleBackend + ?Sized> Host for ComputeView<'_, B> {
     }
     fn font_px(&self, id: NodeId) -> f32 {
         ComputeView::font_px(self, id)
+    }
+    fn line_height_px(&self, id: NodeId, pseudo: Option<PseudoEl>) -> f32 {
+        ComputeView::line_height_px(self, id, pseudo)
     }
     fn root_font_px(&self) -> f32 {
         ComputeView::root_font_px(self)
@@ -430,6 +489,9 @@ pub(super) struct Context<'a> {
     pub id: NodeId,
     pub pseudo: Option<PseudoEl>,
     pub base: Option<&'a url::Url>,
+    /// The property consuming the units. Registered custom properties
+    /// compute independently from any later use in another declaration.
+    pub property: Option<&'a str>,
     pub independent: bool,
 }
 
@@ -441,6 +503,7 @@ impl Context<'_> {
             id: 0,
             pseudo: None,
             base: None,
+            property: None,
             independent: false,
         }
     }

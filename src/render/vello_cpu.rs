@@ -195,7 +195,6 @@ pub struct VelloCpuRenderer {
     resources: Resources,
     pixmap: Pixmap,
     presented: Vec<u32>,
-    rgba: Vec<u8>,
     size: PhysicalSize,
     images: HashMap<ImageCacheKey, CachedImage>,
     frame_images: FrameImages,
@@ -216,8 +215,7 @@ impl VelloCpuRenderer {
             context: RenderContext::new(1, 1),
             resources: Resources::new(),
             pixmap: Pixmap::new(1, 1),
-            presented: vec![0],
-            rgba: vec![0; 4],
+            presented: Vec::new(),
             size: PhysicalSize::new(1, 1),
             images: HashMap::new(),
             frame_images: FrameImages::default(),
@@ -242,10 +240,6 @@ impl VelloCpuRenderer {
         if self.size != size {
             self.context.reset_and_resize(width, height);
             self.pixmap.resize(width, height);
-            self.presented
-                .resize(size.width as usize * size.height as usize, 0);
-            self.rgba
-                .resize(size.width as usize * size.height as usize * 4, 0);
             self.size = size;
         } else {
             self.context.reset();
@@ -257,9 +251,30 @@ impl VelloCpuRenderer {
     /// window. Pixels are straight-alpha RGBA8 in row-major order.
     pub fn render_rgba(&mut self, scene: &Scene) -> Result<OwnedRgbaFrame, String> {
         self.rasterize(scene)?;
+        let mut pixels = Vec::with_capacity(self.pixmap.data().len() * 4);
+        for source in self.pixmap.data() {
+            // HTML #premultiplied-alpha. Only an RGBA readback needs to
+            // recover straight components from the rasterizer's color.
+            let color = match source.a {
+                0 => [0; 4],
+                255 => [source.r, source.g, source.b, 255],
+                alpha => {
+                    let alpha16 = u16::from(alpha);
+                    let straight =
+                        |c| ((u16::from(c) * 255 + alpha16 / 2) / alpha16).min(255) as u8;
+                    [
+                        straight(source.r),
+                        straight(source.g),
+                        straight(source.b),
+                        alpha,
+                    ]
+                }
+            };
+            pixels.extend_from_slice(&color);
+        }
         Ok(OwnedRgbaFrame {
             size: self.size,
-            pixels: self.rgba.clone(),
+            pixels,
         })
     }
 
@@ -311,7 +326,6 @@ impl VelloCpuRenderer {
         self.encode(scene, &scene.primitives, base, None, 0)?;
         self.context.flush();
         self.context.render(&mut self.pixmap, &mut self.resources);
-        self.present_pixmap();
         Ok(())
     }
 
@@ -892,31 +906,6 @@ impl VelloCpuRenderer {
         Ok(())
     }
 
-    fn present_pixmap(&mut self) {
-        for ((target, rgba), source) in self
-            .presented
-            .iter_mut()
-            .zip(self.rgba.as_chunks_mut::<4>().0.iter_mut())
-            .zip(self.pixmap.data())
-        {
-            *target = u32::from(source.r) << 16 | u32::from(source.g) << 8 | u32::from(source.b);
-            if source.a == 0 {
-                rgba.copy_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let unpremultiply = |component: u8| {
-                    ((u16::from(component) * 255 + u16::from(source.a) / 2) / u16::from(source.a))
-                        .min(255) as u8
-                };
-                rgba.copy_from_slice(&[
-                    unpremultiply(source.r),
-                    unpremultiply(source.g),
-                    unpremultiply(source.b),
-                    source.a,
-                ]);
-            }
-        }
-    }
-
     /// Start a frame of effect work on a renderer used as another backend's
     /// offscreen helper: refresh its budget and image-cache clock.
     pub(super) fn begin_effects_frame(&mut self, images: FrameImages) {
@@ -1413,6 +1402,13 @@ impl Default for VelloCpuRenderer {
 impl RasterBackend for VelloCpuRenderer {
     fn render<'a>(&'a mut self, scene: &Scene) -> Result<RasterFrame<'a>, String> {
         self.rasterize(scene)?;
+        self.presented.clear();
+        self.presented.extend(
+            self.pixmap
+                .data()
+                .iter()
+                .map(|p| u32::from(p.r) << 16 | u32::from(p.g) << 8 | u32::from(p.b)),
+        );
         Ok(RasterFrame {
             size: self.size,
             pixels: &self.presented,
@@ -2527,6 +2523,33 @@ mod tests {
             canvas_images: Default::default(),
             page_scroll_containers: Vec::new(),
             page_size: crate::core::CssSize::new(96.0, 64.0),
+        }
+    }
+
+    #[test]
+    fn window_and_rgba_readback_preserve_their_pixel_formats_across_frames() {
+        let mut scene = clip_test_scene(1.0);
+        let mut renderer = VelloCpuRenderer::new();
+        for (alpha, packed, rgba) in [
+            (128, 0x00800000, [255, 0, 0, 128]),
+            (0, 0, [0; 4]),
+            (255, 0x00ff0000, [255, 0, 0, 255]),
+        ] {
+            scene.primitives = vec![DisplayCommand::FillRect {
+                rect: scene.content_viewport,
+                color: PaintColor::Rgba(255, 0, 0, alpha),
+            }];
+            let window = renderer.render(&scene).unwrap();
+            assert!(window.pixels.iter().all(|&pixel| pixel == packed));
+            let readback = renderer.render_rgba(&scene).unwrap();
+            assert!(
+                readback
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == rgba)
+            );
         }
     }
 

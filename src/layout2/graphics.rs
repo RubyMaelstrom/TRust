@@ -97,7 +97,7 @@ struct Builder<'a> {
     canvas_images: Vec<(NodeId, crate::render::CanvasImage)>,
     image_handles: rustc_hash::FxHashSet<ImageHandle>,
     scroll_containers: Vec<ScrollContainer>,
-    scrolling: ScrollAreas,
+    scrolling: std::borrow::Cow<'a, ScrollAreas>,
     sticky_constraints: Vec<StickyConstraint>,
     marquee_scopes: rustc_hash::FxHashMap<NodeId, MarqueeScope>,
     /// CSS 2.2 `clip:rect()` regions keyed by the positioned element that
@@ -320,7 +320,7 @@ impl<'a> Builder<'a> {
         flow_bottom: f32,
         viewport_w: f32,
         viewport_h: f32,
-        scroll_tree: Option<&'a super::spatial::ScrollTree>,
+        retained_geometry: Option<&'a super::LayoutFragments>,
     ) -> Self {
         let document_root = dom.document_element();
         let mut this = Self {
@@ -341,7 +341,10 @@ impl<'a> Builder<'a> {
             canvas_images: Vec::new(),
             image_handles: Default::default(),
             scroll_containers: Vec::new(),
-            scrolling: ScrollAreas::new(dom, root),
+            scrolling: retained_geometry.map_or_else(
+                || std::borrow::Cow::Owned(ScrollAreas::for_layout(dom, root, fixed, top_layer)),
+                |geometry| std::borrow::Cow::Borrowed(geometry.scroll_areas(dom)),
+            ),
             sticky_constraints: Vec::new(),
             marquee_scopes: Default::default(),
             legacy_clips: Default::default(),
@@ -349,7 +352,7 @@ impl<'a> Builder<'a> {
             has_media_hits: false,
             rounded_overflow_clips: Default::default(),
             overflow_clips: Default::default(),
-            scroll_tree: scroll_tree.map_or_else(
+            scroll_tree: retained_geometry.map_or_else(
                 || {
                     std::borrow::Cow::Owned(super::spatial::ScrollTree::new(
                         dom,
@@ -362,7 +365,7 @@ impl<'a> Builder<'a> {
                         },
                     ))
                 },
-                std::borrow::Cow::Borrowed,
+                |geometry| std::borrow::Cow::Borrowed(geometry.scroll_tree(dom)),
             ),
             patch_boundaries: Vec::new(),
             boundaries: Vec::new(),
@@ -395,7 +398,6 @@ impl<'a> Builder<'a> {
         // establish ordinary CSS Overflow scroll containers and interaction
         // boundaries.
         for fixed in fixed {
-            this.scrolling.extend(dom, fixed);
             this.collect_legacy_clips(fixed);
             this.collect_scroll_containers(fixed, true);
             this.collect_patch_boundaries(fixed);
@@ -403,7 +405,6 @@ impl<'a> Builder<'a> {
             this.collect_marquees(fixed);
         }
         for top in top_layer {
-            this.scrolling.extend(dom, &top.fragment);
             this.collect_legacy_clips(&top.fragment);
             this.collect_scroll_containers(&top.fragment, top.fixed);
             this.collect_patch_boundaries(&top.fragment);
@@ -1091,7 +1092,7 @@ pub(super) fn paint_retained(
         fragments.flow_bottom,
         fragments.viewport.width,
         fragments.viewport.height,
-        Some(fragments.scroll_tree(dom)),
+        Some(fragments),
         cache,
     )
 }
@@ -1117,7 +1118,7 @@ fn paint_in_spaces(
     flow_bottom: f32,
     viewport_w: f32,
     viewport_h: f32,
-    scroll_tree: Option<&super::spatial::ScrollTree>,
+    retained_geometry: Option<&super::LayoutFragments>,
     cache: bool,
 ) -> Painted {
     let run = |cache: bool| {
@@ -1131,7 +1132,7 @@ fn paint_in_spaces(
             flow_bottom,
             viewport_w,
             viewport_h,
-            scroll_tree,
+            retained_geometry,
             cache,
         )
     };
@@ -1167,7 +1168,7 @@ fn paint_once(
     flow_bottom: f32,
     viewport_w: f32,
     viewport_h: f32,
-    scroll_tree: Option<&super::spatial::ScrollTree>,
+    retained_geometry: Option<&super::LayoutFragments>,
     cache: bool,
 ) -> (Painted, Option<Box<paint_cache::Session>>) {
     let mut builder = Builder::new(
@@ -1180,7 +1181,7 @@ fn paint_once(
         flow_bottom,
         viewport_w,
         viewport_h,
-        scroll_tree,
+        retained_geometry,
     );
     if cache {
         builder.retained = paint_cache::begin(&builder);
@@ -2654,6 +2655,9 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 }
             } else if piece.item.graphical_image.is_some()
                 || piece.item.image.is_some()
+                // CSS 2 Appendix E #each-box: an inline replaced box paints
+                // its own background and borders even before it has content.
+                || matches!(piece.replaced_box, Some(super::inline::ReplacedBox::Content { .. }))
                 || (node != NO_NODE && builder.dom.canvas_size(node).is_some())
                 // HTML Rendering #embedded-content-rendering-rules: an inline
                 // player is a replaced element, with its box, background and

@@ -4066,6 +4066,16 @@ impl Dom {
         }
     }
 
+    pub(crate) fn scrolled_elements(&self) -> impl Iterator<Item = (NodeId, f64, f64)> + '_ {
+        self.scroll_state
+            .iter()
+            .filter(|&(&id, scroll)| {
+                (scroll.top != 0. || scroll.left != 0.)
+                    && !matches!(self.tag_name(id), Some("textarea" | "iframe" | "frame"))
+            })
+            .map(|(&id, scroll)| (id, scroll.top, scroll.left))
+    }
+
     /// Set a scroll position (px). The CSSOM View binding has already clamped
     /// it to the element's scrolling area.
     /// `record` (a page-JS write) queues a `Scrolled` delivery so the app
@@ -4100,6 +4110,16 @@ impl Dom {
         }
         if record && changed {
             self.scroll_changes.push((id, top, left));
+        } else if changed
+            && let Some(pending) = self
+                .scroll_changes
+                .iter_mut()
+                .rfind(|change| change.0 == id)
+        {
+            // A frontend scroll can arrive while a script or layout-driven
+            // change awaits delivery. The pending update must not restore
+            // the superseded offset after that frontend moves to this one.
+            *pending = (id, top, left);
         }
         changed
     }
@@ -6517,7 +6537,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             // default for the element's tag.
             return Some("inline".to_string());
         }
-        match wide_keyword(&v) {
+        let display = match wide_keyword(&v) {
             // `display` doesn't inherit: `inherit` takes the parent's
             // computed display, `initial`/`unset` the initial value
             // (`inline`), `revert` the UA display table (`None` here — the
@@ -6527,15 +6547,28 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 .and_then(|p| self.effective_display(p)),
             Some(WideKeyword::Initial | WideKeyword::Unset) => Some("inline".to_string()),
             Some(WideKeyword::Revert) => None,
-            // CSS Position 4 #top-styling: an element rendered in the top
-            // layer whose specified `display` is `contents` computes `block`.
-            None if v.trim().eq_ignore_ascii_case("contents")
-                && self.top_layer_order(id).is_some() =>
-            {
-                Some("block".to_string())
-            }
             None => Some(v),
+        }?;
+        if !display.trim().eq_ignore_ascii_case("contents") {
+            return Some(display);
         }
+        // CSS Position 4 #top-styling: an element rendered in the top layer
+        // with display:contents computes display:block.
+        if self.top_layer_order(id).is_some() {
+            return Some("block".to_string());
+        }
+        // CSS Display 3 #unbox-svg: an svg that participates in CSS
+        // layout has a different rendering context inside its box.
+        if self.tag_name(id) == Some("svg")
+            && self.namespace_uri(id) == Some(SVG_NAMESPACE)
+            && (self.is_document_element(id)
+                || self.style_parent(id).is_some_and(|parent| {
+                    self.namespace_uri(parent) == Some("http://www.w3.org/1999/xhtml")
+                }))
+        {
+            return Some("none".to_string());
+        }
+        Some(display)
     }
 }
 
@@ -6907,15 +6940,25 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
         let _timer = StyleTimer::start();
         let parent_computed = || {
-            self.style_parent(id)
-                .and_then(|p| self.computed_value(p, name))
+            let parent = self.style_parent(id)?;
+            let value = self.computed_value(parent, name)?;
+            // Inherit the parent's absolute line-height-based lengths, as
+            // CSS Cascade 5 #inheriting requires for computed lengths.
+            if needs_var_substitution(&value) {
+                return self.computed_value_unschemed(parent, name);
+            }
+            Some(
+                properties::resolve_line_height_units(self, parent, None, name, &value)
+                    .unwrap_or(value),
+            )
         };
         let author = self.cascaded(id, name).map(|value| {
             if matches!(
                 name,
                 "line-height" | "font-weight" | "-webkit-text-stroke-width"
             ) {
-                self.resolve_vars_owned(id, value)
+                let value = self.resolve_vars_owned(id, value);
+                properties::resolve_line_height_units(self, id, None, name, &value).unwrap_or(value)
             } else {
                 value
             }
@@ -7366,7 +7409,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let value = if name.starts_with("--") {
             value
         } else {
-            properties::resolve_container_units(self, id, &value).unwrap_or(value)
+            let value = properties::resolve_container_units(self, id, &value).unwrap_or(value);
+            properties::resolve_line_height_units(self, id, None, name, &value).unwrap_or(value)
         };
         // CSS Values 4 #calc-computed-value: a math function in a numeric
         // production computes to its value (`z-index: round(23, 10)` is 20),
@@ -8044,18 +8088,16 @@ impl Dom {
         let animated = self.pseudo_origin_value(id, which, name).is_some();
         let declared = direct.is_some() || animated;
         if name == "font-size" {
-            if which.is_slider() {
-                return self.pseudo_layout_value(id, which, name);
-            }
-            let parent = self.font_px(id);
-            let size = declared
-                .then(|| self.pseudo_layout_value(id, which, name))
-                .flatten()
-                .and_then(|value| {
-                    font_size_px_at(&value, parent, self.root_font_px(), self.viewport_px())
-                })
-                .unwrap_or(parent);
-            return Some(cssom::css_px(size));
+            return Some(cssom::css_px(ComputeView(self).pseudo_font_px(id, which)));
+        }
+        if name == "line-height" {
+            let value = self
+                .pseudo_layout_value(id, which, name)
+                .unwrap_or_else(|| "normal".into());
+            return Some(value.parse::<f32>().map_or_else(
+                |_| value.clone(),
+                |number| cssom::css_px(number * ComputeView(self).pseudo_font_px(id, which)),
+            ));
         }
         if !name.starts_with("--") {
             // A property that inherits into the pseudo-element (CSS Cascade
@@ -8319,6 +8361,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let author = self.cascaded(id, "font-size");
         let v = if let Some(raw) = author {
             let decl = self.resolve_vars(id, &raw);
+            let decl = properties::resolve_line_height_units(self, id, None, "font-size", &decl)
+                .unwrap_or(decl);
             font_size_px_at(&decl, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
         } else if let Some(size) = self.ua_font_size(id) {
             font_size_px_at(size, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
@@ -8336,6 +8380,78 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             .borrow_mut()
             .put(id, self.style_value_epoch(), v);
         v
+    }
+
+    fn pseudo_font_px(&self, id: NodeId, which: PseudoEl) -> f32 {
+        let Some(value) = self.pseudo_layout_value(id, which, "font-size") else {
+            return FONT_SIZE_INITIAL;
+        };
+        if let Some(px) = value.strip_suffix("px").and_then(|px| px.parse().ok()) {
+            return px;
+        }
+        let parent = self.pseudo_parent_font_px(id, which);
+        let root = self
+            .style_scope_root_element(id)
+            .map_or(FONT_SIZE_INITIAL, |root| self.font_px(root));
+        font_size_px_at(&value, parent, root, self.viewport_px()).unwrap_or(parent)
+    }
+
+    fn pseudo_parent_font_px(&self, id: NodeId, which: PseudoEl) -> f32 {
+        which.style_parent().map_or_else(
+            || self.font_px(id),
+            |parent| self.pseudo_font_px(id, parent),
+        )
+    }
+
+    /// CSS Values 4 #lh: an ideal empty line's height, with the computed
+    /// number scaled by the referenced element's font size.
+    fn line_height_px(&self, id: NodeId, pseudo: Option<PseudoEl>) -> f32 {
+        let read = |name: &str| match pseudo {
+            Some(which) => self.pseudo_layout_value(id, which, name),
+            None => self.computed_value_resolved(id, name),
+        };
+        let size = pseudo.map_or_else(|| self.font_px(id), |which| self.pseudo_font_px(id, which));
+        if let Some(value) = read("line-height") {
+            if let Ok(number) = value.parse::<f32>() {
+                return number * size;
+            }
+            if let Some(px) = value.strip_suffix("px").and_then(|px| px.parse().ok()) {
+                return px;
+            }
+        }
+        let mut family_source = pseudo;
+        let mut pseudo_family = false;
+        while let Some(which) = family_source {
+            let direct = self
+                .pseudo_style(id, which, "font-family")
+                .or_else(|| self.baked_pseudo_value(id, which, "font-family"));
+            if direct
+                .as_deref()
+                .is_some_and(|value| wide_keyword(value).is_none())
+            {
+                pseudo_family = true;
+                break;
+            }
+            family_source = which.style_parent();
+        }
+        let font_set = if pseudo_family {
+            self.scope_font_set(id)
+        } else {
+            self.document_font_set(id)
+        };
+        let typography = crate::text::FontTypography::from_computed(read).map(std::sync::Arc::new);
+        crate::text::first_available_line_height(&crate::text::TextStyle {
+            family: read("font-family").unwrap_or_else(|| "sans-serif".into()),
+            font_set,
+            size,
+            weight: read("font-weight")
+                .as_deref()
+                .and_then(crate::layout2::css_font_weight)
+                .unwrap_or(400.0),
+            italic: read("font-style").is_some_and(|value| crate::layout2::css_is_italic(&value)),
+            typography,
+            ..crate::text::TextStyle::default()
+        })
     }
 }
 
@@ -10121,20 +10237,45 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             .or_else(|| self.baked_pseudo_value(id, which, prop))
             .and_then(|value| self.resolve_pseudo_pending_shorthand(id, which, prop, &value))
             .map(|value| self.resolve_pseudo_vars(id, which, &value))
-            // CSS Values 4 #calc-computed-value, as for elements.
             .map(|value| {
-                match properties::numeric::computed(self, id, Some(which), prop, &value) {
+                properties::resolve_line_height_units(self, id, Some(which), prop, &value)
+                    .unwrap_or(value)
+            })
+            // CSS Values 4 #calc-computed-value, as for elements.
+            .map(
+                |value| match properties::numeric::computed(self, id, Some(which), prop, &value) {
                     Ok(computed) => computed.unwrap_or(value),
                     Err(()) => "unset".to_owned(),
+                },
+            )
+            .map(|value| {
+                // Lengths and percentages compute on this pseudo-element
+                // before another pseudo-element can inherit them.
+                if prop != "line-height"
+                    || value == "normal"
+                    || wide_keyword(&value).is_some()
+                    || value.parse::<f32>().is_ok()
+                {
+                    return value;
                 }
+                let mut units = crate::layout2::Units::of(self, id);
+                let size = self.pseudo_font_px(id, which);
+                units.ch *= size / units.fs.max(f32::EPSILON);
+                units.fs = size;
+                let (w, h) = self.viewport_px();
+                crate::layout2::value::Len::parse(&value, units, crate::layout2::value::Vp { w, h })
+                    .and_then(|length| length.resolve(Some(size)))
+                    .map_or(value, |length| cssom::css_px(length.max(0.0)))
             });
         let inherited = prop_index(prop).is_some_and(|i| PROPS[i].inherited);
-        let inherited_value = || match which.style_parent() {
-            Some(parent) => self.pseudo_layout_value(id, parent, prop),
-            None if which.is_slider() && prop == "font-size" => {
-                Some(cssom::css_px(self.font_px(id)))
+        let inherited_value = || {
+            if prop == "font-size" {
+                return Some(cssom::css_px(self.pseudo_parent_font_px(id, which)));
             }
-            None => self.computed_value_resolved(id, prop),
+            match which.style_parent() {
+                Some(parent) => self.pseudo_layout_value(id, parent, prop),
+                None => self.computed_value_resolved(id, prop),
+            }
         };
         // `revert` rolls the author declaration back to the UA origin
         // (CSS Cascade 5 #default). CSS Forms 1 #stylesheet-basics gives
@@ -10169,11 +10310,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             value
         };
         if which.is_slider() && prop == "font-size" {
-            let parent = inherited_value()
-                .as_deref()
-                .and_then(|value| value.strip_suffix("px"))
-                .and_then(|value| value.parse().ok())
-                .unwrap_or_else(|| self.font_px(id));
+            let parent = self.pseudo_parent_font_px(id, which);
             let size = value.as_deref().map_or(FONT_SIZE_INITIAL, |value| {
                 font_size_px_at(value, parent, self.root_font_px(), self.viewport_px())
                     .unwrap_or(parent)
@@ -13535,7 +13672,11 @@ impl Dom {
     /// presentation-DOM path performed that replacement only because it had
     /// already committed to a serialize/reparse handoff.
     pub fn svg_image_data(&self, id: NodeId, base: Option<&url::Url>) -> Option<(String, String)> {
-        if self.tag_name(id) != Some("svg") || self.ancestor_is_svg(id) || self.is_hidden(id) {
+        if self.tag_name(id) != Some("svg")
+            || self.namespace_uri(id) != Some(SVG_NAMESPACE)
+            || self.ancestor_is_svg(id)
+            || self.is_hidden(id)
+        {
             return None;
         }
         let key = self.svg_image_key(base);
@@ -14056,7 +14197,10 @@ impl Dom {
     /// table (against the document URL, the same base layout uses), or
     /// renderable inline geometry.
     fn svg_will_render(&self, id: NodeId) -> bool {
-        if self.is_hidden(id) || self.ancestor_is_svg(id) {
+        if self.namespace_uri(id) != Some(SVG_NAMESPACE)
+            || self.is_hidden(id)
+            || self.ancestor_is_svg(id)
+        {
             return false;
         }
         if let Some((file, frag)) = self.svg_sprite_ref(id) {
@@ -15755,7 +15899,7 @@ impl<'a> StyleView<'a> {
     pub(super) fn ancestor_is_svg(&self, id: NodeId) -> bool {
         let mut cur = self.nodes.parent(id);
         while let Some(p) = cur {
-            if self.tag_name(p) == Some("svg") {
+            if self.tag_name(p) == Some("svg") && self.namespace_uri(p) == Some(SVG_NAMESPACE) {
                 return true;
             }
             cur = self.nodes.parent(p);
@@ -20008,7 +20152,7 @@ fn classify_font_size_zero(v: &str) -> Option<bool> {
         return Some(true);
     }
     match unit.trim().to_ascii_lowercase().as_str() {
-        "em" | "ex" | "ch" | "lh" | "%" => None,
+        "em" | "ex" | "ch" | "lh" | "rlh" | "%" => None,
         _ => Some(false),
     }
 }
@@ -24121,7 +24265,7 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
         && wide_keyword(&value).is_none()
         && find_var_function(&value).is_none()
         && text_stroke_width_px(
-            &value,
+            &grammar_lengths(&value),
             crate::layout2::Units {
                 fs: 16.,
                 root: 16.,
@@ -24195,7 +24339,7 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     if k == "font-size"
         && wide_keyword(&value).is_none()
         && find_var_function(&value).is_none()
-        && !valid_font_size(&value)
+        && !valid_font_size(&grammar_lengths(&value))
     {
         return None;
     }
@@ -24273,6 +24417,10 @@ fn grammar_lengths(value: &str) -> Cow<'_, str> {
         "rex", "cap", "rcap", "rch", "ic", "ric", "lh", "rlh", "vi", "vb", "svi", "svb", "lvi",
         "lvb", "dvi", "dvb", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
     ];
+    if properties::may_have_line_height_units(value) {
+        return properties::rewrite_lengths(value, |unit| UNITS.contains(&unit).then_some(1.0))
+            .map_or(Cow::Borrowed(value), Cow::Owned);
+    }
     let bytes = value.as_bytes();
     let mut out = String::new();
     let mut copied = 0;
@@ -26521,12 +26669,12 @@ fn media_px(value: &str) -> Option<f32> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(v.len());
     let n: f32 = v[..split].parse().ok()?;
-    // `em`/`rem` in a media query resolve against the INITIAL font size
-    // (16px), never author declarations (MQ4 §1.3); the absolute units are
-    // the css-values-4 §6.1 table.
+    // Media Queries 5 #units and CSS Values 4 #font-relative-lengths:
+    // outside an element's context relative units use initial font metrics.
     let px = match v[split..].trim() {
         "px" | "" => n,
         "em" | "rem" => n * 16.0,
+        "lh" | "rlh" => n * crate::text::initial_normal_line_height(),
         "ex" | "ch" => n * 8.0,
         "pt" => n * 4.0 / 3.0,
         "pc" => n * 16.0,
@@ -27457,6 +27605,128 @@ mod tests {
                 .as_deref(),
             Some("60px")
         );
+    }
+
+    #[test]
+    fn line_height_units_resolve_layout_math_inheritance_and_font_properties() {
+        // CSS Values 4 #font-relative-lengths: lh is local and rlh is root
+        // relative, but use the parent when a metric would reference itself.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            html { font: 16px / 21px sans-serif }
+            body { margin:0; font-size:20px; line-height:1.3 }
+            @property --typed { syntax:"<length>"; initial-value:0px; inherits:false }
+            #editor { height:max(1lh, calc(.25rem * 9)); border-bottom:1px solid }
+            #parent { font-size:10px; line-height:3; --space:1lh; letter-spacing:var(--space);
+                      --typed:1lh; padding-left:var(--typed) }
+            #child { font-size:2lh; line-height:calc(1lh + .5em + .5rlh); width:2e0RLH;
+                     --typed:2lh; padding-left:inherit }
+            #pseudo::before { content:"1lh"; display:block; font-size:1lh; line-height:150%; height:1lh }
+            #escape { height:1l\68  }
+            #hidden { display:none; line-height:calc(1lh - 60px); height:calc(1rlh - 60px);
+                      width:calc(var(--undefined, 2lh) + 3px) }
+            </style>
+            <div id=editor></div>
+            <div id=parent><div id=child></div></div>
+            <div id=pseudo></div><div id=escape></div><div id=hidden></div>"#,
+        );
+        let editor = dom.get_by_id("editor").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let pseudo = dom.get_by_id("pseudo").unwrap();
+        let escape = dom.get_by_id("escape").unwrap();
+        assert_eq!(dom.font_px(child), 60.0);
+        assert_eq!(
+            dom.cssom_resolved_value(child, "line-height").as_deref(),
+            Some("70.5px")
+        );
+        assert_eq!(
+            dom.cssom_resolved_value(child, "letter-spacing").as_deref(),
+            Some("30px")
+        );
+        assert_eq!(
+            dom.cssom_resolved_value(child, "padding-left").as_deref(),
+            Some("30px")
+        );
+        assert_eq!(
+            dom.cssom_resolved_value(child, "width").as_deref(),
+            Some("42px")
+        );
+        assert_eq!(
+            dom.cssom_resolved_value(escape, "height").as_deref(),
+            Some("26px")
+        );
+        let hidden = dom.get_by_id("hidden").unwrap();
+        for (property, expected) in [("line-height", "0px"), ("height", "0px"), ("width", "3px")] {
+            assert_eq!(
+                dom.cssom_resolved_value(hidden, property).as_deref(),
+                Some(expected),
+                "{property}"
+            );
+        }
+        for (property, expected) in [
+            ("font-size", "26px"),
+            ("line-height", "39px"),
+            ("height", "39px"),
+            ("content", r#""1lh""#),
+        ] {
+            assert_eq!(
+                dom.cssom_pseudo_resolved_value(pseudo, PseudoEl::Before, property)
+                    .as_deref(),
+                Some(expected),
+                "{property}"
+            );
+        }
+        let base = url::Url::parse("https://example.test/").unwrap();
+        let box_height = |dom: &Dom| {
+            crate::layout2::lay_out_graphical(
+                dom,
+                &base,
+                crate::layout2::Viewport::new(1280., 800.),
+                &[],
+                &Default::default(),
+                &Default::default(),
+            )
+            .boxes[&editor]
+                .height
+        };
+        assert_eq!(box_height(&dom), 37.0);
+        let root = dom.document_element().unwrap();
+        dom.set_attr(root, "style", "line-height:40px;font-size:10px");
+        assert_eq!(box_height(&dom), 27.0);
+        assert_eq!(
+            dom.cssom_resolved_value(child, "width").as_deref(),
+            Some("80px")
+        );
+    }
+
+    #[test]
+    fn line_height_units_use_initial_metrics_on_the_root_and_first_available_font_for_normal() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>html{font-size:1rlh;line-height:2lh}\
+             @font-face {font-family:Excluded;src:url(excluded.ttf);unicode-range:U+0041;ascent-override:150%}\
+             @font-face {font-family:First;src:url(first.ttf);unicode-range:U+0020;ascent-override:80%;descent-override:20%;line-gap-override:10%}\
+             #normal{font:20px/normal Excluded,First,sans-serif;height:1lh}</style><div id=normal>A</div>",
+        );
+        let root = dom.document_element().unwrap();
+        let initial = crate::text::initial_normal_line_height();
+        assert!((dom.font_px(root) - initial).abs() < 1e-4);
+        let lh = dom.cssom_resolved_value(root, "line-height").unwrap();
+        assert!((lh.trim_end_matches("px").parse::<f32>().unwrap() - 2.0 * initial).abs() < 1e-4);
+        assert!(!dom.media_matches_at("(min-width:3lh)", 3.0 * initial - 1.0, 100.0));
+        assert!(dom.media_matches_at("(min-width:3lh)", 3.0 * initial + 1.0, 100.0));
+
+        dom.set_doc_url(Some(url::Url::parse("https://example.test/").unwrap()));
+        let bytes = include_bytes!("../assets/fonts/dejavu/DejaVuSerif.ttf");
+        for file in ["excluded.ttf", "first.ttf"] {
+            dom.install_downloaded_font(
+                &format!("https://example.test/{file}"),
+                Some(bytes.to_vec()),
+            );
+        }
+        let node = dom.get_by_id("normal").unwrap();
+        let height = dom.cssom_resolved_value(node, "height").unwrap();
+        let used = height.trim_end_matches("px").parse::<f32>().unwrap();
+        assert!((used - 22.).abs() < 0.03, "normal line height: {used}");
     }
 
     #[test]

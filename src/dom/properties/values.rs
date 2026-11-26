@@ -82,6 +82,9 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
                 _ => 16.,
             });
         };
+        if matches!(unit, "lh" | "rlh") {
+            return Some(line_height_scale(dom, ctx, unit == "rlh"));
+        }
         let root = dom
             .style_scope_root_element(ctx.id)
             .unwrap_or(dom.document());
@@ -96,20 +99,9 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
             "ch" => crate::text::zero_advance(&style()),
             "ic" => crate::text::shape("水", &style()).advance,
             // CSS Values permits the x-height fallback when measuring is
-            // impractical; cap and normal line-height use actual font ascent.
+            // impractical; cap uses actual font ascent.
             "ex" => size * 0.5,
             "cap" => crate::text::shape("H", &style()).ascent,
-            "lh" => {
-                let raw = match pseudo {
-                    Some(which) => dom.pseudo_layout_value(id, which, "line-height"),
-                    None => dom.computed_value_resolved(id, "line-height"),
-                };
-                match raw.as_deref() {
-                    Some(v) if v.parse::<f32>().is_ok() => v.parse::<f32>().ok()? * size,
-                    Some(v) if v.ends_with("px") => v[..v.len() - 2].parse().ok()?,
-                    _ => crate::text::shape(" ", &style()).line_height,
-                }
-            }
             _ => return None,
         };
         return Some(f64::from(n));
@@ -200,6 +192,36 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
             _ => resolve(2).max(resolve(3)),
         }) / 100.,
     )
+}
+
+fn line_height_scale(dom: &dyn Host, ctx: &Context<'_>, root_relative: bool) -> f64 {
+    let basis = if root_relative {
+        dom.style_scope_root_element(ctx.id)
+            .map(|root| (root, None))
+    } else {
+        Some((ctx.id, ctx.pseudo))
+    };
+    let parent_basis = ctx.property.is_some_and(|property| {
+        matches!(property, "line-height" | "math-style" | "math-depth")
+            || property.starts_with("font-")
+    });
+    // CSS Values 4 #font-relative-lengths: use the parent's metrics only
+    // when the property is on the same element to which the unit refers.
+    // For a root self-reference (or no root), use initial font metrics.
+    let basis = basis.and_then(|(id, pseudo)| {
+        if parent_basis && (id, pseudo) == (ctx.id, ctx.pseudo) {
+            match pseudo {
+                Some(which) => Some((id, which.style_parent())),
+                None => dom.style_parent(id).map(|parent| (parent, None)),
+            }
+        } else {
+            Some((id, pseudo))
+        }
+    });
+    f64::from(match basis {
+        Some((id, pseudo)) => dom.line_height_px(id, pseudo),
+        None => crate::text::initial_normal_line_height(),
+    })
 }
 
 fn property_font_size(dom: &dyn Host, id: NodeId, pseudo: Option<PseudoEl>) -> f32 {

@@ -2419,18 +2419,8 @@ impl Flow<'_> {
                 }
             }
         };
-        // HTML Rendering #button-layout: an automatic inline size is
-        // fit-content, including display:block/flow-root buttons. The block
-        // equation still resolves their margins and explicit min/max sizes.
-        let width = spec(&s.width)
-            .or_else(|| self.vertical_lines(b, None, cb_h, inl).map(|(_, w, _)| w))
-            .or_else(|| {
-                (s.width.is_auto()
-                    && b.node != NO_NODE
-                    && self.dom.tag_name(b.node) == Some("button"))
-                .then(|| self.intrinsic_width_value(&Len::FitContent, b, Some(cb_w), inl))
-                .flatten()
-            });
+        let width =
+            spec(&s.width).or_else(|| self.vertical_lines(b, None, cb_h, inl).map(|(_, w, _)| w));
         // CSS Sizing 4 #aspect-ratio-automatic: like a block-level replaced
         // element's (CSS 2 §10.3.4 → §10.3.2), the auto width of a box with
         // a preferred ratio and a definite height is that height through the
@@ -2450,7 +2440,13 @@ impl Flow<'_> {
                 ratio.constrain(w.max(self.ratio_auto_minimum(b, inl).min(max_w).min(ratio.max)))
             })
         });
-        let width = width.or(ratio_width);
+        // HTML Rendering #button-layout supplies the fit-content inline size
+        // for buttons whose automatic width has no definite ratio transfer.
+        let width = width.or(ratio_width).or_else(|| {
+            (s.width.is_auto() && b.node != NO_NODE && self.dom.tag_name(b.node) == Some("button"))
+                .then(|| self.intrinsic_width_value(&Len::FitContent, b, Some(cb_w), inl))
+                .flatten()
+        });
         let (ml, w) = solve(width);
         let (ml, w) = match ratio {
             Some(ratio) if ratio_width.is_none() && ratio.constrain(w) != w => {
@@ -3186,8 +3182,14 @@ impl Flow<'_> {
             let intrinsic_main = |l: &Len| self.intrinsic_width_value(l, it, Some(content_w), inl);
             let width_def = intrinsic_main(&s.width)
                 .or_else(|| s.width.resolve(Some(content_w)).map(to_content));
+            // CSS Flexbox 1 #algo-main-item step B: an automatic flex basis
+            // without a specified main size uses the definite cross size
+            // through the preferred aspect ratio.
+            let transferred = self
+                .ratio_auto_width(it, bp_main, bp_t, bp_b, content_w, def_ch)
+                .and_then(|ratio| ratio.preferred);
             let base = match &basis {
-                Len::Auto => width_def,
+                Len::Auto => width_def.or(transferred),
                 Len::MinContent => Some(self.intrinsic_w(it, IMode::Min, inl)),
                 Len::MaxContent | Len::FitContent | Len::FitContentLimit(_) | Len::Stretch => {
                     intrinsic_main(&basis)
@@ -3210,7 +3212,12 @@ impl Flow<'_> {
                     if self.scroll_container(it.node) {
                         0.0
                     } else {
-                        let mut v = self.intrinsic_w_in(it, IMode::Min, inl, def_ch);
+                        // #min-size-auto: a non-replaced item's content-based
+                        // minimum uses the greater of its transferred and
+                        // content size suggestions.
+                        let mut v = self
+                            .intrinsic_w_in(it, IMode::Min, inl, def_ch)
+                            .max(transferred.unwrap_or(0.0));
                         if let Some(sp) = width_def {
                             v = v.min(sp.max(0.0));
                         }
@@ -4499,8 +4506,17 @@ impl Flow<'_> {
                 super::replaced::natural_ratio(self.dom, node, dimension_source, url, natural)
                     .map(|r| content_w / r)
             })
-            .or(natural.map(|(_, nh)| nh))
-            .unwrap_or_else(|| (content_w / 2.0).min(150.0));
+            .unwrap_or_else(|| {
+                if super::replaced::is_inline_svg(self.dom, node)
+                    && self.dom.content_replacement_image(node).is_none()
+                {
+                    // SVG 2 #SizingSVGInCSS: absent a sizing property or
+                    // viewport ratio, no raster size may supply this axis.
+                    super::replaced::DEFAULT_OBJECT_SIZE.1
+                } else {
+                    natural.map_or_else(|| (content_w / 2.0).min(150.0), |(_, nh)| nh)
+                }
+            });
         let r = super::replaced::apply_fit(
             self.dom,
             node,

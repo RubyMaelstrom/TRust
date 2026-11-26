@@ -70,7 +70,7 @@ mod replaced;
 mod session;
 mod spatial;
 mod sticky;
-pub(crate) use overflow::{Overflow, scroll_reverse};
+pub(crate) use overflow::{Overflow, clamp_scroll_axis, scroll_reverse};
 mod stretch;
 mod style;
 mod table;
@@ -133,9 +133,8 @@ pub(crate) fn line_height_length<D: UnitSource + ?Sized>(
 ) -> Option<f32> {
     let (w, h) = dom.viewport_px();
     let units = Units::of(dom, node);
-    value::Len::parse(text, units, Vp { w, h })?
-        .resolve(Some(units.fs))
-        .filter(|value| value.is_finite() && *value >= 0.0)
+    let px = value::Len::parse(text, units, Vp { w, h })?.resolve(Some(units.fs))?;
+    (px.is_finite() && (px >= 0.0 || value::is_math_function(text))).then_some(px.max(0.0))
 }
 
 pub(crate) fn absolute_css_length(dom: &Dom, node: NodeId, text: &str) -> Option<f32> {
@@ -15975,6 +15974,68 @@ b</xmp></body>"#;
             search.top >= logo.top + logo.height + 31.9,
             "content after the logo must follow its used margin, got {search:?} after {logo:?}"
         );
+    }
+
+    #[test]
+    fn definite_button_height_transfers_through_aspect_ratio() {
+        // CSS Sizing 4 #aspect-ratio-automatic and Flexbox #algo-main-item:
+        // both normal-flow buttons and flex items transfer definite height
+        // into an automatic width. Explicit main sizes still win.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            body {margin:0}
+            .box {display:flex;box-sizing:border-box;height:36px;border:1px solid;
+                  padding:0;justify-content:center;align-items:center}
+            .square {aspect-ratio:1}
+            .box span {display:block;width:20px;height:20px;flex:none}
+            .flex {display:flex;width:20px}
+            #grid {display:grid;width:120px;grid-template-columns:auto 1fr}
+            #grid>div {display:flex}
+            </style>
+            <button id="button" class="box square"><span></span></button>
+            <div id="div" class="box square"><span></span></div>
+            <button id="fit" class="box"><span></span></button>
+            <button id="clamp" class="box square" style="min-height:40px;max-width:31px"><span></span></button>
+            <button id="explicit" class="box square" style="width:22px"><span></span></button>
+            <div class="flex">
+              <button id="flex" class="box square"><span></span></button>
+            </div>
+            <div class="flex">
+              <div id="flex-div" class="box square"><span></span></div>
+            </div>
+            <div class="flex">
+              <button id="flex-min" class="box square" style="min-width:0"><span></span></button>
+            </div>
+            <div id="grid"><div>
+              <button id="nested" class="box square"><span></span></button>
+            </div><div id="next">Editor</div></div>"#,
+        );
+        dom.set_render_clickables(Default::default(), true);
+        let base = Url::parse("https://example.test/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(400., 500.),
+            &forms,
+            &controls,
+            &ImageSizes::new(),
+        );
+        for (id, expected) in [
+            ("button", (36., 36.)),
+            ("div", (36., 36.)),
+            ("fit", (22., 36.)),
+            ("clamp", (31., 40.)),
+            ("explicit", (22., 36.)),
+            ("flex", (36., 36.)),
+            ("flex-div", (36., 36.)),
+            ("flex-min", (20., 36.)),
+            ("nested", (36., 36.)),
+        ] {
+            let rect = layout.boxes[&dom.get_by_id(id).unwrap()];
+            assert_eq!((rect.width, rect.height), expected, "{id}");
+        }
+        assert_eq!(layout.boxes[&dom.get_by_id("next").unwrap()].left, 36.);
     }
 
     #[test]

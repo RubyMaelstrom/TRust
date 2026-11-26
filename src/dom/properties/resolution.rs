@@ -430,6 +430,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                             id,
                             pseudo,
                             base: r.base.as_ref().or_else(|| self.property_base(id)),
+                            property: None,
                             independent: false,
                         },
                     )
@@ -503,6 +504,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                                         base: base
                                             .map(|b| b.as_ref())
                                             .or_else(|| self.property_base(id)),
+                                        property: None,
                                         independent: false,
                                     },
                                 )

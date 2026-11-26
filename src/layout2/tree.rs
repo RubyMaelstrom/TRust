@@ -678,17 +678,23 @@ impl Builder<'_> {
                 alt: String::new(),
                 control: None,
             })
-        } else if tag == "svg" {
-            match self.dom.svg_image_data(id, Some(self.base)) {
-                Some((source, alt)) => Replaced::Atom(AtomKind::Img {
-                    url: Some(source),
-                    density: 1.0,
-                    dimension_source: id,
-                    alt,
-                    control: None,
-                }),
-                None => Replaced::Skip,
-            }
+        } else if tag == "svg" && super::replaced::is_inline_svg(self.dom, id) {
+            // SVG 2 #ViewportSpace and #UseElement: the outer SVG viewport
+            // exists independently of the graphics it displays. An unresolved
+            // use contributes no graphics, so the SVG keeps its box with no
+            // image source until the reference resolves.
+            let (url, alt) = self
+                .dom
+                .svg_image_data(id, Some(self.base))
+                .map(|(source, alt)| (Some(source), alt))
+                .unwrap_or_default();
+            Replaced::Atom(AtomKind::Img {
+                url,
+                density: 1.0,
+                dimension_source: id,
+                alt,
+                control: None,
+            })
         } else {
             self.replaced(id, tag)
         };

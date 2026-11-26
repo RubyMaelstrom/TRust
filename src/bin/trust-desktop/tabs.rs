@@ -79,7 +79,7 @@ pub(super) struct Tab {
     pub(super) gemini_input: bool,
     pub(super) pending_page_keys: VecDeque<PendingPageKey>,
     pub(super) browser_events_pending: bool,
-    pub(super) queued_form_keys: VecDeque<PendingPageKey>,
+    pub(super) queued_form_input: VecDeque<FormInput>,
     pub(super) keyboard_target: Option<PageHit>,
     pub(super) pressed_hit: Option<PageHit>,
     pub(super) heart_hover: Option<ScrollbarAxis>,
@@ -141,7 +141,7 @@ impl Tab {
             gemini_input: false,
             pending_page_keys: VecDeque::new(),
             browser_events_pending: false,
-            queued_form_keys: VecDeque::new(),
+            queued_form_input: VecDeque::new(),
             keyboard_target: None,
             pressed_hit: None,
             heart_hover: None,
@@ -1041,7 +1041,7 @@ impl DesktopWindow {
             refuse_background_requests(&mut tab.browser);
             if outcome.loading_retired {
                 tab.pending_page_keys.clear();
-                tab.queued_form_keys.clear();
+                tab.queued_form_input.clear();
                 release_presentation(tab);
             }
             strip_changed |= before != strip_entry(tab);

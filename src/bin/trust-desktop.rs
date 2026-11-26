@@ -853,6 +853,27 @@ struct PendingPageKey {
     previewed: bool,
 }
 
+enum FormInput {
+    Key(PendingPageKey),
+    Ime(ImeAction),
+}
+
+impl FormInput {
+    fn key(&self) -> Option<&PendingPageKey> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::Ime(_) => None,
+        }
+    }
+
+    fn key_mut(&mut self) -> Option<&mut PendingPageKey> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::Ime(_) => None,
+        }
+    }
+}
+
 /// UI Events #event-flow-default-cancel permits reversible native feedback.
 /// The DOM still runs keydown → beforeinput → edit → input in its actor. Rebase
 /// only unacknowledged feedback after cancellation or script value/selection
@@ -958,19 +979,24 @@ fn editor_state_ahead_of_paint(state: &str, painted: &str) -> bool {
 }
 
 fn actor_text_key(input: &KeyInput, text: Option<&str>, control: &trust::doc::Field) -> bool {
-    input.state == KeyState::Released
-        || (input.state == KeyState::Pressed
-            && !input.composing
-            && !input.modifiers.control
-            && !input.modifiers.alt
-            && !input.modifiers.meta
-            && matches!(input.key, Key::Character(_))
-            && text.is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
-            && matches!(
-                control.kind,
-                FieldKind::Text | FieldKind::Password | FieldKind::Textarea
-            )
-            && control.selection.is_some())
+    if input.state == KeyState::Released {
+        return true;
+    }
+    let (Key::Character(key), Some(text)) = (&input.key, text) else {
+        return false;
+    };
+    !input.composing
+        && !input.modifiers.control
+        && !input.modifiers.alt
+        && !input.modifiers.meta
+        && !text.is_empty()
+        && !text.chars().any(char::is_control)
+        && matches!(
+            control.kind,
+            FieldKind::Text | FieldKind::Password | FieldKind::Textarea
+        )
+        && (control.selection.is_some()
+            || (control.kind == FieldKind::Textarea && key == text && key.chars().count() == 1))
 }
 
 fn sync_editor_value(editor: &mut TextEditor, value: &str) {
@@ -2935,7 +2961,7 @@ impl DesktopWindow {
             self.cancel_range_drag();
             self.tab.keyboard_target = None;
             self.tab.pending_page_keys.clear();
-            self.tab.queued_form_keys.clear();
+            self.tab.queued_form_input.clear();
         }
         let outcome = self.tab.browser.handle_action(action);
         self.sync_pointer_lock();
@@ -3101,6 +3127,18 @@ impl DesktopWindow {
     /// HTML §4.10.22.2 defines Enter submission for single-line text controls.
     fn apply_page_key_defaults(&mut self) {
         while let Some((prevented, state)) = self.tab.browser.take_page_key_result() {
+            // A keyboard handler can change which controls precede a form
+            // editor. Refresh the layout while the key is still in the queue
+            // so both it and the focused editor follow the same DOM node.
+            if self.tab.pending_page_keys.front().is_some_and(|key| {
+                !key.actor_default
+                    && key.input.state == KeyState::Pressed
+                    && key.form.is_some_and(|(form, field)| {
+                        self.tab.focus == (FocusTarget::Form { form, field })
+                    })
+            }) {
+                self.ensure_page_layout(self.browser_viewport());
+            }
             let Some(pending) = self.tab.pending_page_keys.pop_front() else {
                 continue;
             };
@@ -3126,7 +3164,6 @@ impl DesktopWindow {
                 if !pending.actor_default && pending.input.state == KeyState::Pressed {
                     // A native glyph default accepts the keyboard handlers'
                     // canonical selection before replaying later feedback.
-                    self.ensure_page_layout(self.browser_viewport());
                     self.sync_focused_form();
                 }
                 if let Some(state) = state
@@ -3138,7 +3175,7 @@ impl DesktopWindow {
                         self.tab
                             .pending_page_keys
                             .iter()
-                            .chain(self.tab.queued_form_keys.iter())
+                            .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key))
                             .filter(|_| prevented || pending.input.state == KeyState::Released),
                         (form, field),
                     );
@@ -3187,12 +3224,15 @@ impl DesktopWindow {
                 _ => {
                     if let Some(editor) = &mut self.tab.form_editor {
                         apply_editor_key(editor, &pending.input, pending.text.as_deref());
-                        self.finish_text_edit_as(match pending.input.key {
-                            Key::Backspace => Some("deleteContentBackward"),
-                            Key::Delete => Some("deleteContentForward"),
-                            Key::Enter => Some("insertLineBreak"),
-                            _ => None,
-                        });
+                        self.finish_text_edit_as(
+                            match pending.input.key {
+                                Key::Backspace => Some("deleteContentBackward"),
+                                Key::Delete => Some("deleteContentForward"),
+                                Key::Enter => Some("insertLineBreak"),
+                                _ => None,
+                            },
+                            pending.input.composing,
+                        );
                         self.request_redraw();
                     }
                 }
@@ -3205,12 +3245,12 @@ impl DesktopWindow {
                     self.tab
                         .pending_page_keys
                         .iter()
-                        .chain(self.tab.queued_form_keys.iter()),
+                        .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key)),
                     (form, field),
                 );
             }
         }
-        self.dispatch_next_form_key();
+        self.dispatch_next_form_input();
     }
 
     /// Activate a form's HTML default button for an un-canceled Enter on a
@@ -3267,7 +3307,7 @@ impl DesktopWindow {
         if outcome.loading_retired {
             let had_pending_key = !self.tab.pending_page_keys.is_empty();
             self.tab.pending_page_keys.clear();
-            self.tab.queued_form_keys.clear();
+            self.tab.queued_form_input.clear();
             if had_pending_key {
                 self.set_focus(FocusTarget::Page);
             }
@@ -3777,12 +3817,12 @@ impl DesktopWindow {
             } else {
                 self.tab.focus
             };
-            for pending in self
-                .tab
-                .pending_page_keys
-                .iter_mut()
-                .chain(self.tab.queued_form_keys.iter_mut())
-            {
+            for pending in self.tab.pending_page_keys.iter_mut().chain(
+                self.tab
+                    .queued_form_input
+                    .iter_mut()
+                    .filter_map(FormInput::key_mut),
+            ) {
                 if let Some(indices) = pending.form {
                     // Keep the FIFO acknowledgement slot if its target was
                     // removed, but prevent its default from reaching a new field.
@@ -4543,7 +4583,7 @@ impl DesktopWindow {
                     .tab
                     .pending_page_keys
                     .iter()
-                    .chain(self.tab.queued_form_keys.iter())
+                    .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key))
                     .any(|key| key.previewed && key.form == Some((form, field)));
                 let actor_ahead_of_paint = canonical_editor_state(&self.tab.browser, control)
                     .zip(presentation.pending_text.as_ref())
@@ -4960,17 +5000,17 @@ impl DesktopWindow {
                 .tab
                 .pending_page_keys
                 .iter()
-                .chain(self.tab.queued_form_keys.iter())
+                .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key))
                 .any(|key| key.previewed && key.form == Some((form, field)))
         {
             // The queued key tasks already own these edits. Blurring must not
             // submit native feedback as an additional whole-value edit.
             return;
         }
-        self.finish_text_edit_as(None);
+        self.finish_text_edit_as(None, self.composing);
     }
 
-    fn finish_text_edit_as(&mut self, input_type: Option<&str>) {
+    fn finish_text_edit_as(&mut self, input_type: Option<&str>, composing: bool) {
         if self.tab.focus == FocusTarget::Page && self.tab.terminal.is_some() {
             self.tab.session_history.detach();
         }
@@ -5049,7 +5089,7 @@ impl DesktopWindow {
             input_type: input_type.unwrap_or(inferred).to_owned(),
             data,
             selection,
-            composing: self.composing,
+            composing,
         };
         control.set_editing_value(value.clone());
         if !editable {
@@ -5075,7 +5115,7 @@ impl DesktopWindow {
             .tab
             .pending_page_keys
             .iter()
-            .chain(self.tab.queued_form_keys.iter())
+            .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key))
             .any(|key| key.previewed && key.form == Some((form, field)))
         {
             return;
@@ -5163,7 +5203,7 @@ impl DesktopWindow {
                 let _ = clipboard.set_text(text);
                 if cut && let Some(editor) = self.active_editor_mut() {
                     editor.delete_selection();
-                    self.finish_text_edit_as(Some("deleteByCut"));
+                    self.finish_text_edit_as(Some("deleteByCut"), self.composing);
                     self.request_redraw();
                 }
             }
@@ -5195,7 +5235,7 @@ impl DesktopWindow {
         }
         if let Some(editor) = self.active_editor_mut() {
             editor.replace_selection(&text);
-            self.finish_text_edit_as(Some("insertFromPaste"));
+            self.finish_text_edit_as(Some("insertFromPaste"), self.composing);
             self.request_redraw();
         }
     }
@@ -5350,11 +5390,10 @@ impl DesktopWindow {
         true
     }
 
-    /// UI Events #events-keyboard-event-order: send every key to the focused
-    /// control, then apply its uncanceled editing default before sending the
-    /// following key (including keyup). The actor and native editor exchange
-    /// acknowledgements asynchronously; sending releases eagerly would let a
-    /// keyup handler observe the value from before its keydown's default.
+    /// UI Events #events-keyboard-event-order: run each key's default before
+    /// dispatching later keyboard events. Actor-owned edits and key releases
+    /// can be queued together. A default that needs the native editor waits
+    /// for its acknowledgement before dispatching later events.
     fn dispatch_live_form_key(&mut self, input: &KeyInput, text: Option<String>) -> bool {
         if !self.tab.browser.page_is_live() {
             return false;
@@ -5375,7 +5414,7 @@ impl DesktopWindow {
         if control.live_node.is_none() {
             return false;
         }
-        if self.tab.queued_form_keys.len() + self.tab.pending_page_keys.len() >= 4096 {
+        if !self.can_queue_form_input() {
             self.stop_current_page();
             return true;
         }
@@ -5408,7 +5447,7 @@ impl DesktopWindow {
                     .tab
                     .pending_page_keys
                     .iter()
-                    .chain(self.tab.queued_form_keys.iter())
+                    .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key))
                     .any(|key| {
                         key.form == Some((form, field))
                             && key.input.state == KeyState::Pressed
@@ -5454,7 +5493,12 @@ impl DesktopWindow {
                     });
         let previewed = (native_text_feedback_key(input, text.as_deref(), &control)
             || plain_contenteditable)
-            && self.tab.form_editor.is_some();
+            && self.tab.form_editor.is_some()
+            && !self
+                .tab
+                .queued_form_input
+                .iter()
+                .any(|action| matches!(action, FormInput::Ime(_)));
         if previewed {
             apply_editor_key(
                 self.tab.form_editor.as_mut().unwrap(),
@@ -5463,18 +5507,24 @@ impl DesktopWindow {
             );
             self.request_redraw();
         }
-        self.tab.queued_form_keys.push_back(PendingPageKey {
-            form: Some((form, field)),
-            input: input.clone(),
-            text,
-            actor_default,
-            previewed,
-        });
-        self.dispatch_next_form_key();
+        self.tab
+            .queued_form_input
+            .push_back(FormInput::Key(PendingPageKey {
+                form: Some((form, field)),
+                input: input.clone(),
+                text,
+                actor_default,
+                previewed,
+            }));
+        self.dispatch_next_form_input();
         true
     }
 
-    fn dispatch_next_form_key(&mut self) {
+    fn can_queue_form_input(&self) -> bool {
+        self.tab.queued_form_input.len() + self.tab.pending_page_keys.len() < 4096
+    }
+
+    fn dispatch_next_form_input(&mut self) {
         if self
             .tab
             .pending_page_keys
@@ -5484,46 +5534,68 @@ impl DesktopWindow {
             return;
         }
         // UI Events #events-keyboard-event-order requires the previous edit
-        // and its input checkpoint before the next key, not a separate paint.
-        // Actor-owned insertions/releases may share the FIFO lane. A key that
-        // needs native glyph navigation/IME remains a barrier; its KeyDefault
-        // follows presentation so it accepts script value/selection first.
-        while let Some(mut pending) = self.tab.queued_form_keys.pop_front() {
-            let Some((form, field)) = pending.form else {
-                continue;
+        // and its input checkpoint before the next key. Actor-owned
+        // insertions and releases share the FIFO lane. A native default waits
+        // for earlier acknowledgements because its editor may have changed
+        // in a previous key handler. IME edits wait for the same canonical
+        // text and selection. Later keys wait for that native default.
+        while let Some(action) = self.tab.queued_form_input.pop_front() {
+            let mut pending = match action {
+                FormInput::Key(pending) => pending,
+                FormInput::Ime(ime) => {
+                    if !self.tab.pending_page_keys.is_empty() {
+                        self.tab.queued_form_input.push_front(FormInput::Ime(ime));
+                        break;
+                    }
+                    if matches!(self.tab.focus, FocusTarget::Form { .. }) {
+                        self.apply_ime_action(ime);
+                    }
+                    continue;
+                }
             };
-            if self.tab.focus != (FocusTarget::Form { form, field }) {
-                continue;
+            if !pending.actor_default {
+                if !self.tab.pending_page_keys.is_empty() {
+                    self.tab
+                        .queued_form_input
+                        .push_front(FormInput::Key(pending));
+                    break;
+                }
+                let target = match self.tab.focus {
+                    FocusTarget::Form { form, field } => Some((form, field)),
+                    _ => None,
+                };
+                if pending.form != target {
+                    pending.form = target;
+                    pending.previewed = false;
+                }
             }
-            let Some(control) = self
-                .tab
-                .page_layout
-                .as_ref()
-                .and_then(|page| page.document.forms.get(form))
-                .and_then(|form| form.fields.get(field))
-            else {
-                continue;
-            };
-            let Some(node) = control.live_node else {
-                continue;
-            };
-            pending.actor_default =
-                actor_text_key(&pending.input, pending.text.as_deref(), control);
+            let node = pending.form.and_then(|(form, field)| {
+                self.tab
+                    .page_layout
+                    .as_ref()?
+                    .document
+                    .forms
+                    .get(form)?
+                    .fields
+                    .get(field)?
+                    .live_node
+            });
             let input = pending.input.clone();
-            let actor_default = pending.actor_default;
-            let text = if input.state == KeyState::Pressed {
-                pending.text.clone()
-            } else {
-                None
-            };
-            self.tab.pending_page_keys.push_back(pending);
-            if actor_default {
-                // Keyboard handlers, UTF-16 insertion and input checkpoints
-                // share the actor's FIFO lane. Native glyph navigation/IME
-                // still require the presentation acknowledgement below.
+            if pending.actor_default {
+                // The originating field identifies the preview. Keydown and
+                // keyup resolve live focus in the actor, including when an
+                // earlier key moved focus or removed the originating editor.
+                let text = (input.state == KeyState::Pressed)
+                    .then(|| pending.text.clone())
+                    .flatten();
+                self.tab.pending_page_keys.push_back(pending);
                 self.dispatch(UserAction::PageEditKey { node, input, text });
             } else {
-                self.dispatch(UserAction::PageKey { node, input });
+                self.tab.pending_page_keys.push_back(pending);
+                self.dispatch(match node {
+                    Some(node) => UserAction::PageKey { node, input },
+                    None => UserAction::Key(input),
+                });
                 break;
             }
         }
@@ -6188,9 +6260,31 @@ impl DesktopWindow {
                 ImeAction::Disabled
             }
         };
+        if self.tab.browser.page_is_live()
+            && matches!(self.tab.focus, FocusTarget::Form { .. })
+            && self.tab.form_editor.is_some()
+        {
+            if !self.can_queue_form_input() {
+                self.stop_current_page();
+                return;
+            }
+            // Input Events 2 #input-event-order-during-composition. Process
+            // the IME update after earlier edits have reconciled their native
+            // preview. A whole-value edit from that preview could discard the
+            // IME commit or overwrite script changes to the earlier keystrokes.
+            self.tab.queued_form_input.push_back(FormInput::Ime(action));
+            self.dispatch_next_form_input();
+        } else {
+            self.apply_ime_action(action);
+        }
+    }
+
+    fn apply_ime_action(&mut self, action: ImeAction) {
         if let Some(editor) = self.active_editor_mut() {
-            editor.handle_ime(&action);
-            self.finish_text_edit();
+            if editor.handle_ime(&action) {
+                let composing = editor.is_composing();
+                self.finish_text_edit_as(None, composing);
+            }
         } else if let ImeAction::Commit(text) = &action
             && self.tab.focus == FocusTarget::Page
             && let Some(terminal) = &mut self.tab.terminal
@@ -11780,7 +11874,7 @@ mod tests {
         };
         let acknowledged = |app: &DesktopWindow| {
             app.tab.pending_page_keys.is_empty()
-                && app.tab.queued_form_keys.is_empty()
+                && app.tab.queued_form_input.is_empty()
                 && !app.tab.browser.form_value_pending(node)
         };
         let check_editor = |app: &DesktopWindow, value, selection| {
@@ -11875,7 +11969,7 @@ mod tests {
         let editor = app.tab.form_editor.as_mut().unwrap();
         editor.select_all();
         editor.replace_selection(long);
-        app.finish_text_edit_as(Some("insertFromPaste"));
+        app.finish_text_edit_as(Some("insertFromPaste"), false);
         fn rendered(app: &DesktopWindow) -> Option<&trust::http::RenderedPage> {
             app.tab
                 .browser
@@ -11943,7 +12037,7 @@ mod tests {
         .await;
         app.tab.form_editor.as_mut().unwrap().select_all();
         app.tab.form_editor.as_mut().unwrap().replace_selection("");
-        app.finish_text_edit_as(Some("deleteContentBackward"));
+        app.finish_text_edit_as(Some("deleteContentBackward"), false);
         wait_for_app(&mut app, "clearing the scrolled textarea", |app| {
             acknowledged(app)
                 && scroll_top(app) == Some(0.0)
@@ -11965,6 +12059,108 @@ mod tests {
                 if *owner == node && shaped.text.contains("Describe your image"))
                 })
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn mixed_editor_keys_wait_for_live_focus_and_native_default() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        static PAGES: [(&str, &str); 1] = [(
+            "/editor",
+            r#"<div id=editor contenteditable><p>left</p></div><textarea id=next>right</textarea>
+            <script>
+            const editor = document.getElementById('editor'), next = document.getElementById('next');
+            editor.focus();
+            getSelection().collapse(editor.firstChild.firstChild,4);
+            editor.oninput=()=>queueMicrotask(()=>{
+                next.focus();
+                next.setSelectionRange(0,2,'forward');
+            });
+            next.onkeydown=e=>{if(e.key==='Backspace') editor.remove()};
+            const trace=[];
+            document.addEventListener('keydown', e=>trace.push(e.target.id+':'+e.key));
+            document.addEventListener('input', e=>trace.push(e.target.id+':'+e.inputType));
+            document.addEventListener('keyup', e=>{
+                trace.push(e.target.id+':up');
+                if(e.key==='z'||e.key==='n') document.title=trace.join(' ')+' '+editor.textContent+' '+next.value;
+            });
+            </script>"#,
+        )];
+        let (base, _requests) = serve_pages(&PAGES).await;
+        let mut app = static_page_app(&event_loop, "<p>Before</p>");
+        app.tab.page_layout = None;
+        app.scene = None;
+        app.navigate(format!("{base}/editor"));
+        wait_for_app(&mut app, "the live contenteditable", |app| {
+            matches!(app.tab.focus, FocusTarget::Form { .. })
+                && app
+                    .tab
+                    .form_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.text() == "left")
+        })
+        .await;
+        let send_key = |app: &mut DesktopWindow, key: Key, text: Option<&str>| {
+            for state in [KeyState::Pressed, KeyState::Released] {
+                assert!(
+                    app.dispatch_live_form_key(
+                        &KeyInput {
+                            key: key.clone(),
+                            code: String::new(),
+                            location: 0,
+                            state,
+                            modifiers: Default::default(),
+                            repeat: false,
+                            composing: false,
+                        },
+                        text.filter(|_| state == KeyState::Pressed)
+                            .map(str::to_owned),
+                    )
+                );
+            }
+        };
+        for (key, text) in [
+            (Key::Character("a".into()), Some("a")),
+            (Key::Backspace, None),
+            (Key::Character("z".into()), Some("z")),
+        ] {
+            send_key(&mut app, key, text);
+        }
+        assert_eq!(app.tab.pending_page_keys.len(), 2);
+        assert_eq!(app.tab.queued_form_input.len(), 4);
+        wait_for_app(&mut app, "the complete mixed key burst", |app| {
+            app.tab.pending_page_keys.is_empty()
+                && app.tab.queued_form_input.is_empty()
+                && app.tab.browser.page_title().is_some()
+        })
+        .await;
+        assert_eq!(
+            app.tab.browser.page_title(),
+            Some(concat!(
+                "editor:a editor:insertText next:up ",
+                "next:Backspace next:deleteContentBackward next:up ",
+                "next:z next:insertText next:up lefta zght"
+            ))
+        );
+        send_key(&mut app, Key::Character("v".into()), Some("v"));
+        assert!(app.tab.pending_page_keys.iter().any(|key| key.previewed));
+        app.handle_ime(Ime::Enabled);
+        app.handle_ime(Ime::Preedit("ni".into(), Some((2, 2))));
+        app.handle_ime(Ime::Commit("你".into()));
+        send_key(&mut app, Key::Character("n".into()), Some("n"));
+        wait_for_app(&mut app, "the text and IME burst", |app| {
+            app.tab
+                .browser
+                .page_title()
+                .is_some_and(|title| title.contains("next:n "))
+        })
+        .await;
+        let title = app.tab.browser.page_title().unwrap();
+        assert!(title.ends_with(" lefta zv你nght"), "{title}");
     }
 
     #[cfg(target_os = "linux")]
@@ -12074,8 +12270,8 @@ mod tests {
             assert!(app.dispatch_live_form_key(&input, Some(text.into())));
         }
         assert_eq!(app.tab.form_editor.as_ref().unwrap().text(), "oldabx");
-        assert_eq!(app.tab.pending_page_keys.len(), 1);
-        assert_eq!(app.tab.queued_form_keys.len(), 2);
+        assert_eq!(app.tab.pending_page_keys.len(), 3);
+        assert!(app.tab.queued_form_input.is_empty());
         // The existing CSS surface is kept while both text and caret use the
         // same immediate native preview, before any actor acknowledgement.
         let mut scene = desktop_chrome(
@@ -12110,7 +12306,7 @@ mod tests {
 
         wait_for_app(&mut app, "the cancelled and retargeted keys", |app| {
             app.tab.pending_page_keys.is_empty()
-                && app.tab.queued_form_keys.is_empty()
+                && app.tab.queued_form_input.is_empty()
                 && app
                     .tab
                     .browser
@@ -12186,7 +12382,7 @@ mod tests {
         assert!(app.dispatch_live_form_key(&input("s"), Some("s".into())));
         wait_for_app(&mut app, "the script-selected editor text", |app| {
             app.tab.pending_page_keys.is_empty()
-                && app.tab.queued_form_keys.is_empty()
+                && app.tab.queued_form_input.is_empty()
                 && app
                     .tab
                     .browser
@@ -12226,7 +12422,7 @@ mod tests {
         assert_eq!(app.tab.form_editor.as_ref().unwrap().text(), "bolda");
         wait_for_app(&mut app, "the selected text replacement", |app| {
             app.tab.pending_page_keys.is_empty()
-                && app.tab.queued_form_keys.is_empty()
+                && app.tab.queued_form_input.is_empty()
                 && app
                     .tab
                     .browser
@@ -12250,7 +12446,7 @@ mod tests {
         assert!(!app.tab.pending_page_keys.back().unwrap().previewed);
         wait_for_app(&mut app, "the key behind a stale selected scene", |app| {
             app.tab.pending_page_keys.is_empty()
-                && app.tab.queued_form_keys.is_empty()
+                && app.tab.queued_form_input.is_empty()
                 && app
                     .tab
                     .browser
@@ -12291,7 +12487,7 @@ mod tests {
         assert_eq!(app.tab.form_editor.as_ref().unwrap().text(), "Styled");
         assert!(!app.tab.pending_page_keys.back().unwrap().previewed);
         wait_for_app(&mut app, "the rich editor's key", |app| {
-            app.tab.pending_page_keys.is_empty() && app.tab.queued_form_keys.is_empty()
+            app.tab.pending_page_keys.is_empty() && app.tab.queued_form_input.is_empty()
         })
         .await;
 

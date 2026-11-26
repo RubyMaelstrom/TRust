@@ -2580,7 +2580,24 @@ pub fn scene_damage_with_image_changes(
             .chain(&new_commands[new_changed.clone()])
             .any(|command| command_changes_paint_state(command))
     };
-    if state_changed {
+    let gap = if !aligned && state_changed {
+        balanced_command_gap(&old_commands, &new_commands, prefix)
+    } else {
+        None
+    };
+    if let Some(gap) = gap {
+        // A repeated close command may have made the common suffix appear to
+        // start inside the inserted scope. Compare through its actual end.
+        let short_end = (old_commands.len().min(new_commands.len()) - suffix).max(gap.start);
+        if gap.in_new {
+            old_changed.end = short_end;
+            new_changed.end = short_end + gap.length;
+        } else {
+            old_changed.end = short_end + gap.length;
+            new_changed.end = short_end;
+        }
+        aligned = true;
+    } else if state_changed {
         let Some((a, b)) = balanced_damage_ranges(&old_commands, &new_commands, prefix, suffix)
         else {
             return SceneDamage::Full;
@@ -2605,7 +2622,11 @@ pub fn scene_damage_with_image_changes(
         old,
         &old_commands,
         old_changed,
-        aligned.then_some(new_commands.as_slice()),
+        aligned.then_some(CommandPeers {
+            commands: &new_commands,
+            gap,
+            is_new: false,
+        }),
         changed_images,
     ) else {
         return SceneDamage::Full;
@@ -2614,7 +2635,11 @@ pub fn scene_damage_with_image_changes(
         new,
         &new_commands,
         new_changed,
-        aligned.then_some(old_commands.as_slice()),
+        aligned.then_some(CommandPeers {
+            commands: &old_commands,
+            gap,
+            is_new: true,
+        }),
         changed_images,
     ) else {
         return SceneDamage::Full;
@@ -2670,6 +2695,109 @@ fn raster_commands(commands: &[DisplayCommand]) -> Vec<&DisplayCommand> {
 
 fn transparent_source_over(layer: &CompositingLayer) -> bool {
     layer.opacity <= 0.0 && layer.compose == CompositeOperator::SourceOver
+}
+
+#[derive(Clone, Copy)]
+struct CommandGap {
+    start: usize,
+    length: usize,
+    in_new: bool,
+}
+
+struct CommandPeers<'a> {
+    commands: &'a [&'a DisplayCommand],
+    gap: Option<CommandGap>,
+    is_new: bool,
+}
+
+impl CommandPeers<'_> {
+    fn at(&self, index: usize) -> Option<&DisplayCommand> {
+        let other = match self.gap {
+            Some(gap) if index >= gap.start && gap.in_new == self.is_new => {
+                (index >= gap.start + gap.length).then(|| index - gap.length)?
+            }
+            Some(gap) if index >= gap.start => index + gap.length,
+            _ => index,
+        };
+        self.commands.get(other).copied()
+    }
+}
+
+/// CSS2 Appendix E, CSS Masking 1 #clipping-paths, and Compositing 1
+/// #groups. Pair the scopes in paint order. One inserted or removed block
+/// may affect its own leaves, but can leave the clips, transforms and groups
+/// active before and after it unchanged. Common-value closing commands
+/// alone cannot establish that their opening scopes correspond.
+///
+/// Bound the attempt to small edits. Complex or unproved topology changes
+/// still close the change over all crossed scopes.
+fn balanced_command_gap(
+    old: &[&DisplayCommand],
+    new: &[&DisplayCommand],
+    prefix: usize,
+) -> Option<CommandGap> {
+    const MAX_GAP: usize = 16;
+    let in_new = new.len() > old.len();
+    let (short, long) = if in_new { (old, new) } else { (new, old) };
+    let length = long.len() - short.len();
+    if !(1..=MAX_GAP).contains(&length) {
+        return None;
+    }
+    let compatible = |a: &DisplayCommand, b: &DisplayCommand| {
+        (!command_changes_paint_state(a) && !command_changes_paint_state(b))
+            || a == b
+            || bounded_scope_change(a, b)
+    };
+    let mismatch = short
+        .iter()
+        .zip(long)
+        .enumerate()
+        .skip(prefix)
+        .find_map(|(index, (&a, &b))| (!compatible(a, b)).then_some(index))
+        .unwrap_or(short.len());
+    for start in (mismatch.saturating_sub(length - 1).max(prefix)..=mismatch).rev() {
+        let end = start + length;
+        if locally_balanced_commands(&long[start..end])
+            && short[start..]
+                .iter()
+                .zip(&long[end..])
+                .all(|(&a, &b)| compatible(a, b))
+        {
+            return Some(CommandGap {
+                start,
+                length,
+                in_new,
+            });
+        }
+    }
+    None
+}
+
+fn locally_balanced_commands(commands: &[&DisplayCommand]) -> bool {
+    let mut depths = [0usize; 3];
+    for &command in commands {
+        let (kind, opens) = match command {
+            DisplayCommand::PushClip(_) => (0, true),
+            DisplayCommand::PopClip => (0, false),
+            DisplayCommand::PushTransform(_) => (1, true),
+            DisplayCommand::PopTransform => (1, false),
+            DisplayCommand::PushLayer(_) => (2, true),
+            DisplayCommand::PopLayer => (2, false),
+            _ if command_changes_paint_state(command) => return false,
+            _ => continue,
+        };
+        if opens {
+            if !bounded_scope_change(command, command) {
+                return false;
+            }
+            depths[kind] += 1;
+        } else if let Some(next) = depths[kind].checked_sub(1) {
+            depths[kind] = next;
+        } else {
+            return false;
+        }
+    }
+    depths == [0; 3]
 }
 
 /// CSS 2 Appendix E / CSS Masking 1 #clipping-paths: inserting or removing
@@ -2886,7 +3014,7 @@ fn changed_command_bounds(
     scene: &Scene,
     commands: &[&DisplayCommand],
     changed: std::ops::Range<usize>,
-    aligned_other: Option<&[&DisplayCommand]>,
+    aligned_other: Option<CommandPeers<'_>>,
     changed_images: &HashSet<ImageHandle>,
 ) -> Option<Option<CssRect>> {
     let mut transforms = vec![Affine2d::IDENTITY];
@@ -2904,11 +3032,14 @@ fn changed_command_bounds(
     // Filter Effects 1 #FilterProperty: a filter (blur, drop-shadow, an SVG
     // graph) spreads a change beyond its command's bounds.
     let mut filtered_layers = vec![false];
+    let gap_aligned = aligned_other
+        .as_ref()
+        .is_some_and(|peers| peers.gap.is_some());
     for (index, &command) in commands.iter().enumerate() {
         let transform = *transforms.last()?;
         let clip = *clips.last()?;
         let differs = (changed.contains(&index)
-            && aligned_other.is_none_or(|other| other[index] != command))
+            && aligned_other.as_ref().and_then(|peers| peers.at(index)) != Some(command))
             || matches!(command, DisplayCommand::Image { handle, .. } if changed_images.contains(handle));
         let affected = differs
             || *changed_transforms.last()?
@@ -2953,7 +3084,11 @@ fn changed_command_bounds(
                 changed_clips.pop();
             }
             DisplayCommand::PushLayer(layer) => {
-                filtered_layers.push(!layer.filters.is_empty() || *filtered_layers.last()?);
+                // An inserted leaf in a destructive compositing group can
+                // change the result beyond the leaf's own bounds.
+                let destructive_gap = gap_aligned && layer.compose != CompositeOperator::SourceOver;
+                filtered_layers
+                    .push(!layer.filters.is_empty() || destructive_gap || *filtered_layers.last()?);
                 changed_layers.push(affected);
                 let parent = *layer_clips.last()?;
                 layer_clips.push(layer.clip.map_or(parent, |rect| {
@@ -6577,6 +6712,102 @@ mod tests {
             };
             assert!(rect.width < 110. && rect.height < 30., "{rect:?}");
             previous = current;
+        }
+    }
+
+    #[test]
+    fn balanced_paint_gap_does_not_claim_an_unrelated_outer_clip() {
+        // CSS Masking 1 #clipping-paths and Compositing 1 #groups: both
+        // scenes retain the earlier page clip and opacity group. The new
+        // clip after the page is just for the extra caret fill. The two
+        // PopClip values are identical, even though they close different
+        // openings. Compute bounds using the opening/closing order.
+        let viewport =
+            ViewportMetrics::from_physical(PhysicalSize::new(200, 120), ScaleFactor::default());
+        let page = CssRect::new(0., 0., 200., 120.);
+        let fill = |x, y, width, height, color| DisplayCommand::FillRect {
+            rect: CssRect::new(x, y, width, height),
+            color,
+        };
+        let mut old = desktop_shell(viewport, &snapshot());
+        old.primitives = vec![
+            DisplayCommand::PushLayer(CompositingLayer::new(
+                0.625,
+                BlendMode::Normal,
+                Default::default(),
+            )),
+            DisplayCommand::PushClip(PaintShape::Rect(page)),
+            fill(0., 0., 200., 120., PaintColor::Window),
+            DisplayCommand::PushTransform(Affine2d::translate(10., 5.)),
+            fill(70., 85., 28., 13., PaintColor::Foreground),
+            DisplayCommand::PopTransform,
+            DisplayCommand::PopClip,
+            fill(7., 5., 12., 4., PaintColor::Foreground),
+            DisplayCommand::PopLayer,
+        ];
+        let mut new = old.clone();
+        new.primitives[4] = fill(70., 85., 39., 13., PaintColor::Accent);
+        new.primitives.splice(
+            7..7,
+            [
+                DisplayCommand::PushClip(PaintShape::Rect(CssRect::new(77., 88., 64., 20.))),
+                fill(119., 91., 1.5, 16., PaintColor::Foreground),
+                DisplayCommand::PopClip,
+            ],
+        );
+        let expected = CssRect::new(78., 88., 44.5, 21.);
+        for (before, after) in [(&old, &new), (&new, &old)] {
+            assert_eq!(scene_damage(before, after), SceneDamage::Partial(expected));
+            let crop = raster_damage(after, expected).unwrap();
+            let mut renderer = vello_cpu::VelloCpuRenderer::new();
+            let mut composed = renderer.render_rgba(before).unwrap();
+            let patch = renderer.render_rgba(&crop.scene).unwrap();
+            for y in 0..patch.size.height as usize {
+                let from = y * patch.size.width as usize * 4;
+                let to =
+                    ((y + crop.y as usize) * composed.size.width as usize + crop.x as usize) * 4;
+                let len = patch.size.width as usize * 4;
+                composed.pixels[to..to + len].copy_from_slice(&patch.pixels[from..from + len]);
+            }
+            assert_eq!(composed.pixels, renderer.render_rgba(after).unwrap().pixels);
+        }
+
+        let mut opacity_changed = new.clone();
+        let DisplayCommand::PushLayer(layer) = &mut opacity_changed.primitives[0] else {
+            unreachable!();
+        };
+        layer.opacity = 0.375;
+        assert_eq!(
+            scene_damage(&old, &opacity_changed),
+            SceneDamage::Partial(page)
+        );
+
+        let mut unbalanced = new.clone();
+        unbalanced.primitives.remove(9);
+        assert_eq!(scene_damage(&old, &unbalanced), SceneDamage::Full);
+
+        let mut mask = CompositingLayer::new(1., BlendMode::Normal, Default::default());
+        mask.compose = CompositeOperator::DestinationIn;
+        let mut masked_old = old.clone();
+        let mut masked_new = new.clone();
+        masked_old.primitives[0] = DisplayCommand::PushLayer(mask.clone());
+        masked_new.primitives[0] = DisplayCommand::PushLayer(mask.clone());
+        assert_eq!(scene_damage(&masked_old, &masked_new), SceneDamage::Full);
+
+        let mut filter =
+            CompositingLayer::new(1., BlendMode::Normal, Arc::from([CssFilter::Blur(3.)]));
+        let mut backdrop = filter.clone();
+        backdrop.filters = Default::default();
+        backdrop.backdrop = Some(Arc::new(BackdropFilter {
+            filters: filter.filters.clone(),
+            shape: PaintShape::Rect(page),
+        }));
+        filter.clip = Some(page);
+        for layer in [mask, filter, backdrop] {
+            let mut unsafe_gap = new.clone();
+            unsafe_gap.primitives[7] = DisplayCommand::PushLayer(layer);
+            unsafe_gap.primitives[9] = DisplayCommand::PopLayer;
+            assert_eq!(scene_damage(&old, &unsafe_gap), SceneDamage::Full);
         }
     }
 

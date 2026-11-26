@@ -11,16 +11,28 @@ use super::overflow::{Overflow, textarea_overflow, viewport_overflow_source_for}
 use super::style::Pos;
 use super::{Dom, NO_NODE, NodeId};
 use crate::core::CssPoint;
-use crate::render::Affine2d;
+use crate::render::{Affine2d, CssRect};
 use rustc_hash::FxHashMap;
 
 type Chain = Option<usize>;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Space {
     chain: Chain,
     sticky: Chain,
     viewport_fixed: bool,
+    containing_block: NodeId,
+}
+
+impl Default for Space {
+    fn default() -> Self {
+        Self {
+            chain: None,
+            sticky: None,
+            viewport_fixed: false,
+            containing_block: NO_NODE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,7 +59,27 @@ pub(super) struct ScrollLink {
     /// CSSOM View changes coordinate systems at a nested Document, whereas
     /// paint keeps the embedding scrollport and all its ancestors.
     viewport: bool,
-    basis: [f32; 4],
+    pub size: [f32; 2],
+    clip_origin: CssPoint,
+    clip_axes: [bool; 2],
+    transform: Affine2d,
+}
+
+#[derive(Clone, Copy)]
+struct Scrollport {
+    bounds: CssRect,
+    overflow: [Overflow; 2],
+    viewport: bool,
+}
+
+impl Scrollport {
+    fn empty(viewport: bool) -> Self {
+        Self {
+            bounds: CssRect::default(),
+            overflow: [Overflow::Visible; 2],
+            viewport,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -129,21 +161,17 @@ impl ScrollTree {
         tree
     }
 
-    fn link(
-        &mut self,
-        space: Space,
-        node: NodeId,
-        axes: [bool; 2],
-        viewport: bool,
-        transform: Affine2d,
-    ) -> Space {
+    fn link(&mut self, space: Space, node: NodeId, port: Scrollport, transform: Affine2d) -> Space {
         let id = self.links.len();
         self.links.push(ScrollLink {
             parent: space.chain,
             node,
-            axes,
-            viewport,
-            basis: transform.0[..4].try_into().unwrap(),
+            axes: port.overflow.map(Overflow::scrollable),
+            viewport: port.viewport,
+            size: [port.bounds.width, port.bounds.height],
+            clip_origin: CssPoint::new(port.bounds.x, port.bounds.y),
+            clip_axes: port.overflow.map(|value| value != Overflow::Visible),
+            transform,
         });
         Space {
             chain: Some(id),
@@ -195,15 +223,29 @@ impl ScrollTree {
                     && Some(fragment.node) != context.viewport_source
                     && overflow != [Overflow::Visible; 2]))
         {
+            let bounds = if viewport {
+                fragment.content_box()
+            } else {
+                let [top, right, bottom, left] = fragment.border;
+                CssRect::new(
+                    fragment.x + left,
+                    fragment.y + top,
+                    (fragment.w - left - right).max(0.),
+                    (fragment.h - top - bottom).max(0.),
+                )
+            };
             content = self.link(
                 border,
                 fragment.node,
-                if viewport {
-                    [true; 2]
-                } else {
-                    overflow.map(Overflow::scrollable)
+                Scrollport {
+                    bounds,
+                    overflow: if viewport {
+                        [Overflow::Auto; 2]
+                    } else {
+                        overflow
+                    },
+                    viewport,
                 },
-                viewport,
                 transform,
             );
         }
@@ -224,8 +266,15 @@ impl ScrollTree {
                     && dom.tag_name(id) == Some("textarea")
                     && !self.nodes.contains_key(&id)
                 {
-                    let axes = textarea_overflow(dom, id).map(Overflow::scrollable);
-                    let content = self.link(border, id, axes, false, transform);
+                    let content = self.link(
+                        border,
+                        id,
+                        Scrollport {
+                            overflow: textarea_overflow(dom, id),
+                            ..Scrollport::empty(false)
+                        },
+                        transform,
+                    );
                     self.nodes.insert(id, NodeSpaces { border, content });
                     node = dom.parent_flat(id);
                 }
@@ -244,15 +293,23 @@ impl ScrollTree {
                 }
             }
         }
+        let containing = Space {
+            containing_block: if is_box && fragment.node != NO_NODE {
+                fragment.node
+            } else {
+                content.containing_block
+            },
+            ..content
+        };
         let mut child = Context {
-            normal: content,
+            normal: containing,
             absolute: if fragment.paint.cb_abs {
-                content
+                containing
             } else {
                 context.absolute
             },
             fixed: if fragment.paint.cb_fixed {
-                content
+                containing
             } else {
                 context.fixed
             },
@@ -262,13 +319,15 @@ impl ScrollTree {
         if viewport {
             // A child viewport's fixed boxes keep its clip, but not the
             // scrolling translation of its document canvas.
-            let fixed_clip = self.link(border, fragment.node, [false; 2], true, transform);
+            let fixed_clip = self.link(border, fragment.node, Scrollport::empty(true), transform);
             child.fixed = Space {
                 viewport_fixed: true,
+                containing_block: NO_NODE,
                 ..fixed_clip
             };
             child.normal.viewport_fixed = false;
             child.normal.sticky = None;
+            child.normal.containing_block = NO_NODE;
             child.fixed.sticky = None;
             child.absolute = child.normal;
             child.transform = Affine2d::IDENTITY;
@@ -306,10 +365,113 @@ impl ScrollTree {
     }
 
     pub fn axes(&self, node: NodeId) -> [bool; 2] {
+        self.scrollport(node).map_or([false; 2], |link| link.axes)
+    }
+
+    pub fn scrollport(&self, node: NodeId) -> Option<&ScrollLink> {
         self.chain(node, true)
             .next()
             .filter(|link| link.node == node)
-            .map_or([false; 2], |link| link.axes)
+    }
+
+    /// Intersection Observer §3.2.8 uses the containing block chain to
+    /// validate an explicit element root, including positioned descendants.
+    pub(super) fn is_contained_by(&self, mut target: NodeId, root: NodeId) -> bool {
+        for _ in 0..self.nodes.len() {
+            let Some(space) = self.nodes.get(&target) else {
+                return false;
+            };
+            let container = space.border.containing_block;
+            if container == root && container != target {
+                return true;
+            }
+            if container == target || container == NO_NODE {
+                return false;
+            }
+            target = container;
+        }
+        false
+    }
+
+    fn clip_to_viewport(
+        &self,
+        dom: &Dom,
+        link: &ScrollLink,
+        scroll: CssPoint,
+        origin: CssPoint,
+    ) -> Affine2d {
+        let placement = self.offset_at(dom, link.node, scroll);
+        let scroll = if self.viewport_fixed(link.node) {
+            CssPoint::default()
+        } else {
+            scroll
+        };
+        Affine2d::translate(
+            placement.x - origin.x - scroll.x,
+            placement.y - origin.y - scroll.y,
+        )
+        .then(link.transform)
+    }
+
+    pub(super) fn observer_root_padding(
+        &self,
+        dom: &Dom,
+        root: NodeId,
+        scroll: CssPoint,
+        origin: CssPoint,
+    ) -> Option<CssRect> {
+        let link = self.scrollport(root).filter(|link| !link.viewport)?;
+        Some(super::transform::bounds(
+            self.clip_to_viewport(dom, link, scroll, origin),
+            CssRect::new(
+                link.clip_origin.x,
+                link.clip_origin.y,
+                link.size[0],
+                link.size[1],
+            ),
+        ))
+    }
+
+    /// Intersection Observer §3.2.7 (#calculate-intersection-rect-algo):
+    /// map into each containing block's space before applying its clip. A
+    /// scrollport's own scrolling translates its contents, never its clip.
+    /// A nested Document's viewport is applied by its local observer root.
+    pub(super) fn clip_observer_target(
+        &self,
+        dom: &Dom,
+        target: NodeId,
+        root: Option<NodeId>,
+        mut rect: CssRect,
+        scroll: CssPoint,
+        origin: CssPoint,
+    ) -> Option<CssRect> {
+        let mut space = Affine2d::IDENTITY;
+        for link in self.chain(target, false) {
+            if link.viewport
+                || root
+                    .is_some_and(|root| link.node == root || !self.is_contained_by(link.node, root))
+            {
+                break;
+            }
+            let next = self.clip_to_viewport(dom, link, scroll, origin);
+            rect = super::transform::bounds(next.inverse()?.then(space), rect);
+            let mut edges = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+            for (axis, start) in [link.clip_origin.x, link.clip_origin.y]
+                .into_iter()
+                .enumerate()
+            {
+                if link.clip_axes[axis] {
+                    edges[axis] = edges[axis].max(start);
+                    edges[axis + 2] = edges[axis + 2].min(start + link.size[axis]);
+                    if edges[axis + 2] < edges[axis] {
+                        return None;
+                    }
+                }
+            }
+            rect = CssRect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
+            space = next;
+        }
+        Some(super::transform::bounds(space, rect))
     }
 
     #[cfg(test)]
@@ -333,7 +495,7 @@ impl ScrollTree {
             } else {
                 0.
             };
-            let [a, b, c, d] = link.basis;
+            let [a, b, c, d, _, _] = link.transform.0;
             // Translations are vectors, not points. No matrix inversion is
             // needed, including singular transforms and negative scales.
             delta.x -= a * x + c * y;
@@ -401,6 +563,35 @@ impl ScrollTree {
         self.links.capacity() * std::mem::size_of::<ScrollLink>()
             + self.stickies.capacity() * std::mem::size_of::<StickyLink>()
             + self.nodes.capacity() * std::mem::size_of::<(NodeId, NodeSpaces)>()
+    }
+}
+
+pub(crate) struct ObserverClips {
+    pub(crate) intersection: Option<CssRect>,
+    pub(crate) root_padding: Option<CssRect>,
+    pub(crate) contained: bool,
+}
+
+impl super::LayoutFragments {
+    pub(crate) fn observer_clips(
+        &self,
+        dom: &Dom,
+        target: NodeId,
+        root: Option<NodeId>,
+        target_rect: Option<CssRect>,
+        scroll: CssPoint,
+        origin: CssPoint,
+    ) -> ObserverClips {
+        let tree = self.scroll_tree(dom);
+        let contained = root.is_none_or(|root| tree.is_contained_by(target, root));
+        ObserverClips {
+            intersection: target_rect.filter(|_| contained).and_then(|rect| {
+                tree.clip_observer_target(dom, target, root, rect, scroll, origin)
+            }),
+            root_padding: root
+                .and_then(|root| tree.observer_root_padding(dom, root, scroll, origin)),
+            contained,
+        }
     }
 }
 

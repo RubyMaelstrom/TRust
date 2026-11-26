@@ -8179,13 +8179,18 @@ mod desktop {
         page.dom.borrow_mut().set_input_modality(true);
         let key = key_name(&input.key);
         let released = input.state == crate::core::KeyState::Released;
+        let actor_owns_default = edit_key.is_some();
+        // UI Events #events-keyboard-event-order: keyboard events resolve
+        // current focus when dispatched. For actor-owned keys, the supplied
+        // editor identifies the origin of native feedback.
+        let target_node = if actor_owns_default { None } else { node };
         // HTML #selector-active: pressing Space on an element with activation
         // behavior holds it in a formal activation state until the key is
         // released.
         if key == " " && !input.repeat {
             let mut dom = page.dom.borrow_mut();
             let document = dom.document();
-            let target = node.or_else(|| dom.focused_area(document));
+            let target = target_node.or_else(|| dom.focused_area(document));
             if released {
                 dom.set_active_element(None);
             } else if let Some(target) = target.filter(|&target| dom.has_key_activation(target)) {
@@ -8196,7 +8201,7 @@ mod desktop {
             page,
             "key",
             &[
-                node.map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
+                target_node.map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
                 TrustValue::from_text(key.clone()),
                 TrustValue::from_text(input.code),
                 TrustValue::Bool(input.repeat),
@@ -8224,51 +8229,49 @@ mod desktop {
             return send_navigation(page, events, url, replace);
         }
         let mut editable_handled = false;
-        if !released && !prevented && !input.composing && edit_key.is_none() {
-            // Input Events 2 §6: after keydown/keypress and their checkpoint,
-            // the native default edits a focused contenteditable host. Text
-            // controls use formInsertText below after the same checkpoint.
-            editable_handled = call_trust(
-                page,
-                "editableKeyDefault",
-                &[
-                    node.map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
-                    TrustValue::from_text(key),
-                    TrustValue::Bool(input.modifiers.shift),
-                    TrustValue::Bool(input.modifiers.control),
-                    TrustValue::Bool(input.modifiers.alt),
-                    TrustValue::Bool(input.modifiers.meta),
-                ],
-                "editable key default",
-            )
-            .is_some_and(|value| value.truthy());
-            if editable_handled {
-                prevented = true;
-                checkpoint(page, "editable key default");
+        if !released && !prevented && !input.composing {
+            match edit_key {
+                Some(Some(text)) => {
+                    // Resolve the editing default after the key handlers and
+                    // their checkpoint, against the live focus and selection.
+                    let _ = call_trust(
+                        page,
+                        "insertTypedText",
+                        &[TrustValue::from_text(text)],
+                        "text key default",
+                    );
+                    checkpoint(page, "text key default");
+                }
+                Some(None) => {}
+                None => {
+                    editable_handled = call_trust(
+                        page,
+                        "editableKeyDefault",
+                        &[
+                            target_node
+                                .map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
+                            TrustValue::from_text(key),
+                            TrustValue::Bool(input.modifiers.shift),
+                            TrustValue::Bool(input.modifiers.control),
+                            TrustValue::Bool(input.modifiers.alt),
+                            TrustValue::Bool(input.modifiers.meta),
+                        ],
+                        "editable key default",
+                    )
+                    .is_some_and(|value| value.truthy());
+                    if editable_handled {
+                        prevented = true;
+                        checkpoint(page, "editable key default");
+                    }
+                }
             }
-        }
-        if !released
-            && !prevented
-            && !input.composing
-            && let (Some(node), Some(Some(text))) = (node, edit_key.as_ref())
-        {
-            let _ = call_trust(
-                page,
-                "formInsertText",
-                &[
-                    TrustValue::Num(node as f64),
-                    TrustValue::from_text(text.clone()),
-                ],
-                "text key default",
-            );
-            checkpoint(page, "text key default");
         }
         let click_submit = take_click_submit(page);
         // HTML #event-loop-processing-model / Input Events 2 §6: actor-owned
         // edits need their input checkpoint, but no frontend editing default
         // needs a fresh painted snapshot. Present these at the ordinary render
         // opportunity. Other native form keys retain their presentation barrier.
-        let finished = if edit_key.is_some() || editable_handled {
+        let finished = if actor_owns_default || editable_handled {
             finish_internal_task(page, events)
         } else {
             finish_task_with_ack(page, events, click_submit.is_none())
@@ -8326,7 +8329,7 @@ mod desktop {
         });
         events
             .blocking_send(PageEvt::KeyDefault {
-                prevented: prevented || edit_key.is_some(),
+                prevented: prevented || actor_owns_default,
                 state,
             })
             .is_ok()
@@ -8630,7 +8633,7 @@ mod desktop {
                 dispatch_key_command(page, events, interrupt, node, input, None)
             }
             PageCmd::EditKey { node, input, text } => {
-                dispatch_key_command(page, events, interrupt, Some(node), input, Some(text))
+                dispatch_key_command(page, events, interrupt, node, input, Some(text))
             }
             PageCmd::SelectPick {
                 select,
@@ -8882,7 +8885,31 @@ mod desktop {
                 if !page.dom.borrow().is_valid(node) {
                     return events.blocking_send(PageEvt::Settled).is_ok();
                 }
-                let (top, left) = (finite_or_zero(top), finite_or_zero(left));
+                let requested = (finite_or_zero(top), finite_or_zero(left));
+                let ordinary_element = !matches!(
+                    page.dom.borrow().tag_name(node),
+                    Some("textarea" | "iframe" | "frame")
+                );
+                let accepted = if ordinary_element {
+                    page.engine.scope(|ctx| {
+                        let cache = ensure_host_geometry(ctx, "frontend-scroll", Some(node));
+                        let dom = host_dom(ctx);
+                        cache
+                            .borrow()
+                            .fragments
+                            .as_ref()
+                            .map_or(Some(requested), |fragments| {
+                                fragments.clamp_element_scroll(
+                                    &dom.borrow(),
+                                    node,
+                                    requested.0,
+                                    requested.1,
+                                )
+                            })
+                    })
+                } else {
+                    Some(requested)
+                };
                 let (moved, previous_textarea_scroll) = {
                     let mut dom = page.dom.borrow_mut();
                     let previous = (dom.tag_name(node) == Some("textarea")).then(|| {
@@ -8891,7 +8918,9 @@ mod desktop {
                             dom.scroll_metric(node, 0).unwrap_or(0.0) as f32,
                         )
                     });
-                    (dom.set_scroll_pos(node, top, left, false), previous)
+                    let moved = accepted
+                        .is_some_and(|(top, left)| dom.set_scroll_pos(node, top, left, false));
+                    (moved, previous)
                 };
                 // CSSOM View #scroll-an-element checks the used offset.
                 // A textarea can have changed size or value since the
@@ -8901,32 +8930,32 @@ mod desktop {
                 } else {
                     None
                 };
-                if let Some(used) = used {
-                    let used_top = f64::from(used.y);
-                    let used_left = f64::from(used.x);
-                    if (used_top != top || used_left != left)
-                        && events
-                            .blocking_send(PageEvt::Scrolled {
-                                node,
-                                top: used_top,
-                                left: used_left,
-                            })
-                            .is_err()
-                    {
-                        return false;
-                    }
+                let (top, left) = used
+                    .map(|used| (f64::from(used.y), f64::from(used.x)))
+                    .or(accepted)
+                    .unwrap_or_else(|| {
+                        // A retired scroll box may later restore its last
+                        // offset. Discard this stale frontend proposal
+                        // without overwriting the saved position.
+                        let dom = page.dom.borrow();
+                        (
+                            dom.scroll_metric(node, 0).unwrap_or(0.),
+                            dom.scroll_metric(node, 1).unwrap_or(0.),
+                        )
+                    });
+                if (top, left) != requested
+                    && events
+                        .blocking_send(PageEvt::Scrolled { node, top, left })
+                        .is_err()
+                {
+                    return false;
                 }
                 let moved = moved
                     && previous_textarea_scroll
                         .zip(used)
                         .is_none_or(|(old, used)| old != used);
                 if moved {
-                    let _ = call_trust(
-                        page,
-                        "fireElementScroll",
-                        &[TrustValue::Num(node as f64)],
-                        "element scroll",
-                    );
+                    page.engine.scope(|ctx| queue_element_scroll(ctx, node));
                     checkpoint(page, "element scroll");
                 }
                 finish_internal_task(page, events)
@@ -9780,7 +9809,6 @@ mod desktop {
             }
         }
         let submission = take_form_submit(page);
-        let scrolls = page.dom.borrow_mut().take_scroll_changes();
         let mut sent_primary = false;
         let dom_dirty = page.dom.borrow_mut().take_dirty();
         let environment_dirty = std::mem::take(&mut page.render_environment_dirty);
@@ -9955,6 +9983,7 @@ mod desktop {
                 return false;
             }
         }
+        let scrolls = page.dom.borrow_mut().take_scroll_changes();
         for (node, top, left) in scrolls {
             if events
                 .blocking_send(PageEvt::Scrolled { node, top, left })
@@ -11943,6 +11972,7 @@ mod desktop {
                 <output id=result></output><script>
                 const editor=document.getElementById('editor'), box=document.getElementById('box');
                 const result=document.getElementById('result'), seen=[];
+                editor.focus();
                 new ResizeObserver(entries=>{
                     seen.push(Math.round(entries[0].contentRect.width));
                     result.textContent='SIZES:'+seen.join(',');
@@ -11958,7 +11988,7 @@ mod desktop {
                 while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {}
                 handle
                     .try_send_user(PageCmd::EditKey {
-                        node,
+                        node: Some(node),
                         input: crate::core::KeyInput {
                             key: crate::core::Key::Character("a".into()),
                             code: "KeyA".into(),
@@ -11998,6 +12028,7 @@ mod desktop {
             let html = r#"<input id=editor><output id=result></output><script>
                 const editor=document.getElementById('editor'), result=document.getElementById('result');
                 let inputs=0, timers=0, messages=0, jobs=0, frames=0, progress=false;
+                editor.focus();
                 const check=(ok,label)=>{if(!ok)throw Error(label)};
                 function report() {
                     if(inputs===20 && timers===60 && messages===20 && jobs===80 && frames>0) {
@@ -12033,7 +12064,7 @@ mod desktop {
                     handle
                         .user_input_sender()
                         .send(PageCmd::EditKey {
-                            node,
+                            node: Some(node),
                             input: crate::core::KeyInput {
                                 key: crate::core::Key::Character("a".into()),
                                 code: "KeyA".into(),
@@ -12076,6 +12107,7 @@ mod desktop {
             let html = r#"<input id=editor><output id=result></output><script>
                 const editor=document.getElementById('editor'), result=document.getElementById('result');
                 let inputs=0, timers=0, loads=0, jobs=0, frames=0, progress=false;
+                editor.focus();
                 const check=(ok,label)=>{if(!ok)throw Error(label)};
                 const busy=ms=>{const end=performance.now()+ms;while(performance.now()<end){}};
                 function report() {
@@ -12112,7 +12144,7 @@ mod desktop {
                     handle
                         .user_input_sender()
                         .send(PageCmd::EditKey {
-                            node,
+                            node: Some(node),
                             input: crate::core::KeyInput {
                                 key: crate::core::Key::Character("a".into()),
                                 code: "KeyA".into(),
@@ -12158,6 +12190,7 @@ mod desktop {
             let html = r#"<input id=editor><output id=result></output><script>
                 const editor=document.getElementById('editor'), result=document.getElementById('result');
                 let kept, weak, jobs=0;
+                editor.focus();
                 editor.oninput=()=>{
                     for(let i=0;i<20000;i++){let o={};o.self=o}
                     kept=new WeakRef({});
@@ -12180,7 +12213,7 @@ mod desktop {
                 while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {}
                 handle
                     .try_send_user(PageCmd::EditKey {
-                        node,
+                        node: Some(node),
                         input: crate::core::KeyInput {
                             key: crate::core::Key::Character("a".into()),
                             code: "KeyA".into(),
@@ -12227,6 +12260,7 @@ mod desktop {
                     if(jobs===7)document.getElementById('result').textContent='TYPING_COMPLETE';
                 })};
                 </script>"#;
+            let node = Dom::parse_document(html).get_by_id("editor").unwrap();
             let mut env = PageEnv::bare(DEFAULT_URL);
             env.terminal_presentation = false;
             let (handle, mut events) = spawn_page(html.into(), env);
@@ -12234,8 +12268,8 @@ mod desktop {
                 while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {}
                 for key in ['a', 'b', 'x', 'c', 'd', 'e', 'f', 'g'] {
                     handle
-                        .try_send_user(PageCmd::Key {
-                            node: None,
+                        .try_send_user(PageCmd::EditKey {
+                            node: Some(node),
                             input: crate::core::KeyInput {
                                 key: crate::core::Key::Character(key.to_string()),
                                 code: String::new(),
@@ -12245,6 +12279,7 @@ mod desktop {
                                 repeat: false,
                                 composing: false,
                             },
+                            text: Some(key.to_string()),
                         })
                         .unwrap();
                 }
@@ -12273,6 +12308,111 @@ mod desktop {
             })
             .await
             .expect("contenteditable burst timed out");
+        }
+
+        #[tokio::test]
+        async fn queued_editor_keys_follow_live_focus_and_selection() {
+            // UI Events #events-keyboard-event-order and Input Events 2:
+            // each native key uses live focus and the previous input's jobs.
+            // The old editor is retained only as the preview's origin.
+            let html = r#"<div id=editor contenteditable><p>left</p></div>
+                <input id=next value="b🙂d"><input id=last value="right"><output id=result></output><script>
+                const editor=document.getElementById('editor'), next=document.getElementById('next');
+                const last=document.getElementById('last');
+                const result=document.getElementById('result'), trace=[];
+                editor.focus();
+                getSelection().collapse(editor.firstChild.firstChild,4);
+                document.addEventListener('keydown', e=>{
+                    trace.push(e.target.id + ':down-' + e.key);
+                    if(e.key==='x' && !e.isComposing) throw Error('expected composing key');
+                    if(e.key==='z') {
+                        last.focus();
+                        last.setSelectionRange(0,1);
+                    }
+                });
+                document.addEventListener('keypress', e=>{
+                    trace.push(e.target.id + ':press-' + e.key);
+                    if(e.key==='z' && e.target===next) e.preventDefault();
+                });
+                document.addEventListener('beforeinput', e=>{
+                    trace.push(e.target.id + ':before-' + e.data);
+                    if(e.data==='c') e.preventDefault();
+                });
+                document.addEventListener('input', e=>{
+                    trace.push(e.target.id + ':input-' + e.data);
+                    if(e.target===editor) queueMicrotask(()=>{
+                        next.focus();
+                        editor.remove();
+                        next.setSelectionRange(1,3,'backward');
+                    });
+                });
+                document.addEventListener('keyup', e=>{
+                    trace.push(e.target.id + ':up-' + e.key);
+                    if(e.key==='z')
+                        result.textContent=trace.join(' ')+' '+editor.textContent+' '+next.value+' '+last.value;
+                });
+                </script>"#;
+            let node = Dom::parse_document(html).get_by_id("editor").unwrap();
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {}
+                use crate::core::{Key, KeyInput, KeyState};
+                let keys = ['a', 'e', 'c', 'x', 'z'];
+                for key in keys {
+                    for state in [KeyState::Pressed, KeyState::Released] {
+                        let text = (state == KeyState::Pressed).then(|| key.to_string());
+                        handle
+                            .try_send_user(PageCmd::EditKey {
+                                node: Some(node),
+                                input: KeyInput {
+                                    key: Key::Character(key.to_string()),
+                                    code: String::new(),
+                                    location: 0,
+                                    state,
+                                    modifiers: Default::default(),
+                                    repeat: false,
+                                    composing: key == 'x',
+                                },
+                                text,
+                            })
+                            .unwrap();
+                    }
+                }
+                let expected = concat!(
+                    "editor:down-a editor:press-a editor:before-a editor:input-a next:up-a ",
+                    "next:down-e next:press-e next:before-e next:input-e next:up-e ",
+                    "next:down-c next:press-c next:before-c next:up-c ",
+                    "next:down-x next:up-x next:down-z last:press-z last:before-z last:input-z last:up-z ",
+                    "lefta bed zight"
+                );
+                let (mut done, mut keys_seen) = (false, 0);
+                while !done || keys_seen < keys.len() * 2 {
+                    match events.recv().await {
+                        Some(PageEvt::KeyDefault { prevented, state }) => {
+                            assert!(prevented);
+                            assert!(state.is_none(), "preview origin no longer exists");
+                            keys_seen += 1;
+                        }
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if let Some((_, result)) = html.split_once("<output id=\"result\">")
+                                && let Some((result, _)) = result.split_once("</output>")
+                                && !result.is_empty()
+                            {
+                                assert_eq!(result, expected);
+                                done = true;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("actor closed during typing"),
+                    }
+                }
+            })
+            .await
+            .expect("queued editor keys did not finish");
         }
 
         #[tokio::test]
@@ -12352,7 +12492,7 @@ mod desktop {
                     ] {
                         handle
                             .try_send_user(PageCmd::EditKey {
-                                node,
+                                node: Some(node),
                                 input: crate::core::KeyInput {
                                     key: crate::core::Key::Character(key.into()),
                                     code: String::new(),
@@ -15661,6 +15801,7 @@ host_functions! {
     ("__eme", 5, media_host::eme, []),
     ("__match_media", 3, host_match_media, []),
     ("__dom_rect", 1, guarded_rect, [0]),
+    ("__dom_observer_boxes", 4, guarded_observer_boxes, [0, 1]),
     ("__geometry_bind", 2, geometry_host::bind, []),
     ("__geometry_parse_matrix", 1, geometry_host::parse_matrix, []),
     ("__svg_geometry", 5, guarded_svg_geometry, [0]),
@@ -16612,6 +16753,7 @@ node_access_guards! {
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
+    guarded_observer_boxes = host_observer_boxes, [0, 1], Invalidate;
     guarded_svg_geometry = svg_geometry_host::call, [0], Invalidate;
     guarded_scroll_get = host_scroll_get, [0], Invalidate;
     guarded_scroll_set = host_scroll_set, [0], Invalidate;
@@ -18844,9 +18986,10 @@ fn host_http_fetch_async<'s>(
                         return;
                     }
                     Ok((response, Some(body))) => {
+                        let trace = FetchStreamTrace::new(&request.url, response.status);
                         let (result, timing) =
                             timed_fetch_result(Ok(response), name, initiator, started);
-                        stream_fetch_body(id, result, timing, body, events).await;
+                        stream_fetch_body(id, result, timing, body, events, trace).await;
                         return;
                     }
                     Ok((response, None)) => {
@@ -18880,6 +19023,49 @@ fn host_http_fetch_async<'s>(
     Ok(promise)
 }
 
+/// Correlate streamed responses across page actors without printing the URL
+/// or body. The wall timestamp aligns these readings with desktop captures;
+/// elapsed times within the network trace use its shared monotonic clock.
+struct FetchStreamTrace {
+    id: u64,
+    endpoint: u64,
+}
+
+impl FetchStreamTrace {
+    fn new(url: &url::Url, status: u16) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if !*ENABLED.get_or_init(|| std::env::var_os("TRUST_TRACE_FETCH_STREAMS").is_some()) {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(url.origin().ascii_serialization());
+        hash.update(url.path());
+        let digest = hash.finalize();
+        let trace = Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            endpoint: u64::from_be_bytes(digest[..8].try_into().unwrap()),
+        };
+        trace.log(format_args!("phase=headers status={status}"));
+        Some(trace)
+    }
+
+    fn log(&self, fields: std::fmt::Arguments<'_>) {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        eprintln!(
+            "[fetch-stream] @{:>6}ms wall_ms={wall} stream={} endpoint={:016x} {fields}",
+            crate::http::trace_ms(),
+            self.id,
+            self.endpoint,
+        );
+    }
+}
+
 /// Fetch #concept-http-network-fetch's in-parallel body steps for a response
 /// that has been handed to script: queue the head, then each decoded piece
 /// of the body, then its end, as networking tasks for the fetch's global.
@@ -18891,6 +19077,7 @@ async fn stream_fetch_body(
     timing: Option<TrustJsResourceTiming>,
     mut body: crate::http::BodyStream,
     events: TrustJsTaskSender,
+    trace: Option<FetchStreamTrace>,
 ) {
     /// A transfer abandoned by its task (the document stopped loading or
     /// was unloaded) ends its body with a network error, as Fetch
@@ -18925,13 +19112,31 @@ async fn stream_fetch_body(
         id,
         events: Some(events.clone()),
     };
+    let mut first_chunk = trace.as_ref();
     let outcome = crate::http::pump(&mut body, &flow, |bytes| {
+        if !bytes.is_empty()
+            && let Some(trace) = first_chunk.take()
+        {
+            trace.log(format_args!("phase=first_chunk decoded={}", bytes.len()));
+        }
         events
             .send(TrustJsHostTask::FetchBodyChunk { id, bytes })
             .is_ok()
     })
     .await;
     guard.events = None;
+    if let Some(trace) = trace.as_ref() {
+        let outcome = match &outcome {
+            Ok(true) => "complete",
+            Ok(false) => "canceled",
+            Err(_) => "error",
+        };
+        trace.log(format_args!(
+            "phase=end outcome={outcome} encoded={} decoded={}",
+            body.encoded_size(),
+            body.decoded_size(),
+        ));
+    }
     if std::env::var_os("TRUST_TRACE_FETCH").is_some() {
         eprintln!(
             "[fetch-trace] body id={id} end={outcome:?} encoded={} decoded={}",
@@ -19063,7 +19268,7 @@ fn stop_loading_navigable<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
     // the task), so setting the ongoing navigation to null discards that
     // request. TRust runs no unload steps in a live Document: its unload
     // counter is 0.
-    let navigation = call_trust_in_context(ctx, context, "cancelNavigation")
+    let navigation = call_trust_in_context(ctx, context, "cancelNavigation", &[])
         .is_some_and(|value| ctx.to_boolean(&value));
     // Step 3, #abort-a-document-and-its-descendants: queue a global task on
     // the navigation and traversal task source to abort each descendant
@@ -19110,16 +19315,21 @@ fn descendant_contexts(state: &HostState, context: u64) -> Vec<u64> {
 }
 
 /// Call a platform-control operation of Window `context`'s Realm.
-fn call_trust_in_context<'s>(ctx: &mut Ctx<'s>, context: u64, name: &str) -> Option<Value<'s>> {
+fn call_trust_in_context<'s>(
+    ctx: &mut Ctx<'s>,
+    context: u64,
+    name: &str,
+    args: &[Value<'s>],
+) -> Option<Value<'s>> {
     if context == ctx.host_job_context() {
-        return host_call_trust(ctx, name, &[]).ok();
+        return host_call_trust(ctx, name, args).ok();
     }
     let realm = ctx
         .host_mut::<HostState>()
         .and_then(|state| state.window_realm(context))?;
     let realm = held(ctx, &realm);
     ctx.with_embed_realm(&realm, |realm_ctx| {
-        host_call_trust(realm_ctx, name, &[]).ok()
+        host_call_trust(realm_ctx, name, args).ok()
     })
     .ok()
     .flatten()
@@ -19137,7 +19347,7 @@ fn abort_document<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
     // runs its request error steps for "abort", an EventSource fails its
     // connection, a connecting WebSocket fails); the host then stops their
     // network work and discards their queued networking tasks.
-    let mut canceled = call_trust_in_context(ctx, context, "abortDocumentFetches")
+    let mut canceled = call_trust_in_context(ctx, context, "abortDocumentFetches", &[])
         .is_some_and(|value| ctx.to_boolean(&value));
     canceled |= abort_document_fetches(ctx, context);
     // A worker's own script fetch stays: its request is a non-subresource
@@ -19257,7 +19467,7 @@ fn abort_active_parser<'s>(ctx: &mut Ctx<'s>) -> bool {
     // update the current document readiness to "interactive" and then
     // "complete" (each firing readystatechange) around popping the stack of
     // open elements, which the tree builder already did.
-    let _ = call_trust_in_context(ctx, 0, "abortParser");
+    let _ = call_trust_in_context(ctx, 0, "abortParser", &[]);
     true
 }
 
@@ -25961,7 +26171,6 @@ fn host_editable_model<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    sync_css_transitions(ctx);
     let (host, points) = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
@@ -25981,11 +26190,17 @@ fn host_editable_model<'s>(
                 .collect::<Vec<_>>(),
         )
     };
-    let model = read_layout_dependent_style(ctx, |dom| {
-        dom.editable_model(host, &points, &|id| {
-            dom.is_connected(id)
-                .then(|| dom.cssom_resolved_value(id, "display"))
-                .flatten()
+    let unstyled = host_dom(ctx)
+        .borrow()
+        .editable_model_without_style(host, &points);
+    let model = unstyled.unwrap_or_else(|| {
+        sync_css_transitions(ctx);
+        read_layout_dependent_style(ctx, |dom| {
+            dom.editable_model(host, &points, &|id| {
+                dom.is_connected(id)
+                    .then(|| dom.cssom_resolved_value(id, "display"))
+                    .flatten()
+            })
         })
     });
     let mut ids: Vec<usize> = model
@@ -28746,12 +28961,46 @@ fn ensure_host_geometry_for<'s>(
             cached.complete_geometry = true;
         }
     }
+    // A resize or layout mutation can leave a formerly valid offset past
+    // the end of the current scrolling area. CSSOM View #scroll-an-element
+    // and #dom-element-scrolltop use the current scrollport and area.
+    // Rendering and geometry share this reconciliation before consuming the
+    // placement, even if no script explicitly sets scrollTop again.
+    let clamped: Vec<_> = if rebuilt && let Some(fragments) = &cached.fragments {
+        dom.scrolled_elements()
+            .filter_map(|(node, top, left)| {
+                let (new_top, new_left) = fragments.clamp_element_scroll(&dom, node, top, left)?;
+                ((top, left) != (new_top, new_left)).then_some((node, new_top, new_left))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     drop(cached);
     drop(dom);
     if rebuilt {
         // The full measure incorporated every mutation through `epoch`; begin the next
         // document-scope classification window from an empty invalidation log.
         let _ = dom_handle.borrow_mut().take_geometry_dirty_targets();
+    }
+    if !clamped.is_empty() {
+        let layout_changed = {
+            let mut dom = dom_handle.borrow_mut();
+            let presentation_epoch = dom.layout_presentation_epoch();
+            for &(node, top, left) in &clamped {
+                dom.set_scroll_pos(node, top, left, true);
+            }
+            dom.layout_presentation_epoch() != presentation_epoch
+        };
+        for (node, _, _) in clamped {
+            queue_element_scroll(ctx, node);
+        }
+        // A scrolling ellipsis uses the new offset when constructing its
+        // line. CSS Overflow 4 #text-overflow changes rendering only, so
+        // that update cannot change the just-resolved scrolling range.
+        if layout_changed {
+            return ensure_host_geometry_for(ctx, reason, requested_box, geometry_read);
+        }
     }
     cache
 }
@@ -29372,6 +29621,94 @@ fn host_rect<'s>(
     })
 }
 
+/// Element and clipping rectangles in the target's document viewport.
+/// Intersection Observer §§3.2.7–3.2.8 uses the unclipped target bounds for
+/// isIntersecting and the containing block's clipping for intersectionRatio.
+fn host_observer_boxes<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::core::CssPoint;
+    use crate::render::CssRect;
+
+    let dom_handle = host_dom(ctx);
+    let (target, root, owner) = {
+        let dom = dom_handle.borrow();
+        let Some(target) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Null);
+        };
+        let root = if matches!(args.get(1).map(Value::kind), None | Some(ValueKind::Null)) {
+            None
+        } else {
+            let Some(root) = host_arg_node(&dom, args, 1) else {
+                return Ok(Value::Null);
+            };
+            if dom.frame_owner(root) != dom.frame_owner(target) {
+                return Ok(Value::Null);
+            }
+            Some(root)
+        };
+        (target, root, dom.frame_owner(target))
+    };
+    let scroll = CssPoint::new(
+        args.get(2).and_then(Value::as_num_opt).unwrap_or(0.) as f32,
+        args.get(3).and_then(Value::as_num_opt).unwrap_or(0.) as f32,
+    );
+    let cache = ensure_host_geom_cache(ctx, "intersection-observations");
+    let cached = cache.borrow();
+    let dom = dom_handle.borrow();
+    let origin = match owner {
+        Some(owner) => {
+            let Some(viewport) = cached.frame_viewports.get(&owner) else {
+                return Ok(Value::Null);
+            };
+            CssPoint::new(viewport.x, viewport.y)
+        }
+        None => CssPoint::default(),
+    };
+    let rect = |id| {
+        let rect = cached.boxes.get(&id)?;
+        let (offset, fixed) = cached
+            .fragments
+            .as_ref()
+            .map_or((CssPoint::default(), false), |fragments| {
+                fragments.scroll_placement_at(&dom, id, scroll)
+            });
+        let window_scroll = if fixed { CssPoint::default() } else { scroll };
+        Some(CssRect::new(
+            rect.left as f32 + offset.x - origin.x - window_scroll.x,
+            rect.top as f32 + offset.y - origin.y - window_scroll.y,
+            rect.width as f32,
+            rect.height as f32,
+        ))
+    };
+    let target_rect = rect(target);
+    let (clipped, padding, contained) =
+        cached
+            .fragments
+            .as_ref()
+            .map_or((target_rect, None, root.is_none()), |fragments| {
+                let clips =
+                    fragments.observer_clips(&dom, target, root, target_rect, scroll, origin);
+                (clips.intersection, clips.root_padding, clips.contained)
+            });
+    let root_rect = padding.or_else(|| root.and_then(rect));
+    let encode = |ctx: &mut Ctx<'s>, rect: Option<CssRect>| {
+        rect.map_or(Value::Null, |rect| {
+            ctx.make_array(
+                [rect.x, rect.y, rect.width, rect.height]
+                    .map(|x| Value::Num(f64::from(x)))
+                    .to_vec(),
+            )
+        })
+    };
+    let target = encode(ctx, target_rect.filter(|_| contained));
+    let clipped = encode(ctx, clipped);
+    let root = encode(ctx, root_rect);
+    Ok(ctx.make_array(vec![target, clipped, root]))
+}
+
 /// CSSOM View §6: sizes and borders come from untransformed layout fragments;
 /// only mutable scroll offsets come from canonical DOM state.
 fn host_scroll_get<'s>(
@@ -29382,23 +29719,35 @@ fn host_scroll_get<'s>(
     let which = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.0) as u8;
     if which <= 1 {
         let dom_handle = host_dom(ctx);
-        let scrolled_textarea = {
+        let scrolled = {
             let dom = dom_handle.borrow();
-            host_arg_node(&dom, args, 0).filter(|&id| {
-                dom.tag_name(id) == Some("textarea")
-                    && dom
-                        .scroll_metric(id, which)
+            host_arg_node(&dom, args, 0)
+                .filter(|&id| {
+                    dom.scroll_metric(id, which)
                         .is_some_and(|value| value != 0.0)
-            })
+                })
+                .map(|id| (id, dom.tag_name(id) == Some("textarea")))
         };
-        if let Some(id) = scrolled_textarea
-            && let Some(used) = resolve_textarea_scroll(ctx, id)
-        {
-            return Ok(Value::Num(f64::from(if which == 0 {
-                used.y
+        if let Some((id, textarea)) = scrolled {
+            if textarea {
+                if let Some(used) = resolve_textarea_scroll(ctx, id) {
+                    return Ok(Value::Num(f64::from(if which == 0 {
+                        used.y
+                    } else {
+                        used.x
+                    })));
+                }
             } else {
-                used.x
-            })));
+                let cache = ensure_host_geometry(ctx, "element-scroll-offset", Some(id));
+                let dom = dom_handle.borrow();
+                if cache.borrow().fragments.as_ref().is_some_and(|fragments| {
+                    !fragments.scroll_axes(&dom, id)[usize::from(which == 0)]
+                }) {
+                    // Losing the scrollbox hides its offset. A later box
+                    // can restore it if the current scroll range permits.
+                    return Ok(Value::Num(0.));
+                }
+            }
         }
     }
     // 4–7: clientHeight/Width/Top/Left; 8/9: the unrounded used top/left
@@ -29452,29 +29801,38 @@ fn host_scroll_get<'s>(
         let value = if which >= 8 { value } else { value.round() };
         return Ok(Value::Num(f64::from(value)));
     }
-    let scrolling_area = if matches!(which, 2 | 3) {
-        let cache = ensure_host_geom_cache(ctx, "scrolling-area");
-        let id = {
-            let dom = host_dom(ctx);
-            let dom = dom.borrow();
-            project_scrolling_areas(&cache, &dom);
-            host_arg_node(&dom, args, 0)
-        };
-        id.and_then(|id| cache.borrow().scrolling_areas.get(&id).copied())
-    } else {
-        None
-    };
-    let dom = host_dom(ctx);
-    let dom = dom.borrow();
-    let Some(id) = host_arg_node(&dom, args, 0) else {
+    let dom_handle = host_dom(ctx);
+    let id = host_arg_node(&dom_handle.borrow(), args, 0);
+    let Some(id) = id else {
         return Ok(Value::Null);
     };
-    Ok(match dom.scroll_metric(id, which) {
-        Some(value) => Value::Num(value),
-        None if which == 2 => Value::Num(scrolling_area.map_or(0., |rect| rect.height.round())),
-        None if which == 3 => Value::Num(scrolling_area.map_or(0., |rect| rect.width.round())),
-        None => Value::Null,
-    })
+    if matches!(which, 2 | 3) {
+        let cache = ensure_host_geometry(ctx, "scrolling-area", Some(id));
+        let dom = dom_handle.borrow();
+        let retained = if !matches!(
+            dom.tag_name(id),
+            Some("html" | "body" | "textarea" | "iframe" | "frame")
+        ) && dom.overflow_axes(id).iter().any(|axis| axis.scrollable())
+        {
+            cache
+                .borrow()
+                .fragments
+                .as_ref()
+                .and_then(|fragments| fragments.element_scrolling_area(&dom, id))
+        } else {
+            None
+        };
+        let area = retained.or_else(|| {
+            project_scrolling_areas(&cache, &dom);
+            cache.borrow().scrolling_areas.get(&id).copied()
+        });
+        let extent = area.map_or(0., |rect| if which == 2 { rect.height } else { rect.width });
+        return Ok(Value::Num(extent.round()));
+    }
+    Ok(dom_handle
+        .borrow()
+        .scroll_metric(id, which)
+        .map_or(Value::Null, Value::Num))
 }
 
 fn resolve_textarea_scroll(
@@ -29487,6 +29845,21 @@ fn resolve_textarea_scroll(
     Some(used)
 }
 
+fn queue_element_scroll(ctx: &mut Ctx<'_>, node: crate::dom::NodeId) {
+    let dom = host_dom(ctx);
+    let context = ctx
+        .host_mut::<HostState>()
+        .and_then(|state| node_window_context(state, &dom.borrow(), node));
+    if let Some(context) = context {
+        let _ = call_trust_in_context(
+            ctx,
+            context,
+            "fireElementScroll",
+            &[Value::Num(node as f64)],
+        );
+    }
+}
+
 fn host_scroll_set<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -29494,18 +29867,35 @@ fn host_scroll_set<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let top = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.0);
     let left = args.get(2).and_then(Value::as_num_opt).unwrap_or(0.0);
-    let cache = ensure_host_geom_cache(ctx, "scroll-position");
     let dom_handle = host_dom(ctx);
-    let dom = dom_handle.borrow();
-    project_scrolling_areas(&cache, &dom);
-    let Some(id) = host_arg_node(&dom, args, 0) else {
-        return Ok(Value::Bool(false));
+    let (id, ordinary) = {
+        let dom = dom_handle.borrow();
+        let Some(id) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Bool(false));
+        };
+        (
+            id,
+            !matches!(dom.tag_name(id), Some("textarea" | "iframe" | "frame")),
+        )
     };
+    let cache = ensure_host_geometry(ctx, "scroll-position", ordinary.then_some(id));
+    let dom = dom_handle.borrow();
+    if ordinary && let Some(fragments) = &cache.borrow().fragments {
+        let clamped = fragments.clamp_element_scroll(&dom, id, top, left);
+        drop(dom);
+        return Ok(Value::Bool(clamped.is_some_and(|(top, left)| {
+            dom_handle.borrow_mut().set_scroll_pos(id, top, left, true)
+        })));
+    }
+    project_scrolling_areas(&cache, &dom);
     let cached = cache.borrow();
     let axes = cached
         .fragments
         .as_ref()
         .map_or([false; 2], |f| f.scroll_axes(&dom, id));
+    if !axes[0] && !axes[1] {
+        return Ok(Value::Bool(false));
+    }
     let metrics = cached.fragments.as_ref().and_then(|f| f.client_metrics(id));
     let area = cached.scrolling_areas.get(&id);
     let reverse = crate::layout2::scroll_reverse(&dom, id);
@@ -29520,13 +29910,7 @@ fn host_scroll_set<'s>(
             .or_else(|| metrics.map(|m| f64::from(m[axis + 2])))
             .unwrap_or(0.);
         let extent = area.map_or(0., |r| if axis == 0 { r.width } else { r.height });
-        let range = (extent - viewport).max(0.);
-        let value = if value.is_finite() { value } else { 0. };
-        if reverse[axis] {
-            value.clamp(-range, 0.)
-        } else {
-            value.clamp(0., range)
-        }
+        crate::layout2::clamp_scroll_axis(value, extent - viewport, reverse[axis])
     };
     let (top, left) = (clamp(1, top), clamp(0, left));
     drop(cached);
@@ -33041,17 +33425,29 @@ mod tests {
     #[test]
     fn scrolling_areas_wait_for_a_read_that_needs_them() {
         // CSSOM View #dom-element-scrollwidth and #dom-element-scrolltop read
-        // an element's scrolling area; border boxes and rendering do not. A
-        // complete projection leaves the areas until a scroll extent or a
-        // scroll clamp needs them, which then answers for the same layout.
+        // an element's scrolling area. Ordinary scrolling boxes share the
+        // same area as paint, without a complete CSSOM projection.
         let dom = Rc::new(RefCell::new(Dom::parse_document(
             "<style>body{margin:0} #s{width:100px;height:50px;overflow:hidden}\
              #w{width:300px;height:200px}</style><div id=s><div id=w></div></div>\
-             <span id=i>inline text</span>",
+             <span id=i>inline text</span><textarea id=t rows=2>1\n2\n3\n4</textarea>",
         )));
-        let mut engine =
-            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        let mut engine = configured_engine(
+            HostState::new(dom.clone(), Rc::new(RealmClock::new())),
+            DEFAULT_URL,
+        );
         let cache = engine.host_mut::<HostState>().unwrap().geom_cache.clone();
+        let compare_area = || {
+            let dom = dom.borrow();
+            let id = dom.get_by_id("s").unwrap();
+            let cached = cache.borrow();
+            let layout = cached.fragments.as_ref().unwrap();
+            assert!(!cached.scrolling_areas_current);
+            assert_eq!(
+                layout.element_scrolling_area(&dom, id),
+                layout.measure_boxes(&dom).1.get(&id).copied()
+            );
+        };
         assert_eq!(
             string_value(
                 &mut engine,
@@ -33068,7 +33464,7 @@ mod tests {
             ),
             "[300,200]"
         );
-        assert!(cache.borrow().scrolling_areas_current);
+        compare_area();
         assert_eq!(
             string_value(
                 &mut engine,
@@ -33083,6 +33479,75 @@ mod tests {
                 "document.getElementById('w').style.width='400px'; String(s.scrollWidth)"
             ),
             "400"
+        );
+        compare_area();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "var t=document.getElementById('t'); String(t.scrollHeight>t.clientHeight)"
+            ),
+            "true"
+        );
+        assert!(cache.borrow().scrolling_areas_current);
+    }
+
+    #[test]
+    fn element_scroll_positions_follow_scrollport_and_content_changes() {
+        // CSSOM View #scroll-an-element and #dom-element-scrolltop: the
+        // alignment point is bounded by the current scrolling area. Hidden
+        // overflow can scroll by script; RTL reverses the x-axis bounds.
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<!doctype html><style>
+                body { margin: 0 }
+                #scroller { width: 100px; height: 80px; overflow: hidden; direction: rtl }
+                #contents { width: 300px; height: 240px }
+            </style><div id=scroller><div id=contents></div></div>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const scroller = document.getElementById('scroller');
+                    const contents = document.getElementById('contents');
+                    const readings = [];
+                    const read = () => readings.push([
+                        scroller.scrollTop, scroller.scrollLeft, contents.getBoundingClientRect().bottom
+                    ]);
+                    scroller.scrollTop = 1000;
+                    scroller.scrollLeft = -1000;
+                    __trust.runScrollSteps();
+                    read();
+                    const events = [];
+                    scroller.addEventListener('scroll', event => {
+                        events.push([scroller.scrollTop, scroller.scrollLeft, event.isTrusted]);
+                    });
+                    scroller.style.width = '140px';
+                    scroller.style.height = '120px';
+                    read();
+                    contents.style.height = '180px';
+                    contents.style.width = '240px';
+                    const bottom = contents.getBoundingClientRect().bottom;
+                    read();
+                    __trust.runScrollSteps();
+                    contents.style.height = '240px';
+                    contents.style.width = '300px';
+                    read();
+                    scroller.style.display = 'none';
+                    scroller.scrollTop = 25;
+                    read();
+                    scroller.style.display = '';
+                    read();
+                    scroller.style.overflow = 'clip';
+                    read();
+                    scroller.style.overflow = 'auto';
+                    read();
+                    return JSON.stringify([bottom, readings, events]);
+                })()"#
+            ),
+            "[120,[[160,-200,80],[120,-160,120],[60,-100,120],[60,-100,180],[0,0,0],\
+              [60,-100,180],[0,0,240],[60,-100,180]],[[60,-100,true]]]"
         );
     }
 
@@ -33243,7 +33708,10 @@ mod tests {
             ),
             "250"
         );
-        assert!(cache.borrow().complete_geometry);
+        // The scrollport's retained overflow supplies its current extent
+        // without completing either the border-box or CSSOM area projection.
+        assert!(!cache.borrow().complete_geometry);
+        assert!(!cache.borrow().scrolling_areas_current);
         assert_eq!(crate::layout2::layout_pass_count(), start + 1);
         assert_eq!(
             string_value(
@@ -33314,10 +33782,10 @@ mod tests {
         assert!(!cache.borrow().complete_geometry);
         assert_eq!(cache.borrow().boxes.len(), 1);
         assert_eq!(cache.borrow().frame_viewports.len(), 1);
+        engine.scope(|cx| ensure_host_geom_cache(cx, "test complete projection"));
         let complete = string_value(
             &mut engine,
             r#"
-            document.getElementById('scroll').scrollWidth;
             var complete=inside.getBoundingClientRect();
             JSON.stringify([complete.x,complete.y,complete.width,complete.height])
         "#,
@@ -39218,6 +39686,58 @@ mod tests {
     }
 
     #[test]
+    fn contenteditable_caret_flushes_layout_only_for_style_dependent_separators() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<style>
+                #frame { container-type:inline-size; width:400px }
+                @container (min-width:300px) { .part { display:block } }
+            </style><section id=frame><div id=edit contenteditable><span class=part><b>A😀B</b></span></div></section>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        string_value(
+            &mut engine,
+            r#"
+            const edit = document.getElementById('edit'), frame = edit.parentNode;
+            edit.focus();
+            const leaf = edit.firstChild.firstChild.firstChild;
+            getSelection().setBaseAndExtent(leaf,3,leaf,1);
+            const state = () => JSON.parse(__trust.editableState());
+            frame.style.width = '401px';
+            'ok'
+        "#,
+        );
+        let passes = crate::layout2::layout_pass_count();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const s = state();
+            [s.text,s.selection.start,s.selection.end,s.selection.direction].join('|')
+        "#
+            ),
+            "A😀B|1|3|-1"
+        );
+        assert_eq!(
+            crate::layout2::layout_pass_count(),
+            passes,
+            "a single text run has no style-dependent paragraph separator"
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            edit.insertAdjacentHTML('beforeend','<span class=part>C</span>');
+            const wide = state().text;
+            frame.style.width = '200px';
+            [wide,state().text].join('|')
+        "#
+            ),
+            "A😀B\nC|A😀BC"
+        );
+    }
+
+    #[test]
     fn contenteditable_structural_editing_regressions() {
         // Input Events 2 §6 and HTML #contenteditable: edits retain DOM
         // structure, protect non-editable descendants, and use the live caret.
@@ -41479,7 +41999,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 273, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 274, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -41866,6 +42386,38 @@ mod tests {
                 .find(|&node| dom.tag_name(node) == Some("p"))
                 .expect("child paragraph")
         };
+        let local = {
+            let state = engine.host_mut::<HostState>().unwrap();
+            let dom = state.dom.borrow();
+            dom.descendants(DOCUMENT)
+                .find(|&node| dom.tag_name(node) == Some("p"))
+                .expect("top-level paragraph")
+        };
+        let observer_denied = |engine: &mut trust_js::Engine, target, root: Option<usize>| {
+            engine.scope(|cx| {
+                let value = guarded_observer_boxes(
+                    cx,
+                    Value::Undefined,
+                    &[
+                        id(target),
+                        root.map_or(Value::Null, id),
+                        Value::Num(0.),
+                        Value::Num(0.),
+                    ],
+                )
+                .unwrap_or_else(|_| panic!("observer geometry threw"));
+                matches!(value.kind(), ValueKind::Null)
+            })
+        };
+        assert!(!observer_denied(&mut engine, local, None));
+        assert!(observer_denied(&mut engine, inner, None));
+        assert!(observer_denied(&mut engine, local, Some(inner)));
+        engine
+            .with_embed_realm(&realms[0], |engine| {
+                assert!(observer_denied(engine, local, None));
+                assert!(observer_denied(engine, inner, Some(local)));
+            })
+            .unwrap_or_else(|_| panic!("enter the cross-origin child Realm"));
         assert!(engine.scope(|cx| guarded_detach(cx, Value::Undefined, &[id(inner)]).is_ok()));
         assert!(serialize_native(&mut engine, documents[0]).contains("CROSS-SECRET"));
         assert!(
@@ -60393,9 +60945,10 @@ mod tests {
                 body.appendChild(frame); __trust.hydrateFrames();
                 let parentEvents=0; document.oninput=()=>parentEvents++;
                 const q=frame.contentDocument.getElementById('q');
-                __trust.formInsertText(q.__id,'🦀');
+                q.focus();
+                __trust.insertTypedText('🦀');
                 const seen=frame.contentDocument.body.getAttribute('data-seen');
-                const canceled=__trust.formInsertText(q.__id,'x')===null;
+                const canceled=__trust.insertTypedText('x')===null;
                 return [seen,q.value,q.selectionStart,canceled,parentEvents].join('|');
             })()"##
                 ),
@@ -61324,6 +61877,88 @@ mod tests {
             ),
             "1,false,true,1,1,0,true,1,1"
         );
+    }
+
+    #[test]
+    fn intersection_observer_samples_transformed_scrollports_for_both_roots() {
+        // Intersection Observer #calculate-intersection-rect-algo: clip in
+        // the scrollport's own coordinate space. Only the clipped rectangle
+        // controls the ratio; the root and uncut bounding boxes control the
+        // isIntersecting flag. Root percentages are relative to root width.
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            document.body.innerHTML = `<style>html,body{margin:0}
+                #scroller{position:absolute;left:32px;top:100px;width:120px;height:60px;
+                     border:5px solid;overflow:auto;transform:scale(2);transform-origin:0 0}
+                #spacer{height:40px} #target{height:40px} #tail{height:150px}
+                #outside{position:absolute;left:50px;top:120px;width:10px;height:10px}
+                </style><div id=scroller><div id=spacer></div><div id=target></div><div id=tail></div></div>
+                <div id=outside></div>`;
+            const scroller = document.getElementById('scroller');
+            const target = document.getElementById('target');
+            const outside = document.getElementById('outside');
+            const threshold = [0,.25,.75,1];
+            const implicit = new IntersectionObserver(()=>{}, {threshold});
+            const explicit = new IntersectionObserver(()=>{}, {root:scroller, threshold});
+            const margin = new IntersectionObserver(()=>{}, {root:scroller, rootMargin:'10% 0px'});
+            implicit.observe(target);
+            explicit.observe(target);
+            explicit.observe(outside);
+            margin.observe(target);
+            function values(entries) {
+                return entries.map(e => [e.isIntersecting,e.intersectionRatio,e.boundingClientRect.top,
+                    e.intersectionRect.height,e.rootBounds.top,e.rootBounds.height]);
+            }
+            globalThis.clippedSnapshots = [];
+            for (const top of [0, 40, 100, 0, 0]) {
+                scroller.scrollTop = top;
+                __trust.updateIntersections();
+                clippedSnapshots.push([values(implicit.takeRecords()),values(explicit.takeRecords())]);
+                if (clippedSnapshots.length === 1) globalThis.marginSnapshot = values(margin.takeRecords());
+            }
+            "#,
+            "IntersectionObserver scrollport clipping and root geometry",
+        )
+        .unwrap();
+        assert_eq!(
+            string_value(&mut engine, "JSON.stringify(clippedSnapshots)"),
+            "[[[[true,0.5,190,40,0,384]],[[true,0.5,190,40,110,120],[false,0,0,0,110,120]]],\
+            [[[true,1,110,80,0,384]],[[true,1,110,80,110,120]]],\
+            [[[true,0,-10,0,0,384]],[[false,0,-10,0,110,120]]],\
+            [[[true,0.5,190,40,0,384]],[[true,0.5,190,40,110,120]]],[[],[]]]"
+        );
+        assert_eq!(
+            string_value(&mut engine, "JSON.stringify(marginSnapshot)"),
+            "[[true,0.8,190,64,86,168]]"
+        );
+    }
+
+    #[test]
+    fn intersection_observer_explicit_root_ignores_clips_above_its_containing_block() {
+        let mut engine = platform_engine_with_body();
+        let actual = string_value(
+            &mut engine,
+            r#"(()=>{
+                document.body.innerHTML = `<style>html,body{margin:0}
+                    #clip{position:absolute;top:40px;left:20px;width:100px;height:30px;overflow:hidden}
+                    #root{height:100px} #space{height:60px} #target{height:10px}
+                    #positioned{position:absolute;left:0;top:5px;width:10px;height:10px}
+                    </style><div id=clip><div id=root><div id=space></div><div id=target></div>
+                    <div id=positioned></div></div></div>`;
+                const root = document.getElementById('root');
+                const target = document.getElementById('target');
+                const positioned = document.getElementById('positioned');
+                const implicit = new IntersectionObserver(()=>{});
+                const explicit = new IntersectionObserver(()=>{}, {root});
+                implicit.observe(target); explicit.observe(target); explicit.observe(positioned);
+                __trust.updateIntersections();
+                return [implicit,explicit].map(o=>o.takeRecords().map(e=>
+                    [e.intersectionRatio,e.intersectionRect.height,e.rootBounds.top].join(':')).join(',')).join('|');
+            })()"#,
+        );
+        assert_eq!(actual, "0:0:0|1:10:40,0:0:40");
     }
 
     #[test]
@@ -65539,7 +66174,7 @@ mod tests {
             run_microtask_checkpoint(&mut engine);
             eval(
                 &mut engine,
-                "__trust.formInsertText(document.getElementById('editor').__id,'abc')",
+                "document.getElementById('editor').focus(); __trust.insertTypedText('abc')",
                 "controlled input after navigation",
             )
             .unwrap();

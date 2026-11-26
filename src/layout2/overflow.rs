@@ -181,7 +181,19 @@ fn scroll_reverse_uncached(dom: &Dom, node: NodeId) -> [bool; 2] {
     reverse
 }
 
-#[derive(Default)]
+/// CSSOM View #scroll-an-element clamps each physical axis between its
+/// origin and the corresponding far scrollable edge.
+pub(crate) fn clamp_scroll_axis(value: f64, range: f64, reverse: bool) -> f64 {
+    let value = if value.is_finite() { value } else { 0. };
+    let range = range.max(0.);
+    if reverse {
+        value.clamp(-range, 0.)
+    } else {
+        value.clamp(0., range)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub(super) struct ScrollAreas {
     pub nodes: HashMap<NodeId, PxRect>,
     pub document: (f32, f32),
@@ -212,6 +224,22 @@ impl Edge {
 impl ScrollAreas {
     pub fn new(dom: &Dom, root: &Frag) -> Self {
         Self::build(dom, root, false)
+    }
+
+    pub fn for_layout(
+        dom: &Dom,
+        root: &Frag,
+        fixed: &[Frag],
+        top_layer: &[super::flow::TopFrag],
+    ) -> Self {
+        let mut areas = Self::new(dom, root);
+        for fragment in fixed
+            .iter()
+            .chain(top_layer.iter().map(|top| &top.fragment))
+        {
+            areas.extend(dom, fragment);
+        }
+        areas
     }
 
     /// The scrolling areas CSSOM View reports, including each textarea's
