@@ -1045,11 +1045,18 @@ pub(crate) fn render_arena_with_layout(
     for (name, node) in crate::fragment::targets(dom) {
         fragment_y.insert(
             name,
-            layout
-                .boxes
-                .get(&node)
-                .map(|rect| rect.top as f32)
-                .or_else(|| layout.inline_anchor_y.get(&node).copied()),
+            // The identifier remains the indicated element and can match
+            // :target. CSS Containment 2 #cv-notes denies scrolling to its
+            // skipped contents even though a script can still measure them.
+            (!dom.inside_hidden_contents(node))
+                .then(|| {
+                    layout
+                        .boxes
+                        .get(&node)
+                        .map(|rect| rect.top as f32)
+                        .or_else(|| layout.inline_anchor_y.get(&node).copied())
+                })
+                .flatten(),
         );
     }
     let semantics = crate::accessibility::SemanticTree::for_document(
@@ -1708,6 +1715,7 @@ impl PageTaskScope {
 
 pub struct PageCache {
     map: std::sync::Mutex<HashMap<String, CachedFetch>>,
+    module_scripts: std::sync::Mutex<HashMap<ModuleFetchKey, ModuleFetch>>,
     tasks: std::sync::Arc<PageTaskScope>,
     /// The document's image requests (`page_images`), in the same task scope.
     images: std::sync::Arc<crate::page_images::PageImages>,
@@ -1743,6 +1751,20 @@ struct CachedFetch {
     module_imports_scanned: bool,
     preload_unclaimed: bool,
     resource_context: Option<ResourceCacheContext>,
+}
+
+/// HTML's module map belongs to an environment settings object. Its key is
+/// the request URL and module type, independently of a redirect or credentials.
+#[derive(Eq, Hash, PartialEq)]
+struct ModuleFetchKey {
+    context: u64,
+    url: Url,
+    module_type: Option<String>,
+}
+
+struct ModuleFetch {
+    future: SharedFetch,
+    identity: std::sync::Arc<()>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1793,11 +1815,109 @@ impl PageCache {
     pub fn with_task_scope(tasks: std::sync::Arc<PageTaskScope>) -> Self {
         Self {
             map: Default::default(),
+            module_scripts: Default::default(),
             images: std::sync::Arc::new(crate::page_images::PageImages::new(tasks.clone())),
             tasks,
             speculative_timings: Default::default(),
             fetched: Default::default(),
         }
+    }
+
+    pub(crate) fn remove_module_scripts(&self, context: u64) {
+        self.module_scripts
+            .lock()
+            .unwrap()
+            .retain(|key, _| key.context != context);
+    }
+
+    pub(crate) fn module_script_fetch(
+        &self,
+        context: u64,
+        url: &Url,
+        module_type: Option<&str>,
+    ) -> Option<SharedFetch> {
+        let key = ModuleFetchKey {
+            context,
+            url: url.clone(),
+            module_type: module_type.map(str::to_owned),
+        };
+        self.module_scripts
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.future.clone())
+    }
+
+    /// HTML #fetch-a-single-module-script. All consumers share the first request and
+    /// its MIME/integrity decision. Remove failures before notifying other consumers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_module_script(
+        self: &std::sync::Arc<Self>,
+        handle: &tokio::runtime::Handle,
+        context: u64,
+        url: Url,
+        module_type: Option<&str>,
+        integrity: String,
+        start_fetch: impl FnOnce() -> SharedFetch,
+    ) -> (SharedFetch, bool) {
+        use futures::future::FutureExt as _;
+
+        let key = ModuleFetchKey {
+            context,
+            url,
+            module_type: module_type.map(str::to_owned),
+        };
+        let mut map = self.module_scripts.lock().unwrap();
+        if let Some(module) = map.get(&key) {
+            return (module.future.clone(), false);
+        }
+        let raw = start_fetch();
+        let cache = std::sync::Arc::downgrade(self);
+        let identity = std::sync::Arc::new(());
+        let fetching_identity = identity.clone();
+        let fetching_key = ModuleFetchKey {
+            context,
+            url: key.url.clone(),
+            module_type: key.module_type.clone(),
+        };
+        let future = async move {
+            let result = raw.clone().await.and_then(|response| {
+                if module_response_allowed(
+                    response.status,
+                    &response.content_type,
+                    fetching_key.module_type.as_deref(),
+                ) && crate::import_maps::integrity_matches(&integrity, &response.body)
+                {
+                    Ok(response)
+                } else {
+                    Err(())
+                }
+            });
+            if result.is_err()
+                && let Some(cache) = cache.upgrade()
+            {
+                let mut map = cache.module_scripts.lock().unwrap();
+                if map.get(&fetching_key).is_some_and(|entry| {
+                    std::sync::Arc::ptr_eq(&entry.identity, &fetching_identity)
+                }) {
+                    cache.forget_fetch(&fetching_key.url, &raw);
+                    map.remove(&fetching_key);
+                }
+            }
+            result
+        }
+        .boxed()
+        .shared();
+        map.insert(
+            key,
+            ModuleFetch {
+                future: future.clone(),
+                identity,
+            },
+        );
+        drop(map);
+        self.spawn(handle, future.clone());
+        (future, true)
     }
 
     /// The document's fetch count (see the field).
@@ -7157,6 +7277,7 @@ pub async fn execute_js_for_device(
         true,
         crate::js::TraversableState::SHOWN,
         None,
+        None,
     )
     .await
 }
@@ -7295,13 +7416,14 @@ pub(crate) fn prefetch_parser_scripts(
                     if module_script_response_allowed(response.status, &response.content_type)
                         && cache.claim_module_import_scan(&url)
                     {
+                        let base = response.url_list.last().cloned().unwrap_or(url);
                         let fetched = cache.fetch_count();
                         crate::trust_js_backend::speculate_module_graph(
                             page,
                             runtime,
                             cache,
                             fetched,
-                            url,
+                            base,
                             &response.body,
                             service_worker,
                         );
@@ -7328,6 +7450,7 @@ pub(crate) async fn execute_js_for_window(
     fullscreen_supported: bool,
     traversable: crate::js::TraversableState,
     group: Option<crate::js::TraversableLink>,
+    initial_window: Option<tokio::sync::watch::Receiver<crate::core::WindowEnvironment>>,
 ) -> Response {
     execute_js_with_presentation(
         response,
@@ -7340,6 +7463,7 @@ pub(crate) async fn execute_js_for_window(
         fullscreen_supported,
         traversable,
         group,
+        initial_window,
     )
     .await
 }
@@ -7356,6 +7480,7 @@ async fn execute_js_with_presentation(
     fullscreen_supported: bool,
     traversable: crate::js::TraversableState,
     group: Option<crate::js::TraversableLink>,
+    initial_window: Option<tokio::sync::watch::Receiver<crate::core::WindowEnvironment>>,
 ) -> Response {
     // HTML #populating-a-session-history-entry: these responses never create
     // a Document, even when they advertise an HTML media type. The frontend
@@ -7413,11 +7538,11 @@ async fn execute_js_with_presentation(
     let mut prefetched_sheets = None;
     let mut prefetched_frames = FrameDocuments::default();
     let mut document_creation_time = None;
-    // A frame's own scripts determine whether it needs a resident realm.
+    // A frame's own scripts or rendering work can need a resident realm.
     // The inert prefetch retains distinct navigation records, which can be
     // handed to the actor if a fetched child turns out to contain scripts.
     let lower_html = html.to_ascii_lowercase();
-    let mut scripted_frames = lower_html.contains("<iframe") || lower_html.contains("<frame");
+    let mut frames_need_live_dom = lower_html.contains("<iframe") || lower_html.contains("<frame");
     // A group's traversables keep their Windows for each other: none of its
     // Documents is presented without a page actor.
     if group.is_none()
@@ -7438,6 +7563,8 @@ async fn execute_js_with_presentation(
         document_creation_time = Some(crate::performance::now_ms());
         let needs_live_dom = {
             let mut probe = crate::js::css_prepare(&html, viewport, cell_px);
+            probe.set_doc_url(Some(response.url.clone()));
+            probe.set_device_pixel_ratio(device_pixel_ratio);
             probe.attach_external_sheets(&sheets);
             crate::js::needs_live_dom(&probe)
                 // HTML #media-elements: a graphical frontend plays media
@@ -7448,8 +7575,7 @@ async fn execute_js_with_presentation(
         // scripts (webring widgets, counters) even when the parent has none.
         // Only the live actor executes them, so a scripted frame document
         // promotes the page; otherwise the fetched frames are reused.
-        let lower = html.to_ascii_lowercase();
-        let frames = if !needs_live_dom && (lower.contains("<iframe") || lower.contains("<frame")) {
+        let frames = if !needs_live_dom && frames_need_live_dom {
             let base = base_with_doc_base(&html, &response.url);
             Some(
                 prefetch_frame_documents(
@@ -7465,8 +7591,15 @@ async fn execute_js_with_presentation(
         } else {
             None
         };
-        scripted_frames = frames.as_ref().is_some_and(FrameDocuments::scripted);
-        if !needs_live_dom && !scripted_frames {
+        frames_need_live_dom = if let Some(frames) = &frames {
+            frames.scripted()
+                || frames
+                    .has_auto_content_visibility(viewport, cell_px, device_pixel_ratio)
+                    .await
+        } else {
+            false
+        };
+        if !needs_live_dom && !frames_need_live_dom {
             if let Some(client) = &response.service_client {
                 client.client().set_execution_ready();
             }
@@ -7723,6 +7856,7 @@ async fn execute_js_with_presentation(
         viewport,
         cell_px,
         device_pixel_ratio,
+        initial_window,
         screen_position,
         terminal_presentation,
         externals: Vec::new(),
@@ -7734,7 +7868,7 @@ async fn execute_js_with_presentation(
         service_client: response.service_client.clone(),
         prefetched_frames,
         resume_static: false,
-        scripted_frames,
+        frames_need_live_dom,
         last_modified: document_last_modified(&response.url, &response.headers),
         document_encoding,
         content_type: media.clone(),
@@ -8101,6 +8235,25 @@ async fn fetch_page_sheets_for_client(
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
 ) -> Vec<PageSheet> {
+    fetch_page_sheets_for_client_recording_failures(
+        html,
+        page_url,
+        encoding,
+        referrer_policy,
+        service_worker,
+        None,
+    )
+    .await
+}
+
+async fn fetch_page_sheets_for_client_recording_failures(
+    html: &str,
+    page_url: &Url,
+    encoding: &'static encoding_rs::Encoding,
+    referrer_policy: crate::referrer_policy::ReferrerPolicy,
+    service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
+    mut failed: Option<&mut Vec<String>>,
+) -> Vec<PageSheet> {
     let base = base_with_doc_base(html, page_url);
     let origin = service_worker
         .as_ref()
@@ -8147,7 +8300,12 @@ async fn fetch_page_sheets_for_client(
     .into_iter()
     .filter_map(|(raw, charset, resolved, resp, cors_mode)| {
         let url = resolved?;
-        let (response, opaque) = resp?.filter_link_stylesheet()?;
+        let Some((response, opaque)) = resp.and_then(Response::filter_link_stylesheet) else {
+            if let Some(failed) = &mut failed {
+                failed.push(url.to_string());
+            }
+            return None;
+        };
         let environment = charset
             .as_deref()
             .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
@@ -9596,28 +9754,12 @@ async fn css_only_with_sheets(
         response.url.to_string(),
         document_font_faces(&html, &sheets, &response.url, referrer_policy),
     )]);
-    for (frame_url, markup, encoding, frame_policy, owner, path) in frames.documents() {
-        let frame_base = base_with_doc_base(markup, frame_url);
-        let context = owner
-            .as_ref()
-            .and_then(crate::trust_js_backend::service_worker_fetch::for_document);
-        let fetched =
-            fetch_page_sheets_for_client(markup, frame_url, encoding, frame_policy, context).await;
+    for (frame_url, markup, frame_policy, path) in frames.documents() {
+        let fetched = frames.load_sheets(path).await;
         font_faces.insert(
             frame_url.to_string(),
-            document_font_faces(markup, &fetched, frame_url, frame_policy),
+            document_font_faces(markup, &fetched.sheets, frame_url, frame_policy),
         );
-        let mut scoped = Vec::new();
-        for mut sheet in fetched {
-            if let Some(source) = sheet.link_href.take() {
-                match frame_base.join(&source) {
-                    Ok(url) => sheet.link_href = Some(url.to_string()),
-                    Err(_) => continue,
-                }
-            }
-            scoped.push(sheet);
-        }
-        frames.set_sheets(path, scoped);
     }
     let mut font_data = StaticFontData::default();
     let font_demands = std::sync::Arc::new(crate::font_system::FontDemands::default());
@@ -12034,10 +12176,9 @@ fn field_from_arena(
         }
         "select" => {
             // HTML #concept-select-option-list and #concept-option-selectedness.
+            // An empty select still has a CSS control box. Its empty option
+            // list contributes no entries during form submission.
             let select = select_control_from_arena(dom, id);
-            if select.options.is_empty() {
-                return None;
-            }
             let options = select
                 .options
                 .iter()
@@ -12453,6 +12594,7 @@ mod tests {
             true,
             crate::js::TraversableState::SHOWN,
             Some(closed_group),
+            None,
         )
         .await;
         assert!(response.live.is_none());
@@ -16536,9 +16678,207 @@ mod tests {
                 true,
                 crate::js::TraversableState::SHOWN,
                 None,
+                None,
             )
             .await;
             assert_eq!(response.live.is_some(), live, "{inner}");
+        }
+    }
+
+    #[tokio::test]
+    async fn content_visibility_auto_keeps_scriptless_documents_and_frames_rendering() {
+        // CSS Containment 2 #cv-notes: initial on-screen auto content is
+        // visible in the first completed rendering, including a srcdoc.
+        let painted = |rendered: &RenderedPage| {
+            rendered.layout.paint.primitives.iter().any(|command| {
+                matches!(command, crate::render::DisplayCommand::GlyphRun { shaped, .. }
+                    if shaped.text.contains("Visible"))
+            })
+        };
+        for (framed, mode, live) in [
+            (false, "auto", true),
+            (true, "auto", true),
+            (false, "hidden", false),
+            (true, "hidden", false),
+        ] {
+            let content = format!(
+                "<!doctype html><style>section{{content-visibility:{mode}}}</style>\
+                 <section><p>Visible</p></section>"
+            );
+            let html = if framed {
+                format!("<!doctype html><iframe srcdoc='{content}'></iframe>")
+            } else {
+                content
+            };
+            let response = Response {
+                internal: None,
+                service_client: None,
+                url: parse_url("https://example.test/content-visibility").unwrap(),
+                status: 200,
+                status_text: String::new(),
+                content_type: "text/html".into(),
+                headers: Vec::new(),
+                body: html.into_bytes(),
+                rendered: None,
+                js: None,
+                blobs: None,
+                live: None,
+                images: None,
+                declarative_refresh: None,
+                challenge: None,
+                from_post: false,
+                timing: None,
+                referrer: String::new(),
+                referrer_policy: None,
+            };
+            let response = execute_js_with_presentation(
+                response,
+                (800, 600),
+                (1, 1),
+                1.,
+                (0, 0),
+                Default::default(),
+                false,
+                true,
+                crate::js::TraversableState::SHOWN,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(response.live.is_some(), live, "{framed}/{mode}");
+            let first = response.rendered.as_deref().is_some_and(painted);
+            if !live {
+                assert!(!first, "{framed}/{mode}");
+            } else if !first {
+                let mut live = response.live.unwrap();
+                let ready = tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(event) = live.events.recv().await {
+                        if let crate::js::PageEvt::Updated { outcome, .. } = event {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if outcome.rendered.as_deref().is_some_and(painted) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                })
+                .await
+                .unwrap_or(false);
+                assert!(ready, "{framed}/{mode}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn content_visibility_auto_promoted_frames_reuse_fetched_stylesheets_and_imports() {
+        // HTML #rel-stylesheet: the parser completes recognized outcomes.
+        // Changes from a load handler supersede the already-queued result
+        // and delay the child and iframe load events until the new sheet.
+        let server = referer_server::Server::start_async(|path| async move {
+            if matches!(path.as_str(), "/child/next.css" | "/child/current.css") {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+            let (mime, body) = match path.as_str() {
+                "/page" => (
+                    "text/html",
+                    r#"<!doctype html><iframe src=/child/page
+                        onload="this.contentDocument.getElementById('witness').append(' iframe')"></iframe>"#,
+                ),
+                "/child/page" => (
+                    "text/html",
+                    r#"<!doctype html><link rel=stylesheet href=frame.css
+                        onload="if (this.dataset.loaded) document.getElementById('witness').append(' next');
+                        else { this.dataset.loaded = 'yes'; document.getElementById('witness').append(' first');
+                            this.href = 'next.css'; document.getElementById('target').href = 'current.css'; }">
+                        <link rel=stylesheet id=target href=obsolete.css
+                            onload="const section = document.querySelector('section');
+                            document.getElementById('witness').append(' ' + getComputedStyle(section).color);">
+                        <link rel=stylesheet href=wrong-mime.css
+                            onerror="document.getElementById('witness').append(' error')">
+                        <body onload="document.getElementById('witness').append(' window')">
+                        <section><p id=witness>trace</p></section>"#,
+                ),
+                "/child/frame.css" => ("text/css", "@import 'auto.css';"),
+                "/child/auto.css" | "/child/next.css" => {
+                    ("text/css", "section { content-visibility:auto }")
+                }
+                "/child/obsolete.css" => ("text/css", "section { color:rgb(120,0,0) }"),
+                "/child/current.css" => ("text/css", "section { color:rgb(0,120,0) }"),
+                "/child/wrong-mime.css" => ("text/plain", "not a CSS MIME type"),
+                _ => ("text/plain", ""),
+            };
+            let headers = if path == "/child/wrong-mime.css" {
+                "X-Content-Type-Options: nosniff\r\n"
+            } else {
+                ""
+            };
+            (mime.to_string(), headers.to_string(), body.as_bytes().to_vec())
+        })
+        .await;
+        let url = parse_url(&format!("{}/page", server.base)).unwrap();
+        let response = fetch(&Request::get(url)).await.unwrap();
+        let response = execute_js_with_presentation(
+            response,
+            (800, 600),
+            (1, 1),
+            1.,
+            (0, 0),
+            Default::default(),
+            false,
+            true,
+            crate::js::TraversableState::SHOWN,
+            None,
+            None,
+        )
+        .await;
+        let mut live = response.live.expect("auto frame needs a page actor");
+        let trace = |html: &str| {
+            html.split_once("id=\"witness\">")
+                .and_then(|(_, after)| after.split_once("</p>"))
+                .map(|(text, _)| text.to_owned())
+                .filter(|text| text.ends_with(" window iframe"))
+        };
+        let ready = if let Some(trace) = trace(&String::from_utf8_lossy(&response.body)) {
+            trace
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match live.events.recv().await {
+                        Some(crate::js::PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if let Some(trace) = trace(&html) {
+                                break trace;
+                            }
+                        }
+                        Some(crate::js::PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("actor ended before link load"),
+                    }
+                }
+            })
+            .await
+            .expect("the frame's stylesheets did not complete")
+        };
+        assert!(ready.starts_with("trace first"), "{ready}");
+        assert!(ready.contains(" error"), "{ready}");
+        assert!(ready.contains(" next"), "{ready}");
+        assert_eq!(ready.matches("rgb(").count(), 1, "{ready}");
+        assert!(ready.contains("rgb(0, 120, 0)"), "{ready}");
+        let requests = server.log.lock().unwrap();
+        for path in [
+            "/child/page",
+            "/child/frame.css",
+            "/child/auto.css",
+            "/child/next.css",
+            "/child/obsolete.css",
+            "/child/current.css",
+            "/child/wrong-mime.css",
+        ] {
+            assert_eq!(
+                requests.iter().filter(|(seen, _)| seen == path).count(),
+                1,
+                "{path}: {requests:?}"
+            );
         }
     }
 
@@ -16622,6 +16962,7 @@ mod tests {
                 terminal,
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
             )
             .await;
@@ -16975,6 +17316,108 @@ mod tests {
         // (local snapshot c4aab9ee4477). The wait for a deferred script is a
         // rendering opportunity while the document is interactive.
         assert_first_render_during_deferred_script_wait("", "").await;
+    }
+
+    #[tokio::test]
+    async fn earlier_deferred_script_repaints_while_a_later_script_is_still_waiting() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // HTML #execute-the-deferred-scripts spins the event loop while a
+        // later script awaits its response. The rendering task source can
+        // present an earlier script's DOM changes before DOMContentLoaded.
+        let html = r#"<!doctype html><head>
+            <style>textarea{box-sizing:border-box;width:180px}</style>
+            <script defer src="/compose.js"></script><script defer src="/later.js"></script>
+            </head><body><main id="app"><p id="out">Shell</p></main><script>
+            document.addEventListener("DOMContentLoaded", () => {
+                document.getElementById("out").append("|DOM:" + document.readyState);
+            });
+            </script></body>"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_compose, compose_ready) = tokio::sync::watch::channel(false);
+        let (release_later, later_ready) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut compose_ready = compose_ready.clone();
+                let mut later_ready = later_ready.clone();
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let request = read_line(&mut socket).await.unwrap();
+                    while !read_line(&mut socket).await.unwrap().is_empty() {}
+                    let (mime, text) = match request.split_ascii_whitespace().nth(1) {
+                        Some("/page") => ("text/html", html),
+                        Some("/compose.js") => {
+                            compose_ready.wait_for(|ready| *ready).await.unwrap();
+                            (
+                                "text/javascript",
+                                r#"const field = document.createElement("textarea");
+                                field.textContent = "Native composer";
+                                document.getElementById("app").prepend(field);
+                                document.getElementById("out").append("|early:" + document.readyState);"#,
+                            )
+                        }
+                        Some("/later.js") => {
+                            later_ready.wait_for(|ready| *ready).await.unwrap();
+                            (
+                                "text/javascript",
+                                r#"document.getElementById("out").append("|later:" + document.readyState);"#,
+                            )
+                        }
+                        _ => panic!("unexpected fixture request {request}"),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    socket
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+
+        let url = parse_url(&format!("http://{address}/page")).unwrap();
+        let response = fetch(&Request::get(url)).await.unwrap();
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_js(response, (80, 24), (8, 16), Default::default()),
+        )
+        .await
+        .expect("initial shell waited for a deferred script");
+        assert!(response.js.as_ref().unwrap().before_dom_content_loaded);
+        assert!(!String::from_utf8_lossy(&response.body).contains("Native composer"));
+        let mut live = response.live.take().expect("the parser is still running");
+
+        release_compose.send(true).unwrap();
+        let mut styled_composer = false;
+        let middle = live_render_snapshot_after(&mut live, "|early:interactive", |outcome| {
+            assert!(outcome.before_dom_content_loaded);
+            if let Some(rendered) = &outcome.rendered {
+                styled_composer |= rendered.rich_editors.keys().any(|node| {
+                    rendered
+                        .layout
+                        .boxes
+                        .get(node)
+                        .is_some_and(|rect| rect.width == 180.0)
+                });
+            }
+        })
+        .await;
+        assert!(styled_composer && middle.contains("Native composer"));
+        assert!(!middle.contains("|later:") && !middle.contains("|DOM:"));
+
+        release_later.send(true).unwrap();
+        live_render_snapshot_after(
+            &mut live,
+            "|early:interactive|later:interactive|DOM:interactive",
+            |outcome| assert!(!outcome.before_dom_content_loaded),
+        )
+        .await;
+        server.abort();
     }
 
     #[tokio::test]
@@ -19565,6 +20008,7 @@ mod tests {
                 Default::default(),
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
             )
             .await
@@ -25255,6 +25699,15 @@ pub(crate) mod referer_server {
         pub(crate) async fn start(
             route: impl Fn(&str) -> (String, String, Vec<u8>) + Send + Sync + 'static,
         ) -> Self {
+            Self::start_async(move |path| std::future::ready(route(&path))).await
+        }
+
+        pub(crate) async fn start_async<F>(
+            route: impl Fn(String) -> F + Send + Sync + 'static,
+        ) -> Self
+        where
+            F: std::future::Future<Output = (String, String, Vec<u8>)> + Send + 'static,
+        {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let log: Log = Arc::default();
@@ -25288,7 +25741,7 @@ pub(crate) mod referer_server {
                                 .map(|(_, value)| value.trim().to_string())
                         });
                         record.lock().unwrap().push((path.clone(), referer));
-                        let (content_type, headers, body) = route(&path);
+                        let (content_type, headers, body) = route(path).await;
                         let mut response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{headers}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
                             body.len()

@@ -515,6 +515,100 @@ mod tests {
     }
 
     #[test]
+    fn structural_edits_retain_layout_outside_changed_generated_values() {
+        use crate::dom::{GeneratedContent, JournalDelta, PseudoEl};
+
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom = Dom::parse_document(
+            r#"<style>
+                body {counter-reset:note; quotes:'[' ']' '(' ')'}
+                #editor.deep::before {content:no-open-quote}
+                #container {container-type:inline-size; width:180px}
+                li {counter-increment:note}
+                @container (width >= 200px) { li {counter-increment:note 2} }
+                li::before {content:counter(note) open-quote}
+                li::after {content:close-quote}
+            </style><main><div id=editor contenteditable>draft</div>
+            <section id=container><ol id=list reversed start=3><li id=first>first</li>
+            <li id=explicit value=8>explicit</li><li id=last>last</li></ol></section>
+            <aside id=stable>independent</aside></main>"#,
+        );
+        let editor = dom.get_by_id("editor").unwrap();
+        let first = dom.get_by_id("first").unwrap();
+        let explicit = dom.get_by_id("explicit").unwrap();
+        let last = dom.get_by_id("last").unwrap();
+        let stable = dom.get_by_id("stable").unwrap();
+        let opening = |dom: &Dom, id, text: &str| {
+            assert_eq!(
+                dom.pseudo_content_items(id, PseudoEl::Before),
+                Some(vec![GeneratedContent::Text(text.into())])
+            );
+        };
+        let marker = |dom: &Dom, id, number| {
+            assert!(
+                dom.css_list_marker(id, "decimal")
+                    .starts_with(&format!("{number}."))
+            );
+        };
+        measure(&dom);
+        marker(&dom, first, 3);
+        marker(&dom, explicit, 8);
+        marker(&dom, last, 7);
+        opening(&dom, first, "1[");
+
+        let span = dom.create_element("span");
+        dom.append(editor, span);
+        assert!(equivalent_to_cold(&mut dom).tree_hits > 0);
+        measure(&dom);
+        dom.detach(span);
+        assert!(equivalent_to_cold(&mut dom).tree_hits > 0);
+
+        // An early content read must reconcile the preceding layout, too.
+        measure(&dom);
+        assert!(dom.box_tree_cache.borrow().entries.contains_key(&stable));
+        let cursor = dom.paint_journal().cursor();
+        dom.set_attr(editor, "class", "deep");
+        opening(&dom, first, "1(");
+        assert!(dom.box_tree_cache.borrow().entries.contains_key(&stable));
+        let JournalDelta::Roots(roots) = dom.paint_journal().since(cursor) else {
+            panic!("generated quote changes must journal their owning boxes");
+        };
+        assert!(roots.iter().any(|root| root.node == first));
+        assert!(equivalent_to_cold(&mut dom).tree_hits > 0);
+
+        measure(&dom);
+        dom.set_attr(explicit, "value", "4");
+        marker(&dom, last, 3);
+        equivalent_to_cold(&mut dom);
+
+        measure(&dom);
+        dom.insert_before(dom.get_by_id("list").unwrap(), last, Some(first));
+        marker(&dom, first, 2);
+        equivalent_to_cold(&mut dom);
+
+        measure(&dom);
+        dom.set_attr(dom.get_by_id("container").unwrap(), "style", "width:220px");
+        equivalent_to_cold(&mut dom);
+        opening(&dom, first, "4(");
+
+        // An automatically reversed list's new last item also renumbers
+        // earlier items. Removing it again restores the previous markers.
+        let list = dom.get_by_id("list").unwrap();
+        dom.remove_attr(list, "start");
+        dom.remove_attr(explicit, "value");
+        measure(&dom);
+        marker(&dom, first, 2);
+        let added = dom.create_element("li");
+        dom.append(list, added);
+        marker(&dom, first, 3);
+        assert!(equivalent_to_cold(&mut dom).tree_hits > 0);
+        measure(&dom);
+        dom.detach(added);
+        marker(&dom, first, 2);
+        assert!(equivalent_to_cold(&mut dom).tree_hits > 0);
+    }
+
+    #[test]
     fn referenced_svg_mutations_do_not_leave_shared_resources_stale() {
         let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut dom = Dom::parse_document(

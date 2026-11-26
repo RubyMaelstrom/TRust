@@ -621,9 +621,12 @@ fn expanded_in(property: &str, value: &str, quirks: bool) -> Vec<(String, String
         return vec![];
     };
     let expanded = longhands(&name, &value);
+    // CSSOM #parse-a-css-value and CSS Conditional 3 #support-definition
+    // use the same grammar as a declaration in a stylesheet. Keep relative
+    // units in the declaration and use their length type for validation.
     if expanded
         .iter()
-        .any(|(name, value)| !accepts_longhand(name, value))
+        .any(|(name, value)| !accepts_longhand(name, &grammar_lengths(value)))
     {
         return vec![];
     }
@@ -939,6 +942,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         // WHATWG Compatibility #css-keyword-mappings: `-webkit-sticky`.
         "position" => one_of("static relative absolute fixed sticky -webkit-sticky"),
         // CSS Display 4 #visibility.
+        "content-visibility" => one_of("visible hidden auto"),
         "visibility" => one_of("visible hidden force-hidden collapse"),
         "box-sizing" => one_of("content-box border-box"),
         // CSS UI 4 #appearance-switching, including the compatibility values.
@@ -1294,7 +1298,12 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
             .unwrap_or_default()
         }
         "grid-row" | "grid-column" | "grid-area" => v.join(" / "),
-        "gap" | "place-items" | "place-self" | "place-content" | "overflow"
+        "gap"
+        | "place-items"
+        | "place-self"
+        | "place-content"
+        | "overflow"
+        | "contain-intrinsic-size"
             if v.len() == 2 && v[0] == v[1] =>
         {
             v[0].into()
@@ -1463,6 +1472,7 @@ const SERIALIZED_SHORTHANDS: &[&str] = &[
     "grid-row",
     "grid-column",
     "gap",
+    "contain-intrinsic-size",
     "place-content",
     "place-items",
     "place-self",
@@ -1574,13 +1584,14 @@ fn serialize(declarations: &Declarations, internal: bool) -> String {
                     .collect();
                 if let (Some(first), Some(last)) = (indices.first(), indices.last())
                     && declarations[*first..=*last].iter().any(|(name, _, _)| {
-                        logical_mapping_group(name).is_some_and(|(group, logical)| {
-                            names.iter().any(|longhand| {
-                                logical_mapping_group(longhand).is_some_and(|(other, mapping)| {
-                                    group == other && logical != mapping
+                        !names.contains(name)
+                            && logical_mapping_group(name).is_some_and(|(group, logical)| {
+                                names.iter().any(|longhand| {
+                                    logical_mapping_group(longhand).is_some_and(
+                                        |(other, mapping)| group == other && logical != mapping,
+                                    )
                                 })
                             })
-                        })
                     })
                 {
                     continue;
@@ -1763,6 +1774,10 @@ fn resolved_shorthand_of(name: &str, longhand: &dyn Fn(&str) -> Option<String>) 
         None => String::new(),
     };
     Some(match name {
+        "contain-intrinsic-size" => pair(all(&[
+            "contain-intrinsic-width",
+            "contain-intrinsic-height",
+        ])),
         "margin" | "padding" => four(sides(&|side| format!("{name}-{side}"))),
         "inset" => four(sides(&|side| side.to_string())),
         "border-width" | "border-style" | "border-color" => {
@@ -2206,6 +2221,25 @@ mod tests {
     }
 
     #[test]
+    fn cssom_line_height_units_share_the_stylesheet_grammar() {
+        for (property, value) in [
+            ("height", "1lh"),
+            ("width", "2rlh"),
+            ("line-height", "calc(1rlh + 1px)"),
+            ("block-size", "max(1lh, 40%)"),
+        ] {
+            assert!(supports(property, value), "{property}: {value}");
+            assert_eq!(
+                expanded(property, value),
+                [(property.into(), value.into(), false)]
+            );
+        }
+        assert!(!supports("height", "-1lh"));
+        assert!(!supports("height", "1lh junk"));
+        assert!(!supports("height", "calc(1lh + 1s)"));
+    }
+
+    #[test]
     fn declared_numbers_serialize_as_cssom_components() {
         // CSSOM #serialize-a-css-component-value: a declared <number>,
         // <percentage> or dimension reads back in its shortest form with a
@@ -2369,6 +2403,57 @@ mod tests {
             ("e", "font", "16px sans-serif"),
         ] {
             assert_eq!(value(id, property), expected, "#{id} {property}");
+        }
+    }
+
+    #[test]
+    fn contain_intrinsic_size_parses_and_serializes_physical_and_logical_longhands() {
+        for invalid in ["auto", "-1px", "2%", "10px auto", "none none none", "2px 3"] {
+            assert!(
+                expanded("contain-intrinsic-size", invalid).is_empty(),
+                "{invalid}"
+            );
+        }
+        for (specified, serialization) in [
+            ("none none", "none"),
+            ("auto 1px auto 1px", "auto 1px"),
+            ("auto 2em none", "auto 2em none"),
+            ("3px auto none", "3px auto none"),
+        ] {
+            assert_eq!(
+                get(
+                    "contain-intrinsic-size",
+                    &expanded("contain-intrinsic-size", specified)
+                ),
+                serialization,
+            );
+        }
+        let dom = Dom::parse_document(
+            "<!doctype html><div id=a style='font-size:10px; --s:auto 2em none; \
+                contain-intrinsic-size:var(--s)'></div>\
+             <div id=b style='writing-mode:vertical-rl; contain-intrinsic-size:3px 5px; \
+                contain-intrinsic-inline-size:7px'></div>\
+             <div id=c style='contain-intrinsic-size:9px; \
+                contain-intrinsic-size:var(--bad,2%)'></div>\
+             <div id=d style='content-visibility:auto; font-size:10px; \
+                contain-intrinsic-size:calc(5px - 6px) 2em'>\
+               <div id=e style='font-size:30px; contain-intrinsic-size:inherit'></div></div>",
+        );
+        for (id, property, expected) in [
+            ("a", "contain-intrinsic-size", "auto 20px none"),
+            ("b", "contain-intrinsic-width", "3px"),
+            ("b", "contain-intrinsic-height", "7px"),
+            ("b", "contain-intrinsic-block-size", "3px"),
+            ("c", "contain-intrinsic-size", "none"),
+            ("d", "contain-intrinsic-size", "auto 0px auto 20px"),
+            ("e", "contain-intrinsic-size", "auto 0px auto 20px"),
+        ] {
+            assert_eq!(
+                dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), property)
+                    .as_deref(),
+                Some(expected),
+                "#{id} {property}",
+            );
         }
     }
 

@@ -28,7 +28,9 @@ pub(crate) mod color_scheme;
 mod color_well;
 mod compute;
 mod computed_cache;
+mod contain_intrinsic;
 mod container_queries;
+mod content_visibility;
 mod counter_styles;
 pub(crate) mod cssom;
 pub(crate) mod custom_registry;
@@ -749,6 +751,7 @@ pub struct Dom {
     /// Whether some node carries an `inert` attribute or a presentation
     /// `data-trust-blocked` marker, as of DOM `epoch` (`may_be_inert`).
     inert_attributes: std::cell::Cell<(u64, bool)>,
+    content_visibility: content_visibility::State,
     /// DOM #signal-slot-list and each slot's last signalled assignment.
     slot_signals: slotting::SlotSignals,
     /// Custom element registry associations (see `custom_registry`).
@@ -843,6 +846,7 @@ pub struct Dom {
     parsed_sheets: RefCell<sheet_cache::Cache>,
     /// Layout-provided query-container content sizes, in untransformed CSS px.
     container_sizes: RefCell<FxHashMap<NodeId, [f32; 2]>>,
+    contain_intrinsic_sizes: RefCell<contain_intrinsic::Observations>,
     container_dependencies: RefCell<container_queries::Dependencies>,
     /// Memoized inherited `computed_value` results, keyed (node, property).
     /// `style_value_epoch` expires broad changes; dependency invalidation
@@ -855,7 +859,7 @@ pub struct Dom {
     /// property inherited; a deep application tree otherwise re-walks the
     /// same ancestor chain for every `var()` in every resolved box property.
     custom_prop_cache: RefCell<CustomPropCache>,
-    generated_cache: RefCell<Option<((u64, u64), generated::Generated)>>,
+    generated_cache: RefCell<Option<generated::CacheEntry>>,
     /// Memoized selector-match results for the current epoch: for an element,
     /// the indices (into its tree scope's rule vec) of every author rule whose
     /// selector matches it. Selector matching is the cascade's dominant cost on
@@ -1353,6 +1357,7 @@ impl Dom {
             slot_directory: _,
             document_orders,
             inert_attributes: _,
+            content_visibility,
             slot_signals: _,
             ce_registries,
             media_tracks,
@@ -1386,6 +1391,7 @@ impl Dom {
             slot_assignments,
             parsed_sheets,
             container_sizes,
+            contain_intrinsic_sizes,
             container_dependencies,
             computed_cache,
             style_sharing,
@@ -1708,6 +1714,10 @@ impl Dom {
             }
             Err(_) => unavailable += 1,
         }
+        match contain_intrinsic_sizes.try_borrow() {
+            Ok(observations) => bytes = bytes.saturating_add(observations.retained_bytes()),
+            Err(_) => unavailable += 1,
+        }
 
         match computed_cache.try_borrow() {
             Ok(cache) => {
@@ -1756,8 +1766,8 @@ impl Dom {
         }
         match generated_cache.try_borrow() {
             Ok(cache) => {
-                if let Some((_, value)) = cache.as_ref() {
-                    bytes = bytes.saturating_add(value.retained_bytes());
+                if let Some(entry) = cache.as_ref() {
+                    bytes = bytes.saturating_add(entry.value.retained_bytes());
                 }
             }
             Err(_) => unavailable = unavailable.saturating_add(1),
@@ -1932,6 +1942,7 @@ impl Dom {
         fixed_set!(render_clickables, NodeId);
         fixed_set!(hover_chain, NodeId);
         bytes += focused_areas.capacity() * std::mem::size_of::<(NodeId, NodeId)>();
+        bytes += content_visibility.retained_bytes();
         fixed_set!(popover_open, NodeId);
         bytes = bytes.saturating_add(
             (top_layer.capacity() + top_layer_removed.capacity())
@@ -2022,6 +2033,7 @@ impl Dom {
             slot_directory: std::sync::OnceLock::new(),
             document_orders: RefCell::default(),
             inert_attributes: std::cell::Cell::new((u64::MAX, true)),
+            content_visibility: Default::default(),
             slot_signals: slotting::SlotSignals::default(),
             ce_registries: custom_registry::State::default(),
             media_tracks: media_tracks::State::default(),
@@ -2055,6 +2067,7 @@ impl Dom {
             slot_assignments: RefCell::new(SlotAssignments::default()),
             parsed_sheets: RefCell::new(sheet_cache::Cache::default()),
             container_sizes: RefCell::new(FxHashMap::default()),
+            contain_intrinsic_sizes: Default::default(),
             container_dependencies: RefCell::new(container_queries::Dependencies::default()),
             computed_cache: RefCell::new(((u64::MAX, u64::MAX), computed_cache::Values::default())),
             style_sharing: RefCell::new(style_sharing::State::default()),
@@ -3112,6 +3125,11 @@ impl Dom {
         std::mem::take(&mut self.dirty)
     }
 
+    /// Observe pending DOM changes without consuming the next paint's flag.
+    pub(crate) fn has_unpresented_changes(&self) -> bool {
+        self.dirty
+    }
+
     /// Number of live native nodes, not an identity upper bound.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
@@ -3197,24 +3215,30 @@ impl Dom {
     }
 
     fn record_geometry_dirty(&mut self, id: NodeId, kind: DirtyKind) {
-        // CSS Lists 3 / Content 3: counters and quote depth can affect later
-        // sibling subtrees. Until their dependencies have a narrower proof,
-        // mutations of a document using them require a complete layout pass.
-        let generated_dependency = self
+        // CSS Lists 3 #inheriting-counters and CSS Content 3 #quote-values:
+        // counters and quotes can change earlier or later formatting
+        // branches. Settle their generated values before reusing layout.
+        let check_generated = self
             .generated_cache
             .get_mut()
-            .as_ref()
-            .is_some_and(|(_, g)| g.dynamic)
+            .as_mut()
+            .is_some_and(|entry| {
+                entry.check_retained_layout |= entry.value.dynamic;
+                entry.check_retained_layout
+            });
+        if check_generated
             || self.attr(id, "style").is_some_and(|v| {
                 let v = v.to_ascii_lowercase();
                 v.contains("counter-") || v.contains("quotes:")
-            });
-        if generated_dependency {
+            })
+        {
             if casc_diag_on() {
                 eprintln!("DIAGINVALID generated node={id} kind={kind:?}");
             }
-            self.layout_cache.get_mut().clear();
-            self.box_tree_cache.get_mut().clear();
+            if !check_generated {
+                self.layout_cache.get_mut().clear();
+                self.box_tree_cache.get_mut().clear();
+            }
             self.dirty_attributed = false;
             self.unattributed_geometry_change();
         }
@@ -3651,12 +3675,10 @@ impl Dom {
                 Some("absolute" | "fixed")
             )
             || self.size_container_kind(id) != 0
-            || self
-                .computed_value_resolved(id, "contain")
-                .is_some_and(|v| {
-                    v.split_whitespace()
-                        .any(|p| matches!(p, "layout" | "paint" | "strict" | "content"))
-                })
+            || {
+                let c = self.used_containment(id);
+                c.layout || c.paint
+            }
         {
             return false;
         }
@@ -3755,17 +3777,8 @@ impl Dom {
             return true;
         }
         // Layout containment (CSS Containment L2) establishes one explicitly.
-        if let Some(c) = self.computed_style(id, "contain")
-            && c.split_whitespace().any(|t| {
-                matches!(
-                    t.to_ascii_lowercase().as_str(),
-                    "layout" | "paint" | "size" | "content" | "strict"
-                )
-            })
-        {
-            return true;
-        }
-        false
+        let c = self.used_containment(id);
+        c.layout || c.paint || c.size == 2
     }
 
     /// The nearest ancestor (or `self`, for a `Content` change) of a mutation at
@@ -4201,14 +4214,7 @@ impl Dom {
             id,
             |typed| typed.paint_contained,
             |typed, contained| typed.paint_contained = Some(contained),
-            || {
-                self.computed_value_resolved(id, "contain")
-                    .is_some_and(|value| {
-                        value
-                            .split_whitespace()
-                            .any(|value| matches!(value, "paint" | "content" | "strict"))
-                    })
-            },
+            || self.used_containment(id).paint,
         )
     }
 
@@ -4843,6 +4849,7 @@ impl Dom {
             self.child_collection_changed(parent, id, false);
             self.note_picture_child_change(parent, id);
             self.note_track_parent_change(parent, id, false);
+            self.reset_auto_content_subtree_observations(id);
             self.clear_top_layer_disconnected();
         }
         if let Some(select) = affected_select {
@@ -5098,6 +5105,7 @@ impl Dom {
             old = self.nodes[child].next_sibling;
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
+            self.reset_auto_content_subtree_observations(child);
             let node = &mut self.nodes[child];
             node.parent = None;
             node.prev_sibling = None;
@@ -6242,7 +6250,8 @@ impl Dom {
     /// whole flat-tree subtree. Opacity is deliberately absent: a fully
     /// transparent box remains hit-testable.
     pub fn point_hit_testable(&self, id: NodeId) -> bool {
-        if self.visibility_hidden(id)
+        if self.inside_skipped_contents(id)
+            || self.visibility_hidden(id)
             || self
                 .computed_value(id, "pointer-events")
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
@@ -6941,6 +6950,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let _timer = StyleTimer::start();
         let parent_computed = || {
             let parent = self.style_parent(id)?;
+            if is_contain_intrinsic_longhand(name) {
+                return self.computed_value_resolved(parent, name);
+            }
             let value = self.computed_value(parent, name)?;
             // Inherit the parent's absolute line-height-based lengths, as
             // CSS Cascade 5 #inheriting requires for computed lengths.
@@ -7165,6 +7177,19 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             });
         }
         let value = self.computed_value_unschemed(id, name);
+        // CSSWG #8407 adjusts the computed intrinsic-size longhands even
+        // when their authored value does not include auto.
+        if is_contain_intrinsic_longhand(name)
+            && !value
+                .as_deref()
+                .is_some_and(|value| value.starts_with("auto "))
+            && self
+                .computed_value_unschemed(id, "content-visibility")
+                .as_deref()
+                == Some("auto")
+        {
+            return Some(format!("auto {}", value.as_deref().unwrap_or("none")));
+        }
         // A layout-facing read must distinguish the initial `none` from the
         // UA `auto` of an HTML control (CSS UI 4 #appearance-switching).
         // A var() substitution can also leave an invalid computed value.
@@ -7482,29 +7507,7 @@ impl Dom {
     /// #flex-items, CSS Grid 2 #grid-item-display). The container is the
     /// nearest ancestor that generates a box.
     fn display_is_blockified(&self, id: NodeId) -> bool {
-        if self
-            .computed_value(id, "float")
-            .is_some_and(|float| !float.trim().eq_ignore_ascii_case("none"))
-            || self
-                .computed_value(id, "position")
-                .is_some_and(|position| matches!(position.trim(), "absolute" | "fixed"))
-        {
-            return true;
-        }
-        let mut parent = self.style_parent(id);
-        while let Some(node) = parent {
-            match self.effective_display(node).as_deref() {
-                Some("contents") => parent = self.style_parent(node),
-                Some(display) => {
-                    return matches!(display, "flex" | "inline-flex" | "grid" | "inline-grid")
-                        || display
-                            .split_ascii_whitespace()
-                            .any(|word| matches!(word, "flex" | "grid"));
-                }
-                None => return false,
-            }
-        }
-        false
+        ComputeView(self).display_is_blockified(id)
     }
 
     /// CSSOM #serialize-a-css-value of a value read through
@@ -9967,18 +9970,48 @@ impl Dom {
             .cloned()
     }
 
-    fn generated_values(&self) -> std::cell::Ref<'_, generated::Generated> {
-        if self
+    /// Settle pending counter/quote changes before the box builder can return
+    /// a retained subtree without reading its markers and generated content.
+    pub(crate) fn prepare_generated_layout(&self) {
+        let pending = self
             .generated_cache
             .borrow()
             .as_ref()
-            .is_none_or(|(epoch, _)| *epoch != (self.epoch, self.style_value_epoch))
-        {
-            let values = generated::build(self);
-            *self.generated_cache.borrow_mut() =
-                Some(((self.epoch, self.style_value_epoch), values));
+            .is_some_and(|entry| entry.check_retained_layout);
+        if pending {
+            drop(self.generated_values());
         }
-        std::cell::Ref::map(self.generated_cache.borrow(), |v| &v.as_ref().unwrap().1)
+    }
+
+    fn generated_values(&self) -> std::cell::Ref<'_, generated::Generated> {
+        if self.generated_cache.borrow().as_ref().is_none_or(|entry| {
+            entry.stamp != (self.epoch, self.style_value_epoch) || entry.check_retained_layout
+        }) {
+            let values = generated::build(self);
+            let mut cache = self.generated_cache.borrow_mut();
+            let changed = cache
+                .as_ref()
+                .filter(|entry| entry.check_retained_layout)
+                .map_or_else(Vec::new, |entry| values.changed_origins(&entry.value));
+            *cache = Some(generated::CacheEntry {
+                stamp: (self.epoch, self.style_value_epoch),
+                value: values,
+                check_retained_layout: false,
+            });
+            drop(cache);
+            if !changed.is_empty() {
+                // CSS Pseudo 4 #generated-content and Lists 3 #marker-pseudo:
+                // these boxes belong to the originating element. Retire the
+                // affected boxes and formatting ancestors and tell the paint
+                // journal which owners changed. Detach already retires old
+                // parent paths that the owner's current ancestry cannot find.
+                let consumers = self.svg_dirty_consumers(&changed, false);
+                self.invalidate_layout_paths(changed.into_iter().chain(consumers));
+            }
+        }
+        std::cell::Ref::map(self.generated_cache.borrow(), |v| {
+            &v.as_ref().unwrap().value
+        })
     }
 
     pub(crate) fn css_list_marker(&self, id: NodeId, kind: &str) -> String {
@@ -10921,6 +10954,11 @@ impl Dom {
             // held by a pending invalidation or an active style consumer.
             std::rc::Rc::get_mut(&mut index).unwrap().font_sets = sets;
             *self.style_cache.get_mut() = Some((epoch, index));
+            // CSS Cascade 5 #computed: style rows can hold lengths computed
+            // against the old face (CSS Values 4 #font-relative-lengths).
+            // Their shared graph outlives node/value invalidations, but the
+            // new document font environment ends that reuse.
+            self.style_sharing.get_mut().clear_graph();
             self.touch();
         } else {
             *self.style_cache.get_mut() = Some((epoch, index));
@@ -11227,6 +11265,20 @@ impl Dom {
             .flatten()
             .filter(|rule| seen.insert(std::sync::Arc::as_ptr(&rule.data)))
             .collect::<Vec<_>>();
+        let animates_content_visibility = index
+            .keyframes
+            .values()
+            .any(|kf| kf.properties.contains_key("content-visibility"));
+        index.has_content_visibility = animates_content_visibility;
+        index.has_auto_content_visibility = animates_content_visibility;
+        for (_, (_, value)) in unique
+            .iter()
+            .flat_map(|rule| rule.decls.iter())
+            .filter(|(key, _)| key == "content-visibility")
+        {
+            index.has_content_visibility = true;
+            index.has_auto_content_visibility |= content_visibility::declaration_may_be_auto(value);
+        }
         index.has_opacity = unique
             .iter()
             .copied()
@@ -17854,13 +17906,15 @@ fn structural_simple(name: &str) -> Option<Vec<Structural>> {
     })
 }
 
-/// Parse an `of <selector-list>` clause: a NON-forgiving complex selector
-/// list (Selectors 4 §5.5) — any unparsable member (or a pseudo-element
-/// subject) invalidates the whole selector.
-fn parse_nth_of(sel: &str) -> Option<Vec<Complex>> {
+/// Selectors 4 §5.5 and CSS Cascade 6 #scope-scope both require a strict
+/// selector list in which pseudo-elements invalidate the selector.
+fn parse_selector_list_without_pseudo_elements(
+    sel: &str,
+    parse: impl Fn(&str) -> Option<Complex>,
+) -> Option<Vec<Complex>> {
     let mut out = Vec::new();
     for part in split_top_level(sel, ',') {
-        let cx = parse_complex(part.trim())?;
+        let cx = parse(part.trim())?;
         if cx.0.iter().any(|(_, c)| c.has_pseudo_element()) {
             return None;
         }
@@ -18917,7 +18971,10 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     };
                     let nth = parse_nth(nth_text)?;
                     let of = match of_sel {
-                        Some(sel) => Some(parse_nth_of(sel)?),
+                        Some(sel) => Some(parse_selector_list_without_pseudo_elements(
+                            sel,
+                            parse_complex,
+                        )?),
                         None => None,
                     };
                     compound.structural.push(Structural::Nth {
@@ -19846,6 +19903,13 @@ const PROPS: &[PropDef] = &[
     // Containment participates in formatting-context/subgrid eligibility in
     // both stylesheet and inline declarations (CSS Containment 2 §§3.2/3.4).
     prop("contain", false, true),
+    prop("content-visibility", false, true),
+    // CSS Logical 1 #box: shorthands that set both mappings, such as all,
+    // assign the physical properties last.
+    prop("contain-intrinsic-inline-size", false, true),
+    prop("contain-intrinsic-block-size", false, true),
+    prop("contain-intrinsic-width", false, true),
+    prop("contain-intrinsic-height", false, true),
     prop("grid-auto-flow", false, true),
     prop("grid-auto-columns", false, true),
     prop("grid-auto-rows", false, true),
@@ -19925,7 +19989,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "writing-mode" => Some("horizontal-tb"),
         "text-orientation" => Some("mixed"),
         // CSS Display 4 #visibility: inherited, initial visible.
-        "visibility" => Some("visible"),
+        "visibility" | "content-visibility" => Some("visible"),
         // CSS Overflow 3 #overflow-control and CSSOM #resolved-values:
         // the lack of an authored overflow value is `visible`, not an empty
         // string. A non-clipping box can have a large scrolling area; scripts
@@ -19995,6 +20059,10 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         | "resize"
         | "perspective"
         | "contain"
+        | "contain-intrinsic-width"
+        | "contain-intrinsic-height"
+        | "contain-intrinsic-inline-size"
+        | "contain-intrinsic-block-size"
         | "animation-name"
         | "animation-fill-mode"
         | "mask-image"
@@ -20361,6 +20429,8 @@ fn logical_to_physical(prop: &str) -> Option<&'static str> {
         "min-block-size" => "min-height",
         "max-inline-size" => "max-width",
         "max-block-size" => "max-height",
+        "contain-intrinsic-inline-size" => "contain-intrinsic-width",
+        "contain-intrinsic-block-size" => "contain-intrinsic-height",
         _ => return None,
     })
 }
@@ -20382,6 +20452,7 @@ fn logical_mapping_group(property: &str) -> Option<(&'static str, bool)> {
         "width" | "height" => "size",
         "min-width" | "min-height" => "min-size",
         "max-width" | "max-height" => "max-size",
+        "contain-intrinsic-width" | "contain-intrinsic-height" => "contain-intrinsic-size",
         "top" | "right" | "bottom" | "left" => "inset",
         _ => return None,
     };
@@ -20601,6 +20672,19 @@ fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
             .iter()
             .map(|name| (name.clone(), keyword.clone()))
             .collect();
+    }
+    if prop == "contain-intrinsic-size" {
+        let [width, height] = if wide_keyword(value).is_some() {
+            [value.to_owned(), value.to_owned()]
+        } else if let Some(axes) = properties::grammar::intrinsic_size_axes(value) {
+            axes
+        } else {
+            return Vec::new();
+        };
+        return vec![
+            ("contain-intrinsic-width".into(), width),
+            ("contain-intrinsic-height".into(), height),
+        ];
     }
     if prop == "text-decoration" {
         // CSS Text Decoration 4 #text-decoration-property: unordered line,
@@ -23207,6 +23291,8 @@ struct StyleIndex {
     /// Whether any rule sets `opacity` at all — lets `paint_suppressed` skip
     /// the opacity cascade entirely on the overwhelming majority of pages.
     has_opacity: bool,
+    has_content_visibility: bool,
+    has_auto_content_visibility: bool,
     /// Whether any rule targets `::first-letter`, so box construction looks
     /// for first-letter text only on pages that style it.
     has_first_letter: bool,
@@ -23492,6 +23578,8 @@ impl StyleIndex {
             properties,
             rule_bases,
             has_opacity,
+            has_content_visibility: _,
+            has_auto_content_visibility: _,
             has_first_letter,
             has_marker,
             has_placeholder,
@@ -24466,6 +24554,16 @@ fn is_match_parent(value: &str) -> bool {
 
 /// CSS Sizing 3 #sizing-properties and their CSS Logical 1 equivalents, plus
 /// `flex-basis`, whose value grammar is `content | <'width'>`.
+fn is_contain_intrinsic_longhand(property: &str) -> bool {
+    matches!(
+        property,
+        "contain-intrinsic-width"
+            | "contain-intrinsic-height"
+            | "contain-intrinsic-inline-size"
+            | "contain-intrinsic-block-size"
+    )
+}
+
 fn is_sizing_property(property: &str) -> bool {
     matches!(
         logical_to_physical(property).unwrap_or(property),
@@ -25402,28 +25500,39 @@ fn parse_sheet(
         if rest.is_empty() {
             return;
         }
-        if let Some(after) = rest.strip_prefix('@') {
-            // CSS Properties and Values API #determining-registration:
-            // last active rule in stylesheet order wins, globally per document.
-            if let Some((rule, tail)) = properties::consume_rule(after) {
-                if let Some(mut rule) = rule {
+        if rest.starts_with('@') {
+            let rule = consume_at_rule(rest);
+            rest = rule.tail;
+            let name = &rule.name;
+            let prelude = rule.prelude.trim_matches([' ', '\t', '\n', '\r', '\x0c']);
+            // CSS Cascade 5 §6.4: layer statements declare a list of names,
+            // while a layer block enters a single named or anonymous layer.
+            let Some(block) = rule.block else {
+                if name.eq_ignore_ascii_case("layer") {
+                    let names = prelude.split(',').map(str::trim);
+                    if names.clone().all(valid_layer_name) {
+                        for name in names {
+                            layers.declare(&qualify_layer(layer, name));
+                        }
+                    }
+                }
+                continue;
+            };
+            if name.eq_ignore_ascii_case("property") {
+                // CSS Properties and Values #determining-registration:
+                // the last active rule wins globally per document.
+                if let Some(mut rule) = properties::PropertyRule::parse(rule.prelude, block) {
                     rule.registration.base = base.cloned();
                     let registration = std::sync::Arc::new(rule.registration);
                     for name in rule.names {
                         properties.insert(name, registration.clone());
                     }
                 }
-                rest = tail;
                 continue;
             }
-            if let Some(prelude) = after.strip_prefix("counter-style")
-                && prelude.starts_with(char::is_whitespace)
-                && let Some(brace) = prelude.find('{')
-            {
-                let name = prelude[..brace].trim();
-                let (block, tail) = take_block(&prelude[brace..]);
-                if counter_styles::valid_name(name) {
-                    let name = counter_styles::normalize_name(name);
+            if name.eq_ignore_ascii_case("counter-style") {
+                if counter_styles::valid_name(prelude) {
+                    let name = counter_styles::normalize_name(prelude);
                     if !matches!(
                         name.as_str(),
                         "decimal"
@@ -25443,19 +25552,12 @@ fn parse_sheet(
                         }
                     }
                 }
-                rest = tail;
                 continue;
             }
-            // CSS Animations 1 §3: keyframe names are case-sensitive and the
-            // last rule of a given name wins. Store supported property tracks
-            // in sorted offset order; duplicate offsets cascade in rule order.
-            let lower = after.trim_start().to_ascii_lowercase();
-            if let Some(prelude) = lower.strip_prefix("font-face")
-                && prelude.trim_start().starts_with('{')
-                && let Some(brace) = after.find('{')
-            {
-                let (block, tail) = take_block(&after[brace..]);
-                if let Some(mut face) = crate::http::font_face_descriptors(block) {
+            if name.eq_ignore_ascii_case("font-face") {
+                if prelude.is_empty()
+                    && let Some(mut face) = crate::http::font_face_descriptors(block)
+                {
                     // CSS Values 4 #relative-urls: against the sheet's URL.
                     if let Some(base) = base {
                         for source in &mut face.sources {
@@ -25469,197 +25571,51 @@ fn parse_sheet(
                     }
                     fonts.push(face);
                 }
-                rest = tail;
                 continue;
             }
-            if let Some(rest_name) = lower
-                .strip_prefix("keyframes")
-                .or_else(|| lower.strip_prefix("-webkit-keyframes"))
-                && let Some(brace_off) = after.find('{')
+            if name.eq_ignore_ascii_case("keyframes")
+                || name.eq_ignore_ascii_case("-webkit-keyframes")
             {
-                let name = after[after.len() - rest_name.len()..brace_off]
-                    .trim()
-                    .to_string();
-                let (block, tail) = take_block(&after[brace_off..]);
-                keyframes.insert(name, parse_keyframes_rule(block, media.quirks));
-                rest = tail;
-                continue;
-            }
-            // `@media <query> { ... }`: evaluate the query against the
-            // viewport and splice the matching block's rules into the cascade
-            // (recurse, so nested @media and normal rules both work); drop the
-            // body when it doesn't match. The viewport is the shared
-            // CSS-pixel initial containing block reported to page script.
-            if let Some(rest_q) = lower.strip_prefix("media")
-                && rest_q
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
-                && let Some(brace_off) = after.find('{')
-            {
-                let query = &after[after.len() - rest_q.len()..brace_off];
-                let (block, tail) = take_block(&after[brace_off..]);
-                if media_query_matches_with_density(query, media.viewport, media.density) {
-                    parse_sheet(
-                        block,
-                        order,
-                        out,
-                        keyframes,
-                        counter_styles,
-                        properties,
-                        fonts,
-                        base,
-                        media,
-                        layers,
-                        layer,
-                    );
-                }
-                rest = tail;
-                continue;
-            }
-            // `@supports <condition> { ... }`: a CSS feature query (progressive
-            // enhancement). We DO implement grid/flex/gap/aspect-ratio/etc., so
-            // honor the enhanced block when we support the condition — and DROP
-            // an old-browser `@supports not (display:grid)` fallback. The web's
-            // dominant pattern is a flex fallback under `#x{display:flex}` plus
-            // `@supports (display:grid){#x{display:grid;grid-template-columns:…}}`
-            // (the IA infinite-scroller's uniform tile grid is exactly this);
-            // skipping the query left us on the flex fallback. Mirrors @media.
-            if let Some(rest_c) = lower.strip_prefix("supports")
-                && rest_c
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
-                && let Some(brace_off) = after.find('{')
-            {
-                let cond = &after[after.len() - rest_c.len()..brace_off];
-                let (block, tail) = take_block(&after[brace_off..]);
-                if supports_condition(cond) {
-                    parse_sheet(
-                        block,
-                        order,
-                        out,
-                        keyframes,
-                        counter_styles,
-                        properties,
-                        fonts,
-                        base,
-                        media,
-                        layers,
-                        layer,
-                    );
-                }
-                rest = tail;
-                continue;
-            }
-            // `@layer` (css-cascade-5 §6.4): the STATEMENT form
-            // (`@layer a, b.c;`) declares layers in order without assigning
-            // rules; the BLOCK form (`@layer name? { … }`) declares the
-            // layer on first mention and assigns the block's rules to it —
-            // the body is a full stylesheet (nested @media/@supports/@layer
-            // recurse). An anonymous block is a NEW unique layer each time.
-            // Before this, @layer blocks fell to the generic skip, so a
-            // Tailwind-v4-era sheet (everything inside layers) contributed
-            // nothing to the cascade.
-            if let Some(rest_l) = lower.strip_prefix("layer")
-                && rest_l
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
-            {
-                let prelude_start = after.len() - rest_l.len();
-                let semi = after.find(';');
-                let brace = after.find('{');
-                // Statement form: the `;` comes before any `{`.
-                if let Some(s) = semi
-                    && brace.is_none_or(|b| s < b)
-                {
-                    let names: Vec<&str> =
-                        after[prelude_start..s].split(',').map(str::trim).collect();
-                    // Any invalid name invalidates the whole statement (CSS
-                    // error handling); a valid list declares each in order.
-                    if names.iter().all(|n| valid_layer_name(n)) {
-                        for n in names {
-                            layers.declare(&qualify_layer(layer, n));
-                        }
-                    }
-                    rest = &after[s + 1..];
-                    continue;
-                }
-                if let Some(b) = brace {
-                    let name_txt = after[prelude_start..b].trim();
-                    let (block, tail) = take_block(&after[b..]);
-                    rest = tail;
-                    let qualified = if name_txt.is_empty() {
-                        layers.anon_name(layer)
-                    } else if valid_layer_name(name_txt) {
-                        qualify_layer(layer, name_txt)
-                    } else {
-                        continue; // malformed name: drop the block (fail-open)
-                    };
-                    layers.declare(&qualified);
-                    parse_sheet(
-                        block,
-                        order,
-                        out,
-                        keyframes,
-                        counter_styles,
-                        properties,
-                        fonts,
-                        base,
-                        media,
-                        layers,
-                        &qualified,
-                    );
-                    continue;
-                }
-                return; // no `;` and no `{`: malformed tail
-            }
-            if let Some(query) = lower.strip_prefix("container")
-                && query
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || c == '(')
-                && let Some(brace) = after.find('{')
-            {
-                let query = std::sync::Arc::new(container_queries::Query::parse(
-                    &after[after.len() - query.len()..brace],
-                ));
-                let (block, tail) = take_block(&after[brace..]);
-                let start = out.len();
-                parse_sheet(
-                    block,
-                    order,
-                    out,
-                    keyframes,
-                    counter_styles,
-                    properties,
-                    fonts,
-                    base,
-                    media,
-                    layers,
-                    layer,
+                // CSS Animations 1 §3: animation names retain their original case.
+                keyframes.insert(
+                    prelude.to_owned(),
+                    parse_keyframes_rule(block, media.quirks),
                 );
-                for rule in &mut out[start..] {
-                    std::sync::Arc::get_mut(&mut rule.data)
-                        .expect("freshly parsed rule")
-                        .containers
-                        .push(query.clone());
-                }
-                rest = tail;
                 continue;
             }
-            // CSS Cascade 6 #scope-scope: global name definitions are
-            // unaffected by @scope. Its ordinary scoped selectors still use
-            // the separate (currently unsupported) scope matching machinery.
-            if let Some(query) = lower.strip_prefix("scope")
-                && query
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || c == '(' || c == '{')
-                && let Some(brace) = after.find('{')
-            {
-                let (block, tail) = take_block(&after[brace..]);
+            let mut qualified_layer = None;
+            let mut container = None;
+            if name.eq_ignore_ascii_case("media") {
+                if !media_query_matches_with_density(prelude, media.viewport, media.density) {
+                    continue;
+                }
+            } else if name.eq_ignore_ascii_case("supports") {
+                if !supports_condition(prelude) {
+                    continue;
+                }
+            } else if name.eq_ignore_ascii_case("layer") {
+                let qualified = if prelude.is_empty() {
+                    layers.anon_name(layer)
+                } else if valid_layer_name(prelude) {
+                    qualify_layer(layer, prelude)
+                } else {
+                    continue;
+                };
+                layers.declare(&qualified);
+                qualified_layer = Some(qualified);
+            } else if name.eq_ignore_ascii_case("container") {
+                if !container_queries::valid_prelude(prelude) {
+                    continue;
+                }
+                container = Some(std::sync::Arc::new(container_queries::Query::parse(
+                    prelude, base,
+                )));
+            } else if name.eq_ignore_ascii_case("scope") {
+                if !valid_scope_prelude(prelude) {
+                    continue;
+                }
+                // CSS Cascade 6 #scope-scope: global name definitions are
+                // unaffected by @scope. Matching scoped selectors is separate.
                 parse_sheet(
                     block,
                     order,
@@ -25673,23 +25629,39 @@ fn parse_sheet(
                     layers,
                     layer,
                 );
-                rest = tail;
+                continue;
+            } else {
                 continue;
             }
-            // Other @-rules (@charset/@import end at ';'; block at-rules at
-            // their balanced '}') are skipped whole.
-            rest = match at_rule_prelude_end(after) {
-                Some((end, b';')) => &after[end + 1..],
-                Some((brace, _)) => take_block(&after[brace..]).1,
-                None => return,
-            };
+            let start = out.len();
+            parse_sheet(
+                block,
+                order,
+                out,
+                keyframes,
+                counter_styles,
+                properties,
+                fonts,
+                base,
+                media,
+                layers,
+                qualified_layer.as_deref().unwrap_or(layer),
+            );
+            if let Some(query) = container {
+                for rule in &mut out[start..] {
+                    std::sync::Arc::get_mut(&mut rule.data)
+                        .expect("freshly parsed rule")
+                        .containers
+                        .push(query.clone());
+                }
+            }
             continue;
         }
         let Some(brace) = rest.find('{') else { return };
         let selector_text = rest[..brace].trim();
         let (block, after) = take_block(&rest[brace..]);
         rest = after;
-        parse_style_rule(selector_text, block, order, out, media, &lpath);
+        parse_style_rule(selector_text, block, order, out, media, &lpath, base);
     }
 }
 
@@ -25785,29 +25757,90 @@ fn decoration_length(token: &str) -> bool {
             .starts_with(|c: char| c.is_ascii_digit() || c == '.')
 }
 
-/// Where an at-rule's prelude ends: its first `;` or `{` outside quoted
-/// strings and parenthesized blocks (CSS Syntax 3 #consume-at-rule). A Google
-/// Fonts `@import url('...ital@0;1...')` must not end at the quoted `;`.
-fn at_rule_prelude_end(text: &str) -> Option<(usize, u8)> {
-    let bytes = text.as_bytes();
-    let (mut i, mut depth, mut quote) = (0, 0usize, None);
-    while i < bytes.len() {
-        let byte = bytes[i];
-        match quote {
-            Some(_) if byte == b'\\' => i += 1,
-            Some(q) if byte == q => quote = None,
-            Some(_) => {}
-            None => match byte {
-                b'\'' | b'"' => quote = Some(byte),
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth = depth.saturating_sub(1),
-                b';' | b'{' if depth == 0 => return Some((i, byte)),
-                _ => {}
-            },
-        }
-        i += 1;
+/// CSS Syntax 3 #consume-token and #consume-at-rule (CSSWG 5e83e63e):
+/// the name is one decoded at-keyword token. Keep the prelude's spelling
+/// and stop only at a top-level semicolon or opening block.
+struct CssAtRule<'a> {
+    name: cssparser::CowRcStr<'a>,
+    prelude: &'a str,
+    block: Option<&'a str>,
+    tail: &'a str,
+}
+
+fn at_keyword<'i>(parser: &mut cssparser::Parser<'i>) -> cssparser::CowRcStr<'i> {
+    match parser.next() {
+        Ok(cssparser::Token::AtKeyword(name)) => name.clone(),
+        _ => "".into(),
     }
-    None
+}
+
+/// CSS Cascade 6 #scope-syntax and #scope-limits: boundaries are strict
+/// selector lists without pseudo-elements. Limits accept relative selectors
+/// as scoped style rules do; nesting selectors are valid in both boundaries.
+fn valid_scope_prelude(text: &str) -> bool {
+    fn boundary(
+        p: &mut cssparser::Parser<'_>,
+        relative: bool,
+    ) -> Result<(), cssparser::ParseError<()>> {
+        p.expect_parenthesis_block()?;
+        p.parse_nested_block(|list| {
+            let start = list.position();
+            while list.next().is_ok() {}
+            parse_selector_list_without_pseudo_elements(list.slice_from(start), |part| {
+                let part = if relative {
+                    part.strip_prefix(['>', '+', '~'])
+                        .unwrap_or(part)
+                        .trim_start()
+                } else {
+                    part
+                };
+                // Validate the grammar while preserving the authored prelude for CSSOM.
+                if part.contains('&') {
+                    parse_complex(&replace_nesting_tokens(part, ":scope").0)
+                } else {
+                    parse_complex(part)
+                }
+            })
+            .map(|_| ())
+            .ok_or_else(|| cssparser::ParseError::custom(()))
+        })
+    }
+    let mut p = cssparser::Parser::new(text);
+    if p.is_exhausted() {
+        return true;
+    }
+    if p.try_parse(|p| boundary(p, false)).is_ok() && p.is_exhausted() {
+        return true;
+    }
+    p.expect_ident_matching("to").is_ok() && boundary(&mut p, true).is_ok() && p.is_exhausted()
+}
+
+fn consume_at_rule(source: &str) -> CssAtRule<'_> {
+    use cssparser::{Delimiter, Parser, Token};
+
+    let mut parser = Parser::new(source);
+    let name = at_keyword(&mut parser);
+    let start = parser.position().byte_index();
+    let _ = parser.parse_until_before(Delimiter::Semicolon | Delimiter::CurlyBracketBlock, |p| {
+        while p.next().is_ok() {}
+        Ok::<_, cssparser::ParseError<()>>(())
+    });
+    let end = parser.position().byte_index();
+    let prelude = &source[start..end];
+    let (block, tail) = match parser.next() {
+        Ok(Token::CurlyBracketBlock) => {
+            let (block, tail) = take_block(&source[end..]);
+            (Some(block), tail)
+        }
+        Ok(Token::Semicolon) => (None, &source[parser.position().byte_index()..]),
+        _ => (None, ""),
+    };
+    CssAtRule {
+        name,
+        prelude,
+        block,
+        tail,
+    }
 }
 
 /// Process one style-rule body into `out`: emit its own declarations for the
@@ -25829,6 +25862,7 @@ fn parse_style_rule(
     out: &mut Vec<StyleRule>,
     media: MediaEnvironment,
     layer: &[u32],
+    base: Option<&url::Url>,
 ) {
     let (decl_text, nested) = split_block(block);
     let decls = collect_decls(&decl_text, media.quirks);
@@ -25855,26 +25889,20 @@ fn parse_style_rule(
         // inside a style rule). Evaluate `@media`/`@supports`; on a match apply
         // its body to the SAME parent selector. Other nested at-rules are
         // skipped whole — never leak their declarations onto the parent.
-        if let Some(at) = nsel.strip_prefix('@') {
-            let at = at.trim_start();
-            let lower = at.to_ascii_lowercase();
-            let kw_ok = |kw: &str| {
-                lower.strip_prefix(kw).is_some_and(|r| {
-                    r.chars()
-                        .next()
-                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
-                })
-            };
-            if (kw_ok("media")
-                && media_query_matches_with_density(&at[5..], media.viewport, media.density))
-                || (kw_ok("supports") && supports_condition(&at[8..]))
+        if nsel.starts_with('@') {
+            let mut parser = cssparser::Parser::new(nsel);
+            let name = at_keyword(&mut parser);
+            let prelude = &nsel[parser.position().byte_index()..];
+            if (name.eq_ignore_ascii_case("media")
+                && media_query_matches_with_density(prelude, media.viewport, media.density))
+                || (name.eq_ignore_ascii_case("supports") && supports_condition(prelude))
             {
-                parse_style_rule(resolved, nblock, order, out, media, layer);
+                parse_style_rule(resolved, nblock, order, out, media, layer, base);
             }
-            if kw_ok("container") {
-                let query = std::sync::Arc::new(container_queries::Query::parse(&at[9..]));
+            if name.eq_ignore_ascii_case("container") && container_queries::valid_prelude(prelude) {
+                let query = std::sync::Arc::new(container_queries::Query::parse(prelude, base));
                 let start = out.len();
-                parse_style_rule(resolved, nblock, order, out, media, layer);
+                parse_style_rule(resolved, nblock, order, out, media, layer, base);
                 for rule in &mut out[start..] {
                     std::sync::Arc::get_mut(&mut rule.data)
                         .expect("freshly parsed rule")
@@ -25885,7 +25913,7 @@ fn parse_style_rule(
             continue;
         }
         let child = expand_nesting(nsel, resolved);
-        parse_style_rule(&child, nblock, order, out, media, layer);
+        parse_style_rule(&child, nblock, order, out, media, layer, base);
     }
 }
 
@@ -26053,20 +26081,6 @@ pub(crate) fn import_supports_condition(text: &str) -> bool {
     supports_condition(text) || supports_condition(&format!("({text})"))
 }
 
-fn split_supports_kw(cond: &str, keyword: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for token in split_top_level_ws(cond) {
-        if token.eq_ignore_ascii_case(keyword) {
-            let offset = token.as_ptr() as usize - cond.as_ptr() as usize;
-            parts.push(cond[start..offset].trim().to_string());
-            start = offset + token.len();
-        }
-    }
-    parts.push(cond[start..].trim().to_string());
-    parts
-}
-
 /// The margin, padding and inset longhands whose used values `name` (one of
 /// them, a logical equivalent, or a shorthand of them) exposes through
 /// `Dom::cssom_used_value`. `None` for every other property.
@@ -26204,7 +26218,7 @@ pub(crate) fn text_stroke_width_px(
 /// legacy reasons an inline block becomes a plain `block`, and a
 /// layout-internal box becomes a block container. `none` and `contents`
 /// generate no box and are unchanged.
-fn blockified_display(display: &str) -> String {
+pub(crate) fn blockified_display(display: &str) -> String {
     let display = display.trim();
     match display.to_ascii_lowercase().as_str() {
         "inline"
@@ -26975,9 +26989,10 @@ fn cssom_rules_json(css: &str, quirks: bool) -> String {
         if rest.is_empty() {
             break;
         }
-        if let Some(after) = rest.strip_prefix('@') {
-            let (json, tail) = at_rule_json(after, quirks);
-            rest = tail;
+        if rest.starts_with('@') {
+            let rule = consume_at_rule(rest);
+            rest = rule.tail;
+            let json = at_rule_json(rule, quirks);
             if let Some(j) = json {
                 push_item(&mut out, &mut first, &j);
             }
@@ -27011,42 +27026,27 @@ fn cssom_rules_json(css: &str, quirks: bool) -> String {
     out
 }
 
-/// An at-rule body (text after the `@`). Returns its JSON (None = unknown,
-/// dropped) and the tail after its `;` or closing `}`.
-fn at_rule_json(after: &str, quirks: bool) -> (Option<String>, &str) {
-    if let Some((rule, tail)) = properties::consume_rule(after) {
-        return (rule.map(|rule| rule.json().to_string()), tail);
+/// Unknown at-rules are omitted from the CSSOM rule list.
+fn at_rule_json(rule: CssAtRule<'_>, quirks: bool) -> Option<String> {
+    if rule.name.eq_ignore_ascii_case("property") {
+        return properties::PropertyRule::parse(rule.prelude, rule.block?)
+            .map(|r| r.json().to_string());
     }
-    let name_end = after
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .unwrap_or(after.len());
-    let raw_name = after[..name_end].to_ascii_lowercase();
+    let raw_name = rule.name.to_ascii_lowercase();
     let name = raw_name
         .trim_start_matches("-webkit-")
         .trim_start_matches("-moz-")
         .trim_start_matches("-o-")
         .trim_start_matches("-ms-");
-    let semi = after.find(';');
-    let brace = after.find('{');
-    let statement = match (semi, brace) {
-        (Some(s), Some(b)) => s < b,
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => true,
-    };
-    if statement {
-        let end = semi.map(|s| s + 1).unwrap_or(after.len());
-        let prelude = after[name_end..semi.unwrap_or(after.len())].trim();
-        return (statement_at_rule_json(name, prelude), &after[end..]);
+    let prelude = rule.prelude.trim_matches([' ', '\t', '\n', '\r', '\x0c']);
+    match rule.block {
+        Some(block) => block_at_rule_json(name, prelude, block, quirks),
+        None => statement_at_rule_json(name, prelude),
     }
-    let b = brace.unwrap();
-    let prelude = after[name_end..b].trim().to_string();
-    let (body, tail) = take_block(&after[b..]);
-    (block_at_rule_json(name, &prelude, body, quirks), tail)
 }
 
 fn block_at_rule_json(name: &str, prelude: &str, body: &str, quirks: bool) -> Option<String> {
-    let grouping = |t: &str| {
+    let grouping = |t: &str, prelude: &str| {
         Some(format!(
             "{{\"t\":\"{}\",\"q\":{},\"r\":{}}}",
             t,
@@ -27055,12 +27055,10 @@ fn block_at_rule_json(name: &str, prelude: &str, body: &str, quirks: bool) -> Op
         ))
     };
     match name {
-        "media" => grouping("media"),
-        "supports" => grouping("supports"),
-        "container" => grouping("container"),
-        "scope" => grouping("scope"),
-        "layer" => grouping("layer"),
-        "document" => grouping("document"),
+        "media" | "supports" | "layer" | "document" => grouping(name, prelude),
+        "scope" if valid_scope_prelude(prelude) => grouping(name, prelude),
+        "container" if !container_queries::valid_prelude(prelude) => None,
+        "container" => grouping("container", &container_queries::serialize_prelude(prelude)),
         "keyframes" => Some(format!(
             "{{\"t\":\"keyframes\",\"name\":{},\"r\":{}}}",
             json_string(prelude),
@@ -32250,6 +32248,41 @@ mod tests {
     }
 
     #[test]
+    fn line_height_units_refresh_retained_style_when_font_loads() {
+        let base = url::Url::parse("https://font.test/").unwrap();
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>@font-face{font-family:TestLineHeight;src:url(late.ttf);\
+             ascent-override:130%;descent-override:30%;line-gap-override:0%}\
+             .sample{width:10lh;font:20px TestLineHeight,monospace}</style>\
+             <div id=sample class=sample>X<br>X</div>",
+        );
+        dom.set_doc_url(Some(base.clone()));
+        let node = dom.get_by_id("sample").unwrap();
+        let width = |dom: &Dom| {
+            crate::layout2::lay_out_graphical(
+                dom,
+                &base,
+                crate::layout2::Viewport::new(640., 480.),
+                &[],
+                &Default::default(),
+                &Default::default(),
+            )
+            .boxes[&node]
+                .width
+        };
+        let fallback = width(&dom);
+        assert!((fallback - 320.).abs() > 1.);
+        let selectors = std::rc::Rc::as_ptr(&dom.style_index());
+        dom.install_downloaded_font(
+            "https://font.test/late.ttf",
+            Some(include_bytes!("../assets/fonts/dejavu/DejaVuSerif.ttf").to_vec()),
+        );
+        assert_eq!(std::rc::Rc::as_ptr(&dom.style_index()), selectors);
+        let loaded = width(&dom);
+        assert!((loaded - 320.).abs() < 0.125, "{loaded}");
+    }
+
+    #[test]
     fn script_font_registrations_refresh_the_existing_selector_index() {
         use crate::font_system::{FontKey, FontRegistration};
         let base = url::Url::parse("https://font.test/").unwrap();
@@ -36891,6 +36924,109 @@ mod tests {
             !hidden("r4"),
             "grouping is per form owner — the sibling form's radios don't leak"
         );
+    }
+
+    #[test]
+    fn at_rule_names_and_preludes_agree_in_the_cascade_and_cssom() {
+        // CSS Syntax #consume-at-rule: escaped and mixed-case names identify
+        // one complete token. Delimiters inside a string or function do not
+        // terminate the prelude. Unknown rules consume only their own block.
+        let css = r#"@IMport url("data:text/css;a{b}") screen;
+            @keyframes-extra wrong { from {opacity:0} }
+            @mEdIa_unknown all { #bad {letter-spacing:4px} }
+            @ bogus { #bad {letter-spacing:5px} }
+            @\6d EDIA all { @sUpPoRtS (display:block) {#ok {letter-spacing:2px}} }
+            #nest { @\6d edia all { letter-spacing:3px } }
+            @KEYFRAMES KeepCase { from {opacity:0} }
+            @layer top;"#;
+        let rules: serde_json::Value = serde_json::from_str(&parse_cssom_json(css, false)).unwrap();
+        let kinds: Vec<_> = rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["t"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["import", "media", "style", "keyframes", "layer-statement"]
+        );
+        assert_eq!(rules[0]["q"], r#"url("data:text/css;a{b}") screen"#);
+        assert_eq!(rules[1]["r"][0]["t"], "supports");
+        assert_eq!(rules[2]["r"][0]["t"], "media");
+        assert_eq!(rules[3]["name"], "KeepCase");
+        let dom = Dom::parse_document(&format!(
+            "<!doctype html><style>{css}</style><p id=ok></p><p id=nest></p><p id=bad></p>"
+        ));
+        let spacing = |id| dom.computed_style(dom.get_by_id(id).unwrap(), "letter-spacing");
+        assert_eq!(spacing("ok").as_deref(), Some("2px"));
+        assert_eq!(spacing("nest").as_deref(), Some("3px"));
+        assert!(spacing("bad").is_none());
+    }
+
+    #[test]
+    fn property_rule_names_preserve_whitespace_inside_the_ident_token() {
+        let nbsp = '\u{00a0}';
+        let source = format!(
+            r#"@property --x{nbsp}{{syntax:"<length>";inherits:false;initial-value:7px}}
+            @property --t\ {{syntax:"<length>";inherits:false;initial-value:8px}}"#
+        );
+        let rules: serde_json::Value =
+            serde_json::from_str(&parse_cssom_json(&source, false)).unwrap();
+        assert_eq!(rules.as_array().unwrap().len(), 2);
+        assert_eq!(rules[0]["name"], format!("--x{nbsp}"));
+        assert_eq!(rules[1]["name"], "--t ");
+    }
+
+    #[test]
+    fn invalid_group_preludes_cannot_register_global_names() {
+        let css = r#"
+            @container { @property --bad {syntax:'<length>';inherits:false;initial-value:7px} }
+            @scope[bad] { @property --alt {syntax:'<length>';inherits:false;initial-value:8px} }
+            @scope (.root) to (aside::before) { #wrong { color:red } }
+            @container Future(foo) { @property --good {syntax:'<length>';inherits:false;initial-value:9px} }
+            @scope (.root) to (> aside) { @property --ok {syntax:'<length>';inherits:false;initial-value:10px} }
+            p {letter-spacing:var(--bad,1px);text-indent:var(--alt,2px);margin-left:var(--good);padding-left:var(--ok)}
+        "#;
+        let doc = Dom::parse_document(&format!("<!doctype html><style>{css}</style><p id=p></p>"));
+        let prop = |key| doc.computed_value_resolved(doc.get_by_id("p").unwrap(), key);
+        for (key, value) in [
+            ("letter-spacing", "1px"),
+            ("text-indent", "2px"),
+            ("margin-left", "9px"),
+            ("padding-left", "10px"),
+        ] {
+            assert_eq!(prop(key).as_deref(), Some(value), "{key}");
+        }
+        let rules: serde_json::Value = serde_json::from_str(&parse_cssom_json(css, false)).unwrap();
+        assert_eq!(rules.as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn scope_boundaries_accept_nesting_and_strict_relative_limits() {
+        for (prelude, valid) in [
+            (
+                r#"(&) to (>.leaf, + .sibling, ~ [title="A&B"], & > .literal\&)"#,
+                true,
+            ),
+            ("(.root) to (&)", true),
+            ("(.root) to (& > &)", true),
+            ("to (> :scope)", true),
+            ("(.root,) to (.leaf)", false),
+            ("(.root) to (>.leaf,)", false),
+            ("(.root) to (, &)", false),
+            ("(.root) to (>.leaf, ::before)", false),
+            ("(.root) to (&::after)", false),
+            ("(>.root) to (.leaf)", false),
+            ("(.root) to (> > .leaf)", false),
+        ] {
+            let css = format!("@scope {prelude} {{}}");
+            let rules: serde_json::Value =
+                serde_json::from_str(&parse_cssom_json(&css, false)).unwrap();
+            assert_eq!(rules.as_array().unwrap().len(), usize::from(valid), "{css}");
+            if valid {
+                assert_eq!(rules[0]["q"].as_str(), Some(prelude), "{css}");
+            }
+        }
     }
 
     #[test]

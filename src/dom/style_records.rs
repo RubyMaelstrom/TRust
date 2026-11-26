@@ -60,6 +60,8 @@ impl Drop for Lease {
 pub(crate) struct BoxContext {
     pub dimensions: [u32; 13],
     pub document_element: bool,
+    /// Used containment also reads box blockification and viewport relevance.
+    pub containment: crate::layout2::Containment,
     pub display: Option<String>,
 }
 
@@ -132,22 +134,27 @@ impl InlineRecord {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
-    fn prepare_style_record(&self, id: NodeId) -> Option<Computation<'_, B>> {
+    fn prepare_style_record(&self, id: NodeId, reads_display: bool) -> Option<Computation<'_, B>> {
         if !enabled() || self.css_transitions_active() {
             return None;
         }
         self.flush_style_invalidations();
-        // Container/rollback cascades deliberately install provisional maps
-        // while resolving their dependencies. They retain the ordinary path.
-        let index = self.style_index();
-        if index.has_container_queries
-            || index.has_container_units
-            || index.has_revert_layer
-            || self
-                .attr(id, "style")
-                .is_some_and(super::mentions_container_unit)
-        {
-            return None;
+        if reads_display {
+            // CSS Conditional 5 #container-queries / #container-lengths and
+            // CSS Cascade 5 #revert-layer: display can be read while a cascade
+            // is resolving against provisional maps. Box and inline records
+            // are derived outside that computation. Changes to container
+            // sizes retire their computed rows for readers and descendants.
+            let index = self.style_index();
+            if index.has_container_queries
+                || index.has_container_units
+                || index.has_revert_layer
+                || self
+                    .attr(id, "style")
+                    .is_some_and(super::mentions_container_unit)
+            {
+                return None;
+            }
         }
         {
             let mut cache = self.computed_cache().borrow_mut();
@@ -176,7 +183,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         context: BoxContext,
         compute: impl FnOnce() -> BoxStyle,
     ) -> BoxStyle {
-        let Some(computation) = self.prepare_style_record(id) else {
+        let Some(computation) = self.prepare_style_record(id, false) else {
             return compute();
         };
         if let Some(value) = self.computed_cache().borrow().1.box_record(id, &context) {
@@ -204,7 +211,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         base: &url::Url,
         compute: impl FnOnce() -> InlineStyle,
     ) -> InlineStyle {
-        let Some(computation) = self.prepare_style_record(id) else {
+        let Some(computation) = self.prepare_style_record(id, false) else {
             return compute();
         };
         // Activation metadata is allowed to change independently of CSS.
@@ -244,7 +251,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         id: NodeId,
         compute: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        let Some(computation) = self.prepare_style_record(id) else {
+        let Some(computation) = self.prepare_style_record(id, true) else {
             return compute();
         };
         if let Some(value) = self.computed_cache().borrow().1.display_record(id) {
@@ -353,6 +360,7 @@ mod tests {
         let context = BoxContext {
             dimensions: [0; 13],
             document_element: false,
+            containment: Default::default(),
             display: None,
         };
         let result = dom.retained_box_style(x, context.clone(), || {
@@ -417,6 +425,58 @@ mod tests {
                 .resolve(None),
             Some(40.)
         );
+    }
+
+    #[test]
+    fn layout_style_records_follow_container_sizes_and_rollback() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom = Dom::parse_document(
+            r#"<style>
+              .container {container-type:inline-size}
+              @layer base, override;
+              @layer base {.sample {width:10cqi;font-size:10px}}
+              @layer override {
+                .sample {width:revert-layer;font-size:revert-layer}
+                @container (width > 150px) {
+                  .sample {font-size:25px}
+                  .sample::before {content:'large'}
+                }
+              }
+            </style><div class=container id=a><div class=sample id=x><span id=child>x</span></div></div>
+            <div class=container id=b></div>"#,
+        );
+        let a = dom.get_by_id("a").unwrap();
+        let b = dom.get_by_id("b").unwrap();
+        let x = dom.get_by_id("x").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let sizes = |w| [(a, [w, 0.]), (b, [120., 0.])].into_iter().collect();
+        let check = |dom: &Dom, width, font, content: Option<&str>| {
+            let parent = InlineStyle::root();
+            let base = base();
+            assert_eq!(BoxStyle::of(dom, x, vp()).width.resolve(None), Some(width));
+            let inline = InlineStyle::derive(dom, x, &parent, &base);
+            assert_eq!(inline.font_size, font);
+            assert_eq!(
+                InlineStyle::derive(dom, child, &inline, &base).font_size,
+                font
+            );
+            assert_eq!(dom.pseudo_content(x, PseudoEl::Before).as_deref(), content);
+        };
+
+        dom.update_container_sizes(sizes(200.));
+        check(&dom, 20., 25., Some("large"));
+        let boxes = dom.computed_cache.borrow().1.box_hits.get();
+        let inlines = dom.computed_cache.borrow().1.inline_hits.get();
+        check(&dom, 20., 25., Some("large"));
+        if enabled() {
+            assert!(dom.computed_cache.borrow().1.box_hits.get() > boxes);
+            assert!(dom.computed_cache.borrow().1.inline_hits.get() > inlines);
+        }
+
+        assert!(dom.update_container_sizes(sizes(100.)));
+        check(&dom, 10., 10., None);
+        dom.append(b, x);
+        check(&dom, 12., 10., None);
     }
 
     #[test]

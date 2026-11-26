@@ -379,7 +379,45 @@ impl<B: StyleBackend + ?Sized> crate::layout2::UnitSource for ComputeView<'_, B>
     }
 }
 
+impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    /// CSS Display 3 #transformations, including flex/grid items through
+    /// an ancestor with display:contents. Used by CSSOM and containment.
+    pub(super) fn display_is_blockified(&self, id: NodeId) -> bool {
+        if self
+            .computed_value(id, "float")
+            .is_some_and(|float| !float.trim().eq_ignore_ascii_case("none"))
+            || self
+                .computed_value(id, "position")
+                .is_some_and(|position| matches!(position.trim(), "absolute" | "fixed"))
+        {
+            return true;
+        }
+        let mut parent = self.style_parent(id);
+        while let Some(node) = parent {
+            match self.effective_display(node).as_deref() {
+                Some("contents") => parent = self.style_parent(node),
+                Some(display) => {
+                    return matches!(display, "flex" | "inline-flex" | "grid" | "inline-grid")
+                        || display
+                            .split_ascii_whitespace()
+                            .any(|word| matches!(word, "flex" | "grid"));
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+}
+
 impl crate::layout2::StyleSource for Dom {
+    #[inline]
+    fn display_is_blockified(&self, id: NodeId) -> bool {
+        Dom::display_is_blockified(self, id)
+    }
+    #[inline]
+    fn namespace_uri(&self, id: NodeId) -> Option<&str> {
+        Dom::namespace_uri(self, id)
+    }
     #[inline]
     fn tag_name(&self, id: NodeId) -> Option<&str> {
         Dom::tag_name(self, id)
@@ -445,6 +483,17 @@ impl crate::layout2::StyleSource for Dom {
         Dom::legacy_line_clamp(self, id)
     }
     #[inline]
+    fn auto_content_state(&self, id: NodeId) -> Option<bool> {
+        Dom::auto_content_state(self, id)
+    }
+    fn remembered_contain_intrinsic_sizes(
+        &self,
+        id: NodeId,
+        auto: [bool; 2],
+        vertical: bool,
+    ) -> Option<[Option<f32>; 2]> {
+        Dom::remembered_contain_intrinsic_sizes(self, id, auto, vertical)
+    }
     fn size_container_kind(&self, id: NodeId) -> u8 {
         Dom::size_container_kind(self, id)
     }
@@ -498,6 +547,14 @@ impl crate::layout2::StyleSource for Dom {
 }
 
 impl<B: StyleBackend + ?Sized> crate::layout2::StyleSource for ComputeView<'_, B> {
+    #[inline]
+    fn display_is_blockified(&self, id: NodeId) -> bool {
+        ComputeView::display_is_blockified(self, id)
+    }
+    #[inline]
+    fn namespace_uri(&self, id: NodeId) -> Option<&str> {
+        self.0.style_view().nodes.namespace_uri(id)
+    }
     #[inline]
     fn tag_name(&self, id: NodeId) -> Option<&str> {
         self.0.tag_name(id)
@@ -563,6 +620,14 @@ impl<B: StyleBackend + ?Sized> crate::layout2::StyleSource for ComputeView<'_, B
         ComputeView::legacy_line_clamp(self, id)
     }
     #[inline]
+    fn auto_content_state(&self, id: NodeId) -> Option<bool> {
+        self.0
+            .style_view()
+            .state
+            .auto_content_state
+            .get(&id)?
+            .skipped
+    }
     fn size_container_kind(&self, id: NodeId) -> u8 {
         ComputeView::size_container_kind(self, id)
     }

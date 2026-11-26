@@ -89,13 +89,13 @@ impl Dom {
         }
     }
 
-    /// Add what the range from boundary point `start` to `end` selects
-    /// (DOM #concept-range: `start` is not after `end`) to `out`.
-    pub(crate) fn add_selection_segments(
+    /// Walk the DOM range from the node after the start boundary to the end
+    /// boundary. A text node can be partially covered at either end.
+    fn visit_selected_nodes(
         &self,
         start: (NodeId, u32),
         end: (NodeId, u32),
-        out: &mut SelectionSegments,
+        mut visit: impl FnMut(NodeId, Option<(u32, u32)>),
     ) {
         let ((start_node, start_offset), (end_node, end_offset)) = (start, end);
         if !self.is_valid(start_node) || !self.is_valid(end_node) {
@@ -114,7 +114,6 @@ impl Dom {
             self.child_at(end_node, end_offset)
                 .or_else(|| self.next_skipping_subtree(end_node))
         });
-        let mut memo = FxHashMap::default();
         let mut walked = 0;
         while let Some(node) = current {
             if stop == Some(Some(node)) || walked >= WALK_LIMIT {
@@ -134,20 +133,11 @@ impl Dom {
                     } else {
                         length
                     };
-                    let selectable = self.parent_flat(node).is_none_or(|parent| {
-                        self.user_select_memo(parent, &mut memo) != UserSelect::None
-                    });
-                    if from < to && selectable {
-                        out.text.entry(node).or_default().push((from, to));
+                    if from < to {
+                        visit(node, Some((from, to)));
                     }
                 }
-                NodeData::Element { .. }
-                    if self.tag_name(node).is_some_and(replaced_element)
-                        && !self.shadow_including_contains(node, end_node)
-                        && self.user_select_memo(node, &mut memo) != UserSelect::None =>
-                {
-                    out.replaced.insert(node);
-                }
+                NodeData::Element { .. } => visit(node, None),
                 _ => {}
             }
             if node == end_node && end_in_data {
@@ -155,6 +145,57 @@ impl Dom {
             }
             current = self.next_selected(node);
         }
+    }
+
+    /// Add the text and replaced boxes selected by the DOM range to the
+    /// frontend's painting and copying projection.
+    pub(crate) fn add_selection_segments(
+        &self,
+        start: (NodeId, u32),
+        end: (NodeId, u32),
+        out: &mut SelectionSegments,
+    ) {
+        let mut memo = FxHashMap::default();
+        self.visit_selected_nodes(start, end, |node, span| {
+            if let Some(span) = span {
+                if !self.inside_hidden_contents(node)
+                    && self.parent_flat(node).is_none_or(|parent| {
+                        self.user_select_memo(parent, &mut memo) != UserSelect::None
+                    })
+                {
+                    out.text.entry(node).or_default().push(span);
+                }
+            } else if self.tag_name(node).is_some_and(replaced_element)
+                && !self.inside_hidden_contents(node)
+                && !self.shadow_including_contains(node, end.0)
+                && self.user_select_memo(node, &mut memo) != UserSelect::None
+            {
+                out.replaced.insert(node);
+            }
+        });
+    }
+
+    /// CSS Containment 2 #relevant-to-the-user: selected content makes its
+    /// flat-tree ancestors relevant, including an assigned slot's branch.
+    pub(crate) fn add_content_visibility_selection(
+        &self,
+        start: (NodeId, u32),
+        end: (NodeId, u32),
+        relevant: &mut FxHashSet<NodeId>,
+    ) {
+        self.visit_selected_nodes(start, end, |mut node, span| {
+            if (span.is_none() && self.shadow_including_contains(node, end.0))
+                || self.inside_hidden_contents(node)
+            {
+                return;
+            }
+            while relevant.insert(node) {
+                let Some(parent) = self.parent_flat(node) else {
+                    break;
+                };
+                node = parent;
+            }
+        });
     }
 }
 

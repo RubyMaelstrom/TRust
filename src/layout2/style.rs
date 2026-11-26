@@ -66,6 +66,7 @@ impl Outline {
 /// computation's view of it during a parallel style pass.
 pub(crate) trait StyleSource: UnitSource {
     fn tag_name(&self, id: NodeId) -> Option<&str>;
+    fn namespace_uri(&self, id: NodeId) -> Option<&str>;
     fn attr(&self, id: NodeId, name: &str) -> Option<&str>;
     /// A TRust presentation marker; see `Dom::internal_marker`.
     fn internal_marker(&self, id: NodeId, name: &str) -> Option<&str>;
@@ -83,9 +84,19 @@ pub(crate) trait StyleSource: UnitSource {
     fn computed_display(&self, id: NodeId) -> Option<String>;
     /// The used display: the cascade's, else the element's UA default.
     fn effective_display(&self, id: NodeId) -> Option<String>;
+    fn display_is_blockified(&self, id: NodeId) -> bool;
     fn css_animation_definitions(&self, id: NodeId) -> Vec<crate::dom::CssAnimationDefinition>;
     fn legacy_line_clamp(&self, id: NodeId) -> Option<usize>;
     fn size_container_kind(&self, id: NodeId) -> u8;
+    fn auto_content_state(&self, id: NodeId) -> Option<bool>;
+    fn remembered_contain_intrinsic_sizes(
+        &self,
+        _id: NodeId,
+        _auto: [bool; 2],
+        _vertical: bool,
+    ) -> Option<[Option<f32>; 2]> {
+        None
+    }
     fn effective_opacity(&self, id: NodeId) -> f32;
     fn text_decoration(&self, id: NodeId) -> (bool, bool);
     fn author_declares(&self, id: NodeId, prop: &str) -> bool;
@@ -262,6 +273,9 @@ pub(crate) struct BoxStyle {
     /// (1) or two-axis (2) size containment, from `container-type` or
     /// `contain`.
     pub size_container: u8,
+    /// CSS Sizing 4 #intrinsic-size-override, in physical content-box axes.
+    pub contain_intrinsic: [Option<f32>; 2],
+    contain_intrinsic_auto: [bool; 2],
     /// CSS Containment 2 #containment-layout: an independent formatting
     /// context, stacking context and containing block, without a baseline.
     pub contain_layout: bool,
@@ -269,6 +283,8 @@ pub(crate) struct BoxStyle {
     /// overflow clip edge; an independent formatting context, stacking
     /// context and containing block.
     pub contain_paint: bool,
+    /// CSS Containment 2 #skips-its-contents. The principal surface stays visible.
+    pub skips_contents: bool,
     pub margin: [Len; 4],
     pub padding: [Len; 4],
     pub border: [f32; 4],
@@ -400,6 +416,24 @@ impl UnicodeBidi {
 }
 
 impl BoxStyle {
+    pub(super) fn contained_intrinsic_width(&self) -> Option<f32> {
+        contained_axis(
+            self.size_container,
+            self.vertical.is_some(),
+            self.contain_intrinsic,
+            0,
+        )
+    }
+
+    pub(super) fn contained_intrinsic_height(&self) -> Option<f32> {
+        contained_axis(
+            self.size_container,
+            self.vertical.is_some(),
+            self.contain_intrinsic,
+            1,
+        )
+    }
+
     /// CSS 2.2 §9.4.3 relative positioning. Transforms are separate visual
     /// coordinates and cannot be baked into the boxes used by offset*.
     pub(super) fn paint_offset(
@@ -436,8 +470,11 @@ impl BoxStyle {
             inline_context: None,
             inline_edges: [true; 2],
             size_container: 0,
+            contain_intrinsic: [None; 2],
+            contain_intrinsic_auto: [false; 2],
             contain_layout: false,
             contain_paint: false,
+            skips_contents: false,
             margin: [Len::px(0.0), Len::px(0.0), Len::px(0.0), Len::px(0.0)],
             padding: [Len::px(0.0), Len::px(0.0), Len::px(0.0), Len::px(0.0)],
             border: [0.0; 4],
@@ -477,9 +514,22 @@ impl BoxStyle {
         let tag = dom.tag_name(id).unwrap_or("");
         let (ua_margin, ua_padding) = ua_box(dom, id, tag, u.fs);
         let context = Self::context(dom, id, vp, u, ua_margin, ua_padding);
-        dom.retained_box_style(id, context, || {
-            Self::of_uncached(dom, id, vp, u, tag, ua_margin, ua_padding)
-        })
+        let containment = context.containment;
+        let mut style = dom.retained_box_style(id, context, || {
+            Self::of_uncached(dom, id, vp, u, tag, (ua_margin, ua_padding), containment)
+        });
+        // Remembered sizes live on the page actor, outside style records that
+        // can be shared or computed in parallel.
+        if let Some(remembered) = dom.remembered_contain_intrinsic_sizes(
+            id,
+            style.contain_intrinsic_auto,
+            style.vertical.is_some(),
+        ) {
+            for (size, remembered) in style.contain_intrinsic.iter_mut().zip(remembered) {
+                *size = remembered.or(*size);
+            }
+        }
+        style
     }
 
     /// What a retained box record of `id` is valid for: its own metrics,
@@ -521,6 +571,7 @@ impl BoxStyle {
             ]
             .map(f32::to_bits),
             document_element: dom.is_document_element(id),
+            containment: Containment::for_element(dom, id),
             display: dom.computed_display(id),
         }
     }
@@ -531,8 +582,8 @@ impl BoxStyle {
         vp: Vp,
         u: Units,
         tag: &str,
-        ua_margin: [f32; 4],
-        ua_padding: [f32; 4],
+        (ua_margin, ua_padding): ([f32; 4], [f32; 4]),
+        containment: Containment,
     ) -> BoxStyle {
         let transform = super::transform::Transform::parse(
             |property| dom.computed_value_resolved(id, property),
@@ -574,24 +625,7 @@ impl BoxStyle {
         let side = |prop: &str, i: usize, ua: [f32; 4]| -> Len {
             Len::parse_or(cv(prop).as_deref(), u, vp, Len::px(ua[i]))
         };
-        let containment = Containment::of(
-            cv("contain").as_deref(),
-            dom.effective_display(id).as_deref(),
-            matches!(
-                tag,
-                "img"
-                    | "video"
-                    | "canvas"
-                    | "iframe"
-                    | "embed"
-                    | "object"
-                    | "input"
-                    | "select"
-                    | "textarea"
-                    | "button"
-                    | "svg"
-            ),
-        );
+        let intrinsic = contain_intrinsic_axes(&cv);
         BoxStyle {
             line_clamp: dom.legacy_line_clamp(id),
             overflow: containment.used_overflow(super::overflow::Overflow::axes_from_longhands(
@@ -608,8 +642,11 @@ impl BoxStyle {
             inline_context: None,
             inline_edges: [true; 2],
             size_container: dom.size_container_kind(id).max(containment.size),
+            contain_intrinsic: intrinsic.map(|(_, size)| size),
+            contain_intrinsic_auto: intrinsic.map(|(auto, _)| auto),
             contain_layout: containment.layout,
             contain_paint: containment.paint,
+            skips_contents: containment.skipped,
             margin: [
                 side("margin-top", TOP, ua_margin),
                 side("margin-right", RIGHT, ua_margin),
@@ -751,11 +788,16 @@ impl BoxStyle {
                     )
             })
         };
-        let containment = Containment::of(
-            cv("contain").as_deref(),
-            Some(cv("display").as_deref().unwrap_or("inline")),
-            false,
-        );
+        let display = cv("display");
+        let mut containment = Containment::of(cv("contain").as_deref(), display.as_deref(), false);
+        let visibility = cv("content-visibility");
+        if matches!(visibility.as_deref(), Some("hidden" | "auto"))
+            && Containment::of(Some("size"), display.as_deref(), false).size == 2
+        {
+            containment.apply_content_visibility(
+                visibility.as_deref() == Some("hidden") || dom.auto_content_state(id) == Some(true),
+            );
+        }
         BoxStyle {
             line_clamp: None,
             overflow: containment.used_overflow(super::overflow::Overflow::axes(cv)),
@@ -769,8 +811,11 @@ impl BoxStyle {
             inline_context: None,
             inline_edges: [true; 2],
             size_container: containment.size,
+            contain_intrinsic: contain_intrinsic_axes(&cv).map(|(_, size)| size),
+            contain_intrinsic_auto: [false; 2],
             contain_layout: containment.layout,
             contain_paint: containment.paint,
+            skips_contents: containment.skipped,
             margin: [
                 len("margin-top", Len::px(0.0)),
                 len("margin-right", Len::px(0.0)),
@@ -861,6 +906,34 @@ impl BoxStyle {
     }
 }
 
+/// A contained physical axis sizes as if empty unless CSS Sizing 4 supplies
+/// an explicit intrinsic inner size. Inline-size containment follows writing-mode.
+pub(super) fn contained_axis(
+    containment: u8,
+    vertical: bool,
+    sizes: [Option<f32>; 2],
+    axis: usize,
+) -> Option<f32> {
+    (containment == 2 || (containment == 1 && axis == usize::from(vertical)))
+        .then(|| sizes[axis].unwrap_or(0.0))
+}
+
+pub(super) fn contain_intrinsic_axes(
+    cv: &dyn Fn(&str) -> Option<String>,
+) -> [(bool, Option<f32>); 2] {
+    ["contain-intrinsic-width", "contain-intrinsic-height"].map(|property| {
+        let Some(value) = cv(property) else {
+            return (false, None);
+        };
+        let fallback = value.strip_prefix("auto ");
+        let size = fallback
+            .unwrap_or(&value)
+            .strip_suffix("px")
+            .and_then(|value| value.parse::<f32>().ok());
+        (fallback.is_some(), size)
+    })
+}
+
 /// CSS Containment 2 #contain-property: `none | strict | content |
 /// [ [size | inline-size] || layout || style || paint ]`, with the types a
 /// box's display admits (#containment-size, #containment-layout,
@@ -872,9 +945,102 @@ pub(crate) struct Containment {
     pub size: u8,
     pub layout: bool,
     pub paint: bool,
+    pub style: bool,
+    pub skipped: bool,
 }
 
 impl Containment {
+    pub(crate) fn replaced<D: StyleSource + ?Sized>(dom: &D, id: NodeId) -> bool {
+        if dom.namespace_uri(id) == Some("http://www.w3.org/2000/svg") {
+            return dom.tag_name(id) == Some("svg");
+        }
+        matches!(
+            dom.tag_name(id),
+            Some(
+                "img"
+                    | "video"
+                    | "canvas"
+                    | "iframe"
+                    | "frame"
+                    | "embed"
+                    | "object"
+                    | "input"
+                    | "select"
+                    | "textarea"
+                    | "button"
+            )
+        )
+    }
+
+    fn principal_display<D: StyleSource + ?Sized>(dom: &D, id: NodeId) -> Option<String> {
+        let display = dom.effective_display(id)?;
+        let block = crate::dom::blockified_display(&display);
+        if block != display && (dom.is_document_element(id) || dom.display_is_blockified(id)) {
+            Some(block)
+        } else {
+            Some(display)
+        }
+    }
+
+    fn eligible_content_box<D: StyleSource + ?Sized>(
+        dom: &D,
+        id: NodeId,
+        display: Option<&str>,
+        replaced: bool,
+    ) -> bool {
+        // SVG graphics do not generate CSS principal boxes. An SVG root in
+        // a CSS formatting context (including foreignObject) is replaced.
+        let svg = Some("http://www.w3.org/2000/svg");
+        if dom.namespace_uri(id) == svg
+            && (!replaced
+                || dom.parent(id).is_some_and(|parent| {
+                    dom.namespace_uri(parent) == svg
+                        && dom.tag_name(parent) != Some("foreignObject")
+                }))
+        {
+            return false;
+        }
+        Self::of(Some("size"), display, replaced).size == 2
+    }
+
+    pub(crate) fn content_visibility_applies<D: StyleSource + ?Sized>(dom: &D, id: NodeId) -> bool {
+        Self::eligible_content_box(
+            dom,
+            id,
+            Self::principal_display(dom, id).as_deref(),
+            Self::replaced(dom, id),
+        )
+    }
+
+    pub(crate) fn for_element<D: StyleSource + ?Sized>(dom: &D, id: NodeId) -> Self {
+        let declared = dom.computed_value_resolved(id, "contain");
+        let visibility = dom.computed_value_resolved(id, "content-visibility");
+        let controls_contents = matches!(visibility.as_deref(), Some("hidden" | "auto"));
+        if !controls_contents && matches!(declared.as_deref(), None | Some("none")) {
+            return Self::default();
+        }
+        let display = Self::principal_display(dom, id);
+        let replaced = Self::replaced(dom, id);
+        let mut containment = Self::of(declared.as_deref(), display.as_deref(), replaced);
+        if controls_contents && Self::eligible_content_box(dom, id, display.as_deref(), replaced) {
+            containment.apply_content_visibility(
+                visibility.as_deref() == Some("hidden")
+                    || dom.auto_content_state(id).unwrap_or(true),
+            );
+        }
+        containment
+    }
+
+    fn apply_content_visibility(&mut self, skipped: bool) {
+        self.style = true;
+        self.layout = true;
+        self.paint = true;
+        self.skipped = skipped;
+        if skipped {
+            self.size = 2;
+        }
+    }
+
     /// `replaced`: the element is a replaced element, whose inline box is
     /// atomic.
     pub(crate) fn of(value: Option<&str>, display: Option<&str>, replaced: bool) -> Self {
@@ -885,16 +1051,19 @@ impl Containment {
         for token in value.split_ascii_whitespace() {
             match token.to_ascii_lowercase().as_str() {
                 "strict" => {
+                    contain.style = true;
                     contain.size = 2;
                     contain.layout = true;
                     contain.paint = true;
                 }
                 "content" => {
+                    contain.style = true;
                     contain.layout = true;
                     contain.paint = true;
                 }
                 "size" => contain.size = 2,
                 "inline-size" => contain.size = contain.size.max(1),
+                "style" => contain.style = true,
                 "layout" => contain.layout = true,
                 "paint" => contain.paint = true,
                 _ => {}
@@ -905,6 +1074,9 @@ impl Containment {
         let internal = display.starts_with("table-") && display != "table-caption"
             || display.starts_with("ruby-")
             || (matches!(display.as_str(), "inline" | "ruby") && !replaced);
+        if no_box {
+            contain.style = false;
+        }
         if no_box || (internal && display != "table-cell") {
             contain.layout = false;
             contain.paint = false;

@@ -548,6 +548,7 @@ struct RelationalDependency {
     /// a following sibling of the anchor rather than inside it.
     subject_siblings: bool,
     anchor_guard: Option<AnchorGuard>,
+    subject_guard: Option<RelationalSubjectGuard>,
     /// A necessary key of a stateless child/descendant argument's last
     /// compound. When the mutation forest lacks this key, the argument's
     /// match cannot have changed.
@@ -599,6 +600,113 @@ impl AnchorGuard {
 
     fn retained_bytes(&self) -> usize {
         let (Self::Subject(keys) | Self::Parent(keys)) = self;
+        keys.capacity() * std::mem::size_of::<rule_index::Key<Box<str>>>()
+            + keys.iter().map(retained_key_bytes).sum::<usize>()
+    }
+}
+
+/// Selectors 4 #relational and #match-against-element (CSSWG 5e83e63e7561).
+/// A child-list edit below the anchor leaves its own sibling list unchanged.
+/// A sibling suffix needs a possible first step in that list. A suffix made
+/// only of child and descendant combinators needs a possible final subject
+/// below the anchor. Include the changed forest because an enclosing logical
+/// selector may use a moved or removed subject to match elsewhere.
+#[derive(Clone)]
+enum RelationalSubjectGuard {
+    NextSibling(Vec<rule_index::Key<Box<str>>>),
+    SubsequentSibling(Vec<rule_index::Key<Box<str>>>),
+    Descendant(Vec<rule_index::Key<Box<str>>>),
+}
+
+impl RelationalSubjectGuard {
+    fn build(suffix: &[(Combinator, Compound)]) -> Option<Self> {
+        let (axis, first) = suffix.first()?;
+        let own_keys = |compound: &Compound| {
+            rule_index::subject_keys(compound)
+                .map(|keys| keys.into_iter().map(rule_index::Key::into_owned).collect())
+        };
+        let ordinary_tree = |compound: &Compound| {
+            !compound.allows_shadow_host()
+                && compound.slotted.is_none()
+                && compound.part.is_none()
+                && compound.part_follows.is_none()
+        };
+        match axis {
+            Combinator::NextSibling if ordinary_tree(first) => {
+                Some(Self::NextSibling(own_keys(first).unwrap_or_default()))
+            }
+            Combinator::SubsequentSibling if ordinary_tree(first) => {
+                Some(Self::SubsequentSibling(own_keys(first).unwrap_or_default()))
+            }
+            Combinator::Child | Combinator::Descendant
+                if suffix.iter().all(|(axis, compound)| {
+                    matches!(axis, Combinator::Child | Combinator::Descendant)
+                        && ordinary_tree(compound)
+                }) =>
+            {
+                own_keys(&suffix.last()?.1).map(Self::Descendant)
+            }
+            _ => None,
+        }
+    }
+
+    fn possible(
+        &self,
+        dom: &Dom,
+        anchor: NodeId,
+        changed: &[NodeId],
+        elements: &mut Option<Option<Vec<NodeId>>>,
+    ) -> bool {
+        match self {
+            Self::NextSibling(keys) => Self::following_sibling(dom, anchor, keys, true),
+            Self::SubsequentSibling(keys) => Self::following_sibling(dom, anchor, keys, false),
+            Self::Descendant(keys) => {
+                const MAX_DESCENDANTS: usize = 128;
+                elements
+                    .get_or_insert_with(|| changed_elements(dom, changed))
+                    .as_ref()
+                    .is_none_or(|nodes| {
+                        let matches_key =
+                            |node| keys.iter().any(|key| has_subject_key(dom, node, key));
+                        nodes.iter().copied().any(matches_key)
+                            || dom
+                                .descendants(anchor)
+                                .enumerate()
+                                .any(|(index, node)| index == MAX_DESCENDANTS || matches_key(node))
+                    })
+            }
+        }
+    }
+
+    fn following_sibling(
+        dom: &Dom,
+        anchor: NodeId,
+        keys: &[rule_index::Key<Box<str>>],
+        adjacent: bool,
+    ) -> bool {
+        const MAX_SIBLINGS: usize = 32;
+        let mut next = dom.nodes[anchor].next_sibling;
+        for _ in 0..MAX_SIBLINGS {
+            let Some(node) = next else { return false };
+            // `+` ignores non-element nodes. Count them against the work
+            // budget anyway so long runs of comments cannot make this proof
+            // more expensive than its ordinary conservative fallback.
+            if dom.tag_name(node).is_some() {
+                if keys.is_empty() || keys.iter().any(|key| has_subject_key(dom, node, key)) {
+                    return true;
+                }
+                if adjacent {
+                    return false;
+                }
+            }
+            next = dom.nodes[node].next_sibling;
+        }
+        next.is_some()
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let (Self::NextSibling(keys) | Self::SubsequentSibling(keys) | Self::Descendant(keys)) =
+            self;
         keys.capacity() * std::mem::size_of::<rule_index::Key<Box<str>>>()
             + keys.iter().map(retained_key_bytes).sum::<usize>()
     }
@@ -724,7 +832,10 @@ fn relational_compound(compound: &Compound, allow_local_nth: bool) -> bool {
             )
         })
         && !compound.target
-        && !compound.popover_open
+        // HTML #selector-popover-open reads the element's own popover
+        // visibility state. Its writer and removal cleanup invalidate styles.
+        // An ordinary child-list edit can affect the relative path, including
+        // element adjacency, without changing state elsewhere.
         && !compound.scope
         && !compound.root
         && !compound.host
@@ -762,17 +873,32 @@ fn local_nth_membership(selector: &Complex) -> bool {
     let [(_, compound)] = selector.0.as_slice() else {
         return false;
     };
-    local_nth_compound(compound)
+    local_element_tests(compound)
+        && compound
+            .structural
+            .iter()
+            .all(|test| matches!(test, Structural::Empty))
+        && logical_arguments(compound).all(local_nth_membership)
 }
 
-fn local_nth_compound(compound: &Compound) -> bool {
+fn logical_arguments(compound: &Compound) -> impl Iterator<Item = &Complex> {
+    compound
+        .nots
+        .iter()
+        .flatten()
+        .chain(compound.selects.iter().flat_map(|(group, _)| group))
+}
+
+/// These tests depend on the element's own tag, ID, classes and attributes.
+/// The caller handles logical and structural tests in its own tree context.
+fn local_element_tests(compound: &Compound) -> bool {
     let Compound {
         tag: _,
         id: _,
         classes: _,
         attrs: _,
-        nots,
-        selects,
+        nots: _,
+        selects: _,
         has,
         hover,
         slider_hover,
@@ -781,7 +907,7 @@ fn local_nth_compound(compound: &Compound) -> bool {
         popover_open,
         never,
         inert_pseudo_element,
-        structural,
+        structural: _,
         states,
         scope,
         relative_anchor,
@@ -812,16 +938,27 @@ fn local_nth_compound(compound: &Compound) -> bool {
         && part_follows.is_none()
         && has.is_empty()
         && states.is_empty()
-        && structural.iter().all(|s| matches!(s, Structural::Empty))
-        && nots
-            .iter()
-            .flatten()
-            .chain(selects.iter().flat_map(|(group, _)| group))
-            .all(local_nth_membership)
+}
+
+/// A logical selector can test the endpoint and its ancestors, which can
+/// extend above the :has() anchor. With only child/descendant combinators
+/// and local tests, a surviving endpoint outside the changed forest keeps
+/// its entire chain. Attribute writes still use the compiled selector routes.
+fn static_ancestor_tests(compound: &Compound) -> bool {
+    local_element_tests(compound)
+        && compound.structural.is_empty()
+        && logical_arguments(compound).all(|selector| {
+            selector.0.iter().all(|(axis, inner)| {
+                matches!(
+                    axis,
+                    Combinator::None | Combinator::Child | Combinator::Descendant
+                ) && static_ancestor_tests(inner)
+            })
+        })
 }
 
 /// Selectors 4 #relative, #relational and #match-against-element (CSSWG
-/// 5e83e63e7561). For a downward path of element-local predicates, inserting
+/// 5e83e63e7561). For a downward path of static ancestor tests, inserting
 /// or removing a subtree can only change paths ending inside that subtree.
 /// Reject positional and other structure-sensitive predicates even if the
 /// affected element would have a known key: an unchanged sibling or parent
@@ -830,7 +967,7 @@ fn relative_subject_key(argument: &Complex) -> Option<rule_index::Key<Box<str>>>
     let (_, subject) = argument.0.last()?;
     if argument.0.iter().skip(1).any(|(combinator, compound)| {
         !matches!(combinator, Combinator::Child | Combinator::Descendant)
-            || !local_nth_compound(compound)
+            || !static_ancestor_tests(compound)
     }) {
         return None;
     }
@@ -954,6 +1091,7 @@ impl RelationalDependency {
             .then(|| argument.complex.0.len().saturating_sub(1)),
             subject_siblings,
             anchor_guard: None,
+            subject_guard: None,
             subject_key: if text_sensitive {
                 None
             } else {
@@ -1083,6 +1221,10 @@ impl RelationalDependency {
                 .anchor_guard
                 .as_ref()
                 .map_or(0, AnchorGuard::retained_bytes)
+            + self
+                .subject_guard
+                .as_ref()
+                .map_or(0, RelationalSubjectGuard::retained_bytes)
     }
 }
 
@@ -1263,6 +1405,10 @@ impl SelectorDependencies {
                                     nodes.iter().any(|&node| has_subject_key(dom, node, key))
                                 })
                         })
+                        && dependency
+                            .subject_guard
+                            .as_ref()
+                            .is_none_or(|guard| guard.possible(dom, node, changed, &mut elements))
                     {
                         raise(if dependency.subject_siblings {
                             (level, up.unwrap_or(node))
@@ -1379,15 +1525,21 @@ impl SelectorDependencies {
                 )
             });
             if index == last {
-                self.compound_in(compound, subject, subject_siblings, parent);
+                self.compound_in(compound, subject, subject_siblings, parent, &[]);
             } else {
-                self.compound_in(compound, &AnchorParts::default(), siblings_after, parent);
+                self.compound_in(
+                    compound,
+                    &AnchorParts::default(),
+                    siblings_after,
+                    parent,
+                    &selector.0[index + 1..],
+                );
             }
         }
     }
 
     fn compound(&mut self, compound: &Compound) {
-        self.compound_in(compound, &AnchorParts::default(), false, None);
+        self.compound_in(compound, &AnchorParts::default(), false, None, &[]);
     }
 
     fn compound_in(
@@ -1396,6 +1548,7 @@ impl SelectorDependencies {
         outer: &AnchorParts,
         siblings_after: bool,
         parent: Option<&Compound>,
+        suffix: &[(Combinator, Compound)],
     ) {
         let anchor = outer.and(compound);
         // Exhaustive so future selector forms require a dependency decision.
@@ -1447,10 +1600,13 @@ impl SelectorDependencies {
         {
             self.complex_in(selector, &anchor, siblings_after);
         }
-        let anchor_guard = if has.is_empty() {
-            None
+        let (anchor_guard, subject_guard) = if has.is_empty() {
+            (None, None)
         } else {
-            AnchorGuard::build(&anchor, compound, parent)
+            (
+                AnchorGuard::build(&anchor, compound, parent),
+                RelationalSubjectGuard::build(suffix),
+            )
         };
         for argument in has.iter().flatten() {
             if anchor.impossible {
@@ -1460,6 +1616,9 @@ impl SelectorDependencies {
                 RelationalDependency::new(&anchor, argument, siblings_after)
             {
                 dependency.anchor_guard = anchor_guard.clone();
+                if !dependency.siblings {
+                    dependency.subject_guard = subject_guard.clone();
+                }
                 self.relational.push(dependency);
                 // The argument's own text-content, direction and placeholder
                 // dependencies (`:empty`, `:dir()`, …) still apply to the text
@@ -4697,6 +4856,194 @@ mod tests {
     }
 
     #[test]
+    fn downward_has_restyles_possible_following_siblings() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+              :has(div.note:not([role=group])) ~ :is(.following, [data-watch])::before { content:'ready' }
+              :has(div.note) + #adjacent { width:27px }
+              </style><main id=main><section id=anchor><p id=editor>text</p></section>
+              <!-- non-element siblings do not change adjacency --> text
+              <article id=adjacent></article><aside id=later data-watch></aside></main>
+              <footer id=stable>kept</footer>"#,
+        );
+        let id = |dom: &Dom, name| dom.get_by_id(name).unwrap();
+        let (editor, main, adjacent, later, stable) = (
+            id(&dom, "editor"),
+            id(&dom, "main"),
+            id(&dom, "adjacent"),
+            id(&dom, "later"),
+            id(&dom, "stable"),
+        );
+        let retained = dom.cascaded_maps(stable);
+        assert_eq!(dom.pseudo_content(later, PseudoEl::Before), None);
+        let note = dom.create_element("div");
+        dom.set_attr(note, "class", "note");
+        dom.append(editor, note);
+        assert_eq!(
+            dom.pseudo_content(later, PseudoEl::Before).as_deref(),
+            Some("ready")
+        );
+        assert_eq!(value_of(&dom, "adjacent", "width").as_deref(), Some("27px"));
+        assert!(std::rc::Rc::ptr_eq(&retained, &dom.cascaded_maps(stable)));
+        assert_matches_full_scan(&dom);
+
+        // Edits to the siblings themselves still invalidate old and new
+        // adjacency, while a later sibling still matches the `~` rule.
+        let separator = dom.create_element("span");
+        dom.insert_before(main, separator, Some(adjacent));
+        assert_ne!(value_of(&dom, "adjacent", "width").as_deref(), Some("27px"));
+        assert_eq!(
+            dom.pseudo_content(later, PseudoEl::Before).as_deref(),
+            Some("ready")
+        );
+        dom.detach(separator);
+        assert_eq!(value_of(&dom, "adjacent", "width").as_deref(), Some("27px"));
+        dom.detach(note);
+        assert_eq!(dom.pseudo_content(later, PseudoEl::Before), None);
+        assert_ne!(value_of(&dom, "adjacent", "width").as_deref(), Some("27px"));
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn downward_has_restyles_surviving_descendant_subjects_across_scopes() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+              .subject:is(.group:has(:focus-visible) > .box .subject) {width:29px}
+              </style><section class=group>
+              <input id=focus><div id=left class=box><span id=stable>kept</span></div>
+              <div id=host></div></section>
+              <section class=group><div id=right class=box></div></section>"#,
+        );
+        let id = |dom: &Dom, name| dom.get_by_id(name).unwrap();
+        let (focus, left, right, host, stable) = (
+            id(&dom, "focus"),
+            id(&dom, "left"),
+            id(&dom, "right"),
+            id(&dom, "host"),
+            id(&dom, "stable"),
+        );
+        let shadow = dom.attach_shadow(host);
+        let subject = dom.create_element("span");
+        dom.set_attr(subject, "class", "subject");
+        dom.append(shadow, subject);
+        let document = dom.document();
+        dom.set_system_focus(true);
+        dom.set_focused_area(document, Some(focus));
+        assert!(dom.style_view().matches_focus_visible(focus));
+        let retained = dom.cascaded_maps(stable);
+        let unrelated = dom.create_element("span");
+        dom.append(left, unrelated);
+        assert!(std::rc::Rc::ptr_eq(&retained, &dom.cascaded_maps(stable)));
+        assert_ne!(
+            dom.computed_value(subject, "width").as_deref(),
+            Some("29px")
+        );
+
+        dom.append(left, subject);
+        assert_eq!(
+            dom.computed_value(subject, "width").as_deref(),
+            Some("29px")
+        );
+        dom.append(right, subject);
+        assert_ne!(
+            dom.computed_value(subject, "width").as_deref(),
+            Some("29px")
+        );
+        dom.append(left, subject);
+        assert_eq!(
+            dom.computed_value(subject, "width").as_deref(),
+            Some("29px")
+        );
+        dom.set_focused_area(document, None);
+        assert_ne!(
+            dom.computed_value(subject, "width").as_deref(),
+            Some("29px")
+        );
+        dom.set_focused_area(document, Some(focus));
+        dom.append(shadow, subject);
+        assert_ne!(
+            dom.computed_value(subject, "width").as_deref(),
+            Some("29px")
+        );
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn removed_relational_subject_can_still_change_an_outer_sibling() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+              :is(.group:has(.state) .bridge) ~ #target {height:19px}
+              </style><section class=group><i class=state></i>
+              <div id=parent><b class=bridge id=bridge></b><span id=target></span></div></section>"#,
+        );
+        let parent = dom.get_by_id("parent").unwrap();
+        let bridge = dom.get_by_id("bridge").unwrap();
+        let target = dom.get_by_id("target").unwrap();
+        assert_eq!(value_of(&dom, "target", "height").as_deref(), Some("19px"));
+        dom.replace_all_children(parent, vec![target]);
+        assert_ne!(value_of(&dom, "target", "height").as_deref(), Some("19px"));
+        dom.insert_before(parent, bridge, Some(target));
+        assert_eq!(value_of(&dom, "target", "height").as_deref(), Some("19px"));
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn static_logical_ancestors_in_relational_arguments_preserve_unrelated_styles() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+             .workspace:has([data-divider]:not([data-inactive] *)) #status {width:24px}
+             .workspace:has(> :is(#active, #inactive) > :where([data-inactive] i, b).marker) #status {height:8px}
+             </style>
+             <main class=workspace>
+               <section id=active><p id=editor>editable</p></section>
+               <section id=inactive data-inactive></section>
+               <output id=status>status</output>
+             </main>"#,
+        );
+        let editor = dom.get_by_id("editor").unwrap();
+        let active = dom.get_by_id("active").unwrap();
+        let inactive = dom.get_by_id("inactive").unwrap();
+        let matches = |dom: &Dom, has_width, has_height| {
+            assert_eq!(
+                value_of(dom, "status", "width").as_deref() == Some("24px"),
+                has_width
+            );
+            assert_eq!(
+                value_of(dom, "status", "height").as_deref() == Some("8px"),
+                has_height
+            );
+        };
+        matches(&dom, false, false);
+        let cached_status = cached(&dom, "status");
+        let spacer = dom.create_element("span");
+        dom.append(editor, spacer);
+        assert!(std::rc::Rc::ptr_eq(&cached_status, &cached(&dom, "status")));
+        dom.detach(spacer);
+        assert!(std::rc::Rc::ptr_eq(&cached_status, &cached(&dom, "status")));
+
+        let divider = dom.create_element("i");
+        dom.set_attr(divider, "data-divider", "");
+        dom.set_attr(divider, "class", "marker");
+        dom.append(inactive, divider);
+        matches(&dom, false, true);
+        dom.append(active, divider);
+        matches(&dom, true, false);
+        dom.set_attr(active, "data-inactive", "");
+        matches(&dom, false, true);
+        dom.remove_attr(active, "data-inactive");
+        matches(&dom, true, false);
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+        dom.replace_all_children(active, vec![spacer]);
+        matches(&dom, false, false);
+        assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
     fn static_relational_proofs_preserve_structural_and_unbounded_fallbacks() {
         let document = |argument| {
             Dom::parse_document(&format!(
@@ -4792,6 +5139,71 @@ mod tests {
         dom.detach(probe);
         check_peer(&dom, false);
         assert_matches_full_scan(&dom);
+        assert_style_values_match_cold(&mut dom);
+    }
+
+    #[test]
+    fn popover_relational_dependencies_keep_child_list_edits_local() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>\
+             .toolbar:has(> [data-trigger] + [popover]:popover-open,\
+                          > div > [data-trigger] + [popover]:popover-open) > output{width:24px}\
+             [data-trigger]:has(+ [popover]:popover-open){height:8px}\
+             </style>\
+             <section id=toolbar class=toolbar>\
+               <button id=direct data-trigger></button><div id=popup popover=hint></div>\
+               <div id=wrapper><button id=nested data-trigger></button></div><output id=status></output>\
+             </section>\
+             <main id=editor><p>text</p></main><aside id=stable><span>unrelated</span></aside>",
+        );
+        let node = |dom: &Dom, id| dom.get_by_id(id).unwrap();
+        let popup = node(&dom, "popup");
+        let toolbar = node(&dom, "toolbar");
+        let wrapper = node(&dom, "wrapper");
+        let editor = node(&dom, "editor");
+        let matches = |dom: &Dom, control, open| {
+            assert_eq!(
+                value_of(dom, "status", "width").as_deref() == Some("24px"),
+                open
+            );
+            assert_eq!(
+                value_of(dom, control, "height").as_deref() == Some("8px"),
+                open
+            );
+            assert_matches_full_scan(dom);
+        };
+        matches(&dom, "direct", false);
+        dom.set_popover_open(popup, true);
+        matches(&dom, "direct", true);
+
+        // An unrelated insertion or removal outside a possible anchor keeps
+        // independent selector results even while the popover is showing.
+        let independent = cached(&dom, "stable");
+        let spacer = dom.create_element("span");
+        dom.append(editor, spacer);
+        assert!(std::rc::Rc::ptr_eq(&independent, &cached(&dom, "stable")));
+        dom.detach(spacer);
+        assert!(std::rc::Rc::ptr_eq(&independent, &cached(&dom, "stable")));
+
+        dom.insert_before(toolbar, spacer, Some(popup));
+        matches(&dom, "direct", false);
+        dom.detach(spacer);
+        matches(&dom, "direct", true);
+
+        // Removing and reinserting the popover runs HTML's removal cleanup;
+        // reopening under the wrapper exercises the second relative path.
+        dom.append(wrapper, popup);
+        assert!(!dom.is_popover_showing(popup));
+        matches(&dom, "nested", false);
+        dom.set_popover_open(popup, true);
+        matches(&dom, "nested", true);
+        assert_ne!(value_of(&dom, "direct", "height").as_deref(), Some("8px"));
+        dom.insert_before(wrapper, spacer, Some(popup));
+        matches(&dom, "nested", false);
+        dom.detach(spacer);
+        matches(&dom, "nested", true);
+        dom.set_popover_open(popup, false);
+        matches(&dom, "nested", false);
         assert_style_values_match_cold(&mut dom);
     }
 

@@ -957,6 +957,63 @@ fn native_contenteditable_feedback_key(input: &KeyInput, text: Option<&str>) -> 
         && !key.chars().any(char::is_control)
 }
 
+/// Input Events 2 #event-type-beforeinput: the page actor still owns every
+/// queued edit. Once it has painted an editable line, replay native feedback
+/// for insertions that arrived while there was only a generated placeholder.
+/// Stop at the first key whose default or selection change is unknown.
+fn preview_queued_contenteditable_keys<'a>(
+    editor: &mut TextEditor,
+    state: &trust::js::EditableState,
+    pending: impl Iterator<Item = &'a mut PendingPageKey>,
+    target: (usize, usize),
+    primitives: &[DisplayCommand],
+    node: usize,
+    presentation: &trust::layout2::RichEditorPresentation,
+) {
+    let selection = editor.selection();
+    if editor.is_composing()
+        || !selection.is_empty()
+        || state.selection.start != state.selection.end
+        || !state.text.is_ascii()
+    {
+        return;
+    }
+    let mut insertions = String::new();
+    let mut keys = Vec::new();
+    for key in pending
+        .filter(|key| key.input.state == KeyState::Pressed)
+        .skip_while(|key| key.previewed && key.form == Some(target))
+    {
+        let Some(text) = key.text.as_deref() else {
+            break;
+        };
+        if key.form != Some(target)
+            || key.previewed
+            || !key.actor_default
+            || !native_contenteditable_feedback_key(&key.input, Some(text))
+        {
+            break;
+        }
+        insertions.push_str(text);
+        keys.push(key);
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let current = editor.raw_text();
+    let Some((before, after)) = current.split_at_checked(selection.start) else {
+        return;
+    };
+    let prospective = [before, &insertions, after].concat();
+    if trust::render::can_paint_scoped_editor(primitives, node, presentation, current, &prospective)
+    {
+        editor.replace_selection(&insertions);
+        for key in keys {
+            key.previewed = true;
+        }
+    }
+}
+
 /// A contenteditable uses the document Selection rather than a text
 /// control's selection. Its latest actor state may change after a key's
 /// acknowledgement when script changes the selection or contents.
@@ -4489,6 +4546,9 @@ impl DesktopWindow {
             bounds.height.max(26.0) as f32,
         );
         if let Some(presentation) = cache.document.rich_editors.get(&node) {
+            if presentation.contents_skipped {
+                return None;
+            }
             if let Some(editor) = &mut self.tab.form_editor {
                 let control = &cache.document.forms[form].fields[field];
                 // CSS and the page's font environment can change while the
@@ -4517,8 +4577,8 @@ impl DesktopWindow {
                     );
                     return None;
                 }
-                let visual = Self::editor_visual(editor, false);
                 if let Some(textarea) = &presentation.textarea {
+                    let visual = Self::editor_visual(editor, false);
                     // Key feedback and actor acknowledgements can both precede
                     // the frame containing those edits. The textarea's painted
                     // API value tells us which glyphs belong with this caret.
@@ -4579,13 +4639,41 @@ impl DesktopWindow {
                     // duplicate highlight paint behind.
                     return None;
                 }
+                let state = canonical_editor_state(&self.tab.browser, control);
+                if !self.composing
+                    && editor.has_style(&presentation.style)
+                    && editor.is_quantized()
+                    && !self
+                        .tab
+                        .queued_form_input
+                        .iter()
+                        .any(|action| matches!(action, FormInput::Ime(_)))
+                    && let Some(state) = state
+                    && !self.tab.browser.form_value_pending(state.node)
+                {
+                    preview_queued_contenteditable_keys(
+                        editor,
+                        state,
+                        self.tab.pending_page_keys.iter_mut().chain(
+                            self.tab
+                                .queued_form_input
+                                .iter_mut()
+                                .filter_map(FormInput::key_mut),
+                        ),
+                        (form, field),
+                        &scene.primitives,
+                        node,
+                        presentation,
+                    );
+                }
+                let visual = Self::editor_visual(editor, false);
                 let previewed_key = self
                     .tab
                     .pending_page_keys
                     .iter()
                     .chain(self.tab.queued_form_input.iter().filter_map(FormInput::key))
                     .any(|key| key.previewed && key.form == Some((form, field)));
-                let actor_ahead_of_paint = canonical_editor_state(&self.tab.browser, control)
+                let actor_ahead_of_paint = state
                     .zip(presentation.pending_text.as_ref())
                     // A contenteditable's Selection model includes line
                     // breaks from <br>, while textContent does not. A
@@ -9873,6 +9961,12 @@ impl DesktopWindow {
                 }
             }
         }
+        if let Some(address) = self.tab.initial_navigation.take() {
+            // Use the native viewport for the initial navigation (HTML
+            // #navigate). Its fetch can overlap adapter and surface setup.
+            self.update_metrics(None);
+            self.navigate(address);
+        }
         if self.renderer.is_none() {
             if let Err(error) = self.initialize_renderer(event_loop) {
                 eprintln!("trust-desktop: could not initialize renderer: {error}");
@@ -9897,13 +9991,10 @@ impl DesktopWindow {
             self.close_now();
             return;
         }
+        // The compositor may have configured the window during setup. The
+        // controller coalesces equal dimensions on this and later resumes.
         self.update_metrics(None);
-        // Reapply startup focus once the window exists: an explicit address
-        // starts in the page, while an empty launch enables the COMMAND IME.
         self.set_focus(self.tab.focus);
-        if let Some(address) = self.tab.initial_navigation.take() {
-            self.navigate(address);
-        }
         let _outcome = self.process_browser_events();
         self.request_redraw();
     }
@@ -11513,6 +11604,153 @@ mod tests {
         assert!(!native_contenteditable_feedback_key(&input, Some("é")));
         input.key = Key::Character("👩‍👩‍👧‍👦".into());
         assert!(!native_contenteditable_feedback_key(&input, Some("👩‍👩‍👧‍👦")));
+    }
+
+    #[test]
+    fn queued_contenteditable_feedback_can_start_after_the_first_canonical_run() {
+        let target = (0, 0);
+        let key = |key, text: Option<&str>, state| PendingPageKey {
+            form: Some(target),
+            input: KeyInput {
+                key,
+                code: String::new(),
+                location: 0,
+                state,
+                modifiers: Default::default(),
+                repeat: false,
+                composing: false,
+            },
+            text: text.map(str::to_owned),
+            actor_default: text.is_some() || state == KeyState::Released,
+            previewed: false,
+        };
+        let keys = || {
+            [
+                key(Key::Character("a".into()), Some("a"), KeyState::Pressed),
+                key(Key::Character("a".into()), None, KeyState::Released),
+                key(Key::Character("b".into()), Some("b"), KeyState::Pressed),
+                key(Key::Backspace, None, KeyState::Pressed),
+                key(Key::Character("c".into()), Some("c"), KeyState::Pressed),
+            ]
+        };
+        let render = |html| {
+            let mut dom = trust::dom::Dom::parse_document(&format!(
+                "<!doctype html><style>
+                 #editor {{width:300px; font:16px/24px monospace}}
+                 p {{margin:0; position:relative; white-space:pre}}
+                 p[data-placeholder]::before {{position:absolute; content:attr(data-placeholder)}}
+                 </style><div id=editor contenteditable>{html}</div>"
+            ));
+            let node = dom.get_by_id("editor").unwrap();
+            dom.set_render_clickables([node].into_iter().collect(), true);
+            let page = trust::http::render_arena(
+                &dom,
+                &"http://127.0.0.1/".parse().unwrap(),
+                trust::layout2::Viewport::new(400.0, 300.0),
+                1.0,
+                None,
+                &Default::default(),
+            );
+            let scene = trust::render::chromeless_scene(
+                &page.layout.paint,
+                CssSize::new(400.0, 300.0),
+                CssPoint::default(),
+            );
+            (node, page.rich_editors[&node].clone(), scene)
+        };
+        let mut pending = keys();
+        for (html, value) in [
+            ("<p data-placeholder='Prompt'><br></p>", ""),
+            ("<p data-placeholder='Prompt'>old</p>", "old"),
+            ("<p><strong>old</strong></p>", "old"),
+        ] {
+            let (node, presentation, scene) = render(html);
+            let state = trust::js::EditableState {
+                node,
+                text: value.into(),
+                selection: trust::doc::ControlSelection {
+                    start: value.len() as u32,
+                    end: value.len() as u32,
+                    direction: 0,
+                },
+            };
+            let mut editor = TextEditor::new(value, &presentation.style, 300.0, true);
+            preview_queued_contenteditable_keys(
+                &mut editor,
+                &state,
+                pending.iter_mut(),
+                target,
+                &scene.primitives,
+                node,
+                &presentation,
+            );
+            assert_eq!(editor.raw_text(), value, "{html}");
+            assert!(pending.iter().all(|key| !key.previewed), "{html}");
+        }
+
+        let (node, presentation, scene) = render("<p>old</p>");
+        let mut editor = TextEditor::new("old", &presentation.style, 300.0, true);
+        let mut state = trust::js::EditableState {
+            node,
+            text: "old".into(),
+            selection: trust::doc::ControlSelection {
+                start: 1,
+                end: 3,
+                direction: 1,
+            },
+        };
+        let preview = |editor: &mut TextEditor,
+                       state: &trust::js::EditableState,
+                       pending: &mut [PendingPageKey]| {
+            preview_queued_contenteditable_keys(
+                editor,
+                state,
+                pending.iter_mut(),
+                target,
+                &scene.primitives,
+                node,
+                &presentation,
+            );
+        };
+        editor.set_control_selection(state.selection);
+        preview(&mut editor, &state, &mut pending);
+        assert_eq!(editor.raw_text(), "old");
+        assert!(pending.iter().all(|key| !key.previewed));
+
+        state.selection.start = 3;
+        state.selection.direction = 0;
+        editor.set_control_selection(state.selection);
+        editor.handle_ime(&ImeAction::Preedit {
+            text: "ni".into(),
+            cursor: Some((2, 2)),
+        });
+        assert!(editor.is_composing());
+        preview(&mut editor, &state, &mut pending);
+        assert!(pending.iter().all(|key| !key.previewed));
+        editor.handle_ime(&ImeAction::Disabled);
+
+        preview(&mut editor, &state, &mut pending);
+        assert_eq!(editor.raw_text(), "oldab");
+        assert_eq!(
+            pending.each_ref().map(|key| key.previewed),
+            [true, false, true, false, false]
+        );
+        preview(&mut editor, &state, &mut pending);
+        assert_eq!(
+            editor.raw_text(),
+            "oldab",
+            "already previewed insertions stay singular"
+        );
+
+        // The actor canceled `a` and moved the caret before acknowledging it.
+        // Only the unacknowledged insertion is replayed at the new caret.
+        state.selection.start = 1;
+        state.selection.end = 1;
+        reconcile_text_preview(&mut editor, &state, pending[1..].iter(), target);
+        assert_eq!(editor.raw_text(), "obld");
+        reconcile_text_preview(&mut editor, &state, pending[3..].iter(), target);
+        assert_eq!(editor.raw_text(), "old");
+        assert_eq!(editor.control_selection(), state.selection);
     }
 
     #[test]

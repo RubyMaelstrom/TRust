@@ -223,10 +223,11 @@ fn supersedes(previous: &CoreEvent, next: &CoreEvent) -> bool {
     {
         return a == b && !first.finished;
     }
-    fn paint_generation(event: &CoreEvent) -> Option<(u64, usize)> {
+    fn paint_generation(event: &CoreEvent) -> Option<(u64, u64, usize)> {
         match event {
             CoreEvent::Page {
                 generation,
+                epoch,
                 event: PageEvt::Updated { outcome, .. },
             } if outcome.rendered.is_some()
                 && outcome.errors.is_empty()
@@ -238,7 +239,7 @@ fn supersedes(previous: &CoreEvent, next: &CoreEvent) -> bool {
                 // snapshot, including quiet clocks long after resources load.
                 // Preserve counter changes as barriers, but a repeated nonzero
                 // count must not disable coalescing for the rest of the page.
-                Some((*generation, outcome.fetches))
+                Some((*generation, *epoch, outcome.fetches))
             }
             _ => None,
         }
@@ -283,6 +284,7 @@ mod tests {
     fn paint(generation: u64, html: &str, rendered: crate::http::RenderedPage) -> CoreEvent {
         CoreEvent::Page {
             generation,
+            epoch: 0,
             event: PageEvt::Updated {
                 html: html.into(),
                 outcome: Outcome {
@@ -296,6 +298,7 @@ mod tests {
     fn semantic(id: usize) -> CoreEvent {
         CoreEvent::Page {
             generation: 1,
+            epoch: 0,
             event: PageEvt::ScrollToFragment(id.to_string()),
         }
     }
@@ -436,7 +439,8 @@ mod tests {
             rx.pop(),
             Some(CoreEvent::Page {
                 generation: 1,
-                event: PageEvt::Updated { .. }
+                event: PageEvt::Updated { .. },
+                ..
             })
         ));
         assert_eq!(pop_id(&mut rx), 4);
@@ -444,14 +448,16 @@ mod tests {
             rx.pop(),
             Some(CoreEvent::Page {
                 generation: 1,
-                event: PageEvt::Updated { .. }
+                event: PageEvt::Updated { .. },
+                ..
             })
         ));
         assert!(matches!(
             rx.pop(),
             Some(CoreEvent::Page {
                 generation: 2,
-                event: PageEvt::Updated { .. }
+                event: PageEvt::Updated { .. },
+                ..
             })
         ));
         assert!(rx.pop().is_none());
@@ -612,11 +618,25 @@ mod tests {
         ] {
             let barrier = CoreEvent::Page {
                 generation: 1,
+                epoch: 0,
                 event,
             };
             assert!(!supersedes(&barrier, &paint(1, "next", frame.clone())));
             assert!(!supersedes(&paint(1, "previous", frame.clone()), &barrier));
         }
+    }
+
+    #[test]
+    fn paint_coalescing_keeps_same_document_actor_epochs_separate() {
+        let frame = rendered();
+        let previous = paint(1, "outgoing actor", frame.clone());
+        let mut resumed = paint(1, "resumed actor", frame);
+        let CoreEvent::Page { epoch, .. } = &mut resumed else {
+            unreachable!()
+        };
+        *epoch = 1;
+        assert!(!supersedes(&previous, &resumed));
+        assert!(!supersedes(&resumed, &previous));
     }
 
     #[tokio::test]

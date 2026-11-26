@@ -204,7 +204,7 @@ impl State {
         }
     }
 
-    fn clear_graph(&mut self) {
+    pub(super) fn clear_graph(&mut self) {
         self.cascades.clear();
         self.computations.clear();
         self.key_bytes = 0;

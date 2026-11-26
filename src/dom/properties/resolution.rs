@@ -399,6 +399,80 @@ impl Dom {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    fn custom_initial_value(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        registration: Option<&Registration>,
+    ) -> Option<String> {
+        let registration = registration?;
+        registration.syntax.compute(
+            registration.initial.as_deref()?,
+            &Context {
+                dom: Some(self as &dyn Host),
+                id,
+                pseudo,
+                base: registration
+                    .base
+                    .as_ref()
+                    .or_else(|| self.property_base(id)),
+                property: None,
+                independent: false,
+            },
+        )
+    }
+
+    /// CSS Conditional 5 #style-container: evaluate both operands in the
+    /// query container. Unregistered token streams retain their spelling
+    /// and spacing, while registered operands use their declared syntax.
+    pub(in crate::dom) fn matches_custom_style(
+        &self,
+        id: NodeId,
+        name: &str,
+        expected: Option<&str>,
+        base: Option<&url::Url>,
+    ) -> bool {
+        let registration = self.property_registration(id, name);
+        let initial = || self.custom_initial_value(id, None, registration.as_deref());
+        let inherited = || {
+            self.style_parent(id)
+                .and_then(|parent| self.custom_prop(parent, name))
+                .or_else(initial)
+        };
+        let current = self.custom_prop(id, name);
+        let Some(expected) = expected else {
+            return current != initial();
+        };
+        let Some(value) = substitute(self, id, None, expected) else {
+            return current.is_none();
+        };
+        let computed = match ident(&value).as_deref().and_then(wide_keyword) {
+            Some(WideKeyword::Initial) => initial(),
+            Some(WideKeyword::Inherit) => inherited(),
+            Some(WideKeyword::Unset) if registration.as_ref().is_some_and(|r| !r.inherits) => {
+                initial()
+            }
+            Some(WideKeyword::Unset) => inherited(),
+            // Cascade-dependent keywords make a style feature false.
+            Some(WideKeyword::Revert) => return false,
+            None => match &registration {
+                Some(r) => r.syntax.compute(
+                    &value,
+                    &Context {
+                        dom: Some(self as &dyn Host),
+                        id,
+                        pseudo: None,
+                        base: base.or_else(|| self.property_base(id)),
+                        property: None,
+                        independent: false,
+                    },
+                ),
+                None => Some(value),
+            },
+        };
+        current == computed
+    }
+
     pub(in crate::dom) fn registered_custom_value(
         &self,
         id: NodeId,
@@ -420,23 +494,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         };
         let registration = self.property_registration(id, name);
         let inherits = registration.as_ref().is_none_or(|r| r.inherits);
-        let initial = || {
-            registration.as_ref().and_then(|r| {
-                r.initial.as_deref().and_then(|initial| {
-                    r.syntax.compute(
-                        initial,
-                        &Context {
-                            dom: Some(self as &dyn Host),
-                            id,
-                            pseudo,
-                            base: r.base.as_ref().or_else(|| self.property_base(id)),
-                            property: None,
-                            independent: false,
-                        },
-                    )
-                })
-            })
-        };
+        let initial = || self.custom_initial_value(id, pseudo, registration.as_deref());
         let inherited = || {
             match pseudo {
                 Some(which) => match which.style_parent() {

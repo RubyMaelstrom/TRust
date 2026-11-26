@@ -5912,12 +5912,17 @@ fn scoped_editor_anchor(
                     .sources
                     .as_deref()
                     .or(selection.paint_timing_sources.as_deref())?;
+                // A resident editor can carry its own script click target.
+                // Keep it on the replacement run just like the original hit
+                // paint. Actual hyperlinks and other targets stay canonical.
+                let host_click = matches!(link, Some(Link::JsClick { node: target, href })
+                    if *target == node && href.is_empty());
                 if anchor.is_some()
                     || sources.is_empty()
                     || sources
                         .iter()
                         .any(|span| !pending.text_nodes.contains(&span.node))
-                    || link.is_some()
+                    || (link.is_some() && !host_click)
                     || (shaped.text != pending.text && shaped.text != editor_text)
                     || *shaped != crate::text::shape(&shaped.text, &presentation.style)
                 {
@@ -6571,6 +6576,11 @@ mod tests {
         }
         assert_eq!(scene_damage(&old, &changed_layer), SceneDamage::Full);
         new.primitives.remove(7);
+        let removal = SceneDamage::Partial(CssRect::new(23.0, 13.0, 159.0, 107.0));
+        assert_eq!(scene_damage(&old, &new), removal);
+        assert_eq!(scene_damage(&new, &old), removal);
+
+        new.primitives.remove(6);
         assert_eq!(scene_damage(&old, &new), SceneDamage::Full);
     }
 

@@ -197,6 +197,7 @@ impl Dom {
             );
             self.focused_areas
                 .retain(|&doc, node| doc != id && *node != id);
+            self.content_visibility.forget(id);
             changed_popovers |= self.popover_open.remove(&id);
             changed_popovers |= self.modal_dialogs.remove(&id);
             changed_popovers |= self.fullscreen_flags.remove(&id);
@@ -205,6 +206,7 @@ impl Dom {
             self.document_orders.get_mut().clear();
             self.canvases.get_mut().remove(&id);
             self.container_sizes.get_mut().remove(&id);
+            self.contain_intrinsic_sizes.get_mut().forget(id);
             self.container_dependencies.get_mut().remove_node(id);
             self.properties.remove_node(id);
             self.transitions.remove_node(id);
@@ -227,7 +229,8 @@ impl Dom {
             for kind in 0..3 {
                 self.serialization_cache.get_mut().1.remove(&(id, kind));
             }
-            if let Some((_, generated)) = self.generated_cache.get_mut() {
+            if let Some(entry) = self.generated_cache.get_mut() {
+                let generated = &mut entry.value;
                 generated.content.remove(&(id, 0));
                 generated.content.remove(&(id, 1));
                 generated.list_items.remove(&id);
@@ -347,7 +350,8 @@ impl Dom {
         self.computed_cache.get_mut().1.shrink_spare();
         shrink_ref_map!(&mut self.custom_prop_cache.get_mut().1);
         shrink_ref_map!(&mut self.serialization_cache.get_mut().1);
-        if let Some((_, generated)) = self.generated_cache.get_mut() {
+        if let Some(entry) = self.generated_cache.get_mut() {
+            let generated = &mut entry.value;
             shrink_ref_map!(&mut generated.content);
             shrink_ref_map!(&mut generated.list_items);
         }
@@ -365,6 +369,7 @@ impl Dom {
         debug_assert!(live(self.document()));
         let mut svg_consumers = Vec::new();
         for &id in &removed {
+            self.content_visibility.forget(id);
             svg_consumers.extend(self.svg_dependencies.get_mut().remove_node(id));
         }
         self.nodes.retain(|id, _| live(id));
@@ -479,7 +484,8 @@ impl Dom {
         if serialized.capacity() > serialized.len().saturating_mul(4).max(64) {
             serialized.shrink_to(serialized.len().saturating_mul(2));
         }
-        if let Some((_, generated)) = self.generated_cache.get_mut() {
+        if let Some(entry) = self.generated_cache.get_mut() {
+            let generated = &mut entry.value;
             generated.content.retain(|(id, _), _| valid(*id));
             generated.list_items.retain(|&id, _| valid(id));
             if generated.content.capacity() > generated.content.len().saturating_mul(4).max(64) {

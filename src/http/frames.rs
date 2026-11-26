@@ -84,7 +84,7 @@ struct FrameDocument {
     initial: Option<DocumentClient>,
     navigation_client: Option<DocumentClient>,
     committed: Mutex<Option<DocumentClient>>,
-    sheets: Mutex<Vec<PageSheet>>,
+    sheets: Mutex<Option<Arc<FrameStyleSheets>>>,
     created: f64,
     navigation_start: Option<f64>,
     initial_blank: bool,
@@ -94,6 +94,12 @@ struct FrameDocument {
     response: Mutex<Option<FetchResponseDetails>>,
     sandboxed: bool,
     restricted: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FrameStyleSheets {
+    pub(super) sheets: Vec<PageSheet>,
+    failed: Vec<String>,
 }
 
 /// A path identifies a particular container in a particular document, not a
@@ -122,32 +128,67 @@ impl FrameDocuments {
 
     pub(super) fn documents(
         &self,
-    ) -> impl Iterator<
-        Item = (
-            &Url,
-            &str,
-            &'static encoding_rs::Encoding,
-            crate::referrer_policy::ReferrerPolicy,
-            Option<DocumentClient>,
-            &[usize],
-        ),
-    > {
+    ) -> impl Iterator<Item = (&Url, &str, crate::referrer_policy::ReferrerPolicy, &[usize])> {
         self.records.iter().map(|(path, record)| {
             (
                 &record.fallback_base,
                 record.markup.as_str(),
-                record.encoding,
                 record.policy,
-                commit(record),
                 path.as_slice(),
             )
         })
     }
 
-    pub(super) fn set_sheets(&self, path: &[usize], sheets: Vec<PageSheet>) {
-        if let Some(record) = self.records.get(path) {
-            *record.sheets.lock().unwrap() = sheets;
+    pub(super) async fn load_sheets(&self, path: &[usize]) -> Arc<FrameStyleSheets> {
+        let Some(record) = self.records.get(path) else {
+            return Arc::default();
+        };
+        if let Some(sheets) = record.sheets.lock().unwrap().clone() {
+            return sheets;
         }
+        // The actor may still adopt this navigation's reserved client.
+        // Preloading CSS must not commit a child Document before it exists.
+        let context = record
+            .navigation_client
+            .as_ref()
+            .or(record.initial.as_ref())
+            .and_then(crate::trust_js_backend::service_worker_fetch::for_document);
+        let mut failed = Vec::new();
+        let sheets = fetch_page_sheets_for_client_recording_failures(
+            &record.markup,
+            &record.fallback_base,
+            record.encoding,
+            record.policy,
+            context,
+            Some(&mut failed),
+        )
+        .await;
+        let sheets = Arc::new(FrameStyleSheets { sheets, failed });
+        *record.sheets.lock().unwrap() = Some(sheets.clone());
+        sheets
+    }
+
+    pub(super) async fn has_auto_content_visibility(
+        &self,
+        viewport: (u16, u16),
+        cell_px: (u16, u16),
+        device_pixel_ratio: f32,
+    ) -> bool {
+        let may_declare = crate::dom::Dom::content_visibility_may_be_declared_in;
+        for (base, markup, _, path) in self.documents() {
+            let sheets = self.load_sheets(path).await;
+            if !may_declare(markup) && !sheets.sheets.iter().any(|sheet| may_declare(&sheet.text)) {
+                continue;
+            }
+            let mut dom = crate::js::css_prepare(markup, viewport, cell_px);
+            dom.set_doc_url(Some(base.clone()));
+            dom.set_device_pixel_ratio(device_pixel_ratio);
+            dom.attach_external_sheets(&sheets.sheets);
+            if dom.may_have_auto_content_visibility() {
+                return true;
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -657,10 +698,60 @@ fn commit(record: &FrameDocument) -> Option<DocumentClient> {
     Some(owner)
 }
 
-fn attach_sheets(dom: &mut crate::dom::Dom, document: usize, _base: &Url, sheets: &[PageSheet]) {
+fn attach_sheets(dom: &mut crate::dom::Dom, document: usize, base: &Url, sheets: &[PageSheet]) {
     // Imported and linked sheets stay scoped to this owning Document. Their
     // original source remains intact when a deferred page gains a CSSOM.
-    dom.attach_document_sheets(document, sheets);
+    let scoped: Vec<_> = sheets
+        .iter()
+        .cloned()
+        .filter_map(|mut sheet| {
+            if let Some(href) = sheet.link_href.as_mut() {
+                *href = base.join(href).ok()?.to_string();
+            }
+            Some(sheet)
+        })
+        .collect();
+    dom.attach_document_sheets(document, &scoped);
+}
+
+/// A prepared result is valid for an unambiguous parser link of this exact
+/// Document. A changed request or two links sharing a URL use the live path.
+fn prepared_stylesheet_results(
+    dom: &crate::dom::Dom,
+    document: usize,
+    sheets: &FrameStyleSheets,
+) -> HashMap<usize, (String, bool)> {
+    let results: HashMap<_, _> = sheets
+        .sheets
+        .iter()
+        .filter(|sheet| sheet.link_href.is_some())
+        .map(|sheet| (sheet.url.as_str(), true))
+        .chain(sheets.failed.iter().map(|url| (url.as_str(), false)))
+        .collect();
+    let mut occurrences = HashMap::new();
+    for node in dom.shadow_including_subtree(document) {
+        if dom.owner_document(node) != Some(document) {
+            continue;
+        }
+        if let Some(attached) = dom.parsed_link_sheet(node)
+            && let Some(href) = dom
+                .attr(node, "href")
+                .filter(|href| results.contains_key(*href))
+        {
+            occurrences
+                .entry(href)
+                .and_modify(|candidate| *candidate = None)
+                .or_insert(Some((node, attached)));
+        }
+    }
+    occurrences
+        .into_iter()
+        .filter_map(|(href, candidate)| {
+            let (node, attached) = candidate?;
+            let obtained = results[href];
+            (obtained == attached).then(|| (node, (href.to_owned(), obtained)))
+        })
+        .collect()
 }
 
 pub(super) fn install_page_frames_with_clients(
@@ -746,13 +837,10 @@ pub(super) fn install_page_frames_with_clients(
                 || url.scheme() != "about" && !crate::site_storage::same_site(page, &url)
                 || record.is_some_and(|record| record.restricted);
             dom.set_frame_cookie_restriction(node, restricted);
-            if let Some(record) = record {
-                attach_sheets(
-                    dom,
-                    child_document,
-                    &record.base,
-                    &record.sheets.lock().unwrap(),
-                );
+            if let Some(record) = record
+                && let Some(sheets) = record.sheets.lock().unwrap().as_ref()
+            {
+                attach_sheets(dom, child_document, &record.base, &sheets.sheets);
             }
             let mut child = record.and_then(|record| commit(record));
             if child.is_none()
@@ -810,7 +898,8 @@ struct ActorDocument {
     initial: Option<DocumentClient>,
     response: Option<FetchResponseDetails>,
     resumed: Option<ResumedDocument>,
-    sheets: Vec<PageSheet>,
+    sheets: Option<Arc<FrameStyleSheets>>,
+    prepared_sheets: HashMap<usize, (String, bool)>,
 }
 
 pub(crate) struct ResumedDocument {
@@ -872,6 +961,7 @@ impl ActorFrames {
                         response: if resume { None } else { response },
                         resumed,
                         sheets: record.sheets.lock().unwrap().clone(),
+                        prepared_sheets: HashMap::new(),
                     },
                 )
             })
@@ -896,27 +986,42 @@ impl ActorFrames {
     }
 
     pub(crate) fn loaded(&mut self, dom: &mut crate::dom::Dom, frame: usize, markup: &str) {
-        let Some((path, _)) = self.bindings.get(&frame).cloned() else {
+        let Some((path, attributes)) = self.bindings.get(&frame).cloned() else {
             return;
         };
-        let Some(record) = self.records.get(&path) else {
+        let Some(record) = self.records.get_mut(&path) else {
             return;
         };
-        if record.markup != markup {
+        if record.markup != markup
+            || attributes != Attributes::of(dom, frame)
+            || record.network
+                && !self.navigation_used.contains(&frame)
+                && !self.restoring.contains(&frame)
+        {
             return;
         }
         if let Some(document) = dom.frame_document(frame) {
-            if !record.sheets.is_empty() {
+            if let Some(sheets) = record.sheets.take() {
                 let base = dom.resource_base_url(document, &Url::parse("about:blank").unwrap());
-                attach_sheets(dom, document, &base, &record.sheets);
+                attach_sheets(dom, document, &base, &sheets.sheets);
+                if !self.restoring.contains(&frame) {
+                    record.prepared_sheets = prepared_stylesheet_results(dom, document, &sheets);
+                }
             }
+            record.markup.clear();
             self.bind(dom, document, &path);
         }
-        // The path binding, rather than the source or owners, is all a later
-        // child load needs from this parent.
-        if let Some(record) = self.records.get_mut(&path) {
-            record.markup.clear();
-        }
+    }
+
+    pub(crate) fn take_prepared_stylesheet(
+        &mut self,
+        dom: &crate::dom::Dom,
+        node: usize,
+        url: &str,
+    ) -> Option<bool> {
+        let (path, _) = self.bindings.get(&dom.frame_owner(node)?)?;
+        let (prepared_url, obtained) = self.records.get_mut(path)?.prepared_sheets.remove(&node)?;
+        (prepared_url == url).then_some(obtained)
     }
 
     pub(crate) fn initial(
@@ -939,13 +1044,20 @@ impl ActorFrames {
     ) -> Option<Option<FetchResponseDetails>> {
         let (path, attributes) = self.bindings.get(&frame)?;
         let record = self.records.get_mut(path)?;
+        if self.navigation_used.contains(&frame) {
+            // A later navigation cannot commit the response consumed by an
+            // earlier reservation, even when its URL and body match.
+            record.sheets = None;
+            record.prepared_sheets.clear();
+            return None;
+        }
         if !record.network
             || record.requested.as_ref().map(Url::as_str) != Some(target)
             || *attributes != Attributes::of(dom, frame)
-            || !self.navigation_used.insert(frame)
         {
             return None;
         }
+        self.navigation_used.insert(frame);
         Some(record.response.take())
     }
 

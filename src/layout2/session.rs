@@ -133,6 +133,57 @@ impl LayoutFragments {
             .copied()
     }
 
+    /// The untransformed content sizes of principal box fragments. Atomic
+    /// inline replaced boxes are represented by the line's laid pieces.
+    pub(crate) fn for_each_content_size(&self, mut visit: impl FnMut(NodeId, [f32; 2])) {
+        for root in std::iter::once(&self.root)
+            .chain(&self.fixed)
+            .chain(self.top_layer.iter().map(|top| &top.fragment))
+        {
+            let mut pending = vec![std::slice::from_ref(root).iter()];
+            while let Some(children) = pending.last_mut() {
+                let Some(frag) = children.next() else {
+                    pending.pop();
+                    continue;
+                };
+                if let Some(size) = frag.content_size {
+                    visit(frag.node, size);
+                }
+                if let flow::FragKind::Line(line) = &frag.kind {
+                    for piece in line.laid_pieces() {
+                        let Some(replaced) = piece.replaced_box else {
+                            continue;
+                        };
+                        let [width, height] = match replaced {
+                            inline::ReplacedBox::Content { .. } => {
+                                [piece.box_width, piece.box_height]
+                            }
+                            inline::ReplacedBox::Border { border, padding } => [
+                                (piece.box_width - border[1] - border[3] - padding[1] - padding[3])
+                                    .max(0.0),
+                                (piece.box_height
+                                    - border[0]
+                                    - border[2]
+                                    - padding[0]
+                                    - padding[2])
+                                    .max(0.0),
+                            ],
+                        };
+                        let size = if line.sideways {
+                            [height, width]
+                        } else {
+                            [width, height]
+                        };
+                        visit(piece.item.node, size);
+                    }
+                }
+                if !frag.children.is_empty() {
+                    pending.push(frag.children.iter());
+                }
+            }
+        }
+    }
+
     /// The bases of an element box's used margins, padding and insets
     /// (CSSOM #resolved-values), from its first box fragment. `None` when
     /// the element generates no box.

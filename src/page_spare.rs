@@ -670,27 +670,35 @@ mod tests {
     async fn spare_engine_time_origin_is_the_documents_not_the_spares() {
         const PAGE: &str = r#"<p id="t"></p><script>
             document.getElementById("t").textContent =
-                "now=" + Math.round(performance.now()) + ";drift=" +
-                Math.round(Date.now() - performance.timeOrigin - performance.now()) + ";";
+                "now=" + performance.now() + ";origin=" + performance.timeOrigin + ";";
         </script>"#;
         let spare = warm_spare();
         // Idle long enough that a leaked spare clock would be obvious.
         std::thread::sleep(Duration::from_millis(1500));
-        let claimed = Instant::now();
+        let claimed = crate::performance::now_ms();
         let (_handle, mut events) =
             desktop::spawn_page_with(Some(spare), PAGE.into(), PageEnv::bare(URL));
-        let html = rendered(&mut events, ";drift=").await;
-        let elapsed = claimed.elapsed().as_millis() as i64;
-        let field = |name: &str| -> i64 {
+        let html = rendered(&mut events, ";origin=").await;
+        let received = crate::performance::now_ms();
+        let field = |name: &str| -> f64 {
             let start = html.find(name).expect("field") + name.len();
             let end = start + html[start..].find(';').expect("field end");
-            html[start..end].parse().expect("integer field")
+            html[start..end].parse().expect("timestamp")
         };
+        let origin = field("origin=");
+        let now = field("now=");
+        // HTML #concept-settings-object-time-origin uses the Document's
+        // navigation start. HR-Time #timeorigin-attribute uses a shared
+        // monotonic epoch, which Date.now() need not agree with. Allow for
+        // timestamp coarsening and scheduling delays around the render.
         assert!(
-            field("now=") <= elapsed + 1,
-            "performance.now() predates the claim: {html} after {elapsed} ms"
+            (claimed - 1.0..=received + 1.0).contains(&origin),
+            "document time origin must fall between claim {claimed} and receipt {received}: {html}"
         );
-        assert!(field("drift=").abs() <= 2, "{html}");
+        assert!(
+            (0.0..=received + 1.0 - origin).contains(&now),
+            "performance.now() must measure elapsed time from the document origin: {html}"
+        );
     }
 
     #[test]

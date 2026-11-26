@@ -648,6 +648,18 @@ enum PageEnd {
     Retire,
 }
 
+struct PageEventForwarder {
+    task: JoinHandle<()>,
+    detach: tokio::sync::oneshot::Sender<()>,
+}
+
+impl PageEventForwarder {
+    fn drain(self) -> JoinHandle<()> {
+        let _ = self.detach.send(());
+        self.task
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingNavigation {
     generation: u64,
@@ -708,7 +720,12 @@ enum CoreEvent {
     },
     Page {
         generation: u64,
+        epoch: u64,
         event: crate::js::PageEvt,
+    },
+    PageEventsClosed {
+        generation: u64,
+        epoch: u64,
     },
     DeclarativeRefresh {
         generation: u64,
@@ -759,7 +776,7 @@ pub struct ActionOutcome {
 
 /// Latest native geometry, including while a document fetch is in flight.
 #[derive(Clone, Copy)]
-struct WindowEnvironment {
+pub(crate) struct WindowEnvironment {
     viewport: CssSize,
     device_pixel_ratio: f32,
     screen_position: (i32, i32),
@@ -768,6 +785,12 @@ struct WindowEnvironment {
     fullscreen_supported: bool,
     /// The traversable's presentation, which a new document starts with.
     traversable: crate::js::TraversableState,
+}
+
+impl WindowEnvironment {
+    pub(crate) fn page_geometry(&self) -> (crate::layout2::Viewport, f32) {
+        (layout_viewport(self.viewport), self.device_pixel_ratio)
+    }
 }
 
 /// Durable browser/protocol controller shared by native frontends.
@@ -833,7 +856,7 @@ pub struct BrowserController {
     pending: Option<PendingNavigation>,
     task: Option<JoinHandle<()>>,
     declarative_refresh_task: Option<JoinHandle<()>>,
-    live_task: Option<JoinHandle<()>>,
+    live_task: Option<PageEventForwarder>,
     live_page: Option<crate::js::PageHandle>,
     /// Whether the current document's presentation is final: neither fetch nor
     /// a resident actor will deliver another render for it. See
@@ -2631,6 +2654,13 @@ impl BrowserController {
         let mut animation_frames = None;
         for _ in 0..16 {
             let Some(event) = self.rx.pop() else { break };
+            if matches!(&event, CoreEvent::Page { generation, epoch, .. }
+                if *generation != self.document_generation
+                    || *epoch != self.live_page_epoch
+                    || self.live_page.is_none())
+            {
+                continue;
+            }
             let animation_frame = matches!(
                 &event,
                 CoreEvent::Page {
@@ -2659,7 +2689,7 @@ impl BrowserController {
                             }
                             self.flush_user_input();
                         } else {
-                            changed |= self.stop();
+                            self.pending_user_input.clear();
                         }
                     }
                 }
@@ -2672,7 +2702,7 @@ impl BrowserController {
                             }
                             self.flush_live_commands();
                         } else {
-                            changed |= self.stop_after_live_command_failure();
+                            self.pending_live_commands.clear();
                         }
                     }
                 }
@@ -2725,9 +2755,14 @@ impl BrowserController {
                 CoreEvent::GopherDownload { generation, offer } => {
                     changed |= self.finish_gopher_download(generation, *offer);
                 }
-                CoreEvent::Page { generation, event } => {
-                    if generation == self.document_generation && self.live_page.is_some() {
-                        changed |= self.handle_page_event(event);
+                CoreEvent::Page { event, .. } => {
+                    changed |= self.handle_page_event(event);
+                }
+                CoreEvent::PageEventsClosed { generation, epoch } => {
+                    if generation == self.document_generation && epoch == self.live_page_epoch {
+                        self.end_live_page(PageEnd::Retire);
+                        self.render_is_final = self.pending.is_none();
+                        changed = true;
                     }
                 }
                 CoreEvent::DeclarativeRefresh { generation, url } => {
@@ -3113,6 +3148,7 @@ impl BrowserController {
                                     fullscreen_supported,
                                     traversable,
                                     None,
+                                    Some(window_environment),
                                 )
                                 .await;
                                 CoreEvent::GeminiImage {
@@ -4050,7 +4086,11 @@ impl BrowserController {
     /// the actor has processed the command. HTML #page-visibility requires
     /// each system-visibility transition; do not collapse these transitions.
     fn send_live(&mut self, command: crate::js::PageCmd) -> bool {
-        if self.live_page.is_none() {
+        if self
+            .live_page
+            .as_ref()
+            .is_none_or(|page| page.cmds.is_closed())
+        {
             return false;
         }
         // Consecutive viewport sizes not yet seen by the actor share the next
@@ -4077,29 +4117,32 @@ impl BrowserController {
         };
         const MAX_PENDING_COMMANDS: usize = 4096;
         if self.pending_live_commands.len() == MAX_PENDING_COMMANDS {
-            self.stop_after_live_command_failure();
+            // Stop may first dismiss an unrelated input prompt.
+            self.stop();
+            if self.live_page.is_some() {
+                self.stop();
+            }
             self.status = String::from("Stopped — page command backlog exceeded its limit.");
             return false;
         }
         self.pending_live_commands.push_back(command);
-        self.flush_live_commands();
-        self.live_page.is_some()
+        self.flush_live_commands()
     }
 
-    fn flush_live_commands(&mut self) {
+    fn flush_live_commands(&mut self) -> bool {
         use tokio::sync::mpsc::error::TrySendError;
         if self.live_command_retry.is_some() {
-            return;
+            return true;
         }
         while let Some(command) = self.pending_live_commands.pop_front() {
             let Some(page) = &self.live_page else {
-                return;
+                return false;
             };
             match page.cmds.try_send(command) {
                 Ok(()) => {}
                 Err(TrySendError::Closed(_)) => {
-                    self.stop_after_live_command_failure();
-                    return;
+                    self.pending_live_commands.clear();
+                    return false;
                 }
                 Err(TrySendError::Full(command)) => {
                     self.pending_live_commands.push_front(command);
@@ -4112,21 +4155,11 @@ impl BrowserController {
                         let permit = sender.reserve_owned().await.ok();
                         let _ = tx.send(CoreEvent::LiveCommandReady { epoch, permit }).await;
                     }));
-                    return;
+                    return true;
                 }
             }
         }
-    }
-
-    /// `stop` normally dismisses an open input prompt first. A broken actor
-    /// cannot accept its commands after that dismissal, so retire it as well.
-    fn stop_after_live_command_failure(&mut self) -> bool {
-        let stopped = self.stop();
-        if self.live_page.is_some() {
-            self.stop() | stopped
-        } else {
-            stopped
-        }
+        true
     }
 
     /// Report the session history (the current entry's index among the back
@@ -4172,8 +4205,7 @@ impl BrowserController {
             };
             if same_scroll {
                 *previous = command;
-                self.flush_user_input();
-                return self.live_page.is_some();
+                return self.flush_user_input();
             }
         }
         // UI Events keydown/keyup MUST be delivered; HTML #task-queue and
@@ -4188,18 +4220,17 @@ impl BrowserController {
             return false;
         }
         self.pending_user_input.push_back((command, navigation));
-        self.flush_user_input();
-        self.live_page.is_some()
+        self.flush_user_input()
     }
 
-    fn flush_user_input(&mut self) {
+    fn flush_user_input(&mut self) -> bool {
         use tokio::sync::mpsc::error::TrySendError;
         if self.user_input_retry.is_some() {
-            return;
+            return true;
         }
         while let Some((command, navigation)) = self.pending_user_input.pop_front() {
             let Some(page) = &self.live_page else {
-                return;
+                return false;
             };
             let result = if navigation {
                 let crate::js::PageCmd::Click(node) = command else {
@@ -4212,8 +4243,8 @@ impl BrowserController {
             match result {
                 Ok(()) => {}
                 Err(TrySendError::Closed(_)) => {
-                    self.stop();
-                    return;
+                    self.pending_user_input.clear();
+                    return false;
                 }
                 Err(TrySendError::Full(command)) => {
                     self.pending_user_input.push_front((command, navigation));
@@ -4234,10 +4265,11 @@ impl BrowserController {
                             })
                             .await;
                     }));
-                    return;
+                    return true;
                 }
             }
         }
+        true
     }
 
     fn drop_live_page(&mut self) {
@@ -4296,10 +4328,19 @@ impl BrowserController {
             retry.abort();
         }
         self.pending_live_commands.clear();
+        let mut event_forwarder = self.live_task.take();
         if let Some(page) = self.live_page.take() {
             match end {
-                PageEnd::Unload => page.unload(&self.runtime),
-                PageEnd::Discard => page.discard(&self.runtime),
+                PageEnd::Unload => page.end_with(
+                    crate::js::PageCmd::Unload,
+                    &self.runtime,
+                    event_forwarder.take().map(PageEventForwarder::drain),
+                ),
+                PageEnd::Discard => page.end_with(
+                    crate::js::PageCmd::Discard,
+                    &self.runtime,
+                    event_forwarder.take().map(PageEventForwarder::drain),
+                ),
                 PageEnd::Retire => page.retire(),
             }
         }
@@ -4310,8 +4351,8 @@ impl BrowserController {
         self.pending_page_focus = None;
         self.page_editable_state = None;
         self.pending_form_values.clear();
-        if let Some(task) = self.live_task.take() {
-            task.abort();
+        if let Some(forwarder) = event_forwarder {
+            forwarder.task.abort();
         }
     }
 
@@ -4321,17 +4362,44 @@ impl BrowserController {
         self.session_history_unsent = true;
         self.history_updates_applied = 0;
         let tx = self.tx.clone();
-        self.live_task = Some(self.runtime.spawn(async move {
-            while let Some(event) = live.events.recv().await {
-                if tx
-                    .send(CoreEvent::Page { generation, event })
-                    .await
-                    .is_err()
-                {
-                    break;
+        let epoch = self.live_page_epoch;
+        let (detach, detached) = tokio::sync::oneshot::channel();
+        let task = self.runtime.spawn(async move {
+            let forward = async {
+                while let Some(event) = live.events.recv().await {
+                    if tx
+                        .send(CoreEvent::Page {
+                            generation,
+                            epoch,
+                            event,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
+                // The command receivers can close while the final Updated or
+                // Static frame is still queued. Preserve those frames before
+                // retiring the frontend (HTML #update-the-rendering).
+                let _ = tx
+                    .send(CoreEvent::PageEventsClosed { generation, epoch })
+                    .await;
+            };
+            let drain = tokio::select! {
+                biased;
+                graceful = detached => graceful.is_ok(),
+                _ = forward => false,
+            };
+            // On a graceful end, stop submitting to the bounded native
+            // queue, including any send already waiting for space. Keep
+            // draining the outgoing actor so it can take the lifecycle task
+            // even while a replacement fills the queue or the window is gone.
+            if drain {
+                while live.events.recv().await.is_some() {}
             }
-        }));
+        });
+        self.live_task = Some(PageEventForwarder { task, detach });
     }
 
     pub fn dict_filter(&mut self, filter: &str) -> bool {
@@ -5353,6 +5421,7 @@ async fn fetch_protocol_interactive(
             fullscreen_supported,
             traversable,
             group.clone(),
+            Some(window_environment),
         )
         .await;
         return Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
@@ -5444,6 +5513,7 @@ async fn fetch_protocol_interactive(
             fullscreen_supported,
             traversable,
             group.clone(),
+            Some(window_environment),
         )
         .await;
         Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
@@ -6249,6 +6319,570 @@ mod tests {
 
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn parked_parser_fixture(
+        document: &'static str,
+        deferred_script: &'static str,
+    ) -> (
+        crate::http::referer_server::Server,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let (release, ready) = tokio::sync::watch::channel(false);
+        let server = crate::http::referer_server::Server::start_async(move |path| {
+            let mut ready = ready.clone();
+            async move {
+                let (mime, body) = match path.as_str() {
+                    "/page" => ("text/html", document),
+                    "/next" => ("text/html", "<!doctype html><p>Replacement document</p>"),
+                    "/later.js" => {
+                        ready.wait_for(|released| *released).await.unwrap();
+                        ("text/javascript", deferred_script)
+                    }
+                    _ => ("text/plain", "ok"),
+                };
+                (mime.into(), String::new(), body.as_bytes().to_vec())
+            }
+        })
+        .await;
+        (server, release)
+    }
+
+    async fn observe_browser<T>(
+        browser: &mut BrowserController,
+        expected: &str,
+        mut observe: impl FnMut(&mut BrowserController) -> Option<T>,
+    ) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                browser.process_async_events();
+                if let Some(found) = observe(browser) {
+                    return found;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {expected}, got {}", browser.status))
+    }
+
+    #[tokio::test]
+    async fn initial_script_uses_latest_native_viewport_and_later_resize_still_fires() {
+        // CSSOM View #dom-window-innerwidth and #resizing-viewports. The
+        // Document gets its initial geometry at setup, not when navigation
+        // first started fetching. A subsequent real resize stays observable.
+        let (release_style, style_ready) = tokio::sync::watch::channel(false);
+        let (release_script, script_ready) = tokio::sync::watch::channel(false);
+        let server = crate::http::referer_server::Server::start_async(move |path| {
+            let mut style_ready = style_ready.clone();
+            let mut script_ready = script_ready.clone();
+            async move {
+                let (mime, body) = match path.as_str() {
+                    "/page" => (
+                        "text/html",
+                        r#"<!doctype html><link rel=stylesheet href="/style.css">
+                        <div id=box></div><script>
+                          const trace = [];
+                          const box = document.getElementById('box');
+                          const query = matchMedia('(min-width: 1100px)');
+                          function report(stage) {
+                            const r = box.getBoundingClientRect();
+                            trace.push([stage, innerWidth, innerHeight, devicePixelRatio,
+                                        query.matches, r.width, r.height].join(':'));
+                            fetch('/observed/' + trace.join('~'));
+                          }
+                          report('initial');
+                          addEventListener('resize', () => report('resize'));
+                          addEventListener('DOMContentLoaded', () => report('ready'));
+                          const channel = new MessageChannel();
+                          channel.port1.onmessage = () => report('message');
+                          channel.port2.postMessage(null);
+                        </script><script defer src="/later.js"></script>"#,
+                    ),
+                    "/style.css" => {
+                        style_ready.wait_for(|ready| *ready).await.unwrap();
+                        (
+                            "text/css",
+                            "#box{width:19px;height:13px}
+                             @media (min-width:1100px) {#box{width:73px}}
+                             @media (min-resolution:2dppx) {#box{height:37px}}",
+                        )
+                    }
+                    "/later.js" => {
+                        script_ready.wait_for(|ready| *ready).await.unwrap();
+                        ("text/javascript", "")
+                    }
+                    _ => ("text/plain", ""),
+                };
+                (mime.into(), String::new(), body.as_bytes().to_vec())
+            }
+        })
+        .await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(960., 614.));
+        browser.handle_action(UserAction::Navigate(format!("{}/page", server.base)));
+        server.wait_for(&["/style.css"]).await;
+        browser.handle_action(UserAction::Resize(CssSize::new(1280., 800.)));
+        browser.handle_action(UserAction::DevicePixelRatio(2.0));
+        release_style.send(true).unwrap();
+
+        let observation = |stage: &str| {
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(path, _)| path.strip_prefix("/observed/"))
+                .find(|trace| trace.rsplit('~').next().unwrap_or("").starts_with(stage))
+                .map(str::to_owned)
+        };
+        let first = observe_browser(&mut browser, "the first posted-message task", |b| {
+            b.current_page()?.rendered_page()?;
+            observation("message:")
+        })
+        .await;
+        assert_eq!(
+            first,
+            "initial:1280:800:2:true:73:37~message:1280:800:2:true:73:37"
+        );
+        assert!(browser.page_awaiting_dom_content_loaded());
+        // Another native configure while the actor is still waiting on a
+        // real deferred script must reach that existing Window as a resize.
+        browser.handle_action(UserAction::Resize(CssSize::new(720., 500.)));
+        let resized =
+            observe_browser(&mut browser, "the later resize", |_| observation("resize:")).await;
+        assert_eq!(resized, format!("{first}~resize:720:500:2:false:19:37"));
+        assert!(browser.page_awaiting_dom_content_loaded());
+        release_script.send(true).unwrap();
+        let ready =
+            observe_browser(&mut browser, "DOMContentLoaded", |_| observation("ready:")).await;
+        assert_eq!(ready, format!("{resized}~ready:720:500:2:false:19:37"));
+    }
+
+    #[tokio::test]
+    async fn late_presenter_keeps_last_actor_paint_and_static_resize_source() {
+        // Reproduce a navigation that starts before the desktop finishes
+        // constructing its renderer. The actor retires while its final
+        // frames are still waiting for the frontend to accept the fetch.
+        let server = crate::http::referer_server::Server::start_async(|_| async {
+            let document = r#"<!doctype html><style>pre{font:inherit}</style>
+                <pre id=parser>Parser original</pre><pre id=timer>Timer original</pre>
+                <div id=text>Text original</div>
+                <script>
+                  document.getElementById('parser').textContent = 'Parser replacement';
+                  setTimeout(() => {
+                    document.getElementById('timer').textContent = 'Timer replacement';
+                    document.getElementById('text').firstChild.data = 'Text data replacement';
+                  }, 25);
+                </script>"#;
+            (
+                "text/html".into(),
+                String::new(),
+                document.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(720.0, 560.0));
+        browser.handle_action(UserAction::Navigate(format!("{}/page", server.base)));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(event) = browser.rx.pop() {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the navigation produced its initial rendering");
+        let CoreEvent::FetchFinished {
+            generation,
+            result: Ok(FetchedDocument::Http(response)),
+        } = event
+        else {
+            panic!("expected the initial HTTP rendering");
+        };
+        let commands = &response
+            .live
+            .as_ref()
+            .expect("the initial frame has a live timer")
+            .handle
+            .cmds;
+        tokio::time::timeout(std::time::Duration::from_secs(10), commands.closed())
+            .await
+            .expect("the actor finished before the frontend attached");
+
+        let viewport = CssSize::new(960.0, 600.0);
+        browser.handle_action(UserAction::Resize(viewport));
+        assert!(browser.finish_fetch(generation, Ok(FetchedDocument::Http(response))));
+        observe_browser(&mut browser, "the actor's final presentation", |browser| {
+            (!browser.page_is_live() && browser.page_render_is_final()).then_some(())
+        })
+        .await;
+
+        let assert_painted = |rendered: &crate::http::RenderedPage| {
+            let scene = crate::render::chromeless_scene(
+                &rendered.layout.paint,
+                viewport,
+                CssPoint::default(),
+            );
+            let text: String = scene
+                .primitives
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    crate::render::DisplayCommand::GlyphRun { shaped, .. } => {
+                        Some(shaped.text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                text,
+                "Parser replacementTimer replacementText data replacement"
+            );
+        };
+        let page = browser.current_page().unwrap();
+        assert_painted(page.rendered_page().unwrap());
+        let FetchedDocument::Http(response) = &page.document else {
+            unreachable!("the fixture committed an HTTP document");
+        };
+        // Desktop static resize uses the settled source the actor sent with
+        // its final frame, so the original server text cannot reappear.
+        let resized = http::render_html_for_environment(
+            response,
+            crate::layout2::Viewport::new(viewport.width, viewport.height),
+            1.0,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(resized.viewport.width, viewport.width);
+        assert_painted(&resized);
+    }
+
+    fn native_page_click(
+        browser: &mut BrowserController,
+        viewport: CssSize,
+        node: usize,
+        position: CssPoint,
+    ) {
+        let render = browser.current_page().unwrap().rendered_page().unwrap();
+        let scene = crate::render::chromeless_scene(
+            &render.layout.paint,
+            viewport,
+            browser.interaction().scroll,
+        );
+        assert_eq!(scene.page_hit_at(position).unwrap().actor, Some(node));
+        browser.handle_action(UserAction::PageHover {
+            actor: Some(node),
+            position,
+            metadata: Default::default(),
+        });
+        for pressed in [true, false] {
+            browser.handle_action(UserAction::PagePointerButton {
+                actor: Some(node),
+                position,
+                pressed,
+                button: 0,
+                metadata: Default::default(),
+            });
+        }
+        browser.handle_action(UserAction::PageFocus { actor: Some(node) });
+    }
+
+    #[tokio::test]
+    async fn parked_parser_dispatches_focus_and_edit_keys_before_later_defer() {
+        // HTML #execute-the-deferred-scripts and #user-interaction-task-source.
+        // The textarea is fully available while a script is still fetching.
+        let (server, release) = parked_parser_fixture(
+            r#"<!doctype html><title>Shell</title>
+            <style>textarea{box-sizing:border-box;width:220px;height:54px}</style>
+            <script defer src="/later.js"></script><textarea id="editor"></textarea>
+            <script>
+              const editor = document.getElementById('editor'), steps = [];
+              function record(step) {
+                steps.push(step + ':' + document.readyState);
+                document.title = steps.join('|');
+              }
+              editor.addEventListener('focus', () => record('focus'));
+              editor.addEventListener('click', () => record('click'));
+              editor.addEventListener('keydown', event => record('key-' + event.key));
+              editor.addEventListener('beforeinput', event => {
+                record('before-' + event.data);
+                if (event.data === 'Y') event.preventDefault();
+              });
+              editor.addEventListener('input', () => {
+                editor.style.width = '260px';
+                record('input');
+              });
+              document.addEventListener('DOMContentLoaded', () => record('DOMContentLoaded'));
+              window.addEventListener('load', () => record('load'));
+            </script>"#,
+            "record('defer');",
+        )
+        .await;
+        let viewport = CssSize::new(800.0, 600.0);
+        let mut browser = BrowserController::new(Handle::current(), || {}, viewport);
+        browser.handle_action(UserAction::Navigate(format!("{}/page", server.base)));
+        let (node, position) = observe_browser(&mut browser, "the interactive textarea", |b| {
+            let render = b.current_page()?.rendered_page()?;
+            let (&node, _) = render.rich_editors.iter().next()?;
+            let area = render.layout.boxes.get(&node)?;
+            assert_eq!(area.width, 220.0);
+            Some((
+                node,
+                CssPoint::new(area.left as f32 + 8.0, area.top as f32 + 8.0),
+            ))
+        })
+        .await;
+        assert!(browser.page_awaiting_dom_content_loaded());
+        native_page_click(&mut browser, viewport, node, position);
+        for (character, expected) in [("X", "X"), ("Y", "X")] {
+            browser.handle_action(UserAction::PageEditKey {
+                node: Some(node),
+                input: KeyInput {
+                    key: Key::Character(character.into()),
+                    code: format!("Key{character}"),
+                    location: 0,
+                    state: KeyState::Pressed,
+                    modifiers: Default::default(),
+                    repeat: false,
+                    composing: false,
+                },
+                text: Some(character.into()),
+            });
+            let (prevented, state) =
+                observe_browser(&mut browser, "the canonical edit reply", |b| {
+                    b.take_page_key_result()
+                })
+                .await;
+            assert!(prevented, "the actor owns or cancels the editing default");
+            let state = state.expect("the editing host is still focused");
+            assert_eq!((state.node, state.text.as_str()), (node, expected));
+        }
+        assert_eq!(browser.take_page_focus(), Some(Some(node)));
+        observe_browser(&mut browser, "the input listener's updated width", |b| {
+            let render = b.current_page()?.rendered_page()?;
+            (render.layout.boxes.get(&node)?.width == 260.0).then_some(())
+        })
+        .await;
+        assert!(browser.page_awaiting_dom_content_loaded());
+
+        release.send(true).unwrap();
+        let title = observe_browser(&mut browser, "the document load event", |b| {
+            b.page_title()
+                .filter(|title| title.ends_with("load:complete"))
+                .map(str::to_owned)
+        })
+        .await;
+        assert!(!browser.page_awaiting_dom_content_loaded());
+        assert_eq!(
+            title,
+            concat!(
+                "focus:interactive|click:interactive|key-X:interactive|",
+                "before-X:interactive|input:interactive|key-Y:interactive|before-Y:interactive|",
+                "defer:interactive|DOMContentLoaded:interactive|load:complete",
+            )
+        );
+
+        // The native editor's IME commit uses EditFormText with the
+        // committed value and its UTF-16 selection. After the parser has
+        // finished, both applied and canceled edits still reconcile it.
+        for (data, value) in [("你", "X你"), ("Y", "X你Y")] {
+            let caret = value.encode_utf16().count() as u32;
+            browser.handle_action(UserAction::EditFormText {
+                node,
+                value: value.into(),
+                edit: crate::js::TextEdit {
+                    input_type: "insertText".into(),
+                    data: Some(data.into()),
+                    selection: Some(crate::doc::ControlSelection {
+                        start: caret,
+                        end: caret,
+                        direction: 0,
+                    }),
+                    composing: false,
+                },
+            });
+            assert!(browser.form_value_pending(node));
+            let (painted, selection) =
+                observe_browser(&mut browser, "the IME edit acknowledgement", |b| {
+                    if b.form_value_pending(node) {
+                        return None;
+                    }
+                    let render = b.current_page()?.rendered_page()?;
+                    let &(form, field) = render.controls.get(&node)?;
+                    let control = &render.forms[form].fields[field];
+                    Some((control.editing_value().to_owned(), control.selection?))
+                })
+                .await;
+            assert_eq!(painted, "X你");
+            assert_eq!((selection.start, selection.end), (2, 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn parked_parser_delivers_link_navigation_and_honors_unload_cancellation() {
+        const DOCUMENT: &str = r#"<!doctype html><script defer src="/later.js"></script>
+            <a href="/next">Leave current page</a>
+            <script>
+              addEventListener('beforeunload', e => e.preventDefault());
+              addEventListener('unload', () => navigator.sendBeacon('/unloaded', 'done'));
+              let clicks = 0;
+              document.querySelector('a').addEventListener('click', () => {
+                if (++clicks !== 2) return;
+                setTimeout(() => {
+                  const request = new XMLHttpRequest();
+                  request.open('GET', '/hold-actor', false);
+                  request.send();
+                }, 0);
+              });
+            </script>"#;
+        let (release, later) = tokio::sync::watch::channel(false);
+        let (actor_held, holding_actor) = tokio::sync::watch::channel(false);
+        let (release_actor, actor_release) = tokio::sync::watch::channel(false);
+        let server = crate::http::referer_server::Server::start_async(move |path| {
+            let mut later = later.clone();
+            let actor_held = actor_held.clone();
+            let mut holding_actor = holding_actor.clone();
+            let mut actor_release = actor_release.clone();
+            async move {
+                let (mime, body) = match path.as_str() {
+                    "/page" => ("text/html", DOCUMENT),
+                    "/later.js" => {
+                        later.wait_for(|released| *released).await.unwrap();
+                        ("text/javascript", "fetch('/late-script-ran');")
+                    }
+                    "/next" => {
+                        // Commit the replacement while the previous actor is
+                        // running a task. It can service unload only afterwards.
+                        holding_actor.wait_for(|held| *held).await.unwrap();
+                        ("text/html", "<!doctype html><p>Replacement document</p>")
+                    }
+                    "/hold-actor" => {
+                        actor_held.send_replace(true);
+                        actor_release.wait_for(|released| *released).await.unwrap();
+                        ("text/plain", "ok")
+                    }
+                    _ => ("text/plain", "ok"),
+                };
+                (mime.into(), String::new(), body.as_bytes().to_vec())
+            }
+        })
+        .await;
+        let viewport = CssSize::new(800.0, 600.0);
+        let mut browser = BrowserController::new(Handle::current(), || {}, viewport);
+        browser.set_unload_prompts_available(true);
+        browser.handle_action(UserAction::Navigate(format!("{}/page", server.base)));
+        let (node, position) = observe_browser(&mut browser, "the link in the early frame", |b| {
+            let render = b.current_page()?.rendered_page()?;
+            let &node = render.focus_order.first()?;
+            let area = render.layout.boxes.get(&node)?;
+            Some((
+                node,
+                CssPoint::new(area.left as f32 + 3.0, area.top as f32 + 3.0),
+            ))
+        })
+        .await;
+        assert!(browser.page_awaiting_dom_content_loaded());
+        let previous_commands = browser.live_page.as_ref().unwrap().cmds.clone();
+        native_page_click(&mut browser, viewport, node, position);
+        observe_browser(&mut browser, "the first unload prompt", |b| {
+            b.take_unload_prompt()
+        })
+        .await
+        .answer(false);
+        assert!(browser.current_page().unwrap().address().ends_with("/page"));
+        assert!(server.referer("/next").is_none());
+
+        native_page_click(&mut browser, viewport, node, position);
+        observe_browser(&mut browser, "a second use of the same live link", |b| {
+            b.take_unload_prompt()
+        })
+        .await
+        .answer(true);
+        observe_browser(&mut browser, "the replacement document", |b| {
+            let page = b.current_page()?;
+            (page.address().ends_with("/next") && page.rendered_page().is_some()).then_some(())
+        })
+        .await;
+        assert!(!browser.page_awaiting_dom_content_loaded());
+        // Let native relay work run before the old page can service commands.
+        // Its output receiver must stay attached through the pending unload.
+        tokio::task::yield_now().await;
+        release_actor.send(true).unwrap();
+        server.wait_for(&["/unloaded"]).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            previous_commands.closed(),
+        )
+        .await
+        .expect("the old actor must stop while its script response is still held");
+        release.send(true).unwrap();
+        assert!(server.referer("/late-script-ran").is_none());
+    }
+
+    #[tokio::test]
+    async fn graceful_page_end_drains_actor_when_native_queue_is_full() {
+        use crate::js::{PageCmd, PageEvt, PageHandle};
+        use tokio::sync::{mpsc, oneshot};
+
+        let viewport = CssSize::new(800.0, 600.0);
+        let mut browser = BrowserController::new(Handle::current(), || {}, viewport);
+        let (commands, mut actor_commands) = mpsc::channel(16);
+        let (actor_events, events) = mpsc::channel(16);
+        let generation = browser.document_generation;
+        let epoch = browser.live_page_epoch;
+        browser.attach_live_page(
+            generation,
+            http::LivePage {
+                handle: PageHandle::from_test_sender(commands),
+                events,
+                traversable: browser.traversable_state(),
+            },
+        );
+        let native_event = || CoreEvent::Page {
+            generation,
+            epoch,
+            event: PageEvt::Settled,
+        };
+        for _ in 0..16 {
+            browser.tx.try_send(&mut Some(native_event())).unwrap();
+        }
+        assert!(matches!(
+            browser.tx.try_send(&mut Some(native_event())),
+            Err(mpsc::error::TrySendError::Full(()))
+        ));
+
+        let (saturated, waiting) = oneshot::channel();
+        let actor = tokio::spawn(async move {
+            // The relay has taken one frame and is waiting to forward it
+            // into the full native queue. Another 16 frames fill its input.
+            for _ in 0..17 {
+                actor_events.send(PageEvt::Settled).await.unwrap();
+            }
+            saturated.send(()).unwrap();
+            actor_events
+                .send(PageEvt::Settled)
+                .await
+                .expect("outgoing actor must be able to finish its task");
+            assert!(matches!(actor_commands.recv().await, Some(PageCmd::Unload)));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the relay must first reach the saturated native queue")
+            .unwrap();
+        browser.end_live_page(PageEnd::Unload);
+        // The controller does not consume the full queue while the actor
+        // finishes and takes Unload.
+        tokio::time::timeout(std::time::Duration::from_secs(5), actor)
+            .await
+            .expect("unload must not wait on the native queue")
+            .unwrap();
+        assert!(matches!(
+            browser.tx.try_send(&mut Some(native_event())),
+            Err(mpsc::error::TrySendError::Full(()))
+        ));
+    }
 
     #[test]
     fn css_and_physical_coordinates_remain_separate() {
@@ -7659,12 +8293,15 @@ mod tests {
         let mut browser =
             BrowserController::new(Handle::current(), || {}, CssSize::new(640.0, 480.0));
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        browser.live_page = Some(crate::js::PageHandle::from_test_sender(tx));
+        let events = attach_test_page_transport(&mut browser, tx);
         browser.send_user(crate::js::PageCmd::Focus(None));
         browser.send_user(crate::js::PageCmd::Focus(None));
         drop(rx);
-        tokio::task::yield_now().await;
-        browser.process_async_events();
+        drop(events);
+        observe_browser(&mut browser, "the closed event stream", |browser| {
+            (!browser.page_is_live()).then_some(())
+        })
+        .await;
         assert!(!browser.page_is_live());
         assert!(browser.pending_user_input.is_empty() && browser.user_input_retry.is_none());
     }
@@ -7940,13 +8577,32 @@ mod tests {
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.try_send(PageCmd::Click(0)).unwrap();
-        browser.live_page = Some(crate::js::PageHandle::from_test_sender(tx));
+        let events = attach_test_page_transport(&mut browser, tx);
         assert!(browser.send_live(PageCmd::Resync));
         drop(rx);
-        tokio::task::yield_now().await;
-        browser.process_async_events();
+        drop(events);
+        observe_browser(&mut browser, "the closed event stream", |browser| {
+            (!browser.page_is_live()).then_some(())
+        })
+        .await;
         assert!(!browser.page_is_live());
         assert!(browser.live_command_retry.is_none());
+    }
+
+    fn attach_test_page_transport(
+        browser: &mut BrowserController,
+        commands: tokio::sync::mpsc::Sender<crate::js::PageCmd>,
+    ) -> tokio::sync::mpsc::Sender<crate::js::PageEvt> {
+        let (sender, events) = tokio::sync::mpsc::channel(1);
+        browser.attach_live_page(
+            browser.document_generation,
+            http::LivePage {
+                handle: crate::js::PageHandle::from_test_sender(commands),
+                events,
+                traversable: browser.traversable_state(),
+            },
+        );
+        sender
     }
 
     #[test]
@@ -8257,8 +8913,10 @@ mod tests {
         let (commands, _receiver) = tokio::sync::mpsc::channel(16);
         browser.live_page = Some(crate::js::PageHandle::from_test_sender(commands));
         let generation = browser.generation;
+        let epoch = browser.live_page_epoch;
         let update = |animation_frame| CoreEvent::Page {
             generation,
+            epoch,
             event: crate::js::PageEvt::Updated {
                 html: String::new(),
                 outcome: crate::js::Outcome {

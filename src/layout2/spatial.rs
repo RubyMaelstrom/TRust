@@ -49,6 +49,7 @@ struct Context {
     transform: Affine2d,
     root: NodeId,
     viewport_source: Option<NodeId>,
+    track_content_visibility: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +73,81 @@ struct Scrollport {
     viewport: bool,
 }
 
+/// Keep the target polygon in viewport coordinates while applying rotated or
+/// skewed scrollport clips. Bounding the rectangle in every local space
+/// expands it each time the result is mapped back.
+struct IntersectionPolygon {
+    points: Vec<CssPoint>,
+    scratch: Vec<CssPoint>,
+}
+
+impl IntersectionPolygon {
+    fn new(rect: CssRect) -> Self {
+        let right = rect.x + rect.width;
+        let bottom = rect.y + rect.height;
+        Self {
+            points: vec![
+                CssPoint::new(rect.x, rect.y),
+                CssPoint::new(right, rect.y),
+                CssPoint::new(right, bottom),
+                CssPoint::new(rect.x, bottom),
+            ],
+            scratch: Vec::new(),
+        }
+    }
+
+    fn clip(&mut self, distance: impl Fn(CssPoint) -> f32) {
+        let Some(&last) = self.points.last() else {
+            return;
+        };
+        let mut previous = last;
+        let mut old_distance = distance(previous);
+        self.scratch.clear();
+        for &point in &self.points {
+            let new_distance = distance(point);
+            if (old_distance < 0.) != (new_distance < 0.) {
+                let weight = (old_distance / (old_distance - new_distance)).clamp(0., 1.);
+                self.scratch.push(CssPoint::new(
+                    previous.x + (point.x - previous.x) * weight,
+                    previous.y + (point.y - previous.y) * weight,
+                ));
+            }
+            // Edge contact is a zero-area intersection, not an empty polygon.
+            if new_distance >= 0. {
+                self.scratch.push(point);
+            }
+            previous = point;
+            old_distance = new_distance;
+        }
+        std::mem::swap(&mut self.points, &mut self.scratch);
+    }
+
+    fn bounds(&self) -> Option<CssRect> {
+        let first = *self.points.first()?;
+        let mut edges = [first.x, first.y, first.x, first.y];
+        for point in &self.points[1..] {
+            edges[0] = edges[0].min(point.x);
+            edges[1] = edges[1].min(point.y);
+            edges[2] = edges[2].max(point.x);
+            edges[3] = edges[3].max(point.y);
+        }
+        Some(CssRect::new(
+            edges[0],
+            edges[1],
+            edges[2] - edges[0],
+            edges[3] - edges[1],
+        ))
+    }
+}
+
+fn overlap(left: CssRect, right: CssRect) -> Option<CssRect> {
+    let x = left.x.max(right.x);
+    let y = left.y.max(right.y);
+    let width = (left.x + left.width).min(right.x + right.width) - x;
+    let height = (left.y + left.height).min(right.y + right.height) - y;
+    (width >= 0. && height >= 0.).then(|| CssRect::new(x, y, width, height))
+}
+
 impl Scrollport {
     fn empty(viewport: bool) -> Self {
         Self {
@@ -87,6 +163,7 @@ pub(super) struct ScrollTree {
     links: Vec<ScrollLink>,
     stickies: Vec<StickyLink>,
     nodes: FxHashMap<NodeId, NodeSpaces>,
+    auto_clip_edges: Vec<(NodeId, CssRect)>,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +204,7 @@ impl ScrollTree {
             transform: Affine2d::IDENTITY,
             root: document_root,
             viewport_source: viewport_overflow_source_for(dom, document_root),
+            track_content_visibility: dom.may_have_auto_content_visibility(),
         };
         tree.walk(dom, root, context, &constraints);
         for fragment in fixed {
@@ -252,6 +330,19 @@ impl ScrollTree {
         if is_box && fragment.node != NO_NODE {
             self.nodes
                 .insert(fragment.node, NodeSpaces { border, content });
+            if context.track_content_visibility && dom.auto_content_visibility(fragment.node) {
+                let [top, right, bottom, left] = fragment.border;
+                let padding_box = CssRect::new(
+                    fragment.x + left,
+                    fragment.y + top,
+                    (fragment.w - left - right).max(0.),
+                    (fragment.h - top - bottom).max(0.),
+                );
+                self.auto_clip_edges.push((
+                    fragment.node,
+                    super::transform::bounds(transform, padding_box),
+                ));
+            }
         }
         if let FragKind::Line(line) = &fragment.kind {
             // Non-replaced inline wrappers have no scrollports of their own.
@@ -260,6 +351,15 @@ impl ScrollTree {
             // can scroll the value drawn inside its own inline box.
             for piece in line.laid_pieces() {
                 let mut node = (piece.item.node != NO_NODE).then_some(piece.item.node);
+                if context.track_content_visibility
+                    && let Some(id) = node
+                    && let Some(padding_box) =
+                        super::measure::replaced_padding_box(fragment, line, piece)
+                    && dom.auto_content_visibility(id)
+                {
+                    self.auto_clip_edges
+                        .push((id, super::transform::bounds(transform, padding_box)));
+                }
                 if let Some(id) = node
                     && piece.replaced_box.is_some()
                     && !line.sideways
@@ -445,7 +545,8 @@ impl ScrollTree {
         scroll: CssPoint,
         origin: CssPoint,
     ) -> Option<CssRect> {
-        let mut space = Affine2d::IDENTITY;
+        let target_bounds = rect;
+        let mut polygon = None;
         for link in self.chain(target, false) {
             if link.viewport
                 || root
@@ -453,25 +554,49 @@ impl ScrollTree {
             {
                 break;
             }
-            let next = self.clip_to_viewport(dom, link, scroll, origin);
-            rect = super::transform::bounds(next.inverse()?.then(space), rect);
-            let mut edges = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
-            for (axis, start) in [link.clip_origin.x, link.clip_origin.y]
-                .into_iter()
-                .enumerate()
-            {
-                if link.clip_axes[axis] {
-                    edges[axis] = edges[axis].max(start);
-                    edges[axis + 2] = edges[axis + 2].min(start + link.size[axis]);
-                    if edges[axis + 2] < edges[axis] {
-                        return None;
-                    }
-                }
+            let transform = self.clip_to_viewport(dom, link, scroll, origin);
+            let [_, b, c, _, _, _] = transform.0;
+            if polygon.is_none() && b == 0. && c == 0. {
+                let port = super::transform::bounds(
+                    transform,
+                    CssRect::new(
+                        link.clip_origin.x,
+                        link.clip_origin.y,
+                        link.size[0],
+                        link.size[1],
+                    ),
+                );
+                let [clip_x, clip_y] = link.clip_axes;
+                rect = overlap(
+                    rect,
+                    CssRect::new(
+                        if clip_x { port.x } else { rect.x },
+                        if clip_y { port.y } else { rect.y },
+                        if clip_x { port.width } else { rect.width },
+                        if clip_y { port.height } else { rect.height },
+                    ),
+                )?;
+                continue;
             }
-            rect = CssRect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
-            space = next;
+            let inverse = transform.inverse()?;
+            let polygon = polygon.get_or_insert_with(|| IntersectionPolygon::new(rect));
+            if link.clip_axes[0] {
+                let left = link.clip_origin.x;
+                let right = left + link.size[0];
+                polygon.clip(|point| inverse.map_point(point).x - left);
+                polygon.clip(|point| right - inverse.map_point(point).x);
+            }
+            if link.clip_axes[1] {
+                let top = link.clip_origin.y;
+                let bottom = top + link.size[1];
+                polygon.clip(|point| inverse.map_point(point).y - top);
+                polygon.clip(|point| bottom - inverse.map_point(point).y);
+            }
         }
-        Some(super::transform::bounds(space, rect))
+        if let Some(polygon) = polygon {
+            return overlap(polygon.bounds()?, target_bounds);
+        }
+        Some(rect)
     }
 
     #[cfg(test)]
@@ -563,6 +688,7 @@ impl ScrollTree {
         self.links.capacity() * std::mem::size_of::<ScrollLink>()
             + self.stickies.capacity() * std::mem::size_of::<StickyLink>()
             + self.nodes.capacity() * std::mem::size_of::<(NodeId, NodeSpaces)>()
+            + self.auto_clip_edges.capacity() * std::mem::size_of::<(NodeId, CssRect)>()
     }
 }
 
@@ -573,6 +699,45 @@ pub(crate) struct ObserverClips {
 }
 
 impl super::LayoutFragments {
+    /// CSS Containment 2 #proximity-to-the-viewport. Measure the paint
+    /// containment box's padding edge in its document viewport, using the
+    /// same sticky/fixed placement and transformed clips as observers.
+    pub(crate) fn auto_content_visibility_samples(
+        &self,
+        dom: &Dom,
+        document: NodeId,
+        scroll: CssPoint,
+        origin: CssPoint,
+        viewport: CssRect,
+    ) -> FxHashMap<NodeId, bool> {
+        let tree = self.scroll_tree(dom);
+        let mut samples = FxHashMap::default();
+        for &(node, edge) in &tree.auto_clip_edges {
+            if dom.owner_document(node) != Some(document) {
+                continue;
+            }
+            let placement = tree.offset_at(dom, node, scroll);
+            let offset = if tree.viewport_fixed(node) {
+                CssPoint::default()
+            } else {
+                scroll
+            };
+            let rect = CssRect::new(
+                edge.x + placement.x - origin.x - offset.x,
+                edge.y + placement.y - origin.y - offset.y,
+                edge.width,
+                edge.height,
+            );
+            let near = !dom.inside_skipped_contents(node)
+                && tree
+                    .clip_observer_target(dom, node, None, rect, scroll, origin)
+                    .and_then(|clip| overlap(viewport, clip))
+                    .is_some();
+            *samples.entry(node).or_default() |= near;
+        }
+        samples
+    }
+
     pub(crate) fn observer_clips(
         &self,
         dom: &Dom,

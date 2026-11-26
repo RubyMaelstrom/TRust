@@ -33,6 +33,8 @@ pub(in crate::dom) enum Kind {
     FontWeight,
     /// CSS Display 4 #visibility.
     Visibility,
+    /// CSS Containment 2 #content-visibility-animation.
+    ContentVisibility,
     /// Filter Effects 1 `<filter-value-list>`.
     Filter,
     /// CSS Transforms 1 #interpolation-of-transforms `<transform-list>`.
@@ -110,6 +112,7 @@ impl Kind {
             },
             "font-weight" => Self::FontWeight,
             "visibility" => Self::Visibility,
+            "content-visibility" => Self::ContentVisibility,
             "filter" | "backdrop-filter" => Self::Filter,
             "transform" => Self::Transform,
             _ => Self::Discrete,
@@ -682,7 +685,7 @@ impl Value {
                 vp,
             )
             .map(Self::Transform),
-            Kind::Visibility | Kind::Discrete => None,
+            Kind::Visibility | Kind::ContentVisibility | Kind::Discrete => None,
         };
         parsed.unwrap_or_else(|| Self::Other(trimmed.to_string()))
     }
@@ -779,6 +782,20 @@ pub(super) fn interpolate(
     interpolated(kind, start, end, t, current).unwrap_or_else(|| discrete(kind, start, end, t))
 }
 
+fn discrete_endpoint<'a>(kind: Kind, start: &'a Value, end: &'a Value, t: f32) -> &'a Value {
+    // CSS Containment 2 #content-visibility-animation keeps the non-hidden
+    // value strictly between the endpoints when one endpoint is hidden.
+    if kind == Kind::ContentVisibility && t > 0.0 && t < 1.0 {
+        if matches!(start, Value::Other(value) if value.eq_ignore_ascii_case("hidden")) {
+            return end;
+        }
+        if matches!(end, Value::Other(value) if value.eq_ignore_ascii_case("hidden")) {
+            return start;
+        }
+    }
+    if t < 0.5 { start } else { end }
+}
+
 #[cfg(test)]
 fn discrete(kind: Kind, start: &Value, end: &Value, t: f32) -> String {
     if kind == Kind::Visibility {
@@ -789,7 +806,7 @@ fn discrete(kind: Kind, start: &Value, end: &Value, t: f32) -> String {
             return "visible".into();
         }
     }
-    if t < 0.5 { start } else { end }.css(kind)
+    discrete_endpoint(kind, start, end, t).css(kind)
 }
 
 #[cfg(test)]
@@ -826,7 +843,7 @@ pub(super) fn sample(
     current: &dyn Fn() -> Option<Color>,
 ) -> Value {
     mix_value_range(kind, start, end, t, current, false)
-        .unwrap_or_else(|| if t < 0.5 { start.clone() } else { end.clone() })
+        .unwrap_or_else(|| discrete_endpoint(kind, start, end, t).clone())
 }
 
 fn mix_value_range(
@@ -1209,6 +1226,22 @@ mod tests {
             "calc(50% + -5px)"
         );
         assert_eq!(mix(&dom, Kind::Discrete, "solid", "dashed", 0.6), "dashed");
+        assert_eq!(
+            mix(&dom, Kind::ContentVisibility, "hidden", "auto", 0.01),
+            "auto"
+        );
+        assert_eq!(
+            mix(&dom, Kind::ContentVisibility, "visible", "hidden", 0.99),
+            "visible"
+        );
+        assert_eq!(
+            mix(&dom, Kind::ContentVisibility, "auto", "hidden", 1.0),
+            "hidden"
+        );
+        assert_eq!(
+            mix(&dom, Kind::ContentVisibility, "visible", "auto", 0.4),
+            "visible"
+        );
         // Filter Effects 1 #interpolation-of-filters.
         assert_eq!(
             mix(

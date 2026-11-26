@@ -155,6 +155,20 @@ pub(crate) struct BoxNode {
     pub oof: Vec<(usize, SharedBox)>,
 }
 
+impl BoxNode {
+    /// The contained height of an ordinary box or an explicit override
+    /// for a control. With none, the control sizes its empty widget.
+    pub(super) fn contained_intrinsic_height(&self) -> Option<f32> {
+        let height = self.style.contained_intrinsic_height();
+        if matches!(&self.content, Content::Atomic(atom) if matches!(atom.kind, AtomKind::Control { .. }))
+        {
+            height.and(self.style.contain_intrinsic[1])
+        } else {
+            height
+        }
+    }
+}
+
 /// What a block container holds (§9.2: all block-level, or an IFC).
 #[derive(Clone, Debug)]
 pub(crate) enum Content {
@@ -393,6 +407,9 @@ pub(super) fn build_document(
     reuse: bool,
 ) -> Option<SharedBox> {
     dom.flush_style_invalidations();
+    if reuse {
+        dom.prepare_generated_layout();
+    }
     let root = dom
         .children(dom.document())
         .into_iter()
@@ -595,6 +612,11 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn element(&mut self, id: NodeId) -> Built {
+        // CSS Containment 2 #cv-notes makes a top-layer element in hidden
+        // contents generate no boxes at all, even for explicit CSSOM reads.
+        if self.dom.in_top_layer(id) && self.dom.inside_hidden_contents(id) {
+            return Built::Skip;
+        }
         if self.reuse {
             let cached = self.dom.box_tree_cache.borrow_mut().get(id, &self.lists);
             if let Some((built, lists)) = cached {
@@ -958,10 +980,18 @@ impl Builder<'_> {
                 .unwrap_or(fallback)
         };
         if matches!(style.width, super::value::Len::Auto) {
-            style.width = super::value::Len::px(dimension("width", 300.0));
+            style.width = if style.contained_intrinsic_width().is_some() {
+                super::value::Len::MaxContent
+            } else {
+                super::value::Len::px(dimension("width", 300.0))
+            };
         }
         if matches!(style.height, super::value::Len::Auto) {
-            style.height = super::value::Len::px(dimension("height", 150.0));
+            style.height = if style.contained_intrinsic_height().is_some() {
+                super::value::Len::MaxContent
+            } else {
+                super::value::Len::px(dimension("height", 150.0))
+            };
         }
         // HTML Rendering #the-page and CSS Display #root: the content box
         // contains a whole Document, including its independent root box.

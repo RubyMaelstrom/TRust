@@ -73,6 +73,7 @@ fn fixture() -> (Scene, RichEditorPresentation, EditorVisual) {
         caret_color: PaintColor::Rgba(255, 0, 0, 255),
         origin: CssPoint::default(),
         width: 100.0,
+        contents_skipped: false,
         pending_text: Some(PendingEditorText {
             text: "old".into(),
             nodes: vec![11, 12, 13],
@@ -280,6 +281,90 @@ fn scoped_editor_preview_preserves_user_select_none() {
         Primitive::GlyphRun { selection, .. }
             if selection.unselectable && selection.sources.is_none()
     ));
+}
+
+#[test]
+fn scoped_editor_preserves_only_the_hosts_script_click_target() {
+    let (scene, presentation, editor) = fixture();
+    let index = scene
+        .primitives
+        .iter()
+        .position(|item| matches!(item, Primitive::GlyphRun { node: 12, .. }))
+        .unwrap();
+    let hit_index = scene
+        .primitives
+        .iter()
+        .position(|item| matches!(item, Primitive::HitRegion(hit) if hit.node == 11))
+        .unwrap();
+    for (target, href, allowed) in [(11, "", true), (12, "", false), (11, "/report", false)] {
+        let mut primitives = scene.primitives.clone();
+        let link = Some(Link::JsClick {
+            node: target,
+            href: href.into(),
+        });
+        let Primitive::GlyphRun {
+            link: glyph_link, ..
+        } = &mut primitives[index]
+        else {
+            unreachable!()
+        };
+        *glyph_link = link.clone();
+        let Primitive::HitRegion(hit) = &mut primitives[hit_index] else {
+            unreachable!()
+        };
+        hit.link = link.clone();
+        let original = primitives.clone();
+        assert_eq!(
+            can_paint_scoped_editor(&primitives, 11, &presentation, "old", &editor.text),
+            allowed
+        );
+        assert_eq!(
+            paint_scoped_editor(&mut primitives, 11, &editor, &presentation, true).is_some(),
+            allowed
+        );
+        if allowed {
+            assert_eq!(primitives[hit_index], original[hit_index]);
+            assert!(matches!(
+                &primitives[index],
+                Primitive::GlyphRun { link: glyph_link, shaped, .. }
+                    if *glyph_link == link && shaped.text == "oldz"
+            ));
+        } else {
+            assert_eq!(primitives, original);
+        }
+    }
+}
+
+#[test]
+fn scoped_editor_keeps_an_empty_href_hyperlink_actor_painted() {
+    let mut dom = crate::dom::Dom::parse_document(
+        r#"<a id=editor href="" contenteditable style="display:block; width:240px"><p>old</p></a>"#,
+    );
+    let node = dom.get_by_id("editor").unwrap();
+    dom.set_render_clickables([node].into_iter().collect(), true);
+    let base = url::Url::parse("https://example.test/").unwrap();
+    let size = CssSize::new(400.0, 300.0);
+    let page = crate::http::render_arena(
+        &dom,
+        &base,
+        crate::layout2::Viewport::new(size.width, size.height),
+        1.0,
+        None,
+        &Default::default(),
+    );
+    assert!(
+        page.layout
+            .paint
+            .primitives
+            .iter()
+            .any(|primitive| matches!(primitive,
+                Primitive::GlyphRun { link: Some(Link::JsClick { node: target, href }), .. }
+                    if *target == node && href.is_empty()
+            ))
+    );
+    let presentation = crate::layout2::rich_editor_presentation(&dom, &base, &page.layout, node)
+        .expect("a contenteditable anchor still has native caret geometry");
+    assert!(presentation.pending_text.is_none());
 }
 
 #[test]

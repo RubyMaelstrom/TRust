@@ -731,8 +731,14 @@ impl Flow<'_> {
             let child_axes = Axes::of(&item.style);
             let forced = [Axis::Inline, Axis::Block]
                 .map(|axis| self.logical_subgrids(item, axes.child_axis(child_axes, axis)));
-            let alignment = ["justify-self", "align-self"]
-                .map(|property| self.dom.computed_value_resolved(item.node, property));
+            // Anonymous grid items have no DOM style and use the container's
+            // item alignment (CSS Grid 2 #grid-items, CSS Align 3 #default-alignment).
+            let alignment = if item.node == NO_NODE {
+                [None, None]
+            } else {
+                ["justify-self", "align-self"]
+                    .map(|property| self.dom.computed_value_resolved(item.node, property))
+            };
             let alignments = [0, 1].map(|i| {
                 if forced[i] {
                     AlignItem::Stretch

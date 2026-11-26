@@ -68,6 +68,29 @@ impl PaintStyle {
             Self::Pseudo(node, pseudo) => dom.pseudo_layout_value(node, pseudo, property),
         }
     }
+
+    fn content_skipped(self, dom: &Dom) -> bool {
+        // CSS Containment 2 #skips-its-contents and CSS Pseudo 4
+        // #generated-content: generated children belong to their host's
+        // contents. A top-layer backdrop is a separate box behind the host.
+        let include_own = matches!(self, Self::Pseudo(_, pseudo) if pseudo != PseudoEl::Backdrop);
+        content_paint_skipped(dom, self.node(), include_own)
+    }
+}
+
+fn content_paint_skipped(dom: &Dom, node: NodeId, include_own: bool) -> bool {
+    node != NO_NODE
+        && (dom.inside_skipped_contents(node) || (include_own && dom.skips_contents(node)))
+}
+
+fn fragment_paint_skipped(dom: &Dom, frag: &Frag) -> bool {
+    PaintStyle::of(frag).is_some_and(|style| style.content_skipped(dom))
+}
+
+fn fragment_skips_children(dom: &Dom, frag: &Frag) -> bool {
+    frag.paint.skips_contents
+        || fragment_paint_skipped(dom, frag)
+        || (frag.node != NO_NODE && dom.skips_contents(frag.node))
 }
 
 struct Builder<'a> {
@@ -255,6 +278,21 @@ impl<'a> Builder<'a> {
             w: self.viewport_w,
             h: self.viewport_h,
         }
+    }
+
+    fn content_skipped(&self, node: NodeId, include_own: bool) -> bool {
+        if node == NO_NODE || !self.dom.may_have_content_visibility() {
+            return false;
+        }
+        let skipped = content_paint_skipped(self.dom, node, include_own);
+        if let Some(recording) = self.recording.borrow_mut().as_mut() {
+            recording.read(paint_cache::Read::ContentVisibility(
+                node,
+                include_own,
+                skipped,
+            ));
+        }
+        skipped
     }
 
     /// The blockified replaced element's principal border box, if it has one.
@@ -775,6 +813,9 @@ impl<'a> Builder<'a> {
     }
 
     fn collect_scroll_containers(&mut self, fragment: &Frag, fixed: bool) {
+        if fragment_paint_skipped(self.dom, fragment) {
+            return;
+        }
         let node = fragment.node;
         if node != NO_NODE && self.scroll_tree.axes(node).into_iter().any(|axis| axis) {
             let tag = self.dom.tag_name(node);
@@ -832,8 +873,10 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        for child in &fragment.children {
-            self.collect_scroll_containers(child, fixed);
+        if !fragment.paint.skips_contents && (node == NO_NODE || !self.dom.skips_contents(node)) {
+            for child in &fragment.children {
+                self.collect_scroll_containers(child, fixed);
+            }
         }
     }
 
@@ -1303,7 +1346,10 @@ fn paint_once(
         // above the page content without causing any layout changes").
         paint.collect_browser_media(|hit| {
             let state = dom.media_presentation(hit.node)?.controls?;
-            if dom.paint_suppressed(hit.node) || dom.visibility_hidden(hit.node) {
+            if dom.paint_suppressed(hit.node)
+                || dom.visibility_hidden(hit.node)
+                || dom.skips_contents(hit.node)
+            {
                 return None;
             }
             Some(MediaControlsAnchor {
@@ -1355,6 +1401,9 @@ fn media_targets(dom: &Dom, base: &Url, paint: &PagePaint) -> HashMap<NodeId, Ur
 /// transforms wrap the context atomically, as required by CSS Color and CSS
 /// Transforms; children never observe a renderer-specific layer object.
 fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
+    if fragment_paint_skipped(builder.dom, fragment) {
+        return;
+    }
     let boundary_start = builder.commands.len();
     let boundary_line_start = builder.lines.len();
     let boundary = graphical_boundary(fragment, builder);
@@ -1450,6 +1499,7 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
     let mut zero = Vec::new();
     let mut positive = Vec::new();
     collect_positioned(
+        builder.dom,
         fragment,
         builder.fixed,
         &mut negative,
@@ -1856,6 +1906,9 @@ fn build_pseudo(fragment: &Frag, builder: &mut Builder<'_>) {
 }
 
 fn inflow_backgrounds(fragment: &Frag, builder: &mut Builder<'_>) {
+    if fragment_skips_children(builder.dom, fragment) {
+        return;
+    }
     for child in &fragment.children {
         if child.paint.sc || child.paint.positioned || child.paint.float {
             continue;
@@ -1868,6 +1921,9 @@ fn inflow_backgrounds(fragment: &Frag, builder: &mut Builder<'_>) {
 }
 
 fn inflow_content(fragment: &Frag, builder: &mut Builder<'_>) {
+    if fragment_skips_children(builder.dom, fragment) {
+        return;
+    }
     for child in &fragment.children {
         if child.paint.sc || child.paint.positioned || child.paint.float {
             continue;
@@ -1880,6 +1936,9 @@ fn inflow_content(fragment: &Frag, builder: &mut Builder<'_>) {
 }
 
 fn paint_floats(fragment: &Frag, builder: &mut Builder<'_>) {
+    if fragment_skips_children(builder.dom, fragment) {
+        return;
+    }
     for child in &fragment.children {
         if child.paint.sc || child.paint.positioned {
             continue;
@@ -1896,12 +1955,16 @@ fn paint_floats(fragment: &Frag, builder: &mut Builder<'_>) {
 }
 
 fn collect_positioned<'a>(
+    dom: &Dom,
     fragment: &'a Frag,
     fixed: &[Frag],
     negative: &mut Vec<PositionedChild<'a>>,
     zero: &mut Vec<(PositionedChild<'a>, bool)>,
     positive: &mut Vec<PositionedChild<'a>>,
 ) {
+    if fragment_skips_children(dom, fragment) {
+        return;
+    }
     for child in &fragment.children {
         if let FragKind::Fixed(index) = child.kind {
             let z = fixed
@@ -1925,10 +1988,10 @@ fn collect_positioned<'a>(
         }
         if child.paint.positioned {
             zero.push((PositionedChild::Fragment(child), false));
-            collect_positioned(child, fixed, negative, zero, positive);
+            collect_positioned(dom, child, fixed, negative, zero, positive);
             continue;
         }
-        collect_positioned(child, fixed, negative, zero, positive);
+        collect_positioned(dom, child, fixed, negative, zero, positive);
     }
 }
 
@@ -1956,6 +2019,9 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
         return;
     }
     let style_node = style.map(PaintStyle::node).unwrap_or(fragment.node);
+    let skips_contents = fragment.paint.skips_contents
+        || (matches!(style, Some(PaintStyle::Element(_)))
+            && builder.content_skipped(style_node, true));
     let scroll_depth = builder.push_scroll_ancestors(style_node);
     // Anonymous lines acquire their scroll scope per piece below. Their
     // inherited clip is in content coordinates too: establishing it here,
@@ -2066,6 +2132,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
         // Keeping this underlay in the frame's scroll scope preserves ordinary
         // `background-attachment: scroll` positioning as the viewport moves.
         if fragment.node != NO_NODE
+            && !skips_contents
             && matches!(
                 builder.dom.tag_name(fragment.node),
                 Some("iframe" | "frame")
@@ -2074,7 +2141,9 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             paint_nested_document_canvas(fragment, builder);
         }
         paint_borders(fragment, radii, builder);
-        paint_column_rules(fragment, style, builder);
+        if !skips_contents {
+            paint_column_rules(fragment, style, builder);
+        }
         if let Some(collapsed) = &fragment.paint.collapsed_borders
             && collapsed.cell.is_some()
         {
@@ -2099,8 +2168,10 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             emit_collapsed_borders(fragment, collapsed, builder);
             builder.commands.push(DisplayCommand::PopClip);
         }
-        paint_number_spin_buttons(fragment, builder);
-        paint_select_indicator(fragment, builder);
+        if !skips_contents {
+            paint_number_spin_buttons(fragment, builder);
+            paint_select_indicator(fragment, builder);
+        }
         // CSS Pseudo 4 §4.1 generates a real box even for content:"". Its hit
         // target is the originating element, including when positioned outside
         // that element's principal box (the stretched-link card pattern).
@@ -2181,6 +2252,14 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             // item even though they have no DOM identity of their own. Use
             // their style host for paint ancestry, retaining NO_NODE for hits.
             let paint_node = if node == NO_NODE { style_node } else { node };
+            if builder.content_skipped(paint_node, false)
+                || piece.item.pseudo.is_some_and(|(host, pseudo)| {
+                    pseudo != PseudoEl::Backdrop && builder.content_skipped(host, true)
+                })
+            {
+                continue;
+            }
+            let skips_contents = skips_contents || builder.content_skipped(paint_node, true);
             // CSS Pseudo 4 #placeholder-pseudo: a text control showing its
             // placeholder paints that text with its ::placeholder style; the
             // control's box keeps its own.
@@ -2287,12 +2366,12 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             // box, so CSS `width`/`height` size it; `appearance: none` leaves
             // only the CSS box. The label clip below does not apply to it.
             let checkable = piece_rect
-                .filter(|_| piece.item.pseudo.is_none())
+                .filter(|_| !skips_contents && piece.item.pseudo.is_none())
                 .and_then(|rect| Some((checkable_control(builder.dom, style_node)?, rect)));
             if let Some((Some(widget), rect)) = checkable {
                 paint_checkable_widget(builder, node, style_node, widget, rect, clip);
             }
-            if let Some(control) = piece.control_range {
+            if let Some(control) = piece.control_range.filter(|_| !skips_contents) {
                 range::paint(
                     builder,
                     node,
@@ -2337,7 +2416,11 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 }
                 clip = intersect_css_rects(clip, label_rect);
             }
-            if let Some(label) = piece.shaped.as_ref().filter(|_| checkable.is_none()) {
+            if let Some(label) = piece
+                .shaped
+                .as_ref()
+                .filter(|_| !skips_contents && checkable.is_none())
+            {
                 let content_origin = CssPoint::new(
                     fragment.x + piece.x + piece.paint_x,
                     fragment.y + piece.y + piece.paint_y,
@@ -2672,14 +2755,18 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 {
                     paint_cache::taint(paint_cache::Taint::Canvas);
                 }
-                let handle = builder.replaced_image(
-                    node,
-                    piece
-                        .item
-                        .graphical_image
-                        .as_ref()
-                        .or(piece.item.image.as_ref()),
-                );
+                let handle = if skips_contents {
+                    None
+                } else {
+                    builder.replaced_image(
+                        node,
+                        piece
+                            .item
+                            .graphical_image
+                            .as_ref()
+                            .or(piece.item.image.as_ref()),
+                    )
+                };
                 let rect = CssRect::new(
                     fragment.x + piece.x + piece.paint_x,
                     fragment.y + piece.y + piece.paint_y,
@@ -2959,7 +3046,7 @@ fn paint_atomic_box(
     paint_background_images(&control, shape, builder, None);
     paint_box_shadows(builder, style, rect, radii, control.border, true);
     paint_borders(&control, radii, builder);
-    if native {
+    if native && !builder.content_skipped(node, true) {
         paint_number_spin_buttons(&control, builder);
         paint_select_indicator(&control, builder);
     }
@@ -4231,6 +4318,7 @@ fn canvas_background_node(dom: &Dom, root: NodeId) -> NodeId {
         .into_iter()
         .find(|&child| {
             dom.tag_name(child) == Some("body")
+                && !dom.inside_skipped_contents(child)
                 && dom.computed_value_resolved(child, "display").as_deref() != Some("none")
         })
         .unwrap_or(root)
@@ -4874,10 +4962,15 @@ fn background_layer_shape(
     // The path is made of this fragment's descendant lines.
     paint_cache::taint(paint_cache::Taint::TextClip);
     fn collect(f: &Frag, dom: &Dom, path: &mut Vec<crate::render::PathElement>) {
+        if fragment_skips_children(dom, f) {
+            return;
+        }
         if let FragKind::Line(line) = &f.kind {
             for piece in &line.pieces {
                 let node = piece.item.style_node;
-                if node != NO_NODE && dom.visibility_hidden(node) {
+                if node != NO_NODE
+                    && (dom.visibility_hidden(node) || content_paint_skipped(dom, node, true))
+                {
                     continue;
                 }
                 let Some(label) = &piece.shaped else {
@@ -5423,6 +5516,12 @@ fn paint_inline_box_decorations(
             None => PaintStyle::Element(node),
             Some(which) => PaintStyle::Pseudo(node, which),
         };
+        if builder.content_skipped(
+            node,
+            pseudo.is_some_and(|which| which != PseudoEl::Backdrop),
+        ) {
+            continue;
+        }
         let hidden = match pseudo {
             None => builder.dom.visibility_hidden(node),
             Some(_) => style

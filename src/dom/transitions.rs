@@ -1112,8 +1112,13 @@ impl Dom {
 
     /// CSS Transitions 1 #starting for one target: compare its
     /// before-change and after-change styles, and start, reverse, cancel or
-    /// complete its transitions.
-    fn transition_target(&self, state: &mut State, pass: &mut Pass<'_>, target: StyleTarget) {
+    /// complete its transitions. Returns whether the target participates.
+    fn transition_target(
+        &self,
+        state: &mut State,
+        pass: &mut Pass<'_>,
+        target: StyleTarget,
+    ) -> bool {
         let (id, pseudo) = target;
         let (vp, now) = (pass.vp, pass.now);
         let known = match pseudo {
@@ -1137,7 +1142,7 @@ impl Dom {
                 state.cancel((target, property), now);
                 state.completed.remove(&(target, property));
             }
-            return;
+            return false;
         }
         #[cfg(test)]
         {
@@ -1215,7 +1220,7 @@ impl Dom {
                 && !pass.active.contains(&target)
                 && !(0..COUNT).any(|i| state.completed.contains_key(&(target, i)))
             {
-                return;
+                return true;
             }
             let params = params.unwrap_or_else(|| parameters(self, target));
             for i in 0..COUNT {
@@ -1331,6 +1336,7 @@ impl Dom {
                 state.before_extended.remove(&target);
             }
         }
+        true
     }
 }
 
@@ -1481,13 +1487,15 @@ impl Dom {
                 if self.tag_name(id).is_none() {
                     continue;
                 }
-                self.transition_target(&mut state, &mut pass, (id, None));
-                // CSS Transitions 1 #starting applies to pseudo-elements too:
-                // those generated, and those that had a before-change style.
+                let participates = self.transition_target(&mut state, &mut pass, (id, None));
+                // CSS Transitions 1 #starting applies to generated
+                // pseudo-elements too. Under a non-rendered element,
+                // retire previously tracked pseudos (and cancel running
+                // transitions) without computing styles of new ones.
                 for which in PseudoEl::ALL {
                     let target = (id, Some(which));
                     if state.before.contains_key(&target)
-                        || self.transition_pseudo_tracked(id, which)
+                        || participates && self.transition_pseudo_tracked(id, which)
                     {
                         self.transition_target(&mut state, &mut pass, target);
                     }
@@ -1577,6 +1585,50 @@ mod tests {
     }
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 0.001, "{a} != {b}");
+    }
+
+    #[test]
+    fn non_rendered_descendants_skip_pseudo_styles_but_cancel_existing_transitions() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            .closed { display:none }
+            #subject::before, #cold::before {
+                content:""; opacity:.2; transition:opacity 2s linear
+            }
+            #subject.on::before { opacity:.8 }
+            </style>
+            <section id=group><div id=subject></div></section>
+            <section class=closed><div id=cold></div></section>"#,
+        );
+        let group = dom.get_by_id("group").unwrap();
+        let subject = dom.get_by_id("subject").unwrap();
+        let cold = dom.get_by_id("cold").unwrap();
+        dom.update_css_transitions(0.);
+        assert!(
+            dom.cascaded_cache
+                .borrow()
+                .get(cold, dom.style_value_epoch)
+                .is_none(),
+            "a hidden ancestor already excludes this descendant's pseudo-elements"
+        );
+        dom.set_attr(subject, "class", "on");
+        dom.update_css_transitions(1.);
+        let started = dom.take_css_transition_events();
+        assert!(started.iter().any(|event| {
+            event.0 == subject && event.2 == "transitionstart" && event.4 == "::before"
+        }));
+
+        dom.set_attr(group, "class", "closed");
+        dom.update_css_transitions(1.25);
+        let canceled = dom.take_css_transition_events();
+        assert_eq!(
+            canceled,
+            [(subject, "opacity", "transitioncancel", 0.25, "::before")]
+        );
+        assert!(!dom.css_transitions_active());
+        dom.set_attr(group, "class", "");
+        dom.update_css_transitions(1.5);
+        assert!(dom.take_css_transition_events().is_empty());
     }
 
     /// CSS Transitions 1 #starting with the animation types of Web

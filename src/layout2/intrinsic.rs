@@ -137,8 +137,22 @@ impl Flow<'_> {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::Intrinsic);
         // CSS Containment 2 §3.1/§3.2: content cannot contribute to a size
         // container's inline intrinsic size, otherwise queries form a cycle.
-        if b.style.size_container != 0 {
-            return 0.0;
+        if let Some(width) = b.style.contained_intrinsic_width()
+            && !matches!(&b.content, Content::Atomic(atom) if matches!(atom.kind, AtomKind::Control { .. }))
+        {
+            // CSS Containment 2 #sizing-as-if-empty preserves the empty
+            // multicolumn box's columns and gaps (CSSWG #9103). An explicit
+            // intrinsic inner size supersedes that content calculation.
+            if b.style.contain_intrinsic[0].is_none()
+                && b.style.vertical.is_none()
+                && mode == IMode::Max
+                && matches!(&b.content, Content::Blocks(_) | Content::Inlines(_))
+                && let Some((count, column, gap)) = self.multicol_inputs(b.node, 0.0)
+            {
+                let count = count.unwrap_or(1);
+                return column.unwrap_or(0.0) * count as f32 + gap * (count - 1) as f32;
+            }
+            return width;
         }
         // Subgrid track constraints are transaction-local and are not part
         // of either intrinsic memo key (CSS Grid 2 #algo-grid-sizing).
@@ -384,7 +398,9 @@ impl Flow<'_> {
         };
         let min = content(&s.min_height).unwrap_or(0.0);
         let max = content(&s.max_height).unwrap_or(f32::INFINITY).max(min);
-        content(&s.height).map(|height| height.clamp(min, max))
+        content(&s.height)
+            .or_else(|| b.contained_intrinsic_height())
+            .map(|height| height.clamp(min, max))
     }
 
     /// A block-level child's margin-box contribution to its parent's
@@ -460,7 +476,7 @@ impl Flow<'_> {
             .or_else(ratio_width)
             .unwrap_or_else(|| {
                 if frame {
-                    FRAME_DEFAULT_WIDTH
+                    s.contained_intrinsic_width().unwrap_or(FRAME_DEFAULT_WIDTH)
                 } else {
                     self.intrinsic_w_in(b, mode, inl, cb_h)
                 }

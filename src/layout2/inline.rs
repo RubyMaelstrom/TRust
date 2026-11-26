@@ -160,7 +160,7 @@ pub(crate) enum ReplacedBox {
     /// 7.2.1).
     Content { border: [f32; 4], padding: [f32; 4] },
     /// A form control whose piece is its border box, painted by the control.
-    Border { border: [f32; 4] },
+    Border { border: [f32; 4], padding: [f32; 4] },
 }
 
 impl ReplacedBox {
@@ -172,14 +172,14 @@ impl ReplacedBox {
                 std::array::from_fn(|side| border[side] + padding[side]),
                 padding,
             ),
-            ReplacedBox::Border { border } => ([0.0; 4], border.map(|width| -width)),
+            ReplacedBox::Border { border, .. } => ([0.0; 4], border.map(|width| -width)),
         }
     }
 
     /// The used border widths.
     pub(crate) fn border(self) -> [f32; 4] {
         match self {
-            ReplacedBox::Content { border, .. } | ReplacedBox::Border { border } => border,
+            ReplacedBox::Content { border, .. } | ReplacedBox::Border { border, .. } => border,
         }
     }
 }
@@ -3087,7 +3087,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     /// second time, producing a smaller nested button surface. CSS Display 3
     /// blockification changes the outer display type; it does not nest a
     /// second replaced element inside the first one.
-    pub fn block_atom_content(&mut self, a: &Atom, ctx: &InlineStyle) {
+    pub fn block_atom_content(&mut self, a: &Atom, ctx: &InlineStyle, height_contained: bool) {
         self.position_inline_atoms = false;
         // The outer atomic box has already consumed vertical-align. Its
         // synthetic content line exports the control's internal baseline.
@@ -3135,10 +3135,9 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         // its outer display type.
         let textarea = f.kind == crate::doc::FieldKind::Textarea;
         let range = control_range(self.dom, a.node, f);
-        if textarea || range.is_some() {
-            // The control's own box carries no inline baseline here: like a
-            // block-level replaced image, its synthetic content line must not
-            // add a strut descent below the `rows`-tall text area.
+        if textarea || range.is_some() || height_contained {
+            // The widget owns its height. Its synthetic content line
+            // must not add a strut descent below that box.
             self.strut = crate::text::ShapedText::default();
         }
         let height = if textarea {
@@ -3553,17 +3552,17 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 let style = BoxStyle::of(self.dom, item.node, self.vp);
                 let sides = |f: &dyn Fn(usize) -> f32| [f(TOP), f(RIGHT), f(BOTTOM), f(LEFT)];
                 let border = sides(&|side| style.border[side]);
+                let padding = sides(&|side| {
+                    style.padding[side]
+                        .resolve(Some(self.cb_w_px))
+                        .unwrap_or(0.0)
+                });
                 if paint_control_box {
                     (
                         [self.margin_px(&style, TOP), self.margin_px(&style, BOTTOM)],
-                        Some(ReplacedBox::Border { border }),
+                        Some(ReplacedBox::Border { border, padding }),
                     )
                 } else {
-                    let padding = sides(&|side| {
-                        style.padding[side]
-                            .resolve(Some(self.cb_w_px))
-                            .unwrap_or(0.0)
-                    });
                     (
                         [self.edge_px(&style, TOP), self.edge_px(&style, BOTTOM)],
                         (item.kind == ItemKind::Image && item.style_node == item.node)
@@ -5243,6 +5242,7 @@ fn control_labels(
     });
     let padding = box_style
         .padding
+        .each_ref()
         .map(|length| length.resolve(minimum_basis).unwrap_or(0.0).max(0.0));
     let horizontal_edges =
         padding[LEFT] + padding[RIGHT] + box_style.border[LEFT] + box_style.border[RIGHT];
@@ -5272,6 +5272,7 @@ fn control_labels(
     // requested, a text field's preferred inline size comes from `size`
     // (default 20), never from its value or placeholder. Buttons and other
     // controls use their one-line label as their intrinsic content width.
+    let contained_width = box_style.contained_intrinsic_width().is_some();
     let intrinsic_content = if let Some(size) = range_size {
         size[0]
     } else if matches!(width_basis, ControlWidthBasis::MinContent) && (text_field || number_field) {
@@ -5289,9 +5290,18 @@ fn control_labels(
         // HTML Number state does not apply the `size` attribute; retain the
         // UA's finite one-line fallback for its preferred width.
         crate::text::zero_advance(&text_style) * 20.0
+    } else if contained_width && matches!(f.kind, FieldKind::Select(_)) {
+        // CSS Containment 2 #containment-size: measure the empty control.
+        // Any indicator remains part of the control's own appearance.
+        0.0
     } else {
         shaped.advance
     } + indicator_side.map_or(0.0, |_| SELECT_INDICATOR_WIDTH);
+    let intrinsic_content = if contained_width {
+        box_style.contain_intrinsic[0].unwrap_or(intrinsic_content)
+    } else {
+        intrinsic_content
+    };
     let to_border_box = |width| {
         if box_style.border_box {
             width
@@ -5316,10 +5326,15 @@ fn control_labels(
     // is its character height (`rows`, default 2) in lines; its text starts
     // at the top of the content box.
     let rows = (f.kind == FieldKind::Textarea).then(|| textarea_rows(dom, node));
-    let natural_height = range_size.map_or_else(
-        || rows.map_or(shaped.line_height, |rows| shaped.line_height * rows as f32),
-        |size| size[1],
-    );
+    let natural_height = box_style
+        .contained_intrinsic_height()
+        .and(box_style.contain_intrinsic[1])
+        .unwrap_or_else(|| {
+            range_size.map_or_else(
+                || rows.map_or(shaped.line_height, |rows| shaped.line_height * rows as f32),
+                |size| size[1],
+            )
+        });
     let mut box_height = specified_height.map_or(natural_height + vertical_edges, |height| {
         if box_style.border_box {
             height

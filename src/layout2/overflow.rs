@@ -116,8 +116,8 @@ pub(super) fn viewport_overflow_source_for(dom: &Dom, root: NodeId) -> Option<No
         return None;
     }
     let contained = |node| {
-        dom.computed_value_resolved(node, "contain")
-            .is_some_and(|v| v != "none")
+        let c = dom.used_containment(node);
+        c.size != 0 || c.paint || c.layout || c.style
     };
     if dom.tag_name(root) == Some("html")
         && !contained(root)

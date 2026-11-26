@@ -252,6 +252,9 @@ pub(crate) struct PaintFlags {
     /// Style source for a generated `::before`/`::after` fragment. Its
     /// geometry node remains `NO_NODE`, but it is not paint-anonymous.
     pub pseudo: Option<(NodeId, crate::dom::PseudoEl)>,
+    /// CSS Containment 2 #skips-its-contents. This also records a generated
+    /// box's own skip state, since it lacks a DOM identity of its own.
+    pub skips_contents: bool,
     /// A positioned box (§9.3.2) — Appendix E step 8 when no real stacking
     /// context is formed (the z:auto pseudo-stacking-context).
     pub positioned: bool,
@@ -303,6 +306,7 @@ impl Default for PaintFlags {
             position: Pos::Static,
             overflow: [super::overflow::Overflow::Visible; 2],
             pseudo: None,
+            skips_contents: false,
             positioned: false,
             sc: false,
             z: None,
@@ -338,6 +342,7 @@ pub(super) fn paint_flags(s: &BoxStyle, item: bool) -> PaintFlags {
         position: s.position,
         overflow: s.overflow,
         pseudo: s.pseudo,
+        skips_contents: s.skips_contents,
         positioned: s.position.positioned(),
         sc: s.stacking_context(item),
         z: s.z_index,
@@ -1048,7 +1053,7 @@ impl Flow<'_> {
             .flatten();
         let spec_h = authored_h
             .or(ratio_h)
-            .or_else(|| (s.size_container == 2).then_some(0.0));
+            .or_else(|| b.contained_intrinsic_height());
         let min_h = self
             .height_value(&s.min_height, b, bt, bb, cb_h, cb_w)
             .unwrap_or(0.0);
@@ -1443,7 +1448,11 @@ impl Flow<'_> {
                         // resolve against its containing block, as the auto
                         // width above did, not against its content box.
                         ifc.set_replaced_containing_block(cb_w, cb_h);
-                        ifc.block_atom_content(atom, &inl);
+                        ifc.block_atom_content(
+                            atom,
+                            &inl,
+                            s.contained_intrinsic_height().is_some(),
+                        );
                         let (lines, _, _, _, _) = ifc.finish();
                         if !lines.is_empty() {
                             let yb = *y_border.get_or_insert_with(|| {
@@ -2509,6 +2518,13 @@ impl Flow<'_> {
         cb_h: Option<f32>,
         cb_w: f32,
     ) -> Option<f32> {
+        if matches!(
+            value,
+            Len::MinContent | Len::MaxContent | Len::FitContent | Len::FitContentLimit(_)
+        ) && let Some(height) = b.contained_intrinsic_height()
+        {
+            return Some(height);
+        }
         super::stretch::content_size(
             self.dom,
             b.node,
@@ -2664,7 +2680,10 @@ impl Flow<'_> {
             && (matches!(self.dom.tag_name(b.node), Some("iframe" | "frame"))
                 || super::tree::embedded_representation(self.dom, b.node)
                     == Some(super::tree::Embedded::Replaced)))
-        .then(|| self.height_px(&Len::px(150.0), s, bt, bb, Some(150.0)))
+        .then(|| {
+            s.contained_intrinsic_height()
+                .or_else(|| self.height_px(&Len::px(150.0), s, bt, bb, Some(150.0)))
+        })
         .flatten()
     }
 
@@ -4123,7 +4142,8 @@ impl Flow<'_> {
                             content_w / ratio
                         }
                     })
-            });
+            })
+            .or_else(|| b.contained_intrinsic_height());
         let mut cur = Cursor {
             y: bt,
             ..Default::default()
@@ -4287,7 +4307,7 @@ impl Flow<'_> {
                         None,
                         &[],
                     );
-                    ifc.block_atom_content(atom, &inl);
+                    ifc.block_atom_content(atom, &inl, s.contained_intrinsic_height().is_some());
                     let (lines, _, _, _, _) = ifc.finish();
                     if !lines.is_empty() {
                         self.emit_lines(lines, bp_l, &mut cur, &mut children);
@@ -4415,8 +4435,6 @@ impl Flow<'_> {
         }
         if let Some(hd) = def_h {
             content_h = hd;
-        } else if s.size_container == 2 {
-            content_h = 0.0;
         }
         let mut anchors = std::mem::take(&mut cur.anchors);
         if let Some(align) = self.content_align(b) {
@@ -5859,12 +5877,11 @@ impl Flow<'_> {
         }
     }
 
-    /// Whether `id` establishes a multi-column container and, if so, its used
-    /// column count `N`, column content width `W`, and gap (css-multicol-1
-    /// §3.4). `None` when neither `column-width` nor `column-count` is set, or
-    /// the resolved count is 1 (a single column is plain block flow). `u` is the
-    /// container's content width.
-    fn resolve_multicol(&self, id: NodeId, u: f32) -> Option<(usize, f32, f32)> {
+    pub(super) fn multicol_inputs(
+        &self,
+        id: NodeId,
+        u: f32,
+    ) -> Option<(Option<usize>, Option<f32>, f32)> {
         if id == NO_NODE {
             return None;
         }
@@ -5897,6 +5914,16 @@ impl Flow<'_> {
                 .unwrap_or(vunits.fs),
         }
         .max(0.0);
+        Some((count, width, gap))
+    }
+
+    /// Whether `id` establishes a multi-column container and, if so, its used
+    /// column count `N`, column content width `W`, and gap (css-multicol-1
+    /// §3.4). `None` when neither `column-width` nor `column-count` is set, or
+    /// the resolved count is 1 (a single column is plain block flow). `u` is the
+    /// container's content width.
+    fn resolve_multicol(&self, id: NodeId, u: f32) -> Option<(usize, f32, f32)> {
+        let (count, width, gap) = self.multicol_inputs(id, u)?;
         // §3.4 used count.
         let n = match (width, count) {
             (None, Some(c)) => c,
@@ -6278,15 +6305,7 @@ impl Flow<'_> {
     /// CSS Containment 2 #containment-layout: forced breaks inside a layout
     /// containment box do not propagate to its parent.
     fn traps_breaks(&self, f: &Frag) -> bool {
-        f.node != NO_NODE
-            && super::style::Containment::of(
-                self.dom
-                    .computed_value_resolved(f.node, "contain")
-                    .as_deref(),
-                self.dom.effective_display(f.node).as_deref(),
-                false,
-            )
-            .layout
+        f.node != NO_NODE && self.dom.used_containment(f.node).layout
     }
 
     /// CSS Fragmentation 3 #break-propagation: a box's `break-before`, with

@@ -70,6 +70,11 @@ pub(crate) struct TerminalPaintModel {
     /// the dialog blocking their document). Hit testing acts as if they had
     /// `pointer-events: none`, so their items lose any inherited link.
     inert: std::collections::HashSet<NodeId>,
+    /// CSS Containment 2 #skips-its-contents, kept separate from layout so
+    /// CSSOM can still ask for a skipped descendant's boxes.
+    skip_contents: std::collections::HashSet<NodeId>,
+    skipped_descendants: std::collections::HashSet<NodeId>,
+    may_have_content_visibility: bool,
     /// Top-layer elements whose `::backdrop` background is opaque enough to
     /// claim the terminal cells beneath it (CSS Position 4 #backdrop).
     backdrop_covers: std::collections::HashSet<NodeId>,
@@ -141,6 +146,8 @@ impl TerminalPaintModel {
     ) -> Self {
         let mut links = HashMap::new();
         let mut inert = std::collections::HashSet::new();
+        let mut skip_contents = std::collections::HashSet::new();
+        let mut skipped_descendants = std::collections::HashSet::new();
         let mut backdrop_covers = std::collections::HashSet::new();
         let mut nodes = crate::dom::arena::DenseIdMap::with_capacity(dom.node_count());
         for node in dom.live_ids() {
@@ -155,6 +162,13 @@ impl TerminalPaintModel {
                 || dom.omitted_from_flat_box_tree(node)
             {
                 continue;
+            }
+            if dom.inside_skipped_contents(node) {
+                skipped_descendants.insert(node);
+                continue;
+            }
+            if dom.skips_contents(node) {
+                skip_contents.insert(node);
             }
             let tag = dom.tag_name(node).map(str::to_string);
             let point_hit = dom.point_hit_testable(node);
@@ -329,7 +343,10 @@ impl TerminalPaintModel {
         }
         Self {
             nodes,
-            fragment_targets: crate::fragment::targets(dom),
+            fragment_targets: crate::fragment::targets(dom)
+                .into_iter()
+                .filter(|&(_, node)| !dom.inside_hidden_contents(node))
+                .collect(),
             has_editing_hosts: links.values().any(|link| matches!(link, Link::Form { .. })),
             links,
             page_media: None,
@@ -337,6 +354,9 @@ impl TerminalPaintModel {
             cell_text: crate::text::cell_metrics().is_some(),
             focus_only,
             inert,
+            skip_contents,
+            skipped_descendants,
+            may_have_content_visibility: dom.may_have_content_visibility(),
             backdrop_covers,
         }
     }
@@ -512,6 +532,32 @@ pub(crate) fn paint(
     // compositor groups only overlaps where an upper image is transparent.
     alpha: &HashMap<String, bool>,
 ) -> PaintOut {
+    // Remove only paint from the terminal adapter's disposable projection.
+    // Positioned and top-layer fragments can live outside their DOM
+    // ancestor's fragment, so also consult the captured flat-tree ancestry.
+    let mut visible_fixed;
+    let mut visible_top;
+    let (fixed, top_layer) = if !dom.may_have_content_visibility {
+        (fixed, top_layer)
+    } else {
+        prune_skipped_contents(dom, root);
+        visible_fixed = fixed.to_vec();
+        for fragment in &mut visible_fixed {
+            // Preserve marker indices in the main flow.
+            if !skipped_terminal_fragment(dom, fragment) {
+                prune_skipped_contents(dom, fragment);
+            }
+        }
+        visible_top = top_layer.to_vec();
+        visible_top.retain_mut(|top| {
+            if skipped_terminal_fragment(dom, &top.fragment) {
+                return false;
+            }
+            prune_skipped_contents(dom, &mut top.fragment);
+            true
+        });
+        (visible_fixed.as_slice(), visible_top.as_slice())
+    };
     // CSS transforms are a visual-space projection, never normal-flow
     // placement. Only this adapter's disposable copy is projected to its
     // axis-aligned cell representation; CSSOM and graphical paint retain the
@@ -672,6 +718,9 @@ pub(crate) fn paint(
         .into_iter()
         .filter_map(|i| {
             let f = &fixed[i];
+            if skipped_terminal_fragment(dom, f) {
+                return None;
+            }
             let mut item = paint_pinned(dom, f, viewport, cell_w, cell_h, alpha, &mut composites)?;
             item.under_document = fixed_under.get(i).copied().unwrap_or(false);
             Some(item)
@@ -702,6 +751,52 @@ pub(crate) fn paint(
         scroll_clips,
         carousels,
         composites,
+    }
+}
+
+fn skipped_terminal_fragment(dom: &TerminalPaintModel, fragment: &Frag) -> bool {
+    dom.skipped_descendants.contains(&fragment.node)
+        || fragment.paint.pseudo.is_some_and(|(host, pseudo)| {
+            dom.skipped_descendants.contains(&host)
+                || (pseudo != crate::dom::PseudoEl::Backdrop && dom.skip_contents.contains(&host))
+        })
+}
+
+fn prune_skipped_contents(dom: &TerminalPaintModel, fragment: &mut Frag) {
+    let skip_own = fragment.paint.skips_contents || dom.skip_contents.contains(&fragment.node);
+    if skip_own {
+        fragment.children.clear();
+    } else {
+        fragment.children.retain_mut(|child| {
+            if skipped_terminal_fragment(dom, child) {
+                return false;
+            }
+            prune_skipped_contents(dom, child);
+            true
+        });
+    }
+    if let FragKind::Line(line) = &mut fragment.kind {
+        let visible = |piece: &super::inline::Piece| {
+            !skip_own
+                && !dom.skipped_descendants.contains(&piece.item.style_node)
+                && !dom.skipped_descendants.contains(&piece.item.node)
+                && !dom.skip_contents.contains(&piece.item.style_node)
+                && !piece.item.pseudo.is_some_and(|(host, pseudo)| {
+                    dom.skipped_descendants.contains(&host)
+                        || (pseudo != crate::dom::PseudoEl::Backdrop
+                            && dom.skip_contents.contains(&host))
+                })
+        };
+        if line
+            .pieces
+            .iter()
+            .chain(&line.atom_boxes)
+            .any(|piece| !visible(piece))
+        {
+            let line = std::sync::Arc::make_mut(line);
+            line.pieces.retain(visible);
+            line.atom_boxes.retain(visible);
+        }
     }
 }
 
@@ -1218,6 +1313,12 @@ pub(crate) fn region_buffer(
     ch: f32,
 ) -> RegionBuffer {
     let model = TerminalPaintModel::from_dom(dom, base, controls);
+    if skipped_terminal_fragment(&model, root) {
+        return Default::default();
+    }
+    if model.may_have_content_visibility {
+        prune_skipped_contents(&model, root);
+    }
     let mut scroll_clips = Vec::new();
     // v1 region-patch cut: the incremental region re-lay does NOT alpha-composite
     // transparent image overlaps (empty alpha ⇒ no grouping) — such overlaps in a

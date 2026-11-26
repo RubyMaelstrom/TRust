@@ -3275,6 +3275,35 @@ mod tests {
     }
 
     #[test]
+    fn logical_grid_anonymous_text_uses_container_item_alignment() {
+        use crate::core::{CssPoint, CssSize};
+        use crate::render::{CssRect, TextSelection, chromeless_scene};
+
+        let geometry = |alignment| {
+            let (dom, layout) = measured_grid(&format!(
+                "<style>
+                 body {{ margin: 0 }}
+                 #grid {{ display: grid; writing-mode: vertical-lr; width: 100px; height: 240px;
+                     grid-template-columns: 120px 120px; grid-template-rows: 100px;
+                     align-items: {alignment}; justify-items: {alignment}; font: 16px/16px monospace }}
+                 #explicit {{ width: 15px; height: 20px; align-self: start; justify-self: start }}
+                 </style><div id=grid>X<i id=explicit></i></div>"
+            ));
+            let scene =
+                chromeless_scene(&layout.paint, CssSize::new(800., 600.), CssPoint::default());
+            let [text]: [TextSelection; 1] = scene.find_text("X").try_into().unwrap();
+            let [text_rect]: [CssRect; 1] = scene.selection_rects(text).try_into().unwrap();
+            (text_rect, layout.boxes[&dom.get_by_id("explicit").unwrap()])
+        };
+
+        let (start, explicit_start) = geometry("start");
+        let (end, explicit_end) = geometry("end");
+        assert!(start.x < 20. && start.y < 20., "{start:?}");
+        assert!(end.x > 70. && end.y > 90., "{end:?}");
+        assert_eq!(explicit_start, explicit_end);
+    }
+
+    #[test]
     fn logical_grid_orthogonal_subgrid_maps_parent_columns_to_child_rows_and_names() {
         let (dom, layout) = measured_grid(
             "<style>body{margin:0}#grid{display:grid;width:300px;height:100px;grid-template-columns:[a] 100px [b] 200px [c];grid-template-rows:100px}#sub{display:grid;writing-mode:vertical-rl;grid-column:span 2;grid-template-rows:subgrid;grid-template-columns:100px}#first{grid-row:1}#named{grid-row:b/a}</style><div id=grid><div id=sub><i id=first></i><i id=named></i></div></div>",

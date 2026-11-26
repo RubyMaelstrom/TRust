@@ -132,7 +132,10 @@ impl SemanticTree {
             let Some(bounds) = boxes.get(&node).copied() else {
                 continue;
             };
-            if dom.is_hidden(node) || dom.visibility_hidden(node) {
+            if dom.inside_hidden_contents(node)
+                || dom.is_hidden(node)
+                || dom.visibility_hidden(node)
+            {
                 continue;
             }
             let role = node_role(dom, node, controls, forms);
@@ -337,8 +340,11 @@ fn label_text(dom: &Dom, node: NodeId) -> String {
 }
 
 fn semantic_id(dom: &Dom, boxes: &HashMap<NodeId, PxRect>, node: NodeId) -> Option<u64> {
-    (boxes.contains_key(&node) && !dom.is_hidden(node) && !dom.visibility_hidden(node))
-        .then_some(SemanticTree::DOM_BASE + node as u64)
+    (boxes.contains_key(&node)
+        && !dom.inside_hidden_contents(node)
+        && !dom.is_hidden(node)
+        && !dom.visibility_hidden(node))
+    .then_some(SemanticTree::DOM_BASE + node as u64)
 }
 
 fn node_role(dom: &Dom, node: NodeId, controls: &ControlMap, forms: &[Form]) -> Role {
@@ -396,17 +402,40 @@ fn node_role(dom: &Dom, node: NodeId, controls: &ControlMap, forms: &[Form]) -> 
 
 /// Accessibility output is text: DOM strings are engine text (see `crate::dom::display_text`).
 fn accessible_name(dom: &Dom, node: NodeId, field_label: Option<&str>) -> String {
+    let field_label = field_label.filter(|label| !label.is_empty());
+    let button_contents = dom.tag_name(node) == Some("button") && dom.may_have_content_visibility();
     let name = dom
         .attr(node, "aria-label")
         .or_else(|| dom.attr(node, "alt"))
         .or_else(|| dom.attr(node, "title"))
-        .or(field_label.filter(|label| !label.is_empty()))
+        .or(field_label.filter(|_| !button_contents))
         .map(str::to_string)
         .unwrap_or_else(|| {
-            dom.text_content(node)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
+            let mut omitted = false;
+            let text = if dom.may_have_content_visibility() {
+                let mut visible = String::new();
+                // AccName 1.2 #comp_hidden_not_referenced: ordinary
+                // name-from-content skips hidden descendants. Explicit
+                // label references retain their separately computed names.
+                for child in dom.descendants(node) {
+                    if let crate::dom::NodeData::Text(text) | crate::dom::NodeData::CData(text) =
+                        &dom.node(child).data
+                    {
+                        if dom.inside_hidden_contents(child) {
+                            omitted = true;
+                        } else {
+                            visible.push_str(text);
+                        }
+                    }
+                }
+                visible
+            } else {
+                dom.text_content(node)
+            };
+            if !omitted && let Some(label) = field_label {
+                return label.to_owned();
+            }
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
         });
     crate::dom::display_text(&name).into_owned()
 }

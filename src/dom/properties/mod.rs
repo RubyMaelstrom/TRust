@@ -619,29 +619,6 @@ pub(super) struct PropertyRule {
     pub registration: Registration,
 }
 
-/// `after` starts immediately after the @ delimiter. Tokenization recognizes
-/// escaped/case-insensitive at-keywords and keeps strings in the prelude data.
-pub(super) fn consume_rule(after: &str) -> Option<(Option<PropertyRule>, &str)> {
-    let mut p = Parser::new(after);
-    if !p.expect_ident().ok()?.eq_ignore_ascii_case("property") {
-        return None;
-    }
-    let start = p.position().byte_index();
-    loop {
-        p.skip_whitespace();
-        let position = p.position().byte_index();
-        match p.next() {
-            Ok(Token::CurlyBracketBlock) => {
-                let (body, tail) = take_block(&after[position..]);
-                return Some((PropertyRule::parse(&after[start..position], body), tail));
-            }
-            Ok(Token::Semicolon) => return Some((None, &after[p.position().byte_index()..])),
-            Err(_) => return Some((None, "")),
-            _ => {}
-        }
-    }
-}
-
 impl PropertyRule {
     pub fn parse(prelude: &str, body: &str) -> Option<Self> {
         let mut p = Parser::new(prelude);

@@ -1,4 +1,4 @@
-//! CSS Conditional 5 size queries. Conditions stay attached to rules: they
+//! CSS Conditional 5 size and custom-property style queries. Conditions stay attached to rules: they
 //! are evaluated against each subject's eligible ancestor, never the viewport.
 use super::*;
 
@@ -126,6 +126,7 @@ impl Dependencies {
 #[derive(Clone, Debug)]
 pub(super) struct Query {
     alternatives: Vec<(Option<String>, Condition)>,
+    base: Option<url::Url>,
 }
 
 #[derive(Clone, Debug)]
@@ -134,26 +135,158 @@ enum Condition {
     And(Vec<Self>),
     Or(Vec<Self>),
     Feature(String),
+    StyleProperty { name: String, value: Option<String> },
     Unknown,
 }
 
+/// CSS Conditional 5 #the-csscontainerrule-interface. Serialize recognized
+/// style functions without altering unknown extensions or custom-property data.
+pub(super) fn serialize_prelude(text: &str) -> Cow<'_, str> {
+    if !text
+        .bytes()
+        .any(|byte| byte.is_ascii_uppercase() || byte == b'\\')
+    {
+        return Cow::Borrowed(text);
+    }
+
+    fn collect(
+        parser: &mut cssparser::Parser<'_>,
+        replacements: &mut Vec<std::ops::Range<usize>>,
+        depth: usize,
+    ) {
+        use cssparser::Token;
+        loop {
+            let start = parser.position();
+            match parser.next_including_whitespace_and_comments() {
+                Ok(Token::Function(name)) if name.eq_ignore_ascii_case("style") => {
+                    let end = parser.position();
+                    let canonical = parser.slice(start..end) == "style(";
+                    if let Ok(condition) =
+                        parser.parse_nested_block(|body| Condition::style_body(body, 0))
+                        && !canonical
+                        && condition.axes().is_some()
+                    {
+                        replacements.push(start.byte_index()..end.byte_index());
+                    }
+                }
+                Ok(Token::ParenthesisBlock) if depth < 64 => {
+                    let _ = parser.parse_nested_block::<_, _, ()>(|body| {
+                        collect(body, replacements, depth + 1);
+                        Ok(())
+                    });
+                }
+                Ok(
+                    Token::Function(_)
+                    | Token::ParenthesisBlock
+                    | Token::SquareBracketBlock
+                    | Token::CurlyBracketBlock,
+                ) => {
+                    // Leave the contents of other functions and data blocks unmodified.
+                    let _ = parser.parse_nested_block::<_, _, ()>(|_| Ok(()));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    let mut replacements = Vec::new();
+    collect(&mut cssparser::Parser::new(text), &mut replacements, 0);
+    if replacements.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for range in replacements {
+        out.push_str(&text[start..range.start]);
+        out.push_str("style(");
+        start = range.end;
+    }
+    out.push_str(&text[start..]);
+    Cow::Owned(out)
+}
+
+fn valid_container_name(name: &str) -> bool {
+    !["and", "not", "or", "none", "default"]
+        .iter()
+        .any(|word| name.eq_ignore_ascii_case(word))
+        && wide_keyword(name).is_none()
+}
+
+/// CSS Conditional 5 #container-rule: validate the list's outer grammar
+/// before allowing any names defined in the block into the document. An
+/// unfamiliar function is a general-enclosed query and can evaluate unknown.
+pub(super) fn valid_prelude(text: &str) -> bool {
+    use cssparser::{Parser, Token};
+
+    fn term(p: &mut Parser<'_>) -> Result<(), cssparser::ParseError<()>> {
+        match p.next()? {
+            Token::ParenthesisBlock | Token::Function(_) => Ok(()),
+            _ => Err(cssparser::ParseError::custom(())),
+        }
+    }
+
+    let mut parser = Parser::new(text);
+    parser
+        .parse_comma_separated(|p| {
+            let named = p
+                .try_parse(|p| -> Result<_, cssparser::ParseError<()>> {
+                    let ident = p.expect_ident()?;
+                    if !valid_container_name(ident) {
+                        Err(cssparser::ParseError::custom(()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_ok();
+            if named && p.is_exhausted() {
+                return Ok(());
+            }
+            if p.try_parse(|p| p.expect_ident_matching("not")).is_ok() {
+                return term(p);
+            }
+            term(p)?;
+            if p.is_exhausted() {
+                return Ok(());
+            }
+            let op = p.expect_ident_cloned()?;
+            if !op.eq_ignore_ascii_case("and") && !op.eq_ignore_ascii_case("or") {
+                return Err(cssparser::ParseError::custom(()));
+            }
+            term(p)?;
+            while !p.is_exhausted() {
+                p.expect_ident_matching(&op)?;
+                term(p)?;
+            }
+            Ok(())
+        })
+        .is_ok()
+}
+
 impl Query {
-    pub(super) fn parse(text: &str) -> Self {
+    pub(super) fn parse(text: &str, base: Option<&url::Url>) -> Self {
         Self {
             alternatives: split_top_level(text, ',')
                 .into_iter()
                 .map(|text| {
                     let text = text.trim();
-                    let (name, condition) = if text.starts_with('(') || text.starts_with("not ") {
-                        (None, text)
-                    } else if let Some(i) = text.find(|c: char| c.is_whitespace() || c == '(') {
-                        (Some(text[..i].to_string()), text[i..].trim())
-                    } else {
-                        (Some(text.to_string()), "")
-                    };
-                    (name, Condition::parse(condition))
+                    // A style() function is the query, whereas an identifier
+                    // (even `style`) can name the preceding container.
+                    let mut parser = cssparser::Parser::new(text);
+                    let (name, condition) = parser
+                        .expect_ident_cloned()
+                        .ok()
+                        .filter(|name| valid_container_name(name))
+                        .map_or((None, text), |name| {
+                            (
+                                Some(name.to_string()),
+                                &text[parser.position().byte_index()..],
+                            )
+                        });
+                    (name, Condition::parse(condition, false, 0))
                 })
                 .collect(),
+            base: base.cloned(),
         }
     }
 
@@ -169,11 +302,21 @@ impl Query {
             };
             while let Some(node) = ancestor {
                 ancestor = dom.style_parent(node);
+                if dom.tag_name(node).is_none() {
+                    continue;
+                }
                 if name.as_ref().is_some_and(|name| {
                     !dom.computed_value_resolved(node, "container-name")
                         .is_some_and(|names| names.split_whitespace().any(|n| n == name))
                 }) {
                     continue;
+                }
+                // CSS Conditional 5 #container-queries: every ancestor
+                // element can be a style container, even without a box.
+                // Additional size features still select one container
+                // eligible for all their queried axes.
+                if axes == 0 {
+                    return condition.eval(dom, node, None, self.base.as_ref()) == Some(true);
                 }
                 let kind = dom.size_container_kind(node);
                 if kind == 0 || (axes & 2 != 0 && kind != 2) {
@@ -183,7 +326,7 @@ impl Query {
                 // No principal box (display:none/contents etc.) is not a size container.
                 let size = dom.container_sizes.borrow().get(&node).copied();
                 if let Some(size) = size {
-                    return condition.eval(dom, node, size) == Some(true);
+                    return condition.eval(dom, node, Some(size), self.base.as_ref()) == Some(true);
                 }
             }
             false
@@ -191,7 +334,8 @@ impl Query {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.alternatives.capacity() * std::mem::size_of::<(Option<String>, Condition)>()
+        self.base.as_ref().map_or(0, |base| base.as_str().len())
+            + self.alternatives.capacity() * std::mem::size_of::<(Option<String>, Condition)>()
             + self
                 .alternatives
                 .iter()
@@ -201,37 +345,115 @@ impl Query {
 }
 
 impl Condition {
-    fn parse(text: &str) -> Self {
-        let text = text.trim();
-        if let Some(rest) = text.strip_prefix("not ") {
-            return Self::Not(Box::new(Self::parse(rest)));
-        }
-        let and = split_supports_kw(text, "and");
-        let or = split_supports_kw(text, "or");
-        if and.len() > 1 && or.len() > 1 {
+    fn parse(text: &str, in_style: bool, depth: usize) -> Self {
+        if depth > 64 {
             return Self::Unknown;
         }
-        if and.len() > 1 {
-            return Self::And(and.iter().map(|s| Self::parse(s)).collect());
+        let text = text.trim();
+        if in_style && let Some(property) = Self::style_property(text) {
+            return property;
         }
-        if or.len() > 1 {
-            return Self::Or(or.iter().map(|s| Self::parse(s)).collect());
+        let parts = split_top_level_ws(text);
+        let parse_term = |term: &str| Self::parse_term(term, in_style, depth + 1);
+        match parts.as_slice() {
+            [term] => parse_term(term),
+            [keyword, term] if keyword.eq_ignore_ascii_case("not") => {
+                Self::Not(Box::new(parse_term(term)))
+            }
+            [first, operator, ..] if parts.len() >= 3 && !parts.len().is_multiple_of(2) => {
+                let and = operator.eq_ignore_ascii_case("and");
+                if (!and && !operator.eq_ignore_ascii_case("or"))
+                    || !parts[1..]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|pair| pair[0].eq_ignore_ascii_case(operator))
+                {
+                    return Self::Unknown;
+                }
+                let conditions = std::iter::once(*first)
+                    .chain(parts[2..].iter().step_by(2).copied())
+                    .map(parse_term)
+                    .collect();
+                if and {
+                    Self::And(conditions)
+                } else {
+                    Self::Or(conditions)
+                }
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    fn parse_term(text: &str, in_style: bool, depth: usize) -> Self {
+        if !cssom::valid_value(text) {
+            return Self::Unknown;
         }
         if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-            let inner = inner.trim();
-            if inner.starts_with('(') || inner.starts_with("not ") {
-                Self::parse(inner)
+            let condition = Self::parse(inner, in_style, depth);
+            return if !in_style && matches!(condition, Self::Unknown) {
+                Self::Feature(inner.trim().to_owned())
             } else {
-                Self::Feature(inner.to_string())
-            }
-        } else {
-            Self::Unknown
+                condition
+            };
         }
+        if !in_style {
+            let mut parser = cssparser::Parser::new(text);
+            if parser.expect_function_matching("style").is_ok()
+                && let Ok(condition) =
+                    parser.parse_nested_block(|body| Self::style_body(body, depth))
+                && parser.is_exhausted()
+            {
+                return condition;
+            }
+        }
+        Self::Unknown
+    }
+
+    fn style_body(
+        body: &mut cssparser::Parser<'_>,
+        depth: usize,
+    ) -> Result<Self, cssparser::ParseError<()>> {
+        let start = body.position();
+        body.expect_no_error_token()?;
+        Ok(Self::parse(body.slice_from(start), true, depth))
+    }
+
+    fn style_property(text: &str) -> Option<Self> {
+        let mut parser = cssparser::Parser::new(text);
+        let name = parser.expect_ident_cloned().ok()?;
+        if !name.starts_with("--") || name == "--" {
+            return None;
+        }
+        if parser.is_exhausted() {
+            return Some(Self::StyleProperty {
+                name: name.to_string(),
+                value: None,
+            });
+        }
+        // A plain style feature uses CSS Syntax 3 #consume-declaration,
+        // including removal of its priority marker from the comparison value.
+        let (name, value, _) = parse_decl(text)?;
+        if !cssom::valid_value(&value) {
+            return None;
+        }
+        let mut input = cssparser::Parser::new(&value);
+        while let Ok(token) = input.next() {
+            if matches!(token, cssparser::Token::Delim('<' | '>' | '=')) {
+                return None;
+            }
+        }
+        drop(input);
+        Some(Self::StyleProperty {
+            name,
+            value: Some(value),
+        })
     }
 
     fn axes(&self) -> Option<u8> {
         match self {
             Self::Unknown => None,
+            Self::StyleProperty { .. } => Some(0),
             Self::Not(c) => c.axes(),
             Self::And(cs) | Self::Or(cs) => cs.iter().try_fold(0, |mask, c| Some(mask | c.axes()?)),
             Self::Feature(s) => s
@@ -242,12 +464,21 @@ impl Condition {
         }
     }
 
-    fn eval(&self, dom: &Dom, node: NodeId, size: [f32; 2]) -> Option<bool> {
+    fn eval(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        size: Option<[f32; 2]>,
+        base: Option<&url::Url>,
+    ) -> Option<bool> {
         match self {
             Self::Unknown => None,
-            Self::Not(c) => c.eval(dom, node, size).map(|v| !v),
+            Self::StyleProperty { name, value } => {
+                Some(ComputeView(dom).matches_custom_style(node, name, value.as_deref(), base))
+            }
+            Self::Not(c) => c.eval(dom, node, size, base).map(|v| !v),
             Self::And(cs) => {
-                let values: Vec<_> = cs.iter().map(|c| c.eval(dom, node, size)).collect();
+                let values: Vec<_> = cs.iter().map(|c| c.eval(dom, node, size, base)).collect();
                 if values.contains(&Some(false)) {
                     Some(false)
                 } else if values.contains(&None) {
@@ -257,7 +488,7 @@ impl Condition {
                 }
             }
             Self::Or(cs) => {
-                let values: Vec<_> = cs.iter().map(|c| c.eval(dom, node, size)).collect();
+                let values: Vec<_> = cs.iter().map(|c| c.eval(dom, node, size, base)).collect();
                 if values.contains(&Some(true)) {
                     Some(true)
                 } else if values.contains(&None) {
@@ -266,7 +497,7 @@ impl Condition {
                     Some(false)
                 }
             }
-            Self::Feature(text) => feature_eval(dom, node, size, text),
+            Self::Feature(text) => feature_eval(dom, node, size?, text),
         }
     }
 
@@ -275,6 +506,9 @@ impl Condition {
             Self::Unknown => 0,
             Self::Not(c) => std::mem::size_of::<Self>() + c.retained_bytes(),
             Self::Feature(s) => s.capacity(),
+            Self::StyleProperty { name, value } => {
+                name.capacity() + value.as_ref().map_or(0, String::capacity)
+            }
             Self::And(cs) | Self::Or(cs) => {
                 cs.capacity() * std::mem::size_of::<Self>()
                     + cs.iter().map(Self::retained_bytes).sum::<usize>()
@@ -739,7 +973,7 @@ mod tests {
             "(width:300px)",
             "not (width > 300px)",
         ] {
-            let query = Query::parse(text);
+            let query = Query::parse(text, None);
             assert!(
                 query.matches(&dom, subject, false),
                 "{text} {query:?}; kinds {} {} fonts {} {} names {:?} {:?}, feature {:?} length {:?}",
@@ -753,5 +987,151 @@ mod tests {
                 crate::layout2::container_query_length(&dom, outer, "40em")
             );
         }
+    }
+
+    #[test]
+    fn custom_style_query_filters_the_layered_cascade_and_reacts_to_changes() {
+        let mut dom = Dom::parse_document(
+            r#"<style>
+            @layer base, conditional, override;
+            @layer base { .action { content-visibility:visible } }
+            @layer conditional {
+                @supports (content-visibility:hidden) {
+                    @container style(--action-state:0) {
+                        .\[\@container_style\(--action-state\:0\)\] { content-visibility:hidden }
+                    }
+                }
+                @container style(--action-state:0) { .action::before { content:"hidden" } }
+            }
+            @layer override { .manual { content-visibility:visible } }
+            </style>
+            <section id=container style="--action-state:0">
+                <button id=action class="action [@container_style(--action-state:0)]">Copy</button>
+                <button id=manual class="action manual [@container_style(--action-state:0)]">Keep</button>
+            </section>"#,
+        );
+        let container = dom.get_by_id("container").unwrap();
+        let action = dom.get_by_id("action").unwrap();
+        let manual = dom.get_by_id("manual").unwrap();
+        for (value, visibility) in [("0", "hidden"), ("1", "visible"), ("0", "hidden")] {
+            dom.set_attr(container, "style", &format!("--action-state:{value}"));
+            assert_eq!(
+                dom.computed_value_resolved(action, "content-visibility")
+                    .as_deref(),
+                Some(visibility)
+            );
+            assert_eq!(
+                dom.computed_value_resolved(manual, "content-visibility")
+                    .as_deref(),
+                Some("visible")
+            );
+            assert_eq!(
+                dom.pseudo_style(action, PseudoEl::Before, "content")
+                    .is_some(),
+                value == "0"
+            );
+        }
+    }
+
+    #[test]
+    fn style_features_select_the_nearest_eligible_container_without_a_principal_box() {
+        let dom = Dom::parse_document(
+            r#"<style>
+            #outer { container:Widget / inline-size; --state:0 }
+            #inner { display:contents; --state:1; --flag:on }
+            @container style(--state:0) { b { --wrong:yes } }
+            @container Widget style(--state:0) { b { --named:yes } }
+            @container (width > 10px) and style(--state:0) { b { --mixed:yes } }
+            @container style((--state:1) and (--flag:on)) { b { --both:yes } }
+            @container style((--missing) or (not (--state:0))) { b { --either:yes } }
+            @container not style(width:10px) { b { --unsupported:yes } }
+            </style><div id=outer><div id=inner><b id=subject></b></div></div>"#,
+        );
+        let outer = dom.get_by_id("outer").unwrap();
+        let subject = dom.get_by_id("subject").unwrap();
+        dom.update_container_sizes([(outer, [100., 0.])].into_iter().collect());
+        for name in ["--named", "--mixed", "--both", "--either"] {
+            assert_eq!(
+                dom.custom_prop(subject, name).as_deref(),
+                Some("yes"),
+                "{name}"
+            );
+        }
+        for name in ["--wrong", "--unsupported"] {
+            assert_eq!(dom.custom_prop(subject, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn custom_style_features_use_registration_and_preserve_unregistered_values() {
+        let dom = Dom::parse_document(
+            r#"<style>
+            @property --registered { syntax:'<length>'; inherits:false; initial-value:0px }
+            .container { --text:Hello world; --candidate:Hello world; --empty:; font-size:16px }
+            #active { --registered:16px }
+            @container style(--registered:1em) { b { --relative:yes } }
+            @container style(--registered) { b { --noninitial:yes } }
+            @container style(--text:var(--candidate)) { b { --substitution:yes } }
+            @container style(--text:Hello world ! important) { b { --priority:yes } }
+            @container style(--text:Hello  world) { b { --changed-spaces:yes } }
+            @container style(--text:hello world) { b { --changed-case:yes } }
+            @container not style(--text:revert) { b { --not-revert:yes } }
+            @container not style(--text:revert-layer) { b { --not-revert-layer:yes } }
+            @container style(--text:revert-layer) { b { --revert-layer:yes } }
+            @container style(--missing:initial) { b { --unset:yes } }
+            @container style(--empty:initial) { b { --incorrect-empty:yes } }
+            @container style(--empty:) { b { --correct-empty:yes } }
+            </style><div id=active class=container><b id=present></b></div>
+            <div class=container><b id=defaulted></b></div>"#,
+        );
+        let present = dom.get_by_id("present").unwrap();
+        let defaulted = dom.get_by_id("defaulted").unwrap();
+        for name in ["--relative", "--noninitial"] {
+            assert_eq!(dom.custom_prop(present, name).as_deref(), Some("yes"));
+            assert_eq!(dom.custom_prop(defaulted, name), None);
+        }
+        for subject in [present, defaulted] {
+            for name in [
+                "--substitution",
+                "--priority",
+                "--not-revert",
+                "--not-revert-layer",
+                "--unset",
+                "--correct-empty",
+            ] {
+                assert_eq!(
+                    dom.custom_prop(subject, name).as_deref(),
+                    Some("yes"),
+                    "{name}"
+                );
+            }
+            for name in [
+                "--changed-spaces",
+                "--changed-case",
+                "--incorrect-empty",
+                "--revert-layer",
+            ] {
+                assert_eq!(dom.custom_prop(subject, name), None, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn cssom_serializes_recognized_style_functions_without_touching_custom_values() {
+        let json = parse_cssom_json(
+            r#"
+            @container Named (STYLE(--Case: "STYLE(Hi)")) or (StYlE(--FLAG)) {}
+            @container future(STYLE(--foo: bar)) {}
+            @container STYLE(width: 1px) {}
+        "#,
+            false,
+        );
+        let rules: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            rules[0]["q"],
+            r#"Named (style(--Case: "STYLE(Hi)")) or (style(--FLAG))"#
+        );
+        assert_eq!(rules[1]["q"], "future(STYLE(--foo: bar))");
+        assert_eq!(rules[2]["q"], "STYLE(width: 1px)");
     }
 }

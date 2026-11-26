@@ -367,6 +367,7 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
         "grid-row" | "grid-column" => all(value, |p| slash_list(p, 2, grid_line)),
         "grid-area" => all(value, |p| slash_list(p, 4, grid_line)),
         "grid-template-areas" => lower == "none" || crate::layout2::valid_grid_areas(value),
+        "content-visibility" => matches!(lower.as_str(), "visible" | "hidden" | "auto"),
         "contain" => {
             one_of(&["none", "strict", "content"])
                 || all(value, |p| {
@@ -380,6 +381,10 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
                         ],
                     )
                 })
+        }
+        // CSS Sizing 4 #intrinsic-size-override.
+        "contain-intrinsic-width" | "contain-intrinsic-height" => {
+            all(value, |p| intrinsic_dimension(p).is_some())
         }
         "align-content" => all(value, |p| content_alignment(p, false)),
         "justify-content" => all(value, |p| content_alignment(p, true)),
@@ -604,6 +609,46 @@ fn component(p: &mut Parser, kind: Kind, min: Option<f32>) -> bool {
         values::parse(p, &kind, &Context::validation(), 0).is_ok()
             && min.is_none_or(|min| literal.is_none_or(|value| value >= min))
     })
+}
+
+fn intrinsic_dimension<'i>(p: &mut Parser<'i>) -> Option<(bool, &'i str)> {
+    let auto = keyword(p, &["auto"]);
+    p.skip_whitespace();
+    let start = p.position();
+    let size = if keyword(p, &["none"]) {
+        "none"
+    } else if component(p, Kind::Length, Some(0.0)) {
+        p.slice_from(start)
+    } else {
+        return None;
+    };
+    Some((auto, size))
+}
+
+pub(in crate::dom) fn intrinsic_size_longhand(value: &str) -> Option<(bool, &str)> {
+    let mut parser = Parser::new(value);
+    let dimension = intrinsic_dimension(&mut parser)?;
+    parser.expect_exhausted().ok()?;
+    Some(dimension)
+}
+
+pub(in crate::dom) fn intrinsic_size_axes(value: &str) -> Option<[String; 2]> {
+    let mut parser = Parser::new(value);
+    let axis = |(auto, size): (bool, &str)| {
+        if auto {
+            format!("auto {size}")
+        } else {
+            size.to_owned()
+        }
+    };
+    let width = axis(intrinsic_dimension(&mut parser)?);
+    let height = if parser.is_exhausted() {
+        width.clone()
+    } else {
+        axis(intrinsic_dimension(&mut parser)?)
+    };
+    parser.expect_exhausted().ok()?;
+    Some([width, height])
 }
 
 /// The text of the next component value (a token, or a function or block

@@ -31,8 +31,9 @@
 //!    ancestor (inheritance, `inert`, `href`, text decoration) dirties every
 //!    chunk below it. A chunk is clean when none of its nodes
 //!    ([`chunk_nodes`]) is in that set.
-//!    Container-size changes journal their recorded query/unit readers; an
-//!    unknown dependency graph or generated-content fallback is global.
+//!    Container-size changes journal their recorded query/unit readers.
+//!    Counter and quote updates journal the owners of changed generated
+//!    boxes. Unknown dependency graphs fall back to a global stamp.
 //! 5. Document-wide inputs ([`GlobalKey`]) and the global stamp. When either
 //!    changed, the whole cache is dropped.
 //!
@@ -159,6 +160,8 @@ pub(super) enum Read {
     ImageSize(String, Option<(u32, u32)>),
     /// `f32` bits of an SVG's ratio-only intrinsic ratio.
     SvgRatio(String, Option<u32>),
+    /// Whether a piece's own contents or one of its flat ancestors was skipped.
+    ContentVisibility(NodeId, bool, bool),
 }
 
 /// The side outputs of the chunk being built, beyond its commands and lines.
@@ -213,6 +216,9 @@ impl Recording {
             (Read::ClipExtent(_), Read::ClipExtent(_)) => true,
             (Read::ImageSize(a, _), Read::ImageSize(b, _)) => a == b,
             (Read::SvgRatio(a, _), Read::SvgRatio(b, _)) => a == b,
+            (Read::ContentVisibility(a, x, _), Read::ContentVisibility(b, y, _)) => {
+                a == b && x == y
+            }
             _ => false,
         };
         if !self.reads.iter().any(same) {
@@ -274,6 +280,7 @@ struct GlobalKey {
     selection_rules: bool,
     backdrop_filters: bool,
     inline_media: bool,
+    content_visibility: bool,
     /// Marquees decide scopes by flat-tree ancestry.
     marquees: Vec<(NodeId, MarqueeScope)>,
     epochs: [u64; 5],
@@ -298,6 +305,7 @@ impl GlobalKey {
             selection_rules: builder.selection_rules,
             backdrop_filters: builder.backdrop_filters,
             inline_media: builder.dom.inline_media(),
+            content_visibility: builder.dom.may_have_content_visibility(),
             marquees,
             epochs: builder.dom.paint_epochs(),
         }
@@ -744,6 +752,9 @@ fn difference(cached: &str, full: &str) -> String {
 
 /// Paint one fragment through the cache.
 pub(super) fn paint_leaf(fragment: &Frag, builder: &mut Builder<'_>) {
+    if fragment_paint_skipped(builder.dom, fragment) {
+        return;
+    }
     let Some(mut session) = builder.retained.take() else {
         return paint_fragment(fragment, builder);
     };
@@ -1065,6 +1076,9 @@ fn reads_valid(reads: &[Read], builder: &Builder<'_>) -> bool {
         Read::ClipExtent(extent) => builder.clip_extent == *extent,
         Read::ImageSize(source, size) => builder.images.get(source).copied() == *size,
         Read::SvgRatio(source, ratio) => svg_ratio(source).map(f32::to_bits) == *ratio,
+        Read::ContentVisibility(node, include_own, skipped) => {
+            content_paint_skipped(builder.dom, *node, *include_own) == *skipped
+        }
     })
 }
 
@@ -1260,6 +1274,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         overflow,
         outside_marker,
         pseudo,
+        skips_contents,
         positioned,
         sc,
         z,
@@ -1281,6 +1296,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         && *overflow == b.overflow
         && *outside_marker == b.outside_marker
         && *pseudo == b.pseudo
+        && *skips_contents == b.skips_contents
         && *positioned == b.positioned
         && *sc == b.sc
         && *z == b.z
@@ -1953,6 +1969,7 @@ mod tests {
         vary!(paint.overflow = [Overflow::Hidden, Overflow::Visible]);
         vary!(paint.outside_marker = true);
         vary!(paint.pseudo = Some((1, crate::dom::PseudoEl::Before)));
+        vary!(paint.skips_contents = true);
         vary!(paint.positioned = true);
         vary!(paint.sc = true);
         vary!(paint.z = Some(1));

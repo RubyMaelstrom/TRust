@@ -795,6 +795,16 @@ impl State {
         self.values.is_empty()
     }
 
+    pub(super) fn supplies_content_visibility(&self) -> bool {
+        if self.values.is_empty() {
+            return false;
+        }
+        let index = prop_index("content-visibility").expect("tracked property") as u16;
+        self.values
+            .values()
+            .any(|values| values.iter().any(|(id, _)| *id == index))
+    }
+
     /// The animation-origin value of `name` on `id`, if any.
     pub(super) fn value(&self, id: NodeId, name: &str) -> Option<String> {
         self.target_value((id, None), name)

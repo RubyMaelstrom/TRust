@@ -354,6 +354,26 @@ pub(in crate::dom) fn computed(
         property: Some(property),
         independent: false,
     };
+    if is_contain_intrinsic_longhand(property) {
+        if wide_keyword(value).is_some() {
+            return Ok(None);
+        }
+        let (auto, size) = super::grammar::intrinsic_size_longhand(value).ok_or(())?;
+        let size = if size == "none" {
+            size.to_owned()
+        } else {
+            let mut parser = Parser::new(size);
+            let length = NON_NEGATIVE_LENGTH
+                .resolve(&mut parser, &ctx)
+                .map_err(|_| ())?
+                .ok_or(())?;
+            parser.expect_exhausted().map_err(|_| ())?;
+            NON_NEGATIVE_LENGTH
+                .text(length, Format::Computed)
+                .ok_or(())?
+        };
+        return Ok(Some(if auto { format!("auto {size}") } else { size }));
+    }
     rewrite(property, value, &ctx, false, Format::Computed)
 }
 

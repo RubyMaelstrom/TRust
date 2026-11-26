@@ -5805,9 +5805,15 @@ impl App {
 
     fn end_live_page(&mut self, unload: bool) {
         self.range_adjustment = None;
+        let events = self.page_rx.take();
         if let Some(page) = self.live_page.take() {
             match tokio::runtime::Handle::try_current() {
-                Ok(runtime) if unload => page.unload(&runtime),
+                Ok(runtime) if unload => {
+                    let drain = events.map(|mut events| {
+                        runtime.spawn(async move { while events.recv().await.is_some() {} })
+                    });
+                    page.end_with(crate::js::PageCmd::Unload, &runtime, drain);
+                }
                 _ => page.retire(),
             }
         }
@@ -5818,7 +5824,6 @@ impl App {
         self.page_beforeunload = false;
         self.pending_leave = None;
         http::prune_idle_connections();
-        self.page_rx = None;
         self.last_scroll_sent = None;
         self.image_sizes_sent = None;
         self.viewport_sent = None;
@@ -16479,6 +16484,63 @@ mod tests {
             crate::http::execute_js(response, app.last_inner, (8, 16), Default::default()).await;
         app.on_http_response(response, 60);
         app
+    }
+
+    #[tokio::test]
+    async fn terminal_page_end_unloads_the_parked_document() {
+        const DOCUMENT: &str = r#"<!doctype html><script defer src="/later.js"></script>
+            <button onclick="
+              const request = new XMLHttpRequest();
+              request.open('GET', '/hold-actor', false);
+              request.send();
+            ">Hold the current actor</button>
+            <script>
+              addEventListener('unload', () => navigator.sendBeacon('/unloaded', 'done'));
+            </script>"#;
+        let (release_later, later) = tokio::sync::watch::channel(false);
+        let (release_actor, actor) = tokio::sync::watch::channel(false);
+        let server = crate::http::referer_server::Server::start_async(move |path| {
+            let mut later = later.clone();
+            let mut actor = actor.clone();
+            async move {
+                let (kind, body) = match path.as_str() {
+                    "/page" => ("text/html", DOCUMENT),
+                    "/later.js" => {
+                        later.wait_for(|released| *released).await.unwrap();
+                        ("text/javascript", "fetch('/late-script-ran');")
+                    }
+                    "/hold-actor" => {
+                        actor.wait_for(|released| *released).await.unwrap();
+                        ("text/plain", "ok")
+                    }
+                    _ => ("text/plain", "ok"),
+                };
+                (kind.into(), String::new(), body.as_bytes().to_vec())
+            }
+        })
+        .await;
+        let request = crate::http::Request::get(format!("{}/page", server.base).parse().unwrap());
+        let response = crate::http::fetch(&request).await.unwrap();
+        let mut app = super::App::new(None, 23);
+        app.last_inner = (60, 10);
+        let response =
+            crate::http::execute_js(response, app.last_inner, (8, 16), Default::default()).await;
+        assert!(response.js.as_ref().unwrap().before_dom_content_loaded);
+        let node = response.rendered.as_ref().unwrap().focus_order[0];
+        app.on_http_response(response, 60);
+        let commands = app.live_page.as_ref().unwrap().cmds.clone();
+        app.dispatch_click(node, false);
+        server.wait_for(&["/hold-actor"]).await;
+
+        app.drop_live_page();
+        assert!(app.page_rx.is_none());
+        release_actor.send(true).unwrap();
+        server.wait_for(&["/unloaded"]).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), commands.closed())
+            .await
+            .expect("unload ends the old actor before the deferred script is released");
+        release_later.send(true).unwrap();
+        assert!(server.referer("/late-script-ran").is_none());
     }
 
     #[tokio::test]

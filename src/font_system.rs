@@ -1667,11 +1667,6 @@ fn resolve_generic_names(
     inherit_generic(&mut result, GenericFamily::UiSerif, GenericFamily::Serif);
     inherit_generic(
         &mut result,
-        GenericFamily::UiSansSerif,
-        GenericFamily::SystemUi,
-    );
-    inherit_generic(
-        &mut result,
         GenericFamily::UiMonospace,
         GenericFamily::Monospace,
     );
@@ -1745,6 +1740,16 @@ fn append_builtin_generic_candidates(
     monospace_fallback: Option<&str>,
     output: &mut Vec<String>,
 ) {
+    // CSS Fonts 4 #ui-sans-serif-def: use a sans-serif UI face where the
+    // platform provides one. Unlike system-ui, this generic can be empty.
+    const SANS_SERIF_UI_FACES: &[&str] = &["Adwaita Sans", "Cantarell", "Noto Sans UI", "Segoe UI"];
+    let mut append = |candidates: &[&str]| {
+        output.extend(
+            candidates
+                .iter()
+                .filter_map(|name| installed.get(&fold(name)).cloned()),
+        );
+    };
     let candidates: &[&str] = match generic {
         GenericFamily::Serif | GenericFamily::UiSerif => &[
             "Noto Serif",
@@ -1752,23 +1757,18 @@ fn append_builtin_generic_candidates(
             "Liberation Serif",
             "Times New Roman",
         ],
-        GenericFamily::SansSerif | GenericFamily::UiSansSerif => {
-            &["Noto Sans", "DejaVu Sans", "Liberation Sans", "Arial"]
-        }
+        GenericFamily::SansSerif => &["Noto Sans", "DejaVu Sans", "Liberation Sans", "Arial"],
+        GenericFamily::UiSansSerif => SANS_SERIF_UI_FACES,
         GenericFamily::Monospace | GenericFamily::UiMonospace => &[
             "Noto Sans Mono",
             "DejaVu Sans Mono",
             "Liberation Mono",
             "Courier New",
         ],
-        GenericFamily::SystemUi | GenericFamily::UiRounded => &[
-            "Adwaita Sans",
-            "Cantarell",
-            "Noto Sans UI",
-            "Segoe UI",
-            "Noto Sans",
-            "DejaVu Sans",
-        ],
+        GenericFamily::SystemUi | GenericFamily::UiRounded => {
+            append(SANS_SERIF_UI_FACES);
+            &["Noto Sans", "DejaVu Sans"]
+        }
         GenericFamily::Emoji => &[
             "Noto Color Emoji",
             "Apple Color Emoji",
@@ -1785,15 +1785,12 @@ fn append_builtin_generic_candidates(
         GenericFamily::Fantasy => &["Impact", "Papyrus"],
         GenericFamily::FangSong => &["FangSong", "STFangsong"],
     };
-    output.extend(
-        candidates
-            .iter()
-            .filter_map(|name| installed.get(&fold(name)).cloned()),
-    );
+    append(candidates);
 
     if output.is_empty() {
         let fallback = match generic {
             GenericFamily::Monospace | GenericFamily::UiMonospace => monospace_fallback,
+            GenericFamily::UiSansSerif => None,
             _ => proportional_fallback,
         };
         if let Some(name) = fallback {
@@ -2900,6 +2897,33 @@ mod tests {
             cache.values["Arial, serif"].as_deref(),
             Some("\"Liberation Sans\", serif")
         );
+    }
+
+    #[test]
+    fn ui_sans_serif_selects_a_platform_ui_family_when_available() {
+        // CSS Fonts 4 #ui-sans-serif-def: the UI generic can have its own
+        // platform mapping, and its absence should leave later families usable.
+        let mut installed = ["DejaVu Sans", "Cantarell", "Custom UI"]
+            .into_iter()
+            .map(|name| (fold(name), name.to_owned()))
+            .collect::<HashMap<_, _>>();
+        let defaults = resolve_generic_names(&HashMap::new(), &installed, None, None);
+        assert_eq!(defaults[&GenericFamily::UiSansSerif], ["Cantarell"]);
+        assert_eq!(defaults[&GenericFamily::SansSerif], ["DejaVu Sans"]);
+        assert_eq!(defaults[&GenericFamily::SystemUi][0], "Cantarell");
+
+        let aliases = HashMap::from([("ui-sans-serif".to_owned(), vec!["Custom UI".to_owned()])]);
+        let configured = resolve_generic_names(&aliases, &installed, None, None);
+        assert_eq!(
+            configured[&GenericFamily::UiSansSerif],
+            ["Custom UI", "Cantarell"]
+        );
+
+        installed.remove(&fold("Cantarell"));
+        let without_ui =
+            resolve_generic_names(&HashMap::new(), &installed, Some("DejaVu Sans"), None);
+        assert!(without_ui[&GenericFamily::UiSansSerif].is_empty());
+        assert_eq!(without_ui[&GenericFamily::SansSerif], ["DejaVu Sans"]);
     }
 
     #[test]

@@ -750,8 +750,15 @@ pub(super) fn preload<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Result<Value
         match (&mut source.0).await {
             Ok(Ok((response, Some(body)))) => {
                 let trace = FetchStreamTrace::new(&response.url, response.status);
-                stream_fetch_body(id, trust_js_fetch_result(response), None, body, events, trace)
-                    .await;
+                stream_fetch_body(
+                    id,
+                    trust_js_fetch_result(response),
+                    None,
+                    body,
+                    events,
+                    trace,
+                )
+                .await;
             }
             result => {
                 let result = result

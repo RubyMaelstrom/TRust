@@ -207,6 +207,9 @@ pub struct PageEnv {
     pub viewport: (u16, u16),
     pub cell_px: (u16, u16),
     pub device_pixel_ratio: f32,
+    /// Native presentation may change while fetch, stylesheets and realm
+    /// setup are in flight. Sample it again before the document runs scripts.
+    pub(crate) initial_window: Option<tokio::sync::watch::Receiver<crate::core::WindowEnvironment>>,
     /// Retain metadata for CSS-pixel-to-terminal-cell adaptation. Native
     /// windows consume the graphical product directly and can omit this work.
     pub(crate) terminal_presentation: bool,
@@ -228,7 +231,7 @@ pub struct PageEnv {
     /// A frame document of this page has scripts. Nested documents run
     /// their own scripts (HTML #the-iframe-element), which only the live
     /// actor can do, so the page stays live even without scripts of its own.
-    pub(crate) scripted_frames: bool,
+    pub(crate) frames_need_live_dom: bool,
     /// The document's last modification time in ms since the epoch, from
     /// its `Last-Modified` header or file metadata (HTML
     /// #dom-document-lastmodified); None when unknown.
@@ -299,6 +302,19 @@ impl TraversableState {
 }
 
 impl PageEnv {
+    pub(crate) fn page_geometry(&self) -> (crate::layout2::Viewport, f32) {
+        if let Some(window) = &self.initial_window {
+            return window.borrow().page_geometry();
+        }
+        (
+            crate::layout2::Viewport::new(
+                f32::from(self.viewport.0) * f32::from(self.cell_px.0.max(1)),
+                f32::from(self.viewport.1) * f32::from(self.cell_px.1.max(1)),
+            ),
+            self.device_pixel_ratio,
+        )
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn bare(url: &str) -> Self {
         Self {
@@ -309,6 +325,7 @@ impl PageEnv {
             viewport: (80, 24),
             cell_px: (8, 16),
             device_pixel_ratio: 1.0,
+            initial_window: None,
             terminal_presentation: true,
             screen_position: (0, 0),
             externals: Vec::new(),
@@ -320,7 +337,7 @@ impl PageEnv {
             service_client: None,
             prefetched_frames: Default::default(),
             resume_static: false,
-            scripted_frames: false,
+            frames_need_live_dom: false,
             last_modified: None,
             document_encoding: encoding_rs::UTF_8,
             content_type: String::from("text/html"),
@@ -1444,22 +1461,36 @@ impl PageHandle {
     /// start outlive it. A page still running after [`PAGE_END_GRACE`] is
     /// retired regardless.
     pub fn unload(self, runtime: &tokio::runtime::Handle) {
-        self.end_with(PageCmd::Unload, runtime);
+        self.end_with(PageCmd::Unload, runtime, None);
     }
 
     /// End the page to free memory (Page Lifecycle #discarding): its
     /// Documents are frozen (their freeze handlers run) and not unloaded.
     pub fn discard(self, runtime: &tokio::runtime::Handle) {
-        self.end_with(PageCmd::Discard, runtime);
+        self.end_with(PageCmd::Discard, runtime, None);
     }
 
-    fn end_with(self, command: PageCmd, runtime: &tokio::runtime::Handle) {
+    pub(crate) fn end_with(
+        self,
+        command: PageCmd,
+        runtime: &tokio::runtime::Handle,
+        event_forwarder: Option<tokio::task::JoinHandle<()>>,
+    ) {
         if self.cmds.try_send(command).is_err() {
             // The actor cannot take it: retire now (dropping `self`).
+            if let Some(forwarder) = event_forwarder {
+                forwarder.abort();
+            }
             return;
         }
         runtime.spawn(async move {
+            // The parser treats a closed event receiver as abandoned browsing.
+            // Its frontend therefore remains attached for the unload/freeze
+            // task, even after the controller has replaced its presentation.
             let _ = tokio::time::timeout(PAGE_END_GRACE, self.cmds.closed()).await;
+            if let Some(forwarder) = event_forwarder {
+                forwarder.abort();
+            }
             drop(self);
         });
     }
@@ -1798,6 +1829,9 @@ pub(crate) fn needs_live_dom(dom: &Dom) -> bool {
         // CSS Animations 1 #animations: the page actor samples the animation
         // origin on the document timeline.
         || dom.css_animations_declared()
+        // CSS Containment 2 #update-content-relevancy-for-a-document: auto
+        // depends on rendering opportunities even without author scripts.
+        || dom.may_have_auto_content_visibility()
         || clickable_set_for_dom(dom, &std::collections::HashSet::new()).1
         || element_referrer_policies(dom)
 }
@@ -2246,6 +2280,35 @@ impl ExternalResource {
     }
 }
 
+/// HTML #link-type-modulepreload and Fetch's script-like destinations. An
+/// unknown `as` keyword is in no state, so the algorithm uses `script`.
+pub(crate) fn modulepreload_destination(value: &str) -> Option<&'static str> {
+    const MODULE_DESTINATIONS: &[&str] = &[
+        "audioworklet",
+        "json",
+        "paintworklet",
+        "script",
+        "serviceworker",
+        "sharedworker",
+        "style",
+        "text",
+        "worker",
+    ];
+    if let Some(&destination) = MODULE_DESTINATIONS
+        .iter()
+        .find(|key| value.eq_ignore_ascii_case(key))
+    {
+        Some(destination)
+    } else if ["fetch", "font", "image", "track"]
+        .iter()
+        .any(|key| value.eq_ignore_ascii_case(key))
+    {
+        None
+    } else {
+        Some("script")
+    }
+}
+
 /// HTML #create-a-potential-cors-request and #fetch-a-single-module-script:
 /// absent/anonymous module crossorigin uses same-origin credentials, whereas
 /// an ordinary no-CORS element includes credentials. Invalid values select
@@ -2371,7 +2434,11 @@ pub(crate) fn external_resources_at(
             sheets.push(request(ExternalResourceKind::Sheet, source));
         }
         let module = if tag == Some("link") && rel_has("modulepreload") {
-            dom.attr(node, "href")
+            // Only matching script-destination requests can feed the authoritative
+            // modulepreload fetch. A differently configured link will fetch when processed.
+            (modulepreload_destination(dom.attr(node, "as").unwrap_or_default()) == Some("script"))
+                .then(|| dom.attr(node, "href"))
+                .flatten()
         } else if tag == Some("script")
             && dom
                 .attr(node, "type")

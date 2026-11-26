@@ -98,20 +98,13 @@ pub(crate) fn size(
         // CSS Content 3 #replaced: an unavailable replacement has zero
         // natural dimensions, never the HTML source's fallback/alt contents.
         .or_else(|| replacement.then_some((0.0, 0.0)));
-    // CSS Containment 2 #containment-size: a size-contained replaced element
-    // has a natural width and height of 0 and no natural aspect ratio.
-    let size_contained = super::style::Containment::of(
-        dom.computed_value_resolved(node, "contain").as_deref(),
-        dom.effective_display(node).as_deref(),
-        true,
-    )
-    .size
-        == 2;
-    let natural = if size_contained {
-        Some((0.0, 0.0))
-    } else {
-        natural
-    };
+    let style = super::style::BoxStyle::of(dom, node, vp);
+    // CSS Containment 2 #containment-size and CSS Sizing 4
+    // #intrinsic-size-override: replace the natural dimensions in the
+    // contained axes for box sizing. Object-fit still uses the real image.
+    let contained_w = style.contained_intrinsic_width();
+    let contained_h = style.contained_intrinsic_height();
+    let size_contained = contained_w.is_some() || contained_h.is_some();
     let u = Units::of(dom, node);
     // The HTML width/height attributes are presentational hints for the
     // specified size (and, as a pair, the modern pre-decode ratio source).
@@ -144,7 +137,6 @@ pub(crate) fn size(
     // to the border box; the content box is that less the padding and
     // border, floored at zero. Every caller treats the result as the
     // content box, which receives the edges outside it.
-    let style = super::style::BoxStyle::of(dom, node, vp);
     let (edges_w, edges_h) =
         if dom.computed_value_resolved(node, "box-sizing").as_deref() == Some("border-box") {
             // CSS Box 4 #padding-physical: percentages refer to the containing
@@ -182,13 +174,16 @@ pub(crate) fn size(
     };
     let css_w = css("width", cb_w);
     let css_h = css("height", cb_h);
-    let spec_w = if inline_svg || dom.author_declares(node, "width") {
+    // HTML #attr-canvas-width sets the bitmap's natural size; it is not
+    // a presentational dimension hint for the CSS box.
+    let use_css_dimensions = inline_svg || dom.tag_name(node) == Some("canvas");
+    let spec_w = if use_css_dimensions || dom.author_declares(node, "width") {
         css_w
     } else {
         attr("width", cb_w)
     }
     .map(content_w);
-    let spec_h = if inline_svg || dom.author_declares(node, "height") {
+    let spec_h = if use_css_dimensions || dom.author_declares(node, "height") {
         css_h
     } else {
         attr("height", cb_h)
@@ -239,22 +234,22 @@ pub(crate) fn size(
     // SVG 2 #SizingSVGInCSS obtains intrinsic dimensions from the SVG
     // element's width and height properties. Decoding its vector contents
     // can choose a rasterization size, but cannot change the SVG viewport.
-    let sizing_natural = if inline_svg && !size_contained {
+    let sizing_natural = if size_contained {
+        let (w, h) = natural
+            .filter(|_| !inline_svg)
+            .unwrap_or(DEFAULT_OBJECT_SIZE);
+        Some((contained_w.unwrap_or(w), contained_h.unwrap_or(h)))
+    } else if inline_svg {
         None
     } else {
         natural
     };
-    let ratio = if inline_svg {
+    let ratio = if size_contained {
+        preferred_svg_ratio(dom, node, None)
+    } else if inline_svg {
         preferred_svg_ratio(dom, node, inline_ratio)
     } else {
-        svg_ratio.or_else(|| {
-            ratio_of(
-                dom,
-                node,
-                dimension_source,
-                sizing_natural.filter(|_| !size_contained),
-            )
-        })
+        svg_ratio.or_else(|| ratio_of(dom, node, dimension_source, sizing_natural))
     }
     .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
     let ratio_only = if spec_w.is_none()

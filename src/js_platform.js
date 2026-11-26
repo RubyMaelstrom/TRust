@@ -353,6 +353,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.detachChildWindow = function (childWindow) {
         const childTrust = childWindow && trustOf(childWindow);
         if (childTrust) {
+            childTrust.discardLinkedStylesheetWaits();
             childWindowTrusts.delete(childTrust);
             childActivationWindows.delete(childWindow);
             childRenderingFrames.delete(childTrust);
@@ -396,12 +397,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 () => active() && childWindowTrusts.has(child) && __dom_is_connected(frame));
         }
     };
-    function updateDocumentObservers(method) {
+    function updateDocumentObservers(method, argument) {
         const records = [];
         trust.collectRenderingDocuments(records, () => true);
         let count = 0;
         for (const [documentTrust, active] of records)
-            if (active()) count += documentTrust[method](true);
+            if (active()) count += documentTrust[method](true, argument);
         return count;
     }
     trust.takeErrors = function () {
@@ -1748,20 +1749,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // mini-css-extract chunk loader, which keeps `__webpack_require__.e(chunk)`
     // pending until the CSS link loads, stalling every `React.lazy` route whose
     // `Promise.all` of chunks includes a CSS chunk (Twitch's whole page body).
-    function maybeLoadStylesheet(node) {
-        if (!node || node.localName !== "link" || internalsFor(node).cssStarted) return;
+    function maybeLoadStylesheet(node, useParsedSheet = false) {
+        if (!node || node.localName !== "link") return;
         // Loaders set `link.rel`/`link.href` as PROPERTIES (webpack's mini-css
         // loader: `c.rel="stylesheet"; c.href=url`), so read the property first
         // (the `rel` IDL attribute doesn't always reflect to getAttribute).
         const rel = (node.rel || node.getAttribute("rel") || "").toLowerCase();
         const rels = rel.split(/\s+/);
+        if (rels.includes("modulepreload") && node.isConnected)
+            __dom_modulepreload_link(nodeIds.get(node));
+        if (internalsFor(node).cssStarted) return;
         let n = node, connected = false;
         while (n) { if (n.nodeType === 9) { connected = true; break; } n = n.parentNode; }
         if (!connected) return;
         if (rels.indexOf("stylesheet") >= 0) {
             if (!(node.href || node.getAttribute("href"))) return;
             internalsFor(node).cssStarted = true;
-            __dom_load_injected_stylesheet(nodeIds.get(node));
+            __dom_load_injected_stylesheet(nodeIds.get(node), useParsedSheet);
             return;
         }
         // HTML #link-type-preload fetches the resource into the document's
@@ -1774,26 +1778,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_preload_link(nodeIds.get(node));
             return;
         }
-        // HTML #link-type-modulepreload fetches the module script: for a blob:
-        // URL, Fetch #scheme-fetch obtains the entry its URL parse resolved for
-        // this environment (File API's same-partition check) and the Blob's
-        // type must be a JavaScript MIME type; the result fires load or error.
-        if (rels.indexOf("modulepreload") >= 0 && blobURLAPI) {
-            const href = node.getAttribute("href");
-            const parsed = href === null ? null : encodingParseForNode(href, node);
-            if (parsed && parsed[1] === "blob:") {
-                internalsFor(node).cssStarted = true;
-                const ok = blobURLAPI.moduleScript(parsed[0]);
-                __queue_dom_task(() => {
-                    try { node.dispatchEvent(new Event(ok ? "load" : "error")); } catch (e) {}
-                });
-                return;
-            }
-        }
-        // Other resource hints (`prefetch`/`modulepreload`/`preconnect`/
+        // Other resource hints (`prefetch`/`preconnect`/
         // `dns-prefetch`): we don't speculatively fetch (hints are optional), but
         // a loader that `await`s the hint's `load` otherwise hangs forever.
-        if (rels.some((r) => r === "prefetch" || r === "modulepreload"
+        if (rels.some((r) => r === "prefetch"
                 || r === "preconnect" || r === "dns-prefetch")) {
             internalsFor(node).cssStarted = true;
             // Async, like a real hint resolving — settles inside the same job drain.
@@ -1814,6 +1802,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const changed = (type) => rels.indexOf(type) >= 0 &&
             (before.indexOf(type) < 0 || name === "href" || (type === "preload" &&
                 ["as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(name)));
+        if (changed("modulepreload")) __dom_modulepreload_link(nodeIds.get(node));
         if (changed("stylesheet") && node.getAttribute("href")) {
             internalsFor(node).cssStarted = true;
             __dom_load_injected_stylesheet(nodeIds.get(node));
@@ -2379,7 +2368,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!el || !el.isConnected || isActuallyDisabled(el)) return false;
         // HTML #inert-subtrees: inert nodes, including everything outside a
         // modal dialog blocking the Document, cannot be focused.
-        if (__dom_inert(nodeIds.get(el))) return false;
+        if (__dom_inert(nodeIds.get(el)) || __dom_in_skipped_contents(nodeIds.get(el), false)) return false;
         // HTML #table-fa / #the-popover-attribute: hidden popover contents
         // are not rendered and cannot take focus. Walk through shadow roots
         // and slot assignment, which also carry inherited inertness.
@@ -2438,6 +2427,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             focusEvent(old, "focusout", el, true);
         }
         setFocusedArea(el);
+        queueContentVisibilityChanges(__dom_content_visibility_focus(nodeIds.get(el)));
         if (isTextControl(el)) textEditBaselines.set(el, textControlValue(el));
         beginRangeFocus(el);
         focusEvent(el, "focus", old, false);
@@ -2780,6 +2770,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function retireWindowState(frame, state) {
         if (!state) return;
+        linkedStylesheetWaits.delete(internalsOf(frame).contentDoc);
         const listeners = getListenerMap(state.listenerTarget);
         if (listeners) {
             releaseListenerLifetime(listeners.lifetime);
@@ -4078,6 +4069,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const HashChangeEvent = simpleEvent("HashChangeEvent", Event, [["oldURL", idlUSVString, ""],
         ["newURL", idlUSVString, ""]]);
     const PageTransitionEvent = simpleEvent("PageTransitionEvent", Event, [["persisted", idlBoolean, false]]);
+    // CSS Containment 2 #content-visibility-auto-state-change.
+    const ContentVisibilityAutoStateChangeEvent = simpleEvent("ContentVisibilityAutoStateChangeEvent",
+        Event, [["skipped", idlBoolean, false]]);
+    Object.defineProperty(ContentVisibilityAutoStateChangeEvent, "length", {value:1});
     // HTML #the-messageevent-interface, #the-errorevent-interface and
     // WebSockets #the-closeevent-interface: the shared HTML_EVENTS block.
     const htmlEventOwn=Object.getOwnPropertyDescriptor;
@@ -4470,7 +4465,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "animationstart", "animationend", "animationiteration", "animationcancel",
         "transitionrun", "transitionstart",
         "transitionend", "transitioncancel", "copy", "cut", "paste",
-        "compositionstart", "compositionupdate", "compositionend",
+        "compositionstart", "compositionupdate", "compositionend", "contentvisibilityautostatechange",
     ];
     const ELEMENT_DOCUMENT_HANDLER_TYPES = GLOBAL_EVENT_HANDLER_TYPES.concat(
         EXTENDED_EVENT_HANDLER_TYPES);
@@ -5240,6 +5235,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // If `src`/`srcdoc` navigated the element again in the meantime,
             // that old Document must not fire the new Document's load event.
             if (internalsFor(frame).trustLoadGeneration !== generation) return;
+            const document = frameDocument(frame);
+            if (linkedStylesheetsPending(document)) {
+                whenLinkedStylesheetsSettle(document, () => fireFrameLoad(frame, generation));
+                return;
+            }
             if (frame === realmRootFrame) trust.setDocumentReadiness('complete');
             else {
                 internalsFor(frame).trustReadyState = "complete";
@@ -5549,7 +5549,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         loadFrameStyles(frame, function () {
             stylesDone = true;
             maybeFinishLoad();
-        });
+        }, true);
         runFrameScripts(frame, function () {
             if (generation !== internalsFor(frame).trustLoadGeneration) return;
             startParserImages(Infinity);
@@ -6582,7 +6582,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(t).trustResourceSettled = String(type);
         const ev = new Event(type);
         dispatch(t, ev, false);
-        if (stylesheet) trust.fontStylesheetSettled();
+        if (stylesheet) {
+            trust.fontStylesheetSettled();
+            checkLinkedStylesheetWaits();
+        }
     };
     trust.clickables = function () {
         if (clickableListenerIds === null) {
@@ -7952,14 +7955,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // node, after offset] in a flat array.
     const EDIT_TEXT = 0, EDIT_PROTECTED = 1, EDIT_BREAK = 2;
     function editableModel(host) {
-        const selection = g.getSelection();
+        // Selection API permits an internal range in a shadow tree, where
+        // the public anchor/focus getters and getRangeAt do not expose it.
+        const selection = selectionState(selectionFor(host.ownerDocument));
+        const anchorPoint = selectionAnchor(selection), focusPoint = selectionFocus(selection);
         let anchor = null, focus = null, anchorOffset = 0, focusOffset = 0;
-        if (selection.rangeCount) {
-            const anchorNode = selection.anchorNode, focusNode = selection.focusNode;
-            if (anchorNode && focusNode && host.contains(anchorNode) && host.contains(focusNode)) {
-                anchor = nodeIds.get(anchorNode); focus = nodeIds.get(focusNode);
-                anchorOffset = selection.anchorOffset; focusOffset = selection.focusOffset;
-            }
+        if (anchorPoint && focusPoint && rangeContains(host, anchorPoint[0]) && rangeContains(host, focusPoint[0])) {
+            anchor = nodeIds.get(anchorPoint[0]); focus = nodeIds.get(focusPoint[0]);
+            anchorOffset = anchorPoint[1]; focusOffset = focusPoint[1];
         }
         const result = __dom_editable_model(nodeIds.get(host), anchor, anchorOffset, focus, focusOffset);
         const placeholders = [], placeholderOffsets = [];
@@ -7987,14 +7990,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return low;
     }
+    function editableSegmentPoint(model, i, offset) {
+        const start = segmentStart(model, i);
+        if (segmentKind(model, i) === EDIT_TEXT) return [segmentNode(model, i), offset - start];
+        return offset <= start ? segmentBefore(model, i) : segmentAfter(model, i);
+    }
     function editablePoint(model, offset) {
         offset = Math.max(0, Math.min(offset, model.text.length));
         const i = segmentAtOrAfter(model, offset);
-        if (i < model.count) {
-            const start = segmentStart(model, i);
-            if (segmentKind(model, i) === EDIT_TEXT) return [segmentNode(model, i), offset - start];
-            return offset <= start ? segmentBefore(model, i) : segmentAfter(model, i);
-        }
+        if (i < model.count) return editableSegmentPoint(model, i, offset);
         let empty = model.host;
         while (empty.firstChild && empty.firstChild.nodeType === 1 &&
             empty.firstChild.localName !== "br" && !ceDisabled(empty.firstChild)) empty = empty.firstChild;
@@ -8008,10 +8012,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function setEditableSelection(model, start, end, direction = 0) {
         const a = editablePoint(model,start), b = editablePoint(model,end);
-        const selection = g.getSelection();
-        if (start === end) selection.collapse(...a);
-        else if (direction < 0) selection.setBaseAndExtent(...b,...a);
-        else selection.setBaseAndExtent(...a,...b);
+        const selection = selectionFor(model.host.ownerDocument);
+        if (start === end) ecCall(ecSelectionCollapseMethod, selection, a[0], a[1]);
+        else if (direction < 0) ecCall(ecSetBaseAndExtentMethod, selection, b[0], b[1], a[0], a[1]);
+        else ecCall(ecSetBaseAndExtentMethod, selection, a[0], a[1], b[0], b[1]);
     }
     trust.editableState = function () {
         activeElementFor(g.document);
@@ -8040,7 +8044,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (position >= text.length) return text.length;
         return position + (text.codePointAt(position) > 0xFFFF ? 2 : 1);
     }
-    function editableMove(selection, host, direction, extend) {
+    function editableMove(host, direction, extend) {
         const model = editableModel(host), state = editableSelection(model);
         const focus = state.direction < 0 ? state.start : state.end;
         const anchor = state.direction < 0 ? state.end : state.start;
@@ -8084,18 +8088,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return changed;
     }
     function editableInsertBreak(host, paragraph) {
-        const selection = g.getSelection(), range = selection.getRangeAt(0);
+        const document = host.ownerDocument;
+        const range = selectionState(selectionFor(document)).range;
         if (!paragraph || host.getAttribute("contenteditable")?.toLowerCase() === "plaintext-only") {
-            const br = host.ownerDocument.createElement("br");
-            range.insertNode(br);
+            const br = document.createElement("br");
+            insertIntoRange(range, br);
             // Keep the empty line after a terminal BR visible to layout.
             if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.length)
-                br.parentNode.appendChild(host.ownerDocument.createElement("br"));
-            selection.collapse(br.parentNode,rangeIndex(br)+1);
+                br.parentNode.appendChild(document.createElement("br"));
+            ecCollapse(document,br.parentNode,rangeIndex(br)+1);
             return;
         }
-        const block = editableAncestorBlock(host,range.startContainer);
-        let parent = range.startContainer, offset = range.startOffset;
+        const boundary = rangeState(range);
+        const block = editableAncestorBlock(host,boundary.startNode);
+        let parent = boundary.startNode, offset = boundary.startOffset;
         if (parent.nodeType === 3) {
             const tail = parent.splitText(offset);
             parent = tail.parentNode; offset = rangeIndex(tail);
@@ -8123,50 +8129,84 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Stay in the new paragraph's first editable inline box.
         let caret = right;
         while (caret.firstChild && caret.firstChild.localName !== "br" && !ceDisabled(caret.firstChild)) caret = caret.firstChild;
-        selection.collapse(caret,0);
+        ecCollapse(document,caret,0);
+    }
+    function editableSelectionInHost(host, range) {
+        if (!range) return false;
+        const {startNode, endNode} = rangeState(range);
+        return editingHostOf(startNode) === host &&
+            (startNode === endNode || editingHostOf(endNode) === host);
+    }
+    function editableEditOffsets(model, inputType) {
+        const state = editableSelection(model);
+        if (state.start === state.end) {
+            if (inputType === "deleteContentBackward") state.start = editableStep(model,state.start,-1);
+            if (inputType === "deleteContentForward") state.end = editableStep(model,state.end,1);
+        }
+        return state;
+    }
+    // Input Events 2 #interface-InputEvent-Attributes and #event-type-beforeinput:
+    // snapshot the affected boundaries before any listener runs. A deletion
+    // at a caret covers the actual text or break that the default would remove.
+    function editableTargetRanges(boundary, model, inputType) {
+        if (inputType === "historyUndo" || inputType === "historyRedo") return [];
+        if (rangeIsCollapsed(boundary) &&
+            (inputType === "deleteContentBackward" || inputType === "deleteContentForward")) {
+            const {start, end} = editableEditOffsets(model, inputType);
+            if (start !== end) {
+                const first = segmentAtOrAfter(model, start + 1);
+                if (segmentKind(model, first) !== EDIT_PROTECTED) {
+                    const [startNode, startOffset] = editableSegmentPoint(model, first, start);
+                    const [endNode, endOffset] = editableSegmentPoint(model, segmentAtOrAfter(model, end), end);
+                    return [createStaticRange(startNode, startOffset, endNode, endOffset)];
+                }
+            }
+        }
+        return [createStaticRange(boundary.startNode, boundary.startOffset, boundary.endNode, boundary.endOffset)];
     }
     function editableEdit(host, inputType, data, composing = false, replacement = null) {
+        if (!host.isConnected) return false;
         // execCommand #the-inserttext-command: typed text takes the state and
         // value overrides recorded before the edit.
-        const overrides = inputType === "insertText" && !composing ? ecRecordCurrentOverrides(host.ownerDocument) : [];
+        const document = host.ownerDocument;
+        const overrides = inputType === "insertText" && !composing ? ecRecordCurrentOverrides(document) : [];
         let model = editableModel(host);
-        let state = replacement || editableSelection(model);
-        const current = g.getSelection();
-        if (replacement || !current.rangeCount || editingHostOf(current.anchorNode) !== host ||
-            editingHostOf(current.focusNode) !== host)
+        const selection = selectionState(selectionFor(document));
+        if (replacement || !editableSelectionInHost(host, selection.range)) {
+            const state = replacement || editableSelection(model);
             setEditableSelection(model,state.start,state.end,state.direction);
+            if (inputType === "deleteContentBackward" || inputType === "deleteContentForward")
+                model = editableModel(host);
+        }
         const init = {bubbles:true,composed:true,view:g,detail:0,inputType,data,isComposing:composing};
-        const before = createTrustedEvent(InputEvent,"beforeinput",{...init,cancelable:!composing});
+        const targetRanges = editableTargetRanges(rangeState(selection.range), model, inputType);
+        const before = createTrustedEvent(InputEvent,"beforeinput",{...init,cancelable:!composing,targetRanges});
         dispatch(host,before,false);
         if (before.defaultPrevented) return null;
         // Handlers can change text, structure, selection or editability. Derive
         // the default from the current live selection after dispatch.
-        if (!host.isConnected || editingHostOf(host) !== host) return false;
+        if (!host.isConnected || !editableSelectionInHost(host, selection.range)) return false;
         const history = ecNativeEditBegin(host);
-        model = editableModel(host); state = editableSelection(model);
-        let start = state.start, end = state.end;
-        if (start === end) {
-            if (inputType === "deleteContentBackward") start = editableStep(model,start,-1);
-            if (inputType === "deleteContentForward") end = editableStep(model,end,1);
-        }
+        model = editableModel(host);
+        const {start, end} = editableEditOffsets(model, inputType);
         let changed = false;
         if (start !== end) changed = editableDelete(model,start,end);
         if (inputType === "insertParagraph" || inputType === "insertLineBreak") {
             editableInsertBreak(host,inputType === "insertParagraph"); changed = true;
         } else if (data != null && !inputType.startsWith("delete")) {
-            const selection = g.getSelection();
-            const currentModel = editableModel(host), position = editableSelection(currentModel).start;
+            const currentModel = start === end ? model : editableModel(host);
+            const position = editableSelection(currentModel).start;
             for (let i = 0; i < currentModel.placeholders.length; i++)
                 if (currentModel.placeholderOffsets[i] === position) currentModel.placeholders[i].remove();
-            const range = selection.getRangeAt(0);
-            const node = range.startContainer, offset = range.startOffset;
+            const range = selection.range;
+            const {startNode:node, startOffset:offset} = rangeState(range);
             if (node.nodeType === 3) {
-                node.insertData(offset,data); selection.collapse(node,offset+data.length);
-                ecApplyTypedOverrides(host.ownerDocument, overrides, node, offset, offset + data.length);
+                node.insertData(offset,data); ecCollapse(document,node,offset+data.length);
+                ecApplyTypedOverrides(document, overrides, node, offset, offset + data.length);
             } else {
-                const text = host.ownerDocument.createTextNode(data);
-                range.insertNode(text); selection.collapse(text,text.length);
-                ecApplyTypedOverrides(host.ownerDocument, overrides, text, 0, data.length);
+                const text = document.createTextNode(data);
+                insertIntoRange(range, text); ecCollapse(document,text,text.length);
+                ecApplyTypedOverrides(document, overrides, text, 0, data.length);
             }
             changed = true;
         }
@@ -8185,7 +8225,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!host || !host.isConnected) return false;
         if (ctrl || meta) return ecHistoryShortcut(host, key, shift);
         const movement = key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0;
-        if (movement) { editableMove(g.getSelection(),host,movement,shift); return true; }
+        if (movement) { editableMove(host,movement,shift); return true; }
         let inputType, data = null;
         if (Array.from(key).length === 1) { inputType = "insertText"; data = key; }
         else if (key === "Backspace") inputType = "deleteContentBackward";
@@ -8756,6 +8796,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Steps 14–16 and 20: slot assignment of both trees, including a
         // slot's fallback content.
         slotQueueCheck(oldParent, true);
+        if (MO.length) moRetainTransient(oldParent, node);
         slotQueueCheck(parent, true);
         // Step 21: the HTML moving steps. An option updates its nearest
         // ancestor select; a moved base element changes the base URL.
@@ -8770,7 +8811,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 previousSibling: oldPrevious, nextSibling: oldNext });
             moNotify({ type: "childList", target: parent, addedNodes: [node],
                 previousSibling: wrap(__dom_prev(nodeId)), nextSibling: reference });
-        } else moEnqueue();
+        }
         processTrackChanges();
         // Step 21.3's connectedMoveCallback reactions, and form-associated
         // custom elements' moving steps.
@@ -8844,7 +8885,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const removed = MO.length ? Array.from(target.childNodes) : null;
         __dom_set_inner_html(id, markup, false, undefined, declarative);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
-        else if (removedRoots.length || __dom_children(id).length) moEnqueue();
         syncKnownWrapperRetention(removedWrapperIds, false);
         baseHrefCache = null;
         if (ceDefined) { for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]); ceScan(target); }
@@ -8954,7 +8994,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // Listener discovery changes only below a listener-bearing wrapper.
                 const listenerIds = removedRoots.length ? __dom_listener_subtree(id) : null;
                 __dom_set_text(id, v);
-                if (removedRoots.length || v) moEnqueue();
                 if (listenerIds !== null) {
                     for (let i = 0; i < removedRoots.length; i++)
                         syncWrapperSubtreeRetention(removedRoots[i]);
@@ -9128,9 +9167,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const replacementIndex = rangeIndex(n);
             if (n === old) {
                 rangesInsert(this,replacementIndex);
-                if (MO.length) moNotify({ type: "childList", target: this, addedNodes: [n], removedNodes: [],
+                if (MO.length && moHasChildList) moNotify({ type: "childList", target: this, addedNodes: [n], removedNodes: [],
                     previousSibling: prev, nextSibling: next });
-                else moEnqueue();
                 // Its removal destroyed its navigables; the insertion's
                 // post-connection steps create new ones.
                 if (adoptedFrames) maybeProcessInsertedFrames(n, this);
@@ -9148,9 +9186,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             syncWrapperSubtreeRetention(nodeIds.get(old));
             slotQueueCheck(this, true);
             slotQueueCheck(old);
-            if (MO.length) moNotify({ type: "childList", target: this, addedNodes: [n],
+            if (MO.length && moHasChildList) moNotify({ type: "childList", target: this, addedNodes: [n],
                 removedNodes: [old], previousSibling: prev, nextSibling: next });
-            else moEnqueue();
             // Reactions in enqueue order once the replacement is complete.
             if (ceDefined) { ceDisconnect(old); ceScan(n); }
             insertionResourceSteps(n);
@@ -9218,7 +9255,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     removedNodes: added, previousSibling: null, nextSibling: null });
                 if (added.length || removed.length) moNotify({ type: "childList", target: this,
                     addedNodes: added, removedNodes: removed, previousSibling: null, nextSibling: null });
-            } else if (added.length || removed.length) moEnqueue();
+            }
             finishDeferredInsertion(scripts);
         }
         cloneNode(deep) {
@@ -9887,7 +9924,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const nativeFontLoad = __font_load, nativeFontInstall = __font_install, nativeFontQuery = __font_query;
     const fontDeclarationGet = fontAdapter ? null : CSSStyleDeclaration.prototype.getPropertyValue;
     const fontDeclarationSet = fontAdapter ? null : CSSStyleDeclaration.prototype.setProperty;
-    const fontApply = Reflect.apply;
+    const fontApply = Reflect.apply, fontJoin = Array.prototype.join;
     // Web IDL #waiting-for-all-promise: each promise is reacted to with
     // PerformPromiseThen (`__promise_react`), never Promise.all, Promise.resolve
     // or a `then` lookup; the results keep the promises' order and the first
@@ -10131,6 +10168,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (own.loading.delete(face) && !own.loading.size) fontSetLoaded(set);
         return deleted;
     }
+    // A connected face can belong to more than one font source. Its rule's
+    // specified declarations are shared until a CSSOM descriptor write.
+    function fontRuleDescriptors(rule) {
+        const slots = fontRead(rule), style = slots.style;
+        const raw = declarationData(style).raw;
+        if (slots.fontDescriptors && slots.fontDescriptors.raw === raw) return slots.fontDescriptors;
+        const value = name => fontApply(fontDeclarationGet,style,[name]);
+        const values = {};
+        for (const [key, name, initial] of FONT_FACE_DESCRIPTORS) values[key] = value(name) || initial;
+        return slots.fontDescriptors = {
+            raw, values, source:value("src"), family:value("font-family"), css:declarationText(style,true)
+        };
+    }
     function installFontSet(set) {
         const own = fontSetState(set);
         if (!own.document || own.syncing) return;
@@ -10138,7 +10188,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const [face, member] of own.members) {
             const state = fontFaceState(face);
             const connection = state.connection;
-            const css = connection ? declarationText(fontRead(connection.rule).style,true) : fontCSS(face);
+            const css = connection ? fontRuleDescriptors(connection.rule).css : fontCSS(face);
             const scopes = connection ? connection.scopes : [fontDocumentId(own.document)];
             for (const scope of scopes) {
                 records.push({member,scope,css,base:state.base,connected:!!connection,status:state.status});
@@ -10152,27 +10202,69 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         own.installed = key;
         own.sentBytes = sent;
     }
+    // CSS Font Loading #font-face-css-connection. Keep the positions of the
+    // face and import rules in stylesheet order. Conditions, imported sheets
+    // and face descriptors are read again when the font set is synchronized.
+    function fontRulePaths(slots) {
+        if (slots.fontRulePaths) return slots.fontRulePaths;
+        const paths = [];
+        function add(rule, condition) {
+            fontDefine(paths, paths.length, {__proto__: null, value: {rule, condition}});
+        }
+        function collect(rules, condition) {
+            for (let i = 0; i < rules.length; i++) {
+                const rule = rules[i];
+                const {children, json} = fontRead(rule);
+                if (json.t === "font-face" || json.t === "import") {
+                    add(rule, condition);
+                    continue;
+                }
+                if (!children || !children.length || json.t === "keyframes") continue;
+                const conditional = json.t === "media" || json.t === "supports";
+                collect(children, conditional ? {rule, parent:condition} : condition);
+            }
+        }
+        if (slots.pendingRules) collectPendingFontRules(slots.pendingRules, add);
+        else collect(slots.children, null);
+        return slots.fontRulePaths = paths;
+    }
+    function fontMediaApplies(list) {
+        mediaListRead(list);
+        const text = fontApply(fontJoin, fontRead(list).parts, [", "]);
+        return !text || !!__match_media(text, windowViewportDimension("width"),
+            windowViewportDimension("height"), screenDimension("width"), screenDimension("height"));
+    }
+    function fontRuleApplies(condition) {
+        if (!condition) return true;
+        if (!fontRuleApplies(condition.parent)) return false;
+        // Resolve the conditions before exposing any of their CSSOM objects.
+        // Author-overridable getters cannot participate in font discovery.
+        const slots = fontRead(condition.rule);
+        return slots.json.t === "media" ? fontMediaApplies(slots.media) : !!cssOp("condition", slots.json.q || "");
+    }
     // Read the internal CSSOM lists, including cross-origin sheets. This does
     // not give author code access to their cssRules or their source text.
     function cssFontRules(document) {
         if (fontAdapter) return [];
         const out = [], visited = new Map();
-        function rules(list, base, scope, external) {
-            for (const rule of list || []) {
-                if (rule instanceof CSSFontFaceRule) { out.push([rule,base,scope,external]); continue; }
-                if (rule instanceof CSSImportRule) { const sheet = rule.styleSheet; if (sheet) visit(sheet,scope); continue; }
-                if (rule instanceof CSSMediaRule && !rule.matches) continue;
-                if (rule instanceof CSSSupportsRule && !rule.matches) continue;
-                if (!(rule instanceof CSSKeyframesRule)) rules(fontRead(rule).children, base, scope, external);
-            }
-        }
         function visit(sheet, scope) {
             let seen = visited.get(scope); if (!seen) visited.set(scope,seen = new Set());
             if (!sheet || seen.has(sheet)) return;
             seen.add(sheet);
-            if (sheet.disabled || (sheet.media.mediaText && !g.matchMedia(sheet.media.mediaText).matches)) return;
             const slots = fontRead(sheet);
-            rules(slots.children, slots.baseURL || slots.importBase || document.baseURI, scope, !!slots.location && !slots.constructed);
+            if (sheet.disabled || !fontMediaApplies(slots.media)) return;
+            const base = slots.baseURL || slots.importBase || document.baseURI;
+            const paths = fontRulePaths(slots);
+            for (let i = 0; i < paths.length; i++) {
+                const {rule, condition} = paths[i];
+                if (!fontRuleApplies(condition)) continue;
+                if (fontRead(rule).json.t === "font-face") {
+                    out.push([rule,base,scope,!!slots.location && !slots.constructed]);
+                } else {
+                    const imported = importRuleSheet(rule);
+                    if (imported) visit(imported, scope);
+                }
+            }
         }
         for (const scopeId of JSON.parse(nativeFontQuery("scopes", fontDocumentId(document), "", ""))) {
             const scope = wrap(scopeId);
@@ -10190,16 +10282,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         try {
             const next = new Map(), connected = [];
             for (const [rule, base, scope, external] of cssFontRules(own.document)) {
-                const style = fontRead(rule).style;
-                const value = name => fontApply(fontDeclarationGet,style,[name]);
-                const source = value("src"), family = value("font-family");
+                const {source, family, values} = fontRuleDescriptors(rule);
                 if (!source || !family) continue;
                 let face = next.get(rule) || own.css.get(rule);
                 if (face && fontFaceState(face).source !== source) {
                     fontDisconnect(face); fontMemberDelete(set, face); face = null;
                 }
-                const values = {};
-                for (const [key, name, initial] of FONT_FACE_DESCRIPTORS) values[key] = value(name) || initial;
                 if (!face) {
                     face = newFontFace(Object.create(FontFace.prototype), family, source, values, base);
                     fontFaceState(face).connection = {rule,set,external,scopes:[],refresh:() => syncFontSet(set)};
@@ -10906,7 +10994,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         type: "childList", target: sr, removedNodes: [removed[i]],
                         previousSibling: null, nextSibling: removed[i + 1] || null,
                     });
-                    else moEnqueue();
                 }
                 slotQueueCheck(sr, true);
                 for (let i = 0; i < removed.length; i++) slotQueueCheck(removed[i]);
@@ -10958,9 +11045,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             slotQueueCheck(this);
             if (MO.length && moHasChildList) moNotify({ type: "childList", target: parent, addedNodes: added,
                 removedNodes: [this], previousSibling: prev, nextSibling: next });
-            else moEnqueue();
             if (ceDefined) { ceDisconnect(this); ceScan(parent); }
             queueFrameNavigationsIn(parent);
+            processTrackChanges();
         }
         get innerText() { return this.textContent; }
         set innerText(v) { this.textContent = v; }
@@ -10983,6 +11070,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 slotQueueCheck(container, true);
                 if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
                 queueFrameNavigationsIn(container || this);
+                processTrackChanges();
                 return;
             }
             const before = new Set(Array.from(container.childNodes).map((k) => nodeIds.get(k)));
@@ -10993,6 +11081,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             moChildBulk(container, [], added);
             if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
             queueFrameNavigationsIn(container);
+            processTrackChanges();
         }
         insertAdjacentElement(p, el) {
             const pos = String(p).toLowerCase();
@@ -11197,6 +11286,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Boolean legacy: true ⇒ align top ("start"), false ⇒ bottom ("end").
             const block = (arg && typeof arg === "object" && arg.block) ? String(arg.block)
                 : (arg === false ? "end" : "start");
+            // CSS Containment 2 #cv-notes: hidden contents retain their
+            // explicitly queried geometry but are unavailable to scrolling.
+            if (__dom_in_skipped_contents(nodeIds.get(this), false)) return;
             const top = elementDocumentRect.call(this).top, bottom = elementDocumentRect.call(this).bottom;
             // CSSOM View #scroll-a-target-into-view scrolls the scrolling boxes
             // that contain the target, i.e. those on its containing block chain
@@ -21461,46 +21553,55 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // be queued. Do not strand the document lifecycle in that case.
         if (internalsFor(node).trustResourceSettled) finish();
     }
-    function loadFrameStyles(frame, done) {
-        done = typeof done === "function" ? done : function () {};
+    const linkedStylesheetWaits = new Map();
+    trust.discardLinkedStylesheetWaits = function () {
+        linkedStylesheetWaits.clear();
+    };
+    function linkedStylesheetsPending(document) {
+        return document && __dom_link_stylesheets_pending(nodeIds.get(document));
+    }
+    function whenLinkedStylesheetsSettle(document, done) {
+        if (!linkedStylesheetsPending(document)) { done(); return; }
+        let callbacks = linkedStylesheetWaits.get(document);
+        if (!callbacks) linkedStylesheetWaits.set(document, callbacks = []);
+        callbacks.push(done);
+    }
+    function checkLinkedStylesheetWaits() {
+        for (const [document, callbacks] of linkedStylesheetWaits) {
+            if (linkedStylesheetsPending(document)) continue;
+            linkedStylesheetWaits.delete(document);
+            for (const done of callbacks) done();
+        }
+    }
+    function loadFrameStyles(frame, done, useParsedSheets = false) {
         // HTML gives a child navigable its own Window Realm. Re-sweeps from
         // the embedding Document must use that Realm's link wrappers and
         // resource state, not temporarily replace the parent's globals.
         const childWindow = frame && internalsOf(frame).contentRealmWindow;
         if (childWindow && childWindow !== g) {
-            trustOf(childWindow).loadOwnFrameStyles(done);
+            trustOf(childWindow).loadOwnFrameStyles(done, useParsedSheets);
             return;
         }
         runInFrame(frame, function () {
-            let links;
-            try { links = frameDocument(frame).querySelectorAll("link"); }
-            catch (e) { done(); return; }
-            const sheets = [];
+            const document = frameDocument(frame);
+            const links = document ? document.querySelectorAll("link") : [];
             for (const link of links) {
                 try {
                     const rel = (link.rel || link.getAttribute("rel") || "").toLowerCase();
                     if (frameOwnerForNode(link) === frame &&
                         rel.split(/\s+/).indexOf("stylesheet") >= 0 &&
-                        (link.href || link.getAttribute("href"))) sheets.push(link);
+                        (link.href || link.getAttribute("href")))
+                        maybeLoadStylesheet(link, useParsedSheets);
                 } catch (e) {}
             }
-            if (!sheets.length) { done(); return; }
-            let pending = sheets.length;
-            function settled() {
-                pending--;
-                if (pending === 0) done();
-            }
-            for (const link of sheets) {
-                waitForFrameResource(link, function () {
-                    try { maybeLoadStylesheet(link); }
-                    catch (e) { internalsFor(link).trustResourceSettled = "error"; }
-                }, settled);
-            }
+            // A replacement started by a link's load handler still delays
+            // this Document, whether or not that link was in this sweep.
+            if (typeof done === "function") whenLinkedStylesheetsSettle(document, done);
         });
     }
-    trust.loadOwnFrameStyles = function (done) {
+    trust.loadOwnFrameStyles = function (done, useParsedSheets) {
         if (!realmRootFrame) return false;
-        loadFrameStyles(realmRootFrame, done);
+        loadFrameStyles(realmRootFrame, done, useParsedSheets);
         return true;
     };
     function runFrameScripts(frame, parserDone, allDone, parserImages) {
@@ -23138,7 +23239,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // CSSOM rule objects own live child lists. Mutating an attached rule
     // updates its sheet in the canonical arena without changing DOM text.
     function ruleStyle(rule, pairs, descriptors = null) {
-        let text = (pairs || []).map(([k, v, p]) => k + ":" + v + (p ? " !important" : "") + ";").join(" ");
+        let text = "";
+        for (let i = 0; pairs && i < pairs.length; i++) {
+            const pair = pairs[i];
+            text += (i ? " " : "") + pair[0] + ":" + pair[1] + (pair[2] ? " !important;" : ";");
+        }
         return declarationFor(() => text, (value) => { text = value; cssChanged(rule); }, rule, descriptors, () => sheetQuirks(internalsFor(rule).sheet));
     }
     function cssSplitList(text) {
@@ -23251,7 +23356,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return buildRule(j);
     }
     function insertCssRule(owner, text, index) {
-        const list = internalsFor(owner).children;
+        const list = materializeCssRules(owner);
         if (index > list.length) throw new DOMException("Rule index out of range", "IndexSizeError");
         let ancestor=owner, nestedSelector=false;
         while(ancestor instanceof CSSRule){if(ancestor instanceof CSSStyleRule){nestedSelector=true;break;}ancestor=ancestor.parentRule;}
@@ -23271,23 +23376,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cssChanged(owner); return index;
     }
     function deleteCssRule(owner, index) {
-        const list = internalsFor(owner).children;
+        const list = materializeCssRules(owner);
         if (index >= list.length) throw new DOMException("Rule index out of range", "IndexSizeError");
         if (list[index].type === 10 && list.some((r) => r.type !== 3 && r.type !== 10)) throw new DOMException("Namespace is in use", "InvalidStateError");
         const [removed] = list.splice(index, 1); attachCssRule(removed, null, null); cssChanged(owner);
     }
+    const deferCssRuleChildren = Symbol();
     class CSSGroupingRule extends CSSRule {
-        constructor(j) { super(j); internalsFor(this).children = buildRules(j.r); internalsFor(this).list = new CSSRuleList(internalsFor(this).children); }
-        get cssRules() { return internalsFor(this).list; }
+        constructor(j, mode = null) {
+            super(j); internalsFor(this).children = mode === deferCssRuleChildren ? [] : buildRules(j.r);
+        }
+        get cssRules() {
+            const slots = internalsFor(this);
+            return slots.list ??= new CSSRuleList(slots.children);
+        }
         insertRule(text, index = 0) { return insertCssRule(this, domString(text), Number(index) >>> 0); }
         deleteRule(index) { if (!arguments.length) throw new TypeError("Rule index is required"); deleteCssRule(this, Number(index) >>> 0); }
     }
     cssSerializers.set(CSSGroupingRule.prototype, function (internal = false) { return "@" + internalsFor(this).json.t + (internalsFor(this).json.q ? " " + internalsFor(this).json.q : "") + " { " + internalsFor(this).children.map((r) => cssSerialize(r, internal)).join(" ") + " }"; });
+    // CSSOM #the-cssstylerule-interface gives each rule a live [SameObject]
+    // declaration. Font discovery can walk thousands of ordinary rules
+    // without ever reading their declarations or exposing their child lists.
+    function styleRuleDeclaration(rule) {
+        const slots = internalsFor(rule);
+        return slots.style ??= ruleStyle(rule, slots.json.d);
+    }
     class CSSStyleRule extends CSSGroupingRule {
-        constructor(j) { super(j); internalsFor(this).selector = j.sel || ""; internalsFor(this).style = ruleStyle(this, j.d); }
+        constructor(j, mode = null) { super(j, mode); internalsFor(this).selector = j.sel || ""; }
         get type() { return 1; }
-        get style() { return internalsFor(this).style; }
-        set style(value) { internalsFor(this).style.cssText = value; }
+        get style() { return styleRuleDeclaration(this); }
+        set style(value) { styleRuleDeclaration(this).cssText = value; }
         // CSSOM #serialize-a-group-of-selectors: attribute values and other
         // strings read back as #serialize-a-string makes them.
         get selectorText() {
@@ -23308,7 +23426,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // CSS Conditional 3 #the-cssmediarule-interface.
     class CSSMediaRule extends CSSConditionRule {
-        constructor(j) { super(j); internalsFor(this).media = mediaList(j.q, () => cssChanged(this)); }
+        constructor(j, mode = null) { super(j, mode); internalsFor(this).media = mediaList(j.q, () => cssChanged(this)); }
         get type() { return 4; }
         get media() { return internalsFor(this).media; }
         set media(v) { internalsFor(this).media.mediaText = v; }
@@ -23344,7 +23462,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     cssSerializers.set(CSSFontFaceRule.prototype, function (internal = false) { return "@font-face { " + declarationText(this.style, internal) + " }"; });
     class CSSPageRule extends CSSGroupingRule {
-        constructor(j) { super(j); internalsFor(this).selector = j.sel || ""; internalsFor(this).style = ruleStyle(this, j.d); }
+        constructor(j, mode = null) { super(j, mode); internalsFor(this).selector = j.sel || ""; internalsFor(this).style = ruleStyle(this, j.d); }
         get type() { return 6; }
         get style() { return internalsFor(this).style; }
         set style(v) { internalsFor(this).style.cssText = v; }
@@ -23369,8 +23487,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // CSS Animations 1 #interface-csskeyframesrule: a legacy platform object
     // with `getter CSSKeyframeRule (unsigned long index)` over its keyframes.
     class CSSKeyframesRule extends CSSRule {
-        constructor(j) {
-            super(j); internalsFor(this).name = cssOp("keyframes-name", j.name || ""); internalsFor(this).children = buildRules(j.r); internalsFor(this).list = new CSSRuleList(internalsFor(this).children);
+        constructor(j, mode = null) {
+            super(j); internalsFor(this).name = cssOp("keyframes-name", j.name || ""); internalsFor(this).children = mode === deferCssRuleChildren ? [] : buildRules(j.r); internalsFor(this).list = new CSSRuleList(internalsFor(this).children);
             const keyframeAt = (t, p) => {
                 const index = nodeListArrayIndex(p);
                 return index < 0 ? undefined : internalsFor(t).children[index];
@@ -23527,11 +23645,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // changed): "pending", "failed" or "done".
     function sheetCriticalState(sheet, seen) {
         let failed = false;
-        const rules = internalsFor(sheet).children;
+        const slots = internalsFor(sheet);
+        const pending = slots.pendingRules;
+        const rules = pending ? pending.imports.map((j) => pendingCssRule(pending, j, null)) : slots.children;
         for (let i = 0; i < rules.length; i++) {
             const rule = rules[i];
-            if (!(rule instanceof CSSImportRule)) continue;
             const slots = internalsFor(rule);
+            if (slots.json.t !== "import") continue;
             // CSS Cascade 5 #fetch-an-import: a false supports() condition
             // or an unparsable URL fetches nothing.
             if (slots.supports !== null && !cssOp("condition", slots.supports)) continue;
@@ -23602,6 +23722,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function styleLoadTask() {
         takeStyleBlockUpdates();
         checkStyleSheetWaits();
+        checkLinkedStylesheetWaits();
     }
     function importRuleSheet(rule) {
         const slots = internalsFor(rule);
@@ -23683,7 +23804,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         keyframes: CSSKeyframesRule, keyframe: CSSKeyframeRule, import: CSSImportRule,
         namespace: CSSNamespaceRule, "counter-style": CSSCounterStyleRule, property: CSSPropertyRule };
     function buildRule(j) { const C = RULE_CTORS[j.t]; return C ? new C(j) : null; }
-    function buildRules(arr) { return (arr || []).map(buildRule).filter(Boolean); }
+    function buildRules(arr) { return arr && arr.length ? arr.map(buildRule).filter(Boolean) : []; }
     for (const [name, number] of Object.entries({ STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4,
         FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12 })) {
         Object.defineProperty(CSSRule, name, { value: number, enumerable: true });
@@ -23695,6 +23816,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function sheetChanged() {
         const slots = internalsFor(this);
         slots.serializedText = undefined;
+        slots.fontRulePaths = undefined;
         if (slots.ownerRule) cssChanged(slots.ownerRule);
         else if (slots.ownerNode) {
             const owner = slots.ownerNode;
@@ -23707,7 +23829,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // one constructed sheet among shadow roots must not serialize its
         // entire rule tree again on every adoption.
         if (internalsFor(this).serializedText === undefined)
-            internalsFor(this).serializedText = internalsFor(this).children.map((r) => cssSerialize(r, true)).join("\n");
+            internalsFor(this).serializedText = materializeCssRules(this).map((r) => cssSerialize(r, true)).join("\n");
         return internalsFor(this).serializedText;
     }
     // An adopted sheet's text for the cascade: nothing while disabled, under
@@ -23726,14 +23848,73 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // CSSOM #parse-a-css-stylesheet's rules, without the @import rules that
     // follow another rule (CSS Cascade 5 #at-import: only @layer statements
     // may precede an @import).
-    function sheetRules(text, quirks) {
-        const rules = buildRules(parseCss(text, quirks));
+    function deferSheetRules(sheet, text, quirks) {
+        const imports = [];
         let body = false;
-        return rules.filter((rule) => {
-            if (rule.type === 3) return !body;
-            if (!(rule instanceof CSSLayerStatementRule)) body = true;
+        const rules = parseCss(text, quirks).filter((record) => {
+            if (!RULE_CTORS[record.t]) return false;
+            if (record.t === "import") {
+                if (body) return false;
+                imports.push(record);
+            } else if (record.t !== "layer-statement") body = true;
             return true;
         });
+        internalsFor(sheet).pendingRules = {rules, imports, sheet, wrappers: new WeakMap()};
+    }
+    // Create the wrapper when an internal consumer needs it. FontFace and
+    // CSSImportRule associations stay connected to these same objects when
+    // CSSOM later exposes the rest of the live rule list.
+    function pendingCssRule(pending, record, parent, retain = true) {
+        const wrapper = pending.wrappers.get(record);
+        if (wrapper) return wrapper;
+        const C = RULE_CTORS[record.t];
+        if (!C) return null;
+        const rule = new C(record, deferCssRuleChildren);
+        const slots = internalsFor(rule);
+        slots.parent = parent;
+        slots.sheet = pending.sheet;
+        if (retain) pending.wrappers.set(record, rule);
+        return rule;
+    }
+    function collectPendingFontRules(pending, add) {
+        const ancestors = [];
+        function collect(records) {
+            for (let i = 0; i < records.length; i++) {
+                const record = records[i];
+                if (record.t === "font-face" || record.t === "import") {
+                    let parent = null, condition = null;
+                    for (let k = 0; k < ancestors.length; k++) {
+                        const ancestor = ancestors[k];
+                        parent = pendingCssRule(pending, ancestor, parent);
+                        if (ancestor.t === "media" || ancestor.t === "supports")
+                            condition = {rule: parent, parent: condition};
+                    }
+                    add(pendingCssRule(pending, record, parent), condition);
+                } else if (record.r?.length && record.t !== "keyframes" && RULE_CTORS[record.t]) {
+                    ancestors.push(record);
+                    collect(record.r);
+                    ancestors.pop();
+                }
+            }
+        }
+        collect(pending.rules);
+    }
+    function materializeCssRules(owner) {
+        const slots = internalsFor(owner), pending = slots.pendingRules;
+        if (pending) {
+            function fill(records, parent, children) {
+                for (const record of records) {
+                    const rule = pendingCssRule(pending, record, parent, false);
+                    if (!rule) continue;
+                    const nested = internalsFor(rule).children;
+                    if (nested && record.r?.length) fill(record.r, rule, nested);
+                    children.push(rule);
+                }
+            }
+            fill(pending.rules, null, slots.children);
+            slots.pendingRules = undefined;
+        }
+        return slots.children;
     }
     function requireStyleSheet(object) {
         if (!internalsOf(object).isStyleSheet) throw new TypeError("Illegal invocation");
@@ -23814,7 +23995,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // #dom-cssstylesheet-ownerrule.
         get ownerRule() { requireStyleSheet(this); return internalsOf(this).ownerRule || null; }
-        get cssRules() { requireStyleSheet(this); sheetCheck.call(this); return internalsFor(this).list; }
+        get cssRules() { requireStyleSheet(this); sheetCheck.call(this); materializeCssRules(this); return internalsFor(this).list; }
         get rules() { return this.cssRules; }
         replace(text) {
             requireStyleSheet(this);
@@ -23844,7 +24025,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             sheetCheck.call(this); if (internalsFor(this).locked) throw new DOMException("Sheet is being replaced", "NotAllowedError");
             if (!arguments.length) throw new TypeError("Rule index is required"); deleteCssRule(this, Number(index) >>> 0);
         }
-        addRule(selector = "undefined", style = "undefined", index = internalsFor(this).children.length) { this.insertRule(domString(selector) + " { " + domString(style) + " }", index); return -1; }
+        addRule(selector = "undefined", style = "undefined", index = internalsFor(this).pendingRules?.rules.length ?? internalsFor(this).children.length) { this.insertRule(domString(selector) + " { " + domString(style) + " }", index); return -1; }
         removeRule(index = 0) { this.deleteRule(index); }
         get [Symbol.toStringTag]() { return "CSSStyleSheet"; }
     }
@@ -23863,8 +24044,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const value = owner.getAttribute("media") || "";
             if (value !== mediaAttr) { mediaAttr = value; mediaListSet(slots.media, value); }
         };
-        slots.children.push(...sheetRules(text, sheetQuirks(sheet)));
-        for (const rule of slots.children) attachCssRule(rule, null, sheet);
+        deferSheetRules(sheet, text, sheetQuirks(sheet));
         return sheet;
     }
     // CSS Cascade 4 #fetch-an-import steps 4-7: the imported sheet, parsed
@@ -23873,10 +24053,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function makeImportedSheet(record, rule, parent, url) {
         const [text, base, corsSameOrigin] = record;
         const sheet = Object.create(CSSStyleSheet.prototype);
-        const slots = initStyleSheet(sheet, {ownerRule: rule, parentSheet: parent, location: url, importBase: base,
+        initStyleSheet(sheet, {ownerRule: rule, parentSheet: parent, location: url, importBase: base,
             clean: internalsOf(parent).clean && !!corsSameOrigin, media: internalsOf(rule).media});
-        slots.children.push(...sheetRules(text, sheetQuirks(parent)));
-        for (const r of slots.children) attachCssRule(r, null, sheet);
+        deferSheetRules(sheet, text, sheetQuirks(parent));
         return sheet;
     }
     // An owner node no longer has this associated sheet (CSSOM
@@ -24261,7 +24440,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // removed with one record for the fragment, then inserted with one record
     // for the parent.
     function moFragmentInsert(parent, fragment, nodes, previousSibling, nextSibling) {
-        if (!MO.length || !moHasChildList) { moEnqueue(); return; }
+        if (!MO.length || !moHasChildList) return;
         moNotify({ type: "childList", target: fragment, removedNodes: nodes,
             previousSibling: null, nextSibling: null });
         moNotify({ type: "childList", target: parent, addedNodes: nodes,
@@ -25019,6 +25198,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.UIEvent = UIEvent; g.MouseEvent = MouseEvent; g.PointerEvent = PointerEvent;
     g.WheelEvent = WheelEvent; g.DragEvent = DragEvent; g.KeyboardEvent = KeyboardEvent;
     g.FocusEvent = FocusEvent; g.InputEvent = InputEvent; g.TouchEvent = TouchEvent;
+    g.ContentVisibilityAutoStateChangeEvent = ContentVisibilityAutoStateChangeEvent;
     g.CompositionEvent = CompositionEvent; g.PopStateEvent = PopStateEvent;
     // MessageEvent, ErrorEvent and CloseEvent (HTML_EVENTS), ProgressEvent
     // (FILE) and PromiseRejectionEvent (REJECTION) are the shared blocks'.
@@ -29281,8 +29461,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const committed = initialNavigationParse(initialNavigationNative("initialNavigation", storageContextId, initialNavigationStringify(input)));
         if (initialNavigationApply(initialNavigationHasOwn, committed, ["error"]) || !committed.value || !committed.value.updated)
             return false;
-        if (internalsOf(realmRootFrame).contentDoc)
-            detachListenerTarget(internalsOf(realmRootFrame).contentDoc);
+        const previousDocument = internalsOf(realmRootFrame).contentDoc;
+        if (previousDocument) {
+            linkedStylesheetWaits.delete(previousDocument);
+            detachListenerTarget(previousDocument);
+        }
         internalsFor(realmRootFrame).contentDoc = new FrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
         documentReferrers.set(g.document, referrer);
@@ -31067,7 +31250,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         define(ScreenOrientation.prototype, Symbol.toStringTag, {value: "ScreenOrientation", configurable: true});
         define(g, "ScreenOrientation", {value: ScreenOrientation, writable: true, configurable: true});
         const parentTrust = cfg.parentWindow && trustOf(cfg.parentWindow);
-        const initialType = parentTrust && parentTrust.initialOrientationType ?
+        let initialType = parentTrust && parentTrust.initialOrientationType ?
             parentTrust.initialOrientationType : currentOrientationType();
         trust.initialOrientationType = initialType;
         const orientation = Reflect.construct(EventTarget, [], ScreenOrientation);
@@ -31081,7 +31264,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // #dfn-screen-orientation-change-steps, run for the top-level
         // Document when its screen changes and then for each descendant
         // Document. The slots change in a queued task, before `change`.
-        trust.screenOrientationChange = function () {
+        trust.screenOrientationChange = function (initializing = false) {
+            if (initializing) {
+                // A configure arriving while the initial Window is built
+                // supplies the screen orientation at initialization.
+                initialType = currentOrientationType();
+                trust.initialOrientationType = initialType;
+                orientationSlots.initialType = initialType;
+                orientationSlots.type = initialType;
+                orientationSlots.angle = 0;
+                return;
+            }
             const type = currentOrientationType(), angle = type === initialType ? 0 : 90;
             if (type !== orientationSlots.type || angle !== orientationSlots.angle) {
                 __queue_dom_task(() => {
@@ -33410,20 +33603,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // time too). A page with no observers AND no scheduled work simply parks
     // (zero idle CPU): nothing mutates, so nothing fires.
     //
-    // Records are recorded against the live observer list `MO`. The hot path
-    // (zero observers) is a single `MO.length` check at each mutation site;
-    // with observers present, an unrelated mutation costs a `target ===` identity
-    // test per registration (no ancestor walk unless that registration is
-    // `subtree`). The subtree match is the one Rust syscall `__dom_contains`
-    // (not a JS parent walk — trap #9).
-    //
-    // MO and each observer's registration list are arrays in registration order.
     // DOM #interface-mutationobserver: node lists are weak; each live node's
     // registered-observer list owns its observers. The native graph records
-    // that direction, and only the pending-delivery set is an agent root.
-    const MO = [];               // WeakRefs in registration order
+    // that direction. The pending set roots observers through notification or
+    // transient cleanup. Mutation wrappers can skip record construction when
+    // there are no registrations for the mutation's type.
+    const MO = [];
     const moPending = new Set();
-    let moRegistrationSequence = 0;
+    let moCreationIndex = 0;
+    const moSort = Array.prototype.sort;
     const moFinalizer = new FinalizationRegistry(reference => {
         const index = MO.indexOf(reference);
         if (index >= 0) MO.splice(index, 1);
@@ -33471,30 +33659,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // changes of the mutations this microtask follows.
         processTrackChanges();
         if (moDisabled) return;
-        // DOM #notify-mutation-observers steps 4–5, before any callback.
+        // DOM #notify-mutation-observers snapshots the pending observers in
+        // creation order and the signalled slots before invoking callbacks.
+        const obs = Array.from(moPending);
+        moPending.clear();
         const signalSet = takeSlotSignals();
         if (++moChain > MO_CHAIN_CAP) {
             moDisabled = true;
-            for (const observer of moPending) internalsFor(observer).records = [];
-            moPending.clear();
+            for (const observer of obs) {
+                internalsFor(observer).records = [];
+                moRemoveTransients(observer);
+            }
             trust.errors.push("MutationObserver: delivery exceeded " + MO_CHAIN_CAP +
                 " microtask turns (observer loop?) — disabled for this page");
             return;
         }
-        // DOM #notify-mutation-observers snapshots/empties the pending set,
-        // not the registration list; a callback may enqueue another turn.
-        const obs = Array.from(moPending);
-        moPending.clear();
+        if (obs.length > 1)
+            messageApply(moSort, obs, [(a, b) => internalsFor(a).creationIndex - internalsFor(b).creationIndex]);
         for (let i = 0; i < obs.length; i++) {
             const o = obs[i];
-            const recs = internalsFor(o).records;
-            internalsFor(o).records = [];
-            if (internalsFor(o).targets.some(reg => reg.source)) {
-                internalsFor(o).targets = internalsFor(o).targets.filter(reg => !reg.source);
-                moRetainTargets(o);
-            }
+            const state = internalsFor(o);
+            const recs = state.records;
+            state.records = [];
+            moRemoveTransients(o);
             if (!recs.length) continue;
-            try { internalsFor(o).cb.call(o, recs, o); }
+            try { state.cb.call(o, recs, o); }
             catch (e) { reportException(e, "MutationObserver callback"); }
         }
         fireSlotChanges(signalSet);
@@ -33513,13 +33702,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // "childList" | "attributes" | "characterData"; oldValue is nulled per
     // observer unless one of its matching registrations asked for it (spec).
     function moNotify(rec) {
-        // DOM #queue-a-mutation-record visits inclusive ancestors, then each
-        // node's registrations. Creation order of observers is not delivery
-        // order. Snapshot IDs without materializing ancestor wrappers.
+        // DOM #queue-a-mutation-record tests inclusive ancestors. Snapshot
+        // IDs without materializing ancestor wrappers. All matching
+        // registrations contribute to one record per interested observer.
         const ancestors = [nodeIds.get(rec.target)];
         for (let id = __dom_parent(nodeIds.get(rec.target)); id !== null; id = __dom_parent(id))
             ancestors.push(id);
-        const interested = [];
         // Deferred sibling capture: an insert/remove passes `__sib` (the node)
         // instead of pre-read `previousSibling`/`nextSibling`. We resolve them
         // ONCE, lazily, at the first matching observer — so a childList mutation
@@ -33528,7 +33716,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // still synchronous with the mutation (insert: after `__dom_append`;
         // remove: before `__dom_detach`, since moNotify runs inside moChildRemove
         // before the detach), so the snapshot is spec-correct.
-        let sibDone = false, prevSib = null, nextSib = null;
+        let queued = false, prevSib = null, nextSib = null;
         // Resolve the record's type to booleans ONCE — moNotify runs per mutation
         // and the inner loop is per (observer × registration), so re-comparing
         // the `rec.type` string each iteration was the bulk of its cost.
@@ -33536,8 +33724,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i = 0; i < MO.length; i++) {
             const o = MO[i].deref();
             if (!o) { MO.splice(i--, 1); continue; }
-            const regs = internalsFor(o).targets;
-            let matched = false, wantOld = false, rank = Infinity, order = Infinity;
+            const state = internalsFor(o), regs = state.targets;
+            let matched = false, wantOld = false;
             for (let j = 0; j < regs.length; j++) {
                 const opts = regs[j];
                 const target = opts.target.deref();
@@ -33550,25 +33738,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (isAttr && opts.attributeFilter && (rec.attributeNamespace != null ||
                     opts.attributeFilter.indexOf(rec.attributeName) < 0)) continue;
                 matched = true;
-                if (distance < rank || (distance === rank && opts.order < order)) {
-                    rank = distance; order = opts.order;
-                }
                 if ((isAttr && opts.attributeOldValue) ||
                     (!isCL && !isAttr && opts.characterDataOldValue)) wantOld = true;
             }
             if (!matched) continue;
-            interested.push({observer: o, wantOld, rank, order});
-        }
-        interested.sort((a, b) => a.rank - b.rank || a.order - b.order);
-        for (const entry of interested) {
-            const o = entry.observer;
-            if (rec.__sib !== undefined && !sibDone) {
-                sibDone = true;
+            if (rec.__sib !== undefined && !queued) {
                 const s = rec.__sib;
                 prevSib = s ? wrap(__dom_prev(nodeIds.get(s))) : null;
                 nextSib = s ? wrap(__dom_next(nodeIds.get(s))) : null;
             }
-            internalsFor(o).records.push({
+            state.records.push({
                 type: rec.type,
                 target: rec.target,
                 addedNodes: rec.addedNodes || MO_EMPTY,
@@ -33577,14 +33756,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 nextSibling: rec.__sib !== undefined ? nextSib : (rec.nextSibling || null),
                 attributeName: rec.attributeName || null,
                 attributeNamespace: rec.attributeNamespace == null ? null : rec.attributeNamespace,
-                oldValue: entry.wantOld ? (rec.oldValue === undefined ? null : rec.oldValue) : null,
+                oldValue: wantOld ? (rec.oldValue === undefined ? null : rec.oldValue) : null,
             });
             moPending.add(o);
+            queued = true;
         }
-        // The algorithm queues the shared microtask even if the interested
-        // observer map is empty. A later mutation in this job must retain its
-        // position relative to intervening Promise jobs.
-        moEnqueue();
+        // With no interested observer, this mutation has no notification
+        // step and cannot move a later delivery ahead of other microtasks.
+        if (queued) moEnqueue();
     }
 
     // Emission helpers used by the mutation wrappers. Each bails on the
@@ -33615,12 +33794,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 previousSibling: null, nextSibling: null });
             moNotify({ type: "childList", target: parent, addedNodes: nodes, removedNodes: [old],
                 previousSibling: previous, nextSibling: reference });
-        } else moEnqueue();
+        }
         finishDeferredInsertion(scripts);
         return old;
     }
     function moChildInsert(parent, node) {        // call AFTER the insert
-        if (!MO.length || !moHasChildList) { moEnqueue(); return; }
+        if (!MO.length || !moHasChildList) return;
         // `__sib: node` defers prev/next-sibling capture into moNotify (resolved
         // only if some observer matches — see there). Was: eager
         // `previousSibling: node.previousSibling, …`, 2 syscalls + 2 wraps on
@@ -33628,26 +33807,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         moNotify({ type: "childList", target: parent, addedNodes: [node], __sib: node });
     }
     function moChildRemove(parent, node) {        // call BEFORE the detach
-        if (!MO.length) { moEnqueue(); return; }
+        if (!MO.length) return;
         moRetainTransient(parent, node);
-        if (!moHasChildList) { moEnqueue(); return; }
+        if (!moHasChildList) return;
         moNotify({ type: "childList", target: parent, removedNodes: [node], __sib: node });
     }
     function moChildBulk(target, removed, added) { // innerHTML / textContent / insertAdjacentHTML
-        if (!MO.length) { moEnqueue(); return; }
+        if (!MO.length) return;
         for (const node of removed) moRetainTransient(target, node);
-        if (!moHasChildList) { moEnqueue(); return; }
+        if (!moHasChildList) return;
         if (!removed.length && !added.length) return;
         moNotify({ type: "childList", target, addedNodes: added, removedNodes: removed });
     }
     // DOM #queue-an-attribute-mutation-record: the attribute's local name and namespace.
     function moAttr(target, name, oldValue, namespace = null) {
         svgReflectedAttributeChanged(target, name, namespace);
-        if (!MO.length || !moHasAttributes) { moEnqueue(); return; }
+        if (!MO.length || !moHasAttributes) return;
         moNotify({ type: "attributes", target, attributeName: name, attributeNamespace: namespace, oldValue });
     }
     function moCharData(target, oldValue) {
-        if (!MO.length || !moHasCharacterData) { moEnqueue(); return; }
+        if (!MO.length || !moHasCharacterData) return;
         moNotify({ type: "characterData", target, oldValue });
     }
 
@@ -33655,22 +33834,44 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(observer).targets = internalsFor(observer).targets.filter(reg => reg.target.deref() !== undefined);
         __dom_observer_targets(observer, Array.from(new Set(internalsFor(observer).targets.map(reg => reg.id))));
     }
+    function moRemoveTransients(observer) {
+        const state = internalsFor(observer);
+        if (!state.targets.some(reg => reg.source)) return;
+        state.targets = state.targets.filter(reg => !reg.source);
+        moRetainTargets(observer);
+    }
     function moRetainTransient(parent, removed) {
+        const removedId = nodeIds.get(removed);
+        let weakRemoved;
         for (let i = 0; i < MO.length; i++) {
             const observer = MO[i].deref();
             if (!observer) { MO.splice(i--, 1); continue; }
             const regs = internalsFor(observer).targets;
             const length = regs.length;
-            let added = false;
+            let existingSources = null, added = false;
             for (let j = 0; j < length; j++) {
-                const source = regs[j], target = source.target.deref();
-                if (!source.subtree || !target || !(target === parent || moIsAncestor(target, parent))) continue;
-                regs.push(Object.assign({}, source, {target: new WeakRef(removed), id: nodeIds.get(removed),
-                    source, order: ++moRegistrationSequence}));
+                const registration = regs[j], target = registration.target.deref();
+                if (!registration.subtree || !target || !(target === parent || moIsAncestor(target, parent))) continue;
+                // DOM #add-transient-registered-observers uses the original
+                // registration even if another detached subtree moved again.
+                const source = registration.source || registration;
+                if (existingSources === null) {
+                    existingSources = new Set();
+                    for (const reg of regs) {
+                        if (reg.id === removedId && reg.source) existingSources.add(reg.source);
+                    }
+                }
+                if (existingSources.has(source)) continue;
+                existingSources.add(source);
+                if (weakRemoved === undefined) weakRemoved = new WeakRef(removed);
+                regs.push(Object.assign({}, source, {target: weakRemoved, id: removedId, source}));
                 added = true;
             }
             if (added) {
                 moRetainTargets(observer);
+                // A removal can require cleanup without producing a record.
+                moPending.add(observer);
+                moEnqueue();
             }
         }
     }
@@ -33678,12 +33879,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         constructor(cb) {
             if (typeof cb !== "function")
                 throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not a function");
-            internalsFor(this).cb = cb;
-            internalsFor(this).windowState = activeWindowState();
-            internalsFor(this).records = [];
-            internalsFor(this).targets = []; // array of registrations: { target, childList, … }
-            internalsFor(this).reference = new WeakRef(this);
-            moFinalizer.register(this, internalsFor(this).reference);
+            const state = internalsFor(this);
+            state.cb = cb;
+            state.creationIndex = moCreationIndex++;
+            state.windowState = activeWindowState();
+            state.records = [];
+            state.targets = [];
+            state.reference = new WeakRef(this);
+            moFinalizer.register(this, state.reference);
         }
         observe(target, options) {
             if (!target || typeof nodeIds.get(target) !== "number")
@@ -33710,14 +33913,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.");
             // Re-observing the same node REPLACES its options (spec). Records
             // already queued for this observer survive (not the registration).
-            const reg = { target: new WeakRef(target), id: nodeIds.get(target), order: ++moRegistrationSequence,
+            const reg = { target: new WeakRef(target), id: nodeIds.get(target),
                 childList, attributes, characterData, subtree,
                 attributeOldValue, characterDataOldValue, attributeFilter };
             let replaced = false;
             for (let i = 0; i < internalsFor(this).targets.length; i++) {
                 if (!internalsFor(this).targets[i].source && internalsFor(this).targets[i].target.deref() === target) {
                     const source = internalsFor(this).targets[i];
-                    reg.order = source.order;
                     internalsFor(this).targets[i] = reg;
                     internalsFor(this).targets = internalsFor(this).targets.filter(entry => entry.source !== source);
                     replaced = true; break;
@@ -33952,15 +34154,73 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Intersection Observer §§3.2.7–3.2.8: containing block overflow clips
     // affect intersectionRect/ratio, while the target's own bounding box
     // and the observer root bounds determine isIntersecting.
+    function intersectionViewport() {
+        return [windowAttributes.scrollX, windowAttributes.scrollY,
+            windowViewportDimension("width"), windowViewportDimension("height")];
+    }
+    // CSS Containment 2 queues a separate task when rendering changes its
+    // skip state. Keep the sampled boolean even if another frame follows.
+    function queueContentVisibilityChanges(changes) {
+        if (!changes) return 0;
+        for (let i = 1; i < changes.length; i += 2) {
+            const target = wrap(changes[i]), skipped = changes[i + 1];
+            __queue_dom_task(() => {
+                if (target && __dom_is_connected(nodeIds.get(target))) {
+                    const event = createTrustedEvent(ContentVisibilityAutoStateChangeEvent,
+                        "contentvisibilityautostatechange", {skipped});
+                    dispatch(target, event, false);
+                }
+            });
+        }
+        return changes[0] ? 1 : 0;
+    }
+    function contentVisibilitySteps(apply, sample) {
+        const [x, y, width, height] = sample ? intersectionViewport() : [0, 0, 0, 0];
+        const selection = documentSelections.get(g.document);
+        const range = selection && selectionState(selection).range;
+        const boundary = range && rangeState(range);
+        const hasSelection = boundary && !rangeIsCollapsed(boundary);
+        const result = __dom_content_visibility_update(nodeIds.get(g.document), x, y, width, height,
+            (apply ? 1 : 0) | (sample ? 2 : 0), hasSelection ? nodeIds.get(boundary.startNode) : null,
+            hasSelection ? boundary.startOffset : 0, hasSelection ? nodeIds.get(boundary.endNode) : null,
+            hasSelection ? boundary.endOffset : 0);
+        return queueContentVisibilityChanges(result);
+    }
+    trust.applyContentVisibility = function (localOnly = false) {
+        if (!localOnly) return updateDocumentObservers("applyContentVisibility");
+        return contentVisibilitySteps(true, false);
+    };
+    trust.updateContentVisibility = function (localOnly = false, applyPending = true) {
+        if (!localOnly) return updateDocumentObservers("updateContentVisibility", applyPending);
+        return contentVisibilitySteps(applyPending, true);
+    };
+    trust.intersectionViewportFor = function (documentId) {
+        return nodeIds.get(g.document) === documentId ? intersectionViewport() : null;
+    };
+    function explicitDocumentIntersectionViewport(documentId) {
+        const local = trust.intersectionViewportFor(documentId);
+        if (local) return local;
+        const frameId = __dom_frame_owner(documentId);
+        const frame = frameId == null ? null : wrap(frameId);
+        const child = frame && internalsOf(frame).contentRealmWindow;
+        if (child && sameOriginWindow(child)) {
+            const viewport = trustOf(child)?.intersectionViewportFor(documentId);
+            if (viewport) return viewport;
+        }
+        for (let ancestor = messageWindowState.parent(); ancestor; ancestor = ancestor.parent()) {
+            if (!sameOriginWindow(ancestor.window)) continue;
+            const viewport = trustOf(ancestor.window)?.intersectionViewportFor(documentId);
+            if (viewport) return viewport;
+        }
+        return null;
+    }
     trust.updateIntersections = function (localOnly = false) {
         if (!localOnly) return updateDocumentObservers("updateIntersections");
         ioInitialUpdatePending = false;
         const lazyQueued = updateLazyImages();
         if (!IO.length) return lazyQueued;
         let queued = lazyQueued;
-        const sx = windowAttributes.scrollX, sy = windowAttributes.scrollY;
-        const vw = windowViewportDimension("width"), vh = windowViewportDimension("height");
-        const viewport = [0, 0, vw, vh];
+        const ownViewport = intersectionViewport();
         const observers = IO.slice();
         for (let oi = 0; oi < observers.length; oi++) {
             const o = observers[oi];
@@ -33969,6 +34229,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const elementRoot = state.rootType === 1;
             const rootId = elementRoot ? nodeIds.get(state.root) : null;
             const documentId = state.rootType === 9 ? nodeIds.get(state.root) : null;
+            // A same-origin child Document can be the explicit root even
+            // when its observing script belongs to a different Window.
+            const dimensions = documentId === null ? ownViewport : explicitDocumentIntersectionViewport(documentId);
+            if (!dimensions) continue;
+            const [sx, sy, vw, vh] = dimensions;
+            const viewport = [0, 0, vw, vh];
             const ths = o.thresholds;
             const entries = [];
             const targets = internalsFor(o).targets.slice();
@@ -33990,7 +34256,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 };
                 const [tL, tT, tW, tH] = dr || [0, 0, 0, 0];
                 const tR = tL + tW, tB = tT + tH;
-                const isIx = !!dr && !!root && tR >= rL && tL <= rR && tB >= rT && tT <= rB;
+                const isIx = !!dr && !!root && !geometry[3] && tR >= rL && tL <= rR && tB >= rT && tT <= rB;
                 const [cL, cT, cW, cH] = clip || [0, 0, 0, 0];
                 const iL = Math.max(cL, rL), iT = Math.max(cT, rT);
                 const iR = Math.min(cL + cW, rR), iB = Math.min(cT + cH, rB);
@@ -34068,7 +34334,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // fetch-time size for the page's whole life — a few rows taller than the
     // browser view (the startup screen's layout), so "the app's bottom" sat
     // short of the engine's and geometry-driven reveals aimed past the reader.
-    trust.setViewport = function (w, h) {
+    trust.setViewport = function (w, h, initializing = false) {
         w = +w || 0; h = +h || 0;
         // HTML #the-page: a non-rendered child navigable has a zero-size
         // viewport. Do not retain its former dimensions when it is hidden.
@@ -34079,6 +34345,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Child viewport geometry is owned by its embedding fragment.
         if (!realmRootFrame && !trust.__activeFrame) setLayoutViewport(w, h);
         windowViewportWidth = w; windowViewportHeight = h;
+        if (initializing) {
+            if (trust.screenOrientationChange) trust.screenOrientationChange(true);
+            return;
+        }
         try { dispatch(g, new Event("resize"), false); }
         catch (e) { reportException(e, "resize handler"); }
         // CSSOM View #run-the-resize-steps: the visual viewport's width and
@@ -34173,6 +34443,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const targets = internalsFor(o).targets.slice();
             for (let ti = 0; ti < targets.length; ti++) {
                 const rec = targets[ti];
+                // CSS Containment 2 #cv-notes: keep the last reported size
+                // frozen while this target is in skipped contents.
+                if (__dom_in_skipped_contents(nodeIds.get(rec.el), true)) continue;
                 let r = null;
                 try { r = (rec.el && rec.el.getBoundingClientRect) ? rec.el.getBoundingClientRect() : null; } catch (e) { r = null; }
                 const w = r ? r.width : 0, h = r ? r.height : 0;
@@ -37911,9 +38184,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // which HTML's step 9 names), in their one- and two-keyword forms.
     const BLOCK_LEVEL_DISPLAYS = /^(block|flow-root|list-item|table|flex|grid|table-caption)$|^block\s/;
     function renderedTextCollection(node, items, context) {
+        // CSS Containment 2 #cv-notes: skipped contents do not contribute to
+        // innerText. Auto contents remain available to user selection/copy.
+        if (__dom_in_skipped_contents(nodeIds.get(node), !context.cut)) return;
         if (node.nodeType === 3) {
             const parent = flatTreeParentElement(node);
-            if (!parent || !context.rendered(parent) || computedOf(parent, "visibility") !== "visible") return;
+            // A slot or other display:contents element can supply the style
+            // of text that participates in its ancestor's formatting context.
+            let box = parent;
+            while (box && !context.rendered(box) && computedOf(box, "display") === "contents")
+                box = flatTreeParentElement(box);
+            if (!box || !context.rendered(box) || computedOf(parent, "visibility") !== "visible") return;
             const whiteSpace = computedOf(parent, "white-space") || "normal";
             let text = context.cut ? context.cut(node) : node.data;
             if (text === null) return;
@@ -37924,13 +38205,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
         if (node.nodeType !== 1 && node.nodeType !== 11) return;
-        const children = node.nodeType === 1 && context.rendered(node) && __dom_shadow_root(elementIdentity(node)) !== null
+        const name = node.nodeType === 1 ? htmlElementName(node) : "";
+        const assigned = name === "slot" ? slotAssignedNodes(node, false) : null;
+        const children = assigned?.length ? assigned : node.nodeType === 1 && __dom_shadow_root(elementIdentity(node)) !== null
             ? flatTreeChildren(node) : Array.from(node.childNodes);
         if (node.nodeType === 11) {
             for (let i = 0; i < children.length; i++) renderedTextCollection(children[i], items, context);
             return;
         }
-        const name = htmlElementName(node);
         const display = computedOf(node, "display");
         const rendered = context.rendered(node);
         const inner = [];
@@ -38316,13 +38598,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (let a = flatTreeParentElement(this); a; a = flatTreeParentElement(a)) {
                 const cv = computedOf(a, "content-visibility");
                 if (cv === "hidden") return false;
-                if (contentVisibilityAuto && cv === "auto") return false;
             }
             if ((checkOpacity || opacityProperty)) {
                 for (let e = this; e; e = flatTreeParentElement(e))
                     if (parseFloat(computedOf(e, "opacity")) === 0) return false;
             }
             if ((checkVisibilityCSS || visibilityProperty) && computedOf(this, "visibility") !== "visible") return false;
+            if (contentVisibilityAuto && __dom_in_skipped_contents(nodeIds.get(this), true)) return false;
             return true;
         } }.checkVisibility});
     // HTML #dom-element-gethtml / #dom-shadowroot-gethtml: the HTML fragment

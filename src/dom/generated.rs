@@ -1,8 +1,15 @@
-//! CSS Lists 3 #creating-counters and CSS Content 3 #quote-values.
-//! Counters follow the flattened tree, including generated first/last children.
-//! CSSWG snapshot 81c27f686901 (2026-09-06).
+//! CSS Lists 3 #creating-counters, CSS Content 3 #quote-values and CSS
+//! Containment 2 #containment-style. Counters and quotes follow the flattened
+//! tree, including generated first/last children.
+//! CSSWG snapshot 5e83e63e7561 (2026-11-19).
 use super::*;
 use counter_styles::{identifier, valid_name};
+
+pub(super) struct CacheEntry {
+    pub stamp: (u64, u64),
+    pub value: Generated,
+    pub check_retained_layout: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Generated {
@@ -11,6 +18,29 @@ pub(super) struct Generated {
     pub dynamic: bool,
 }
 impl Generated {
+    /// Owners whose generated boxes can change after the full flattened-tree
+    /// calculation. Earlier edits can change named counters and quote depth
+    /// in later branches, and reversed counters can also change earlier
+    /// markers (CSS Lists 3 #creating-counters; CSS Content 3 #quote-values).
+    pub(super) fn changed_origins(&self, previous: &Self) -> Vec<NodeId> {
+        fn changed_keys<'a, K: Eq + std::hash::Hash, V: PartialEq>(
+            before: &'a FxHashMap<K, V>,
+            after: &'a FxHashMap<K, V>,
+        ) -> impl Iterator<Item = &'a K> {
+            after
+                .iter()
+                .filter_map(move |(key, value)| (before.get(key) != Some(value)).then_some(key))
+                .chain(before.keys().filter(move |key| !after.contains_key(*key)))
+        }
+
+        changed_keys(&previous.content, &self.content)
+            .map(|&(node, _)| node)
+            .chain(changed_keys(&previous.list_items, &self.list_items).copied())
+            .collect::<FxHashSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn retained_bytes(&self) -> usize {
         self.content.capacity() * std::mem::size_of::<((NodeId, u8), Vec<GeneratedContent>)>()
             + self
@@ -225,6 +255,8 @@ struct Event {
     pseudo: Option<PseudoEl>,
     parent: Option<usize>,
     previous: Option<usize>,
+    scope: usize,
+    children_scope: usize,
     reset: Vec<Change>,
     increment: Vec<Change>,
     set: Vec<Change>,
@@ -232,9 +264,15 @@ struct Event {
     tokens: Option<Vec<Token>>,
 }
 fn events(dom: &Dom) -> Vec<Event> {
-    let mut result = Vec::new();
+    let mut result: Vec<Event> = Vec::new();
     let mut previous: FxHashMap<Option<usize>, usize> = FxHashMap::default();
     let mut stack = vec![(dom.document(), None, None)];
+    let mut scopes = 0;
+    let mut new_scope = || {
+        let scope = scopes;
+        scopes += 1;
+        scope
+    };
     while let Some((id, pseudo, parent)) = stack.pop() {
         // CSS Lists 3 #marker-properties: `display` and the counter
         // properties do not apply to a marker box, only its `content`.
@@ -325,11 +363,21 @@ fn events(dom: &Dom) -> Vec<Event> {
             }
         }
         let index = result.len();
+        let scope = parent.map_or_else(&mut new_scope, |p: usize| result[p].children_scope);
+        // The principal box's own counter properties are outside its
+        // containment boundary. Pseudos, including the marker, are children.
+        let children_scope = if pseudo.is_none() && boxed && dom.used_containment(id).style {
+            new_scope()
+        } else {
+            scope
+        };
         result.push(Event {
             node: id,
             pseudo,
             parent,
             previous: parent.and_then(|_| previous.insert(parent, index)),
+            scope,
+            children_scope,
             reset,
             increment,
             set,
@@ -389,7 +437,9 @@ fn instantiate(
     let state = std::rc::Rc::make_mut(state);
     if let Some(index) = state.iter().rposition(|&i| counters[i].name == c.name) {
         let origin = counters[state[index]].creator;
-        if origin == creator || events[origin].parent == events[creator].parent {
+        if events[origin].scope == events[creator].scope
+            && (origin == creator || events[origin].parent == events[creator].parent)
+        {
             state.remove(index);
         }
     }
@@ -413,8 +463,15 @@ fn ensure(
     creator: usize,
     name: &str,
     starts: Option<&[i64]>,
+    mutation_scope: Option<usize>,
 ) -> usize {
-    if let Some(&i) = state.iter().rev().find(|&&i| counters[i].name == name) {
+    // Style containment limits writes. A read still finds the innermost
+    // same-name counter, even when its creator is outside the boundary.
+    if let Some(&i) = state.iter().rev().find(|&&i| {
+        let counter = &counters[i];
+        counter.name == name
+            && mutation_scope.is_none_or(|scope| events[counter.creator].scope == scope)
+    }) {
         return i;
     }
     instantiate(
@@ -455,6 +512,9 @@ fn list_item_ancestor_scope(
     let Some(ancestor) = ancestor else {
         return;
     };
+    if events[ancestor].scope != events[event_id].scope {
+        return;
+    }
     let Some(position) = state
         .iter()
         .rposition(|&i| counters[i].name == "list-item" && counters[i].creator == ancestor)
@@ -513,13 +573,14 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
     let mut out = Generated::default();
     let mut counters: Vec<Counter> = vec![];
     let mut states: Vec<std::rc::Rc<Vec<usize>>> = vec![];
-    let mut scopes = Vec::new();
-    let mut quote_depths: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut quote_depths = Vec::<usize>::new();
     let index = dom.style_index();
     for (event_id, event) in events.iter().enumerate() {
-        let scope = event.parent.map_or(event_id, |p| scopes[p]);
-        scopes.push(scope);
-        let depth = quote_depths.entry(scope).or_default();
+        if event.parent.is_none() {
+            debug_assert_eq!(event.scope, quote_depths.len());
+            quote_depths.push(0);
+        }
+        let mut depth = quote_depths[event.scope];
         let source = event.previous.or(event.parent);
         let mut state = source.map(|i| states[i].clone()).unwrap_or_default();
         for change in &event.reset {
@@ -544,6 +605,7 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                 event_id,
                 "list-item",
                 starts,
+                Some(event.scope),
             );
             increments.push(Change {
                 name: "list-item".into(),
@@ -560,6 +622,7 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                 event_id,
                 &change.name,
                 starts,
+                Some(event.scope),
             );
             let delta = change.value.unwrap_or(1);
             counters[i].value = counters[i].value.saturating_add(delta);
@@ -584,6 +647,7 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                 event_id,
                 &change.name,
                 starts,
+                Some(event.scope),
             );
             let value = change.value.unwrap_or(0);
             counters[i].value = value;
@@ -597,7 +661,10 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                 auto.stopped = true;
             }
         }
+        // This map is the real elements' marker values. A generated list
+        // item can increment a counter without replacing its host's value.
         if event.list_item
+            && event.pseudo.is_none()
             && let Some(&i) = state
                 .iter()
                 .rev()
@@ -629,8 +696,15 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                         separator,
                         style,
                     } => {
-                        let inner =
-                            ensure(&mut state, &mut counters, events, event_id, name, starts);
+                        let inner = ensure(
+                            &mut state,
+                            &mut counters,
+                            events,
+                            event_id,
+                            name,
+                            starts,
+                            None,
+                        );
                         if let Some(separator) = separator {
                             for (n, &i) in state
                                 .iter()
@@ -657,20 +731,20 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                         }
                     }
                     Token::Quote { open, emit } => {
-                        if !open && *depth == 0 {
+                        if !open && depth == 0 {
                             continue;
                         }
                         if !open {
-                            *depth -= 1;
+                            depth -= 1;
                         }
                         if *emit
                             && let Some((a, b)) =
-                                marks.get((*depth).min(marks.len().saturating_sub(1)))
+                                marks.get(depth.min(marks.len().saturating_sub(1)))
                         {
                             text.push_str(if *open { a } else { b });
                         }
                         if *open {
-                            *depth = depth.saturating_add(1);
+                            depth = depth.saturating_add(1);
                         }
                     }
                 }
@@ -681,6 +755,13 @@ fn run(dom: &Dom, events: &[Event], starts: Option<&[i64]>) -> (Generated, Vec<i
                 }
                 out.content.insert((event.node, p.content_slot()), items);
             }
+        }
+        quote_depths[event.scope] = depth;
+        if event.children_scope != event.scope {
+            // The initial nesting depth carries into contained content, but
+            // an opening or closing quote in it never advances the outer one.
+            debug_assert_eq!(event.children_scope, quote_depths.len());
+            quote_depths.push(depth);
         }
         states.push(state);
     }
@@ -726,6 +807,177 @@ pub(super) fn build(dom: &Dom) -> Generated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_before(dom: &Dom, expected: &[(&str, &str)]) {
+        for &(id, text) in expected {
+            assert_eq!(
+                dom.pseudo_content(dom.get_by_id(id).unwrap(), PseudoEl::Before)
+                    .as_deref(),
+                Some(text),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_counter_scopes_follow_used_style_containment() {
+        for (declaration, before) in [
+            ("contain:none", ["5", "6", "7"]),
+            ("contain:style", ["5", "5.1", "6"]),
+            ("contain:strict", ["5", "5.1", "6"]),
+            ("contain:content", ["5", "5.1", "6"]),
+            ("content-visibility:hidden", ["5", "5.1", "6"]),
+            ("content-visibility:auto", ["5", "5.1", "6"]),
+            ("display:contents;contain:style", ["4", "5", "6"]),
+            (
+                "display:contents;content-visibility:hidden",
+                ["4", "5", "6"],
+            ),
+        ] {
+            let mut dom = Dom::parse_document(&format!(
+                r#"<style>
+                    body {{counter-reset:n 4}}
+                    .step {{counter-increment:n}}
+                    .step::before {{content:counters(n,'.')}}
+                </style><div id=boundary class=step style="{declaration}">
+                    <div id=child class=step></div>
+                </div><div id=outside class=step></div>"#,
+            ));
+            let expected = [
+                ("boundary", before[0]),
+                ("child", before[1]),
+                ("outside", before[2]),
+            ];
+            assert_before(&dom, &expected);
+            if declaration == "content-visibility:auto" {
+                let boundary = dom.get_by_id("boundary").unwrap();
+                dom.set_auto_content_state(boundary, Some(false));
+                assert_before(&dom, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn generated_contained_writes_preserve_outer_reversed_counters_and_quote_depth() {
+        let dom = Dom::parse_document(
+            r#"<style>
+                body{counter-reset:reversed(n);quotes:'[' ']' '{' '}' '(' ')' '<' '>'}
+                .decrement{counter-increment:n -1}
+                .read::before{content:counters(n,'.')}
+                .scoped{contain:style}
+                .open::before{content:open-quote}
+                .close::before{content:close-quote}
+                #silent-open::before{content:no-open-quote}
+                #silent-close::before{content:no-close-quote}
+            </style><div id=first class="read decrement"></div>
+            <div class=scoped><div id=set class=read style="counter-set:n 9"></div>
+                <div id=increment class=read style="counter-increment:n 2"></div>
+                <div style="counter-reset:reversed(n)">
+                    <div id=reverse-first class="read decrement"></div>
+                    <div class=scoped>
+                        <div id=nested class=read style="counter-increment:n 3"></div>
+                    </div>
+                    <div id=reverse-last class="read decrement"></div>
+                </div>
+            </div><div id=last class="read decrement"></div>
+            <div id=outer-open class=open></div>
+            <div id=contained-open class="scoped open">
+                <div id=inner-open class=open></div>
+                <div class=scoped>
+                    <div id=silent-open></div><div id=silent-close></div>
+                    <div id=nested-quote class=open></div>
+                </div>
+                <div id=inner-close class=close></div>
+            </div>
+            <div id=outer-close class=close></div>
+            <div id=unmatched-close class=close></div>"#,
+        );
+        assert_before(
+            &dom,
+            &[
+                ("first", "2"),
+                ("set", "2.9"),
+                ("increment", "2.11"),
+                ("reverse-first", "2.2"),
+                ("nested", "2.2.3"),
+                ("reverse-last", "2.1"),
+                ("last", "1"),
+                ("outer-open", "["),
+                ("contained-open", "{"),
+                ("inner-open", "("),
+                ("nested-quote", "<"),
+                ("inner-close", ")"),
+                ("outer-close", "]"),
+                ("unmatched-close", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn generated_contained_lists_keep_markers_and_element_writes_in_order() {
+        let dom = Dom::parse_document(
+            r#"<style>
+                .scoped{contain:style}
+                #scoped-item::before{display:list-item;content:counters(list-item,'.')}
+                #scoped-item::after{counter-increment:list-item;content:counter(list-item)}
+            </style>
+            <ol start=5 class=scoped><li id=a></li><li id=b value=8></li><li id=c></li></ol>
+            <ol start=10><li id=scoped-item class=scoped></li>
+                <div class=scoped><li id=d></li><li id=e></li></div><li id=f></li>
+            </ol>
+            <ol reversed start=12 class=scoped><li id=g></li><li id=h></li></ol>"#,
+        );
+        for (id, value) in [
+            ("a", 1),
+            ("b", 8),
+            ("c", 9),
+            ("scoped-item", 10),
+            ("d", 1),
+            ("e", 2),
+            ("f", 11),
+            ("g", 1),
+            ("h", 2),
+        ] {
+            assert_eq!(
+                dom.generated_values().list_items[&dom.get_by_id(id).unwrap()],
+                value,
+                "{id}"
+            );
+        }
+        assert_before(&dom, &[("scoped-item", "10.1")]);
+        assert_eq!(
+            dom.pseudo_content(dom.get_by_id("scoped-item").unwrap(), PseudoEl::After)
+                .as_deref(),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn generated_counters_and_quotes_follow_slotted_containment_and_live_changes() {
+        let mut dom = Dom::parse_document(
+            r#"<style>
+                body{counter-reset:n 3;quotes:'[' ']' '{' '}'}
+                .count{counter-increment:n}
+                #opener::before{content:open-quote}
+                #assigned::before{content:counters(n,'.') open-quote}
+                #outside::before{content:counter(n) close-quote}
+            </style><div id=opener></div>
+            <div id=host><div id=assigned class=count slot=body></div></div>
+            <div id=outside class=count></div>"#,
+        );
+        let root = dom.attach_shadow(dom.get_by_id("host").unwrap());
+        let wrapper = dom.create_element("div");
+        let slot = dom.create_element("slot");
+        dom.set_attr(slot, "name", "body");
+        dom.set_attr(wrapper, "style", "contain:style");
+        dom.append(wrapper, slot);
+        dom.append(root, wrapper);
+
+        assert_before(&dom, &[("assigned", "3.1{"), ("outside", "4]")]);
+        dom.set_attr(wrapper, "style", "contain:none");
+        assert_before(&dom, &[("assigned", "4{"), ("outside", "5}")]);
+    }
+
     #[test]
     fn generated_counters_preserve_scope_order_visibility_and_mutations() {
         let mut dom = Dom::parse_document(

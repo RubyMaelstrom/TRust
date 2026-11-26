@@ -117,7 +117,7 @@ pub(crate) use memo::box_style_bytes;
 /// has no such function.
 pub(crate) const DEFERRED_TRANSFORM_INTERPOLATION: &str = "-trust-interpolate-matrix";
 pub(crate) const DEFERRED_TRANSFORM_ACCUMULATION: &str = "-trust-accumulate-matrix";
-pub(crate) use style::{BoxStyle, InlineStyle, Pos, StyleSource, pseudo_units};
+pub(crate) use style::{BoxStyle, Containment, InlineStyle, Pos, StyleSource, pseudo_units};
 pub(crate) use transform::serialize_list as serialize_transform_list;
 pub(crate) use tree_cache::BoxTreeCache;
 
@@ -427,6 +427,9 @@ pub struct RichEditorPresentation {
     pub caret_color: crate::render::PaintColor,
     pub origin: crate::core::CssPoint,
     pub width: f32,
+    /// CSS Containment 2 #skips-its-contents suppresses native editor paint
+    /// along with the canonical glyphs, while the principal box can focus.
+    pub contents_skipped: bool,
     /// A single unformatted editing paragraph can present a pending native
     /// edit using its existing CSS text style while the actor handles input.
     pub pending_text: Option<PendingEditorText>,
@@ -548,22 +551,28 @@ pub(crate) fn rich_editor_presentation(
             dom.input_type(node).as_str(),
             "text" | "search" | "email" | "url" | "tel" | "password" | "number"
         );
+    let contents_skipped = dom.skips_contents(node) || dom.inside_skipped_contents(node);
     if native_input {
         let bounds = layout.boxes.get(&node)?;
-        let (origin, clip) = layout.paint.primitives.iter().find_map(|command| {
-            if let crate::render::DisplayCommand::GlyphRun {
-                node: id,
-                origin,
-                clip,
-                ..
-            } = command
-                && *id == node
-            {
-                Some((*origin, *clip))
-            } else {
-                None
-            }
-        })?;
+        let (origin, clip) = layout
+            .paint
+            .primitives
+            .iter()
+            .find_map(|command| {
+                if let crate::render::DisplayCommand::GlyphRun {
+                    node: id,
+                    origin,
+                    clip,
+                    ..
+                } = command
+                    && *id == node
+                {
+                    Some((*origin, *clip))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| contents_skipped.then_some((crate::core::CssPoint::default(), None)))?;
         let control = style::InlineStyle::derive(dom, node, &style::InlineStyle::root(), base);
         let style = control.text_style();
         let placeholder_style = control.placeholder(dom).text_style();
@@ -584,6 +593,7 @@ pub(crate) fn rich_editor_presentation(
                 origin.y - bounds.top as f32,
             ),
             width: clip.map_or(bounds.width as f32, |clip| clip.width),
+            contents_skipped,
             pending_text: None,
             native_input: Some(NativeInputPresentation {
                 node,
@@ -671,6 +681,7 @@ pub(crate) fn rich_editor_presentation(
                 content.y - bounds.top as f32,
             ),
             width: content.width,
+            contents_skipped,
             pending_text: Some(PendingEditorText {
                 // The paint already depicts the normalized API value. Its
                 // default child text may differ after a user or script edit.
@@ -751,6 +762,11 @@ pub(crate) fn rich_editor_presentation(
                             .any(|token| token.eq_ignore_ascii_case("text"))
                     })
         });
+    // HTML #links-created-by-a-and-area-elements: an anchor with href=""
+    // still creates a hyperlink, even though its script click metadata also
+    // uses an empty string. Keep anchor editing hosts on the normal layout.
+    let host_creates_hyperlink =
+        dom.tag_name(node) == Some("a") && dom.attr(node, "href").is_some();
     let plain = nodes.iter().all(|&id| {
         if id == node {
             return true;
@@ -791,7 +807,8 @@ pub(crate) fn rich_editor_presentation(
                         .and_then(|number| number.parse::<f32>().ok())
                         .is_some_and(|width| width == 0.0)
                 })
-    }) && !glyph_dependent_paint;
+    }) && !glyph_dependent_paint
+        && !host_creates_hyperlink;
     let text_nodes = nodes
         .iter()
         .copied()
@@ -818,6 +835,7 @@ pub(crate) fn rich_editor_presentation(
         caret_color: color,
         origin: crate::core::CssPoint::new(line.x - host.x, line.y - host.y),
         width: host.content_size.map_or(host.w, |s| s[0]),
+        contents_skipped,
         pending_text,
         native_input: None,
         textarea: None,
@@ -1898,6 +1916,221 @@ mod tests {
     include!("servo_regressions.rs");
     use super::*;
     use crate::layout2::{Item, ItemKind, display_width};
+
+    #[test]
+    fn content_visibility_hidden_keeps_principal_boxes_but_skips_paint_and_hits() {
+        use crate::render::{DisplayCommand, PaintBrush, PaintColor};
+
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+                  body { margin:0 }
+                  #host, #object { display:block; content-visibility:hidden;
+                     width:68px;height:32px;background:#24ac7e }
+                  #child { display:block;width:44px;height:22px;visibility:visible }
+                  #escape, #host::after { position:fixed;z-index:8;inset:0;
+                     background:#f21d43 }
+                  #host::after { content:'GENERATED' }
+                </style>
+                <button id=host>DIRECT<span id=child tabindex=0>DESCENDANT</span>
+                    <span id=escape>ESCAPED</span></button>
+                <svg id=object width=68 height=32 viewBox='0 0 68 32'>
+                    <rect width=68 height=32 fill='#cc3388'/></svg>
+                <a href='/one' id=shown>VISIBLE</a>"#,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(320.0, 200.0),
+            &forms,
+            &controls,
+            &Default::default(),
+        );
+        let [host, object, child, escape, shown] =
+            ["host", "object", "child", "escape", "shown"].map(|id| dom.get_by_id(id).unwrap());
+        assert!(dom.skips_contents(host));
+        assert!(dom.skips_contents(object));
+        assert!(layout.boxes[&host].width >= 68.0);
+        assert_eq!(
+            layout.boxes[&child].width, 44.0,
+            "explicit geometry remains available"
+        );
+        let commands = layout
+            .paint
+            .primitives
+            .iter()
+            .chain(&layout.paint.fixed_primitives);
+        let commands = commands.collect::<Vec<_>>();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(
+                    command,
+                    DisplayCommand::Fill {
+                        brush: PaintBrush::Solid(PaintColor::Rgba(36, 172, 126, 255)),
+                        ..
+                    } | DisplayCommand::FillRect {
+                        color: PaintColor::Rgba(36, 172, 126, 255),
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert!(!commands.iter().any(|command| matches!(command,
+            DisplayCommand::Image { node, .. } if *node == object)));
+        let glyphs = commands
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(glyphs, "VISIBLE");
+        assert!(commands.iter().any(|command| matches!(command,
+            DisplayCommand::HitRegion(region) if region.node == host)));
+        assert!(!commands.iter().any(|command| matches!(command,
+            DisplayCommand::HitRegion(region) if region.node == child || region.node == escape)));
+        assert_eq!(dom.sequential_focus_order(&layout.boxes), [host, shown]);
+        let semantics = crate::accessibility::SemanticTree::for_document(
+            &dom,
+            &layout.boxes,
+            &forms,
+            &controls,
+            None,
+        );
+        let host_semantics = semantics
+            .nodes
+            .iter()
+            .find(|node| node.dom_node == Some(host))
+            .unwrap();
+        assert!(host_semantics.name.is_empty());
+        assert!(
+            !semantics
+                .nodes
+                .iter()
+                .any(|node| node.dom_node == Some(child))
+        );
+
+        let terminal = lay_out_document(
+            &dom,
+            &base,
+            TerminalViewport::new(40, 12, 8.0, 16.0),
+            &forms,
+            &controls,
+            &Default::default(),
+            &Default::default(),
+        );
+        let text = terminal
+            .rows
+            .iter()
+            .chain(terminal.fixed.iter().flat_map(|item| &item.rows))
+            .flat_map(|row| &row.items)
+            .map(|item| item.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("VISIBLE"), "{text:?}");
+        for hidden in ["DIRECT", "DESCENDANT", "ESCAPED", "GENERATED"] {
+            assert!(!text.contains(hidden), "{text:?}");
+        }
+
+        dom.set_attr(host, "style", "content-visibility:visible");
+        let revealed = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(320.0, 200.0),
+            &forms,
+            &controls,
+            &Default::default(),
+        );
+        assert!(
+            revealed
+                .paint
+                .primitives
+                .iter()
+                .any(|command| matches!(command,
+            DisplayCommand::HitRegion(region) if region.node == child))
+        );
+    }
+
+    #[test]
+    fn content_visibility_hidden_ancestor_omits_top_layer_boxes() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><section style='content-visibility:hidden'>\
+             <dialog id=dialog open>TOP LAYER</dialog></section>",
+        );
+        let dialog = dom.get_by_id("dialog").unwrap();
+        dom.set_dialog_modal(dialog, true);
+        let layout = lay_out_graphical(
+            &dom,
+            &Url::parse("https://example.test/").unwrap(),
+            Viewport::new(320.0, 200.0),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
+        assert!(!layout.boxes.contains_key(&dialog));
+        assert!(layout.paint.top_layer.is_empty());
+    }
+
+    #[test]
+    fn content_visibility_hidden_on_pseudo_keeps_its_surface() {
+        use crate::render::{DisplayCommand, PaintBrush, PaintColor};
+
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+                #host::before { display:inline-block; content:'GENERATED';
+                  width:64px;height:30px;content-visibility:hidden;background:#24ac7e }
+                </style><p id=host>VISIBLE</p>"#,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(320.0, 200.0),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
+        assert!(layout.paint.primitives.iter().any(|command| matches!(
+            command,
+            DisplayCommand::Fill {
+                brush: PaintBrush::Solid(PaintColor::Rgba(36, 172, 126, 255)),
+                ..
+            } | DisplayCommand::FillRect {
+                color: PaintColor::Rgba(36, 172, 126, 255),
+                ..
+            }
+        )));
+        let painted = layout
+            .paint
+            .primitives
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::GlyphRun { shaped, .. } => Some(shaped.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(painted, "VISIBLE");
+
+        let terminal = lay_out_document(
+            &dom,
+            &base,
+            TerminalViewport::new(40, 12, 8.0, 16.0),
+            &[],
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let text = terminal
+            .rows
+            .iter()
+            .flat_map(|row| &row.items)
+            .map(|item| item.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("VISIBLE"), "{text:?}");
+        assert!(!text.contains("GENERATED"), "{text:?}");
+    }
 
     #[test]
     fn overflow_clip_axes_match_shorthand_and_longhand_reads() {
@@ -6175,6 +6408,60 @@ mod tests {
         let inline_box = "<!doctype html><style>body{margin:0}</style>\
                           <span style='contain:layout'><div id=a style='position:absolute;left:5px;top:5px;width:1px;height:1px'></div></span>";
         assert_eq!(rects(inline_box, &["a"])[0].0, 5.0);
+    }
+
+    #[test]
+    fn contain_intrinsic_size_supplies_content_sizes_to_each_layout_context() {
+        let html = "<!doctype html><style>body{margin:0}\
+             .contained {contain:size; width:max-content; height:max-content; \
+              contain-intrinsic-size:var(--size, 16px 23px); padding:3px}\
+             .child {width:100px;height:50px}</style>\
+             <div id=block class=contained><div class=child></div></div>\
+             <div id=flex class=contained style='display:flex'><div class=child></div></div>\
+             <div id=grid class=contained style='display:grid;grid-template-columns:140px'>\
+               <div class=child></div></div>\
+             <div style='display:flex;align-items:start'>\
+               <span id=flex-item class=contained><span class=child style='display:block'></span></span>\
+             </div>\
+             <div style='display:grid;place-items:start'>\
+               <span id=grid-item class=contained><span class=child style='display:block'></span></span>\
+             </div>\
+             <div id=min class=contained style='width:100px;min-height:30px'>\
+               <div class=child></div></div>\
+             <div id=vertical class=contained style='writing-mode:vertical-rl;\
+               contain:inline-size; contain-intrinsic-inline-size:25px'>\
+               <div class=child></div></div>\
+             <img id=image class=contained src=i.png style='--size:19px 11px'>\
+             <img id=partial class=contained src=i.png style='contain:inline-size'>\
+             <canvas id=canvas class=contained width=100 height=50></canvas>\
+             <iframe id=frame class=contained style='border:0'></iframe>\
+             <select id=select class=contained style='padding:0;border:0'></select>\
+             <div id=columns class=contained style='columns:60px 2; column-gap:5px;\
+                contain-intrinsic-width:none'></div>";
+        let dom = Dom::parse_document(html);
+        let images = HashMap::from([(String::from("http://e.com/i.png"), (300, 100))]);
+        let layout = lay_graphical(html, 800.0, &images);
+        for (id, expected) in [
+            ("block", (22.0, 29.0)),
+            ("flex", (22.0, 29.0)),
+            ("grid", (22.0, 29.0)),
+            ("flex-item", (22.0, 29.0)),
+            ("grid-item", (22.0, 29.0)),
+            ("min", (106.0, 36.0)),
+            ("vertical", (106.0, 31.0)),
+            ("image", (25.0, 17.0)),
+            ("partial", (22.0, 106.0)),
+            ("canvas", (22.0, 29.0)),
+            ("frame", (22.0, 29.0)),
+            ("select", (16.0, 23.0)),
+            ("columns", (131.0, 29.0)),
+        ] {
+            let rect = layout
+                .boxes
+                .get(&dom.get_by_id(id).unwrap())
+                .unwrap_or_else(|| panic!("missing border box for {id}"));
+            assert_eq!((rect.width, rect.height), expected, "{id}");
+        }
     }
 
     #[test]

@@ -309,6 +309,21 @@ fn piece_rect(f: &Frag, line: &LineFrag, p: &super::inline::Piece) -> Rect {
     }
 }
 
+pub(super) fn replaced_padding_box(
+    fragment: &Frag,
+    line: &LineFrag,
+    piece: &super::inline::Piece,
+) -> Option<CssRect> {
+    let replaced = piece.replaced_box?;
+    let padding = piece_rect(fragment, line, piece).outset(replaced.outsets().1);
+    Some(CssRect::new(
+        padding.x0,
+        padding.y0,
+        (padding.x1 - padding.x0).max(0.),
+        (padding.y1 - padding.y0).max(0.),
+    ))
+}
+
 /// Fold a rectangle into a `NodeId → Rect` map (union on collision — an
 /// element that generates several fragments reports their bounding box).
 fn add(map: &mut FxHashMap<NodeId, Rect>, node: NodeId, r: Rect) {

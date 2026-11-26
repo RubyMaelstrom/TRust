@@ -50,6 +50,7 @@ impl Dom {
         if old == target {
             return;
         }
+        self.note_auto_content_focus_change(old, target);
         let old_outline = self.focused_outline_target(document);
         if let Some(node) = target {
             self.focused_areas.insert(document, node);
@@ -302,6 +303,9 @@ impl Dom {
         let mut walk = self.children(self.document());
         walk.reverse();
         while let Some(node) = walk.pop() {
+            if self.inside_hidden_contents(node) {
+                continue;
+            }
             let children = if let Some(root) = self.shadow_root(node) {
                 self.children(root)
             } else if self.tag_name(node) == Some("slot") {
