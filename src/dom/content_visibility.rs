@@ -52,11 +52,61 @@ fn declaration_may_be_hidden(value: &str) -> bool {
 fn may_declare_visibility_override(text: &str) -> bool {
     // CSS Cascade 5 #all-shorthand can also declare this longhand. The
     // lexical check rejects only impossible input, including escaped names.
-    may_declare_content_visibility(text)
-        || text
+    if !may_declare_content_visibility(text)
+        && !text
             .as_bytes()
             .windows(3)
             .any(|word| word.eq_ignore_ascii_case(b"all"))
+    {
+        return false;
+    }
+    if text.len() > 16 * 1024 {
+        return true;
+    }
+    // CSS Syntax 3 #consume-declaration starts with an identifier and a
+    // colon. Probe those tokens, including escaped names and nested blocks,
+    // without treating an incidental value (e.g. transition:all) or part
+    // of a custom-property name as a possible declaration. This is a
+    // necessary-token test only: uncertain or expensive sources still use
+    // the canonical cascade.
+    fn prove_absent(
+        input: &mut cssparser::Parser<'_>,
+        tokens: &mut usize,
+    ) -> Result<(), cssparser::ParseError<()>> {
+        use cssparser::{BasicParseErrorKind, Token};
+        loop {
+            let token = match input.next().cloned() {
+                Ok(token) => token,
+                Err(error) if matches!(error.kind, BasicParseErrorKind::EndOfInput) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if *tokens == 0 || token.is_parse_error() {
+                return Err(cssparser::ParseError::custom(()));
+            }
+            *tokens -= 1;
+            match token {
+                Token::Ident(name)
+                    if (name.eq_ignore_ascii_case("all")
+                        || name.eq_ignore_ascii_case("content-visibility"))
+                        && input.try_parse(|input| input.expect_colon()).is_ok() =>
+                {
+                    return Err(cssparser::ParseError::custom(()));
+                }
+                Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock => {
+                    input.parse_nested_block(|nested| prove_absent(nested, tokens))?;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut parser = cssparser::Parser::new(text);
+    parser.set_nested_block_limit(32);
+    prove_absent(&mut parser, &mut 4096).is_err()
 }
 
 /// Necessary selector subjects, never selector results. A possible hit
@@ -514,6 +564,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visibility_override_probe_observes_css_tokens() {
+        for safe in [
+            "transition:all 60ms linear",
+            ".small { --all: content-visibility; color: red }",
+            "@layer small { .callback { --all: 'all: inherit'; outline: 1px solid } }",
+            "color:red /* all:inherit; content-visibility:hidden */",
+            r".\61 ll { background:url('#all'); transition:all 1s linear }",
+        ] {
+            assert!(!may_declare_visibility_override(safe), "{safe}");
+        }
+        for potential in [
+            "all:initial",
+            r"\61 ll/**/:inherit",
+            r"content\2d visibility:hidden",
+            "@layer x { .scope { @media (width > 40px) { CONTENT-VISIBILITY/**/:var(--x) } } }",
+            "--custom: { all:inherit }",
+            "transition:all })",
+        ] {
+            assert!(may_declare_visibility_override(potential), "{potential}");
+        }
+        assert!(may_declare_visibility_override(&"/*all*/".repeat(4096)));
+    }
+
+    #[test]
     fn hidden_ancestor_proof_survives_unrelated_sheets_but_checks_dynamic_winners() {
         let mut dom = Dom::parse_document(
             r#"<style id=main>
@@ -540,6 +614,15 @@ mod tests {
             dom.current_style_index().is_none(),
             "focus rebuilt an unrelated style index"
         );
+        dom.set_text(
+            fonts,
+            ".unrelated-small { --callback: keep; transition:all 1s linear; color:red }",
+        );
+        assert!(!dom.focused_area_inside_hidden_contents(child));
+        assert!(dom.current_style_index().is_none());
+        dom.set_attr(parent, "style", "transition:all 1s linear");
+        assert!(!dom.focused_area_inside_hidden_contents(child));
+        assert!(dom.current_style_index().is_none());
 
         dom.set_attr(parent, "class", "potential");
         assert!(dom.focused_area_inside_hidden_contents(child));
@@ -607,7 +690,7 @@ mod tests {
         let parent = dom.get_by_id("parent").unwrap();
         let child = dom.get_by_id("child").unwrap();
         assert!(!dom.focused_area_inside_hidden_contents(child));
-        dom.set_attr(parent, "style", "ALL: inherit; display:block");
+        dom.set_attr(parent, "style", r"\61 ll/**/: inherit; display:block");
         assert!(dom.focused_area_inside_hidden_contents(child));
         dom.set_attr(parent, "style", "all: initial; display:block");
         assert!(!dom.focused_area_inside_hidden_contents(child));

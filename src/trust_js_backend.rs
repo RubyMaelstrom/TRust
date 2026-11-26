@@ -9462,6 +9462,11 @@ mod desktop {
         // opportunity. Other native form keys retain their presentation barrier.
         let finished = if uses_live_focus || editable_handled {
             finish_internal_task(page, events)
+        } else if released && !page.terminal_presentation {
+            // UI Events #event-type-keyup gives keyup no default. Acknowledge
+            // the release after its checkpoint and leave rAF, resize observations
+            // and paint to HTML's update-the-rendering task.
+            finish_task_maybe_render(page, events, click_submit.is_none(), false, false)
         } else {
             finish_task_with_ack(page, events, click_submit.is_none())
         };
@@ -14236,6 +14241,117 @@ mod desktop {
             })
             .await
             .expect("animation/observer rendering timed out");
+        }
+
+        #[tokio::test]
+        async fn graphical_key_release_observes_layout_after_animation_callbacks() {
+            let html = r#"<!doctype html>
+                <div id=editor contenteditable><p><br></p></div>
+                <div id=box style="width:10px;height:10px"></div>
+                <output id=result></output><script>
+                const editor=document.getElementById('editor'), box=document.getElementById('box');
+                const result=document.getElementById('result'), order=[];
+                let started=false;
+                editor.focus();
+                editor.onkeydown=event=>{
+                    if(!event.isTrusted || event.key!=='a') throw Error('keydown');
+                    order.push('down');
+                };
+                editor.onbeforeinput=event=>{
+                    if(!event.isTrusted || event.inputType!=='insertText'||event.data!=='a')
+                        throw Error('beforeinput');
+                    order.push('before');
+                };
+                editor.oninput=event=>{
+                    if(!event.isTrusted || event.inputType!=='insertText'||event.data!=='a')
+                        throw Error('input');
+                    order.push('input');
+                    queueMicrotask(()=>order.push('input-job'));
+                };
+                editor.onkeyup=event=>{
+                    if(!event.isTrusted || event.key!=='a' || editor.textContent!=='a')
+                        throw Error('keyup');
+                    order.push('up');
+                    box.style.width='20px';
+                    queueMicrotask(()=>order.push('up-job'));
+                    requestAnimationFrame(()=>{
+                        order.push('raf');
+                        box.style.width='30px';
+                    });
+                };
+                new ResizeObserver(([entry])=>{
+                    const width=entry.contentRect.width;
+                    if(width===10 && !started){
+                        started=true;
+                        result.textContent='PRIMED';
+                    } else if(width===20) {
+                        throw Error('resize observation overtook the animation callback');
+                    } else if(width===30) {
+                        order.push('resize');
+                        result.textContent=order.join(',');
+                    }
+                }).observe(box);
+                </script>"#;
+            let node = Dom::parse_document(html).get_by_id("editor").unwrap();
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if html.contains(">PRIMED</output>") {
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("page closed while preparing the editor"),
+                    }
+                }
+                for state in [
+                    crate::core::KeyState::Pressed,
+                    crate::core::KeyState::Released,
+                ] {
+                    handle
+                        .try_send_user(PageCmd::Key {
+                            node: Some(node),
+                            input: crate::core::KeyInput {
+                                key: crate::core::Key::Character("a".into()),
+                                code: "KeyA".into(),
+                                location: 0,
+                                state,
+                                modifiers: Default::default(),
+                                repeat: false,
+                                composing: false,
+                            },
+                        })
+                        .unwrap();
+                }
+                let mut acknowledgements = Vec::new();
+                let mut canonical_frame = false;
+                while acknowledgements.len() < 2 || !canonical_frame {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            canonical_frame |= html.contains(
+                                ">down,before,input,input-job,up,up-job,raf,resize</output>",
+                            );
+                        }
+                        Some(PageEvt::KeyDefault { prevented, state }) => {
+                            assert_eq!(state.as_ref().map(|state| state.text.as_str()), Some("a"));
+                            acknowledgements.push(prevented);
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("page closed during native input"),
+                    }
+                }
+                assert_eq!(acknowledgements, [true, false]);
+            })
+            .await
+            .expect("keyup frame or key acknowledgement timed out");
         }
 
         #[tokio::test]
