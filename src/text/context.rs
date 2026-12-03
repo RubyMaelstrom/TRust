@@ -610,12 +610,20 @@ mod tests {
             (second.clip(2.).unwrap()[1] - second.advance()).abs() < 0.01,
             "the logically last component owns the visual left"
         );
+
+        let context = ContextShape::new("لا لا".into(), &style);
+        let [first, space, second] = context.glyphs.as_slice() else {
+            panic!("expected two ligatures and a space");
+        };
+        assert_eq!(first.source, 0..4);
+        assert_eq!(space.source, 4..5);
+        assert_eq!(second.source, 5..9);
+        assert!(first.left > second.left);
     }
 
     #[test]
     fn servo_audit_shaping_context_keeps_offsets_past_64k_and_caps_expansion() {
-        // The pinned Parley correction keeps run-relative source offsets
-        // wide enough for one shared context, not just individual DOM leaves.
+        // One shared shaping context must retain source offsets past 64 KiB.
         for caps in [
             super::super::typography::Caps::Normal,
             super::super::typography::Caps::SmallCaps,

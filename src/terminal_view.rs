@@ -115,7 +115,7 @@ impl TerminalView {
             return &self.paint;
         }
         let screen = self.terminal.screen();
-        let (rows, cols) = screen.size();
+        let (rows, cols) = self.terminal.size();
         let mut paint = PagePaint {
             width: f32::from(cols) * self.cell_width,
             height: f32::from(rows) * self.cell_height,
@@ -244,8 +244,15 @@ impl TerminalView {
             }
             paint.primitives.extend(cached.commands.iter().cloned());
         }
+        use vt100::CursorStyle;
         let cursor_style = screen.cursor_style();
-        let cursor_blinks = cursor_style == 0 || cursor_style % 2 == 1;
+        let cursor_blinks = matches!(
+            cursor_style,
+            CursorStyle::Default
+                | CursorStyle::BlinkBlock
+                | CursorStyle::BlinkUnderline
+                | CursorStyle::BlinkVerticalBar
+        );
         let cursor_visible =
             self.cursor_active && !screen.hide_cursor() && screen.scrollback() == 0;
         self.blinking = blinking_text || (cursor_visible && cursor_blinks);
@@ -257,7 +264,7 @@ impl TerminalView {
                 f32::from(row) * self.cell_height,
             );
             let (rect, alpha) = match cursor_style {
-                3 | 4 => (
+                CursorStyle::BlinkUnderline | CursorStyle::SteadyUnderline => (
                     crate::render::CssRect::new(
                         x,
                         y + self.cell_height - 2.0,
@@ -266,7 +273,7 @@ impl TerminalView {
                     ),
                     255,
                 ),
-                5 | 6 => (
+                CursorStyle::BlinkVerticalBar | CursorStyle::SteadyVerticalBar => (
                     crate::render::CssRect::new(x, y, 2.0, self.cell_height),
                     255,
                 ),

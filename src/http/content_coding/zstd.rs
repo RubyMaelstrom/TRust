@@ -1,6 +1,6 @@
 //! HTTP Zstandard frame and block delivery (RFC 8878 §§3.1–3.1.2).
 
-use ruzstd::decoding::{DEFAULT_MAX_WINDOW_SIZE, FrameDecoder};
+use ruzstd::decoding::FrameDecoder;
 
 use crate::http::MAX_BODY;
 
@@ -10,6 +10,9 @@ const MAX_BLOCK: usize = 128 * 1024;
 const INPUT_PIECE: usize = 64 * 1024;
 // RFC 9659 §3 requires HTTP decoders to accept windows through 8 MiB.
 const HTTP_WINDOW: u64 = 8 * 1024 * 1024;
+// Preserve the whole-body decoder's wider compatibility limit when the
+// library's default changes.
+const WHOLE_BODY_WINDOW: u64 = 100 * 1024 * 1024;
 
 enum Part {
     FrameHeader,
@@ -160,7 +163,7 @@ impl Zstd {
 /// Keep the whole-body route's existing wider window limit and partial output.
 /// An invalid or missing initial header leaves the original body in place.
 pub(in crate::http) fn decode_whole(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut decoder = Zstd::with_window_limit(DEFAULT_MAX_WINDOW_SIZE);
+    let mut decoder = Zstd::with_window_limit(WHOLE_BODY_WINDOW);
     let mut output = Vec::new();
     let _ = decoder.write_into(bytes, &mut output);
     decoder.saw_frame.then_some(output)
@@ -306,6 +309,11 @@ mod tests {
         frame[5] = 0x69;
         assert!(Zstd::new().write(&frame).is_err());
         assert_eq!(decode_whole(&frame).unwrap(), b"abc");
+        // 104 MiB fits the new library default, but exceeds our limit.
+        assert_eq!(
+            decode_whole(b"\x28\xb5\x2f\xfd\x00\x85\x19\x00\x00abc"),
+            None
+        );
         assert_eq!(decode_whole(b"unencoded"), None);
 
         let mut source = compress(b"first");

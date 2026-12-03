@@ -339,7 +339,7 @@ impl ApplicationHandler<AppEvent> for DesktopApp {
             .gpu
             .borrow()
             .as_ref()
-            .and_then(|gpu| gpu.poll_atlas_retirement(Instant::now()));
+            .and_then(|gpu| gpu.poll_texture_retirement(Instant::now()));
         let deadline = deadline.into_iter().chain(gpu_deadline).min();
         event_loop.set_control_flow(match deadline {
             Some(at) => ControlFlow::WaitUntil(at),

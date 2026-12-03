@@ -1,9 +1,8 @@
 //! Video frames on the GPU for the Hybrid renderer. A frame's Y'CbCr planes
 //! are uploaded as they are (8-bit or 16-bit samples: 1.5 bytes a pixel for
 //! 8-bit 4:2:0 rather than RGBA's 4), and a render pass converts them to
-//! R'G'B' straight into the frame's slot of Vello's image atlas, where the
-//! page's draws sample it like any image. The CPU neither converts, nor
-//! premultiplies (video is opaque), nor copies the picture again.
+//! R'G'B' into a retained texture. Vello samples the opaque result like
+//! any other image.
 //!
 //! The conversion is H.273's (`VideoFrame::rgb_rows`: quantization §8.1,
 //! KR/KB matrices §8.3) at full precision for every bit depth, the matrices
@@ -11,12 +10,11 @@
 //! Subsampled chroma is interpolated bilinearly at its sample positions:
 //! H.273 ChromaSampleLocType 0, the MPEG and web default (co-sited with
 //! even luma columns, between luma rows for 4:2:0), where the CPU path
-//! repeats each chroma sample. Frames larger than the atlas allows are
+//! repeats each chroma sample. Frames larger than the image texture limit are
 //! scaled down in the same pass.
 
 use std::collections::HashMap;
 
-use vello_gpu::AtlasWriter;
 use wgpu::util::DeviceExt;
 
 use crate::media::frame::{Layout, Plane, PlaneData, VideoFrame};
@@ -29,8 +27,7 @@ struct Params {
     r: vec4<f32>,
     g: vec4<f32>,
     b: vec4<f32>,
-    // Visible luma size, and the output's: frames above the atlas limit
-    // are scaled down.
+    // The visible luma size, before any scaling into the output texture.
     luma_size: vec2<f32>,
     // Chroma sample index of a luma position: (luma - offset) * scale.
     chroma_scale: vec2<f32>,
@@ -51,7 +48,7 @@ struct Varying {
     @location(0) uv: vec2<f32>,
 }
 
-// One triangle covering the viewport, which is the frame's atlas slot.
+// One triangle covering the output texture.
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> Varying {
     let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
@@ -114,11 +111,9 @@ struct SurfacePlanes {
     last_used_frame: u64,
 }
 
-/// A frame uploaded and ready to convert into an atlas slot.
+/// A frame uploaded and ready for conversion.
 pub(super) struct PreparedFrame {
     bind_group: wgpu::BindGroup,
-    width: u16,
-    height: u16,
 }
 
 /// Converts video frames for one Hybrid device.
@@ -240,7 +235,7 @@ impl VideoConverter {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
-                // Vello's image atlas.
+                // Vello samples the converted texture.
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: None,
@@ -280,15 +275,14 @@ impl VideoConverter {
     }
 
     /// Upload `frame` of video surface `surface` (recording the copies in
-    /// `encoder`, ahead of the conversion) for conversion to `width` x
-    /// `height` atlas pixels. `None` when the converter does not take it.
+    /// `encoder`, ahead of conversion). `None` when the converter does not
+    /// take the frame.
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         surface: u64,
         frame: &VideoFrame,
-        (width, height): (u16, u16),
         frame_id: u64,
     ) -> Option<PreparedFrame> {
         let shape = Shape::of(frame)?;
@@ -369,19 +363,36 @@ impl VideoConverter {
                 },
             ],
         });
-        Some(PreparedFrame {
-            bind_group,
-            width,
-            height,
-        })
+        Some(PreparedFrame { bind_group })
     }
 
-    /// The atlas writer that converts `frame` into its slot.
-    pub(super) fn writer<'a>(&'a self, frame: &'a PreparedFrame) -> ConvertInto<'a> {
-        ConvertInto {
-            pipeline: &self.pipeline,
-            frame,
-        }
+    /// Convert the planes into the retained image texture before Vello draws it.
+    pub(super) fn convert(
+        &self,
+        frame: &PreparedFrame,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Video Conversion"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &frame.bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Release the planes of surfaces no longer drawn.
@@ -510,63 +521,4 @@ fn upload(
         );
     }
     Some(())
-}
-
-/// Vello's atlas writer for a prepared frame: a render pass converting its
-/// planes into the slot, recorded in the encoder in order with Vello's own
-/// atlas uploads, clears and copies.
-pub(super) struct ConvertInto<'a> {
-    pipeline: &'a wgpu::RenderPipeline,
-    frame: &'a PreparedFrame,
-}
-
-impl AtlasWriter for ConvertInto<'_> {
-    fn width(&self) -> u16 {
-        self.frame.width
-    }
-
-    fn height(&self) -> u16 {
-        self.frame.height
-    }
-
-    fn write_to_atlas(
-        &self,
-        _device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        atlas_texture: &wgpu::Texture,
-        offset: [u16; 2],
-        width: u16,
-        height: u16,
-    ) {
-        let view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Video Conversion"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                // Only this slot is drawn; the rest of the atlas stays.
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
-        });
-        let (x, y) = (f32::from(offset[0]), f32::from(offset[1]));
-        pass.set_viewport(x, y, f32::from(width), f32::from(height), 0.0, 1.0);
-        pass.set_scissor_rect(
-            u32::from(offset[0]),
-            u32::from(offset[1]),
-            u32::from(width),
-            u32::from(height),
-        );
-        pass.set_pipeline(self.pipeline);
-        pass.set_bind_group(0, &self.frame.bind_group, &[]);
-        pass.draw(0..3, 0..1);
-    }
 }

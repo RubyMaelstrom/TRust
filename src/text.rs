@@ -1103,10 +1103,10 @@ impl TextEditor {
                         continue;
                     };
                     if let Some(underline) = &run.style().underline {
-                        let metrics = run.run().metrics();
+                        let metrics = run.run().font_metrics();
                         underlines.push(EditorRect {
                             x: run.offset(),
-                            y: line.metrics().baseline
+                            y: run.baseline()
                                 - underline.offset.unwrap_or(metrics.underline_offset),
                             width: run.advance(),
                             height: underline.size.unwrap_or(metrics.underline_size).max(1.0),
@@ -1114,24 +1114,7 @@ impl TextEditor {
                     }
                 }
             }
-            // Parley supplies an empty editor with a synthetic metrics run;
-            // its byte range does not refer to the zero-length input string.
-            let shaped = if self.editor.raw_text().is_empty() {
-                let metrics = layout.lines().next().map(|line| *line.metrics());
-                metrics.map_or_else(ShapedText::default, |metrics| {
-                    ShapedTextData {
-                        ascent: metrics.ascent,
-                        descent: metrics.descent,
-                        leading: metrics.leading,
-                        line_height: metrics.line_height,
-                        baseline: css_baseline(&metrics),
-                        ..Default::default()
-                    }
-                    .into()
-                })
-            } else {
-                retain_first_line(self.editor.raw_text(), layout, &blocked)
-            };
+            let shaped = retain_first_line(self.editor.raw_text(), layout, &blocked);
             EditorLine {
                 shaped,
                 selection: self
@@ -1846,7 +1829,11 @@ impl TextSystem {
                     // "u = (m / m') s": the font's own metric, before any
                     // `size-adjust` (#font-metrics-override-desc: font-size-adjust
                     // "is applied after the size-adjust descriptor").
-                    let coords = run.normalized_coords().to_vec();
+                    let coords: Vec<_> = run
+                        .normalized_coords()
+                        .iter()
+                        .map(|coord| coord.to_bits())
+                        .collect();
                     if let Some(ratio) = self.face_metric(font, &coords, metric)
                         && ratio > 0.0
                     {
@@ -1961,7 +1948,14 @@ impl TextSystem {
                 }
             }
         }
-        if style.css_line_metrics {
+        // Per-font size adjustments are represented as ranged styles for
+        // shaping. Their span boxes can enlarge Parley's line even when
+        // CSS Inline 3 #inline-height derives its bounds from the first
+        // available font and the element's explicit line-height.
+        if style.css_line_metrics
+            || (style.line_height != CssLineHeight::Normal
+                && self.per_font_candidates(prepared, style))
+        {
             self.apply_css_line_metrics(shaped, style, source == " ");
         }
     }
@@ -2949,12 +2943,11 @@ impl TextSystem {
     /// CSS Fonts 4 #first-available-font matches U+0020 against the face
     /// ranges, even if the font does not provide a glyph for that character.
     fn first_available_font_metrics(&mut self, style: &TextStyle) -> Option<[f32; 3]> {
-        use parley::fontique::{Attributes, GenericFamily, QueryFamily, QueryStatus};
+        use parley::fontique::{Attributes, GenericFamily, QueryFamily};
         use parley::{FontFamilyName, FontWidth};
         use skrifa::{FontRef, MetadataProvider, instance::Size};
 
         self.select_fonts(style.font_set.as_ref());
-        let space_exclusions = crate::font_system::space_exclusions_for(style.font_set.as_ref());
         let source = font_family_source(&style.family);
         let families: Vec<_> = FontFamilyName::parse_css_list(&source)
             .map_while(Result::ok)
@@ -2978,18 +2971,8 @@ impl TextSystem {
                         GenericFamily::SansSerif,
                     ))),
             );
-            let mut selected = None;
-            query.matches_with(|font| {
-                if space_exclusions.contains(&font.blob.id()) {
-                    QueryStatus::Continue
-                } else {
-                    selected = Some(font.clone());
-                    QueryStatus::Stop
-                }
-            });
-            selected
+            query.first_available_font()?
         };
-        let selected = selected?;
         let font = FontRef::from_index(selected.blob.as_ref(), selected.index).ok()?;
         let rendering =
             crate::font_system::face_rendering(style.font_set.as_ref(), selected.blob.id());
@@ -3002,8 +2985,7 @@ impl TextSystem {
             let matched = selected
                 .synthesis
                 .variation_settings()
-                .iter()
-                .map(|(tag, value)| (skrifa::Tag::new(&tag.to_be_bytes()), *value));
+                .map(|(tag, value)| (skrifa::Tag::new(&tag.to_bytes()), value));
             let declared = rendering
                 .iter()
                 .flat_map(|face| face.variations.iter().copied())
@@ -3128,28 +3110,6 @@ pub fn content_widths(text: &str, style: &TextStyle, breaks: TextBreakStyle) -> 
     })
 }
 
-/// CSS 2.2 §10.8.1: the baseline sits the ascent plus one half-leading
-/// below the top of the line-height box, and that leading is negative when
-/// `line-height` is smaller than the content area. Parley keeps a negative
-/// half-leading in `baseline` but clamps it out of `block_min_coord` (its
-/// selection box); restore it, split as Parley splits it (the upper half
-/// floored when its metrics are pixel-quantized, which leaves the clamped
-/// content height integral).
-fn css_baseline(metrics: &parley::LineMetrics) -> f32 {
-    let clamped = metrics.baseline - metrics.block_min_coord;
-    let content = metrics.block_max_coord - metrics.block_min_coord;
-    let leading = metrics.line_height - content;
-    if leading >= 0.0 {
-        return clamped;
-    }
-    clamped
-        + if content.fract() == 0.0 {
-            (leading * 0.5).floor()
-        } else {
-            leading * 0.5
-        }
-}
-
 fn retain_first_line(text: &str, layout: &Layout<()>, blocked: &[Range<usize>]) -> ShapedText {
     let Some(line) = layout.lines().next() else {
         return ShapedTextData {
@@ -3184,17 +3144,28 @@ fn retain_line_with_sources<B: parley::Brush>(
     let range = line.text_range();
     let line_text = &text[range.clone()];
     let metrics = line.metrics();
-    // Glyphs sit on the same CSS baseline the layout aligns, including a
-    // negative half-leading that Parley's clamped line top omits.
-    let baseline = css_baseline(metrics);
+    // CSS Inline 3 #inline-height: retain the positioned line-box baseline
+    // and the unrounded font metrics, including fractional metric overrides.
+    let baseline = metrics.baseline - metrics.block_min_coord;
+    let content_end = range.start
+        + line_text
+            .trim_end_matches([' ', '\u{a0}', '\t', '\r', '\n', '\u{2028}', '\u{2029}'])
+            .len();
+    let mut extents = None::<(f32, f32)>;
     let mut runs = Vec::new();
     let mut clusters: Vec<Cluster> = Vec::new();
     let graphemes: Vec<Range<usize>> = line_text
         .grapheme_indices(true)
         .map(|(start, grapheme)| range.start + start..range.start + start + grapheme.len())
         .collect();
-    let mut cluster_x = metrics.offset;
+    let mut cluster_x = metrics.offset + metrics.inline_min_coord;
     for run in line.runs() {
+        if run.text_range().start < content_end || (content_end == range.start && run.index() == 0)
+        {
+            let font = run.font_metrics();
+            let (ascent, descent) = extents.unwrap_or_default();
+            extents = Some((ascent.max(font.ascent), descent.max(font.descent)));
+        }
         for cluster in run.visual_clusters() {
             let shaped_range = cluster.text_range();
             // Visual clusters are not in logical order for bidi text, so a
@@ -3242,42 +3213,30 @@ fn retain_line_with_sources<B: parley::Brush>(
         };
         let run = glyph_run.run();
         if sources.is_some() {
-            let key = (run.index(), run.cluster_range());
+            let key = run.index();
             if source_run.as_ref() != Some(&key) {
                 source_run = Some(key);
                 source_ranges.clear();
                 source_index = 0;
-                // The ligature start is visually first, including in an
-                // RTL run whose logical first cluster is a continuation.
-                let clusters: Vec<_> = run.visual_clusters().collect();
-                let mut at = 0;
-                while at < clusters.len() {
-                    let mut end = at + 1;
-                    while end < clusters.len() && clusters[end].is_ligature_continuation() {
-                        end += 1;
+                // A ligature's first logical cluster owns all its glyphs.
+                // Use all its components to assign their source range.
+                let mut clusters = run.clusters().peekable();
+                while let Some(cluster) = clusters.next() {
+                    let glyph_count = cluster.glyphs().count();
+                    let mut range = cluster.text_range();
+                    while let Some(part) = clusters.next_if(|c| c.is_ligature_continuation()) {
+                        range.end = part.text_range().end;
                     }
-                    let start_byte = clusters[at..end]
-                        .iter()
-                        .map(|c| c.text_range().start)
-                        .min()
-                        .unwrap();
-                    let end_byte = clusters[at..end]
-                        .iter()
-                        .map(|c| c.text_range().end)
-                        .max()
-                        .unwrap();
-                    let range = start_byte..end_byte;
                     let range = map.map_or(range.clone(), |map| map.range_to_source(range));
-                    for cluster in &clusters[at..end] {
-                        source_ranges
-                            .extend(std::iter::repeat_n(range.clone(), cluster.glyphs().count()));
-                    }
-                    at = end;
+                    source_ranges.extend(std::iter::repeat_n(range, glyph_count));
+                }
+                if run.is_rtl() {
+                    source_ranges.reverse();
                 }
             }
         }
         if !blocked.is_empty() {
-            let key = (run.index(), run.cluster_range());
+            let key = run.index();
             if masked_run.as_ref() != Some(&key) {
                 masked_run = Some(key);
                 mask.clear();
@@ -3301,7 +3260,11 @@ fn retain_line_with_sources<B: parley::Brush>(
             font: FontFace(run.font().clone()),
             font_size: run.font_size(),
             color: None,
-            normalized_coords: run.normalized_coords().to_vec(),
+            normalized_coords: run
+                .normalized_coords()
+                .iter()
+                .map(|coord| coord.to_bits())
+                .collect(),
             glyphs: glyph_run
                 .positioned_glyphs()
                 .filter_map(|glyph| {
@@ -3332,6 +3295,10 @@ fn retain_line_with_sources<B: parley::Brush>(
             sources.push(retained_sources);
         }
     }
+    let (ascent, descent) = extents.unwrap_or((
+        metrics.baseline - metrics.content_block_min_coord,
+        metrics.content_block_max_coord - metrics.baseline,
+    ));
     ShapedTextData {
         text: line_text.to_string(),
         // Whitespace processing already happened in the CSS inline formatter.
@@ -3339,15 +3306,14 @@ fn retain_line_with_sources<B: parley::Brush>(
         // tab-size bases must occupy geometry, while collapsed trailing space
         // is never handed to the shaper in the first place.
         advance: metrics.advance,
-        ascent: metrics.ascent,
-        descent: metrics.descent,
-        leading: metrics.leading,
+        ascent,
+        descent,
+        leading: metrics.line_height - ascent - descent,
         line_height: metrics.line_height,
         baseline,
-        underline: false,
-        strikethrough: false,
         runs,
         clusters,
+        ..Default::default()
     }
     .into()
 }

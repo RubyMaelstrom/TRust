@@ -196,11 +196,11 @@ exports, and exceptions crossing host functions, with its local dependency
 patches:
 
 ```sh
-cargo test --manifest-path vendor/wasmi-2.0.0/Cargo.toml \
+cargo test --manifest-path vendor/wasmi-2.0.5/Cargo.toml \
   --target-dir target/wasmi-tests --features simd,native-jit \
-  --config "patch.crates-io.wasmi_core.path='$PWD/vendor/wasmi_core-2.0.0'" \
-  --config "patch.crates-io.wasmi_ir.path='$PWD/vendor/wasmi_ir-2.0.0'" \
-  --config "patch.crates-io.wasmi_collections.path='$PWD/vendor/wasmi_collections-2.0.0'"
+  --config "patch.crates-io.wasmi_core.path='$PWD/vendor/wasmi_core-2.0.5'" \
+  --config "patch.crates-io.wasmi_ir.path='$PWD/vendor/wasmi_ir-2.0.5'" \
+  --config "patch.crates-io.wasmi_collections.path='$PWD/vendor/wasmi_collections-2.0.5'"
 ```
 
 The same command also compiles every SIMD test region for baseline x86-64,
@@ -232,7 +232,7 @@ WASM_JS_API_DIR=/big/web-standards/repositories/WebAssembly/spec/test/js-api \
   cargo test --release --lib webassembly_official_exception_js_api_tests -- --ignored --nocapture
 ```
 
-`vendor/wasmi-2.0.0/trust/gen_native_decode.py` regenerates the native
+`vendor/wasmi-2.0.5/trust/gen_native_decode.py` regenerates the native
 operator table (`src/engine/native_jit/decode_table.rs`) from the executor's
 handler tables and the generated `wasmi_ir` decoding types; rerun it whenever
 the Wasmi IR or its handlers change.
@@ -769,20 +769,19 @@ Run the pixel gates on a machine with a working Hybrid GPU adapter:
 cargo test --lib -- --test-threads=1 --nocapture \
   archive_svg_pixels_survive_hover_and_resource_key_changes \
   hybrid_recycles_image_slots_without_erasing_replacement_pixels \
-  hybrid_atlas_growth_preserves_upload_order_and_row_padding \
+  hybrid_texture_update_and_insertion_preserve_aligned_and_unaligned_rows \
   hybrid_startup_uses_small_gpu_memory_blocks \
-  hybrid_atlas_retirement_releases_a_texture_without_another_submit \
-  hybrid_adaptive_atlas_grows_around_a_retained_image_and_reclaims_space \
+  hybrid_texture_retirement_releases_a_texture_without_another_submit \
+  hybrid_releases_unused_textures_and_replays_abandoned_uploads \
   hybrid_reclaims_replaced_bitmap_after_invalid_pixels \
   hybrid_reuploads_reinserted_stable_image_handle_without_erasing_it
 ```
 
 The Archive fixture contains the actual book/Wayback SVG geometry and compares
 GPU readback with the CPU renderer, including each image's own rectangle,
-after repeated hover and resource-key changes. The other gates cover recycled
-atlas slots, same-handle updates, atlas growth, and aligned/padded upload rows.
-The adaptive atlas test checks pixels after releasing a large image, moving
-the surviving image within its texture, and retrying an abandoned frame.
+after repeated hover and resource-key changes. The other gates cover
+same-handle updates, aligned and padded upload rows, releasing unused textures,
+and retrying a frame after discarding its command encoder.
 The startup check reads wgpu's allocator report on backends that provide one.
 The retirement check lets the last submission finish without another frame
 and checks that the device releases the old texture.
@@ -796,9 +795,8 @@ the normal Hybrid renderer, both with diagnostics unset and with
 load and hover. Compare with installed production using matching conditions;
 trace overhead can expose timing-sensitive defects in production too. In the
 2026-09-05 failure, an encoded atlas clear/copy executed after a queue texture
-write and erased the new image. The fork now encodes Pixmap transfers with
-those clears/copies, following WebGPU's queue/command ordering. No SVG, JS,
-network or memory-limit workaround is involved.
+write and erased the new image. Vello GPU 0.4 samples browser-managed textures.
+TRust records texture uploads and their draws together in command order.
 
 ### Repeated SVG sizes / scrolling crash
 

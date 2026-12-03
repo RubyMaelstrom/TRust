@@ -6,6 +6,7 @@
 //! published control sequences govern the VT and keyboard contract.
 
 use std::collections::HashSet;
+use std::num::NonZeroU16;
 
 use crate::core::{Key, KeyInput, KeyState, Modifiers};
 use crate::telnet::{Event, op_command, op_option};
@@ -220,8 +221,8 @@ impl Terminal {
         let (cols, rows) = bounded_size(cols, rows);
         Self {
             parser: vt100::Parser::new_with_callbacks(
-                rows,
-                cols,
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
                 SCROLLBACK_LINES,
                 Callbacks::default(),
             ),
@@ -246,6 +247,11 @@ impl Terminal {
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
     }
+    /// Terminal dimensions as (rows, columns).
+    pub fn size(&self) -> (u16, u16) {
+        let (rows, cols) = self.screen().size();
+        (rows.get(), cols.get())
+    }
     pub fn screen_mut(&mut self) -> &mut vt100::Screen {
         self.revision = self.revision.wrapping_add(1);
         self.parser.screen_mut()
@@ -256,8 +262,12 @@ impl Terminal {
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> (u16, u16) {
         let (cols, rows) = bounded_size(cols, rows);
-        if self.screen().size() != (rows, cols) {
-            self.screen_mut().set_size(rows, cols);
+        if self.size() != (rows, cols) {
+            self.parser.set_size(
+                NonZeroU16::new(rows).unwrap(),
+                NonZeroU16::new(cols).unwrap(),
+            );
+            self.revision = self.revision.wrapping_add(1);
             self.search_dirty = true;
         }
         (cols, rows)
@@ -336,7 +346,7 @@ impl Terminal {
         let expanded;
         let text = if self.linemode_active && self.line_mode & 8 != 0 {
             let mut column = self.screen().cursor_position().1;
-            let cols = self.screen().size().1;
+            let cols = self.size().1;
             expanded = text
                 .graphemes(true)
                 .fold(String::new(), |mut output, grapheme| {
@@ -650,7 +660,7 @@ impl Terminal {
         {
             return false;
         }
-        let page = i32::from(self.screen().size().0.saturating_sub(1).max(1));
+        let page = i32::from(self.size().0.saturating_sub(1).max(1));
         let lines = match input.key {
             Key::PageUp => page,
             Key::PageDown => -page,
@@ -664,7 +674,7 @@ impl Terminal {
 
     pub fn visible_text(&self) -> String {
         let screen = self.screen();
-        let (rows, cols) = screen.size();
+        let (rows, cols) = self.size();
         let mut output = String::new();
         for row in 0..rows {
             let mut line = String::new();
@@ -782,7 +792,7 @@ impl Terminal {
         else {
             return "No terminal search matches".into();
         };
-        let top = row.saturating_sub(usize::from(self.screen().size().0) / 2);
+        let top = row.saturating_sub(usize::from(self.size().0) / 2);
         let offset = self.screen().history_len().saturating_sub(top);
         self.screen_mut().set_scrollback(offset);
         format!(
@@ -881,7 +891,7 @@ impl Terminal {
                 }
             }
             "status" | "st" | "help" | "?" => {
-                let (rows, cols) = self.screen().size();
+                let (rows, cols) = self.size();
                 self.report = Some(format!(
                     "TELNET\n{} · {} columns × {} rows\nInput: {}{}\nRemote echo: {}\nEncoding: {:?}\nEnter: {}\nScrollback: {} lines retained\n\nmode character|line|auto\nset encoding utf8|cp437 · toggle crlf\nfind <text> · find-next · find-prev · live\ncopy screen|scrollback · clear scrollback\nsend ip|ao|ayt|brk|eof|susp|escape\nreconnect · close\n\nCtrl-] returns to the session",
                     if connected {
@@ -1399,6 +1409,19 @@ mod tests {
     }
 
     #[test]
+    fn terminal_cursor_blink_mode_preserves_the_selected_shape() {
+        use vt100::CursorStyle::*;
+
+        let mut terminal = Terminal::new(2, 20);
+        terminal.process(b"\x1b[5 q");
+        assert_eq!(terminal.screen().cursor_style(), BlinkVerticalBar);
+        terminal.process(b"\x1b[?12l");
+        assert_eq!(terminal.screen().cursor_style(), SteadyVerticalBar);
+        terminal.process(b"\x1b[?12h");
+        assert_eq!(terminal.screen().cursor_style(), BlinkVerticalBar);
+    }
+
+    #[test]
     fn terminal_utf8_replacement_characters_are_visible() {
         let mut terminal = Terminal::new(2, 20);
         terminal.process(b"A\xffB");
@@ -1502,7 +1525,7 @@ mod tests {
                 terminal.resize((seed % 15 + 1) as u16, ((seed >> 8) % 8 + 1) as u16);
             }
             terminal.process(sequences[(seed >> 16) as usize % sequences.len()]);
-            let (rows, cols) = terminal.screen().size();
+            let (rows, cols) = terminal.size();
             for row in 0..rows {
                 for col in 0..cols {
                     let cell = terminal.screen().cell(row, col).unwrap();

@@ -601,10 +601,9 @@ impl BrotliDecoder {
                     // output slice filled while draining its ring. Release
                     // the decoded prefix before waiting on the next write.
                     while BrotliDecoderHasMoreOutput(&self.state) {
-                        // Zero requests the complete contiguous span. With
-                        // 5.0.3, a shorter request can advance the cursor
-                        // without returning the slice. RFC 7932 §9.1 bounds
-                        // this strict decoder's ring to 16 MiB.
+                        // Zero requests the complete contiguous span.
+                        // RFC 7932 §9.1 bounds this strict decoder's ring
+                        // to 16 MiB.
                         let mut size = 0;
                         let pending = BrotliDecoderTakeOutput(&mut self.state, &mut size);
                         if size == 0 || pending.len() != size {

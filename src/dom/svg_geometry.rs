@@ -1521,7 +1521,8 @@ fn node_box(
             if options.stroke && path.stroke().is_some() {
                 result = union(
                     result,
-                    transformed_rect(path.stroke_bounding_box(), transform),
+                    path.stroke_bounding_box()
+                        .and_then(|bounds| transformed_rect(bounds, transform)),
                 );
             }
             result

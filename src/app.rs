@@ -1341,21 +1341,22 @@ impl App {
                 });
             }
             self.sync_vt_size().await;
+            use vt100::CursorStyle;
             let cursor_style = if self.browser.is_none() && self.mode == Mode::Session {
                 self.vt.screen().cursor_style()
             } else {
-                0
+                CursorStyle::Default
             };
             if cursor_style_seen != Some(cursor_style) {
                 use crossterm::cursor::SetCursorStyle;
                 let style = match cursor_style {
-                    1 => SetCursorStyle::BlinkingBlock,
-                    2 => SetCursorStyle::SteadyBlock,
-                    3 => SetCursorStyle::BlinkingUnderScore,
-                    4 => SetCursorStyle::SteadyUnderScore,
-                    5 => SetCursorStyle::BlinkingBar,
-                    6 => SetCursorStyle::SteadyBar,
-                    _ => SetCursorStyle::DefaultUserShape,
+                    CursorStyle::BlinkBlock => SetCursorStyle::BlinkingBlock,
+                    CursorStyle::SteadyBlock => SetCursorStyle::SteadyBlock,
+                    CursorStyle::BlinkUnderline => SetCursorStyle::BlinkingUnderScore,
+                    CursorStyle::SteadyUnderline => SetCursorStyle::SteadyUnderScore,
+                    CursorStyle::BlinkVerticalBar => SetCursorStyle::BlinkingBar,
+                    CursorStyle::SteadyVerticalBar => SetCursorStyle::SteadyBar,
+                    CursorStyle::Default => SetCursorStyle::DefaultUserShape,
                 };
                 crossterm::execute!(terminal.backend_mut(), style)?;
                 cursor_style_seen = Some(cursor_style);
@@ -16232,18 +16233,18 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
-        let size = app.vt.screen().size();
+        let size = app.vt.size();
         app.mode = super::Mode::Command;
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
-        assert_eq!(app.vt.screen().size(), size);
+        assert_eq!(app.vt.size(), size);
         terminal.backend_mut().resize(60, 20);
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
             .unwrap();
-        assert_eq!(app.vt.screen().size(), (app.last_inner.1, app.last_inner.0));
-        assert_ne!(app.vt.screen().size(), size);
+        assert_eq!(app.vt.size(), (app.last_inner.1, app.last_inner.0));
+        assert_ne!(app.vt.size(), size);
     }
 
     #[tokio::test]
@@ -17534,7 +17535,7 @@ mod tests {
         for frame in 0..10 {
             if frame == 1 {
                 terminal.resize(Rect::new(0, 0, 131, 20)).unwrap();
-                displayed.screen_mut().set_size(20, 131);
+                displayed.resize(131, 20);
             }
             if frame == 2 {
                 // Model the delayed live-page replacement which schedules the

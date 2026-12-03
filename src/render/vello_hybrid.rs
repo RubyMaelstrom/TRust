@@ -1,16 +1,14 @@
 //! Thin Vello GPU (formerly Vello Hybrid)/wgpu adapter for TRust's Hybrid
 //! renderer.
 //!
-//! Browser, layout, and display-list code never see Vello or wgpu types.  The
-//! adapter retains the device, pipelines, glyph/image atlases, depth buffer and
-//! surface across frames; only Vello GPU's documented per-frame `Scene` packet
-//! is rebuilt.  The CPU backend remains the reference and clean fallback.
+//! The adapter retains the GPU device, pipelines, glyph resources, image
+//! textures, depth buffer, and surface. It rebuilds the Vello `Scene` each
+//! frame. Vello CPU is the reference renderer and fallback.
 //!
-//! Vello GPU 0.3 limitations relevant to this adapter are intentionally
+//! Vello GPU limitations relevant to this adapter are intentionally
 //! quarantined here: mask layers and complex filter graphs can panic, some
 //! non-isolated destructive blends are unsupported, glyph-atlas caching is
-//! still experimental, and several allocation failures panic instead of
-//! returning `RenderError`. TRust uses isolated single-primitive color filters;
+//! still experimental. TRust uses isolated single-primitive color filters;
 //! complex graphs and Vello mask layers are not emitted. CSS masks instead
 //! composite as isolated destination-in/source-in/source-out layers, which
 //! Hybrid schedules over their parent group. The desktop contains a
@@ -23,11 +21,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use vello_common::TextureId;
 use vello_common::kurbo::{Affine, BezPath, Rect};
-use vello_common::paint::ImageSource;
+use vello_common::paint::{ImageSource, TextureRegion};
 use vello_common::peniko::{ImageBrush, ImageQuality, ImageSampler};
+use vello_common::pixmap::Pixmap;
 use vello_gpu::{
-    ClearSettings, RenderSize, RenderTargetConfig, Resources, TargetInit, TextureBindings,
+    RenderOptions, RenderSize, RenderTarget, RenderTargetConfig, Resources, TextureBindings,
 };
 use wgpu::{CurrentSurfaceTexture, SurfaceConfiguration, TextureFormat, TextureView};
 use winit::event_loop::OwnedDisplayHandle;
@@ -39,10 +39,10 @@ use super::vello_cpu::{
     OwnedRgbaFrame, RasterClips, VelloCpuRenderer, conic_transform, decoration_strokes,
     destination_in, erase_blend, gradient_extend, inset_shadow_hole, inset_shadow_ring,
     native_clip_path, native_filter, offset_shape, outside_shape_path, point_bounds,
-    premultiplied_pixmap, premultiply_rgba, radial_aspect_transform, radial_gradient,
-    rect_is_visible, rect_path, shadow_blur, shape_fill, shape_is_visible, shape_path,
-    simple_rounded_rect, text_shadow_blur, vello_affine, vello_blend, vello_color,
-    vello_css_filter, vello_rect, vello_stops, vello_stroke,
+    premultiply_rgba, radial_aspect_transform, radial_gradient, rect_is_visible, rect_path,
+    shadow_blur, shape_fill, shape_is_visible, shape_path, simple_rounded_rect, text_shadow_blur,
+    vello_affine, vello_blend, vello_color, vello_css_filter, vello_rect, vello_stops,
+    vello_stroke,
 };
 use super::video_gpu::VideoConverter;
 use super::{
@@ -53,16 +53,18 @@ use super::{
 use crate::core::{CssPoint, PhysicalSize};
 
 const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const ATLAS_RETIREMENT_FIRST_POLL: Duration = Duration::from_millis(16);
-const ATLAS_RETIREMENT_MAX_INTERVAL: Duration = Duration::from_millis(256);
-// Vello GPU 0.3's default image atlases are 4096x4096. Keep uploads within
-// that allocation boundary even on devices advertising larger 2D textures.
-const HYBRID_IMAGE_ATLAS_LIMIT: u32 = 4096;
+const TEXTURE_RETIREMENT_FIRST_POLL: Duration = Duration::from_millis(16);
+const TEXTURE_RETIREMENT_MAX_INTERVAL: Duration = Duration::from_millis(256);
+// Keep the decoded-image size limit and the former eight-page atlas budget.
+const HYBRID_IMAGE_TEXTURE_LIMIT: u32 = 4096;
+const HYBRID_IMAGE_TEXTURE_BYTES: u64 = 8 * 4096 * 4096 * 4;
+// A glyph or effect pixmap uses one texture and one staging buffer per upload.
+const HYBRID_TRANSIENT_TEXTURE_LIMIT: usize = 4096;
 
 struct CachedImage {
-    source: ImageSource,
-    upload_width: u32,
-    upload_height: u32,
+    id: TextureId,
+    texture: wgpu::Texture,
+    has_alpha: bool,
     // CSS Images 3 §4: natural dimensions drive concrete object sizing. The
     // backend upload may be downsampled, but these values must remain natural.
     width: u32,
@@ -91,32 +93,32 @@ pub enum PresentOutcome {
     Skipped,
 }
 
-/// One retirement ticket covers all submitted atlas changes on a device.
+/// One retirement ticket covers all submitted texture releases on a device.
 #[derive(Default)]
-struct AtlasRetirements {
-    pending: Mutex<Option<AtlasRetirement>>,
+struct TextureRetirements {
+    pending: Mutex<Option<TextureRetirement>>,
 }
 
-struct AtlasRetirement {
+struct TextureRetirement {
     submission: wgpu::SubmissionIndex,
     next_poll: Instant,
     expires: Instant,
     interval: Duration,
 }
 
-impl AtlasRetirements {
+impl TextureRetirements {
     fn schedule(&self, submission: wgpu::SubmissionIndex, now: Instant) {
         let mut pending = self.pending.lock().unwrap();
-        let first_poll = now + ATLAS_RETIREMENT_FIRST_POLL;
+        let first_poll = now + TEXTURE_RETIREMENT_FIRST_POLL;
         // The desktop submits through one event loop. The latest submission
-        // also covers work from older atlas changes on the shared queue.
-        *pending = Some(AtlasRetirement {
+        // also covers work from older texture releases on the shared queue.
+        *pending = Some(TextureRetirement {
             submission,
             next_poll: pending
                 .as_ref()
                 .map_or(first_poll, |ticket| ticket.next_poll.min(first_poll)),
             expires: now + GPU_WAIT_TIMEOUT,
-            interval: ATLAS_RETIREMENT_FIRST_POLL,
+            interval: TEXTURE_RETIREMENT_FIRST_POLL,
         });
     }
 
@@ -145,7 +147,7 @@ impl AtlasRetirements {
             })
         }));
         if matches!(result, Ok(Err(wgpu::PollError::Timeout))) && now < ticket.expires {
-            ticket.interval = (ticket.interval * 2).min(ATLAS_RETIREMENT_MAX_INTERVAL);
+            ticket.interval = (ticket.interval * 2).min(TEXTURE_RETIREMENT_MAX_INTERVAL);
             ticket.next_poll = (now + ticket.interval).min(ticket.expires);
             Some(ticket.next_poll)
         } else {
@@ -158,7 +160,7 @@ impl AtlasRetirements {
 /// The GPU device Hybrid renderers share: a browser's windows draw with one
 /// device, queue and driver context, as one GPU process serves every window
 /// of Chromium and Firefox. Each renderer keeps its own surface, pipelines
-/// and atlases. A lost device serves no new renderer.
+/// and image textures. A lost device serves no new renderer.
 #[derive(Clone)]
 pub struct HybridDevice {
     instance: wgpu::Instance,
@@ -169,7 +171,7 @@ pub struct HybridDevice {
     failure: Arc<Mutex<Option<String>>>,
     /// Why the device was lost: every renderer on it fails over.
     lost: Arc<Mutex<Option<String>>>,
-    atlas_retirements: Arc<AtlasRetirements>,
+    texture_retirements: Arc<TextureRetirements>,
 }
 
 impl HybridDevice {
@@ -196,7 +198,7 @@ impl HybridDevice {
             queue,
             failure,
             lost,
-            atlas_retirements: Arc::default(),
+            texture_retirements: Arc::default(),
         }
     }
 
@@ -204,10 +206,10 @@ impl HybridDevice {
         self.lost.lock().unwrap().is_some()
     }
 
-    /// Service outstanding atlas retirement even after its window changes
+    /// Service outstanding texture retirement even after its window changes
     /// renderers or closes while this shared device remains cached.
-    pub fn poll_atlas_retirement(&self, now: Instant) -> Option<Instant> {
-        self.atlas_retirements.poll(&self.device, &self.lost, now)
+    pub fn poll_texture_retirement(&self, now: Instant) -> Option<Instant> {
+        self.texture_retirements.poll(&self.device, &self.lost, now)
     }
 }
 
@@ -221,6 +223,9 @@ pub struct VelloHybridRenderer {
     renderer: vello_gpu::Renderer,
     resources: Resources,
     texture_bindings: TextureBindings,
+    next_texture_id: u64,
+    transient_textures: Vec<TextureId>,
+    textures_retired: bool,
     /// Depth24Plus attachment for early-z rejection of overdrawn opaque strips,
     /// recreated when the render size changes.
     depth: Option<((u16, u16), TextureView)>,
@@ -232,8 +237,7 @@ pub struct VelloHybridRenderer {
     images: HashMap<ImageCacheKey, CachedImage>,
     frame_images: super::frame_images::FrameImages,
     frame_id: u64,
-    /// Image revisions and atlas moves become valid together when the frame
-    /// encoder is submitted successfully. An error or panic can interrupt it.
+    /// Cached revisions become valid when their uploads are submitted.
     frame_incomplete: bool,
     headless: Option<HeadlessTarget>,
     window_target: Option<WindowTarget>,
@@ -244,13 +248,13 @@ pub struct VelloHybridRenderer {
     presented: Vec<u32>,
     device_failure: Arc<Mutex<Option<String>>>,
     device_lost: Arc<Mutex<Option<String>>>,
-    atlas_retirements: Arc<AtlasRetirements>,
+    texture_retirements: Arc<TextureRetirements>,
     adapter_name: String,
     /// The CPU reference renderer that rasterizes effects the GPU path does
     /// not run (SVG filter graphs, Backdrop Root Images), created only while
     /// scenes use them, so both backends filter identical pixels.
     effects: Option<Box<VelloCpuRenderer>>,
-    /// Converts video frames into the image atlas, created with the first.
+    /// Converts video frames into textures sampled by Vello.
     video: Option<VideoConverter>,
 }
 
@@ -302,13 +306,13 @@ impl VelloHybridRenderer {
             queue: self.queue.clone(),
             failure: Arc::clone(&self.device_failure),
             lost: Arc::clone(&self.device_lost),
-            atlas_retirements: Arc::clone(&self.atlas_retirements),
+            texture_retirements: Arc::clone(&self.texture_retirements),
         }
     }
 
-    /// Service outstanding atlas retirement and return its next wake deadline.
-    pub fn poll_atlas_retirement(&self, now: Instant) -> Option<Instant> {
-        self.atlas_retirements
+    /// Service outstanding texture retirement and return its next wake deadline.
+    pub fn poll_texture_retirement(&self, now: Instant) -> Option<Instant> {
+        self.texture_retirements
             .poll(&self.device, &self.device_lost, now)
     }
 
@@ -368,10 +372,10 @@ impl VelloHybridRenderer {
             queue,
             failure,
             lost,
-            atlas_retirements,
+            texture_retirements,
         } = gpu;
         ensure_device_size(&device, size)?;
-        let (renderer, resources) = Self::create_painter(&device, format, size)?;
+        let (renderer, resources) = Self::create_painter(&device, &queue, format, size)?;
         let adapter_name = adapter.get_info().name;
         Ok(Self {
             instance,
@@ -381,6 +385,9 @@ impl VelloHybridRenderer {
             renderer,
             resources,
             texture_bindings: TextureBindings::new(),
+            next_texture_id: 0,
+            transient_textures: Vec::new(),
+            textures_retired: false,
             depth: None,
             surface,
             surface_config,
@@ -400,7 +407,7 @@ impl VelloHybridRenderer {
             presented: Vec::new(),
             device_failure: failure,
             device_lost: lost,
-            atlas_retirements,
+            texture_retirements,
             adapter_name,
             effects: None,
             video: None,
@@ -409,17 +416,18 @@ impl VelloHybridRenderer {
 
     fn create_painter(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         format: TextureFormat,
         size: PhysicalSize,
     ) -> Result<(vello_gpu::Renderer, Resources), String> {
-        Ok(vello_gpu::Renderer::new_with_adaptive_image_atlases(
+        Ok(vello_gpu::Renderer::new(
             device,
+            queue,
             &RenderTargetConfig {
                 format,
                 width: vello_extent(size.width)?,
                 height: vello_extent(size.height)?,
             },
-            vello_gpu::RenderSettings::default(),
         ))
     }
 
@@ -429,11 +437,14 @@ impl VelloHybridRenderer {
         label: &str,
     ) -> Result<wgpu::CommandEncoder, String> {
         if self.frame_incomplete {
-            // Cached IDs can name texels whose upload or relocation was
-            // discarded. Replay from the scene's sources on the next draw.
+            // An abandoned frame may have discarded video conversion or
+            // glyph rasterization. Replay uploads from the scene's sources.
             (self.renderer, self.resources) =
-                Self::create_painter(&self.device, self.format, size)?;
+                Self::create_painter(&self.device, &self.queue, self.format, size)?;
+            self.textures_retired = true;
             self.images.clear();
+            self.texture_bindings = TextureBindings::new();
+            self.transient_textures.clear();
             self.video = None;
             self.headless = None;
             self.retained_window_valid = false;
@@ -647,8 +658,9 @@ impl VelloHybridRenderer {
                 self.render_to_view(&hybrid_scene, &view, &mut encoder)?;
             }
             let submission = self.queue.submit([encoder.finish()]);
-            if self.renderer.take_retired_image_atlas_textures() {
-                self.atlas_retirements.schedule(submission, Instant::now());
+            if std::mem::take(&mut self.textures_retired) {
+                self.texture_retirements
+                    .schedule(submission, Instant::now());
             }
             // wl_surface.frame paces subsequent winit redraws. A completely
             // obscured Wayland surface may receive no frame callbacks; without
@@ -820,6 +832,7 @@ impl VelloHybridRenderer {
         drop(mapped);
         target.readback.unmap();
         self.check_device()?;
+        self.textures_retired = false;
         self.frame_incomplete = false;
         Ok(OwnedRgbaFrame {
             size,
@@ -880,28 +893,29 @@ impl VelloHybridRenderer {
         let depth = match &self.depth {
             Some((size, view)) if *size == key => view.clone(),
             _ => {
-                let view =
-                    vello_gpu::Renderer::create_depth_texture_view(&self.device, &render_size);
+                let view = self.renderer.create_depth_texture_view(&render_size);
                 self.depth = Some((key, view.clone()));
                 view
             }
         };
-        self.renderer
-            .render(
-                scene,
-                &mut self.resources,
-                &self.device,
-                &self.queue,
-                encoder,
-                &render_size,
+        let result = self.renderer.render(
+            scene,
+            &mut self.resources,
+            encoder,
+            RenderTarget {
                 view,
-                Some(&depth),
-                &self.texture_bindings,
-                TargetInit::Clear(ClearSettings::Viewport {
-                    color: vello_common::color::AlphaColor::TRANSPARENT,
-                }),
-            )
-            .map_err(|error| format!("Vello Hybrid render failed: {error}"))
+                depth_view: Some(&depth),
+            },
+            &self.texture_bindings,
+            RenderOptions::default(),
+        );
+        if !self.transient_textures.is_empty() {
+            for id in self.transient_textures.drain(..) {
+                self.texture_bindings.remove(id);
+            }
+            self.textures_retired = true;
+        }
+        result.map_err(|error| format!("Vello Hybrid render failed: {error}"))
     }
 
     fn build_scene(
@@ -936,14 +950,7 @@ impl VelloHybridRenderer {
             })
             .collect();
         for key in stale {
-            if let Some(CachedImage {
-                source: ImageSource::OpaqueId { id, .. },
-                ..
-            }) = self.images.remove(&key)
-            {
-                self.renderer
-                    .destroy_image(&mut self.resources, encoder, id);
-            }
+            self.remove_image(&key);
         }
 
         let mut target = vello_gpu::Scene::new(width, height);
@@ -1243,7 +1250,7 @@ impl VelloHybridRenderer {
                         target.fill_path(&padding);
                         target.push_layer(None, Some(erase_blend()), None, None, None);
                         target.set_paint(vello_common::color::palette::css::BLACK);
-                        target.fill_blurred_rounded_rect(&rect, radius, std_dev, false);
+                        target.fill_blurred_rounded_rect(&rect, radius, std_dev);
                         target.pop_layer();
                         target.pop_layer();
                     } else if let Some(filter) = shadow_blur(*blur_radius) {
@@ -1310,12 +1317,7 @@ impl VelloHybridRenderer {
                     target.push_clip_path(&outside_shape_path(shape, &shifted, expansion));
                     target.set_fill_rule(vello_common::peniko::Fill::NonZero);
                     if let Some((rect, radius)) = simple_rounded_rect(&shifted) {
-                        target.fill_blurred_rounded_rect(
-                            &rect,
-                            radius,
-                            blur_radius.max(0.0) / 2.0,
-                            false,
-                        );
+                        target.fill_blurred_rounded_rect(&rect, radius, blur_radius.max(0.0) / 2.0);
                     } else {
                         target.fill_path(&shape_path(&shifted));
                     }
@@ -1458,6 +1460,7 @@ impl VelloHybridRenderer {
                 }
             }
         }
+        self.bind_pixmap_paints(&mut target, encoder)?;
         Ok(target)
     }
 
@@ -1486,178 +1489,192 @@ impl VelloHybridRenderer {
         ) {
             return painted;
         }
-        let (resource, store_revision) = self
-            .frame_images
-            .image(scene, handle)
-            .map_or((None, None), |(image, revision)| {
-                (Some(image), Some(revision))
-            });
-        if resource.is_none() {
-            // The retained atlas entry belongs to an older sample. Treat a
-            // missing current bitmap like a fresh renderer, and leave the
-            // old slot to ordinary eviction so queued draws remain valid.
+        let Some((image, revision)) = self.frame_images.image(scene, handle) else {
+            // A cache entry from an earlier sample cannot replace a missing
+            // current bitmap.
             target.set_paint(vello_color(PaintColor::Muted));
             target.fill_rect(&vello_rect(rect));
             return Ok(());
-        }
-        let svg_size = resource
-            .as_ref()
-            .filter(|image| image.svg_source.is_some())
-            .map(|image| {
-                crate::img::SvgRasterSize::new(image.width, image.height, rect, fit, transform)
-            });
-        let key = ImageCacheKey::new(handle, store_revision.unwrap_or(0), svg_size);
-        let changed = self
+        };
+        let svg_size = image.svg_source.as_ref().map(|_| {
+            crate::img::SvgRasterSize::new(image.width, image.height, rect, fit, transform)
+        });
+        let key = ImageCacheKey::new(handle, revision, svg_size);
+        if self
             .images
             .get(&key)
-            .is_some_and(|image| store_revision.is_some_and(|revision| revision != image.revision));
-        if changed {
-            // SVG revisions/sizes have separate immutable cache entries.
-            // Bitmap animations can update their stable atlas slot in place.
-            let replacement = store_revision
-                .zip(resource.clone())
-                .and_then(|(revision, image)| {
-                    let upload_limit = HYBRID_IMAGE_ATLAS_LIMIT
-                        .min(self.device.limits().max_texture_dimension_2d)
-                        .min(u32::from(u16::MAX));
-                    let natural = (image.width, image.height);
-                    hybrid_image_pixels(&image, upload_limit).map(|(width, height, pixels)| {
-                        (revision, image, natural, width, height, pixels)
-                    })
-                });
-            let updated_in_place =
-                if let Some((revision, image, natural, width, height, pixels)) = replacement {
-                    let cached_id = self.images.get(&key).and_then(|cached| {
-                        if (cached.upload_width, cached.upload_height)
-                            != (u32::from(width), u32::from(height))
-                        {
-                            return None;
-                        }
-                        match cached.source {
-                            ImageSource::OpaqueId { id, .. } => Some(id),
-                            _ => None,
-                        }
-                    });
-                    if let Some(id) = cached_id {
-                        let pixmap = premultiplied_pixmap(pixels, width, height, image.has_alpha);
-                        if self.renderer.update_image(
-                            &self.resources,
-                            &self.device,
-                            &self.queue,
-                            encoder,
-                            id,
-                            &pixmap,
-                        ) {
-                            let cached = self.images.get_mut(&key).unwrap();
-                            cached.width = natural.0;
-                            cached.height = natural.1;
-                            cached.source =
-                                ImageSource::opaque_id_with_transparency_hint(id, image.has_alpha);
-                            cached.revision = revision;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-            if !updated_in_place
-                && let Some(CachedImage {
-                    source: ImageSource::OpaqueId { id, .. },
-                    ..
-                }) = self.images.remove(&key)
-            {
-                // FrameImages samples a single bitmap revision per frame,
-                // and SVG revisions have separate keys. This slot belongs
-                // to a previous frame. Record its clear even if the new
-                // pixels are invalid, before any upload that reuses it.
-                self.renderer
-                    .destroy_image(&mut self.resources, encoder, id);
-            }
-        }
-        if !self.images.contains_key(&key) && !self.make_room_for_image(encoder) {
-            target.set_paint(vello_color(PaintColor::Muted));
-            target.fill_rect(&vello_rect(rect));
-            return Ok(());
-        }
-        if !self.images.contains_key(&key)
-            && let Some(revision) = store_revision
-            && let Some(image) = resource
+            .is_none_or(|entry| entry.revision != revision)
         {
             let natural = (image.width, image.height);
             let raster = svg_size
                 .zip(image.svg_source.as_ref())
                 .and_then(|(size, source)| size.rasterize(source).ok());
             let image = raster.unwrap_or(image);
-            let upload_limit = HYBRID_IMAGE_ATLAS_LIMIT
-                .min(self.device.limits().max_texture_dimension_2d)
-                .min(u32::from(u16::MAX));
-            let Some((width, height, pixels)) = hybrid_image_pixels(&image, upload_limit) else {
-                target.set_paint(vello_color(PaintColor::Muted));
-                target.fill_rect(&vello_rect(rect));
-                return Ok(());
-            };
-            let pixmap = premultiplied_pixmap(pixels, width, height, image.has_alpha);
-            let id = self.renderer.upload_image(
-                &mut self.resources,
-                &self.device,
-                &self.queue,
-                encoder,
-                &pixmap,
-            );
-            self.images.insert(
-                key,
-                CachedImage {
-                    source: ImageSource::opaque_id_with_transparency_hint(id, image.has_alpha),
-                    upload_width: u32::from(width),
-                    upload_height: u32::from(height),
-                    width: natural.0,
-                    height: natural.1,
+            if let Some((width, height, pixels)) =
+                hybrid_image_pixels(&image, self.image_size_limit())
+            {
+                if let Some(texture) = self.image_texture(
+                    key,
+                    (u32::from(width), u32::from(height)),
+                    natural,
+                    image.has_alpha,
                     revision,
-                    last_used_frame: self.frame_id,
-                },
-            );
+                ) {
+                    upload_image_pixels(&self.device, encoder, &texture, &pixels)?;
+                }
+            } else {
+                self.remove_image(&key);
+            }
         }
         self.fill_cached_image(target, key, rect, source_rect, fit, sampling);
         Ok(())
     }
 
-    /// Make room in the image cache for one more registered image by
-    /// releasing the least recently drawn one not drawn this frame; false
-    /// when every image is in use.
-    fn make_room_for_image(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
-        if self.images.len() < MAX_REGISTERED_IMAGES {
-            return true;
-        }
-        let victim = self
-            .images
-            .iter()
-            .filter(|(key, image)| {
-                !is_desktop_heart_image_handle(key.handle) && image.last_used_frame != self.frame_id
-            })
-            .min_by_key(|(_, image)| image.last_used_frame)
-            .map(|(key, _)| *key);
-        if let Some(victim) = victim
-            && let Some(CachedImage {
-                source: ImageSource::OpaqueId { id, .. },
-                ..
-            }) = self.images.remove(&victim)
-        {
-            self.renderer
-                .destroy_image(&mut self.resources, encoder, id);
-            true
-        } else {
-            false
+    fn image_size_limit(&self) -> u32 {
+        HYBRID_IMAGE_TEXTURE_LIMIT.min(self.device.limits().max_texture_dimension_2d)
+    }
+
+    fn remove_image(&mut self, key: &ImageCacheKey) {
+        if let Some(image) = self.images.remove(key) {
+            self.texture_bindings.remove(image.id);
+            self.textures_retired = true;
         }
     }
 
-    /// A video element's current frame, converted on the GPU from its
-    /// Y'CbCr planes into its atlas slot (`video_gpu`), then drawn as an
-    /// image. `None` when the converter does not take the frame: the CPU
-    /// conversion (`Scene::image`) presents it instead.
+    fn cached_texture_bytes(&self) -> u64 {
+        self.images
+            .values()
+            .map(|image| image_texture_bytes(image.texture.width(), image.texture.height()))
+            .sum()
+    }
+
+    /// Evict entries unused by this frame until both cache limits permit a new texture.
+    fn make_room_for_image(&mut self, bytes: u64) -> bool {
+        let mut cached_bytes = self.cached_texture_bytes();
+        while self.images.len() >= MAX_REGISTERED_IMAGES
+            || cached_bytes + bytes > HYBRID_IMAGE_TEXTURE_BYTES
+        {
+            let victim = self
+                .images
+                .iter()
+                .filter(|(key, image)| {
+                    !is_desktop_heart_image_handle(key.handle)
+                        && image.last_used_frame != self.frame_id
+                })
+                .min_by_key(|(_, image)| image.last_used_frame);
+
+            let Some((&key, image)) = victim else {
+                return false;
+            };
+            cached_bytes -= image_texture_bytes(image.texture.width(), image.texture.height());
+            self.remove_image(&key);
+        }
+        true
+    }
+
+    fn create_image_texture(&mut self, width: u32, height: u32) -> (TextureId, wgpu::Texture) {
+        let id = TextureId(self.next_texture_id);
+        self.next_texture_id = self.next_texture_id.wrapping_add(1);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("TRust Hybrid Image"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        self.texture_bindings.insert(
+            id,
+            texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        (id, texture)
+    }
+
+    fn image_texture(
+        &mut self,
+        key: ImageCacheKey,
+        (width, height): (u32, u32),
+        natural: (u32, u32),
+        has_alpha: bool,
+        revision: u64,
+    ) -> Option<wgpu::Texture> {
+        if let Some(image) = self.images.get_mut(&key)
+            && (image.texture.width(), image.texture.height()) == (width, height)
+        {
+            (image.width, image.height) = natural;
+            image.has_alpha = has_alpha;
+            image.revision = revision;
+            return Some(image.texture.clone());
+        }
+        self.remove_image(&key);
+        if !self.make_room_for_image(image_texture_bytes(width, height)) {
+            return None;
+        }
+        let (id, texture) = self.create_image_texture(width, height);
+        self.images.insert(
+            key,
+            CachedImage {
+                id,
+                texture: texture.clone(),
+                has_alpha,
+                width: natural.0,
+                height: natural.1,
+                revision,
+                last_used_frame: self.frame_id,
+            },
+        );
+        Some(texture)
+    }
+
+    fn bind_pixmap_paints(
+        &mut self,
+        target: &mut vello_gpu::Scene,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), String> {
+        let mut uploaded = HashMap::<*const Pixmap, TextureId>::new();
+        let mut bytes = None;
+        let limit = self.device.limits().max_texture_dimension_2d;
+        target.bind_pixmap_paints(|pixmap| {
+            let key = Arc::as_ptr(pixmap);
+            let id = if let Some(&id) = uploaded.get(&key) {
+                id
+            } else {
+                let width = u32::from(pixmap.width());
+                let height = u32::from(pixmap.height());
+                let bytes = bytes.get_or_insert_with(|| self.cached_texture_bytes());
+                let staging_bytes = u64::from(image_copy_pitch(width)) * u64::from(height);
+                *bytes += image_texture_bytes(width, height) + staging_bytes;
+                if width == 0
+                    || height == 0
+                    || width > limit
+                    || height > limit
+                    || self.transient_textures.len() >= HYBRID_TRANSIENT_TEXTURE_LIMIT
+                    || *bytes > HYBRID_IMAGE_TEXTURE_BYTES
+                {
+                    return Err(String::from(
+                        "Hybrid bitmap glyph or effect exceeds the image texture limit",
+                    ));
+                }
+                let (id, texture) = self.create_image_texture(width, height);
+                upload_image_pixels(&self.device, encoder, &texture, pixmap.data_as_u8_slice())?;
+                self.transient_textures.push(id);
+                uploaded.insert(key, id);
+                id
+            };
+            Ok(id)
+        })
+    }
+
+    /// Convert a current video frame into a retained texture. If the GPU
+    /// converter cannot take the frame, return to the CPU-converted image.
     #[allow(clippy::too_many_arguments)]
     fn paint_video_frame(
         &mut self,
@@ -1673,81 +1690,22 @@ impl VelloHybridRenderer {
         let surface = handle.video_surface()?;
         let (frame, serial) = self.frame_images.video(scene, handle)?;
         let key = ImageCacheKey::from(handle);
-        let upload_limit = HYBRID_IMAGE_ATLAS_LIMIT
-            .min(self.device.limits().max_texture_dimension_2d)
-            .min(u32::from(u16::MAX));
-        let (width, height) = bounded_image_dimensions(frame.width, frame.height, upload_limit)?;
-        let size = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
+        let natural = (frame.width, frame.height);
+        let size = bounded_image_dimensions(frame.width, frame.height, self.image_size_limit())?;
         if self
             .images
             .get(&key)
             .is_none_or(|cached| cached.revision != serial)
         {
-            let device = &self.device;
             let converter = self
                 .video
-                .get_or_insert_with(|| VideoConverter::new(device));
+                .get_or_insert_with(|| VideoConverter::new(&self.device));
             let prepared =
-                converter.prepare(&self.device, encoder, surface, &frame, size, self.frame_id)?;
-            let writer = converter.writer(&prepared);
-            // A same-sized frame converts into its retained slot.
-            let in_place = match self.images.get(&key) {
-                Some(CachedImage {
-                    source: ImageSource::OpaqueId { id, .. },
-                    upload_width,
-                    upload_height,
-                    ..
-                }) if (*upload_width, *upload_height) == (width, height) => {
-                    self.renderer.update_image(
-                        &self.resources,
-                        &self.device,
-                        &self.queue,
-                        encoder,
-                        *id,
-                        &writer,
-                    )
-                }
-                _ => false,
-            };
-            if !in_place {
-                if let Some(CachedImage {
-                    source: ImageSource::OpaqueId { id, .. },
-                    ..
-                }) = self.images.remove(&key)
-                {
-                    self.renderer
-                        .destroy_image(&mut self.resources, encoder, id);
-                }
-                if !self.make_room_for_image(encoder) {
-                    return None;
-                }
-                let converter = self.video.as_ref()?;
-                let writer = converter.writer(&prepared);
-                let id = self.renderer.upload_image(
-                    &mut self.resources,
-                    &self.device,
-                    &self.queue,
-                    encoder,
-                    &writer,
-                );
-                self.images.insert(
-                    key,
-                    CachedImage {
-                        source: ImageSource::opaque_id_with_transparency_hint(id, false),
-                        upload_width: width,
-                        upload_height: height,
-                        width: frame.width,
-                        height: frame.height,
-                        revision: serial,
-                        last_used_frame: self.frame_id,
-                    },
-                );
-            }
-            if let Some(cached) = self.images.get_mut(&key) {
-                cached.width = frame.width;
-                cached.height = frame.height;
-                cached.revision = serial;
-            }
+                converter.prepare(&self.device, encoder, surface, &frame, self.frame_id)?;
+            let texture = self.image_texture(key, size, natural, false, serial)?;
+            // The plane uploads, conversion, and Vello draw are encoded in
+            // queue order on the same command buffer (WebGPU §3.4.1).
+            self.video.as_ref()?.convert(&prepared, encoder, &texture);
         }
         self.fill_cached_image(target, key, rect, source_rect, fit, sampling);
         Some(Ok(()))
@@ -1807,14 +1765,14 @@ impl VelloHybridRenderer {
             ImageSampling::Smooth => ImageQuality::Medium,
         });
         target.set_paint(ImageBrush {
-            image: image.source.clone(),
+            image: ImageSource::external_texture(image.id, TextureRegion::Full, image.has_alpha),
             sampler,
         });
         target.set_paint_transform(
             Affine::translate((f64::from(x), f64::from(y)))
                 * Affine::scale_non_uniform(
-                    f64::from(drawn_width / image.upload_width as f32),
-                    f64::from(drawn_height / image.upload_height as f32),
+                    f64::from(drawn_width / image.texture.width() as f32),
+                    f64::from(drawn_height / image.texture.height() as f32),
                 ),
         );
         if fit == ImageFit::Cover {
@@ -2119,6 +2077,60 @@ fn bounded_image_dimensions(width: u32, height: u32, limit: u32) -> Option<(u32,
     }
 }
 
+fn image_texture_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * 4
+}
+
+fn image_copy_pitch(width: u32) -> u32 {
+    (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn upload_image_pixels(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    pixels: &[u8],
+) -> Result<(), String> {
+    // Encode the upload with the draw so abandoning a frame also discards
+    // its uploads. WebGPU's copyBufferToTexture requires 256-byte rows,
+    // unlike queue.writeTexture (GPUCommandEncoder.copyBufferToTexture).
+    let size = texture.size();
+    let row = size.width * 4;
+    let pitch = image_copy_pitch(size.width);
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("TRust Hybrid Image Upload"),
+        size: u64::from(pitch) * u64::from(size.height),
+        usage: wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = staging
+            .slice(..)
+            .get_mapped_range_mut()
+            .map_err(|error| format!("could not map Hybrid image upload: {error}"))?;
+        for (line, source) in pixels.chunks_exact(row as usize).enumerate() {
+            let start = line * pitch as usize;
+            mapped
+                .slice(start..start + row as usize)
+                .copy_from_slice(source);
+        }
+    }
+    staging.unmap();
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(size.height),
+            },
+        },
+        texture.as_image_copy(),
+        size,
+    );
+    Ok(())
+}
+
 fn hybrid_image_pixels(image: &ImageResource, limit: u32) -> Option<(u16, u16, Vec<u8>)> {
     let expected = usize::try_from(image.width)
         .ok()
@@ -2408,16 +2420,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hybrid_atlas_retirement_releases_a_texture_without_another_submit() {
+    fn hybrid_texture_retirement_releases_a_texture_without_another_submit() {
         let Ok(renderer) = futures::executor::block_on(VelloHybridRenderer::new_headless()) else {
             eprintln!("GPU retirement regression not exercised: no Hybrid adapter");
             return;
         };
         let device = &renderer.device;
         let now = Instant::now();
-        assert_eq!(renderer.poll_atlas_retirement(now), None);
+        assert_eq!(renderer.poll_texture_retirement(now), None);
 
-        let label = "Retired image atlas test texture";
+        let label = "Retired image test texture";
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -2456,13 +2468,15 @@ mod tests {
         drop(texture);
 
         let now = Instant::now();
-        let first_poll = now + ATLAS_RETIREMENT_FIRST_POLL;
-        renderer.atlas_retirements.schedule(submission.clone(), now);
+        let first_poll = now + TEXTURE_RETIREMENT_FIRST_POLL;
         renderer
-            .atlas_retirements
+            .texture_retirements
+            .schedule(submission.clone(), now);
+        renderer
+            .texture_retirements
             .schedule(submission, now + Duration::from_millis(1));
-        assert_eq!(renderer.poll_atlas_retirement(now), Some(first_poll));
-        while let Some(next) = renderer.poll_atlas_retirement(Instant::now()) {
+        assert_eq!(renderer.poll_texture_retirement(now), Some(first_poll));
+        while let Some(next) = renderer.poll_texture_retirement(Instant::now()) {
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         if has_report {
@@ -2470,10 +2484,10 @@ mod tests {
                 !device
                     .generate_allocator_report()
                     .is_some_and(allocation_exists),
-                "the retired atlas still has live GPU memory"
+                "the retired texture still has live GPU memory"
             );
         }
-        assert_eq!(renderer.poll_atlas_retirement(Instant::now()), None);
+        assert_eq!(renderer.poll_texture_retirement(Instant::now()), None);
     }
 
     #[test]
@@ -2620,7 +2634,7 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_bitmap_glyphs_render_without_fallback_or_atlas_growth() {
+    fn hybrid_bitmap_glyphs_render_and_release_transient_bindings() {
         use crate::core::{CssSize, ScaleFactor, ViewportMetrics};
         let Ok(mut hybrid) = futures::executor::block_on(VelloHybridRenderer::new_headless())
         else {
@@ -2668,6 +2682,7 @@ mod tests {
                 selection: Default::default(),
             }];
             for _ in 0..20 {
+                let first_transient = hybrid.next_texture_id;
                 let frame = hybrid
                     .render_rgba(&scene)
                     .expect("bitmap glyph stays on Hybrid");
@@ -2681,40 +2696,31 @@ mod tests {
                     })
                     .count();
                 assert!(colored > 100, "missing color bitmap at {size}px: {colored}");
-                assert_eq!(
-                    hybrid.resources.image_atlas_count(),
-                    1,
-                    "temporary glyph images must release their atlas allocations"
+                assert!(
+                    hybrid.transient_textures.is_empty(),
+                    "temporary glyph images must release their texture bindings"
                 );
+                for id in first_transient..hybrid.next_texture_id {
+                    assert!(hybrid.texture_bindings.remove(TextureId(id)).is_none());
+                }
+                assert!(hybrid.images.is_empty());
             }
         }
     }
 
     #[test]
-    fn hybrid_atlas_growth_preserves_upload_order_and_row_padding() {
+    fn hybrid_texture_update_and_insertion_preserve_aligned_and_unaligned_rows() {
         use crate::core::{CssSize, ScaleFactor, ViewportMetrics};
         use crate::render::ImageStore;
 
         let Ok(mut hybrid) = futures::executor::block_on(VelloHybridRenderer::new_headless())
         else {
-            eprintln!("Atlas-growth pixel regression not exercised: no Hybrid adapter");
+            eprintln!("Image-upload pixel regression not exercised: no Hybrid adapter");
             return;
         };
-        // Both already-aligned and padded CPU rows. A deliberately small
-        // atlas forces growth without allocating a production-sized page.
+        // Test row widths with and without the command encoder's 256-byte
+        // alignment. The image update should reuse its dedicated texture.
         for width in [64, 65] {
-            let mut settings = vello_gpu::RenderSettings::default();
-            settings.memory_settings.image_atlas_config.atlas_size = (96, 128);
-            (hybrid.renderer, hybrid.resources) = vello_gpu::Renderer::new_with(
-                &hybrid.device,
-                &RenderTargetConfig {
-                    format: hybrid.format,
-                    width: 64,
-                    height: 32,
-                },
-                settings,
-            );
-            hybrid.images.clear();
             let store = ImageStore::default();
             let image = |rgba: [u8; 4]| ImageResource {
                 svg_source: None,
@@ -2750,36 +2756,35 @@ mod tests {
             };
             store.insert(first, image([255, 0, 0, 255]));
             hybrid.render_rgba(&scene).unwrap();
+            let first_id = hybrid.images[&ImageCacheKey::from(first)].id;
             store.insert(second, image([0, 255, 0, 255]));
             store.insert(first, image([0, 0, 255, 255]));
-            // New allocation grows/copies the atlas before an update to an
-            // existing allocation. The copy must not overwrite that update.
             scene.primitives = vec![command(second, 32.0), command(first, 0.0)];
             let frame = hybrid.render_rgba(&scene).unwrap();
-            assert!(hybrid.resources.image_atlas_count() >= 2);
+            assert_eq!(first_id, hybrid.images[&ImageCacheKey::from(first)].id);
+            assert_ne!(first_id, hybrid.images[&ImageCacheKey::from(second)].id);
             for y in [1, 16, 30] {
                 assert_eq!(
                     &frame.pixels[(y * 64 + 16) * 4..][..4],
                     &[0, 0, 255, 255],
-                    "old allocation updated after growth, row width {width}, y={y}"
+                    "updated texture, row width {width}, y={y}"
                 );
                 assert_eq!(
                     &frame.pixels[(y * 64 + 48) * 4..][..4],
                     &[0, 255, 0, 255],
-                    "new allocation after growth, row width {width}, y={y}"
+                    "new texture, row width {width}, y={y}"
                 );
             }
         }
     }
 
     #[test]
-    fn hybrid_adaptive_atlas_grows_around_a_retained_image_and_reclaims_space() {
+    fn hybrid_releases_unused_textures_and_replays_abandoned_uploads() {
         use crate::core::{CssSize, ScaleFactor, ViewportMetrics};
-        use vello_common::multi_atlas::AtlasId;
 
         let Ok(mut hybrid) = futures::executor::block_on(VelloHybridRenderer::new_headless())
         else {
-            eprintln!("Adaptive atlas pixel regression not exercised: no Hybrid adapter");
+            eprintln!("Image retirement pixel regression not exercised: no Hybrid adapter");
             return;
         };
         let small = ImageHandle::for_source("test:adaptive-atlas-small");
@@ -2805,31 +2810,12 @@ mod tests {
             let start = (y * 64 + x) * 4;
             frame.pixels[start..start + 4].try_into().unwrap()
         };
-        let atlas_size = |hybrid: &VelloHybridRenderer| {
-            let texture = hybrid.renderer.atlas_texture(AtlasId::new(0));
-            (texture.width(), texture.height())
-        };
+        let small_key = ImageCacheKey::from(small);
+        let large_key = ImageCacheKey::from(large);
         let red = [255, 0, 0, 255];
         let green = [0, 255, 0, 255];
         let blue = [0, 0, 255, 255];
-        // A full-width, 129-row image occupies the start of the page, and
-        // cannot fit after the 30-row image placed on the page behind it.
-        // Removing it therefore moves the backing origin. Re-inserting it
-        // forces the backing to grow towards a lower logical coordinate.
         for width in [64, 65] {
-            let mut settings = vello_gpu::RenderSettings::default();
-            settings.memory_settings.image_atlas_config.atlas_size = (width as u16, 192);
-            (hybrid.renderer, hybrid.resources) =
-                vello_gpu::Renderer::new_with_adaptive_image_atlases(
-                    &hybrid.device,
-                    &RenderTargetConfig {
-                        format: hybrid.format,
-                        width: 64,
-                        height: 32,
-                    },
-                    settings,
-                );
-            hybrid.images.clear();
             let mut scene = Scene {
                 viewport: ViewportMetrics::from_physical(
                     PhysicalSize::new(64, 32),
@@ -2845,29 +2831,34 @@ mod tests {
             };
             scene.image_store.insert(small, image(30, 30, red));
             hybrid.render_rgba(&scene).unwrap();
-            assert_eq!(atlas_size(&hybrid), (64, 64));
+            let first_small_id = hybrid.images[&small_key].id;
             scene.image_store.insert(large, image(width, 129, green));
             scene.primitives = vec![command(large, 32.0)];
             hybrid.render_rgba(&scene).unwrap();
+            assert!(!hybrid.images.contains_key(&small_key));
+            assert!(hybrid.texture_bindings.remove(first_small_id).is_none());
+            let large_id = hybrid.images[&large_key].id;
             scene.primitives.push(command(small, 0.0));
             let frame = hybrid.render_rgba(&scene).unwrap();
-            assert_eq!(atlas_size(&hybrid), (width, 192));
+            assert_eq!(hybrid.images[&large_key].id, large_id);
+            assert_ne!(hybrid.images[&small_key].id, first_small_id);
             assert_eq!(pixel(&frame, 16, 16), red);
             assert_eq!(pixel(&frame, 48, 16), green);
 
             scene.primitives = vec![command(small, 0.0)];
             let frame = hybrid.render_rgba(&scene).unwrap();
-            assert_eq!(atlas_size(&hybrid), (64, 64));
+            assert!(!hybrid.images.contains_key(&large_key));
+            assert!(hybrid.texture_bindings.remove(large_id).is_none());
             assert_eq!(pixel(&frame, 16, 16), red);
 
             scene.image_store.insert(small, image(30, 30, blue));
-            // An update to the old allocation must survive a resize both
-            // before and after the new image triggers the copy.
+            // An update to a retained image has to draw correctly in either
+            // command order when a second texture is created.
             scene
                 .primitives
                 .insert(usize::from(width == 64), command(large, 32.0));
             let frame = hybrid.render_rgba(&scene).unwrap();
-            assert_eq!(atlas_size(&hybrid), (width, 192));
+            assert_eq!(hybrid.images[&large_key].texture.width(), width);
             for y in [1, 16, 30] {
                 assert_eq!(pixel(&frame, 16, y), blue);
                 assert_eq!(pixel(&frame, 48, y), green);
@@ -2897,18 +2888,6 @@ mod tests {
             eprintln!("Bitmap replacement regression not exercised: no Hybrid adapter");
             return;
         };
-        let mut settings = vello_gpu::RenderSettings::default();
-        settings.memory_settings.image_atlas_config.atlas_size = (64, 64);
-        settings.memory_settings.image_atlas_config.max_atlases = 1;
-        (hybrid.renderer, hybrid.resources) = vello_gpu::Renderer::new_with_adaptive_image_atlases(
-            &hybrid.device,
-            &RenderTargetConfig {
-                format: hybrid.format,
-                width: 32,
-                height: 16,
-            },
-            settings,
-        );
         let handle = ImageHandle::for_source("test:bitmap-replacement");
         let command = |x| DisplayCommand::Image {
             rect: CssRect::new(x, 0., 16., 16.),
@@ -3016,7 +2995,7 @@ mod tests {
                 .unwrap();
             assert_eq!((cached.width, cached.height), (300, 150));
             assert_eq!(
-                (cached.upload_width, cached.upload_height),
+                (cached.texture.width(), cached.texture.height()),
                 (physical.width, physical.height)
             );
         }
@@ -3031,17 +3010,17 @@ mod tests {
     }
 
     #[test]
-    fn oversized_images_fit_the_hybrid_atlas_without_changing_aspect_ratio() {
+    fn oversized_images_fit_the_gpu_texture_without_changing_aspect_ratio() {
         assert_eq!(
-            bounded_image_dimensions(3840, 5160, HYBRID_IMAGE_ATLAS_LIMIT),
+            bounded_image_dimensions(3840, 5160, HYBRID_IMAGE_TEXTURE_LIMIT),
             Some((3048, 4096))
         );
         assert_eq!(
-            bounded_image_dimensions(8192, 1024, HYBRID_IMAGE_ATLAS_LIMIT),
+            bounded_image_dimensions(8192, 1024, HYBRID_IMAGE_TEXTURE_LIMIT),
             Some((4096, 512))
         );
         assert_eq!(
-            bounded_image_dimensions(320, 240, HYBRID_IMAGE_ATLAS_LIMIT),
+            bounded_image_dimensions(320, 240, HYBRID_IMAGE_TEXTURE_LIMIT),
             Some((320, 240))
         );
     }

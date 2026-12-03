@@ -1,7 +1,7 @@
 //! Thin Vello CPU adapter.
 //!
 //! This is the only module that knows Vello/Glifo/Peniko/Kurbo types. Render
-//! contexts, glyph resources, decoded-image registrations and target pixmaps
+//! contexts, glyph resources, decoded-image caches and target pixmaps
 //! survive across frames; layout and browser code only see TRust commands.
 
 use std::collections::{HashMap, HashSet};
@@ -183,7 +183,7 @@ pub(super) const TEXT_HINTING_MODE: glifo::HintingMode = glifo::HintingMode::Lig
 struct CachedImage {
     upload_width: u32,
     upload_height: u32,
-    source: ImageSource,
+    pixmap: Arc<Pixmap>,
     width: u32,
     height: u32,
     revision: u64,
@@ -290,23 +290,9 @@ impl VelloCpuRenderer {
                 _ => None,
             })
             .collect();
-        let stale: Vec<_> = self
-            .images
-            .keys()
-            .copied()
-            .filter(|key| {
-                !live_images.contains(&key.handle) && !is_desktop_heart_image_handle(key.handle)
-            })
-            .collect();
-        for key in stale {
-            if let Some(CachedImage {
-                source: ImageSource::OpaqueId { id, .. },
-                ..
-            }) = self.images.remove(&key)
-            {
-                self.resources.destroy_image(id);
-            }
-        }
+        self.images.retain(|key, _| {
+            live_images.contains(&key.handle) || is_desktop_heart_image_handle(key.handle)
+        });
         let device = Affine::scale(scene.viewport.scale_factor.get());
         let base = EncodeBase {
             device,
@@ -651,7 +637,7 @@ impl VelloCpuRenderer {
                             .push_layer(None, Some(erase_blend()), None, None, None);
                         self.context.set_paint(BLACK);
                         self.context
-                            .fill_blurred_rounded_rect(&rect, radius, std_dev, false);
+                            .fill_blurred_rounded_rect(&rect, radius, std_dev);
                         self.context.pop_layer();
                         self.context.pop_layer();
                     } else if let Some(filter) = shadow_blur(*blur_radius) {
@@ -741,7 +727,6 @@ impl VelloCpuRenderer {
                             &rect,
                             radius,
                             blur_radius.max(0.0) / 2.0,
-                            false,
                         );
                     } else {
                         self.context.fill_path(&shape_path(&shifted));
@@ -1246,13 +1231,8 @@ impl VelloCpuRenderer {
             .images
             .get(&key)
             .is_some_and(|image| store_revision.is_some_and(|revision| revision != image.revision));
-        if changed
-            && let Some(CachedImage {
-                source: ImageSource::OpaqueId { id, .. },
-                ..
-            }) = self.images.remove(&key)
-        {
-            self.resources.destroy_image(id);
+        if changed {
+            self.images.remove(&key);
         }
         if !self.images.contains_key(&key) && self.images.len() >= MAX_REGISTERED_IMAGES {
             let victim = self
@@ -1264,13 +1244,8 @@ impl VelloCpuRenderer {
                 })
                 .min_by_key(|(_, image)| image.last_used_frame)
                 .map(|(key, _)| *key);
-            if let Some(victim) = victim
-                && let Some(CachedImage {
-                    source: ImageSource::OpaqueId { id, .. },
-                    ..
-                }) = self.images.remove(&victim)
-            {
-                self.resources.destroy_image(id);
+            if let Some(victim) = victim {
+                self.images.remove(&victim);
             } else {
                 self.context.set_paint(LIGHT_GRAY);
                 self.context.fill_rect(&vello_rect(rect));
@@ -1311,13 +1286,12 @@ impl VelloCpuRenderer {
                 height,
                 image.has_alpha,
             ));
-            let id = self.resources.register_image(pixmap);
             self.images.insert(
                 key,
                 CachedImage {
                     upload_width: image.width,
                     upload_height: image.height,
-                    source: ImageSource::opaque_id_with_transparency_hint(id, image.has_alpha),
+                    pixmap,
                     width: natural.0,
                     height: natural.1,
                     revision,
@@ -1371,7 +1345,7 @@ impl VelloCpuRenderer {
             ImageSampling::Smooth => ImageQuality::Medium,
         });
         self.context.set_paint(ImageBrush {
-            image: image.source.clone(),
+            image: ImageSource::Pixmap(Arc::clone(&image.pixmap)),
             sampler,
         });
         self.context.set_paint_transform(
@@ -1714,12 +1688,8 @@ pub(super) fn text_shadow_blur(
 ) -> Option<vello_common::filter_effects::Filter> {
     use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
     let blur = shadow.blur_radius;
-    (blur > 0.0 && blur.is_finite()).then(|| {
-        Filter::from_primitive(FilterPrimitive::GaussianBlur {
-            std_deviation: blur / 2.0,
-            edge_mode: EdgeMode::None,
-        })
-    })
+    (blur > 0.0 && blur.is_finite())
+        .then(|| Filter::from_primitive(FilterPrimitive::gaussian_blur(blur / 2.0, EdgeMode::None)))
 }
 
 /// CSS Backgrounds 3 #shadow-blur: a box shadow's blur is a Gaussian blur
@@ -1730,10 +1700,10 @@ pub(super) fn text_shadow_blur(
 pub(super) fn shadow_blur(blur_radius: f32) -> Option<vello_common::filter_effects::Filter> {
     use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
     (blur_radius > 0.0 && blur_radius.is_finite()).then(|| {
-        Filter::from_primitive(FilterPrimitive::GaussianBlur {
-            std_deviation: blur_radius / 2.0,
-            edge_mode: EdgeMode::None,
-        })
+        Filter::from_primitive(FilterPrimitive::gaussian_blur(
+            blur_radius / 2.0,
+            EdgeMode::None,
+        ))
     })
 }
 
@@ -1752,10 +1722,9 @@ pub(super) fn vello_css_filter(filter: &CssFilter) -> vello_common::filter_effec
             FilterPrimitive::ColorMatrix { matrix }
         }
         CssFilter::ColorMatrix(matrix) => FilterPrimitive::ColorMatrix { matrix },
-        CssFilter::Blur(std_deviation) => FilterPrimitive::GaussianBlur {
-            std_deviation,
-            edge_mode: EdgeMode::None,
-        },
+        CssFilter::Blur(std_deviation) => {
+            FilterPrimitive::gaussian_blur(std_deviation, EdgeMode::None)
+        }
         CssFilter::DropShadow {
             dx,
             dy,
@@ -2823,14 +2792,12 @@ mod tests {
                 (cached.upload_width, cached.upload_height),
                 (physical.width, physical.height)
             );
-            let ImageSource::OpaqueId { id: uploaded, .. } = cached.source else {
-                unreachable!()
-            };
+            let uploaded = Arc::clone(&cached.pixmap);
             renderer.render_rgba(&scene).unwrap();
-            let ImageSource::OpaqueId { id: reused, .. } = renderer.images[&key].source else {
-                unreachable!()
-            };
-            assert_eq!(reused, uploaded, "unchanged frames reuse their SVG raster");
+            assert!(
+                Arc::ptr_eq(&uploaded, &renderer.images[&key].pixmap),
+                "unchanged frames reuse their SVG raster"
+            );
         }
     }
 

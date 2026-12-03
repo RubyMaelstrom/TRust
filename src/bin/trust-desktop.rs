@@ -10124,9 +10124,9 @@ impl DesktopWindow {
         self.answer_fullscreen_request(false);
         self.service_chrome_tick();
         self.service_sleep_check();
-        let atlas_retirement = match &self.renderer {
+        let texture_retirement = match &self.renderer {
             Some(DesktopRenderer::Hybrid(renderer)) => {
-                renderer.poll_atlas_retirement(Instant::now())
+                renderer.poll_texture_retirement(Instant::now())
             }
             _ => None,
         };
@@ -10135,7 +10135,7 @@ impl DesktopWindow {
             .into_iter()
             .chain(self.chrome_tick.deadline)
             .chain(self.sleep_check_scheduled)
-            .chain(atlas_retirement)
+            .chain(texture_retirement)
             .min()
     }
 

@@ -10,7 +10,7 @@ use crate::terminal::Terminal;
 
 pub fn paint(frame: &mut Frame, terminal: &Terminal, area: Rect, cursor: bool) {
     let screen = terminal.screen();
-    let (rows, cols) = screen.size();
+    let (rows, cols) = terminal.size();
     for row in 0..rows.min(area.height) {
         for col in 0..cols.min(area.width) {
             let Some(cell) = screen.cell(row, col) else {

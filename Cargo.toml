@@ -55,17 +55,17 @@ architecture-diagnostics = ["trust-js/architecture-diagnostics"]
 asm = ["rav1d/asm", "rav1d/asm_arm64_dotprod", "rav1d/asm_arm64_i8mm", "rav1d/asm_arm64_sve2"]
 
 [dependencies]
-accesskit = "0.25.1"
-accesskit_winit = { version = "0.34.1", default-features = false, features = ["accesskit_unix", "tokio", "rwh_06"] }
+accesskit = "0.25.2"
+accesskit_winit = { version = "0.34.2", default-features = false, features = ["accesskit_unix", "tokio", "rwh_06"] }
 # Web Crypto AES-GCM, including its standardized 32/64-bit tags. Reuse the
 # re-exported AES primitive for CTR; OS randomness comes from our host API.
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "hazmat", "zeroize"] }
 # Web Crypto's RSA, ECDSA/ECDH, Ed25519/X25519, AES-CBC/KW, HKDF and PBKDF2
 # use AWS-LC, the libcrypto rustls and quinn already link through aws-lc-rs.
 # Default features stay off so the shared build keeps aws-lc-rs's bindings.
-aws-lc-sys = { version = "0.45.0", default-features = false }
-arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
-bytes = "1.12.1"
+aws-lc-sys = { version = "0.47.0", default-features = false }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+bytes = "1.12.2"
 # Already used by the raster stack; CSS Color 4 parsing, white-point adaptation
 # and color-space conversion also serve the shared CSS paint path.
 color = "0.3.3"
@@ -81,30 +81,29 @@ crossterm = { version = "0.29.0", features = ["event-stream"] }
 flate2 = "1"
 # Firefox's pure-Rust implementation of the WHATWG Encoding Standard: its label
 # table and the legacy single- and multi-byte decoders behind TextDecoder.
-encoding_rs = "0.8.42"
+encoding_rs = "0.8.44"
 # Pure-Rust decoders for the `br` (RFC 7932) and `zstd` (RFC 9659) HTTP
 # content codings every browser advertises. brotli-decompressor is already in
 # the tree through the WOFF2 decoder.
-brotli-decompressor = "5.0.3"
-# Compression Standard `CompressionStream("brotli")` encodes with the same
-# pure-Rust brotli encoder rustls already links for certificate compression.
-brotli = "8.0.4"
-ruzstd = "0.9.0"
+brotli-decompressor = "6.4.1"
+# Pure-Rust encoder for Compression Standard `CompressionStream("brotli")`.
+brotli = "9.1.3"
+ruzstd = "0.9.1"
 futures = "0.3.34"
 # Run-time loading of optional system libraries: the system FFmpeg for
 # OS-provided codecs and libasound as the audio fallback (`media`). Never
 # linked, so a missing library only disables what it provides.
-libloading = "0.8.9"
+libloading = "0.9.1"
 # HTTP/2 framing, HPACK and stream state; TRust owns connections and all
 # browser policy. This is not a second general-purpose HTTP client.
-h2 = "0.4.20"
+h2 = "0.4.21"
 # HTTP/3 framing/QPACK and QUIC transport; browser policy stays in src/http.
 # Our cancellation/size-limiting QUIC adapter needs structured error access;
 # pin the backend API explicitly rather than accepting breaking patch changes.
 h3 = { version = "=0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.10"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-http_wire = { package = "http", version = "1.5.0" }
+http_wire = { package = "http", version = "1.6.0" }
 # WebGL uses Rust validation and bindings to the installed EGL/GLES driver.
 # No ANGLE or bundled native shader compiler is linked into the browser.
 glow = "0.18.0"
@@ -123,7 +122,7 @@ gif = "0.14.2"
 # Likewise image's JPEG decoder, read directly for the raw CMYK/YCCK samples of
 # JPEGs with CMYK ICC profiles (src/img/jpeg_cmyk.rs).
 zune-jpeg = "0.5.15"
-zune-core = { version = "0.5.3", default-features = false }
+zune-core = { version = "0.5.4", default-features = false }
 libmimalloc-sys = { version = "0.1", features = ["extended"], optional = true }
 # TRust JS is the JavaScript engine in every browser and test configuration.
 trust-js = { path = "../trust-js/crates/trust-js", features = ["embed"] }
@@ -136,11 +135,11 @@ mp4parse = { version = "0.17.0", features = ["missing-pixi-permitted"] }
 # Unicode shaping, font discovery/fallback, bidi, cluster mapping, and line
 # metrics for the canonical CSS-pixel inline formatting context. TRust owns the
 # surrounding CSS and retained-paint contracts; Parley is the font machinery.
-# Keep the shaping/editor boundary current. Parley 0.11 requires ICU4X 2.1+.
+# Keep the shaping/editor boundary current. Parley 0.14 and TRust share ICU4X 2.4.
 # Linux/FreeBSD discovery is owned by `font_system`, so do not activate
 # Fontique's native-system feature there. Other targets retain their native
 # platform catalog until their equivalent configuration policy is owned here.
-parley = { version = "0.11.1", default-features = false, features = ["std", "complex-scripts"] }
+parley = { version = "0.14.0", default-features = false, features = ["std", "complex-scripts"] }
 # Pure-Rust, path-backed catalog used to give usvg the exact same installed
 # font set that is registered with Parley. The `fs` feature indexes path-backed
 # metadata while keeping font bytes lazy; `fontconfig` and `memmap` stay off.
@@ -154,10 +153,10 @@ ttf-parser = "0.25.1"
 # synthetic faces without leaking Glifo into layout/browser contracts.
 # Noto Color Emoji (CBDT/CBLC) and sbix fonts embed PNG glyphs. Without
 # this feature shaping succeeds, but the CPU and Hybrid painters skip them.
-glifo = { version = "0.4.0", features = ["png"] }
+glifo = { version = "0.5.0", features = ["png"] }
 # The raster stack already uses this font outline decoder. Text-clipped CSS
 # backgrounds consume the same shaped glyph IDs and variation coordinates.
-skrifa = "0.44.0"
+skrifa = "0.50.0"
 ratatui = "0.30.2"
 # AV1 decoding (the Rust port of dav1d) behind `src/av1.rs`. Default features
 # are off so no assembly is built; the TRust `asm` feature opts back in.
@@ -167,7 +166,7 @@ ratatui = "0.30.2"
 # browser. This revision adds a safe Rust API whose panics unwind into
 # `av1::Decoder`'s containment, plus later Rust-path optimizations and a
 # T.35 metadata underflow fix. Move to a crates.io release that has the Rust API.
-rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "d3d1cd67059f47803919be8276650e5870c9fd02", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "2e7216c20ac2a75de204d6c8d7268b75a45959b4", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 # Royalty-free audio codecs and the Ogg, MP3, FLAC and WAV container
 # readers for inline media (`media::decode::audio`, `media::demux`).
 # AAC stays OS-provided (Media Foundation, system FFmpeg) like H.264, so
@@ -189,44 +188,38 @@ serde = { version = "1", features = ["derive"] }
 # Fetch Metadata uses HTML's schemeful same-site relation, including private
 # suffixes (e.g. github.io). This compiled PSL has no runtime network refresh;
 # Cargo.lock pins the data revision delivered with each browser build.
-psl = "2.1.240"
+psl = "2.1.270"
 # Static SVG image rendering. `resvg`/`usvg`/tiny-skia are pure Rust; text and
 # embedded data: raster images stay enabled for web compatibility. TRust
 # supplies usvg's font database from its shared pure-Rust catalog. Keep
 # `system-fonts` off: that feature independently interprets host Fontconfig
 # state and would make HTML and SVG resolve different catalogs. `memmap-fonts`
 # is deliberately omitted; selected SVG fonts are read safely on demand.
-resvg = { version = "0.48.1", default-features = false, features = ["text", "raster-images"] }
-roxmltree = "0.21.1"
+resvg = { version = "0.50.0", default-features = false, features = ["text", "raster-images"] }
+roxmltree = "0.21.2"
 # CSS Color 4 #tagged-images: embedded ICC profiles and H.273 code points are
 # converted to sRGB at decode time. Pure Rust (BSD-3-Clause OR Apache-2.0,
-# MSRV 1.85); the same release `image` already depends on.
-moxcms = "0.8.1"
+# MSRV 1.89).
+moxcms = "0.9.2"
 # The CSS selector matcher usvg already uses for SVG `<style>` sheets; an SVG
 # image's root font-size (its `em` basis) is resolved with the same cascade.
 simplecss = "0.2.2"
-# Native file dialogs for <input type=file> in trust-desktop. On Linux and the
-# BSDs the pure-Rust XDG Desktop Portal backend (ashpd over the zbus already in
-# the tree for AccessKit) runs on TRust's tokio runtime; no GTK is linked.
-# Windows uses the system IFileOpenDialog. 0.15 is the last line whose portal
-# backend is pure Rust (0.16+ loads libdbus through FFI).
-rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
 # DOMParser's CDATA- and PI-preserving event reader (formerly published as `xml-rs`).
 xml = "1.0.0"
 rcgen = "0.14.10"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 sha1 = "0.11.0"
 hmac = "0.13.0"
 getrandom = "0.4.3"
 textwrap = "0.16.4"
 tiny-skia = "0.12.0"
-svgtypes = "0.16.1"
-tokio = { version = "1.53.2", features = ["fs", "net", "rt-multi-thread", "macros", "io-util", "sync", "time"] }
+svgtypes = "0.16.2"
+tokio = { version = "1.54.1", features = ["fs", "net", "rt-multi-thread", "macros", "io-util", "sync", "time"] }
 tokio-rustls = "0.26.6"
 # The TLS features browsers offer, which rustls leaves to the embedder:
 # `prefer-post-quantum` puts the X25519MLKEM768 hybrid (with its key share)
 # first, and `brotli` adds RFC 8879 certificate compression (pure Rust).
-rustls = { version = "0.23.45", default-features = false, features = ["prefer-post-quantum", "brotli"] }
+rustls = { version = "0.23.47", default-features = false, features = ["prefer-post-quantum", "brotli"] }
 unicode-width = "0.2"
 # HTML text-node directionality uses the first Unicode L/R/AL character.
 unicode-bidi = "0.3.18"
@@ -238,22 +231,22 @@ unicode-segmentation = "1.13.3"
 unicode-casefold = "0.2.0"
 # CSS Pseudo 4 #first-letter-pattern classifies text by Unicode general
 # category. Already in the graph through URL's IDNA support.
-icu_properties = "2.3.0"
+icu_properties = "2.4.0"
 # CSS Fonts 4 cluster matching accepts canonically equivalent glyphs.
-icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # Inline layout finds soft wrap opportunities between inline boxes with the
 # rule-based line segmenter Parley already uses within text runs.
-icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
-url = "2.5.8"
-vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+url = { version = "2.5.9", features = ["serde"] }
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 # Accelerated implementation of the same renderer-neutral display list (Vello
 # GPU, formerly Vello Hybrid). Keep this synchronized with Vello CPU/Vello
 # Common: all Vello GPU API use is confined to `render::vello_hybrid`, and CPU
 # remains the reference/fallback backend.
-vello_gpu = { version = "0.3.0", default-features = false, features = ["std", "text", "wgpu"] }
-vello_common = { version = "0.3.0", default-features = false, features = ["std"] }
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
-vt100 = "0.16.2"
+vello_gpu = { version = "0.4.0", default-features = false, features = ["std", "text", "wgpu", "blurred_rounded_rect", "full_image_support", "gradient_sweep"] }
+vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
+vt100 = "0.18.1"
 winit = "0.30.13"
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 # WebAssembly engine. Our owned Wasmi fork uses its pure-Rust interpreter plus
@@ -268,42 +261,51 @@ softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "
 # `auto-dispatch` uses tail-call dispatch only in optimized builds, where LLVM
 # performs the sibling calls it depends on, and a loop otherwise.
 wasmi = { version = "2", default-features = false, features = ["std", "simd", "validate", "memory64", "auto-dispatch", "native-jit"] }
-webpki-roots = "1.0.9"
+webpki-roots = "1.0.12"
 # CSS Fonts web resources commonly use WOFF or WOFF2 containers. `wuff`
 # decodes both to the SFNT bytes consumed by Fontique/Skrifa, entirely in
 # Rust (including its default Brotli and DEFLATE backends).
-wuff = "0.2.9"
+wuff = "0.2.10"
+
+# File input uses the native dialog on Windows and macOS.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "0.18.0", default-features = false }
+
+# The 0.16 portal backend uses ashpd on Tokio, including Wayland parent handles.
+# From 0.17 the portal backend loads the system libdbus through FFI.
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+rfd = { version = "0.16.1", default-features = false, features = ["xdg-portal", "tokio", "wayland"] }
 
 [target.'cfg(unix)'.dependencies]
 # Family-specific system resolver calls keep NSS, VPN DNS and /etc/hosts policy
 # while RFC 8305 starts connecting before the other family has finished.
-libc = "0.2.190"
+libc = "0.2.191"
 # Safe platform flags for nonblocking local-file opens (including FIFO races),
 # and CPU affinity for style worker threads on heterogeneous CPUs.
 # Already part of the native windowing stack; Linux uses Rust syscalls.
-rustix = { version = "1.1.5", features = ["fs", "thread"] }
+rustix = { version = "1.1.6", features = ["fs", "thread"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 # winit 0.30 reports native file drags without a pointer position; X11
 # QueryPointer supplies the drop target's position (HTML DnD's immediate user
-# selection). The same x11rb release winit already uses; pure Rust connection.
-x11rb = { version = "0.13.2", default-features = false }
+# selection) through a pure-Rust connection.
+x11rb = { version = "0.14.0", default-features = false }
 # Arboard already links this Wayland backend. HTML-only offers must disable
 # its optional plain text MIME aliases (Clipboard API #writing-to-clipboard).
-wl-clipboard-rs = "0.9.4"
+wl-clipboard-rs = "0.9.5"
 # Inline media audio output speaks the PulseAudio native protocol (served by
 # PulseAudio and by PipeWire's pipewire-pulse), like Firefox and Chrome, in
 # pure Rust: no libpulse at build or run time (`media::audio::pulse`).
-pulseaudio = "0.3.1"
+pulseaudio = "0.3.2"
 
 [target.'cfg(windows)'.dependencies]
 # GetCursorPos/ScreenToClient for native file drags (see x11rb above).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper"] }
 # Media: WASAPI output and the system's Media Foundation decoders (H.264,
-# HEVC, AAC, VP9), as Firefox and Chrome use them. The same release the
-# graphics and accessibility stacks already link.
-windows = { version = "0.62.2", features = [
+# HEVC, AAC, VP9), as Firefox and Chrome use them.
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
@@ -314,11 +316,11 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
-parley = { version = "0.11.1", default-features = false, features = ["system", "complex-scripts"] }
+parley = { version = "0.14.0", default-features = false, features = ["system", "complex-scripts"] }
 
 [dev-dependencies]
 # Deterministic clocks for connection-racing regressions.
-tokio = { version = "1.53.2", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 # RAII cleanup and collision-safe directories for local-file conformance tests.
 tempfile = "3.27.0"
 # Compiles readable `.wat` text into wasm bytes for the WebAssembly test
@@ -328,13 +330,10 @@ wat = "1"
 
 [patch.crates-io]
 # Read decoded Zstandard blocks while retaining their backreference window.
-ruzstd = { path = "vendor/ruzstd-0.9.0" }
-# Preserve cluster offsets in shaping contexts spanning more than 64 KiB.
-# Same pinned release, with one private storage correction; see PATCHES.txt.
-parley = { path = "vendor/parley-0.11.1" }
+ruzstd = { path = "vendor/ruzstd-0.9.1" }
 # Preserve usvg's exact shaping clusters for SVG DOM character geometry.
-# Optional records stay off for ordinary rendering; see vendor/usvg-0.48.1/README.trust.txt.
-usvg = { path = "vendor/usvg-0.48.1" }
+# Optional records stay off for ordinary rendering; see vendor/usvg-0.50.0/README.trust.txt.
+usvg = { path = "vendor/usvg-0.50.0" }
 # Keep receive streams owned while reads are pending, so STOP_SENDING and
 # stream IDs remain available during cancellation; see PATCHES.md.
 h3-quinn = { path = "vendor/h3-quinn-0.0.10" }
@@ -343,42 +342,38 @@ html5ever = { path = "vendor/html5ever-0.40.1" }
 # Bound eager GLSL macro expansion before intermediate allocations.
 glsl-lang-pp = { path = "vendor/glsl-lang-pp-0.8.1" }
 # Shared Telnet VT engine: owned conformance/resize fixes, see README.trust.txt.
-vt100 = { path = "vendor/vt100-0.16.2" }
+vt100 = { path = "vendor/vt100-0.18.1" }
 # Web Crypto accepts runtime-sized IVs. This fork exposes RustCrypto's
 # existing GCM operation for byte-slice nonces; see README.trust.txt.
 aes-gcm = { path = "vendor/aes-gcm-0.11.1" }
 # Expose Glifo's light hinting policy to both desktop raster backends. Native
 # TrueType hints round fractional ppem and visibly stretch small terminal text.
-glifo = { path = "vendor/glifo-0.4.0" }
+glifo = { path = "vendor/glifo-0.5.0" }
 # fontique synthesizes bold only for bold (600+) requests against non-bold
-# faces, as browsers do (vendor/fontique-0.11.1/README.trust.txt).
-fontique = { path = "vendor/fontique-0.11.1" }
+# faces, as browsers do (vendor/fontique-0.14.0/README.trust.txt).
+fontique = { path = "vendor/fontique-0.14.0" }
+# Preserve fractional CSS oblique angles in the synthesis shared by Parley and Fontique.
+parlance = { path = "vendor/parlance-0.1.2" }
 crossterm = { path = "vendor/crossterm-0.29.0" }
-# image-webp 0.2.4 indexes an always-RGBA animation canvas with a three-byte
-# stride when disposal is followed by an opaque subframe. Carry upstream
-# image-rs/image-webp#178 until its fix ships in a crates.io release.
-image-webp = { path = "vendor/image-webp-0.2.4" }
 # AVIF grid derived images and clean apertures, absent from both the 0.17.0
 # release and mozilla/mp4parse-rust master (upstream issue #198).
 mp4parse = { path = "vendor/mp4parse-0.17.0" }
-# Vello GPU carries the color-matrix filter shared below, transient pixmap
-# (bitmap glyph) images, in-place animation-frame updates and encoder-ordered
-# atlas uploads; see vendor/vello_gpu-0.3.0/README.trust.txt.
-vello_gpu = { path = "vendor/vello_gpu-0.3.0" }
+# Bind pixmaps from bitmap glyphs and effects to GPU textures before drawing.
+vello_gpu = { path = "vendor/vello_gpu-0.4.0" }
 # Native CSS color filters share a matrix contract across the CPU and GPU
-# backends. These 0.3.0 forks add the missing primitive without a version bump.
-vello_common = { path = "vendor/vello_common-0.3.0" }
-vello_cpu = { path = "vendor/vello_cpu-0.3.0" }
-vello_gpu_shaders = { path = "vendor/vello_gpu_shaders-0.3.0" }
-# TRust's owned Wasmi 2.0.0 forks provide the pure-Rust WebAssembly interpreter.
+# backends. These 0.4.0 forks add the missing primitive without a version bump.
+vello_common = { path = "vendor/vello_common-0.4.0" }
+vello_cpu = { path = "vendor/vello_cpu-0.4.0" }
+vello_gpu_shaders = { path = "vendor/vello_gpu_shaders-0.4.0" }
+# TRust's owned Wasmi 2.0.5 forks provide the pure-Rust WebAssembly interpreter.
 # Local changes include JavaScript memory synchronization and reference tracing,
 # legacy exception support, dirty-range tracking and the native hot-region
-# compiler; see vendor/wasmi-2.0.0/README.trust.txt.
+# compiler; see vendor/wasmi-2.0.5/README.trust.txt.
 # (`wasmparser`/`spin`/`libm` are third-party deps left on crates.io.)
-wasmi = { path = "vendor/wasmi-2.0.0" }
-wasmi_core = { path = "vendor/wasmi_core-2.0.0" }
-wasmi_ir = { path = "vendor/wasmi_ir-2.0.0" }
-wasmi_collections = { path = "vendor/wasmi_collections-2.0.0" }
+wasmi = { path = "vendor/wasmi-2.0.5" }
+wasmi_core = { path = "vendor/wasmi_core-2.0.5" }
+wasmi_ir = { path = "vendor/wasmi_ir-2.0.5" }
+wasmi_collections = { path = "vendor/wasmi_collections-2.0.5" }
 # TRust's vendored ratatui-image fork, rebased onto 11.1.0 (2026-10-07; first
 # vendored from 11.0.6). We own it to memoize the per-image sixel byte-string:
 # `SlicedSixelData::to_sequence` (`bands().join()`) rebuilt every visible image's
