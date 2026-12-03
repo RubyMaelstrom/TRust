@@ -15448,6 +15448,66 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn positioned_siblings_keep_geometry_and_paint_order_after_top_layer_extraction() {
+        // CSS Position 3 #def-cb and CSS 2 Appendix E: these z-index:0
+        // siblings overlap at the same coordinates but use different
+        // containing blocks. A promoted sibling paints in its own layer.
+        let dom = Dom::parse_document(
+            r#"<style>
+                body { margin: 0 }
+                #host { position: relative; margin: 20px; width: 100px }
+                .flow { height: 12px }
+                .positioned { z-index: 0; width: 16px; height: 16px }
+                .absolute { position: absolute; top: 6px; left: 8px }
+                #fixed { position: fixed; top: 26px; left: 28px }
+                #tip { display: block; position: absolute; inset: 40px auto auto 80px;
+                       margin: 0; padding: 0; border: 0; width: 16px; height: 16px }
+            </style>
+            <div id="host">
+                <div class="flow"></div>
+                <div id="before" class="positioned absolute" data-trust-hover="17"></div>
+                <div id="tip" popover="manual" data-trust-popover-open="" data-trust-top-layer="0"
+                     data-trust-hover="18"></div>
+                <div id="fixed" class="positioned" data-trust-hover="19"></div>
+                <div id="after" class="positioned absolute" data-trust-hover="20"></div>
+                <div id="following" class="flow"></div>
+            </div>"#,
+        );
+        let base = Url::parse("http://e.com/").unwrap();
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(200.0, 100.0),
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let position = |id| {
+            let rect = &layout.boxes[&node_by_id(&dom, id)];
+            (rect.left, rect.top)
+        };
+        for id in ["before", "fixed", "after"] {
+            assert_eq!(position(id), (28.0, 26.0), "{id}");
+        }
+        assert_eq!(position("tip"), (80.0, 40.0));
+        assert_eq!(position("following"), (20.0, 32.0));
+        let actors = |commands: &[crate::render::DisplayCommand]| {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    crate::render::DisplayCommand::HitRegion(region) => region.actor,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(actors(&layout.paint.primitives), [17, 19, 20]);
+        assert_eq!(
+            actors(&layout.paint.top_layer.last().unwrap().primitives),
+            [18]
+        );
+    }
+
+    #[test]
     fn modal_dialog_centers_over_its_backdrop_and_the_inert_page_has_no_hit_regions() {
         // HTML #flow-content-3 (`dialog:modal`), CSS Position 4 #top-layer and
         // #backdrop, HTML #modal-dialogs-and-inert-subtrees (local WHATWG HTML

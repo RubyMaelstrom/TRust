@@ -5211,21 +5211,16 @@ impl Flow<'_> {
         } else {
             fixed_cb
         };
-        let mut i = 0;
-        while i < f.children.len() {
-            let child_own_clip = if matches!(f.children[i].kind, FragKind::Oof(..)) {
-                let ph = f.children.remove(i);
-                let (x0, y0) = (ph.x, ph.y);
-                let FragKind::Oof(b, placeholder) = ph.kind else {
-                    unreachable!()
-                };
-                let OofStatic {
-                    ctx,
-                    flex,
-                    inline_cb,
-                } = *placeholder;
-                let content = f.content_box();
-                let flex = flex.map(|align| (align, content.width, content.height));
+        // Keep positioned siblings in CSS 2 Appendix E tree order. Replace
+        // placeholders in place and compact any top-layer removals in the
+        // same pass, so each later sibling is moved at most once.
+        let content = f.content_box();
+        f.children.retain_mut(|child| {
+            let child_own_clip = if let FragKind::Oof(b, placeholder) = &child.kind {
+                let (x0, y0) = (child.x, child.y);
+                let flex = placeholder
+                    .flex
+                    .map(|align| (align, content.width, content.height));
                 // CSS Color 4 #transparency applies opacity after layout.
                 // Even a fully transparent, pointer-events:none positioned
                 // box retains geometry and scrollable overflow. CSSOM View
@@ -5243,11 +5238,10 @@ impl Flow<'_> {
                     None
                 };
                 let top_layer = top_order.is_some();
-                let pinned = fixed && child_fixed.is_none() && !top_layer;
                 // CSS 2 §10.1 item 4: a positioned inline ancestor, nearer
                 // than any fragment that establishes one, forms an absolute
                 // box's containing block from its line fragments.
-                let inline_cb = inline_cb.filter(|_| !fixed && !top_layer);
+                let inline_cb = placeholder.inline_cb.filter(|_| !fixed && !top_layer);
                 // CSS Positioned Layout 4 §3: top-layer boxes generate as root
                 // siblings and use the initial containing block, regardless of
                 // positioned/transformed DOM ancestors.
@@ -5265,17 +5259,18 @@ impl Flow<'_> {
                 } else {
                     child_abs
                 };
-                let (mut laid, anc) = self.lay_oof(&b, cb, (x0 - cb.x, y0 - cb.y), flex, &ctx);
+                let (mut laid, anc) =
+                    self.lay_oof(b, cb, (x0 - cb.x, y0 - cb.y), flex, &placeholder.ctx);
                 laid.flow.inline_cb = inline_cb.is_some();
-                if top_layer {
+                if let Some(order) = top_order {
                     top_layer_out.push(TopFrag {
                         fragment: laid,
                         fixed,
-                        order: top_order.unwrap_or(0),
+                        order,
                     });
-                    continue;
+                    return false;
                 }
-                if pinned {
+                if fixed && child_fixed.is_none() {
                     // Pinned-layer content scrolls with the viewport, not the
                     // document — its anchors can't be doc scroll targets. It is
                     // clipped only by the viewport, so it resolves with no
@@ -5286,37 +5281,22 @@ impl Flow<'_> {
                     // siblings; the terminal painter continues to consume the
                     // separate fixed list.
                     let fixed_index = fixed_out.len();
-                    let paint = laid.paint.clone();
+                    let z = laid.paint.z;
                     fixed_out.push(laid);
-                    f.children.insert(
-                        i,
-                        Frag {
-                            flow: Default::default(),
-                            node: NO_NODE,
-                            x: 0.0,
-                            y: 0.0,
-                            w: 0.0,
-                            h: 0.0,
-                            border: [0.0; 4],
-                            css_size: None,
-                            content_size: None,
-                            content_offset: [0.0; 2],
-                            paint: PaintFlags {
-                                positioned: true,
-                                sc: true,
-                                z: paint.z,
-                                ..PaintFlags::default()
-                            },
-                            clip: None,
-                            kind: FragKind::Fixed(fixed_index),
-                            children: Vec::new(),
+                    *child = Frag {
+                        paint: PaintFlags {
+                            positioned: true,
+                            sc: true,
+                            z,
+                            ..PaintFlags::default()
                         },
-                    );
-                    i += 1;
-                    continue;
+                        kind: FragKind::Fixed(fixed_index),
+                        ..Frag::empty()
+                    };
+                    return true;
                 }
                 anchors.extend(anc);
-                f.children.insert(i, laid);
+                *child = laid;
                 // A positioned box is clipped by its containing block's clip
                 // chain (§3) — threaded down as the abspos/fixed clip. An
                 // inline containing block is in-flow content of this box.
@@ -5332,7 +5312,7 @@ impl Flow<'_> {
                 content_clip
             };
             self.resolve_oof(
-                &mut f.children[i],
+                child,
                 child_abs,
                 child_fixed,
                 icb,
@@ -5343,8 +5323,8 @@ impl Flow<'_> {
                 child_abs_clip,
                 child_fixed_clip,
             );
-            i += 1;
-        }
+            true
+        });
     }
 
     /// Lay one absolutely positioned box against its containing block:
