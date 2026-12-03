@@ -9371,6 +9371,19 @@ mod desktop {
         page.dom.borrow_mut().set_input_modality(true);
         let key = key_name(&input.key);
         let released = input.state == crate::core::KeyState::Released;
+        use crate::core::Key;
+        let page_scroll_key = node.is_none()
+            && matches!(
+                input.key,
+                Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Home
+                    | Key::End
+            );
         let actor_owns_default = matches!(&default, KeyDefault::Edit(_));
         let uses_live_focus = !matches!(&default, KeyDefault::Page);
         // UI Events #events-keyboard-event-order: keyboard events resolve
@@ -9481,10 +9494,12 @@ mod desktop {
         // opportunity. Other native form keys retain their presentation barrier.
         let finished = if uses_live_focus || editable_handled {
             finish_internal_task(page, events)
-        } else if released && !page.terminal_presentation {
-            // UI Events #event-type-keyup gives keyup no default. Acknowledge
-            // the release after its checkpoint and leave rAF, resize observations
-            // and paint to HTML's update-the-rendering task.
+        } else if !page.terminal_presentation && (released || page_scroll_key) {
+            // The desktop can apply a viewport scroll as soon as UI Events
+            // dispatch and its checkpoint settle cancellation. Leave rAF,
+            // resize observations and paint to HTML #update-the-rendering.
+            // Explicitly targeted form key presses still need layout for
+            // the native editor's default.
             finish_task_maybe_render(page, events, click_submit.is_none(), false, false)
         } else {
             finish_task_with_ack(page, events, click_submit.is_none())
@@ -14695,6 +14710,74 @@ mod desktop {
             })
             .await
             .expect("animation/observer rendering timed out");
+        }
+
+        #[tokio::test]
+        async fn graphical_page_key_acknowledges_before_rendering() {
+            let html = r#"<!doctype html>
+                <div id=box style="width:10px;height:10px"></div>
+                <output id=result>READY</output><script>
+                const box=document.getElementById('box');
+                const result=document.getElementById('result');
+                const order=[];
+                document.body.onkeydown=event=>{
+                    if(!event.isTrusted || event.key!=='ArrowDown') throw Error('keydown');
+                    order.push('keydown');
+                    box.style.width='20px';
+                    queueMicrotask(()=>order.push('job'));
+                    requestAnimationFrame(()=>{
+                        order.push('raf');
+                        box.style.width='30px';
+                    });
+                };
+                new ResizeObserver(([entry])=>{
+                    if(entry.contentRect.width===20) throw Error('resize before rAF');
+                    if(entry.contentRect.width===30) result.textContent=order.join(',');
+                }).observe(box);
+                </script>"#;
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.terminal_presentation = false;
+            let (handle, mut events) = spawn_page(html.into(), env);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !matches!(events.recv().await, Some(PageEvt::Updated { .. })) {
+                    assert!(!events.is_closed(), "page closed during initial render");
+                }
+                handle
+                    .try_send_user(PageCmd::Key {
+                        node: None,
+                        input: crate::core::KeyInput {
+                            key: crate::core::Key::ArrowDown,
+                            code: "ArrowDown".into(),
+                            location: 0,
+                            state: crate::core::KeyState::Pressed,
+                            modifiers: Default::default(),
+                            repeat: false,
+                            composing: false,
+                        },
+                    })
+                    .unwrap();
+                let mut acknowledged = false;
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::KeyDefault { prevented, .. }) => {
+                            assert!(!prevented);
+                            acknowledged = true;
+                        }
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if html.contains(">keydown,job,raf</output>") {
+                                assert!(acknowledged, "page key waited for a rendering update");
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("page closed during native input"),
+                    }
+                }
+            })
+            .await
+            .expect("page-key acknowledgement or rendering update timed out");
         }
 
         #[tokio::test]
