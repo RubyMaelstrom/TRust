@@ -280,24 +280,7 @@ fn paint_part(
             )));
     }
     paint_box_shadows(builder, style, rect, radii, part.border, false);
-    if let Some(color) = background_color_for_style(dom, style).or(fallback)
-        && !color.is_transparent()
-    {
-        let layers = style.value(dom, "background-clip").unwrap_or_default();
-        let clips = split_top_level(&layers, ',');
-        let images = style
-            .value(dom, "background-image")
-            .unwrap_or_else(|| "none".into());
-        let index = split_top_level(&images, ',').len().saturating_sub(1);
-        let area = background_layer_shape(
-            part,
-            dom,
-            layer_value(&clips, index, "border-box"),
-            &shape,
-            builder.viewport(),
-        );
-        fill_background(builder, area, PaintBrush::Solid(color), &shape);
-    }
+    paint_background_color(builder, part, style, &shape, fallback);
     paint_background_images(part, shape, builder, None);
     paint_box_shadows(builder, style, rect, radii, part.border, true);
     paint_borders(part, radii, builder);

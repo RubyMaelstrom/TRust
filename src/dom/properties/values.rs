@@ -2,6 +2,7 @@
 //! CSS Values 4, CSS Color 4 #resolving-color-values, CSS Images 3's computed
 //! <image>, and CSS Transforms 1/2's transform-function grammars.
 use super::*;
+use crate::dom::color_scheme::{self, ColorScheme};
 
 pub(super) fn parse<'i>(
     p: &mut Parser<'i>,
@@ -82,18 +83,23 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
                 _ => 16.,
             });
         };
-        if matches!(unit, "lh" | "rlh") {
-            return Some(line_height_scale(dom, ctx, unit == "rlh"));
-        }
-        let root = dom
-            .style_scope_root_element(ctx.id)
-            .unwrap_or(dom.document());
         let root_relative = unit.starts_with('r');
-        let id = if root_relative { root } else { ctx.id };
-        let pseudo = if root_relative { None } else { ctx.pseudo };
-        let size = property_font_size(dom, id, pseudo);
-        let style = || text_style(dom, id, pseudo, size);
-        let local_unit = if root_relative { &unit[1..] } else { unit };
+        let local_unit = unit.strip_prefix('r').unwrap_or(unit);
+        let basis = font_relative_basis(dom, ctx, root_relative, local_unit == "lh");
+        if local_unit == "lh" {
+            return Some(f64::from(basis.map_or_else(
+                crate::text::initial_normal_line_height,
+                |(id, pseudo)| dom.line_height_px(id, pseudo),
+            )));
+        }
+        let size = basis.map_or(FONT_SIZE_INITIAL, |(id, pseudo)| {
+            pseudo.map_or_else(|| dom.font_px(id), |which| dom.pseudo_font_px(id, which))
+        });
+        let style = || {
+            basis.map_or_else(crate::text::TextStyle::default, |(id, pseudo)| {
+                text_style(dom, id, pseudo, size)
+            })
+        };
         let n = match local_unit {
             "em" => size,
             "ch" => crate::text::zero_advance(&style()),
@@ -194,7 +200,12 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
     )
 }
 
-fn line_height_scale(dom: &dyn Host, ctx: &Context<'_>, root_relative: bool) -> f64 {
+fn font_relative_basis(
+    dom: &dyn Host,
+    ctx: &Context<'_>,
+    root_relative: bool,
+    line_height_unit: bool,
+) -> Option<(NodeId, Option<PseudoEl>)> {
     let basis = if root_relative {
         dom.style_scope_root_element(ctx.id)
             .map(|root| (root, None))
@@ -202,13 +213,14 @@ fn line_height_scale(dom: &dyn Host, ctx: &Context<'_>, root_relative: bool) -> 
         Some((ctx.id, ctx.pseudo))
     };
     let parent_basis = ctx.property.is_some_and(|property| {
-        matches!(property, "line-height" | "math-style" | "math-depth")
+        matches!(property, "math-style" | "math-depth")
             || property.starts_with("font-")
+            || line_height_unit && property == "line-height"
     });
     // CSS Values 4 #font-relative-lengths: use the parent's metrics only
     // when the property is on the same element to which the unit refers.
     // For a root self-reference (or no root), use initial font metrics.
-    let basis = basis.and_then(|(id, pseudo)| {
+    basis.and_then(|(id, pseudo)| {
         if parent_basis && (id, pseudo) == (ctx.id, ctx.pseudo) {
             match pseudo {
                 Some(which) => Some((id, which.style_parent())),
@@ -217,23 +229,7 @@ fn line_height_scale(dom: &dyn Host, ctx: &Context<'_>, root_relative: bool) -> 
         } else {
             Some((id, pseudo))
         }
-    });
-    f64::from(match basis {
-        Some((id, pseudo)) => dom.line_height_px(id, pseudo),
-        None => crate::text::initial_normal_line_height(),
     })
-}
-
-fn property_font_size(dom: &dyn Host, id: NodeId, pseudo: Option<PseudoEl>) -> f32 {
-    let size = dom.font_px(id);
-    match pseudo {
-        Some(which) => dom
-            .pseudo_layout_value(id, which, "font-size")
-            .as_deref()
-            .and_then(|v| font_size_px(v, size, dom.root_font_px()))
-            .unwrap_or(size),
-        None => size,
-    }
 }
 
 fn text_style(
@@ -242,12 +238,13 @@ fn text_style(
     pseudo: Option<PseudoEl>,
     size: f32,
 ) -> crate::text::TextStyle {
-    let read = |name| match pseudo {
+    let read = |name: &str| match pseudo {
         Some(which) => dom.pseudo_layout_value(id, which, name),
         None => dom.computed_value_resolved(id, name),
     };
     crate::text::TextStyle {
         family: read("font-family").unwrap_or_else(|| "sans-serif".into()),
+        font_set: dom.metric_font_set(id, pseudo),
         size,
         weight: read("font-weight")
             .as_deref()
@@ -256,6 +253,7 @@ fn text_style(
         italic: read("font-style")
             .as_deref()
             .is_some_and(crate::layout2::css_is_italic),
+        typography: crate::text::FontTypography::from_computed(read).map(Arc::new),
         ..Default::default()
     }
 }
@@ -328,11 +326,21 @@ fn component_text<'i>(p: &mut Parser<'i>) -> ParseResult<String> {
 }
 
 pub(super) fn computed_color(text: &str) -> Option<String> {
+    canonical_color(text, ColorNotation::Cssom)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorNotation {
+    Cssom,
+    Precise,
+}
+
+fn canonical_color(text: &str, notation: ColorNotation) -> Option<String> {
     let decoded = ident(text);
     let text = decoded.as_deref().unwrap_or(text);
     // CSS Color 5 #resolving-rcs: a relative color computes to its absolute color.
     if let Some(resolved) = crate::relative_color::resolve(text) {
-        return computed_color(&resolved?);
+        return canonical_color(&resolved?, notation);
     }
     if text.eq_ignore_ascii_case("currentcolor") {
         return Some("currentcolor".into());
@@ -345,7 +353,7 @@ pub(super) fn computed_color(text: &str) -> Option<String> {
         super::super::color_scheme::ColorScheme::Light,
     );
     if let Some(color) = system {
-        return computed_color(color);
+        return canonical_color(color, notation);
     }
     if !valid_legacy_color(text) {
         return None;
@@ -353,11 +361,11 @@ pub(super) fn computed_color(text: &str) -> Option<String> {
     let color = color::parse_color(text).ok()?;
     use color::ColorSpaceTag as Space;
     if !color.flags.missing().is_empty() {
-        return modern_color(color);
+        return modern_color(color, notation);
     }
     let legacy = !text.trim_start().to_ascii_lowercase().starts_with("color(")
         && matches!(color.cs, Space::Srgb | Space::Hsl | Space::Hwb);
-    if legacy {
+    if legacy && notation == ColorNotation::Cssom {
         // CSS Color 4 #serializing-sRGB-values, as browsers store them:
         // 8-bit channels, and the shortest alpha that round-trips its byte.
         let color = color.convert(Space::Srgb);
@@ -379,10 +387,10 @@ pub(super) fn computed_color(text: &str) -> Option<String> {
     }
     // Reify through the explicit color space, discarding named-color spelling
     // while retaining wide-gamut channels and missing-component information.
-    modern_color(color)
+    modern_color(color, notation)
 }
 
-fn modern_color(color: color::DynamicColor) -> Option<String> {
+fn modern_color(color: color::DynamicColor, notation: ColorNotation) -> Option<String> {
     use color::ColorSpaceTag as Space;
     let prefix = match color.cs {
         Space::Srgb => "color(srgb",
@@ -410,7 +418,12 @@ fn modern_color(color: color::DynamicColor) -> Option<String> {
             if i == 3 {
                 math::number(f64::from(n.clamp(0., 1.)))
             } else if i > 0 && matches!(color.cs, Space::Hsl | Space::Hwb) {
-                format!("{}%", math::number(f64::from(n.clamp(0., 100.))))
+                let n = if notation == ColorNotation::Cssom {
+                    n.clamp(0., 100.)
+                } else {
+                    n
+                };
+                format!("{}%", math::number(f64::from(n)))
             } else {
                 math::number(f64::from(n))
             }
@@ -493,17 +506,71 @@ pub(super) fn parse_color<'i>(
     ctx: &Context<'_>,
     depth: usize,
 ) -> ParseResult<String> {
-    let text = component_text(p)?;
-    if let Some(color) = computed_color(&text) {
+    compute_color(&component_text(p)?, ctx, depth, ColorNotation::Cssom)
+}
+
+fn color_scheme(ctx: &Context<'_>) -> ParseResult<ColorScheme> {
+    if ctx.independent {
+        // CSS Properties and Values API #the-registerproperty-function:
+        // computing these colors needs the element's used color scheme.
+        return Err(cssparser::ParseError::custom(()));
+    }
+    Ok(ctx.dom.map_or(ColorScheme::Light, |dom| {
+        dom.color_scheme(ctx.id, ctx.pseudo)
+    }))
+}
+
+fn compute_color(
+    text: &str,
+    ctx: &Context<'_>,
+    depth: usize,
+    notation: ColorNotation,
+) -> ParseResult<String> {
+    if depth > MAX_DEPTH {
+        return Err(cssparser::ParseError::custom(()));
+    }
+    if let Some(name) = ident(text)
+        && color_scheme::is_system_color(&name)
+    {
+        return color_scheme::system_color(&name, color_scheme(ctx)?)
+            .and_then(|color| canonical_color(color, notation))
+            .ok_or_else(|| cssparser::ParseError::custom(()));
+    }
+    if let Some(color) = canonical_color(text, notation) {
         return Ok(color);
     }
-    // Color channels can themselves be math functions. Normalize each typed
-    // numeric sub-expression without quantizing to a paint surface.
-    let mut nested = Parser::new(&text);
+    let mut nested = Parser::new(text);
     let name = nested
         .expect_function()
         .map_err(|_| cssparser::ParseError::custom(()))?
         .to_ascii_lowercase();
+    if name == "light-dark" {
+        // CSS Color 5 #light-dark: both arguments must be colors, and the
+        // selected argument computes in the element's used color scheme.
+        let (light, dark) = nested.parse_nested_block(|p| {
+            let light = component_text(p)?;
+            p.expect_comma()?;
+            Ok::<_, cssparser::ParseError<()>>((light, component_text(p)?))
+        })?;
+        let (chosen, other) = match color_scheme(ctx)? {
+            ColorScheme::Light => (light, dark),
+            ColorScheme::Dark => (dark, light),
+        };
+        compute_color(&other, &Context::validation(), depth + 1, notation)?;
+        return compute_color(&chosen, ctx, depth + 1, notation);
+    }
+    if let Some(result) = crate::relative_color::resolve_with_colors(text, depth, &|text, depth| {
+        // The arguments still participate in interpolation or channel math.
+        // Retain precision through a deferred function and its inheritance.
+        compute_color(text, ctx, depth, ColorNotation::Precise).ok()
+    }) {
+        let result = result.ok_or_else(|| cssparser::ParseError::custom(()))?;
+        // Serialize an absolute result through the usual CSSOM color path.
+        // A function with a currentcolor argument is still a computed color.
+        return Ok(canonical_color(&result, notation).unwrap_or(result));
+    }
+    // Color channels can themselves be math functions. Normalize each typed
+    // numeric sub-expression without quantizing to a paint surface.
     if !matches!(
         name.as_str(),
         "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
@@ -513,7 +580,28 @@ pub(super) fn parse_color<'i>(
     let computed = nested
         .parse_nested_block(|p| compute_components(p, ctx, depth + 1))
         .map_err(|_| cssparser::ParseError::custom(()))?;
-    computed_color(&format!("{name}({computed})")).ok_or_else(|| cssparser::ParseError::custom(()))
+    canonical_color(&format!("{name}({computed})"), notation)
+        .ok_or_else(|| cssparser::ParseError::custom(()))
+}
+
+/// CSS Color 4 #resolving-color-values: resolve a registered color or list
+/// of colors against the reader's used color. The inherited tokens stay
+/// symbolic for var() substitution and for descendants with their own color.
+pub(super) fn use_current_color(text: &str, current: &str) -> Option<String> {
+    let mut p = Parser::new(text);
+    let mut used = String::new();
+    loop {
+        let text = component_text(&mut p).ok()?;
+        let color = replace_css_current_color(&text, current);
+        used.push_str(&computed_color(&color)?);
+        if p.is_exhausted() {
+            return Some(used);
+        }
+        if p.try_parse(|p| p.expect_comma()).is_ok() {
+            used.push(',');
+        }
+        used.push(' ');
+    }
 }
 
 fn parse_transform<'i>(p: &mut Parser<'i>, ctx: &Context<'_>, depth: usize) -> ParseResult<String> {

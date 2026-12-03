@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 
-REVISION = "7c3bae55cab5840dc333e99ffd56d5422811ce2c"
+REVISION = "a4621c409d75116bd06b82a382a1acb104ffe881"
 TESTS = [
     "css/css-properties-values-api/" + name + ".html"
     for name in (

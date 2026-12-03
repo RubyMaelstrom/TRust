@@ -454,53 +454,26 @@ pub(crate) fn valid_value(value: &str) -> bool {
 }
 
 // CSSOM #concept-declarations-specified-order stores longhands. The cascade
-// expander also retains raw background shorthand metadata for legacy reads;
-// that untracked entry is not a declaration to validate or expose in CSSOM.
+// expander also retains the raw background and background-position shorthands
+// for internal reads. CSSOM exposes the resulting longhands, including both
+// position axes (CSS Backgrounds 4 #background-position-longhands).
 fn longhands(property: &str, value: &str) -> Vec<(String, String)> {
     expand_box_shorthand(property, value)
         .into_iter()
         .filter(|(name, _)| name != property || is_tracked(name))
-        // The cascade also splits background-position into its x and y
-        // longhands; CSSOM keeps the shorthand's own position value.
-        .filter(|(name, _)| {
-            name == property
-                || !matches!(
-                    name.as_str(),
-                    "background-position-x" | "background-position-y"
-                )
-        })
+        .filter(|(name, _)| name != "background-position")
         .map(|(name, value)| {
-            if !matches!(
-                name.as_str(),
-                "background-position" | "background-size" | "background-image"
-            ) || wide_keyword(&value).is_some()
+            if !matches!(name.as_str(), "background-size" | "background-image")
+                || wide_keyword(&value).is_some()
                 || pending_shorthand(&value).is_some()
-                || find_var_function(&value).is_some()
+                || has_substitution_function(&value)
             {
                 return (name, value);
             }
-            // CSS Backgrounds 3 #bg-position-serialization and
-            // #bg-size-serialization; CSSOM #serialize-a-url.
             let value = match name.as_str() {
-                "background-position" => split_top_level_commas(&value)
-                    .into_iter()
-                    .map(background_position_value)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                "background-size" => split_top_level_commas(&value)
-                    .into_iter()
-                    .map(|size| {
-                        let size = size.trim();
-                        if !matches!(size, "cover" | "contain")
-                            && split_top_level_ws(size).len() == 1
-                        {
-                            format!("{size} auto")
-                        } else {
-                            size.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                "background-size" => {
+                    background_size_value(&value, |part| Some(part.to_owned())).unwrap_or(value)
+                }
                 "background-image" => split_top_level_commas(&value)
                     .into_iter()
                     .map(|image| {
@@ -523,27 +496,130 @@ fn longhands(property: &str, value: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn background_position_value(position: &str) -> String {
-    let mut parts = split_top_level_ws(position);
-    match parts.as_slice() {
-        ["top" | "bottom"] => parts.insert(0, "center"),
-        [_] => parts.push("center"),
-        [first, second]
-            if matches!(*first, "top" | "bottom") || matches!(*second, "left" | "right") =>
-        {
-            parts.swap(0, 1);
-        }
-        [first, ..] if parts.len() >= 3 && matches!(*first, "top" | "bottom" | "center") => {
-            if let Some(horizontal) = parts
-                .iter()
-                .position(|p| matches!(*p, "left" | "right" | "center"))
-            {
-                parts.rotate_left(horizontal);
-            }
-        }
-        _ => {}
+/// CSS Backgrounds 4 #bg-position-serialization and CSS Values 4
+/// #position-serialization. Serialize the x axis first. If either axis is
+/// an edge and offset, a length on the other axis requires its origin too
+/// so that the three- or four-component syntax can be parsed back.
+fn background_position_value(x: &str, y: &str) -> Option<String> {
+    let xs = split_top_level_commas(x);
+    let ys = split_top_level_commas(y);
+    if xs.len() != ys.len() || has_substitution_function(x) || has_substitution_function(y) {
+        return None;
     }
-    parts.join(" ")
+    Some(
+        xs.into_iter()
+            .zip(ys)
+            .map(|(x, y)| {
+                let mut x = split_top_level_ws(x);
+                let mut y = split_top_level_ws(y);
+                if x.is_empty()
+                    || y.is_empty()
+                    || matches!(x[0], "x-start" | "x-end")
+                    || matches!(y[0], "y-start" | "y-end")
+                {
+                    return None;
+                }
+                if x.len() == 2 || y.len() == 2 {
+                    if x.len() == 1 && !matches!(x[0], "left" | "right" | "center") {
+                        x.insert(0, "left");
+                    }
+                    if y.len() == 1 && !matches!(y[0], "top" | "bottom" | "center") {
+                        y.insert(0, "top");
+                    }
+                }
+                Some(format!("{} {}", x.join(" "), y.join(" ")))
+            })
+            .collect::<Option<Vec<_>>>()?
+            .join(", "),
+    )
+}
+
+/// CSS Backgrounds 4 #bg-size-serialization. Emit both dimensions,
+/// supplying the omitted height, or the single aspect-ratio keyword.
+fn background_size_value(value: &str, length: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let size = |part: &str| {
+        if part.eq_ignore_ascii_case("auto") {
+            Some("auto".into())
+        } else {
+            length(part)
+        }
+    };
+    Some(
+        split_top_level_commas(value)
+            .into_iter()
+            .map(|layer| match split_top_level_ws(layer).as_slice() {
+                [keyword]
+                    if keyword.eq_ignore_ascii_case("cover")
+                        || keyword.eq_ignore_ascii_case("contain") =>
+                {
+                    Some(keyword.to_ascii_lowercase())
+                }
+                [width] => Some(format!("{} auto", size(width)?)),
+                [width, height] => Some(format!("{} {}", size(width)?, size(height)?)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+            .join(", "),
+    )
+}
+
+/// CSS Backgrounds 4 #background-position and #background-size.
+/// Computed positions use offsets from the top-left origin. Size dimensions
+/// and offsets resolve absolute units through CSS Values math while keeping
+/// percentage offsets relative to the eventual positioning area.
+pub(super) fn computed_background_longhand<B: StyleBackend + ?Sized>(
+    dom: &ComputeView<'_, B>,
+    id: NodeId,
+    pseudo: Option<PseudoEl>,
+    name: &str,
+    value: &str,
+) -> Option<String> {
+    let length = |part: &str, minimum| {
+        properties::computed_length_percentage(dom, id, pseudo, part, minimum)
+    };
+    if name == "background-size" {
+        let size = background_size_value(value, |part| length(part, 0.0));
+        return Some(size.unwrap_or_else(|| "auto auto".into()));
+    }
+    let (start, end, logical_start, logical_end) = match name {
+        "background-position-x" => ("left", "right", "x-start", "x-end"),
+        "background-position-y" => ("top", "bottom", "y-start", "y-end"),
+        _ => return None,
+    };
+    let offset = |part: &str| length(part, f64::NEG_INFINITY);
+    let layers = split_top_level_commas(value)
+        .into_iter()
+        .map(|layer| {
+            let parts = split_top_level_ws(layer);
+            let (first, amount) = match parts.as_slice() {
+                [one] => (*one, None),
+                [first, amount] => (*first, Some(*amount)),
+                _ => return None,
+            };
+            let keyword = properties::ident(first).map(|keyword| keyword.to_ascii_lowercase());
+            match (keyword.as_deref(), amount) {
+                (Some("center"), None) => Some("50%".into()),
+                (Some(edge), None) if edge == start => Some("0%".into()),
+                (Some(edge), None) if edge == end => Some("100%".into()),
+                (Some(edge), Some(amount)) if edge == start => offset(amount),
+                (Some(edge), Some(amount)) if edge == end => {
+                    let from_start = format!("calc(100% - {amount})");
+                    offset(&from_start)
+                }
+                (Some(edge), amount) if edge == logical_start || edge == logical_end => {
+                    // Logical edges belong to the axis longhand's grammar.
+                    // Preserve the edge along with its computed offset.
+                    match amount {
+                        Some(amount) => Some(format!("{edge} {}", offset(amount)?)),
+                        None => Some(edge.to_owned()),
+                    }
+                }
+                (None, None) => offset(first),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>();
+    Some(layers.map_or_else(|| "0%".into(), |layers| layers.join(", ")))
 }
 
 /// The longhands a supported property name sets, in canonical order: itself
@@ -705,7 +781,7 @@ fn declared_colors(name: &str, value: &str) -> Option<String> {
         || wide_keyword(value).is_some()
         || pending_shorthand(value).is_some()
         || value.starts_with(PENDING_BOX_SHORTHAND)
-        || find_var_function(value).is_some()
+        || has_substitution_function(value)
     {
         return None;
     }
@@ -911,7 +987,7 @@ const BLEND_MODES: &str = "normal darken multiply color-burn lighten screen colo
 pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
     if property.starts_with("--")
         || value.starts_with(PENDING_BOX_SHORTHAND)
-        || find_var_function(value).is_some()
+        || has_substitution_function(value)
         || wide_keyword(value).is_some()
     {
         return true;
@@ -1247,7 +1323,18 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         }
-        "background" => background_value(&v),
+        "background" => {
+            let [color, image, repeat, x, y, size, origin, clip, attachment] = v.as_slice() else {
+                return String::new();
+            };
+            let Some(position) = background_position_value(x, y) else {
+                return String::new();
+            };
+            background_value(&[
+                color, image, repeat, &position, size, origin, clip, attachment,
+            ])
+        }
+        "background-position" => background_position_value(v[0], v[1]).unwrap_or_default(),
         "mask" => mask_value(&v),
         "white-space" => match v.as_slice() {
             ["collapse", "wrap"] => "normal".into(),
@@ -1371,10 +1458,15 @@ fn background_value(values: &[&str]) -> String {
             if lists[6][i] != "scroll" {
                 parts.push(lists[6][i].to_string());
             }
-            if lists[4][i] != "padding-box" || lists[5][i] != "border-box" {
-                parts.push(lists[4][i].to_string());
-                if lists[5][i] != lists[4][i] {
-                    parts.push(lists[5][i].to_string());
+            let (origin, clip) = (lists[4][i], lists[5][i]);
+            if (origin, clip) != ("padding-box", "border-box") {
+                // CSS Backgrounds 4 #background: a clip-only component
+                // itself sets the origin to border-box.
+                if origin != "border-box" || !background_clip_only(clip) {
+                    parts.push(origin.to_string());
+                }
+                if clip != origin {
+                    parts.push(clip.to_string());
                 }
             }
             if i + 1 == count && *color != "transparent" {
@@ -1456,6 +1548,7 @@ fn mask_value(values: &[&str]) -> String {
 /// longhands into, in preference order.
 const SERIALIZED_SHORTHANDS: &[&str] = &[
     "background",
+    "background-position",
     "mask",
     "border",
     "border-width",
@@ -1555,7 +1648,7 @@ fn serialize(declarations: &Declarations, internal: bool) -> String {
     // CSSOM #serialize-into-a-shorthand-form: all has the largest reset
     // surface. A short declaration block cannot contain every longhand, so
     // skip it without repeatedly building/comparing that surface.
-    let all = (declarations.len() >= all_longhand_names().len()).then_some("all");
+    let all = (declarations.len() >= property_names("all").len()).then_some("all");
     for (name, value, important) in declarations {
         if done.contains(name) {
             continue;
@@ -1920,6 +2013,10 @@ fn resolved_shorthand_of(name: &str, longhand: &dyn Fn(&str) -> Option<String>) 
         "font-variant" => properties::fonts::serialize_variant(longhand).unwrap_or_default(),
         "font-synthesis" => properties::fonts::serialize_synthesis(longhand).unwrap_or_default(),
         "background" => resolved_background(longhand).unwrap_or_default(),
+        "background-position" => longhand("background-position-x")
+            .zip(longhand("background-position-y"))
+            .and_then(|(x, y)| background_position_value(&x, &y))
+            .unwrap_or_default(),
         _ => return None,
     })
 }
@@ -1948,6 +2045,9 @@ fn resolved_background(longhand: &dyn Fn(&str) -> Option<String>) -> Option<Stri
     .into_iter()
     .map(longhand)
     .collect::<Option<Vec<_>>>()?;
+    if values[3].is_empty() {
+        return None;
+    }
     if crate::render::PaintColor::parse_css(&values[0]).is_some_and(|c| c.is_transparent()) {
         values[0] = "transparent".into();
     }
@@ -2788,7 +2888,7 @@ mod tests {
         ] {
             assert!(supports("background", value), "{value}");
             let declarations = expanded("background", value);
-            assert_eq!(declarations.len(), 8);
+            assert_eq!(declarations.len(), 9);
             let serialized = get("background", &declarations);
             assert!(!serialized.is_empty(), "{value}");
             assert_eq!(
@@ -2844,6 +2944,207 @@ mod tests {
         assert!(!serialize(&pending, false).contains('\0'));
         assert!(!supports("background", "not-a-color"));
         assert!(property_names("not-a-property").is_empty());
+    }
+
+    #[test]
+    fn background_position_axes_round_trip_through_cssom() {
+        // CSS Backgrounds 4 #background-position-longhands. The final x/y
+        // values can come from either shorthand or from independent setters.
+        for (source, specified, computed) in [
+            (
+                "background: none; background-position-x: right 10px",
+                "right 10px top 0%",
+                "calc(100% - 10px) 0%",
+            ),
+            (
+                "background: none; background-position-y: bottom 20px",
+                "left 0% bottom 20px",
+                "0% calc(100% - 20px)",
+            ),
+            (
+                "background: center right 5%; background-position-y: 25%",
+                "right 5% top 25%",
+                "95% 25%",
+            ),
+            (
+                "background: left 10px center",
+                "left 10px center",
+                "10px 50%",
+            ),
+        ] {
+            let block = parse(source);
+            assert_eq!(get("background", &block), specified, "{source}");
+            assert_eq!(get("background-position", &block), specified, "{source}");
+            for style in [source.to_owned(), serialize(&block, false)] {
+                let dom = Dom::parse_document(&format!(r#"<div id=a style="{style}"></div>"#));
+                let a = dom.get_by_id("a").unwrap();
+                assert_eq!(
+                    dom.cssom_resolved_value(a, "background-position")
+                        .as_deref(),
+                    Some(computed),
+                    "{style}",
+                );
+            }
+        }
+        let pending = parse("background-position: var(--position)");
+        assert_eq!(get("background-position", &pending), "var(--position)");
+        assert_eq!(get("background-position-x", &pending), "");
+        assert_eq!(
+            serialize(&pending, false),
+            "background-position: var(--position);"
+        );
+        let unequal = parse("background: none; background-position-y: top, bottom");
+        assert_eq!(get("background", &unequal), "");
+        assert_eq!(get("background-position", &unequal), "");
+        let priority = parse("background: none; background-position-y: 20px !important");
+        assert_eq!(get("background-position", &priority), "");
+    }
+
+    #[test]
+    fn background_size_and_position_have_canonical_computed_values() {
+        // CSS Backgrounds 4 #bg-size-serialization and CSS Values 4
+        // #position-serialization. Percentages retain their basis, and
+        // copying computed values to a child keeps the parent's font units.
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            html { font-size: 20px }
+            #a {
+                font-size: 40px;
+                background-size: 1rem, calc(10px - .5em) 50%, cover;
+                background-position: top left, center, bottom -10px right calc(5% + .5em);
+            }
+            #a::before { content: ''; font-size: 10px; background-size: 2em; background-position: top right }
+            #b { font-size: 10px; background-position: inherit; background-size: var(--missing, inherit) }
+            #c { background-size: auto }
+            </style><div id=a><div id=b></div></div><div id=c></div>"#,
+        );
+        let value = |id, property| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), property)
+                .unwrap()
+        };
+        for id in ["a", "b"] {
+            assert_eq!(value(id, "background-size"), "20px auto, 0px 50%, cover");
+            assert_eq!(
+                value(id, "background-position"),
+                "0% 0%, 50% 50%, calc(95% - 20px) calc(100% + 10px)"
+            );
+        }
+        assert_eq!(value("c", "background-size"), "auto auto");
+        for (property, expected) in [
+            ("background-size", "20px auto"),
+            ("background-position", "100% 0%"),
+        ] {
+            assert_eq!(
+                dom.cssom_pseudo_resolved_value(
+                    dom.get_by_id("a").unwrap(),
+                    PseudoEl::Before,
+                    property
+                )
+                .as_deref(),
+                Some(expected),
+            );
+        }
+    }
+
+    #[test]
+    fn background_clip_layers_serialize_in_canonical_order() {
+        // CSS Backgrounds 4 #background and #background-clip: a clip-only
+        // value supplies border-box as the origin unless a box is explicit.
+        for (value, serialized, origins, clips) in [
+            (
+                "border-area border-box",
+                "border-area",
+                "border-box",
+                "border-area",
+            ),
+            (
+                "border-area padding-box",
+                "padding-box border-area",
+                "padding-box",
+                "border-area",
+            ),
+            ("text", "text", "border-box", "text"),
+            (
+                r"t\65 xt BORDER-AREA",
+                "border-area text",
+                "border-box",
+                "border-area text",
+            ),
+            (
+                "content-box text border-area, border-area red",
+                "content-box border-area text, border-area red",
+                "content-box, border-box",
+                "border-area text, border-area",
+            ),
+            (
+                "0% 0% / cover border-area text",
+                "0% 0% / cover border-area text",
+                "border-box",
+                "border-area text",
+            ),
+        ] {
+            let declarations = expanded("background", value);
+            assert_eq!(get("background", &declarations), serialized, "{value}");
+            assert_eq!(get("background-origin", &declarations), origins, "{value}");
+            assert_eq!(get("background-clip", &declarations), clips, "{value}");
+            assert_eq!(expanded("background", serialized), declarations);
+        }
+        let declarations = parse(
+            r"background: none; background-clip: TEXT b\6f rder-area;
+               background-clip: border-area border-area",
+        );
+        assert_eq!(get("background-clip", &declarations), "border-area text");
+        assert_eq!(
+            get("background", &declarations),
+            "padding-box border-area text"
+        );
+
+        for (property, invalid) in [
+            ("background-clip", "text text"),
+            ("background-clip", "border-area content-box"),
+            ("background-clip", "border-area text,"),
+            ("background-origin", "border-area"),
+            ("background", "text text"),
+            ("background", "border-area red text"),
+            ("background", "border-area 0% 0% / auto text"),
+            ("background", "border-area padding-box content-box"),
+            ("background", "black 0 url(/icon.png) / cover"),
+        ] {
+            assert!(!supports(property, invalid), "{property}: {invalid}");
+        }
+    }
+
+    #[test]
+    fn background_clip_validates_layers_after_substitution() {
+        let dom = Dom::parse_document(
+            "<!doctype html><style>\
+             #a { --clip: TEXT border-area; background-clip: var(--clip), padding-box }\
+             #b { --area: border-area; --text: text; background: var(--area)var(--text) }\
+             #c { --invalid: border-area padding-box; background-clip: content-box; \
+                  background-clip: var(--invalid) }\
+             #a::before { content: ''; background-clip: var(--clip) }\
+             </style><div id=a></div><div id=b></div><div id=c></div>",
+        );
+        let value = |id: &str, property: &str| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), property)
+                .unwrap()
+        };
+        assert_eq!(
+            value("a", "background-clip"),
+            "border-area text, padding-box"
+        );
+        assert_eq!(value("b", "background-clip"), "border-area text");
+        assert_eq!(value("b", "background-origin"), "border-box");
+        assert_eq!(value("c", "background-clip"), "border-box");
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(
+                dom.get_by_id("a").unwrap(),
+                PseudoEl::Before,
+                "background-clip",
+            )
+            .as_deref(),
+            Some("border-area text")
+        );
     }
 
     #[test]

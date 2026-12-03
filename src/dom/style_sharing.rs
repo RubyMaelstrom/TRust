@@ -495,7 +495,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 && maps.elem.iter().any(|(name, value)| {
                     name.starts_with("--")
                         || pending_shorthand(value).is_some()
-                        || find_var_function(value).is_some()
+                        || has_substitution_function(value)
                 }))
         {
             return original;

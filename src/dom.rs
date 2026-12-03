@@ -1140,10 +1140,8 @@ type ComputedCache = ((u64, u64), computed_cache::Values);
 /// cache hit. The cached value is the same cascaded-or-inherited token stream
 /// that [`Dom::custom_prop`] returned before memoization; `var()` dependency
 /// resolution and cycle detection still happen at the use site.
-type CustomPropCache = (
-    (u64, u64),
-    FxHashMap<NodeId, FxHashMap<String, Option<String>>>,
-);
+type CustomValues = FxHashMap<String, Option<properties::CustomValue>>;
+type CustomPropCache = ((u64, u64), FxHashMap<NodeId, CustomValues>);
 
 #[derive(Clone, Copy)]
 struct BoxGeneration {
@@ -1814,13 +1812,13 @@ impl Dom {
         match custom_prop_cache.try_borrow() {
             Ok(cache) => {
                 let (_epoch, cache) = &*cache;
-                fixed_map!(cache, (NodeId, FxHashMap<String, Option<String>>));
+                fixed_map!(cache, (NodeId, CustomValues));
                 for values in cache.values() {
-                    fixed_map!(values, (String, Option<String>));
+                    fixed_map!(values, (String, Option<properties::CustomValue>));
                     for (name, value) in values {
                         bytes = bytes.saturating_add(name.capacity());
                         if let Some(value) = value {
-                            bytes = bytes.saturating_add(value.capacity());
+                            bytes = bytes.saturating_add(value.text.capacity());
                         }
                     }
                 }
@@ -6873,11 +6871,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             return Some("none".to_string());
         }
         let v = self.cascaded(id, "display")?;
-        // CSS Variables L1 §3: custom properties are substituted at computed
-        // value time. Keep this resolution in the canonical display path so
-        // `display:var(--state)` has the same box-generation effect as its
-        // substituted keyword (and invalid substitutions do not leak a box).
-        let v = self.resolve_vars_owned(id, v);
+        // CSS Values 5 #resolve-property: validate the substituted keyword
+        // before it determines box generation.
+        let v = self.resolve_property_functions(id, None, "display", v);
         if v.trim().is_empty() {
             // An invalid-at-computed-value-time declaration uses display's
             // initial value, inline, rather than silently becoming the UA
@@ -7292,13 +7288,22 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 return self.computed_value_resolved(parent, name);
             }
             let value = self.computed_value(parent, name)?;
-            // Inherit the parent's absolute line-height-based lengths, as
-            // CSS Cascade 5 #inheriting requires for computed lengths.
-            if needs_var_substitution(&value) {
-                return self.computed_value_unschemed(parent, name);
-            }
+            // CSS Cascade 5 #inheriting: resolve relative lengths with the
+            // parent's metrics before passing the value to the child.
+            let substituted = needs_substitution(&value);
+            let value = if substituted {
+                self.computed_value_unschemed(parent, name)?
+            } else {
+                value
+            };
             Some(
-                properties::resolve_line_height_units(self, parent, None, name, &value)
+                cssom::computed_background_longhand(self, parent, None, name, &value)
+                    .or_else(|| {
+                        if substituted {
+                            return None;
+                        }
+                        properties::resolve_contextual_font_units(self, parent, None, name, &value)
+                    })
                     .unwrap_or(value),
             )
         };
@@ -7307,8 +7312,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 name,
                 "line-height" | "font-weight" | "-webkit-text-stroke-width"
             ) {
-                let value = self.resolve_vars_owned(id, value);
-                properties::resolve_line_height_units(self, id, None, name, &value).unwrap_or(value)
+                let value = self.resolve_property_functions(id, None, name, value);
+                properties::resolve_contextual_font_units(self, id, None, name, &value)
+                    .unwrap_or(value)
             } else {
                 value
             }
@@ -7377,9 +7383,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         };
         let v = if name == "font-weight" {
             v.map(|v| {
-                // CSS Values 4 #calc-computed-value, under this property's
-                // unit guard: `font-weight: calc(400 * 1ch / 1ch)` measures
-                // the font whose weight it is computing.
+                // CSS Values 4 #calc-computed-value and #font-relative-lengths:
+                // resolve font-affecting units against the parent's metrics.
                 let v = match properties::numeric::computed(self, id, None, name, &v) {
                     Ok(Some(weight)) => weight,
                     _ => v,
@@ -7405,7 +7410,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // computes to the first available font's metric.
         let v = if (name == "font-style" || properties::fonts::owns(name))
             && v.as_deref().is_some_and(|value| {
-                wide_keyword(value).is_none() && find_var_function(value).is_none()
+                wide_keyword(value).is_none() && !has_substitution_function(value)
             }) {
             v.map(|value| self.font_computed_value(id, name, &value))
         } else {
@@ -7418,7 +7423,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let v = if name == "color" {
             v.map(|value| {
                 if !value.to_ascii_lowercase().contains("currentcolor")
-                    || find_var_function(&value).is_some()
+                    || has_substitution_function(&value)
                 {
                     return value;
                 }
@@ -7758,14 +7763,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     fn computed_value_unschemed(&self, id: NodeId, name: &str) -> Option<String> {
         let value = self.computed_value(id, name)?;
-        // CSS Variables 1 #invalid-at-computed-value-time: a declaration whose
-        // var() substitution fails computes as if it were `unset`, so an
-        // undefined `color: var(--x)` inherits rather than becoming empty.
-        let value = if needs_var_substitution(&value) {
-            self.substitute_vars(id, &value, &mut Vec::new())
-                .unwrap_or_else(|| "unset".to_owned())
+        let value = if name.starts_with("--") {
+            value
         } else {
-            self.resolve_vars_owned(id, value)
+            self.resolve_property_functions(id, None, name, value)
         };
         // CSS Conditional 5 #container-lengths: cq units compute to lengths;
         // custom properties keep their token streams until substituted.
@@ -7773,7 +7774,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             value
         } else {
             let value = properties::resolve_container_units(self, id, &value).unwrap_or(value);
-            properties::resolve_line_height_units(self, id, None, name, &value).unwrap_or(value)
+            properties::resolve_contextual_font_units(self, id, None, name, &value).unwrap_or(value)
         };
         // CSS Values 4 #calc-computed-value: a math function in a numeric
         // production computes to its value (`z-index: round(23, 10)` is 20),
@@ -7790,7 +7791,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             && resolved_wide_keyword(&value).is_none()
             && self
                 .computed_value(id, name)
-                .is_some_and(|raw| find_var_function(&raw).is_some())
+                .is_some_and(|raw| has_substitution_function(&raw))
         {
             let specified = if name == "font-style" {
                 properties::fonts::font_style(&value)
@@ -7807,9 +7808,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let inherited = || prop_index(name).is_some_and(|index| PROPS[index].inherited);
         match resolved_wide_keyword(&value) {
             Some(WideKeyword::Initial) => None,
-            Some(WideKeyword::Inherit) => self
-                .style_parent(id)
-                .and_then(|parent| self.computed_value_resolved(parent, name)),
+            Some(WideKeyword::Inherit) => {
+                let parent = self.style_parent(id)?;
+                let value = self.computed_value_resolved(parent, name)?;
+                Some(
+                    cssom::computed_background_longhand(self, parent, None, name, &value)
+                        .unwrap_or(value),
+                )
+            }
             Some(WideKeyword::Unset) => inherited()
                 .then(|| {
                     self.style_parent(id)
@@ -7880,6 +7886,9 @@ impl Dom {
     }
 
     pub fn cssom_resolved_value(&self, id: NodeId, name: &str) -> Option<String> {
+        if name.starts_with("--") {
+            return self.cssom_custom_value(id, None, name);
+        }
         // WHATWG Compatibility #css-simple-aliases: a legacy name alias
         // reads its standard property (`font-stretch` is `font-width`).
         if let Some(standard) = legacy_name_alias(name) {
@@ -8080,7 +8089,10 @@ impl Dom {
         {
             return Some(cssom::css_px(px));
         }
-        value
+        value.map(|value| {
+            cssom::computed_background_longhand(&ComputeView(self), id, None, name, &value)
+                .unwrap_or(value)
+        })
     }
 
     /// Whether `name`'s resolved value on `id` depends on layout through
@@ -8395,6 +8407,9 @@ impl Dom {
         which: PseudoEl,
         name: &str,
     ) -> Option<String> {
+        if name.starts_with("--") {
+            return self.cssom_custom_value(id, Some(which), name);
+        }
         if let Some(standard) = legacy_name_alias(name) {
             return self.cssom_pseudo_resolved_value(id, which, standard);
         }
@@ -8508,7 +8523,10 @@ impl Dom {
         {
             return Some(computed);
         }
-        value
+        value.map(|value| {
+            cssom::computed_background_longhand(&ComputeView(self), id, Some(which), name, &value)
+                .unwrap_or(value)
+        })
     }
 
     /// A `<line-width>` computed value: its keyword's or length's px,
@@ -8563,6 +8581,41 @@ impl Dom {
         color_scheme::system_color(color, self.color_scheme(id))
             .and_then(properties::resolved_color)
             .unwrap_or_else(|| color.to_string())
+    }
+
+    fn cssom_custom_value(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+    ) -> Option<String> {
+        let value = match pseudo {
+            Some(which) => match ComputeView(self).registered_custom_value(id, Some(which), name) {
+                VarResult::Resolved(value) => Some(value),
+                _ => None,
+            },
+            None => ComputeView(self).custom_prop_value(id, name),
+        }?;
+        Some(value.with_current_color(|| {
+            // Read the used color before exposing its serialized channels.
+            // Interpolating with a CSSOM-rounded alpha can change the mix.
+            match pseudo {
+                Some(PseudoEl::Selection) => {
+                    self.cssom_pseudo_resolved_value(id, PseudoEl::Selection, "color")
+                }
+                Some(which) => self.pseudo_layout_value(id, which, "color").map(|value| {
+                    let scheme = ComputeView(self).color_scheme_for(id, Some(which));
+                    color_scheme::resolve(&value, scheme).unwrap_or(value)
+                }),
+                None => self.computed_value_resolved(id, "color"),
+            }
+            .unwrap_or_else(|| {
+                let scheme = ComputeView(self).color_scheme_for(id, pseudo);
+                color_scheme::system_color("canvastext", scheme)
+                    .unwrap_or("#000")
+                    .to_owned()
+            })
+        }))
     }
 }
 
@@ -8701,9 +8754,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         };
         let author = self.cascaded(id, "font-size");
         let v = if let Some(raw) = author {
-            let decl = self.resolve_vars(id, &raw);
-            let decl = properties::resolve_line_height_units(self, id, None, "font-size", &decl)
-                .unwrap_or(decl);
+            let decl = self.resolve_property_functions(id, None, "font-size", raw);
+            let decl =
+                properties::resolve_contextual_font_units(self, id, None, "font-size", &decl)
+                    .unwrap_or(decl);
             font_size_px_at(&decl, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
         } else if let Some(size) = self.ua_font_size(id) {
             font_size_px_at(size, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
@@ -8760,30 +8814,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 return px;
             }
         }
-        let mut family_source = pseudo;
-        let mut pseudo_family = false;
-        while let Some(which) = family_source {
-            let direct = self
-                .pseudo_style(id, which, "font-family")
-                .or_else(|| self.baked_pseudo_value(id, which, "font-family"));
-            if direct
-                .as_deref()
-                .is_some_and(|value| wide_keyword(value).is_none())
-            {
-                pseudo_family = true;
-                break;
-            }
-            family_source = which.style_parent();
-        }
-        let font_set = if pseudo_family {
-            self.scope_font_set(id)
-        } else {
-            self.document_font_set(id)
-        };
         let typography = crate::text::FontTypography::from_computed(read).map(std::sync::Arc::new);
         crate::text::first_available_line_height(&crate::text::TextStyle {
             family: read("font-family").unwrap_or_else(|| "sans-serif".into()),
-            font_set,
+            font_set: self.metric_font_set(id, pseudo),
             size,
             weight: read("font-weight")
                 .as_deref()
@@ -8793,6 +8827,27 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             typography,
             ..crate::text::TextStyle::default()
         })
+    }
+
+    /// Use the font environment of the rule that supplied the family.
+    fn metric_font_set(
+        &self,
+        id: NodeId,
+        mut pseudo: Option<PseudoEl>,
+    ) -> Option<std::sync::Arc<crate::text::FontSet>> {
+        while let Some(which) = pseudo {
+            let direct = self
+                .pseudo_style(id, which, "font-family")
+                .or_else(|| self.baked_pseudo_value(id, which, "font-family"));
+            if direct
+                .as_deref()
+                .is_some_and(|value| wide_keyword(value).is_none())
+            {
+                return self.scope_font_set(id);
+            }
+            pseudo = which.style_parent();
+        }
+        self.document_font_set(id)
     }
 }
 
@@ -8853,7 +8908,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let mut node = Some(id);
         while let Some(current) = node.filter(|&node| node != self.document()) {
             if let Some(raw) = self.cascaded(current, "font-size") {
-                let value = self.resolve_vars(current, &raw).trim().to_ascii_lowercase();
+                let value = self
+                    .resolve_property_functions(current, None, "font-size", raw)
+                    .trim()
+                    .to_ascii_lowercase();
                 if let Some(keyword) = ABSOLUTE_SIZE_KEYWORDS
                     .iter()
                     .find(|keyword| **keyword == value)
@@ -9417,7 +9475,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // winner directly. They need the resolved longhand too, not the
         // private pending-shorthand marker retained by cascade winner maps.
         if pending_shorthand(&value).is_some() {
-            self.resolve_pending_shorthand(id, prop, &value)
+            Some(
+                self.resolve_pending_shorthand(id, prop, &value)
+                    .unwrap_or_else(|| "unset".to_owned()),
+            )
         } else {
             Some(value)
         }
@@ -10085,6 +10146,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// transfers the parent's computed value, not its unresolved var() tokens.
     /// `None` represents the guaranteed-invalid initial value.
     fn custom_prop(&self, id: NodeId, name: &str) -> Option<String> {
+        self.custom_prop_value(id, name).map(|value| value.text)
+    }
+
+    fn custom_prop_value(&self, id: NodeId, name: &str) -> Option<properties::CustomValue> {
         self.flush_style_invalidations();
         if let Some(hit) = {
             let cache = self.custom_prop_cache().borrow();
@@ -10140,7 +10205,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// no-substitution path as `substitute_vars_for`, avoiding a second copy
     /// immediately after a computed-cache read. Escapes still take tokenization.
     fn resolve_vars_owned(&self, id: NodeId, value: String) -> String {
-        if needs_var_substitution(&value) {
+        if needs_substitution(&value) {
             self.resolve_vars(id, &value)
         } else {
             #[cfg(feature = "architecture-diagnostics")]
@@ -10151,30 +10216,60 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
-    /// Resolve a shorthand that contains `var()` only after custom-property
-    /// substitution, then extract this longhand from the resulting shorthand.
-    /// CSS Variables §3 makes such shorthands pending-substitution values at
-    /// parse time: expanding `background:var(--nav-bg)` before substitution
-    /// incorrectly resets `background-color` to transparent.
-    fn resolve_pending_shorthand(&self, id: NodeId, name: &str, value: &str) -> Option<String> {
-        let Some((shorthand, raw)) = pending_shorthand(value) else {
-            return Some(value.to_owned());
-        };
-        let substituted = self.substitute_vars(id, raw, &mut Vec::new())?;
-        expand_box_shorthand(shorthand, &substituted)
-            .into_iter()
-            .find_map(|(longhand, value)| {
-                (self
-                    .logical_property(id, None, &longhand)
-                    .as_deref()
-                    .unwrap_or(&longhand)
-                    == name)
-                    .then_some(value)
-            })
+    /// CSS Values 5 #resolve-property and #invalid-substitution: reparse the
+    /// substituted value using the consumer's grammar. An invalid result
+    /// behaves as unset after the declaration has won the cascade.
+    fn resolve_property_functions(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+        value: String,
+    ) -> String {
+        if pending_shorthand(&value).is_some() {
+            return self
+                .resolve_pending_shorthand_for(id, pseudo, name, &value)
+                .unwrap_or_else(|| "unset".to_owned());
+        }
+        if !needs_substitution(&value) {
+            #[cfg(feature = "architecture-diagnostics")]
+            architecture_diagnostics::resolved_value_reuse(value.len());
+            return value;
+        }
+        self.substituted_declaration_value(id, pseudo, name, &value)
+            .map(|computed| resolved_background_box_list(name, computed))
+            .unwrap_or_else(|| "unset".to_owned())
     }
-}
 
-impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    fn substituted_declaration_value(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+        value: &str,
+    ) -> Option<String> {
+        let value = self.substitute_vars_for(id, pseudo, value, &mut Vec::new())?;
+        if resolved_wide_keyword(&value).is_some() {
+            return properties::ident(&value).map(|keyword| keyword.to_ascii_lowercase());
+        }
+        let declaration = format!("{name}:{value}");
+        let (_, parsed, important) = parse_decl_in(&declaration, self.in_quirks_mode(id))?;
+        if important {
+            return None;
+        }
+        // Keep the substituted token stream for downstream computation,
+        // including font family names and CSS Syntax token separators.
+        if name == "display" {
+            Some(parsed)
+        } else {
+            Some(value)
+        }
+    }
+
+    fn resolve_pending_shorthand(&self, id: NodeId, name: &str, value: &str) -> Option<String> {
+        self.resolve_pending_shorthand_for(id, None, name, value)
+    }
+
     fn resolve_pseudo_pending_shorthand(
         &self,
         id: NodeId,
@@ -10182,18 +10277,27 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         name: &str,
         value: &str,
     ) -> Option<String> {
+        self.resolve_pending_shorthand_for(id, Some(which), name, value)
+    }
+
+    /// CSS Values 5 #substitution-in-shorthands: reparse the whole shorthand
+    /// before selecting any of its longhands.
+    fn resolve_pending_shorthand_for(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+        value: &str,
+    ) -> Option<String> {
         let Some((shorthand, raw)) = pending_shorthand(value) else {
             return Some(value.to_owned());
         };
-        let substituted = self.resolve_pseudo_vars(id, which, raw);
-        if substituted.is_empty() {
-            return None;
-        }
+        let substituted = self.substituted_declaration_value(id, pseudo, shorthand, raw)?;
         expand_box_shorthand(shorthand, &substituted)
             .into_iter()
             .find_map(|(longhand, value)| {
                 (self
-                    .logical_property(id, Some(which), &longhand)
+                    .logical_property(id, pseudo, &longhand)
                     .as_deref()
                     .unwrap_or(&longhand)
                     == name)
@@ -10255,7 +10359,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     ) -> Option<String> {
         // Keep the ordinary no-substitution path allocation-compatible. Escaped
         // function names require tokenization even without a literal "var(".
-        if !needs_var_substitution(value) {
+        if !needs_substitution(value) {
             return Some(value.to_owned());
         }
         properties::substitute(self, id, pseudo, value)
@@ -10438,7 +10542,14 @@ impl Dom {
             let value = self
                 .pseudo_style(node, PseudoEl::Selection, prop)
                 .or_else(|| self.baked_pseudo_value(node, PseudoEl::Selection, prop))
-                .map(|value| self.resolve_pseudo_vars(node, PseudoEl::Selection, &value));
+                .map(|value| {
+                    ComputeView(self).resolve_property_functions(
+                        node,
+                        Some(PseudoEl::Selection),
+                        prop,
+                        value,
+                    )
+                });
             match value
                 .as_deref()
                 .map(|value| value.trim().to_ascii_lowercase())
@@ -10605,7 +10716,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         crate::layout2::paint_audit_read(id, "pseudo_layout_value");
         if prop.starts_with("--") {
             return match self.resolve_pseudo_custom_prop(id, which, prop, &mut Vec::new()) {
-                VarResult::Resolved(value) => Some(value),
+                VarResult::Resolved(value) => Some(value.text),
                 _ => None,
             };
         }
@@ -10629,10 +10740,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let direct = self
             .pseudo_style(id, which, prop)
             .or_else(|| self.baked_pseudo_value(id, which, prop))
-            .and_then(|value| self.resolve_pseudo_pending_shorthand(id, which, prop, &value))
-            .map(|value| self.resolve_pseudo_vars(id, which, &value))
+            .map(|value| self.resolve_property_functions(id, Some(which), prop, value))
             .map(|value| {
-                properties::resolve_line_height_units(self, id, Some(which), prop, &value)
+                properties::resolve_contextual_font_units(self, id, Some(which), prop, &value)
                     .unwrap_or(value)
             })
             // CSS Values 4 #calc-computed-value, as for elements.
@@ -17709,7 +17819,7 @@ fn compound_has_boxless_content_dependency(compound: &Compound) -> bool {
 /// which makes every property in the cycle invalid at computed-value time
 /// *without* consulting their fallbacks.
 enum VarResult {
-    Resolved(String),
+    Resolved(properties::CustomValue),
     Undefined,
     Cycle,
 }
@@ -17722,18 +17832,22 @@ pub(crate) fn mentions_container_unit(value: &str) -> bool {
     })
 }
 
-fn needs_var_substitution(value: &str) -> bool {
-    find_var_function(value).is_some() || value.contains('\\')
+fn needs_substitution(value: &str) -> bool {
+    has_substitution_function(value) || value.contains('\\')
 }
 
-/// CSS function names are ASCII case-insensitive, while the custom-property
-/// identifier inside `var()` is not. Returning a byte offset is safe because a
-/// match starts on the ASCII `v`, never inside a UTF-8 continuation byte.
-fn find_var_function(value: &str) -> Option<usize> {
-    value
+/// CSS Values 5 #arbitrary-substitution and CSS Env 1 #env-function.
+/// Recognize actual function tokens, including escaped names, before
+/// deferring declaration validation.
+fn has_substitution_function(value: &str) -> bool {
+    let candidate = value
         .as_bytes()
         .windows(4)
-        .position(|candidate| candidate.eq_ignore_ascii_case(b"var("))
+        .any(|token| token.eq_ignore_ascii_case(b"var(") || token.eq_ignore_ascii_case(b"env("));
+    (candidate || value.contains('\\'))
+        && has_css_function(value, |name| {
+            name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env")
+        })
 }
 
 /// Query scoping and the selector's tree context are distinct (CSS Shadow 1
@@ -21093,7 +21207,7 @@ fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
     // Reuse each supported shorthand's CSS-wide expansion to enumerate its
     // longhands; the complete original declaration rides on every winner.
     // Custom properties and ordinary longhands must retain their own tokens.
-    if !prop.starts_with("--") && prop != "background" && find_var_function(value).is_some() {
+    if !prop.starts_with("--") && prop != "background" && has_substitution_function(value) {
         let longhands = expand_box_shorthand(prop, "initial");
         if longhands.iter().any(|(name, _)| name != prop) {
             let pending = format!("{PENDING_BOX_SHORTHAND}{prop}:{value}");
@@ -22217,7 +22331,10 @@ pub(crate) fn bg_position_layer_axes(layer: &str) -> Option<(String, String)> {
 }
 
 fn expand_background(value: &str) -> Vec<(String, String)> {
-    let v = value.trim();
+    // CSS Syntax 3 #serialization: token substitution can put a comment
+    // between adjacent identifiers to keep them from becoming one token.
+    let uncommented = strip_css_comments(value);
+    let v = uncommented.trim();
     if v.is_empty() {
         return Vec::new();
     }
@@ -22228,7 +22345,7 @@ fn expand_background(value: &str) -> Vec<(String, String)> {
     // longhands until computed-value time. Preserve the complete token stream
     // on each longhand; `resolve_pending_shorthand` substitutes first and then
     // runs this parser again. This also preserves shorthand reset semantics.
-    if v.contains("var(") {
+    if has_substitution_function(v) {
         let pending = format!("{PENDING_BACKGROUND_SHORTHAND}{v}");
         for name in [
             "background-color",
@@ -22306,10 +22423,15 @@ fn expand_background(value: &str) -> Vec<(String, String)> {
             parsed.repeat.join(" ")
         });
         attachments.push(parsed.attachment.unwrap_or("scroll"));
-        let (origin, clip) = match parsed.boxes.as_slice() {
-            [] => ("padding-box", "border-box"),
-            [one] => (*one, *one),
-            [origin, clip] => (*origin, *clip),
+        // CSS Backgrounds 4 #background. A clip-only value supplies the
+        // clip component, leaving the origin at border-box unless a visual
+        // box was given. A lone visual box supplies both values.
+        let (origin, clip) = match (parsed.boxes.as_slice(), parsed.clip) {
+            ([], None) => ("padding-box", "border-box"),
+            ([one], None) => (*one, *one),
+            ([origin, clip], None) => (*origin, *clip),
+            ([], Some(clip)) => ("border-box", clip),
+            ([origin], Some(clip)) => (*origin, clip),
             _ => return Vec::new(),
         };
         origins.push(origin);
@@ -22320,9 +22442,9 @@ fn expand_background(value: &str) -> Vec<(String, String)> {
         color.unwrap_or("transparent").to_string(),
     ));
     out.push(("background-image".to_string(), images.join(", ")));
+    out.push(("background-repeat".to_string(), repeats.join(", ")));
     out.extend(background_position_axes(&positions.join(", ")));
     out.extend([
-        ("background-repeat".to_string(), repeats.join(", ")),
         ("background-position".to_string(), positions.join(", ")),
         ("background-size".to_string(), sizes.join(", ")),
         ("background-origin".to_string(), origins.join(", ")),
@@ -22339,8 +22461,78 @@ struct BackgroundLayer<'a> {
     position: Vec<&'a str>,
     size: Vec<&'a str>,
     repeat: Vec<&'a str>,
-    boxes: Vec<&'a str>,
+    boxes: Vec<&'static str>,
+    clip: Option<&'static str>,
     attachment: Option<&'a str>,
+}
+
+fn background_box_keyword(ident: &str) -> Option<&'static str> {
+    [
+        "border-box",
+        "padding-box",
+        "content-box",
+        "border-area",
+        "text",
+    ]
+    .into_iter()
+    .find(|keyword| ident.eq_ignore_ascii_case(keyword))
+}
+
+fn background_box_token(token: &str) -> Option<&'static str> {
+    if token.contains('\\') {
+        background_box_keyword(&properties::ident(token)?)
+    } else {
+        background_box_keyword(token)
+    }
+}
+
+fn background_clip_only(value: &str) -> bool {
+    matches!(value, "border-area" | "text" | "border-area text")
+}
+
+fn combined_background_clip(first: &str, second: &str) -> Option<&'static str> {
+    matches!(
+        (first, second),
+        ("border-area", "text") | ("text", "border-area")
+    )
+    .then_some("border-area text")
+}
+
+/// CSS Backgrounds 4 #background-clip and #background-origin (local CSSWG
+/// 5e83e63e7561). A layer is a visual box or, for the clip property, one or
+/// both of the clip-only keywords. Serialize those keywords in grammar order
+/// (CSSOM #serializing-css-values).
+fn background_box_list(property: &str, value: &str) -> Option<String> {
+    let clip = property == "background-clip";
+    let mut parser = cssparser::Parser::new(value);
+    let layers = parser
+        .parse_comma_separated(|parser| -> Result<_, cssparser::ParseError<()>> {
+            let first = background_box_keyword(parser.expect_ident()?);
+            let first = first.ok_or(cssparser::ParseError::unexpected_token())?;
+            if clip && !parser.is_exhausted() {
+                let second = background_box_keyword(parser.expect_ident()?);
+                second
+                    .and_then(|second| combined_background_clip(first, second))
+                    .ok_or(cssparser::ParseError::unexpected_token())
+            } else if clip || !background_clip_only(first) {
+                Ok(first)
+            } else {
+                Err(cssparser::ParseError::unexpected_token())
+            }
+        })
+        .ok()?;
+    Some(layers.join(", "))
+}
+
+/// CSS Values 5 #invalid-substitution: validate the same grammar after
+/// replacing substitution functions. Invalid values default as `unset`.
+fn resolved_background_box_list(property: &str, value: String) -> String {
+    match property {
+        "background-origin" | "background-clip" if resolved_wide_keyword(&value).is_none() => {
+            background_box_list(property, &value).unwrap_or_else(|| "unset".to_owned())
+        }
+        _ => value,
+    }
 }
 
 fn parse_background_layer(layer: &str, final_layer: bool) -> Option<BackgroundLayer<'_>> {
@@ -22354,7 +22546,29 @@ fn parse_background_layer(layer: &str, final_layer: bool) -> Option<BackgroundLa
         None => (layer, None),
     };
     let mut parsed = BackgroundLayer::default();
-    for tok in split_top_level_ws(before) {
+    let mut after = split_top_level_ws(size.unwrap_or_default());
+    if size.is_some() {
+        let size_len = after
+            .iter()
+            .take(2)
+            .take_while(|token| background_size_token(&token.to_ascii_lowercase()))
+            .count();
+        parsed.size.extend(after.drain(..size_len));
+        if parsed.size.is_empty()
+            || (parsed.size.len() == 2
+                && parsed.size.iter().any(|token| {
+                    matches!(token.to_ascii_lowercase().as_str(), "cover" | "contain")
+                }))
+        {
+            return None;
+        }
+    }
+    let before = split_top_level_ws(before);
+    let before_count = before.len();
+    let mut tokens = before.into_iter().chain(after).enumerate().peekable();
+    let mut position_end = None;
+    while let Some((index, tok)) = tokens.next() {
+        let after_size = index >= before_count;
         let lower = tok.to_ascii_lowercase();
         if bg_image_token(&lower) {
             if parsed.image.is_some() || !valid_background_image(tok) {
@@ -22375,87 +22589,48 @@ fn parse_background_layer(layer: &str, final_layer: bool) -> Option<BackgroundLa
             if parsed.attachment.replace(tok).is_some() {
                 return None;
             }
-        } else if matches!(
-            lower.as_str(),
-            "border-box" | "padding-box" | "content-box" | "text"
-        ) {
-            if parsed.boxes.len() == 2 {
-                return None;
+        } else if let Some(keyword) = background_box_token(tok) {
+            if background_clip_only(keyword) {
+                // [ border-area || text ] is one component of the outer
+                // group. The two keywords can trade places, but another
+                // component cannot intervene (CSS Values 4 #component-combinators).
+                let both = tokens
+                    .peek()
+                    .filter(|&&(next, _)| (next >= before_count) == after_size)
+                    .and_then(|&(_, token)| background_box_token(token))
+                    .and_then(|second| combined_background_clip(keyword, second));
+                if both.is_some() {
+                    tokens.next();
+                }
+                if parsed.clip.replace(both.unwrap_or(keyword)).is_some() {
+                    return None;
+                }
+            } else {
+                if parsed.boxes.len() == 2 {
+                    return None;
+                }
+                parsed.boxes.push(keyword);
             }
-            parsed.boxes.push(tok);
         } else if lower == "none" {
             if parsed.image.replace(tok).is_some() {
                 return None;
             }
-        } else if background_position_token(&lower) {
-            if parsed.position.len() == 4 {
+        } else if !after_size && background_position_token(&lower) {
+            if parsed.position.len() == 4 || position_end.is_some_and(|end| end != index) {
                 return None;
             }
             parsed.position.push(tok);
+            position_end = Some(index + 1);
         } else if final_layer && parsed.color.is_none() && bg_color_token(&lower) {
             parsed.color = Some(tok);
         } else {
             return None;
         }
     }
-    if let Some(size) = size {
-        // The slash belongs to `<position> / <bg-size>`; it cannot introduce
-        // a size when the position was omitted.
-        if parsed.position.is_empty() {
-            return None;
-        }
-        let tokens = split_top_level_ws(size);
-        let size_len = tokens
-            .iter()
-            .take(2)
-            .take_while(|token| background_size_token(&token.to_ascii_lowercase()))
-            .count();
-        parsed.size.extend_from_slice(&tokens[..size_len]);
-        if parsed.size.is_empty()
-            || (parsed.size.len() == 2
-                && parsed.size.iter().any(|token| {
-                    matches!(token.to_ascii_lowercase().as_str(), "cover" | "contain")
-                }))
-        {
-            return None;
-        }
-        // Components after the size remain unordered by `||` in the shorthand
-        // grammar. Position is the sole exception because the slash closes it.
-        for tok in &tokens[size_len..] {
-            let lower = tok.to_ascii_lowercase();
-            if bg_image_token(&lower) {
-                if parsed.image.is_some() || !valid_background_image(tok) {
-                    return None;
-                }
-                parsed.image = Some(tok);
-            } else if matches!(lower.as_str(), "repeat-x" | "repeat-y") {
-                if !parsed.repeat.is_empty() {
-                    return None;
-                }
-                parsed.repeat.push(tok);
-            } else if matches!(lower.as_str(), "repeat" | "space" | "round" | "no-repeat") {
-                if parsed.repeat.len() == 2 {
-                    return None;
-                }
-                parsed.repeat.push(tok);
-            } else if matches!(lower.as_str(), "scroll" | "fixed" | "local") {
-                if parsed.attachment.replace(tok).is_some() {
-                    return None;
-                }
-            } else if matches!(
-                lower.as_str(),
-                "border-box" | "padding-box" | "content-box" | "text"
-            ) {
-                if parsed.boxes.len() == 2 {
-                    return None;
-                }
-                parsed.boxes.push(tok);
-            } else if final_layer && parsed.color.is_none() && bg_color_token(&lower) {
-                parsed.color = Some(tok);
-            } else {
-                return None;
-            }
-        }
+    // The slash must directly follow a position, even though the other
+    // components of the layer can appear in any order.
+    if size.is_some() && position_end != Some(before_count) {
+        return None;
     }
     Some(parsed)
 }
@@ -22830,6 +23005,7 @@ fn bg_color_token(t: &str) -> bool {
         "border-box",
         "padding-box",
         "content-box",
+        "border-area",
         "text",
         "center",
         "top",
@@ -23159,7 +23335,7 @@ struct LayerRollbackCandidates<'w> {
 }
 
 fn may_substitute_layer_rollback(value: &str) -> bool {
-    find_var_function(value).is_some()
+    has_substitution_function(value)
 }
 
 /// Resolve literal layer rollbacks and collect survivors that can still
@@ -23305,7 +23481,7 @@ impl StyleView<'_> {
                 continue;
             }
             let value = value.trim();
-            if value.is_empty() || find_var_function(value).is_some() {
+            if value.is_empty() || has_substitution_function(value) {
                 continue;
             }
             let value = if SVG_LENGTH_PRESENTATION_ATTRIBUTES.contains(&name)
@@ -24796,7 +24972,8 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
             (v, false)
         };
     let v = v.trim();
-    if custom && needs_var_substitution(v) && !properties::valid_custom_property_substitutions(v) {
+    let substitution = has_substitution_function(v);
+    if substitution && !properties::valid_substitutions(v) {
         return None;
     }
     // CSS Syntax 3 #parse-a-declaration: a value that does not match its
@@ -24809,8 +24986,11 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     if !custom && !v.starts_with('\0') && has_top_level_colon(v) {
         return None;
     }
-    let value = if k == "anchor-name" && find_var_function(v).is_none() && wide_keyword(v).is_none()
-    {
+    // The CSSOM specified value preserves the substitution's token stream.
+    if substitution {
+        return Some((k, v.to_owned(), important));
+    }
+    let value = if k == "anchor-name" && wide_keyword(v).is_none() {
         // CSS Anchor Positioning 1 §2: the dashed-ident list is parsed once
         // at the declaration boundary, including escaped names and `none`.
         cssom::anchor_name_value(v)?
@@ -24882,14 +25062,12 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     }
     if MASK_LONGHANDS.contains(&k.as_str())
         && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && !valid_mask_longhand(&k, &value)
     {
         return None;
     }
     if k == "-webkit-text-stroke-width"
         && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && text_stroke_width_px(
             &grammar_lengths(&value),
             crate::layout2::Units {
@@ -24908,7 +25086,7 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     // `transform: rotate(sin(1deg))`) invalidates the declaration, as does a
     // value outside the numeric grammars of `scale`, `rotate` and `tab-size`
     // (`tab-size: 10%`), which have no other declaration-time parser.
-    let literals = if wide_keyword(&value).is_none() && find_var_function(&value).is_none() {
+    let literals = if wide_keyword(&value).is_none() {
         let literals = properties::numeric::specified_literals(&k, &value).ok()?;
         if k == "transform" && !properties::valid_transform(&value)
             || properties::numeric::valid_value(&k, &value) == Some(false)
@@ -24921,7 +25099,6 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     };
     if matches!(k.as_str(), "-webkit-line-clamp" | "-webkit-box-orient")
         && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && if k == "-webkit-line-clamp" {
             literals != "none" && !literals.parse::<usize>().is_ok_and(|n| n > 0)
         } else {
@@ -24937,7 +25114,6 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
         k.as_str(),
         "counter-reset" | "counter-increment" | "counter-set"
     ) && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && !generated::valid_changes(&value, &k)
     {
         return None;
@@ -24945,18 +25121,16 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     // CSS Fonts 4 (#font-style-prop, #font-width-prop, … CSS Fonts 5
     // #font-size-adjust-prop): a value outside the property's grammar is
     // invalid at parse time; a valid one is kept in its canonical form.
-    let value = if (k == "font-style" || properties::fonts::owns(&k))
-        && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
-    {
-        if k == "font-style" {
-            properties::fonts::font_style(&value)?
+    let value =
+        if (k == "font-style" || properties::fonts::owns(&k)) && wide_keyword(&value).is_none() {
+            if k == "font-style" {
+                properties::fonts::font_style(&value)?
+            } else {
+                properties::fonts::specified(&k, &value)?
+            }
         } else {
-            properties::fonts::specified(&k, &value)?
-        }
-    } else {
-        value
-    };
+            value
+        };
     // CSS Fonts 4 #font-size-prop: anything but an <absolute-size>,
     // <relative-size>, non-negative <length-percentage> or `math` is invalid,
     // so an earlier declaration stays in force. A missing semicolon made
@@ -24964,7 +25138,6 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     // back to the 16px initial size.
     if k == "font-size"
         && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && !valid_font_size(&grammar_lengths(&value))
     {
         return None;
@@ -24973,7 +25146,6 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     // declaration stays in force rather than the value painting as normal.
     if matches!(k.as_str(), "mix-blend-mode" | "background-blend-mode")
         && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && !cssom::accepts_longhand(&k, &value)
     {
         return None;
@@ -24985,7 +25157,6 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     // invalid, preserving an earlier supported fallback.
     if is_sizing_property(&k)
         && wide_keyword(&value).is_none()
-        && find_var_function(&value).is_none()
         && (!cssom::accepts_longhand(&k, &grammar_lengths(&value))
             || (!crate::layout2::value::is_math_function(value.trim())
                 && value.trim_start().starts_with('-')))
@@ -25000,12 +25171,14 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
     if !custom && !declaration_valid(&k, &value) {
         return None;
     }
-    // CSS Display 3 #the-display-properties: a supported multi-keyword
-    // value is its legacy single keyword.
-    let value = if k == "display" && wide_keyword(&value).is_none() {
-        properties::grammar::normalize_display(&value).map_or(value, str::to_owned)
-    } else {
-        value
+    let value = match k.as_str() {
+        // CSS Display 3 #the-display-properties: a supported multi-keyword
+        // value is its legacy single keyword.
+        "display" if wide_keyword(&value).is_none() => {
+            properties::grammar::normalize_display(&value).map_or(value, str::to_owned)
+        }
+        "background-origin" | "background-clip" => background_box_list(&k, &value).unwrap_or(value),
+        _ => value,
     };
     Some((k, value, important))
 }
@@ -25017,7 +25190,7 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
 fn declaration_valid(name: &str, value: &str) -> bool {
     if value.starts_with(PENDING_BOX_SHORTHAND)
         || wide_keyword(value).is_some()
-        || find_var_function(value).is_some()
+        || has_substitution_function(value)
     {
         return true;
     }
@@ -25494,24 +25667,35 @@ fn canonical_css_numeric(token: &cssparser::Token<'_>, source: &str) -> Option<S
 /// Values 5 #arbitrary-substitution: `var()`, `env()`, `attr()`, `if()`,
 /// `inherit()`, `ident()`, `random-item()`) at any nesting depth.
 fn has_arbitrary_substitution(value: &str) -> bool {
-    // `parse_nested_block` fails unless its closure consumes the whole
-    // block, so each level reads to its end before answering.
-    fn walk(parser: &mut cssparser::Parser<'_>) -> bool {
+    has_css_function(value, |name| {
+        [
+            "var",
+            "env",
+            "attr",
+            "if",
+            "inherit",
+            "ident",
+            "random-item",
+        ]
+        .iter()
+        .any(|function| name.eq_ignore_ascii_case(function))
+    })
+}
+
+fn has_css_function(value: &str, matches: impl Fn(&str) -> bool) -> bool {
+    fn walk(
+        parser: &mut cssparser::Parser<'_>,
+        matches: &impl Fn(&str) -> bool,
+        depth: u8,
+    ) -> bool {
+        if depth >= 64 {
+            return false;
+        }
         let mut found = false;
         while let Ok(token) = parser.next() {
             match token {
                 cssparser::Token::Function(name) => {
-                    found |= [
-                        "var",
-                        "env",
-                        "attr",
-                        "if",
-                        "inherit",
-                        "ident",
-                        "random-item",
-                    ]
-                    .iter()
-                    .any(|function| name.eq_ignore_ascii_case(function));
+                    found |= matches(name);
                 }
                 cssparser::Token::ParenthesisBlock
                 | cssparser::Token::SquareBracketBlock
@@ -25519,12 +25703,14 @@ fn has_arbitrary_substitution(value: &str) -> bool {
                 _ => continue,
             }
             found |= parser
-                .parse_nested_block(|nested| Ok::<_, cssparser::ParseError<()>>(walk(nested)))
+                .parse_nested_block(|nested| {
+                    Ok::<_, cssparser::ParseError<()>>(walk(nested, matches, depth + 1))
+                })
                 .unwrap_or(false);
         }
         found
     }
-    walk(&mut cssparser::Parser::new(value))
+    walk(&mut cssparser::Parser::new(value), &matches, 0)
 }
 
 fn normalize_css_value(value: &str) -> String {
@@ -25628,7 +25814,7 @@ fn normalize_font_family(value: &str) -> String {
     if wide_keyword(value).is_some() {
         return value.to_ascii_lowercase();
     }
-    if find_var_function(value).is_some() {
+    if has_substitution_function(value) {
         return normalize_css_value(value);
     }
     split_top_level(value, ',')
@@ -25682,7 +25868,7 @@ fn serialize_family_name(family: &str) -> Option<String> {
 /// keeps it (CSS Fonts 4 #font-prop). A value without a font size (a system
 /// font keyword, or invalid) is all keywords.
 fn normalize_font_shorthand(value: &str) -> String {
-    if wide_keyword(value).is_some() || find_var_function(value).is_some() {
+    if wide_keyword(value).is_some() || has_substitution_function(value) {
         return normalize_css_value(value);
     }
     let tokens = split_top_level_ws(value);
@@ -26831,7 +27017,7 @@ pub(crate) fn supports_color_value(value: &str) -> bool {
                 })
             })
         // Custom property substitution occurs at computed-value time.
-        || find_var_function(value).is_some()
+        || has_substitution_function(value)
         || crate::render::PaintColor::parse_css(value).is_some()
         || nested_current_color_is_valid(value, crate::render::PaintColor::parse_css)
 }

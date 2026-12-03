@@ -32260,19 +32260,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         registerProperty(definition) {
             // Web IDL #js-to-dictionary: observable Gets and conversions run
             // in lexicographical member order before the registration algorithm.
-            if (definition !== null && definition !== undefined &&
-                typeof definition !== "object" && typeof definition !== "function") {
+            // A nullish dictionary has no members, including the required name.
+            if (definition === null || definition === undefined) {
+                throw new TypeError("PropertyDefinition.name is required");
+            }
+            const kind = typeof definition;
+            // ECMA-262 #sec-IsHTMLDDA-internal-slot: document.all is an object
+            // whose typeof is "undefined".
+            if (kind !== "object" && kind !== "function" && kind !== "undefined") {
                 throw new TypeError("PropertyDefinition must be a dictionary");
             }
-            const d = definition == null ? {} : definition;
-            const inheritValue = d.inherits;
+            // CSS Properties and Values API #the-propertydefinition-dictionary.
+            const inheritValue = definition.inherits;
             const inherits = inheritValue === undefined ? true : !!inheritValue;
-            const initial = d.initialValue;
+            const initial = definition.initialValue;
             const initialValue = initial === undefined ? null : domString(initial);
-            const rawName = d.name;
+            const rawName = definition.name;
             if (rawName === undefined) throw new TypeError("PropertyDefinition.name is required");
             const name = domString(rawName);
-            const rawSyntax = d.syntax;
+            const rawSyntax = definition.syntax;
             const syntax = rawSyntax === undefined ? "*" : domString(rawSyntax);
             const error = cssOp("register-property", String(nodeIds.get(g.document)),
                 JSON.stringify([name, syntax, inherits, initialValue, g.document.baseURI]));

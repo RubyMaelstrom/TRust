@@ -541,7 +541,7 @@ fn feature_eval(dom: &Dom, node: NodeId, size: [f32; 2], text: &str) -> Option<b
             // CSS Conditional 5 #size-container: evaluate relative lengths
             // in the queried container's context.
             let text =
-                properties::resolve_line_height_units(&ComputeView(dom), node, None, "", &text)
+                properties::resolve_contextual_font_units(&ComputeView(dom), node, None, "", &text)
                     .unwrap_or(text);
             crate::layout2::container_query_length(dom, node, &text)
         }

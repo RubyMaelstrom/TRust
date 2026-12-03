@@ -373,7 +373,7 @@ pub(super) fn expand(value: &str) -> Vec<(String, String)> {
 }
 
 pub(super) fn valid_longhand(name: &str, value: &str) -> bool {
-    if wide_keyword(value).is_some() || find_var_function(value).is_some() {
+    if wide_keyword(value).is_some() || has_substitution_function(value) {
         return true;
     }
     let Ok(value) = properties::numeric::specified_literals(name, value) else {
@@ -969,7 +969,7 @@ fn extended_endpoints(dom: &Dom, target: StyleTarget, vp: Vp) -> ExtendedValues 
 /// every one.
 fn named_extended(list: &str) -> u64 {
     let all = (1u64 << EXTENDED.len()) - 1;
-    if find_var_function(list).is_some() || wide_keyword(list).is_some() {
+    if has_substitution_function(list) || wide_keyword(list).is_some() {
         return all;
     }
     let mut mask = 0;

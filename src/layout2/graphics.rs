@@ -2054,26 +2054,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
             ) {
                 continue;
             }
-            if let Some(color) = background_color_for_style(builder.dom, style)
-                && !color.is_transparent()
-            {
-                let clip = style
-                    .value(builder.dom, "background-clip")
-                    .unwrap_or_default();
-                let clips = split_top_level(&clip, ',');
-                let images = style
-                    .value(builder.dom, "background-image")
-                    .unwrap_or_else(|| "none".into());
-                let index = split_top_level(&images, ',').len().saturating_sub(1);
-                let color_shape = background_layer_shape(
-                    fragment,
-                    builder.dom,
-                    layer_value(&clips, index, "border-box"),
-                    &shape,
-                    builder.viewport(),
-                );
-                fill_background(builder, color_shape, PaintBrush::Solid(color), &shape);
-            }
+            paint_background_color(builder, fragment, style, &shape, None);
             let origin = CssRect::new(fragment.x + area[0], fragment.y + area[1], area[2], area[3]);
             paint_background_images_for_style(
                 fragment,
@@ -2097,26 +2078,7 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
                 paint_native_control_surface(fragment, radii, builder);
             }
             let isolated = begin_background_isolation(builder, style);
-            if let Some(color) = background_color_for_style(builder.dom, style)
-                && !color.is_transparent()
-            {
-                let clips = style
-                    .value(builder.dom, "background-clip")
-                    .unwrap_or_default();
-                let clips = split_top_level(&clips, ',');
-                let images = style
-                    .value(builder.dom, "background-image")
-                    .unwrap_or_else(|| "none".into());
-                let index = split_top_level(&images, ',').len().saturating_sub(1);
-                let color_shape = background_layer_shape(
-                    fragment,
-                    builder.dom,
-                    layer_value(&clips, index, "border-box"),
-                    &shape,
-                    builder.viewport(),
-                );
-                fill_background(builder, color_shape, PaintBrush::Solid(color), &shape);
-            }
+            paint_background_color(builder, fragment, style, &shape, None);
             paint_background_images(fragment, shape.clone(), builder, None);
             if isolated {
                 builder.commands.push(DisplayCommand::PopLayer);
@@ -3037,14 +2999,7 @@ fn paint_atomic_box(
     if native {
         paint_native_control_surface(&control, radii, builder);
     }
-    if let Some(color) = background_color(builder.dom, node)
-        && !color.is_transparent()
-    {
-        builder.commands.push(DisplayCommand::Fill {
-            shape: shape.clone(),
-            brush: PaintBrush::Solid(color),
-        });
-    }
+    paint_background_color(builder, &control, style, &shape, None);
     paint_background_images(&control, shape, builder, None);
     paint_box_shadows(builder, style, rect, radii, control.border, true);
     paint_borders(&control, radii, builder);
@@ -4364,49 +4319,23 @@ fn paint_background_images_for_style(
     let repeat_value = style
         .value(builder.dom, "background-repeat")
         .unwrap_or_else(|| "repeat".into());
-    let position_value = style
-        .value(builder.dom, "background-position")
-        .unwrap_or_else(|| "0% 0%".into());
     let size_value = style
         .value(builder.dom, "background-size")
         .unwrap_or_else(|| "auto auto".into());
     let repeat_layers = split_top_level(&repeat_value, ',');
-    let position_layers = split_top_level(&position_value, ',');
-    // CSS Backgrounds 4 #background-position-longhands: background-position-x
-    // and -y, when set, give each layer's horizontal and vertical position.
+    // CSS Backgrounds 4 #background-position-longhands and #layering.
+    // The shorthand expands to both axes. Match each list independently to
+    // the image layers, including the initial offset for an unset axis.
     let axis_x = style.value(builder.dom, "background-position-x");
     let axis_y = style.value(builder.dom, "background-position-y");
-    let combined: Option<Vec<String>> = (axis_x.is_some() || axis_y.is_some()).then(|| {
-        let xs = axis_x
-            .as_deref()
-            .map(|value| split_top_level(value, ','))
-            .unwrap_or_default();
-        let ys = axis_y
-            .as_deref()
-            .map(|value| split_top_level(value, ','))
-            .unwrap_or_default();
-        let layers = xs.len().max(ys.len()).max(position_layers.len()).max(1);
-        (0..layers)
-            .map(|index| {
-                let base = position_layers
-                    .get(index % position_layers.len().max(1))
-                    .and_then(|layer| crate::dom::bg_position_layer_axes(layer.trim()));
-                let pick = |axis: &[&str], fallback: Option<&String>| {
-                    axis.get(index % axis.len().max(1))
-                        .map(|value| value.trim().to_string())
-                        .or_else(|| fallback.cloned())
-                        .unwrap_or_else(|| "0%".into())
-                };
-                let x = pick(&xs, base.as_ref().map(|axes| &axes.0));
-                let y = pick(&ys, base.as_ref().map(|axes| &axes.1));
-                format!("{} {}", position_edge(&x, false), position_edge(&y, true))
-            })
-            .collect()
-    });
-    let position_layers: Vec<&str> = match &combined {
-        Some(layers) => layers.iter().map(String::as_str).collect(),
-        None => position_layers,
-    };
+    let positions_x = axis_x
+        .as_deref()
+        .map(|value| split_top_level(value, ','))
+        .unwrap_or_default();
+    let positions_y = axis_y
+        .as_deref()
+        .map(|value| split_top_level(value, ','))
+        .unwrap_or_default();
     let size_layers = split_top_level(&size_value, ',');
     let attachment_value = style
         .value(builder.dom, "background-attachment")
@@ -4538,45 +4467,65 @@ fn paint_background_images_for_style(
         } else {
             local_area.or(positioning_override)
         };
-        let layer_shape = if canvas.is_some() || local_area.is_some() {
-            shape.clone()
-        } else {
-            background_layer_shape(
-                fragment,
-                builder.dom,
-                layer_value(&clip_layers, index, "border-box"),
-                &shape,
-                builder.viewport(),
-            )
-        };
         let origin = layer_value(&origin_layers, index, "padding-box");
         let positioning = positioning_override
             .unwrap_or_else(|| background_box(origin, border_box, padding_box, content_box));
-        let clip = canvas.or(local_area).unwrap_or_else(|| {
-            background_box(
-                layer_value(&clip_layers, index, "border-box"),
-                border_box,
-                padding_box,
-                content_box,
+        let clip_value = layer_value(&clip_layers, index, "border-box");
+        let clip = canvas
+            .or(local_area)
+            .unwrap_or_else(|| background_box(clip_value, border_box, padding_box, content_box));
+        // The border mask clips the layer once, including its outer radius.
+        // Use the rectangle for tiling to preserve coverage at that edge.
+        let rectangular_limit = PaintShape::Rect(clip);
+        let border_limit = if background_clip_has_border_area(clip_value) {
+            &rectangular_limit
+        } else {
+            &shape
+        };
+        let position = if positions_x.is_empty() && positions_y.is_empty() {
+            std::borrow::Cow::Borrowed("0% 0%")
+        } else {
+            let x = position_edge(layer_value(&positions_x, index, "0%"), false);
+            let y = position_edge(layer_value(&positions_y, index, "0%"), true);
+            std::borrow::Cow::Owned(format!("{x} {y}"))
+        };
+        let paint = |builder: &mut Builder<'_>, clip_shape| {
+            paint_image_layer(
+                builder,
+                ImageLayer {
+                    image: layer,
+                    node: style.node(),
+                    positioning,
+                    clip,
+                    clip_shape,
+                    border_shape: border_limit,
+                    border_box,
+                    size: layer_value(&size_layers, index, "auto auto"),
+                    position: &position,
+                    repeat: layer_value(&repeat_layers, index, "repeat"),
+                    lengths,
+                    cors: false,
+                },
             )
-        });
-        paint_image_layer(
-            builder,
-            ImageLayer {
-                image: layer,
-                node: style.node(),
-                positioning,
-                clip,
-                clip_shape: layer_shape,
-                border_shape: &shape,
-                border_box,
-                size: layer_value(&size_layers, index, "auto auto"),
-                position: layer_value(&position_layers, index, "0% 0%"),
-                repeat: layer_value(&repeat_layers, index, "repeat"),
-                lengths,
-                cors: false,
-            },
-        );
+        };
+        if canvas.is_some() {
+            // CSS Backgrounds 4 #root-background: the canvas has its own
+            // painting area, independent of the root/body background clip.
+            paint(builder, shape.clone());
+        } else if local_area.is_some() {
+            // #background-attachment: the scrollable overflow area excludes
+            // the border area. Text and a local layer scroll together.
+            let shape = if background_clip_has_text(clip_value) {
+                background_text_shape(fragment, builder.dom)
+            } else if background_clip_has_border_area(clip_value) {
+                PaintShape::Rect(CssRect::default())
+            } else {
+                shape.clone()
+            };
+            paint(builder, shape);
+        } else {
+            paint_background_layer(builder, fragment, style, &shape, clip_value, paint);
+        }
         if let Some(depth) = local_depth {
             builder.pop_scroll_ancestors(depth);
         }
@@ -4945,22 +4894,143 @@ fn fill_background(
     }
 }
 
-/// CSS Backgrounds 4 #background-clip (local snapshot 2026-09-06): text
-/// clipping includes in-flow and floated descendants, independently of text
-/// color. Positioned out-of-flow descendants do not contribute to the mask.
-fn background_layer_shape(
+fn background_clip_has_border_area(clip: &str) -> bool {
+    matches!(clip, "border-area" | "border-area text")
+}
+
+fn background_clip_has_text(clip: &str) -> bool {
+    matches!(clip, "text" | "border-area text")
+}
+
+/// CSS Backgrounds 4 #background-color: the color uses the bottom
+/// image layer's clip, even if that layer's image is `none`.
+fn paint_background_color(
+    builder: &mut Builder<'_>,
     fragment: &Frag,
-    dom: &Dom,
-    clip: &str,
+    style: PaintStyle,
     border: &PaintShape,
-    viewport: Vp,
-) -> PaintShape {
-    if clip.trim() != "text" {
-        let rect = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
-        let padding = padding_box_with_style(fragment);
-        let content = content_box_with_style(dom, fragment, padding, viewport);
-        return background_clip_shape(background_box(clip, rect, padding, content), border, rect);
+    fallback: Option<PaintColor>,
+) {
+    let Some(color) = background_color_for_style(builder.dom, style)
+        .or(fallback)
+        .filter(|color| !color.is_transparent())
+    else {
+        return;
+    };
+    let clips = style
+        .value(builder.dom, "background-clip")
+        .unwrap_or_default();
+    let images = style
+        .value(builder.dom, "background-image")
+        .unwrap_or_else(|| "none".into());
+    let index = split_top_level(&images, ',').len().saturating_sub(1);
+    let clip = layer_value(&split_top_level(&clips, ','), index, "border-box");
+    if background_clip_has_border_area(clip) {
+        // A solid color can paint the coverage directly. Group translucent
+        // colors so the text and border overlap only once.
+        let (opaque, opacity) = match color {
+            PaintColor::Rgba(r, g, b, a) => (PaintColor::Rgba(r, g, b, 255), f32::from(a) / 255.),
+            other => (other, 1.),
+        };
+        if opacity < 1. {
+            builder
+                .commands
+                .push(DisplayCommand::PushLayer(CompositingLayer::new(
+                    opacity,
+                    BlendMode::Normal,
+                    std::sync::Arc::from([]),
+                )));
+        }
+        paint_background_border_area(builder, fragment, style, border, clip, opaque);
+        if opacity < 1. {
+            builder.commands.push(DisplayCommand::PopLayer);
+        }
+        return;
     }
+    paint_background_layer(builder, fragment, style, border, clip, |builder, shape| {
+        fill_background(builder, shape, PaintBrush::Solid(color), border);
+        true
+    });
+}
+
+/// CSS Backgrounds 4 #background-clip (CSSWG snapshot 5e83e63e): clip a
+/// border-area layer to the painted border strokes, ignoring border-color
+/// alpha. Combine the stroke and glyph coverage in one mask when both are
+/// specified, so a translucent background composites once where they overlap.
+fn paint_background_layer(
+    builder: &mut Builder<'_>,
+    fragment: &Frag,
+    style: PaintStyle,
+    border: &PaintShape,
+    clip: &str,
+    paint: impl FnOnce(&mut Builder<'_>, PaintShape) -> bool,
+) {
+    let rect = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
+    if !background_clip_has_border_area(clip) {
+        if background_clip_has_text(clip) {
+            let shape = background_text_shape(fragment, builder.dom);
+            paint(builder, shape);
+            return;
+        }
+        let padding = padding_box_with_style(fragment);
+        let content = content_box_with_style(builder.dom, fragment, padding, builder.viewport());
+        let area = background_box(clip, rect, padding, content);
+        paint(builder, background_clip_shape(area, border, rect));
+        return;
+    }
+    // An isolated group holds this layer's pixels. Destination-in multiplies
+    // them by the mask coverage without affecting the preceding backgrounds.
+    let start = builder.commands.len();
+    builder.commands.push(isolated_group());
+    if !paint(builder, PaintShape::Rect(rect)) {
+        builder.commands.truncate(start);
+        return;
+    }
+    builder
+        .commands
+        .push(DisplayCommand::PushLayer(CompositingLayer {
+            compose: CompositeOperator::DestinationIn,
+            ..CompositingLayer::new(1.0, BlendMode::Normal, std::sync::Arc::from([]))
+        }));
+    paint_background_border_area(
+        builder,
+        fragment,
+        style,
+        border,
+        clip,
+        PaintColor::Rgba(0, 0, 0, 255),
+    );
+    builder.commands.push(DisplayCommand::PopLayer);
+    builder.commands.push(DisplayCommand::PopLayer);
+}
+
+/// Paint the coverage shared by a solid background and an image layer's
+/// alpha mask. A border image still paints above this as part of the border.
+fn paint_background_border_area(
+    builder: &mut Builder<'_>,
+    fragment: &Frag,
+    style: PaintStyle,
+    border: &PaintShape,
+    clip: &str,
+    opaque: PaintColor,
+) {
+    if !fragment.paint.border_collapsed {
+        let radii = match border {
+            PaintShape::RoundedRect { radii, .. } => *radii,
+            _ => CornerRadii::default(),
+        };
+        paint_border_strokes(fragment, style, radii, Some(opaque), builder);
+    }
+    if background_clip_has_text(clip) {
+        let text = background_text_shape(fragment, builder.dom);
+        fill_background(builder, text, PaintBrush::Solid(opaque), border);
+    }
+}
+
+/// CSS Backgrounds 4 #valdef-background-clip-text: clipping includes in-flow
+/// and floated descendants, independently of text color. Positioned
+/// out-of-flow descendants do not contribute to the mask.
+fn background_text_shape(fragment: &Frag, dom: &Dom) -> PaintShape {
     // The path is made of this fragment's descendant lines.
     paint_cache::taint(paint_cache::Taint::TextClip);
     fn collect(f: &Frag, dom: &Dom, path: &mut Vec<crate::render::PathElement>) {
@@ -5603,26 +5673,7 @@ fn paint_inline_box_decorations(
         let slice = (run.left_edge, run.right_edge);
         paint_sliced_box_shadows(builder, style, rect, radii, border, slice, false);
         let isolated = begin_background_isolation(builder, style);
-        if let Some(color) = background_color_for_style(builder.dom, style)
-            && !color.is_transparent()
-        {
-            let clips = style
-                .value(builder.dom, "background-clip")
-                .unwrap_or_default();
-            let clips = split_top_level(&clips, ',');
-            let images = style
-                .value(builder.dom, "background-image")
-                .unwrap_or_else(|| "none".into());
-            let index = split_top_level(&images, ',').len().saturating_sub(1);
-            let color_shape = background_layer_shape(
-                &decoration,
-                builder.dom,
-                layer_value(&clips, index, "border-box"),
-                &shape,
-                builder.viewport(),
-            );
-            fill_background(builder, color_shape, PaintBrush::Solid(color), &shape);
-        }
+        paint_background_color(builder, &decoration, style, &shape, None);
         paint_background_images(&decoration, shape, builder, None);
         if isolated {
             builder.commands.push(DisplayCommand::PopLayer);
@@ -5638,7 +5689,7 @@ fn paint_inline_box_decorations(
 
 /// CSS Backgrounds 4 #valdef-background-clip-text: a text-clipped background
 /// is masked by the text of the element and its in-flow descendants. For an
-/// inline box that is its pieces on this line, which `background_layer_shape`
+/// inline box that is its pieces on this line, which `background_text_shape`
 /// finds as a line child of the box's decoration fragment.
 fn text_clip_line(
     dom: &Dom,
@@ -5650,7 +5701,7 @@ fn text_clip_line(
     let clips = style.value(dom, "background-clip")?;
     if !split_top_level(&clips, ',')
         .iter()
-        .any(|clip| clip.trim().eq_ignore_ascii_case("text"))
+        .any(|clip| background_clip_has_text(clip.trim()))
     {
         return None;
     }
@@ -5716,26 +5767,47 @@ fn paint_borders(fragment: &Frag, radii: CornerRadii, builder: &mut Builder<'_>)
     if paint_border_image(fragment, style, builder) {
         return;
     }
-    let [top, right, bottom, left] = fragment.border;
-    if [top, right, bottom, left].iter().all(|v| *v <= 0.0) {
+    paint_border_strokes(fragment, style, radii, None, builder);
+}
+
+fn paint_border_strokes(
+    fragment: &Frag,
+    style: PaintStyle,
+    radii: CornerRadii,
+    color_override: Option<PaintColor>,
+    builder: &mut Builder<'_>,
+) {
+    if fragment.border.iter().all(|v| *v <= 0.0) {
         return;
     }
-    let styles = ["top", "right", "bottom", "left"].map(|side| {
+    const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+    let styles = SIDES.map(|side| {
         style
             .value(builder.dom, &format!("border-{side}-style"))
             .unwrap_or_else(|| "none".into())
     });
-    let colors = ["top", "right", "bottom", "left"].map(|side| {
-        border_color(builder.dom, style, side)
-            .unwrap_or_else(|| text_color_for_style(builder.dom, style))
+    let styles = styles.each_ref().map(|kind| match kind.as_str() {
+        // The relief styles cover a continuous band. Their shading has no
+        // effect on the coverage used for a clipped background.
+        "groove" | "ridge" | "inset" | "outset" if color_override.is_some() => "solid",
+        kind => kind,
     });
+    let colors = color_override.map_or_else(
+        || {
+            SIDES.map(|side| {
+                border_color(builder.dom, style, side)
+                    .unwrap_or_else(|| text_color_for_style(builder.dom, style))
+            })
+        },
+        |color| [color; 4],
+    );
     paint_border_edges(
         builder,
         BorderEdges {
             rect: CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h),
             radii,
             widths: fragment.border,
-            styles: styles.each_ref().map(String::as_str),
+            styles,
             colors,
         },
         false,
@@ -10508,23 +10580,66 @@ mod tests {
 
     #[test]
     fn background_position_longhands_place_each_axis() {
-        // CSS Backgrounds 4 #background-position-longhands: background-position-y
-        // bottom-aligns the image while the shorthand's x component stays.
-        let html = r#"<body style="margin:0"><div style="width:200px;height:100px;background:url(https://example.test/i.png) no-repeat;background-position:right 10px top;background-position-y:bottom"></div></body>"#;
+        // CSS Backgrounds 4 #background-position-longhands. An axis may
+        // override or reset the corresponding part of the shorthand.
+        let images = [("https://example.test/i.png".to_string(), (20, 30))]
+            .into_iter()
+            .collect();
+        for (declaration, expected) in [
+            ("background-position-y: bottom", (170.0, 70.0)),
+            ("background-position-x: initial", (0.0, 0.0)),
+        ] {
+            let html = format!(
+                r#"<body style="margin:0"><div style="width:200px;height:100px;background:url(https://example.test/i.png) no-repeat;background-position:right 10px top;{declaration}"></div></body>"#,
+            );
+            let (_, layout) = render_fixture_with_images(&html, &images);
+            let rect = layout
+                .paint
+                .primitives
+                .iter()
+                .find_map(|command| match command {
+                    DisplayCommand::Image { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .expect("background image");
+            assert_eq!((rect.x, rect.y), expected, "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn background_position_axes_repeat_independently_across_image_layers() {
+        // CSS Backgrounds 4 #layering: each list repeats at its own length.
+        let html = r#"<body style="margin:0"><div style="width:200px;height:100px;
+            background-image:url(https://example.test/i.png), url(https://example.test/i.png),
+                url(https://example.test/i.png), url(https://example.test/i.png),
+                url(https://example.test/i.png), url(https://example.test/i.png);
+            background-repeat:no-repeat;
+            background-position-x:left, right;
+            background-position-y:10px, 20px, 30px"></div></body>"#;
         let images = [("https://example.test/i.png".to_string(), (20, 30))]
             .into_iter()
             .collect();
         let (_, layout) = render_fixture_with_images(html, &images);
-        let rect = layout
+        let positions: Vec<_> = layout
             .paint
             .primitives
             .iter()
-            .find_map(|command| match command {
-                DisplayCommand::Image { rect, .. } => Some(*rect),
+            .filter_map(|command| match command {
+                DisplayCommand::Image { rect, .. } => Some((rect.x, rect.y)),
                 _ => None,
             })
-            .expect("background image");
-        assert_eq!((rect.x, rect.y), (170.0, 70.0), "{rect:?}");
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (180., 30.),
+                (0., 20.),
+                (180., 10.),
+                (0., 30.),
+                (180., 20.),
+                (0., 10.),
+            ]
+        );
     }
 
     #[test]
@@ -12068,6 +12183,128 @@ mod tests {
                 "glyph background must remain visible with transparent text"
             );
         }
+    }
+
+    #[test]
+    fn border_area_background_follows_the_border_strokes() {
+        // CSS Backgrounds 4 #valdef-background-clip-border-area: an opaque
+        // copy of the border geometry is the clip, including the gaps in
+        // patterned borders and the inner and outer corner curves.
+        let frame = |styles: &str, color: &str, background: &str| {
+            let (_, layout) = render_fixture(&format!(
+                "<style>body{{margin:0;background:white}} div{{width:120px;height:84px;\
+                 border:12px solid {color};border-radius:24px;border-style:{styles};{background}}}\
+                 </style><div></div>"
+            ));
+            crate::render::headless::render_paint(&layout.paint, CssSize::new(160., 120.))
+                .unwrap()
+                .pixels
+        };
+        for styles in [
+            "solid",
+            "double",
+            "dotted",
+            "dashed",
+            "double none dotted dashed",
+        ] {
+            let reference = frame(styles, "red", "");
+            assert!(reference.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+            for background in [
+                "background-color:red;background-clip:border-area",
+                "background-image:linear-gradient(red,red);background-clip:border-area",
+            ] {
+                let actual = frame(styles, "transparent", background);
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{styles}: {background}",
+                );
+            }
+        }
+        let fractional = frame(
+            "solid",
+            "transparent",
+            "background-color:red;background-clip:border-area;margin:12.5px",
+        );
+        assert_eq!(fractional, frame("solid", "red", "margin:12.5px"));
+    }
+
+    #[test]
+    fn border_area_text_background_composites_the_union_once() {
+        let (_, layout) = render_fixture(
+            r#"<style>
+                body {margin:0;background:white}
+                div {width:120px;height:72px;border:12px solid transparent;
+                     font:48px/60px monospace;color:transparent}
+                #union {background:rgb(255 0 0 / 50%) border-area text}
+                #union span {margin-left:-10px}
+                #layers {background:linear-gradient(red,red) border-area, cyan;
+                         background-blend-mode:multiply}
+                #none {border:none;background:red border-area}
+                </style>
+                <div id=union><span>HH</span></div>
+                <div id=layers></div>
+                <div id=none></div>"#,
+        );
+        let frame =
+            crate::render::headless::render_paint(&layout.paint, CssSize::new(160., 280.)).unwrap();
+        let pixel = |x: usize, y: usize| &frame.pixels[(y * 160 + x) * 4..][..3];
+        let pink = pixel(8, 4);
+        assert_eq!(pink, [255, 127, 127]);
+        assert!(
+            (0..96).all(|y| pixel(8, y) == pink),
+            "text overlaps the border"
+        );
+        assert!((12..68).any(|y| (20..65).any(|x| pixel(x, y) == pink)));
+        assert_eq!(pixel(110, 40), [255, 255, 255]);
+        assert_eq!(
+            pixel(4, 144),
+            [0, 0, 0],
+            "the border layer blends with cyan"
+        );
+        assert_eq!(pixel(28, 144), [0, 255, 255], "the lower layer is unmasked");
+        assert_eq!(
+            pixel(28, 220),
+            [255, 255, 255],
+            "no strokes means no background"
+        );
+    }
+
+    #[test]
+    fn border_area_background_paints_beneath_border_image_and_ignores_canvas_clip() {
+        let (_, layout) = render_fixture(
+            r#"<style>
+                body {margin:0;background:#def border-area}
+                div {width:100px;height:50px;border:12px solid transparent;
+                     background:red border-area;
+                     border-image:linear-gradient(90deg, blue 40%, transparent 40%) 1}
+                </style><div></div>"#,
+        );
+        let frame =
+            crate::render::headless::render_paint(&layout.paint, CssSize::new(160., 100.)).unwrap();
+        let pixel = |x: usize, y: usize| &frame.pixels[(y * 160 + x) * 4..][..3];
+        assert_eq!(
+            pixel(30, 6),
+            [0, 0, 255],
+            "the border image paints above its background"
+        );
+        assert_eq!(
+            pixel(90, 6),
+            [255, 0, 0],
+            "the background shows through the border image"
+        );
+        assert_eq!(
+            pixel(62, 28),
+            [221, 238, 255],
+            "the area inside the border is clear"
+        );
+        assert_eq!(
+            pixel(150, 90),
+            [221, 238, 255],
+            "the propagated background fills the canvas"
+        );
     }
 
     #[test]

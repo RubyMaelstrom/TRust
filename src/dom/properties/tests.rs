@@ -4,6 +4,7 @@ fn compute(syntax: &str, value: &str) -> Option<String> {
     Syntax::parse(syntax)
         .unwrap()
         .compute(value, &Context::validation())
+        .map(|value| value.text)
 }
 
 // CSS Values 5 #substitution guards last only for the current invocation;
@@ -159,6 +160,102 @@ fn registered_properties_compute_before_inheritance_and_substitution() {
         dom.pseudo_layout_value(c, PseudoEl::Before, "height")
             .as_deref(),
         Some("3px")
+    );
+}
+
+#[test]
+fn registered_colors_preserve_currentcolor_through_inheritance_and_substitution() {
+    // CSS Properties and Values #substitution and CSS Color 4
+    // #resolving-other-colors: inherit and substitute computed tokens.
+    // CSS Color 5 #resolving-mix and #resolving-rcs retain currentcolor
+    // even inside a function until resolving the used color.
+    let mut dom = Dom::parse_document(
+        r#"<style>
+          @property --ink { syntax:'<color>'; inherits:true; initial-value:black }
+          @property --mix { syntax:'<color>'; inherits:true; initial-value:black }
+          @property --list { syntax:'<color>#'; inherits:true; initial-value:white }
+          @property --choice { syntax:'<custom-ident> | <color>'; inherits:true; initial-value:black }
+          #parent { color:blue; color-scheme:light;
+            --ink:light-dark(currentcolor, red);
+            --mix:color-mix(in srgb, light-dark(currentcolor, blue) 20%, white 20%);
+            --list:color(from currentcolor srgb b g r), Canvas;
+            --choice:light-dark(currentcolor, blue);
+            --unregistered:currentcolor;
+          }
+          #child { color:red; color-scheme:dark; background-color:var(--ink) }
+          #child::before { content:''; color:lime; --ink:light-dark(blue, currentcolor) }
+          #inherited { color:var(--ink); --choice:currentcolor }
+        </style>
+        <div id=parent><div id=child><div id=inherited></div></div></div>"#,
+    );
+    let parent = dom.get_by_id("parent").unwrap();
+    let child = dom.get_by_id("child").unwrap();
+    let inherited = dom.get_by_id("inherited").unwrap();
+    assert_eq!(
+        dom.custom_prop(child, "--ink").as_deref(),
+        Some("currentcolor")
+    );
+    for (id, name, expected) in [
+        (parent, "--ink", "rgb(0, 0, 255)"),
+        (child, "--ink", "rgb(255, 0, 0)"),
+        (child, "--mix", "color(srgb 1 0.5 0.5 / 0.4)"),
+        (child, "--list", "color(srgb 0 0 1), rgb(255, 255, 255)"),
+        (child, "--choice", "rgb(255, 0, 0)"),
+        (child, "--unregistered", "currentcolor"),
+        (child, "background-color", "rgb(255, 0, 0)"),
+        (inherited, "--choice", "currentcolor"),
+        (inherited, "color", "rgb(255, 0, 0)"),
+    ] {
+        assert_eq!(
+            dom.cssom_resolved_value(id, name).as_deref(),
+            Some(expected),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        dom.cssom_pseudo_resolved_value(child, PseudoEl::Before, "--ink")
+            .as_deref(),
+        Some("rgb(0, 255, 0)")
+    );
+    dom.set_attr(parent, "style", "color-scheme:dark");
+    assert_eq!(
+        dom.cssom_resolved_value(child, "--list").as_deref(),
+        Some("color(srgb 0 0 1), rgb(28, 27, 34)")
+    );
+}
+
+#[test]
+fn registered_color_functions_validate_all_arguments() {
+    // CSS Color 5 #light-dark requires a pair of colors for a color
+    // value. An invalid branch invalidates the whole typed declaration.
+    for value in [
+        "light-dark(lime, nonsense)",
+        "light-dark(lime, url(example))",
+        "light-dark(lime, red, blue)",
+        "color-mix(in srgb, light-dark(lime, none), blue)",
+        "color(from currentcolor srgb x g b)",
+    ] {
+        assert_eq!(compute("<color>", value), None, "{value}");
+    }
+    let dom = Dom::parse_document(
+        r#"<style>
+          @property --ink { syntax:'<color>'; inherits:false; initial-value:magenta }
+          #target { color:red; --ink:color(from currentcolor srgb calc(0.5 / r) g b) }
+          #precision {
+            color:rgb(0 0 0 / .001);
+            --ink:color-mix(in srgb, currentcolor, rgb(0 0 0 / .001));
+          }
+        </style><div id=target></div><div id=precision></div>"#,
+    );
+    let target = dom.get_by_id("target").unwrap();
+    assert_eq!(
+        dom.cssom_resolved_value(target, "--ink").as_deref(),
+        Some("color(srgb 0.5 0 0)")
+    );
+    assert_eq!(
+        dom.cssom_resolved_value(dom.get_by_id("precision").unwrap(), "--ink")
+            .as_deref(),
+        Some("color(srgb 0 0 0 / 0.001)")
     );
 }
 

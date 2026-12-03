@@ -27,6 +27,27 @@ pub(super) type ParseResult<T> = Result<T, cssparser::ParseError<()>>;
 const MAX_DEPTH: usize = 64;
 const MAX_COMPONENTS: usize = 4096;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CustomValue {
+    pub text: String,
+    /// The matched syntax component is `<color>` or a list of colors.
+    pub color: bool,
+}
+
+impl CustomValue {
+    fn tokens(text: String) -> Self {
+        Self { text, color: false }
+    }
+
+    pub(super) fn with_current_color(self, current: impl FnOnce() -> String) -> String {
+        if self.color && self.text.contains("currentcolor") {
+            values::use_current_color(&self.text, &current()).unwrap_or(self.text)
+        } else {
+            self.text
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Registration {
     pub syntax_text: String,
@@ -138,16 +159,30 @@ pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
     })
 }
 
-/// CSS Values 4 #font-relative-lengths. Resolve line-height units before
-/// layout parses the declaration, while it still has the originating element.
-pub(super) fn resolve_line_height_units(
+/// CSS Values 4 #font-relative-lengths. Resolve glyph-advance and line-height
+/// units with the same local or root font context in CSSOM and layout.
+/// The font-size parser also needs to resolve the other contextual units
+/// before applying its parent-size percentage basis.
+pub(super) fn resolve_contextual_font_units(
     dom: &dyn Host,
     id: NodeId,
     pseudo: Option<PseudoEl>,
     property: &str,
     value: &str,
 ) -> Option<String> {
-    if !may_have_line_height_units(value) {
+    let font_size = property == "font-size";
+    if !value.contains('\\')
+        && !value.as_bytes().windows(3).any(|candidate| {
+            candidate[0].is_ascii_digit()
+                && ([b"lh", b"ch", b"rl", b"rc"]
+                    .iter()
+                    .any(|prefix| candidate[1..].eq_ignore_ascii_case(*prefix))
+                    || font_size
+                        && [b"ca", b"ic", b"re", b"ri"]
+                            .iter()
+                            .any(|prefix| candidate[1..].eq_ignore_ascii_case(*prefix)))
+        })
+    {
         return None;
     }
     let ctx = Context {
@@ -158,15 +193,21 @@ pub(super) fn resolve_line_height_units(
         property: Some(property),
         independent: false,
     };
-    let mut lh = None;
-    let mut rlh = None;
+    let mut scales = [None; 9];
     rewrite_lengths(value, |unit| {
-        let basis = match unit {
-            "lh" => &mut lh,
-            "rlh" => &mut rlh,
+        let index = match unit {
+            "lh" => 0,
+            "rlh" => 1,
+            "ch" => 2,
+            "rch" => 3,
+            "rex" if font_size => 4,
+            "cap" if font_size => 5,
+            "rcap" if font_size => 6,
+            "ic" if font_size => 7,
+            "ric" if font_size => 8,
             _ => return None,
         };
-        *basis.get_or_insert_with(|| values::length_scale(unit, &ctx))
+        *scales[index].get_or_insert_with(|| values::length_scale(unit, &ctx))
     })
 }
 
@@ -383,7 +424,7 @@ impl Syntax {
         }
     }
 
-    pub fn compute(&self, text: &str, context: &Context<'_>) -> Option<String> {
+    pub fn compute(&self, text: &str, context: &Context<'_>) -> Option<CustomValue> {
         if !valid_tokens(text)
             || ident(text)
                 .as_deref()
@@ -396,7 +437,7 @@ impl Syntax {
                 if context.independent && has_substitution(text) {
                     return None;
                 }
-                Some(text.to_owned())
+                Some(CustomValue::tokens(text.to_owned()))
             }
             Self::Alternatives(components) => components.iter().find_map(|component| {
                 let mut parser = Parser::new(text);
@@ -414,11 +455,15 @@ impl Syntax {
                     }
                 }
                 parser.expect_exhausted().ok()?;
-                Some(parts.join(if component.multiplier == Some('#') {
+                let separator = if component.multiplier == Some('#') {
                     ", "
                 } else {
                     " "
-                }))
+                };
+                Some(CustomValue {
+                    text: parts.join(separator),
+                    color: component.kind == Kind::Color,
+                })
             }),
         }
     }
@@ -427,16 +472,23 @@ impl Syntax {
 /// What computing a registered property's value reads from its element:
 /// font, line and viewport metrics for relative lengths (CSS Values 4
 /// #relative-lengths) and query containers for container lengths (CSS
-/// Conditional 5 #container-lengths).
+/// Conditional 5 #container-lengths), and the used color scheme for
+/// system colors and light-dark() (CSS Color 4 and 5).
 pub(in crate::dom) trait Host {
     /// The arena's Document.
     fn document(&self) -> NodeId;
     fn style_scope_root_element(&self, id: NodeId) -> Option<NodeId>;
     fn font_px(&self, id: NodeId) -> f32;
+    fn pseudo_font_px(&self, id: NodeId, which: PseudoEl) -> f32;
     fn line_height_px(&self, id: NodeId, pseudo: Option<PseudoEl>) -> f32;
-    fn root_font_px(&self) -> f32;
+    fn metric_font_set(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+    ) -> Option<Arc<crate::text::FontSet>>;
     fn pseudo_layout_value(&self, id: NodeId, which: PseudoEl, name: &str) -> Option<String>;
     fn computed_value_resolved(&self, id: NodeId, name: &str) -> Option<String>;
+    fn color_scheme(&self, id: NodeId, pseudo: Option<PseudoEl>) -> color_scheme::ColorScheme;
     fn style_parent(&self, id: NodeId) -> Option<NodeId>;
     fn viewport_px(&self) -> (f32, f32);
     fn device_pixel_ratio(&self) -> f32;
@@ -454,17 +506,27 @@ impl<B: StyleBackend + ?Sized> Host for ComputeView<'_, B> {
     fn font_px(&self, id: NodeId) -> f32 {
         ComputeView::font_px(self, id)
     }
+    fn pseudo_font_px(&self, id: NodeId, which: PseudoEl) -> f32 {
+        ComputeView::pseudo_font_px(self, id, which)
+    }
     fn line_height_px(&self, id: NodeId, pseudo: Option<PseudoEl>) -> f32 {
         ComputeView::line_height_px(self, id, pseudo)
     }
-    fn root_font_px(&self) -> f32 {
-        ComputeView::root_font_px(self)
+    fn metric_font_set(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+    ) -> Option<Arc<crate::text::FontSet>> {
+        ComputeView::metric_font_set(self, id, pseudo)
     }
     fn pseudo_layout_value(&self, id: NodeId, which: PseudoEl, name: &str) -> Option<String> {
         ComputeView::pseudo_layout_value(self, id, which, name)
     }
     fn computed_value_resolved(&self, id: NodeId, name: &str) -> Option<String> {
         ComputeView::computed_value_resolved(self, id, name)
+    }
+    fn color_scheme(&self, id: NodeId, pseudo: Option<PseudoEl>) -> color_scheme::ColorScheme {
+        self.color_scheme_for(id, pseudo)
     }
     fn style_parent(&self, id: NodeId) -> Option<NodeId> {
         self.0.style_parent(id)
@@ -562,11 +624,10 @@ pub(super) fn valid_tokens(text: &str) -> bool {
     scan_value_tokens::<false>(&mut Parser::new(text), 0).is_ok()
 }
 
-/// CSS Variables #syntax and CSS Values 5 #component-function-commas. Check
-/// var() argument syntax when accepting an authored custom declaration. The
-/// first argument's resolved <custom-property-name> is checked only when
-/// substituted, and unused fallbacks do not contribute dependency edges.
-pub(super) fn valid_custom_property_substitutions(text: &str) -> bool {
+/// CSS Values 5 #component-function-commas and CSS Env 1 #env-function.
+/// Check the argument syntax before deferring the containing property's grammar
+/// to computed-value time. Unused fallbacks do not create dependency edges.
+pub(super) fn valid_substitutions(text: &str) -> bool {
     scan_value_tokens::<true>(&mut Parser::new(text), 0).is_ok()
 }
 
@@ -598,6 +659,15 @@ fn scan_component_contents<'i, const CHECK_VAR_ARGUMENTS: bool>(
         Token::Function(name) if CHECK_VAR_ARGUMENTS && name.eq_ignore_ascii_case("var") => {
             parser.parse_nested_block(|p| scan_var_arguments(p, depth))
         }
+        Token::Function(name) if CHECK_VAR_ARGUMENTS && name.eq_ignore_ascii_case("env") => parser
+            .parse_nested_block(|p| {
+                env_argument::<true>(p, depth)?;
+                if !p.is_exhausted() {
+                    p.expect_comma()?;
+                    scan_value_tokens::<true>(p, depth)?;
+                }
+                Ok(())
+            }),
         Token::Function(_)
         | Token::ParenthesisBlock
         | Token::CurlyBracketBlock
@@ -606,6 +676,22 @@ fn scan_component_contents<'i, const CHECK_VAR_ARGUMENTS: bool>(
         }
         _ => Ok(()),
     }
+}
+
+/// CSS Env 1 #env-function and CSS Values 5 #early-resolution. Separate the
+/// argument's component values before substituting any of its references.
+fn env_argument<'i, const CHECK_ARGUMENTS: bool>(
+    parser: &mut Parser<'i>,
+    depth: usize,
+) -> ParseResult<&'i str> {
+    parser.parse_until_before(Delimiter::Comma, |p| {
+        if p.is_exhausted() {
+            return Err(cssparser::ParseError::custom(()));
+        }
+        let start = p.position();
+        scan_value_tokens::<CHECK_ARGUMENTS>(p, depth)?;
+        Ok(p.slice_from(start))
+    })
 }
 
 fn scan_var_arguments<'i>(parser: &mut Parser<'i>, depth: usize) -> ParseResult<()> {

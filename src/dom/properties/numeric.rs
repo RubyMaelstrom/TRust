@@ -628,7 +628,7 @@ mod tests {
                   font-weight: calc(300 + 0 * 1em / 1px) }
              #c { z-index: calc(1 / min(0, -1 * 0)); order: calc(var(--n) * 2); --n: 3 }
              #d { z-index: 7; z-index: calc(1px) }
-             #e { font-weight: calc(300 + 0 * 1ch / 1px) }
+             #e { font-size:0; font-weight: calc(300 + 20 * sign(1ch - 1px)) }
              </style><div id=a></div><div id=b></div><div id=c></div><div id=d></div>
              <div id=e></div>",
         );
@@ -664,9 +664,9 @@ mod tests {
                 "340282346638528859811704183484516925440s",
             ),
             ("b", "font-weight", "300"),
-            // `ch` measures the font whose weight this computes: a unit
-            // cycle, which computes as inherited.
-            ("e", "font-weight", "400"),
+            // CSS Values 4 #font-relative-lengths: 'font-weight' affects
+            // font metrics, so ch uses the parent's nonzero font.
+            ("e", "font-weight", "320"),
             // 1 / 0⁻ is −∞ (#calc-ieee): min() orders 0⁻ below 0⁺.
             ("c", "z-index", "-2147483648"),
             ("c", "order", "6"),

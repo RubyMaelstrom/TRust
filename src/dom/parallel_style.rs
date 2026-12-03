@@ -109,7 +109,7 @@ struct Computed {
     units: Option<(u64, Units)>,
     generation: Option<BoxGeneration>,
     decoration: Option<(bool, bool)>,
-    custom: Option<FxHashMap<String, Option<String>>>,
+    custom: Option<CustomValues>,
     /// Transition endpoints for the next transition update; `Some(None)`:
     /// the element does not participate.
     transition: Option<Option<transitions::Endpoints>>,

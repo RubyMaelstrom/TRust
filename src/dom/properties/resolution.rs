@@ -24,7 +24,7 @@ struct Resolving {
     cyclic: FxHashMap<NodeId, FxHashSet<Key>>,
     steps: usize,
     stamp: (u64, u64),
-    memo: FxHashMap<Key, Option<String>>,
+    memo: FxHashMap<Key, Option<CustomValue>>,
 }
 
 impl Resolving {
@@ -233,12 +233,12 @@ impl State {
                     .chain(state.cyclic.values().flat_map(|keys| keys.iter()))
                     .map(|k| k.2.capacity())
                     .sum::<usize>();
-            bytes += state.memo.capacity() * std::mem::size_of::<(Key, Option<String>)>()
+            bytes += state.memo.capacity() * std::mem::size_of::<(Key, Option<CustomValue>)>()
                 + state
                     .memo
                     .iter()
                     .map(|(key, value)| {
-                        key.2.capacity() + value.as_ref().map_or(0, String::capacity)
+                        key.2.capacity() + value.as_ref().map_or(0, |value| value.text.capacity())
                     })
                     .sum::<usize>();
         }
@@ -447,7 +447,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         id: NodeId,
         pseudo: Option<PseudoEl>,
         registration: Option<&Registration>,
-    ) -> Option<String> {
+    ) -> Option<CustomValue> {
         let registration = registration?;
         registration.syntax.compute(
             registration.initial.as_deref()?,
@@ -479,9 +479,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let initial = || self.custom_initial_value(id, None, registration.as_deref());
         let inherited = || {
             self.style_parent(id)
-                .map_or_else(initial, |parent| self.custom_prop(parent, name))
+                .map_or_else(initial, |parent| self.custom_prop_value(parent, name))
         };
-        let current = self.custom_prop(id, name);
+        let current = self.custom_prop_value(id, name);
         let Some(expected) = expected else {
             return current != initial();
         };
@@ -509,7 +509,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                         independent: false,
                     },
                 ),
-                None => Some(value),
+                None => Some(CustomValue::tokens(value)),
             },
         };
         current == computed
@@ -545,11 +545,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     VarResult::Resolved(value) => Some(value),
                     _ => None,
                 },
-                None => self.custom_prop(id, name),
+                None => self.custom_prop_value(id, name),
             },
             None => self
                 .style_parent(id)
-                .map_or_else(initial, |parent| self.custom_prop(parent, name)),
+                .map_or_else(initial, |parent| self.custom_prop_value(parent, name)),
         };
         let defaulted = || if inherits { inherited() } else { initial() };
         // CSS Properties and Values #calculation-of-computed-values: a
@@ -611,7 +611,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                                 )
                                 .or_else(defaulted)
                         } else {
-                            Some(value)
+                            Some(CustomValue::tokens(value))
                         }
                     });
                     if guard.cyclic() {
@@ -666,6 +666,17 @@ pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
     text: &str,
 ) -> Option<String> {
     use cssparser::TokenSerializationType;
+    fn fallback<'i>(parser: &mut Parser<'i>, depth: usize) -> ParseResult<Option<&'i str>> {
+        if parser.is_exhausted() {
+            return Ok(None);
+        }
+        parser.expect_comma()?;
+        let start = parser.position();
+        // Check the tokens without resolving any references in the fallback.
+        scan_value_tokens::<false>(parser, depth)?;
+        Ok(Some(parser.slice_from(start).trim()))
+    }
+
     fn scan<'i, B: StyleBackend + ?Sized>(
         p: &mut Parser<'i>,
         dom: &ComputeView<'_, B>,
@@ -695,18 +706,9 @@ pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
                     if !name.starts_with("--") || name == "--" {
                         return Err(cssparser::ParseError::custom(()));
                     }
-                    let fallback = if p.is_exhausted() {
-                        None
-                    } else {
-                        p.expect_comma()?;
-                        let start = p.position();
-                        // Check the tokens without evaluating references in
-                        // the fallback. Keep the normal component-depth limit.
-                        scan_value_tokens::<false>(p, depth + 1)?;
-                        Some(p.slice_from(start).trim())
-                    };
+                    let fallback = fallback(p, depth + 1)?;
                     match dom.registered_custom_value(id, pseudo, &name) {
-                        VarResult::Resolved(v) => Ok(v),
+                        VarResult::Resolved(v) => Ok(v.text),
                         VarResult::Undefined => {
                             let fallback =
                                 fallback.ok_or_else(|| cssparser::ParseError::custom(()))?;
@@ -715,6 +717,22 @@ pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
                         }
                         VarResult::Cycle => Err(cssparser::ParseError::custom(())),
                     }
+                })?
+            } else if let Token::Function(name) = &token
+                && name.eq_ignore_ascii_case("env")
+            {
+                p.parse_nested_block(|p| {
+                    let first = env_argument::<false>(p, depth + 1)?;
+                    let fallback = fallback(p, depth + 1)?;
+                    let reference = scan(&mut Parser::new(first), dom, id, pseudo, depth + 1)?;
+                    if let Some(value) = environment_value(&mut Parser::new(&reference))
+                        .map_err(|_| cssparser::ParseError::custom(()))?
+                    {
+                        return Ok(value.to_owned());
+                    }
+                    let fallback = fallback.ok_or_else(|| cssparser::ParseError::custom(()))?;
+                    scan(&mut Parser::new(fallback), dom, id, pseudo, depth + 1)
+                        .map_err(|_| cssparser::ParseError::custom(()))
                 })?
             } else if matches!(
                 token,
@@ -756,9 +774,214 @@ pub(in crate::dom) fn substitute<B: StyleBackend + ?Sized>(
     scan(&mut Parser::new(text), dom, id, pseudo, 0).ok()
 }
 
+fn environment_value<'i>(parser: &mut Parser<'i>) -> ParseResult<Option<&'static str>> {
+    let name = parser.expect_ident_cloned()?;
+    if !custom_ident(&name) {
+        return Err(cssparser::ParseError::custom(()));
+    }
+    let indexed = !parser.is_exhausted();
+    while !parser.is_exhausted() {
+        if parser.expect_integer()? < 0 {
+            return Err(cssparser::ParseError::custom(()));
+        }
+    }
+    // The variables available on a rectangular viewport have no indices.
+    // Unknown names, missing segments and mismatched indices use the same
+    // fallback behavior.
+    if indexed {
+        return Ok(None);
+    }
+    // CSS Env 1 #safe-area-insets and #safe-area-max-insets. The browser's
+    // rectangular viewports have no unavailable screen area.
+    Ok(match name.as_ref() {
+        "safe-area-inset-top"
+        | "safe-area-inset-right"
+        | "safe-area-inset-bottom"
+        | "safe-area-inset-left"
+        | "safe-area-max-inset-top"
+        | "safe-area-max-inset-right"
+        | "safe-area-max-inset-bottom"
+        | "safe-area-max-inset-left" => Some("0px"),
+        // Default scale in the absence of a text zoom preference.
+        "preferred-text-scale" => Some("1"),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_size_variables_use_the_referencing_elements_parent_font_metrics() {
+        // CSS Properties and Values API #dependency-cycles applies to typed
+        // values that have to compute a length. Universal and unregistered
+        // properties carry the font-relative dimension through substitution.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            @property --universal { syntax:"*"; inherits:false }
+            @property --typed { syntax:"<length>"; inherits:false; initial-value:2px }
+            #parent { font:20px serif; margin-bottom:10ch; --inherited:10ch }
+            #child { font-family:monospace; --universal:10ch; --typed:10ch }
+            #child::before { content:"X"; font-size:var(--inherited) }
+            </style><main id=parent><div id=child></div></main>"#,
+        );
+        let parent = dom.get_by_id("parent").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let expected = dom.cssom_resolved_value(parent, "margin-bottom").unwrap();
+        for property in ["--inherited", "--universal"] {
+            dom.set_attr(child, "style", &format!("font-size:var({property})"));
+            assert_eq!(
+                dom.cssom_resolved_value(child, "font-size").unwrap(),
+                expected,
+                "{property}"
+            );
+            assert_eq!(dom.custom_prop(child, property).as_deref(), Some("10ch"));
+        }
+        dom.set_attr(child, "style", "font-size:var(--typed,40px)");
+        assert_eq!(dom.font_px(child), 20.);
+        assert_eq!(dom.custom_prop(child, "--typed").as_deref(), Some("2px"));
+        dom.set_attr(child, "style", "font-size:20px; margin-bottom:10ch");
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(child, PseudoEl::Before, "font-size"),
+            dom.cssom_resolved_value(child, "margin-bottom")
+        );
+    }
+
+    #[test]
+    fn font_size_variables_follow_the_same_font_face_as_used_lengths() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>
+            @font-face { font-family:Probe; src:url(face.ttf) }
+            #parent { font:20px Probe,serif; margin-bottom:10ch; width:10ch; --size:10ch }
+            #child { font-size:var(--size) }
+            </style><main id=parent><span id=child>Font metrics</span></main>",
+        );
+        let base = url::Url::parse("https://example.test/").unwrap();
+        dom.set_doc_url(Some(base.clone()));
+        let parent = dom.get_by_id("parent").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let fallback = dom.font_px(child);
+        dom.install_downloaded_font(
+            "https://example.test/face.ttf",
+            Some(include_bytes!("../../../assets/fonts/dejavu/DejaVuSansMono.ttf").to_vec()),
+        );
+        let measured = dom.font_px(child);
+        assert_ne!(measured, fallback);
+        assert_eq!(
+            dom.cssom_resolved_value(child, "font-size"),
+            dom.cssom_resolved_value(parent, "margin-bottom")
+        );
+        let layout = crate::layout2::lay_out_graphical(
+            &dom,
+            &base,
+            crate::layout2::Viewport::new(800., 600.),
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
+        assert!((layout.boxes[&parent].width - f64::from(measured)).abs() < 0.001);
+    }
+
+    #[test]
+    fn environment_substitution_preserves_relative_units_and_uses_lazy_fallbacks() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            #parent { font-size:20px; --size:calc(2em + env(test, var(--offset)));
+                      --offset:3px; --cycle:env(safe-area-inset-top, var(--cycle)) }
+            #target { font-size:var(--size); --offset:4px; --side:safe-area-inset-left;
+                      padding:env(test, 1px 2px);
+                      width:calc(32px + Env(SAFE-AREA-INSET-LEFT, 4px));
+                      height:calc(18px + e\6e v(var(--side), 8px));
+                      margin-top:env(viewport-segment-width 0 0, var(--offset));
+                      margin-bottom:env(safe-area-inset-left 0, env(test, 9px));
+                      border-width:7px; border-width:env(, 5px); border-style:solid }
+            #absent { font-size:28px; font-size:env(test) }
+            #bad-name { font-size:28px; font-size:env(3, 8px) }
+            #bad-index { font-size:28px; font-size:env(safe-area-inset-top -1, 8px) }
+            </style><main id=parent><div id=target></div><div id=absent></div>
+            <div id=bad-name></div><div id=bad-index></div></main>"#,
+        );
+        let target = dom.get_by_id("target").unwrap();
+        assert_eq!(
+            dom.custom_prop(target, "--size").as_deref(),
+            Some("calc(2em + 3px)")
+        );
+        assert_eq!(dom.custom_prop(target, "--cycle").as_deref(), Some("0px"));
+        for (property, expected) in [
+            ("font-size", "43px"),
+            ("padding-top", "1px"),
+            ("padding-right", "2px"),
+            ("width", "36px"),
+            ("height", "18px"),
+            ("margin-top", "4px"),
+            ("margin-bottom", "9px"),
+            ("border-left-width", "7px"),
+        ] {
+            assert_eq!(
+                dom.cssom_resolved_value(target, property).as_deref(),
+                Some(expected),
+                "{property}"
+            );
+        }
+        for id in ["absent", "bad-name", "bad-index"] {
+            assert_eq!(dom.font_px(dom.get_by_id(id).unwrap()), 20., "{id}");
+        }
+        assert!(cssom::supports("font-size", "calc(2em + env(test, 3px))"));
+        assert!(!cssom::supports("font-size", "env(, 3px)"));
+    }
+
+    #[test]
+    fn invalid_substituted_declarations_default_after_the_cascade() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            main { color:blue; line-height:24px }
+            main::selection { color:green; background-color:blue }
+            #target { display:grid; display:env(test, nonsense);
+                      color:red; color:env(test, silly);
+                      padding:7px; padding:env(test, 3px auto);
+                      line-height:18px; line-height:env(test, invalid);
+                      background-color:lime; --color:env(test, 8px);
+                      background-color:var(--color) }
+            #target::before { content:"Before"; color:red; color:env(test, 8px) }
+            #target::selection { color:env(test, 8px); background:env(test, invalid) }
+            #other { display:env(test, inline flex) }
+            </style><main><div id=target></div><div id=other></div></main>"#,
+        );
+        let id = dom.get_by_id("target").unwrap();
+        for (property, expected) in [
+            ("display", "inline"),
+            ("color", "rgb(0, 0, 255)"),
+            ("line-height", "24px"),
+            ("padding-right", "0px"),
+            ("background-color", "rgba(0, 0, 0, 0)"),
+        ] {
+            assert_eq!(
+                dom.cssom_resolved_value(id, property).as_deref(),
+                Some(expected),
+                "{property}"
+            );
+        }
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(id, PseudoEl::Before, "color")
+                .as_deref(),
+            Some("rgb(0, 0, 255)")
+        );
+        // CSS Pseudo 4 #highlight-cascade: both properties inherit through
+        // the parent highlight when their winning declarations are unset.
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(id, PseudoEl::Selection, "color")
+                .as_deref(),
+            Some("rgb(0, 128, 0)")
+        );
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(id, PseudoEl::Selection, "background-color")
+                .as_deref(),
+            Some("rgb(0, 0, 255)")
+        );
+        let other = dom.get_by_id("other").unwrap();
+        assert_eq!(dom.computed_display(other).as_deref(), Some("inline-flex"));
+    }
 
     #[test]
     fn layer_rollback_preparation_keeps_custom_property_reads_order_independent() {

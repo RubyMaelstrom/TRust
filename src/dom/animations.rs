@@ -1190,22 +1190,18 @@ impl Dom {
             None => self.resolve_pending_shorthand(id, property, raw),
             Some(which) => self.resolve_pseudo_pending_shorthand(id, which, property, raw),
         };
-        // CSS Variables 1 #invalid-at-computed-value-time: an invalid
-        // substitution computes as `unset`.
-        let value = raw
-            .and_then(|raw| {
-                if !needs_var_substitution(&raw) {
-                    Some(raw)
-                } else if pseudo.is_none() {
-                    self.substitute_vars(id, &raw, &mut Vec::new())
-                } else {
-                    ComputeView(self).substitute_vars_for(id, pseudo, &raw, &mut Vec::new())
-                }
-            })
-            .unwrap_or_else(|| "unset".into());
-        let value =
-            properties::resolve_line_height_units(&ComputeView(self), id, pseudo, property, &value)
-                .unwrap_or(value);
+        let value = raw.map_or_else(
+            || "unset".into(),
+            |raw| ComputeView(self).resolve_property_functions(id, pseudo, property, raw),
+        );
+        let value = properties::resolve_contextual_font_units(
+            &ComputeView(self),
+            id,
+            pseudo,
+            property,
+            &value,
+        )
+        .unwrap_or(value);
         let inherited = prop_index(property).is_some_and(|index| PROPS[index].inherited);
         // A tree-abiding pseudo-element inherits from its originating
         // element (CSS Pseudo 4 #treelike).
@@ -2357,7 +2353,7 @@ impl Dom {
                     Some(WideKeyword::Initial) => false,
                     None => {
                         (name == "color" && value.trim().eq_ignore_ascii_case("currentcolor"))
-                            || needs_var_substitution(&value)
+                            || needs_substitution(&value)
                     }
                 },
             };

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 
 use rustc_hash::FxHashMap;
 
-use super::{ComputeView, NodeId, StyleBackend};
+use super::{ComputeView, NodeId, PseudoEl, StyleBackend};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ColorScheme {
@@ -111,6 +111,10 @@ impl PageSupport {
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// The element color scheme of `id`.
     pub(crate) fn color_scheme(&self, id: NodeId) -> ColorScheme {
+        self.color_scheme_for(id, None)
+    }
+
+    pub(super) fn color_scheme_for(&self, id: NodeId, pseudo: Option<PseudoEl>) -> ColorScheme {
         let nodes = self.style_view().nodes;
         let document = nodes.owner_document_of(id).unwrap_or(self.document());
         // An embedded document's preference is its embedding element's scheme.
@@ -120,11 +124,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             }
             _ => PREFERRED,
         };
-        let own = self
-            .computed_value_resolved(id, "color-scheme")
-            .as_deref()
-            .and_then(parse_support)
-            .flatten();
+        let own = match pseudo {
+            Some(which) => self.pseudo_layout_value(id, which, "color-scheme"),
+            None => self.computed_value_resolved(id, "color-scheme"),
+        };
+        let own = own.as_deref().and_then(parse_support).flatten();
         match own {
             Some(support) => used(Some(&support), preference),
             None => used(self.page_color_schemes(document).as_ref(), preference),
@@ -302,18 +306,19 @@ const SYSTEM_COLORS: &[&str] = &[
     "windowtext",
 ];
 
+pub(super) fn is_system_color(value: &str) -> bool {
+    SYSTEM_COLORS
+        .iter()
+        .any(|name| value.eq_ignore_ascii_case(name))
+}
+
 /// Replace the system colors and `light-dark()` functions in `value` with
 /// their computed colors for `scheme`; `None` when there are none.
 pub(crate) fn resolve(value: &str, scheme: ColorScheme) -> Option<String> {
     // Most values hold neither; find out without allocating.
     let mentions = value
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .any(|word| {
-            word.eq_ignore_ascii_case("light-dark")
-                || SYSTEM_COLORS
-                    .iter()
-                    .any(|name| word.eq_ignore_ascii_case(name))
-        });
+        .any(|word| word.eq_ignore_ascii_case("light-dark") || is_system_color(word));
     if !mentions {
         return None;
     }

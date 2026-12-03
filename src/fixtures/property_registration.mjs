@@ -34,6 +34,15 @@
     check(CSS.supports('--Size','red') && CSS.supports('(--Size:red)'), 'supports independent of registration');
     CSS.registerProperty({name:'--Size',syntax:'<number>',inherits:false,initialValue:'7'});
     check(value('--Size') === '7' && live.getPropertyValue('--Size') === '7', 'JS override and live invalidation');
+    CSS.registerProperty(Object.create({name:'--defaults',syntax:'<length>'}));
+    p.style.setProperty('--defaults','13px');
+    check(value('--defaults') === '13px', 'omitted inherits defaults to true');
+    CSS.registerProperty({name:'--no-initial',syntax:'<length>',inherits:false});
+    p.style.setProperty('--no-initial','9px');
+    c.style.setProperty('margin-top','var(--no-initial, 19px)');
+    check(value('--no-initial') === '' && getComputedStyle(c).marginTop === '19px',
+        'omitted initial value with typed syntax triggers var fallback');
+    c.style.removeProperty('margin-top');
     throws(() => CSS.registerProperty({name:'--Size',syntax:'bad'}),'InvalidModificationError');
     throws(() => CSS.registerProperty({name:'color'}),'SyntaxError');
     throws(() => CSS.registerProperty({name:'--bad',syntax:'<length>',initialValue:'1em'}),'SyntaxError');
@@ -44,6 +53,22 @@
     throws(() => CSS.registerProperty(null),'TypeError');
     throws(() => CSS.registerProperty(7),'TypeError');
     throws(() => CSS.registerProperty({name:Symbol('x')}),'TypeError');
+    Object.defineProperty(Object.prototype, 'name', {
+        configurable: true,
+        get() { throw new RangeError('read the prototype'); }
+    });
+    try {
+        throws(() => CSS.registerProperty(),'TypeError');
+        throws(() => CSS.registerProperty(null),'TypeError');
+        throws(() => CSS.registerProperty({}),'RangeError');
+    } finally {
+        delete Object.prototype.name;
+    }
+    const all = document.all;
+    Object.defineProperty(all,'name',{value:'--legacy-dictionary',configurable:true});
+    CSS.registerProperty(all);
+    delete all.name;
+    throws(() => CSS.registerProperty({name:'--legacy-dictionary'}),'InvalidModificationError');
     const order = [];
     CSS.registerProperty({
         get syntax(){order.push('syntax');return '<number>';},

@@ -6,12 +6,11 @@
 //! keywords are numbers there (missing analogous components carry forward as
 //! `none`, and are zero inside math). `rgb()`/`hsl()`/`hwb()` compute to
 //! `color(srgb …)`, the others to their own function. An omitted alpha is the
-//! origin's alpha; alpha is clamped. A `currentcolor` origin is not resolved
-//! (its computed value would have to stay relative), so it is rejected.
+//! origin's alpha; alpha is clamped.
 //!
 //! `color-mix()` (CSS Color 5 #color-mix) likewise computes to its mixed
-//! absolute color (#serial-color-mix); a `currentcolor` argument is rejected
-//! for the same reason.
+//! absolute color (#serial-color-mix). The contextual entry point can preserve
+//! either function when a computed origin still contains `currentcolor`.
 
 use color::{ColorSpaceTag as Space, DynamicColor, Flags, HueDirection, Missing};
 use cssparser::{ParseError, Parser, Token};
@@ -120,7 +119,22 @@ pub(crate) fn resolve(text: &str) -> Option<Option<String>> {
     if !contains(b"from") && !contains(b"color-mix") {
         return None;
     }
-    resolve_at(text, 0)
+    resolve_at(text, 0, &absolute_origin)
+}
+
+/// Compute a relative color or mix with its color arguments computed by
+/// the caller. CSS Color 5 #resolving-mix and #resolving-rcs retain a function
+/// when any computed argument still depends on the element's used color.
+pub(crate) fn resolve_with_colors(
+    text: &str,
+    depth: usize,
+    compute_color: &dyn Fn(&str, usize) -> Option<String>,
+) -> Option<Option<String>> {
+    resolve_at(text, depth, &|text, depth| {
+        let text = compute_color(text, depth + 1)?;
+        let color = parse_absolute(&text);
+        Some(Origin { text, color })
+    })
 }
 
 /// A `<color>` as an absolute color, resolving relative colors and
@@ -159,14 +173,22 @@ pub(crate) fn math_value(text: &str) -> Option<MathValue> {
     })
 }
 
-fn resolve_at(text: &str, depth: usize) -> Option<Option<String>> {
+/// A computed origin. `color` is absent when `currentcolor` stays symbolic.
+struct Origin {
+    text: String,
+    color: Option<DynamicColor>,
+}
+
+type ParseOrigin<'a> = dyn Fn(&str, usize) -> Option<Origin> + 'a;
+
+fn resolve_at(text: &str, depth: usize, origin: &ParseOrigin<'_>) -> Option<Option<String>> {
     let mut p = Parser::new(text.trim());
     let name = p.expect_function().ok()?.to_ascii_lowercase();
     if name == "color-mix" {
         if depth > MAX_DEPTH {
             return Some(None);
         }
-        let mixed = p.parse_nested_block(|p| mix_body(p, depth)).ok();
+        let mixed = p.parse_nested_block(|p| mix_body(p, depth, origin)).ok();
         return Some(mixed.filter(|_| p.is_exhausted()));
     }
     if name != "color" && function_form(&name).is_none() {
@@ -191,16 +213,21 @@ fn resolve_at(text: &str, depth: usize) -> Option<Option<String>> {
         return Some(None);
     }
     let resolved = p
-        .parse_nested_block(|p| relative_body(p, &name, depth))
+        .parse_nested_block(|p| relative_body(p, &name, depth, origin))
         .ok();
     Some(resolved.filter(|_| p.is_exhausted()))
 }
 
-fn relative_body<'i>(p: &mut Parser<'i>, name: &str, depth: usize) -> Res<String> {
+fn relative_body<'i>(
+    p: &mut Parser<'i>,
+    name: &str,
+    depth: usize,
+    parse_origin: &ParseOrigin<'_>,
+) -> Res<String> {
     p.expect_ident_matching("from")?;
     let origin_text = component_text(p)?;
     let origin =
-        origin_color(&origin_text, depth).ok_or_else(|| cssparser::ParseError::custom(()))?;
+        parse_origin(&origin_text, depth).ok_or_else(|| cssparser::ParseError::custom(()))?;
     let (form, space_name) = if name == "color" {
         let space = p.expect_ident_cloned()?.to_ascii_lowercase();
         let form = color_function_form(&space).ok_or_else(|| cssparser::ParseError::custom(()))?;
@@ -219,7 +246,14 @@ fn relative_body<'i>(p: &mut Parser<'i>, name: &str, depth: usize) -> Res<String
     };
 
     // Component keywords: the origin in the processing space.
-    let converted = origin.convert(form.space);
+    let converted = origin.color.map_or(
+        DynamicColor {
+            cs: form.space,
+            flags: Flags::default(),
+            components: [0., 0., 0., 1.],
+        },
+        |color| color.convert(form.space),
+    );
     let missing = converted.flags.missing();
     let mut keywords: Vec<(&str, Option<f64>)> = Vec::with_capacity(4);
     for (index, keyword) in form.keywords.iter().enumerate() {
@@ -236,6 +270,7 @@ fn relative_body<'i>(p: &mut Parser<'i>, name: &str, depth: usize) -> Res<String
     let origin_alpha = (!missing.contains(3)).then(|| f64::from(converted.components[3]));
     keywords.push(("alpha", origin_alpha));
 
+    let channels_start = p.position();
     let mut components = [0f32; 4];
     let mut result_missing = Missing::EMPTY;
     for (index, component) in components.iter_mut().enumerate().take(3) {
@@ -257,7 +292,25 @@ fn relative_body<'i>(p: &mut Parser<'i>, name: &str, depth: usize) -> Res<String
         Some(alpha) => components[3] = alpha.clamp(0., 1.) as f32,
         None => result_missing.insert(3),
     }
-    if !p.is_exhausted() || !components.iter().all(|value| value.is_finite()) {
+    if !p.is_exhausted() {
+        return Err(cssparser::ParseError::custom(()));
+    }
+    if origin.color.is_none() {
+        // The channels were type-checked with placeholder numbers. Retain
+        // their expressions to evaluate with the used origin's channels.
+        let channels = p.slice_from(channels_start).trim();
+        let name = match name {
+            "rgba" => "rgb",
+            "hsla" => "hsl",
+            name => name,
+        };
+        return Ok(if let Some(space) = space_name {
+            format!("{name}(from {} {space} {channels})", origin.text)
+        } else {
+            format!("{name}(from {} {channels})", origin.text)
+        });
+    }
+    if !components.iter().all(|value| value.is_finite()) {
         return Err(cssparser::ParseError::custom(()));
     }
     // The result is then clamped like a parsed absolute color (CSS Color 4
@@ -295,7 +348,7 @@ fn relative_body<'i>(p: &mut Parser<'i>, name: &str, depth: usize) -> Res<String
 /// `color-mix( <color-interpolation-method>? , [ <color> && <percentage [0,100]>? ]# )`,
 /// mixed as #color-mix-result calculates it and serialized in the form
 /// #serial-color-mix gives for the mixing color space.
-fn mix_body<'i>(p: &mut Parser<'i>, depth: usize) -> Res<String> {
+fn mix_body<'i>(p: &mut Parser<'i>, depth: usize, origin: &ParseOrigin<'_>) -> Res<String> {
     // #color-mix-space: Oklab unless a method is given; polar hues default
     // to the `shorter` interpolation method.
     let (space, hue) = p
@@ -308,7 +361,7 @@ fn mix_body<'i>(p: &mut Parser<'i>, depth: usize) -> Res<String> {
     let items = p.parse_comma_separated(|p| {
         let mut percentage = p.try_parse(|p| mix_percentage(p, depth)).ok();
         let text = component_text(p)?;
-        let color = origin_color(&text, depth).ok_or_else(|| cssparser::ParseError::custom(()))?;
+        let color = origin(&text, depth).ok_or_else(|| cssparser::ParseError::custom(()))?;
         if percentage.is_none() {
             percentage = p.try_parse(|p| mix_percentage(p, depth)).ok();
         }
@@ -328,6 +381,9 @@ fn mix_body<'i>(p: &mut Parser<'i>, depth: usize) -> Res<String> {
         .iter()
         .map(|(_, percentage)| percentage.unwrap_or((100. - specified) / omitted as f64))
         .collect();
+    if items.iter().any(|(origin, _)| origin.color.is_none()) {
+        return Ok(deferred_mix(space, hue, items, percentages));
+    }
     let total: f64 = percentages.iter().sum();
     if total > 0. {
         for percentage in &mut percentages {
@@ -337,7 +393,7 @@ fn mix_body<'i>(p: &mut Parser<'i>, depth: usize) -> Res<String> {
     let leftover = (100. - total).max(0.);
     // #color-mix-result: mix each item into the result of the ones before it,
     // by its share of their combined percentage (half when that is zero).
-    let mut mixed = items[0].0.convert(space);
+    let mut mixed = items[0].0.color.unwrap().convert(space);
     let mut weight = percentages[0];
     for ((color, _), &percentage) in items.iter().zip(&percentages).skip(1) {
         let combined = weight + percentage;
@@ -346,7 +402,9 @@ fn mix_body<'i>(p: &mut Parser<'i>, depth: usize) -> Res<String> {
         } else {
             0.5
         };
-        mixed = mixed.interpolate(*color, space, hue).eval(progress as f32);
+        mixed = mixed
+            .interpolate(color.color.unwrap(), space, hue)
+            .eval(progress as f32);
         weight = combined;
     }
     mixed.components[3] *= (1. - leftover / 100.) as f32;
@@ -366,6 +424,43 @@ fn mix_body<'i>(p: &mut Parser<'i>, depth: usize) -> Res<String> {
         Space::Oklch => serialize("oklch(", mixed),
         _ => serialize(&format!("color({}", space_name(space)), mixed),
     })
+}
+
+/// CSS Color 5 #serial-color-mix: a deferred result retains its computed
+/// arguments and effective percentages, including any unfilled opacity.
+fn deferred_mix(
+    space: Space,
+    hue: HueDirection,
+    items: Vec<(Origin, Option<f64>)>,
+    percentages: Vec<f64>,
+) -> String {
+    let mut result = String::from("color-mix(");
+    if space != Space::Oklab {
+        result.push_str("in ");
+        result.push_str(space_name(space));
+        result.push_str(match hue {
+            HueDirection::Longer => " longer hue",
+            HueDirection::Increasing => " increasing hue",
+            HueDirection::Decreasing => " decreasing hue",
+            _ => "",
+        });
+        result.push_str(", ");
+    }
+    let equal = percentages[0] >= 100. / items.len() as f64
+        && percentages.iter().all(|weight| *weight == percentages[0]);
+    for (index, ((origin, _), percentage)) in items.into_iter().zip(percentages).enumerate() {
+        if index > 0 {
+            result.push_str(", ");
+        }
+        result.push_str(&origin.text);
+        if !equal {
+            result.push(' ');
+            result.push_str(&(percentage as f32).to_string());
+            result.push('%');
+        }
+    }
+    result.push(')');
+    result
 }
 
 /// CSS Color 4 #color-interpolation-method:
@@ -476,24 +571,29 @@ fn serialize(prefix: &str, color: DynamicColor) -> String {
     )
 }
 
-/// The origin `<color>`: an absolute color, or a nested relative color.
-fn origin_color(text: &str, depth: usize) -> Option<DynamicColor> {
+/// A context-free origin must reduce to an absolute color.
+fn absolute_origin(text: &str, depth: usize) -> Option<Origin> {
     let text = text.trim();
-    if text.eq_ignore_ascii_case("currentcolor") {
-        return None;
-    }
-    let absolute = match resolve_at(text, depth + 1) {
+    let text = match resolve_at(text, depth + 1, &absolute_origin) {
         Some(resolved) => resolved?,
         None => text.to_string(),
     };
-    if absolute.eq_ignore_ascii_case("transparent") {
+    let color = parse_absolute(&text)?;
+    Some(Origin {
+        text,
+        color: Some(color),
+    })
+}
+
+fn parse_absolute(text: &str) -> Option<DynamicColor> {
+    if text.eq_ignore_ascii_case("transparent") {
         return Some(DynamicColor {
             cs: Space::Srgb,
             flags: Flags::default(),
             components: [0.; 4],
         });
     }
-    color::parse_color(&absolute).ok()
+    color::parse_color(text).ok()
 }
 
 /// The source text of the next component value (a token or whole function).

@@ -887,15 +887,6 @@ impl Dom {
         ComputeView(self).resolve_pseudo_pending_shorthand(id, which, name, value)
     }
     #[inline]
-    pub(super) fn substitute_vars(
-        &self,
-        id: NodeId,
-        value: &str,
-        active: &mut Vec<String>,
-    ) -> Option<String> {
-        ComputeView(self).substitute_vars(id, value, active)
-    }
-    #[inline]
     pub(super) fn resolve_pseudo_vars(&self, id: NodeId, which: PseudoEl, value: &str) -> String {
         ComputeView(self).resolve_pseudo_vars(id, which, value)
     }

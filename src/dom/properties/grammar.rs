@@ -279,25 +279,9 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
         "background-size" => crate::dom::split_top_level_commas(value)
             .into_iter()
             .all(|layer| crate::dom::valid_bg_size(layer.trim())),
-        "background-origin" => all(value, |p| {
-            comma_list(p, |p| {
-                keyword(p, &["border-box", "padding-box", "content-box"])
-            })
-        }),
-        "background-clip" => all(value, |p| {
-            comma_list(p, |p| {
-                keyword(
-                    p,
-                    &[
-                        "border-box",
-                        "padding-box",
-                        "content-box",
-                        "border-area",
-                        "text",
-                    ],
-                )
-            })
-        }),
+        "background-origin" | "background-clip" => {
+            crate::dom::background_box_list(property, value).is_some()
+        }
         "background-attachment" => all(value, |p| {
             comma_list(p, |p| keyword(p, &["scroll", "fixed", "local"]))
         }),
