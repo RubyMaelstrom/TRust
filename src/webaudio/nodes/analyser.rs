@@ -156,9 +156,9 @@ mod tests {
         let shared = shared();
         {
             let mut state = shared.lock().unwrap();
-            for index in 0..MAX_FFT {
+            for (index, sample) in state.samples.iter_mut().enumerate() {
                 // Bin 64 of a 2048-point FFT.
-                state.samples[index] = (2.0 * PI * 64.0 * index as f64 / 2048.0).sin() as f32;
+                *sample = (2.0 * PI * 64.0 * index as f64 / 2048.0).sin() as f32;
             }
             state.quanta = 1;
         }

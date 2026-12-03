@@ -902,7 +902,7 @@ pub struct BrowserController {
     page_editable_state: Option<crate::js::EditableState>,
     pending_form_values: std::collections::HashMap<usize, usize>,
     /// Preserve native input FIFO while the actor's bounded channel is full.
-    pending_user_input: VecDeque<(crate::js::PageCmd, bool)>,
+    pending_user_input: VecDeque<crate::js::PageCmd>,
     user_input_retry: Option<JoinHandle<()>>,
     wheel_defaults_in_flight: usize,
     /// Preserve ordering on the actor's bounded command lane, including
@@ -2385,7 +2385,7 @@ impl BrowserController {
             UserAction::PointerMotion { dx, dy } => {
                 // Preserve displacement under load while keeping the native
                 // backlog bounded. Buttons/keys remain FIFO barriers.
-                if let Some((crate::js::PageCmd::PointerMotion { dx: x, dy: y }, _)) =
+                if let Some(crate::js::PageCmd::PointerMotion { dx: x, dy: y }) =
                     self.pending_user_input.back_mut()
                 {
                     *x += dx;
@@ -2785,9 +2785,7 @@ impl BrowserController {
                     if generation == self.document_generation && epoch == self.live_page_epoch {
                         self.user_input_retry = None;
                         if let (Some(page), Some(permit)) = (&self.live_page, permit) {
-                            if let Some((command, _navigation)) =
-                                self.pending_user_input.pop_front()
-                            {
+                            if let Some(command) = self.pending_user_input.pop_front() {
                                 page.send_reserved_user(permit, command);
                             }
                             self.flush_user_input();
@@ -4321,25 +4319,22 @@ impl BrowserController {
         }
     }
 
-    fn send_user(&mut self, command: crate::js::PageCmd) -> bool {
-        self.queue_user_input(command, false)
-    }
-
     fn send_navigation_click(&mut self, node: usize) -> bool {
-        self.queue_user_input(crate::js::PageCmd::Click(node), true)
+        self.send_user(crate::js::PageCmd::Click(node))
     }
 
-    fn queue_user_input(&mut self, command: crate::js::PageCmd, navigation: bool) -> bool {
+    fn send_user(&mut self, command: crate::js::PageCmd) -> bool {
         if self.live_page.is_none() {
             return false;
         }
+        debug_assert!(command.is_user_interaction());
         // CSSOM View scroll notifications coalesce per box. A full actor
         // channel must retain the latest position, not a history of touchpad
         // samples. Keys, buttons and different scroll boxes are FIFO barriers.
         // Pointer Events #coalesced-events requires every merged touch sample
         // in getCoalescedEvents(). Keep native touch samples as separate FIFO
         // entries; each dispatched move then carries its one observed sample.
-        if let Some((previous, _)) = self.pending_user_input.back_mut() {
+        if let Some(previous) = self.pending_user_input.back_mut() {
             use crate::js::PageCmd;
             let same_scroll = match (&*previous, &command) {
                 (PageCmd::Scroll { .. }, PageCmd::Scroll { .. }) => true,
@@ -4362,7 +4357,7 @@ impl BrowserController {
             self.status = String::from("Stopped — page input backlog exceeded its limit.");
             return false;
         }
-        self.pending_user_input.push_back((command, navigation));
+        self.pending_user_input.push_back(command);
         self.flush_user_input()
     }
 
@@ -4371,27 +4366,27 @@ impl BrowserController {
         if self.user_input_retry.is_some() {
             return true;
         }
-        while let Some((command, navigation)) = self.pending_user_input.pop_front() {
+        // Keep each command in the FIFO until the actor has capacity, so a
+        // failed reservation carries only the channel status.
+        while !self.pending_user_input.is_empty() {
             let Some(page) = &self.live_page else {
                 return false;
             };
-            let result = if navigation {
-                let crate::js::PageCmd::Click(node) = command else {
-                    unreachable!()
-                };
-                page.try_send_navigation_click(node)
-            } else {
-                page.try_send_user(command)
-            };
-            match result {
-                Ok(()) => {}
-                Err(TrySendError::Closed(_)) => {
+            let sender = page.user_input_sender();
+            match sender.try_reserve() {
+                Ok(permit) => {
+                    permit.send(
+                        self.pending_user_input
+                            .pop_front()
+                            .expect("queued user input"),
+                    );
+                }
+                Err(TrySendError::Closed(())) => {
                     self.pending_user_input.clear();
                     return false;
                 }
-                Err(TrySendError::Full(command)) => {
-                    self.pending_user_input.push_front((command, navigation));
-                    let sender = page.user_input_sender();
+                Err(TrySendError::Full(())) => {
+                    let sender = sender.clone();
                     let tx = self.tx.clone();
                     let generation = self.document_generation;
                     let epoch = self.live_page_epoch;

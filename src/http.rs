@@ -4847,9 +4847,13 @@ mod cookie_policy_tests {
             &FrameDocuments::new(),
             &[],
             (&page, &page),
-            ((80, 24), (8, 16), 1.),
+            CssOnlyPresentation {
+                viewport: (80, 24),
+                cell_px: (8, 16),
+                device_pixel_ratio: 1.,
+                terminal_presentation: true,
+            },
             encoding_rs::UTF_8,
-            true,
             &StaticFontData::new(),
             std::sync::Arc::default(),
             None,
@@ -7806,6 +7810,12 @@ async fn execute_js_with_presentation(
     } else {
         1.0
     };
+    let css_presentation = CssOnlyPresentation {
+        viewport,
+        cell_px,
+        device_pixel_ratio,
+        terminal_presentation,
+    };
     let media = response
         .content_type
         .split(';')
@@ -7949,12 +7959,9 @@ async fn execute_js_with_presentation(
             }
             return css_only_with_sheets(
                 response,
-                viewport,
-                cell_px,
-                device_pixel_ratio,
+                css_presentation,
                 sheets.into(),
                 frames,
-                terminal_presentation,
                 Some(frames::DeferredOptions {
                     storage: storage.clone(),
                     screen_position,
@@ -8290,17 +8297,7 @@ async fn execute_js_with_presentation(
         // while the failed actor and its remaining work are released.
         drop(handle);
         drop(events);
-        return css_only_with_sheets(
-            response,
-            viewport,
-            cell_px,
-            device_pixel_ratio,
-            sheets,
-            None,
-            terminal_presentation,
-            None,
-        )
-        .await;
+        return css_only_with_sheets(response, css_presentation, sheets, None, None).await;
     };
     // Keep source bytes for diagnostics/history. Presentation uses `rendered`
     // directly, so neither frontend reparses this body. Tests and an explicit
@@ -10002,17 +9999,22 @@ pub(crate) async fn load_font_face(
     Some((winner.into_inner().unwrap(), font))
 }
 
-/// Render an HTML page with ONLY its CSS cascade applied (no JS): fetch its
-/// stylesheets and bake the cascade into the serialized DOM. The path for
-/// every page JS won't transform — no `<script>`, `set js off`, and the
-/// `execute_js` load-timeout/early-exit fallback — so the page still lays out
-/// per its own CSS instead of UA defaults (see `crate::js::css_bake`).
 /// The terminal's cell font for a frontend with `cell_px` font pixels per
 /// cell (one CSS pixel per terminal font pixel; see `TerminalViewport`).
 pub(crate) fn terminal_cell_metrics(cell_px: (u16, u16)) -> Option<crate::text::CellMetrics> {
     crate::text::CellMetrics::new(f32::from(cell_px.0.max(1)), f32::from(cell_px.1.max(1)))
 }
 
+#[derive(Clone, Copy)]
+struct CssOnlyPresentation {
+    viewport: (u16, u16),
+    cell_px: (u16, u16),
+    device_pixel_ratio: f32,
+    terminal_presentation: bool,
+}
+
+/// Render an HTML page with its CSS cascade applied. Fetch its stylesheets
+/// and bake the resulting presentation into the serialized DOM.
 pub async fn css_only(response: Response, viewport: (u16, u16), cell_px: (u16, u16)) -> Response {
     css_only_for_device(response, viewport, cell_px, 1.0, true).await
 }
@@ -10057,12 +10059,14 @@ async fn css_only_for_device(
     .await;
     css_only_with_sheets(
         response,
-        viewport,
-        cell_px,
-        device_pixel_ratio,
+        CssOnlyPresentation {
+            viewport,
+            cell_px,
+            device_pixel_ratio,
+            terminal_presentation,
+        },
         sheets.into(),
         None,
-        terminal_presentation,
         None,
     )
     .await
@@ -10073,12 +10077,9 @@ async fn css_only_for_device(
 /// fails before first rendering.
 async fn css_only_with_sheets(
     mut response: Response,
-    viewport: (u16, u16),
-    cell_px: (u16, u16),
-    device_pixel_ratio: f32,
+    presentation: CssOnlyPresentation,
     sheets: std::sync::Arc<[PageSheet]>,
     frames: Option<FrameDocuments>,
-    terminal_presentation: bool,
     deferred: Option<frames::DeferredOptions>,
 ) -> Response {
     let decoded = decode_document_body(&response.url, &response.content_type, &response.body);
@@ -10131,9 +10132,8 @@ async fn css_only_with_sheets(
             &frames,
             &frame_sheets,
             (&base, &response.url),
-            (viewport, cell_px, device_pixel_ratio),
+            presentation,
             document_encoding,
-            terminal_presentation,
             fonts,
             font_demands.clone(),
             response.service_client.as_ref(),
@@ -10179,10 +10179,10 @@ async fn css_only_with_sheets(
         let mut env = crate::js::PageEnv::bare(response.url.as_str());
         env.navigation_timing = response.timing.clone();
         env.document_creation_time = options.document_creation_time;
-        env.viewport = viewport;
-        env.cell_px = cell_px;
-        env.device_pixel_ratio = device_pixel_ratio;
-        env.terminal_presentation = terminal_presentation;
+        env.viewport = presentation.viewport;
+        env.cell_px = presentation.cell_px;
+        env.device_pixel_ratio = presentation.device_pixel_ratio;
+        env.terminal_presentation = presentation.terminal_presentation;
         env.screen_position = options.screen_position;
         env.sheets = sheets;
         env.net = Some(tokio::runtime::Handle::current());
@@ -10218,9 +10218,13 @@ fn css_only_render(
     frames: &FrameDocuments,
     frame_sheets: &[PageSheet],
     (base, page_url): (&Url, &Url),
-    (viewport, cell_px, device_pixel_ratio): ((u16, u16), (u16, u16), f32),
+    CssOnlyPresentation {
+        viewport,
+        cell_px,
+        device_pixel_ratio,
+        terminal_presentation,
+    }: CssOnlyPresentation,
     document_encoding: &'static encoding_rs::Encoding,
-    terminal_presentation: bool,
     fonts: &StaticFontData,
     font_demands: std::sync::Arc<crate::font_system::FontDemands>,
     service_client: Option<&crate::js::DocumentClient>,

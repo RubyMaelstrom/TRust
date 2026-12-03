@@ -1227,7 +1227,11 @@ impl Dom {
             // CSS Fonts 4 #font-size-prop: relative sizes compute against the
             // parent's font size, never the element's own (animated) one.
             None if property == "font-size" => Some(self.font_size_keyframe(target, &value)),
-            None => Some(value),
+            None => Some(
+                ComputeView(self)
+                    .physical_background_position(id, pseudo, property, &value)
+                    .unwrap_or(value),
+            ),
         }
     }
 

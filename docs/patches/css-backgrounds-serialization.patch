@@ -1,0 +1,100 @@
+TRust expectation corrections against web-platform-tests/wpt a4621c409d75116bd06b82a382a1acb104ffe881.
+The same four sources also appear on official WPT master e89c6eba56c9e2032ef643b0f89f326a33dfa02d.
+
+Serialize each all-auto size as a pair, per CSS Backgrounds 4 #bg-size-serialization
+and the CSSWG resolution in w3c/csswg-drafts#7802. Resolve logical offsets on one-item
+lists just as on longer lists, following CSS Values 5 #position. This only addresses
+the computed style string for the default horizontal writing mode.
+
+--- a/css/css-backgrounds/parsing/background-valid.html
++++ b/css/css-backgrounds/parsing/background-valid.html
+@@ -26,7 +26,7 @@
+ test_shorthand_value('background', 'none', {
+     'background-image': 'none',
+     'background-position': '0% 0%',
+-    'background-size': 'auto',
++    'background-size': 'auto auto',
+     'background-repeat': 'repeat',
+     'background-attachment': 'scroll',
+     'background-origin': 'padding-box',
+@@ -46,7 +46,7 @@
+ test_shorthand_value('background', 'border-box content-box', {
+     'background-image': 'none',
+     'background-position': '0% 0%',
+-    'background-size': 'auto',
++    'background-size': 'auto auto',
+     'background-repeat': 'repeat',
+     'background-attachment': 'scroll',
+     'background-origin': 'border-box',
+@@ -56,7 +56,7 @@
+ test_shorthand_value('background', 'border-area', {
+     'background-image': 'none',
+     'background-position': '0% 0%',
+-    'background-size': 'auto',
++    'background-size': 'auto auto',
+     'background-repeat': 'repeat',
+     'background-attachment': 'scroll',
+     'background-origin': 'border-box',
+@@ -66,7 +66,7 @@
+ test_shorthand_value('background', 'border-area text', {
+     'background-image': 'none',
+     'background-position': '0% 0%',
+-    'background-size': 'auto',
++    'background-size': 'auto auto',
+     'background-repeat': 'repeat',
+     'background-attachment': 'scroll',
+     'background-origin': 'border-box',
+--- a/css/css-backgrounds/parsing/background-size-computed.html
++++ b/css/css-backgrounds/parsing/background-size-computed.html
+@@ -20,8 +20,8 @@
+ test_computed_value("background-size", "1px", "1px auto");
+ test_computed_value("background-size", "1px auto", "1px auto");
+ test_computed_value("background-size", "2% 3%");
+-test_computed_value("background-size", "auto");
+-test_computed_value("background-size", "auto auto", "auto");
++test_computed_value("background-size", "auto", "auto auto");
++test_computed_value("background-size", "auto auto", "auto auto");
+ test_computed_value("background-size", "auto 4%");
+ test_computed_value("background-size", "contain");
+ test_computed_value("background-size", "cover");
+@@ -30,10 +30,10 @@
+ test_computed_value("background-size", "auto 1px, 2% 3%, contain");
+ 
+ document.getElementById("target").style['background-image'] = "none, none";
+-test_computed_value("background-size", "auto", "auto", "multiple base values");
+-test_computed_value("background-size", "auto, auto", "auto, auto", "multiple base values");
+-test_computed_value("background-size", "auto, auto, auto", "auto, auto, auto", "multiple base values");
+-test_computed_value("background-size", "auto, 100%", "auto, 100% auto", "multiple base values");
++test_computed_value("background-size", "auto", "auto auto", "multiple base values");
++test_computed_value("background-size", "auto, auto", "auto auto, auto auto", "multiple base values");
++test_computed_value("background-size", "auto, auto, auto", "auto auto, auto auto, auto auto", "multiple base values");
++test_computed_value("background-size", "auto, 100%", "auto auto, 100% auto", "multiple base values");
+ test_computed_value("background-size", "100%", "100% auto", "multiple base values");
+ </script>
+ </body>
+--- a/css/css-backgrounds/parsing/background-position-x-computed.html
++++ b/css/css-backgrounds/parsing/background-position-x-computed.html
+@@ -19,8 +19,8 @@
+ test_computed_value("background-position-x", "center", "50%");
+ test_computed_value("background-position-x", "left", "0%");
+ test_computed_value("background-position-x", "right", "100%");
+-test_computed_value("background-position-x", "x-start");
+-test_computed_value("background-position-x", "x-end");
++test_computed_value("background-position-x", "x-start", "0%");
++test_computed_value("background-position-x", "x-end", "100%");
+ test_computed_value("background-position-x", "-20%");
+ test_computed_value("background-position-x", "10px");
+ test_computed_value("background-position-x", "0.5em", "20px");
+--- a/css/css-backgrounds/parsing/background-position-y-computed.html
++++ b/css/css-backgrounds/parsing/background-position-y-computed.html
+@@ -19,8 +19,8 @@
+ test_computed_value("background-position-y", "center", "50%");
+ test_computed_value("background-position-y", "top", "0%");
+ test_computed_value("background-position-y", "bottom", "100%");
+-test_computed_value("background-position-y", "y-start");
+-test_computed_value("background-position-y", "y-end");
++test_computed_value("background-position-y", "y-start", "0%");
++test_computed_value("background-position-y", "y-end", "100%");
+ test_computed_value("background-position-y", "-20%");
+ test_computed_value("background-position-y", "10px");
+ test_computed_value("background-position-y", "0.5em", "20px");

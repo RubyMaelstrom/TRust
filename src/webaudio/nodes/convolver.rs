@@ -310,11 +310,11 @@ impl Processor for Convolver {
         }
         if let (Some(tail), Some(stage)) = (&mut self.tail, &response.tail) {
             let position = self.tail_position;
-            for channel in 0..paths.len() {
+            for (channel, tail_samples) in self.tail_output[..paths.len()].iter().enumerate() {
                 for (sample, add) in output
                     .channel_mut(channel)
                     .iter_mut()
-                    .zip(&self.tail_output[channel][position..position + frames])
+                    .zip(&tail_samples[position..position + frames])
                 {
                     *sample += add;
                 }

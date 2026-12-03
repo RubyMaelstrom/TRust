@@ -816,6 +816,14 @@ struct ModuleFetchEnvironment {
     module_context: Option<u64>,
 }
 
+/// Inputs specific to one module script request.
+struct ModuleFetchRequest<'a> {
+    url: &'a url::Url,
+    referrer: &'a str,
+    module_type: Option<&'a str>,
+    integrity: &'a str,
+}
+
 impl ModuleFetchEnvironment {
     /// The settings object `context` of this agent (a Window realm, or the worker's own).
     fn of<'s>(ctx: &mut Ctx<'s>, context: u64) -> Self {
@@ -899,15 +907,12 @@ impl ModuleFetchEnvironment {
         &self,
         cache: &Arc<crate::http::PageCache>,
         handle: &tokio::runtime::Handle,
-        resolved: &url::Url,
         page: &url::Url,
-        referrer: &str,
         cookie_context: &crate::http::CookieContext,
-        module_type: Option<&str>,
-        integrity: &str,
+        module: ModuleFetchRequest<'_>,
     ) -> Option<(crate::http::SharedFetch, bool)> {
         let context = self.module_context?;
-        let destination = match module_type {
+        let destination = match module.module_type {
             Some("json") => "json",
             Some("css") => "style",
             Some("text") => "text",
@@ -916,15 +921,15 @@ impl ModuleFetchEnvironment {
         Some(cache.fetch_module_script(
             handle,
             context,
-            resolved.clone(),
-            module_type,
-            integrity.to_owned(),
+            module.url.clone(),
+            module.module_type,
+            module.integrity.to_owned(),
             || {
                 let client = self.client(page);
                 let mut request =
-                    self.module_request(resolved.clone(), page, referrer, cookie_context);
+                    self.module_request(module.url.clone(), page, module.referrer, cookie_context);
                 crate::http::set_fetch_metadata(&mut request, client, destination, "cors");
-                request.web.integrity = integrity.to_owned();
+                request.web.integrity = module.integrity.to_owned();
                 cache.fetch_prepared_resource(
                     handle,
                     request,
@@ -5201,7 +5206,7 @@ mod desktop {
         }
     }
 
-    /// What woke a parked actor (`wait_for_work`).
+    /// What woke a parked actor or its active parser.
     enum Ready {
         Interaction(usize, Option<PageCmd>),
         Hover(usize, bool),
@@ -5209,6 +5214,10 @@ mod desktop {
         Cmd(usize, Option<PageCmd>),
         Group(Option<crate::js::GroupCmd>),
         Timeout,
+        /// A navigation body piece, or a body channel closed before EOF.
+        NavigationInput(Option<NavigationInput>),
+        /// A script-created parser has author input to process.
+        ParserAuthorInput,
     }
 
     /// Park until a frontend, the network or the group has work, or `wait`
@@ -5698,6 +5707,9 @@ mod desktop {
                             None => Wake::Maintenance,
                         },
                         Ready::Timeout => timeout_wake,
+                        Ready::NavigationInput(_) | Ready::ParserAuthorInput => {
+                            unreachable!("only the parser waits for document input")
+                        }
                     }
                 }
             };
@@ -7257,16 +7269,6 @@ mod desktop {
         }
     }
 
-    /// HTML's "spin the event loop" during a parser/deferred-script fetch.
-    /// Deferred completions are retained until their turn; all other host
-    /// tasks, timers and platform tasks remain runnable. Waiting parks the
-    /// actor, and closing its event receiver cancels a pending parser wait.
-    enum ParserWake {
-        Work(Ready),
-        Input(Option<NavigationInput>),
-        Author,
-    }
-
     /// One proven navigation input turn. Finish earlier queued native work
     /// first. The transport queues NavigationTransferDone before publishing
     /// EOF, so readiness observers still see the completed timing entry.
@@ -7613,7 +7615,7 @@ mod desktop {
 
         fn next(&mut self, page: &mut TrustJsPage) -> Option<TrustJsHostTask> {
             match self.next_or_input(page, None, false)? {
-                ParserWake::Work(Ready::Host(task)) => task,
+                Ready::Host(task) => task,
                 _ => unreachable!("parser polling for a host task only"),
             }
         }
@@ -7674,12 +7676,14 @@ mod desktop {
             }
         }
 
+        /// HTML #spin-the-event-loop while the parser waits for resources or
+        /// input. Host work and author tasks can run until either is ready.
         fn next_or_input(
             &mut self,
             page: &mut TrustJsPage,
             mut input: Option<&mut tokio::sync::mpsc::Receiver<NavigationInput>>,
             wait_for_author: bool,
-        ) -> Option<ParserWake> {
+        ) -> Option<Ready> {
             let mut render_after_page_task = false;
             loop {
                 if let Some(parser) = self.canonical_parser.as_ref() {
@@ -7687,7 +7691,7 @@ mod desktop {
                         return None;
                     }
                     if wait_for_author && parser.has_author_input() {
-                        return Some(ParserWake::Author);
+                        return Some(Ready::ParserAuthorInput);
                     }
                 }
                 // An active streaming head can request navigation before it
@@ -7779,7 +7783,7 @@ mod desktop {
                             .ready_navigation_input
                             .take()
                             .and_then(|input| input.piece);
-                        return Some(ParserWake::Input(piece));
+                        return Some(Ready::NavigationInput(piece));
                     }
                 }
                 if self.prefer_page_task && (timer_due || platform_ready) {
@@ -7804,7 +7808,7 @@ mod desktop {
                 }
                 if let Ok(task) = self.receiver.try_recv() {
                     self.selected_host_turn();
-                    return Some(ParserWake::Work(Ready::Host(Some(task))));
+                    return Some(Ready::Host(Some(task)));
                 }
                 if timer_due || platform_ready {
                     self.prefer_page_task = true;
@@ -7838,7 +7842,7 @@ mod desktop {
                 // test the parsed tree, run its tasks while deferred scripts
                 // wait. Only the parser's traversable is serviced here.
                 let ready = if let Some(command) = page.interaction_lookahead.take() {
-                    ParserWake::Work(Ready::Interaction(0, Some(command)))
+                    Ready::Interaction(0, Some(command))
                 } else {
                     let lanes = if page.before_dom_content_loaded {
                         std::slice::from_mut(&mut page.traversables[selected])
@@ -7854,8 +7858,8 @@ mod desktop {
                                     Some(events) => events.closed().await,
                                     None => std::future::pending::<()>().await,
                                 }
-                            } => ParserWake::Work(Ready::Host(None)),
-                            work = wait_for_work(lanes, self.receiver, None, wait) => ParserWake::Work(work),
+                            } => Ready::Host(None),
+                            work = wait_for_work(lanes, self.receiver, None, wait) => work,
                             piece = async {
                                 match (captured_input.as_ref(), input.as_mut()) {
                                     (Some(ready), Some(_)) if ready.ready() =>
@@ -7863,24 +7867,21 @@ mod desktop {
                                     (None, Some(input)) => input.recv().await,
                                     _ => std::future::pending::<Option<NavigationInput>>().await,
                                 }
-                            } => ParserWake::Input(piece),
+                            } => Ready::NavigationInput(piece),
                         }
                     })
                 };
                 self.prefer_page_task = true;
-                let work = match ready {
-                    ParserWake::Work(work) => work,
-                    wake => {
-                        self.prefer_navigation_input = false;
-                        return Some(wake);
-                    }
-                };
-                let (command, lane) = match work {
+                let (command, lane) = match ready {
                     Ready::Host(task) => {
                         if task.is_some() {
                             self.selected_host_turn();
                         }
-                        return Some(ParserWake::Work(Ready::Host(task)));
+                        return Some(Ready::Host(task));
+                    }
+                    Ready::NavigationInput(_) => {
+                        self.prefer_navigation_input = false;
+                        return Some(ready);
                     }
                     Ready::Timeout => continue,
                     Ready::Interaction(_, Some(command)) => {
@@ -7900,6 +7901,7 @@ mod desktop {
                         return None;
                     }
                     Ready::Group(_) => unreachable!("parser wait has no group command lane"),
+                    Ready::ParserAuthorInput => unreachable!("author input arrives as a task"),
                 };
                 if !self.dispatch_frontend(page, command, lane) {
                     return None;
@@ -12295,12 +12297,14 @@ mod desktop {
             let (mut parts, mut eof, mut host_turns) = (Vec::new(), false, 0);
             for _ in 0..128 {
                 match tasks.next_or_input(&mut page, Some(&mut input), false) {
-                    Some(ParserWake::Input(Some(NavigationInput::Text(text)))) => parts.push(text),
-                    Some(ParserWake::Input(Some(NavigationInput::Eof))) => {
+                    Some(Ready::NavigationInput(Some(NavigationInput::Text(text)))) => {
+                        parts.push(text)
+                    }
+                    Some(Ready::NavigationInput(Some(NavigationInput::Eof))) => {
                         eof = true;
                         break;
                     }
-                    Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                    Some(Ready::Host(Some(task))) => {
                         host_turns += 1;
                         ParserTasks::dispatch(&mut page, task);
                     }
@@ -12455,10 +12459,10 @@ mod desktop {
             let mut reached_input = false;
             for _ in 0..16 {
                 match tasks.next_or_input(&mut page, Some(&mut input), false) {
-                    Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                    Some(Ready::Host(Some(task))) => {
                         ParserTasks::dispatch(&mut page, task);
                     }
-                    Some(ParserWake::Input(Some(NavigationInput::Text(text)))) => {
+                    Some(Ready::NavigationInput(Some(NavigationInput::Text(text)))) => {
                         assert_eq!(text, "<p>later bytes");
                         reached_input = true;
                         break;
@@ -12645,7 +12649,7 @@ mod desktop {
                  input: &mut tokio::sync::mpsc::Receiver<NavigationInput>| {
                     loop {
                         match tasks.next_or_input(page, Some(&mut *input), false) {
-                            Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                            Some(Ready::Host(Some(task))) => {
                                 tasks.dispatch_parser_task(page, task);
                             }
                             wake => return wake,
@@ -12665,14 +12669,14 @@ mod desktop {
 
             assert!(matches!(
                 next_input(&mut tasks, &mut page, &mut input),
-                Some(ParserWake::Input(Some(NavigationInput::Text(text)))) if text == "<p>tail"
+                Some(Ready::NavigationInput(Some(NavigationInput::Text(text)))) if text == "<p>tail"
             ));
             let [text_turns, checkpoint_turns] = read_turns(&mut page);
             assert_eq!([text_turns, checkpoint_turns], [1, 1]);
 
             assert!(matches!(
                 next_input(&mut tasks, &mut page, &mut input),
-                Some(ParserWake::Input(Some(NavigationInput::Eof)))
+                Some(Ready::NavigationInput(Some(NavigationInput::Eof)))
             ));
             let [eof_turns, checkpoint_turns] = read_turns(&mut page);
             assert_eq!([eof_turns, checkpoint_turns], [2, 2]);
@@ -27676,12 +27680,14 @@ fn module_dependency_loader(
     let module_fetch = environment.fetch_module(
         cache,
         handle,
-        &resolved,
         page,
-        referrer,
         cookie_context,
-        module_type,
-        &integrity,
+        ModuleFetchRequest {
+            url: &resolved,
+            referrer,
+            module_type,
+            integrity: &integrity,
+        },
     );
     let approved = module_fetch.is_some();
     let shared = if let Some((shared, began)) = module_fetch {
@@ -27895,12 +27901,14 @@ fn queue_dynamic_module_load(
     } else if let Some((shared, began)) = loader.environment.fetch_module(
         &network.cache,
         &network.handle,
-        &resolved,
         &loader.page,
-        referrer,
         &loader.cookie_context,
-        module_type,
-        &integrity,
+        ModuleFetchRequest {
+            url: &resolved,
+            referrer,
+            module_type,
+            integrity: &integrity,
+        },
     ) {
         if began {
             network
@@ -28029,12 +28037,14 @@ fn begin_dynamic_module_fetch(
     let shared = if let Some((shared, began)) = loader.environment.fetch_module(
         &network.cache,
         &network.handle,
-        &resolved,
         &loader.page,
-        referrer,
         &loader.cookie_context,
-        module_type,
-        &integrity,
+        ModuleFetchRequest {
+            url: &resolved,
+            referrer,
+            module_type,
+            integrity: &integrity,
+        },
     ) {
         if !began {
             return Some((resolved, shared));
@@ -72801,6 +72811,7 @@ mod tests {
                     let permit = click
                         .handle
                         .user_input_sender()
+                        .clone()
                         .try_reserve_owned()
                         .unwrap();
                     click

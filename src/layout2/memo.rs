@@ -1818,7 +1818,7 @@ pub(super) mod tests {
         let mut line = text_line(&layout.fragments.unwrap().root).unwrap().clone();
         let piece = &mut line.pieces[0];
         let context = Arc::new(crate::text::context::ContextShape::new(
-            piece.item.text.clone().into(),
+            piece.item.text.clone(),
             &crate::text::TextStyle::default(),
         ));
         let length = context.text.len();

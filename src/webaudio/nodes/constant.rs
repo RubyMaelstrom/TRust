@@ -50,13 +50,13 @@ impl Processor for ConstantSource {
         if !self.started || self.ended {
             return false;
         }
-        let offset = params.get(0);
+        let offset = &params.get(0).values[..scope.frames];
         let mut active = false;
-        for index in 0..scope.frames {
+        for (index, (sample, &value)) in output.channel_mut(0).iter_mut().zip(offset).enumerate() {
             let time = scope.time(index);
             if time >= self.start && time < self.stop {
                 active = true;
-                output.channel_mut(0)[index] = offset.values[index];
+                *sample = value;
             }
         }
         if (scope.frame + scope.frames as u64) as f64 / f64::from(scope.rate) >= self.stop {

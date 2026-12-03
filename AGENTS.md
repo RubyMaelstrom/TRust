@@ -225,11 +225,13 @@ instructions are in `INSTALL.md`; use the same TRust JS checkout for each. With 
 
 Focused checks and diagnostics:
 
-- `python3 tools/check_css_wpt.py` runs a pinned official WPT subset for CSS
-  variables, registered properties, and background shorthands in the release
-  headless browser. It caches upstream sources (`--offline` reuses them), writes
-  JSON and browser logs to `target/css-wpt-results`, and fails for failed tests
-  or incomplete harness runs. Keep the full failure results.
+- `python3 tools/check_css_wpt.py` runs a pinned WPT subset for CSS variables,
+  registered properties, and background parsing and computation in the release
+  headless browser. It applies `docs/patches/css-backgrounds-serialization.patch`
+  to a temporary copy of the pinned tests. The upstream cache supports
+  `--offline` runs. JSON results and browser logs go to `target/css-wpt-results`.
+  Failed tests or incomplete harness runs produce a nonzero exit status.
+  Keep the full failure results.
 - `cargo test --lib webgl -- --include-ignored` runs hardware-dependent WebGL
   pixel, shader, and API tests.
 - `cargo test --lib paint_cache::tests::fuzz_soak -- --ignored --nocapture`

@@ -469,7 +469,7 @@ impl BufferedParser {
                     } else if let Some(base) = host_call_trust(ctx, "parserBaseChanged", &[])
                         .ok()
                         .and_then(|value| ctx.coerce_string(&value).ok())
-                        .and_then(|value| url::Url::parse(&value.to_string()).ok())
+                        .and_then(|value| url::Url::parse(value.as_ref()).ok())
                         && let Some(state) = ctx.host_mut::<HostState>()
                         && let Some(response_url) =
                             state.window_request_urls.get(&state.top_context)
@@ -917,11 +917,11 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_reset<'s>(
         let url = host_call_trust(ctx, "parserRefreshDocumentURL", &[])
             .ok()
             .and_then(|value| ctx.coerce_string(&value).ok())
-            .and_then(|value| url::Url::parse(&value.to_string()).ok());
+            .and_then(|value| url::Url::parse(value.as_ref()).ok());
         let base = args
             .get(1)
             .and_then(Value::as_text)
-            .and_then(|value| url::Url::parse(&value.to_string()).ok());
+            .and_then(|value| url::Url::parse(value.as_ref()).ok());
         let state = ctx.host_mut::<HostState>().expect("current Document");
         let mut dom = state.dom.borrow_mut();
         dom.reset_document_mode(owner.document);
@@ -1511,14 +1511,14 @@ fn drive(
                     start_style_import_fetches(page);
                     loop {
                         match tasks.next_or_input(page, input.as_deref_mut(), wait_for_author) {
-                            Some(ParserWake::Input(Some(NavigationInput::Text(text)))) => {
+                            Some(Ready::NavigationInput(Some(NavigationInput::Text(text)))) => {
                                 parser
                                     .input
                                     .push_back(StrTendril::from(dom_text_in(&text).as_ref()));
                                 continue 'parse;
                             }
-                            Some(ParserWake::Input(Some(NavigationInput::Eof))) => break,
-                            Some(ParserWake::Input(Some(NavigationInput::Failed(error)))) => {
+                            Some(Ready::NavigationInput(Some(NavigationInput::Eof))) => break,
+                            Some(Ready::NavigationInput(Some(NavigationInput::Failed(error)))) => {
                                 page.outcome
                                     .errors
                                     .push(format!("navigation body: {error}"));
@@ -1527,7 +1527,7 @@ fn drive(
                                 });
                                 break 'parse;
                             }
-                            Some(ParserWake::Input(None)) => {
+                            Some(Ready::NavigationInput(None)) => {
                                 page.outcome
                                     .errors
                                     .push("navigation body closed before EOF".into());
@@ -1536,10 +1536,10 @@ fn drive(
                                 });
                                 break 'parse;
                             }
-                            Some(ParserWake::Work(Ready::Host(Some(task)))) => {
+                            Some(Ready::Host(Some(task))) => {
                                 retain_or_dispatch(page, &mut tasks, task);
                             }
-                            Some(ParserWake::Author) => continue 'parse,
+                            Some(Ready::ParserAuthorInput) => continue 'parse,
                             _ => break 'parse,
                         }
                     }

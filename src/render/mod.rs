@@ -3669,8 +3669,14 @@ impl Scene {
         let (start, end) = ordered_selection(selection);
         let mut output = String::new();
         let mut previous_y: Option<f32> = None;
-        for index in start.command..=end.command.min(self.primitives.len().saturating_sub(1)) {
-            let DisplayCommand::GlyphRun { origin, shaped, .. } = &self.primitives[index] else {
+        for (index, primitive) in self
+            .primitives
+            .iter()
+            .enumerate()
+            .take(end.command.saturating_add(1))
+            .skip(start.command)
+        {
+            let DisplayCommand::GlyphRun { origin, shaped, .. } = primitive else {
                 continue;
             };
             let from = if index == start.command {
@@ -8763,6 +8769,23 @@ mod tests {
         };
         assert_eq!(scene.selected_text(selection), "👨‍👩‍👧‍👦");
         assert!(!scene.selection_rects(selection).is_empty());
+    }
+
+    #[test]
+    fn selection_in_empty_display_list_returns_empty_text() {
+        let viewport =
+            ViewportMetrics::from_physical(PhysicalSize::new(800, 600), ScaleFactor::default());
+        let mut scene = desktop_shell(viewport, &snapshot());
+        scene.primitives.clear();
+        let position = TextPosition {
+            command: 0,
+            byte: 0,
+        };
+        let selection = TextSelection {
+            anchor: position,
+            focus: position,
+        };
+        assert!(scene.selected_text(selection).is_empty());
     }
 
     #[test]

@@ -400,6 +400,22 @@ fn keyframe_values_resolve_var_currentcolor_and_shorthands() {
 }
 
 #[test]
+fn background_position_keyframes_interpolate_logical_edge_offsets() {
+    let mut dom = setup(
+        "#a{direction:rtl;--start:x-start 10px;animation:move 1s linear}
+         @keyframes move{from{background-position-x:var(--start)}to{background-position-x:x-end}}",
+        "<div id=a></div>",
+    );
+    dom.update_css_animations(0.);
+    dom.update_css_animations(0.25);
+    assert_eq!(
+        dom.cssom_resolved_value(dom.get_by_id("a").unwrap(), "background-position-x")
+            .as_deref(),
+        Some("calc(75% - 7.5px)"),
+    );
+}
+
+#[test]
 fn display_none_cancels_and_events_follow_phases() {
     let mut dom = setup(
         "#a{animation:w 1s linear 0.5s 2}.gone{display:none}

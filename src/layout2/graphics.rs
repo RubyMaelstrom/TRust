@@ -5326,20 +5326,19 @@ fn edge_offset_position(
     ))
 }
 
-/// One background-position-x or -y value as an edge keyword with an
-/// optional offset (`center` stays), so the two axes combine into a valid
-/// `<bg-position>`: a bare offset is from the left or top edge, and the
-/// logical x-start/x-end/y-start/y-end edges map left-to-right, top-down.
+/// One computed background-position-x or -y value as an edge keyword
+/// with an optional offset, so both axes combine into a valid
+/// `<bg-position>`. A bare offset is from the left or top edge.
 fn position_edge(value: &str, vertical: bool) -> String {
     let mut tokens = value.split_whitespace();
     let first = tokens.next().unwrap_or("0%");
     let rest: Vec<&str> = tokens.collect();
     let edge = match first.to_ascii_lowercase().as_str() {
         "center" => return "center".into(),
-        "left" | "x-start" if !vertical => "left",
-        "right" | "x-end" if !vertical => "right",
-        "top" | "y-start" if vertical => "top",
-        "bottom" | "y-end" if vertical => "bottom",
+        "left" if !vertical => "left",
+        "right" if !vertical => "right",
+        "top" if vertical => "top",
+        "bottom" if vertical => "bottom",
         _ => {
             let start = if vertical { "top" } else { "left" };
             return format!("{start} {value}");
@@ -10640,6 +10639,38 @@ mod tests {
                 (0., 10.),
             ]
         );
+    }
+
+    #[test]
+    fn logical_background_positions_place_the_layers_from_the_mapped_edges() {
+        let images = [("https://example.test/i.png".to_string(), (20, 30))]
+            .into_iter()
+            .collect();
+        for (mode, direction, expected) in [
+            ("horizontal-tb", "rtl", [(0., 70.), (170., 3.5)]),
+            ("vertical-rl", "rtl", [(0., 0.), (170., 66.5)]),
+            ("sideways-lr", "ltr", [(180., 0.), (10., 66.5)]),
+        ] {
+            let html = format!(
+                r#"<body style="margin:0"><div style="width:200px;height:100px;
+                    writing-mode:{mode};direction:{direction};
+                    background-image:url(https://example.test/i.png),url(https://example.test/i.png);
+                    background-repeat:no-repeat;
+                    background-position-x:x-start 10px, x-end;
+                    background-position-y:y-start 5%, y-end"></div></body>"#,
+            );
+            let (_, layout) = render_fixture_with_images(&html, &images);
+            let positions: Vec<_> = layout
+                .paint
+                .primitives
+                .iter()
+                .filter_map(|command| match command {
+                    DisplayCommand::Image { rect, .. } => Some((rect.x, rect.y)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(positions, expected, "{mode} / {direction}");
+        }
     }
 
     #[test]

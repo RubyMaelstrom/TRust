@@ -213,252 +213,6 @@ impl Context {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn local_file_context_preserves_native_resources_without_origin_access() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("resource.txt");
-        std::fs::write(&path, "local context resource").unwrap();
-        let target = url::Url::from_file_path(&path).unwrap();
-        let page = target.join("index.html").unwrap();
-        let storage = crate::js::WebStorage::default();
-        let blobs = crate::js::BlobMap::default();
-        let document = super::super::document(
-            &storage,
-            &blobs,
-            tokio::runtime::Handle::current(),
-            &page,
-            crate::js::TraversableState::SHOWN,
-        )
-        .unwrap();
-        let context = for_document(&document).unwrap();
-        assert!(document.client().local_file_access());
-        assert_eq!(context.client_url(&page), Some(page.clone()));
-        assert!(!crate::http::same_origin_for_host(&page, &target));
-        let mut request = Request::subresource(target.clone(), &page, "script", None);
-        request.service_worker = Some(context.clone());
-        context.apply_client_origin(&mut request);
-        assert_eq!(request.timing_client, Some(page.clone()));
-        assert_eq!(
-            crate::http::fetch(&request).await.unwrap().body,
-            b"local context resource"
-        );
-        // The same native provenance never turns file origins into tuple
-        // origins. Fetch same-origin/CORS modes still fail before file I/O.
-        for mode in [
-            crate::http::RequestMode::Cors,
-            crate::http::RequestMode::SameOrigin,
-        ] {
-            request.fetch_policy = Some(crate::http::FetchPolicy {
-                origin: page.clone(),
-                mode,
-                credentials: crate::http::CredentialsMode::Omit,
-            });
-            let error = crate::http::fetch(&request).await.unwrap_err();
-            assert!(
-                error.contains("same-origin") || error.contains("CORS"),
-                "{error}"
-            );
-        }
-        // Initial Window reuse transfers native document metadata, including
-        // this permission, without transferring the reserved client id.
-        let initial = document
-            .client()
-            .registry()
-            .unwrap()
-            .reserve_client_with_origin(
-                "null".into(),
-                url::Url::parse("about:blank").unwrap(),
-                document.client().origin(),
-                false,
-            )
-            .unwrap();
-        initial.adopt_initial_navigation(&document.client());
-        assert!(initial.local_file_access());
-        initial.discard();
-        assert!(!initial.local_file_access());
-        document
-            .client()
-            .set_document_origin(url::Origin::new_opaque());
-        assert!(!document.client().local_file_access());
-        assert_eq!(context.client_url(&page).unwrap().scheme(), "about");
-    }
-
-    #[tokio::test]
-    async fn local_file_context_denies_sandboxed_and_other_opaque_documents() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("resource.txt");
-        std::fs::write(&path, "local context resource").unwrap();
-        let target = url::Url::from_file_path(path).unwrap();
-        let page = target.join("index.html").unwrap();
-        let dom = Rc::new(RefCell::new(Dom::parse_document(
-            "<iframe id=plain></iframe><iframe id=sandboxed sandbox=allow-scripts></iframe>\
-             <iframe id=data></iframe><iframe id=blank></iframe>",
-        )));
-        let mut state = HostState::new(dom.clone(), Rc::new(RealmClock::new()));
-        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
-        state.enable_network(
-            page.clone(),
-            tokio::runtime::Handle::current(),
-            Arc::new(crate::http::PageCache::default()),
-            events,
-        );
-        let parent = super::super::document(
-            &state.storage,
-            &state.blobs,
-            tokio::runtime::Handle::current(),
-            &page,
-            crate::js::TraversableState::SHOWN,
-        )
-        .unwrap();
-        state.realm_origins.insert(0, parent.client().origin());
-        state
-            .service_workers
-            .document(0, &parent, state.blobs.clone(), state.blob_agent);
-        for (context, id, document_url, sandboxed, allowed) in [
-            (1, "plain", page.clone(), false, true),
-            (2, "sandboxed", page.clone(), true, false),
-            (
-                3,
-                "data",
-                url::Url::parse("data:text/html,opaque").unwrap(),
-                false,
-                false,
-            ),
-            (
-                4,
-                "blank",
-                url::Url::parse("about:blank").unwrap(),
-                false,
-                true,
-            ),
-        ] {
-            let node = dom.borrow().get_by_id(id).unwrap();
-            let creation = if id == "blank" {
-                page.clone()
-            } else {
-                document_url.clone()
-            };
-            let origin = if id == "blank" {
-                parent.client().origin()
-            } else {
-                url::Origin::new_opaque()
-            };
-            state.window_request_urls.insert(context, creation);
-            state.window_parents.insert(context, 0);
-            state.realm_origins.insert(context, origin);
-            if sandboxed {
-                state.sandboxed_origins.insert(context);
-            }
-            super::super::child_document(&mut state, context, 0, node, document_url);
-            let context = for_context(&state, context).unwrap();
-            let mut request = Request::subresource(target.clone(), &page, "image", None);
-            request.service_worker = Some(context.clone());
-            context.apply_client_origin(&mut request);
-            let response = crate::http::fetch(&request).await;
-            if allowed {
-                assert_eq!(context.client_url(&page), Some(page.clone()), "{id}");
-                assert_eq!(response.unwrap().body, b"local context resource", "{id}");
-            } else {
-                assert_eq!(context.client_url(&page).unwrap().scheme(), "about", "{id}");
-                assert!(response.unwrap_err().contains("non-file document"), "{id}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn worker_context_keeps_owner_cookie_site_for_data_and_blob_scripts() {
-        let owner_url = url::Url::parse("https://cookie-owner.test/page").unwrap();
-        let storage = crate::js::WebStorage::default();
-        let blobs = crate::js::BlobMap::default();
-        let owner = super::super::document(
-            &storage,
-            &blobs,
-            tokio::runtime::Handle::current(),
-            &owner_url,
-            crate::js::TraversableState::SHOWN,
-        )
-        .unwrap();
-        let registry = owner.client().registry().unwrap();
-        for (kind, script_url, worker) in [
-            (
-                sw::ClientKind::Worker,
-                "data:text/javascript,void%200",
-                true,
-            ),
-            (
-                sw::ClientKind::Worker,
-                "blob:https://cookie-owner.test/script",
-                true,
-            ),
-            (
-                sw::ClientKind::Sharedworker,
-                "blob:https://cookie-owner.test/shared",
-                true,
-            ),
-            (sw::ClientKind::Window, "data:text/html,opaque", false),
-            (
-                sw::ClientKind::Window,
-                "blob:https://cookie-owner.test/document",
-                false,
-            ),
-        ] {
-            let script = url::Url::parse(script_url).unwrap();
-            let origin = if script.scheme() == "data" {
-                url::Origin::new_opaque()
-            } else {
-                owner_url.origin()
-            };
-            let client = registry
-                .reserve_client_with_origin(
-                    origin.ascii_serialization(),
-                    script.clone(),
-                    origin.clone(),
-                    false,
-                )
-                .unwrap();
-            client.configure(kind, sw::WindowState::default());
-            let document = sw::DocumentClient::new(client);
-            let context = for_document(&document).unwrap();
-            let mut request =
-                Request::subresource(owner_url.join("asset").unwrap(), &script, "empty", None);
-            let cookies = crate::http::CookieContext::subresource(&owner_url);
-            let owner_site = cookies.top_level_site.clone();
-            // Even an incoming false ancestor flag cannot make a worker a
-            // top-level Window and erase its owner's site during population.
-            assert!(!cookies.cross_site_ancestor);
-            request.cookie_context = Some(cookies);
-            request.fetch_policy = Some(crate::http::FetchPolicy {
-                origin: script,
-                mode: crate::http::RequestMode::Cors,
-                credentials: crate::http::CredentialsMode::Include,
-            });
-            context.apply_client_origin(&mut request);
-            let cookies = request.cookie_context.unwrap();
-            assert_eq!(
-                cookies.top_level_site,
-                if worker || origin.is_tuple() {
-                    owner_site
-                } else {
-                    None
-                },
-                "{kind:?} {script_url}"
-            );
-            let effective = request.fetch_policy.unwrap().origin;
-            if origin.is_tuple() {
-                assert_eq!(effective.scheme(), "https", "{script_url}");
-                assert_eq!(effective.origin(), owner_url.origin());
-            } else {
-                assert_eq!(effective.scheme(), "about", "{script_url}");
-            }
-            assert_eq!(cookies.client, Some(effective));
-        }
-    }
-}
-
 type Head = Result<Option<(Response, Option<BodyStream>)>, String>;
 type Piece = Result<Option<Vec<u8>>, String>;
 type PreloadResult = Result<(Response, Option<BodyStream>), crate::http::TimedFetchError>;
@@ -1007,4 +761,250 @@ fn response_head<'s>(
         },
         body,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_file_context_preserves_native_resources_without_origin_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resource.txt");
+        std::fs::write(&path, "local context resource").unwrap();
+        let target = url::Url::from_file_path(&path).unwrap();
+        let page = target.join("index.html").unwrap();
+        let storage = crate::js::WebStorage::default();
+        let blobs = crate::js::BlobMap::default();
+        let document = super::super::document(
+            &storage,
+            &blobs,
+            tokio::runtime::Handle::current(),
+            &page,
+            crate::js::TraversableState::SHOWN,
+        )
+        .unwrap();
+        let context = for_document(&document).unwrap();
+        assert!(document.client().local_file_access());
+        assert_eq!(context.client_url(&page), Some(page.clone()));
+        assert!(!crate::http::same_origin_for_host(&page, &target));
+        let mut request = Request::subresource(target.clone(), &page, "script", None);
+        request.service_worker = Some(context.clone());
+        context.apply_client_origin(&mut request);
+        assert_eq!(request.timing_client, Some(page.clone()));
+        assert_eq!(
+            crate::http::fetch(&request).await.unwrap().body,
+            b"local context resource"
+        );
+        // The same native provenance never turns file origins into tuple
+        // origins. Fetch same-origin/CORS modes still fail before file I/O.
+        for mode in [
+            crate::http::RequestMode::Cors,
+            crate::http::RequestMode::SameOrigin,
+        ] {
+            request.fetch_policy = Some(crate::http::FetchPolicy {
+                origin: page.clone(),
+                mode,
+                credentials: crate::http::CredentialsMode::Omit,
+            });
+            let error = crate::http::fetch(&request).await.unwrap_err();
+            assert!(
+                error.contains("same-origin") || error.contains("CORS"),
+                "{error}"
+            );
+        }
+        // Initial Window reuse transfers native document metadata, including
+        // this permission, without transferring the reserved client id.
+        let initial = document
+            .client()
+            .registry()
+            .unwrap()
+            .reserve_client_with_origin(
+                "null".into(),
+                url::Url::parse("about:blank").unwrap(),
+                document.client().origin(),
+                false,
+            )
+            .unwrap();
+        initial.adopt_initial_navigation(&document.client());
+        assert!(initial.local_file_access());
+        initial.discard();
+        assert!(!initial.local_file_access());
+        document
+            .client()
+            .set_document_origin(url::Origin::new_opaque());
+        assert!(!document.client().local_file_access());
+        assert_eq!(context.client_url(&page).unwrap().scheme(), "about");
+    }
+
+    #[tokio::test]
+    async fn local_file_context_denies_sandboxed_and_other_opaque_documents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resource.txt");
+        std::fs::write(&path, "local context resource").unwrap();
+        let target = url::Url::from_file_path(path).unwrap();
+        let page = target.join("index.html").unwrap();
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<iframe id=plain></iframe><iframe id=sandboxed sandbox=allow-scripts></iframe>\
+             <iframe id=data></iframe><iframe id=blank></iframe>",
+        )));
+        let mut state = HostState::new(dom.clone(), Rc::new(RealmClock::new()));
+        let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+        state.enable_network(
+            page.clone(),
+            tokio::runtime::Handle::current(),
+            Arc::new(crate::http::PageCache::default()),
+            events,
+        );
+        let parent = super::super::document(
+            &state.storage,
+            &state.blobs,
+            tokio::runtime::Handle::current(),
+            &page,
+            crate::js::TraversableState::SHOWN,
+        )
+        .unwrap();
+        state.realm_origins.insert(0, parent.client().origin());
+        state
+            .service_workers
+            .document(0, &parent, state.blobs.clone(), state.blob_agent);
+        for (context, id, document_url, sandboxed, allowed) in [
+            (1, "plain", page.clone(), false, true),
+            (2, "sandboxed", page.clone(), true, false),
+            (
+                3,
+                "data",
+                url::Url::parse("data:text/html,opaque").unwrap(),
+                false,
+                false,
+            ),
+            (
+                4,
+                "blank",
+                url::Url::parse("about:blank").unwrap(),
+                false,
+                true,
+            ),
+        ] {
+            let node = dom.borrow().get_by_id(id).unwrap();
+            let creation = if id == "blank" {
+                page.clone()
+            } else {
+                document_url.clone()
+            };
+            let origin = if id == "blank" {
+                parent.client().origin()
+            } else {
+                url::Origin::new_opaque()
+            };
+            state.window_request_urls.insert(context, creation);
+            state.window_parents.insert(context, 0);
+            state.realm_origins.insert(context, origin);
+            if sandboxed {
+                state.sandboxed_origins.insert(context);
+            }
+            super::super::child_document(&mut state, context, 0, node, document_url);
+            let context = for_context(&state, context).unwrap();
+            let mut request = Request::subresource(target.clone(), &page, "image", None);
+            request.service_worker = Some(context.clone());
+            context.apply_client_origin(&mut request);
+            let response = crate::http::fetch(&request).await;
+            if allowed {
+                assert_eq!(context.client_url(&page), Some(page.clone()), "{id}");
+                assert_eq!(response.unwrap().body, b"local context resource", "{id}");
+            } else {
+                assert_eq!(context.client_url(&page).unwrap().scheme(), "about", "{id}");
+                assert!(response.unwrap_err().contains("non-file document"), "{id}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_context_keeps_owner_cookie_site_for_data_and_blob_scripts() {
+        let owner_url = url::Url::parse("https://cookie-owner.test/page").unwrap();
+        let storage = crate::js::WebStorage::default();
+        let blobs = crate::js::BlobMap::default();
+        let owner = super::super::document(
+            &storage,
+            &blobs,
+            tokio::runtime::Handle::current(),
+            &owner_url,
+            crate::js::TraversableState::SHOWN,
+        )
+        .unwrap();
+        let registry = owner.client().registry().unwrap();
+        for (kind, script_url, worker) in [
+            (
+                sw::ClientKind::Worker,
+                "data:text/javascript,void%200",
+                true,
+            ),
+            (
+                sw::ClientKind::Worker,
+                "blob:https://cookie-owner.test/script",
+                true,
+            ),
+            (
+                sw::ClientKind::Sharedworker,
+                "blob:https://cookie-owner.test/shared",
+                true,
+            ),
+            (sw::ClientKind::Window, "data:text/html,opaque", false),
+            (
+                sw::ClientKind::Window,
+                "blob:https://cookie-owner.test/document",
+                false,
+            ),
+        ] {
+            let script = url::Url::parse(script_url).unwrap();
+            let origin = if script.scheme() == "data" {
+                url::Origin::new_opaque()
+            } else {
+                owner_url.origin()
+            };
+            let client = registry
+                .reserve_client_with_origin(
+                    origin.ascii_serialization(),
+                    script.clone(),
+                    origin.clone(),
+                    false,
+                )
+                .unwrap();
+            client.configure(kind, sw::WindowState::default());
+            let document = sw::DocumentClient::new(client);
+            let context = for_document(&document).unwrap();
+            let mut request =
+                Request::subresource(owner_url.join("asset").unwrap(), &script, "empty", None);
+            let cookies = crate::http::CookieContext::subresource(&owner_url);
+            let owner_site = cookies.top_level_site.clone();
+            // Even an incoming false ancestor flag cannot make a worker a
+            // top-level Window and erase its owner's site during population.
+            assert!(!cookies.cross_site_ancestor);
+            request.cookie_context = Some(cookies);
+            request.fetch_policy = Some(crate::http::FetchPolicy {
+                origin: script,
+                mode: crate::http::RequestMode::Cors,
+                credentials: crate::http::CredentialsMode::Include,
+            });
+            context.apply_client_origin(&mut request);
+            let cookies = request.cookie_context.unwrap();
+            assert_eq!(
+                cookies.top_level_site,
+                if worker || origin.is_tuple() {
+                    owner_site
+                } else {
+                    None
+                },
+                "{kind:?} {script_url}"
+            );
+            let effective = request.fetch_policy.unwrap().origin;
+            if origin.is_tuple() {
+                assert_eq!(effective.scheme(), "https", "{script_url}");
+                assert_eq!(effective.origin(), owner_url.origin());
+            } else {
+                assert_eq!(effective.scheme(), "about", "{script_url}");
+            }
+            assert_eq!(cookies.client, Some(effective));
+        }
+    }
 }

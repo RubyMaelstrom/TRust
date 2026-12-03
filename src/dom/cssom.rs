@@ -534,8 +534,8 @@ fn background_position_value(x: &str, y: &str) -> Option<String> {
     )
 }
 
-/// CSS Backgrounds 4 #bg-size-serialization. Emit both dimensions,
-/// supplying the omitted height, or the single aspect-ratio keyword.
+/// CSS Backgrounds 4 #bg-size-serialization. Emit both dimensions, including
+/// the default `auto auto` pair. `cover` and `contain` each use one keyword.
 fn background_size_value(value: &str, length: impl Fn(&str) -> Option<String>) -> Option<String> {
     let size = |part: &str| {
         if part.eq_ignore_ascii_case("auto") {
@@ -581,11 +581,15 @@ pub(super) fn computed_background_longhand<B: StyleBackend + ?Sized>(
         let size = background_size_value(value, |part| length(part, 0.0));
         return Some(size.unwrap_or_else(|| "auto auto".into()));
     }
-    let (start, end, logical_start, logical_end) = match name {
-        "background-position-x" => ("left", "right", "x-start", "x-end"),
-        "background-position-y" => ("top", "bottom", "y-start", "y-end"),
+    let (start, end) = match name {
+        "background-position-x" => ("left", "right"),
+        "background-position-y" => ("top", "bottom"),
         _ => return None,
     };
+    // An explicitly inherited value can reach this helper before the
+    // ordinary resolved style path. Use the declaration owner's writing mode.
+    let physical = dom.physical_background_position(id, pseudo, name, value);
+    let value = physical.as_deref().unwrap_or(value);
     let offset = |part: &str| length(part, f64::NEG_INFINITY);
     let layers = split_top_level_commas(value)
         .into_iter()
@@ -605,14 +609,6 @@ pub(super) fn computed_background_longhand<B: StyleBackend + ?Sized>(
                 (Some(edge), Some(amount)) if edge == end => {
                     let from_start = format!("calc(100% - {amount})");
                     offset(&from_start)
-                }
-                (Some(edge), amount) if edge == logical_start || edge == logical_end => {
-                    // Logical edges belong to the axis longhand's grammar.
-                    // Preserve the edge along with its computed offset.
-                    match amount {
-                        Some(amount) => Some(format!("{edge} {}", offset(amount)?)),
-                        None => Some(edge.to_owned()),
-                    }
                 }
                 (None, None) => offset(first),
                 _ => None,
@@ -2998,6 +2994,121 @@ mod tests {
         assert_eq!(get("background-position", &unequal), "");
         let priority = parse("background: none; background-position-y: 20px !important");
         assert_eq!(get("background-position", &priority), "");
+    }
+
+    #[test]
+    fn logical_background_positions_follow_writing_mode_for_each_layer() {
+        // CSS Values 5 #position and CSS Writing Modes 4
+        // #logical-to-physical (CSSWG snapshot 5e83e63e7561).
+        for (mode, direction, orientation, x, y) in [
+            ("horizontal-tb", "ltr", "mixed", "0%, 100%", "0%, 100%"),
+            ("horizontal-tb", "RTL", "mixed", "100%, 0%", "0%, 100%"),
+            ("vertical-rl", "ltr", "mixed", "100%, 0%", "0%, 100%"),
+            ("vertical-lr", "rtl", "mixed", "0%, 100%", "100%, 0%"),
+            ("vertical-rl", "rtl", "upright", "100%, 0%", "0%, 100%"),
+            ("sideways-rl", "rtl", "mixed", "100%, 0%", "100%, 0%"),
+            ("sideways-lr", "ltr", "mixed", "0%, 100%", "100%, 0%"),
+            ("sideways-lr", "rtl", "mixed", "0%, 100%", "0%, 100%"),
+        ] {
+            let dom = Dom::parse_document(&format!(
+                r#"<!doctype html><div id=test style="font-size:40px;
+                writing-mode:{mode};--dir:{direction};direction:var(--dir);text-orientation:{orientation};
+                background-position-x:.5em, X-START, x-end; background-position-y:.5em, y\2d start, y-end">
+                <div id=single style="background-position-x:x-start;background-position-y:y-start"></div>
+                </div>"#,
+            ));
+            let id = dom.get_by_id("test").unwrap();
+            let single = dom.get_by_id("single").unwrap();
+            for (axis, expected) in [("background-position-x", x), ("background-position-y", y)] {
+                assert_eq!(
+                    dom.cssom_resolved_value(id, axis).unwrap(),
+                    format!("20px, {expected}"),
+                    "{mode} / {direction} / {orientation}",
+                );
+                assert_eq!(
+                    dom.cssom_resolved_value(single, axis).as_deref(),
+                    expected.split(", ").next(),
+                    "{mode} / {direction} / {orientation}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_background_positions_keep_the_declaring_elements_physical_edge() {
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            #parent { direction: rtl; font-size: 40px;
+                      --edge: x-start calc(10% + 1em); background-position-x: var(--edge); }
+            #child { direction: ltr; font-size: 12px; background-position-x: inherit; }
+            #child::before { content: ""; direction: rtl; background-position-x: x-start 25%; }
+            </style><div id=parent><div id=child></div></div>"#,
+        );
+        for id in ["parent", "child"] {
+            let id = dom.get_by_id(id).unwrap();
+            assert_eq!(
+                dom.cssom_resolved_value(id, "background-position-x")
+                    .as_deref(),
+                Some("calc(90% - 40px)"),
+            );
+            assert_eq!(
+                dom.cssom_resolved_value(id, "background-position")
+                    .as_deref(),
+                Some("calc(90% - 40px) 0%"),
+            );
+        }
+        let child = dom.get_by_id("child").unwrap();
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(child, PseudoEl::Before, "background-position-x")
+                .as_deref(),
+            Some("75%"),
+        );
+    }
+
+    #[test]
+    fn background_size_serializes_both_auto_dimensions_per_layer() {
+        // CSS Backgrounds 4 #bg-size-serialization (CSSWG snapshot 5e83e63e)
+        // requires two dimensions in specified and computed values. The
+        // background shorthand can still omit a layer's initial size pair.
+        let mut dom = Dom::parse_document("<!doctype html><div id=target></div>");
+        let node = dom.get_by_id("target").unwrap();
+        let computed = |dom: &Dom| dom.cssom_resolved_value(node, "background-size");
+        assert_eq!(computed(&dom).as_deref(), Some("auto auto"));
+
+        for (source, size, background) in [
+            ("background-size: auto", "auto auto", ""),
+            ("background-size: auto auto", "auto auto", ""),
+            ("background: none", "auto auto", "none"),
+            (
+                "background: border-area text",
+                "auto auto",
+                "border-area text",
+            ),
+            (
+                "background: 0% 0% / auto, 0% 0% / 20%, 0% 0% / cover",
+                "auto auto, 20% auto, cover",
+                "none, 0% 0% / 20% auto, 0% 0% / cover",
+            ),
+            (
+                "background-image: none, none; background-size: auto, 20%, auto auto",
+                "auto auto, 20% auto, auto auto",
+                "",
+            ),
+        ] {
+            let declarations = parse(source);
+            assert_eq!(get("background-size", &declarations), size, "{source}");
+            assert_eq!(get("background", &declarations), background, "{source}");
+            let serialized = dom.set_cssom_inline(node, declarations);
+            assert_eq!(
+                get("background-size", &parse(&serialized)),
+                size,
+                "{source}"
+            );
+            assert_eq!(computed(&dom).as_deref(), Some(size), "{source}");
+        }
+
+        dom.set_cssom_inline(node, parse("background-size: initial"));
+        assert_eq!(computed(&dom).as_deref(), Some("auto auto"));
     }
 
     #[test]

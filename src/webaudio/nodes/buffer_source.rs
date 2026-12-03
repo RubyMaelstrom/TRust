@@ -110,8 +110,7 @@ impl Processor for BufferSource {
                 return false;
             }
         };
-        let channels = content.channels.len();
-        output.reset(channels, frames);
+        output.reset(content.channels.len(), frames);
         let computed_rate = playback_rate * 2f64.powf(detune / 1200.0);
         let buffer_rate = f64::from(content.rate);
         let length = content.length;
@@ -190,8 +189,7 @@ impl Processor for BufferSource {
                 } else {
                     None
                 };
-                for channel in 0..channels {
-                    let data = &content.channels[channel];
+                for (channel, data) in content.channels.iter().enumerate() {
                     let current = f64::from(data[whole]);
                     let following = next.map_or(0.0, |next| f64::from(data[next]));
                     output.channel_mut(channel)[index] = if fraction == 0.0 {

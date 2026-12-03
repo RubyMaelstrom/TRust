@@ -118,8 +118,8 @@ impl Processor for Compressor {
             reduction_gain = compressor_gain * makeup;
             // The pre-delayed signal, read with linear interpolation.
             let write = self.delay_write;
-            for channel in 0..channels {
-                self.delay[channel][write] = input.channel(channel)[index];
+            for (channel, line) in self.delay.iter_mut().enumerate() {
+                line[write] = input.channel(channel)[index];
             }
             let mut read = write as f64 - delay_frames;
             while read < 0.0 {
@@ -129,8 +129,7 @@ impl Processor for Compressor {
             let fraction = read - base;
             let base = base as usize;
             let next = if base + 1 == size { 0 } else { base + 1 };
-            for channel in 0..channels {
-                let line = &self.delay[channel];
+            for (channel, line) in self.delay.iter().enumerate() {
                 let (a, b) = (f64::from(line[base]), f64::from(line[next]));
                 let value = ((a + (b - a) * fraction) * reduction_gain) as f32;
                 audible |= value != 0.0;

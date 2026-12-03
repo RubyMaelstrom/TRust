@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run a pinned CSS WPT subset in trust-headless; fail on any failure or timeout.
 
-Uses upstream testharness.js and assertions, with a local completion reporter.
-This is a focused standalone runner, not full WPT/wptrunner product integration.
+Uses upstream testharness.js, TRust's background serialization expectation
+corrections, and a local completion reporter.
 """
 
 import argparse
@@ -12,13 +12,16 @@ import hashlib
 import http.server
 import json
 import pathlib
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
 
 
 REVISION = "a4621c409d75116bd06b82a382a1acb104ffe881"
+EXPECTATIONS_PATCH = pathlib.Path(__file__).resolve().parents[1] / "docs/patches/css-backgrounds-serialization.patch"
 TESTS = [
     "css/css-properties-values-api/" + name + ".html"
     for name in (
@@ -31,11 +34,20 @@ TESTS = [
     )
 ] + [
     "css/css-variables/variable-cycles.html",
-    "css/css-backgrounds/parsing/background-shorthand-serialization.html",
+] + [
+    f"css/css-backgrounds/parsing/{name}.html"
+    for name in (
+        "background-shorthand-serialization", "background-valid", "background-invalid",
+        "background-clip-valid", "background-clip-invalid", "background-clip-computed",
+        "background-position-computed", "background-position-x-computed",
+        "background-position-y-computed", "background-size-computed",
+    )
 ]
 RESOURCES = [
     "resources/testharness.js", "resources/testharnessreport.js",
     "css/css-properties-values-api/resources/utils.js",
+    "css/support/parsing-testcommon.js", "css/support/shorthand-testcommon.js",
+    "css/support/computed-testcommon.js",
 ]
 REPORTER = b"""
 ;add_completion_callback(function(tests,status){
@@ -103,11 +115,11 @@ def main():
     with args.binary.open("rb") as binary:
         for chunk in iter(lambda: binary.read(1024 * 1024), b""):
             digest.update(chunk)
-    root = args.cache.resolve() / REVISION
+    cache = args.cache.resolve() / REVISION
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     for path in TESTS + RESOURCES:
-        dest = root / path
+        dest = cache / path
         if dest.is_file():
             continue
         if args.offline:
@@ -116,9 +128,21 @@ def main():
         url = f"https://raw.githubusercontent.com/web-platform-tests/wpt/{REVISION}/{path}"
         with urllib.request.urlopen(url, timeout=30) as response:
             data = response.read()
-        temporary = dest.with_suffix(dest.suffix + ".tmp")
-        temporary.write_bytes(data)
-        temporary.replace(dest)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+            temporary = pathlib.Path(temp) / dest.name
+            temporary.write_bytes(data)
+            temporary.replace(dest)
+    patch = EXPECTATIONS_PATCH.read_bytes()
+    with tempfile.TemporaryDirectory(prefix="trust-css-wpt-") as temp:
+        root = pathlib.Path(temp)
+        for path in TESTS + RESOURCES:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cache / path, root / path)
+        subprocess.run(["git", "apply", "--no-index", "-"], input=patch, cwd=root, check=True)
+        return run_suite(args, root, output, digest.hexdigest(), hashlib.sha256(patch).hexdigest())
+
+
+def run_suite(args, root, output, binary_sha256, patch_sha256):
     server = Server(root)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -169,7 +193,8 @@ def main():
         thread.join()
     summary = {
         "revision": REVISION, "binary": str(args.binary.resolve()),
-        "binary_sha256": digest.hexdigest(),
+        "binary_sha256": binary_sha256,
+        "expectations_patch": EXPECTATIONS_PATCH.name, "patch_sha256": patch_sha256,
         "passed": sum(result["passed"] for result in results),
         "failed": sum(result["failed"] for result in results),
         "incomplete": sum(not result["complete"] for result in results),

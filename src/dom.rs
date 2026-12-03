@@ -5828,10 +5828,8 @@ impl Dom {
         }
         let names: Vec<_> = attrs
             .iter()
-            .filter_map(|attr| {
-                (attr.name.ns.is_empty() && attr.name.local.starts_with("on"))
-                    .then(|| attr.name.local.clone())
-            })
+            .filter(|attr| attr.name.ns.is_empty() && attr.name.local.starts_with("on"))
+            .map(|attr| attr.name.local.clone())
             .collect();
         if names.is_empty() {
             return false;
@@ -7173,20 +7171,101 @@ impl Dom {
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     fn logical_property(&self, id: NodeId, pseudo: Option<PseudoEl>, name: &str) -> Option<String> {
-        logical_to_physical(name)?;
+        let default = logical_to_physical(name)?;
+        let sides = self.flow_relative_sides(id, pseudo);
+        // CSS Logical 1 #box pairs each logical longhand with the
+        // corresponding physical declaration in the element's writing mode.
+        Some(
+            default
+                .split('-')
+                .map(|part| match part {
+                    "left" => sides.inline[0],
+                    "right" => sides.inline[1],
+                    "top" => sides.block[0],
+                    "bottom" => sides.block[1],
+                    "width" if !sides.horizontal && name.ends_with("size") => "height",
+                    "height" if !sides.horizontal && name.ends_with("size") => "width",
+                    _ => part,
+                })
+                .collect::<Vec<_>>()
+                .join("-"),
+        )
+    }
+
+    fn flow_relative_sides(&self, id: NodeId, pseudo: Option<PseudoEl>) -> FlowRelativeSides {
         let value = |property| {
-            match pseudo {
+            let mut value = match pseudo {
                 Some(which) => self.pseudo_layout_value(id, which, property),
                 None => self.computed_value_resolved(id, property),
             }
-            .unwrap_or_default()
+            .unwrap_or_default();
+            // A substituted keyword can retain its casing and escapes.
+            if value.contains('\\') {
+                value = properties::ident(&value).unwrap_or_default();
+            }
+            value.make_ascii_lowercase();
+            value
         };
-        logical_physical_name(
-            name,
+        FlowRelativeSides::of(
             &value("writing-mode"),
             &value("direction"),
             &value("text-orientation"),
         )
+    }
+
+    /// CSS Values 5 #position maps logical directions on each physical axis.
+    /// Resolve the origin before serializing an offset or using it in paint.
+    /// Each item keeps its place in the list (CSS Backgrounds 4 #layering).
+    fn physical_background_position(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+        value: &str,
+    ) -> Option<String> {
+        let (axis, logical) = match name {
+            "background-position-x" => (b'x', ["x-start", "x-end"]),
+            "background-position-y" => (b'y', ["y-start", "y-end"]),
+            _ => return None,
+        };
+        if !value.contains('\\')
+            && !value
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0].eq_ignore_ascii_case(&axis) && pair[1] == b'-')
+        {
+            return None;
+        }
+        let mut sides = None;
+        let layers: Vec<_> = split_top_level_commas(value)
+            .into_iter()
+            .map(|layer| {
+                let layer = layer.trim();
+                let mut parser = cssparser::Parser::new(layer);
+                let index = parser.expect_ident().ok().and_then(|name| {
+                    logical
+                        .iter()
+                        .position(|edge| name.eq_ignore_ascii_case(edge))
+                });
+                let Some(index) = index else {
+                    return Cow::Borrowed(layer);
+                };
+                let sides = sides.get_or_insert_with(|| self.flow_relative_sides(id, pseudo));
+                let edges = if (axis == b'x') == sides.horizontal {
+                    sides.inline
+                } else {
+                    sides.block
+                };
+                parser.skip_whitespace();
+                let offset = &layer[parser.position().byte_index()..];
+                if offset.is_empty() {
+                    Cow::Borrowed(edges[index])
+                } else {
+                    Cow::Owned(format!("{} {offset}", edges[index]))
+                }
+            })
+            .collect();
+        sides.map(|_| layers.join(", "))
     }
 }
 
@@ -7830,7 +7909,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     })
                     .flatten()
             }),
-            None => Some(value),
+            None => Some(
+                self.physical_background_position(id, None, name, &value)
+                    .unwrap_or(value),
+            ),
         }
     }
 }
@@ -10813,6 +10895,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         } else {
             value
         };
+        let value = value.map(|value| {
+            self.physical_background_position(id, Some(which), prop, &value)
+                .unwrap_or(value)
+        });
         if which.is_slider() && prop == "font-size" {
             let parent = self.pseudo_parent_font_px(id, which);
             let size = value.as_deref().map_or(FONT_SIZE_INITIAL, |value| {
@@ -21016,54 +21102,47 @@ fn logical_mapping_group(property: &str) -> Option<(&'static str, bool)> {
     Some((group, mapped.is_some()))
 }
 
-/// CSS Writing Modes 4 #logical-directions / CSS Logical 1 #box. Parsing
-/// preserves flow-relative longhands; only the computed writing mode selects
-/// which physical declaration participates in the same cascade group.
-fn logical_physical_name(
-    property: &str,
-    writing_mode: &str,
-    direction: &str,
-    orientation: &str,
-) -> Option<String> {
-    let horizontal = !matches!(
-        writing_mode,
-        "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
-    );
-    let rtl = direction == "rtl"
-        && !(orientation == "upright" && matches!(writing_mode, "vertical-rl" | "vertical-lr"));
-    let (block_start, block_end) = if horizontal {
-        ("top", "bottom")
-    } else if matches!(writing_mode, "vertical-rl" | "sideways-rl") {
-        ("right", "left")
-    } else {
-        ("left", "right")
-    };
-    let (mut inline_start, mut inline_end) = if horizontal {
-        ("left", "right")
-    } else if writing_mode == "sideways-lr" {
-        ("bottom", "top")
-    } else {
-        ("top", "bottom")
-    };
-    if rtl {
-        std::mem::swap(&mut inline_start, &mut inline_end);
+struct FlowRelativeSides {
+    horizontal: bool,
+    inline: [&'static str; 2],
+    block: [&'static str; 2],
+}
+
+impl FlowRelativeSides {
+    /// CSS Writing Modes 4 #logical-to-physical maps the start and end of
+    /// each flow-relative axis by writing mode and used direction.
+    fn of(writing_mode: &str, direction: &str, orientation: &str) -> Self {
+        let writing_mode = writing_mode.trim();
+        let horizontal = !matches!(
+            writing_mode,
+            "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+        );
+        let rtl = direction.trim() == "rtl"
+            && !(orientation.trim() == "upright"
+                && matches!(writing_mode, "vertical-rl" | "vertical-lr"));
+        let block = if horizontal {
+            ["top", "bottom"]
+        } else if matches!(writing_mode, "vertical-rl" | "sideways-rl") {
+            ["right", "left"]
+        } else {
+            ["left", "right"]
+        };
+        let mut inline = if horizontal {
+            ["left", "right"]
+        } else if writing_mode == "sideways-lr" {
+            ["bottom", "top"]
+        } else {
+            ["top", "bottom"]
+        };
+        if rtl {
+            inline.swap(0, 1);
+        }
+        Self {
+            horizontal,
+            inline,
+            block,
+        }
     }
-    let default = logical_to_physical(property)?;
-    Some(
-        default
-            .split('-')
-            .map(|part| match part {
-                "left" => inline_start,
-                "right" => inline_end,
-                "top" => block_start,
-                "bottom" => block_end,
-                "width" if !horizontal && property.ends_with("size") => "height",
-                "height" if !horizontal && property.ends_with("size") => "width",
-                _ => part,
-            })
-            .collect::<Vec<_>>()
-            .join("-"),
-    )
 }
 
 /// The two-value logical shorthands (`margin-inline: <start> <end>?`, …) →

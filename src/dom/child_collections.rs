@@ -193,12 +193,12 @@ impl Dom {
             return;
         };
         let data = &self.nodes[child].data;
-        for kind in 0..2 {
+        for (kind, count) in row.counts.iter_mut().enumerate() {
             if included(data, kind == 1) {
                 if inserted {
-                    row.counts[kind] += 1;
+                    *count += 1;
                 } else {
-                    row.counts[kind] -= 1;
+                    *count -= 1;
                 }
             }
         }

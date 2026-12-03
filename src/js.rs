@@ -6,6 +6,7 @@
 use crate::dom::Dom;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::error::TrySendError;
 
 /// What a page's scripts did, for status and diagnostics.
 #[derive(Default, Clone)]
@@ -1496,22 +1497,22 @@ impl PageHandle {
             .requires_decision()
     }
 
-    pub fn try_send_user(
-        &self,
-        command: PageCmd,
-    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<PageCmd>> {
+    /// Queue one user interaction. A failed send returns the unsent command
+    /// with the channel's full or closed status.
+    #[allow(
+        clippy::result_large_err,
+        reason = "The public Tokio error returns the unsent command by value"
+    )]
+    pub fn try_send_user(&self, command: PageCmd) -> Result<(), TrySendError<PageCmd>> {
         debug_assert!(command.is_user_interaction());
-        self.state
-            .interactions
-            .as_ref()
-            .unwrap_or(&self.cmds)
-            .try_send(command)
+        self.user_input_sender().try_send(command)
     }
 
-    pub fn try_send_navigation_click(
-        &self,
-        node: usize,
-    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<PageCmd>> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "Navigation clicks have the same public send error as other user interactions"
+    )]
+    pub fn try_send_navigation_click(&self, node: usize) -> Result<(), TrySendError<PageCmd>> {
         // HTML #user-interaction-task-source / #event-loop-processing-model:
         // a link click is a queued task, not a committed navigation. Its
         // handler may cancel the default and retain this realm. Aborting a
@@ -1520,12 +1521,8 @@ impl PageHandle {
         self.try_send_user(PageCmd::Click(node))
     }
 
-    pub(crate) fn user_input_sender(&self) -> tokio::sync::mpsc::Sender<PageCmd> {
-        self.state
-            .interactions
-            .as_ref()
-            .unwrap_or(&self.cmds)
-            .clone()
+    pub(crate) fn user_input_sender(&self) -> &tokio::sync::mpsc::Sender<PageCmd> {
+        self.state.interactions.as_ref().unwrap_or(&self.cmds)
     }
 
     pub(crate) fn send_reserved_user(
@@ -1642,6 +1639,66 @@ impl PageHandle {
                 link: TraversableLink::for_test(Default::default()),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod page_handle_tests {
+    use super::*;
+    use tokio::sync::{mpsc, watch};
+
+    #[test]
+    fn sends_return_the_unsent_command_when_full_or_closed() {
+        let (commands, mut command_rx) = mpsc::channel(1);
+        let (interactions, mut interaction_rx) = mpsc::channel(1);
+        let (hover, _hover_rx) = watch::channel(PageHover {
+            node: None,
+            x: 0.0,
+            y: 0.0,
+            metadata: PointerMetadata::default(),
+        });
+        let page = PageHandle::from_trust_js_parts(
+            commands,
+            interactions,
+            hover,
+            TraversableLink::for_test(Default::default()),
+        );
+        page.try_send_navigation_click(1).unwrap();
+        assert!(matches!(
+            page.try_send_navigation_click(2),
+            Err(TrySendError::Full(PageCmd::Click(2)))
+        ));
+
+        let fragment = "https://example.test/#details";
+        let error = page
+            .try_send_user(PageCmd::NavigateFragment {
+                url: fragment.to_owned(),
+                replace: true,
+            })
+            .unwrap_err();
+        assert!(matches!(error, TrySendError::Full(_)));
+        assert!(matches!(interaction_rx.try_recv(), Ok(PageCmd::Click(1))));
+        page.try_send_user(error.into_inner()).unwrap();
+        let command = interaction_rx.try_recv().unwrap();
+        assert!(matches!(
+            &command,
+            PageCmd::NavigateFragment { url, replace: true } if url == fragment
+        ));
+
+        interaction_rx.close();
+        assert!(matches!(
+            page.try_send_navigation_click(3),
+            Err(TrySendError::Closed(PageCmd::Click(3)))
+        ));
+        assert!(matches!(
+            page.try_send_user(command),
+            Err(TrySendError::Closed(PageCmd::NavigateFragment { url, replace: true }))
+                if url == fragment
+        ));
+        assert!(matches!(
+            command_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 }
 

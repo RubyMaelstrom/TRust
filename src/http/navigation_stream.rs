@@ -348,7 +348,6 @@ pub(crate) fn start_page(
     crate::img::begin_document_svg_navigation();
     crate::font_system::install_page_fonts(Vec::new());
     let env = crate::js::PageEnv {
-        url: response.url.to_string(),
         referrer: response.referrer.clone(),
         referrer_policy: response_referrer_policy(&response),
         viewport,
@@ -367,7 +366,7 @@ pub(crate) fn start_page(
         fullscreen_supported,
         traversable,
         last_modified: document_last_modified(&response.url, &response.headers),
-        ..crate::js::PageEnv::bare(&response.url.to_string())
+        ..crate::js::PageEnv::bare(response.url.as_str())
     };
     let (handle, events) = crate::trust_js_backend::spawn_streamed_navigation(input, env, refresh);
     response.js = Some(crate::js::Outcome {

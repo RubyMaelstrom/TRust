@@ -17974,8 +17974,8 @@ b</xmp></body>"#;
         assert_eq!((img.col, img.width, img.height), (0, 12, 3));
         // Rows 0..3 (the float's height) each carry text, shortened into
         // [12, 40) — beside the float on EVERY row, not only the first.
-        for r in 0..3 {
-            let leftmost = out.rows[r]
+        for (row_index, row) in out.rows[..3].iter().enumerate() {
+            let leftmost = row
                 .items
                 .iter()
                 .filter(|i| i.image.is_none() && !i.text.trim().is_empty())
@@ -17984,7 +17984,7 @@ b</xmp></body>"#;
             assert_eq!(
                 leftmost,
                 Some(12),
-                "row {r} text sits just right of the float"
+                "row {row_index} text sits just right of the float"
             );
         }
         // Below the float, text returns to the left edge.

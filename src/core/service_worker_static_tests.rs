@@ -97,40 +97,39 @@ async fn static_frames_worker_reservations_and_uncontrolled_window_actions_keep_
                 .any(|path| path.starts_with("/native-failure?")),
             "{paths:?}"
         );
-        if !controller_started && let Some(page) = &inert.current {
-            if let FetchedDocument::Http(response) = &page.document
-                && response.url.path() == "/outside/parent"
-                && response.rendered.is_some()
-            {
-                assert!(
-                    inert.live_page.is_none() && response.live.is_none(),
-                    "the inert load started an actor eagerly"
-                );
-                let owner = response.service_client.as_ref().unwrap();
-                original_root = owner.client().id.clone();
-                let clients = owner.client().registry().unwrap().matching_clients(
-                    &owner.client().storage_key(),
-                    0,
-                    true,
-                    None,
-                );
-                original_sibling = clients
-                    .iter()
-                    .find(|client| client.url().path() == "/outside/sibling")
-                    .unwrap()
-                    .id
-                    .clone();
-                original_target = clients
-                    .iter()
-                    .find(|client| client.url().path() == "/scope/target")
-                    .unwrap()
-                    .id
-                    .clone();
-                assert!(clients.iter().all(|client| client.controller().is_none()));
-                controller_started = true;
-                controller
-                    .handle_action(UserAction::Navigate(format!("{}/scope/start", server.base)));
-            }
+        if !controller_started
+            && let Some(page) = &inert.current
+            && let FetchedDocument::Http(response) = &page.document
+            && response.url.path() == "/outside/parent"
+            && response.rendered.is_some()
+        {
+            assert!(
+                inert.live_page.is_none() && response.live.is_none(),
+                "the inert load started an actor eagerly"
+            );
+            let owner = response.service_client.as_ref().unwrap();
+            original_root = owner.client().id.clone();
+            let clients = owner.client().registry().unwrap().matching_clients(
+                &owner.client().storage_key(),
+                0,
+                true,
+                None,
+            );
+            original_sibling = clients
+                .iter()
+                .find(|client| client.url().path() == "/outside/sibling")
+                .unwrap()
+                .id
+                .clone();
+            original_target = clients
+                .iter()
+                .find(|client| client.url().path() == "/scope/target")
+                .unwrap()
+                .id
+                .clone();
+            assert!(clients.iter().all(|client| client.controller().is_none()));
+            controller_started = true;
+            controller.handle_action(UserAction::Navigate(format!("{}/scope/start", server.base)));
         }
         if !controlled_started && paths.iter().any(|path| path == "/controller-ready") {
             controlled_started = true;

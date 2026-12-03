@@ -3345,12 +3345,12 @@ mod tests {
             builder.push_default(StyleProperty::FontSize(16.0));
             let mut layout = builder.build(text);
             layout.break_all_lines(None);
-            let ranges = [0..text.len()];
+            let blocked_range = blocked.then_some(0..text.len());
             retain_line(
                 text,
                 &layout.lines().next().unwrap(),
                 &SynthesisPolicy::default(),
-                if blocked { &ranges } else { &[] },
+                blocked_range.as_slice(),
                 None,
             )
         }
@@ -4153,13 +4153,17 @@ mod tests {
     fn editor_restyles_while_preserving_selection_and_composition() {
         let _inputs = crate::layout2::stable_global_layout_inputs();
         let base = TextStyle::default();
-        let mut typography = FontTypography::default();
-        typography.width = 1.25;
-        typography.feature_settings.push((*b"liga", 0));
-        typography.variation_settings.push((*b"wght", 525.0));
-        let mut enlarged = base.clone();
-        enlarged.size = 32.0;
-        enlarged.typography = Some(Arc::new(typography));
+        let typography = FontTypography {
+            width: 1.25,
+            feature_settings: vec![(*b"liga", 0)],
+            variation_settings: vec![(*b"wght", 525.0)],
+            ..Default::default()
+        };
+        let enlarged = TextStyle {
+            size: 32.0,
+            typography: Some(Arc::new(typography)),
+            ..base.clone()
+        };
 
         let mut editor = TextEditor::new("ab cd", &base, 300.0, false);
         editor.select_byte_range(1, 4);

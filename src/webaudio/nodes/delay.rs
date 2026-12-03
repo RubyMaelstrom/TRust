@@ -69,12 +69,12 @@ impl Delay {
     /// Read this quantum; frame `i` was (or will be) written at `base + i`.
     fn play(&self, scope: &Scope, output: &mut Bus, params: &Params, base: usize, minimum: f64) {
         let rate = f64::from(scope.rate);
-        let delay = params.get(0);
+        let delay_times = &params.get(0).values[..scope.frames];
         let channels = self.line.channels();
         output.reset(channels, scope.frames);
-        for index in 0..scope.frames {
-            let frames = (f64::from(delay.values[index]) * rate)
-                .clamp(minimum, self.max_frames.max(minimum));
+        for (index, &delay_time) in delay_times.iter().enumerate() {
+            let frames =
+                (f64::from(delay_time) * rate).clamp(minimum, self.max_frames.max(minimum));
             let mut position = (base + index) as f64 - frames;
             while position < 0.0 {
                 position += self.size as f64;
