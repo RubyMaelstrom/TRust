@@ -2292,16 +2292,7 @@ impl Dom {
             self.dirty_attributed = false;
             self.animations.layout_pending = true;
         }
-        if !paint.is_empty() {
-            for &(id, property) in &paint {
-                self.forget_animated_value(id, property);
-                self.paint_journal.note(id);
-            }
-            // A presentation revision, not a DOM mutation: neither layout
-            // nor the hit-test geometry changes.
-            self.layout_paint_epoch = self.layout_paint_epoch.wrapping_add(1);
-            self.animations.paint_pending = true;
-        }
+        self.record_sampled_paint_changes(&paint);
         if !layout.is_empty() {
             {
                 let mut computed = self.computed_cache.borrow_mut();
@@ -2326,6 +2317,18 @@ impl Dom {
             self.dirty_attributed = false;
             self.animations.layout_pending = true;
         }
+    }
+
+    pub(super) fn record_sampled_paint_changes(&mut self, paint: &[(NodeId, usize)]) {
+        if paint.is_empty() {
+            return;
+        }
+        for &(id, property) in paint {
+            self.forget_animated_value(id, property);
+            self.paint_journal.note(id);
+        }
+        self.layout_paint_epoch = self.layout_paint_epoch.wrapping_add(1);
+        self.animations.paint_pending = true;
     }
 
     /// Evict `property` from the computed values that inherit it from `id`.

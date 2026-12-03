@@ -566,6 +566,7 @@ pub(super) struct State {
     running: FxHashMap<Key, Running>,
     completed: FxHashMap<Key, Animated>,
     values: FxHashMap<Key, String>,
+    background_color_only: bool,
     events: Vec<PendingEvent>,
     generation: u64,
     /// Endpoints computed by a parallel style pass for the next update.
@@ -656,6 +657,7 @@ impl State {
         self.running.retain(|((id, _), _), _| live(*id));
         self.completed.retain(|((id, _), _), _| live(*id));
         self.values.retain(|((id, _), _), _| live(*id));
+        self.update_sampled_value_scope();
         self.events.retain(|event| live(event.event.0));
         macro_rules! shrink {
             ($($field:ident),+ $(,)?) => {$(
@@ -690,14 +692,30 @@ impl State {
     pub(super) fn idle(&self) -> bool {
         self.running.is_empty() && self.values.is_empty()
     }
-    pub(super) fn affects_computation(&self, name: &str) -> bool {
-        !self.values.is_empty() && property_index(name).is_some()
+
+    fn update_sampled_value_scope(&mut self) {
+        self.background_color_only = self
+            .values
+            .keys()
+            .all(|&(_, property)| property_name(property) == "background-color");
     }
-    pub(super) fn value(&self, id: NodeId, name: &str) -> Option<String> {
-        if self.values.is_empty() {
+
+    fn sampled_property_index(&self, name: &str) -> Option<usize> {
+        // CSS Backgrounds 3 #background-color defines a computed color
+        // independent of other properties' base styles. Bypass the memo for
+        // this property (including explicit inheritance) while those are
+        // the only samples. Other transitions can affect e.g. relative units.
+        if self.values.is_empty() || (self.background_color_only && name != "background-color") {
             return None;
         }
-        let property = property_index(name)?;
+        property_index(name)
+    }
+
+    pub(super) fn affects_computation(&self, name: &str) -> bool {
+        self.sampled_property_index(name).is_some()
+    }
+    pub(super) fn value(&self, id: NodeId, name: &str) -> Option<String> {
+        let property = self.sampled_property_index(name)?;
         self.values.get(&((id, None), property)).cloned()
     }
 
@@ -728,10 +746,7 @@ impl State {
     /// The transition-origin value of `name` on `id`'s `which`
     /// pseudo-element.
     pub(super) fn pseudo_value(&self, id: NodeId, which: PseudoEl, name: &str) -> Option<String> {
-        if self.values.is_empty() {
-            return None;
-        }
-        let property = property_index(name)?;
+        let property = self.sampled_property_index(name)?;
         self.values.get(&((id, Some(which)), property)).cloned()
     }
     pub(super) fn retained_bytes(&self) -> usize {
@@ -1526,21 +1541,37 @@ impl Dom {
                 .chain(values.keys())
                 .filter(|key| state.values.get(key) != values.get(key))
                 .copied()
-                .collect::<FxHashSet<_>>()
-                .into_iter()
-                .filter_map(|((node, pseudo), property)| {
-                    if pseudo.is_none()
-                        && self.defer_css_compositor_change(node, property_name(property))
-                    {
-                        None
-                    } else {
-                        Some(node)
-                    }
-                })
                 .collect::<FxHashSet<_>>();
-            if !changed.is_empty() {
+            let mut paint = Vec::new();
+            let mut layout = FxHashSet::default();
+            for key @ ((node, pseudo), property) in changed {
+                let name = property_name(property);
+                if pseudo.is_none() && self.defer_css_compositor_change(node, name) {
+                    continue;
+                }
+                // CSS Transitions 1 #application samples the current cascade
+                // value. CSS Backgrounds 3 #background-color only changes
+                // paint here. Keep the terminal's retained background-fill
+                // flag valid by requiring visible colors on both samples.
+                let paints_background = |sample: &String| {
+                    matches!(values::Color::parse(self, node, sample),
+                        Some(values::Color::Value { color, .. }) if color.components[3] > 0.0)
+                };
+                if pseudo.is_none()
+                    && name == "background-color"
+                    && state.values.get(&key).is_some_and(paints_background)
+                    && values.get(&key).is_some_and(paints_background)
+                    && let Some(property) = prop_index(name)
+                {
+                    paint.push((node, property));
+                } else {
+                    layout.insert(node);
+                }
+            }
+            self.record_sampled_paint_changes(&paint);
+            if !layout.is_empty() {
                 self.layout_presentation_epoch = self.layout_presentation_epoch.wrapping_add(1);
-                self.invalidate_transition_layout(&changed.into_iter().collect::<Vec<_>>());
+                self.invalidate_transition_layout(&layout.into_iter().collect::<Vec<_>>());
                 self.hidden_cache.get_mut().slots.clear();
                 self.unattributed_geometry_change();
                 self.dirty_attributed = false;
@@ -1548,6 +1579,7 @@ impl Dom {
             }
         }
         state.values = values;
+        state.update_sampled_value_scope();
         state.now = now;
         self.transitions = state;
         if let Some(start) = diagnostic
@@ -1687,6 +1719,50 @@ mod tests {
                     .iter()
                     .any(|(_, p, kind, _, _)| *p == property && *kind == "transitionend"),
                 "{property}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_transition_repaints_between_visible_samples() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+                #box { background-color: transparent; transition: background-color 1s linear }
+                #box.on { background-color: rgb(0, 0, 200) }
+                #child { background-color: inherit }
+            </style><div id=box><span id=child>text</span></div>"#,
+        );
+        dom.set_viewport_px(640., 480.);
+        let id = dom.get_by_id("box").unwrap();
+        let child = dom.get_by_id("child").unwrap();
+        let background = |dom: &Dom, node| dom.computed_value_resolved(node, "background-color");
+        dom.update_css_transitions(0.);
+        dom.set_attr(id, "class", "on");
+        dom.update_css_transitions(1.);
+
+        // Crossing the transparent endpoint can change the terminal's fill
+        // flag. Subsequent visible samples keep the geometry and fill flag.
+        let transparent = dom.layout_presentation_epoch();
+        dom.update_css_transitions(1.25);
+        let visible = dom.layout_presentation_epoch();
+        assert_ne!(transparent, visible);
+        assert_eq!(
+            background(&dom, child).as_deref(),
+            Some("rgba(0, 0, 200, 0.25)")
+        );
+        let _ = dom.take_css_animation_updates();
+        let paint = dom.layout_paint_epoch();
+
+        dom.update_css_transitions(1.5);
+        assert_eq!(dom.layout_presentation_epoch(), visible);
+        assert_ne!(dom.layout_paint_epoch(), paint);
+        assert_eq!(dom.take_css_animation_updates(), (true, false));
+        assert!(dom.transitions.affects_computation("background-color"));
+        assert!(!dom.transitions.affects_computation("width"));
+        for node in [id, child] {
+            assert_eq!(
+                background(&dom, node).as_deref(),
+                Some("rgba(0, 0, 200, 0.5)")
             );
         }
     }
