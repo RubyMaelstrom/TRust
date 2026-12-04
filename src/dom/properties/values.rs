@@ -143,10 +143,16 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
         return None;
     }
     // Each physical/logical axis independently selects its nearest eligible
-    // query container (CSS Conditional 5 #container-lengths).
+    // query container (CSS Conditional 5 #container-lengths). For a
+    // pseudo-element the originating element is also a candidate
+    // (#container-queries).
     let resolve = |axis: usize| {
         if let Some(dom) = ctx.dom {
-            let mut current = dom.style_parent(ctx.id);
+            let mut current = if ctx.pseudo.is_some() {
+                Some(ctx.id)
+            } else {
+                dom.style_parent(ctx.id)
+            };
             while let Some(node) = current {
                 let kind = dom
                     .computed_value_resolved(node, "container-type")

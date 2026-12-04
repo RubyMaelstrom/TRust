@@ -137,19 +137,21 @@ pub(super) fn is_color(text: &str) -> bool {
 pub(in crate::dom) fn resolve_container_units<B: StyleBackend + ?Sized>(
     dom: &ComputeView<'_, B>,
     id: NodeId,
+    pseudo: Option<PseudoEl>,
     value: &str,
 ) -> Option<String> {
     if !value
         .as_bytes()
         .windows(2)
         .any(|pair| pair.eq_ignore_ascii_case(b"cq"))
+        && !value.contains('\\')
     {
         return None;
     }
     let ctx = Context {
         dom: Some(dom),
         id,
-        pseudo: None,
+        pseudo,
         base: None,
         property: None,
         independent: false,

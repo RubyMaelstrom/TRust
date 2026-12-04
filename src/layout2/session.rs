@@ -553,15 +553,7 @@ pub(super) fn with_layout<R>(
         #[cfg(test)]
         PASSES.with(|count| count.set(count.get() + 1));
         if dom.style_depends_on_layout() && pass < 64 {
-            let mut sizes = rustc_hash::FxHashMap::default();
-            collect_container_sizes(dom, &frag, &mut sizes);
-            for frag in &fixed {
-                collect_container_sizes(dom, frag, &mut sizes);
-            }
-            for top in &top_layer {
-                collect_container_sizes(dom, &top.fragment, &mut sizes);
-            }
-            if dom.update_container_sizes(sizes) {
+            if settle_container_sizes(dom, &frag, &fixed, &top_layer) {
                 work.query_updates += 1;
                 continue;
             }
@@ -581,6 +573,23 @@ pub(super) fn with_layout<R>(
         }));
     }
     unreachable!("the final layout pass always returns")
+}
+
+/// Publish the used content sizes of query containers in a complete layout.
+pub(super) fn settle_container_sizes(
+    dom: &Dom,
+    root: &flow::Frag,
+    fixed: &[flow::Frag],
+    top_layer: &[flow::TopFrag],
+) -> bool {
+    let mut sizes = rustc_hash::FxHashMap::default();
+    for fragment in std::iter::once(root)
+        .chain(fixed)
+        .chain(top_layer.iter().map(|top| &top.fragment))
+    {
+        collect_container_sizes(dom, fragment, &mut sizes);
+    }
+    dom.update_container_sizes(sizes)
 }
 
 fn collect_container_sizes(

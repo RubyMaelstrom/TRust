@@ -7856,7 +7856,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let value = if name.starts_with("--") {
             value
         } else {
-            let value = properties::resolve_container_units(self, id, &value).unwrap_or(value);
+            let value =
+                properties::resolve_container_units(self, id, None, &value).unwrap_or(value);
             properties::resolve_contextual_font_units(self, id, None, name, &value).unwrap_or(value)
         };
         // CSS Values 4 #calc-computed-value: a math function in a numeric
@@ -8841,6 +8842,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let author = self.cascaded(id, "font-size");
         let v = if let Some(raw) = author {
             let decl = self.resolve_property_functions(id, None, "font-size", raw);
+            // CSS Conditional 5 #container-lengths resolves query lengths
+            // before font-size composes its percentages with the parent size.
+            let decl = properties::resolve_container_units(self, id, None, &decl).unwrap_or(decl);
             let decl =
                 properties::resolve_contextual_font_units(self, id, None, "font-size", &decl)
                     .unwrap_or(decl);
@@ -10828,6 +10832,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             .or_else(|| self.baked_pseudo_value(id, which, prop))
             .map(|value| self.resolve_property_functions(id, Some(which), prop, value))
             .map(|value| {
+                let value = properties::resolve_container_units(self, id, Some(which), &value)
+                    .unwrap_or(value);
                 properties::resolve_contextual_font_units(self, id, Some(which), prop, &value)
                     .unwrap_or(value)
             })

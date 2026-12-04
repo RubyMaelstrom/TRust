@@ -1180,12 +1180,24 @@ fn paint_in_spaces(
         )
     };
     let started = std::time::Instant::now();
-    let (painted, session) = run(cache);
+    let had_units = dom.has_container_unit_dependencies();
+    let (mut painted, mut session) = run(cache);
+    // Slider parts and other paint-only styles can make the first read of
+    // a container length (CSS Conditional 5 #container-lengths). Publish
+    // sizes from the existing complete layout before returning that paint.
+    if !had_units
+        && dom.has_container_unit_dependencies()
+        && dom.document_element() == Some(root.node)
+        && super::session::settle_container_sizes(dom, root, fixed, top_layer)
+    {
+        // Discard chunks built with the old size environment.
+        drop(session);
+        (painted, session) = run(cache);
+    }
     let Some(mut session) = session else {
         return painted;
     };
     let elapsed = started.elapsed();
-    let mut painted = painted;
     let mut mismatch = false;
     if paint_cache::verify_enabled() {
         let (full, _) = run(false);

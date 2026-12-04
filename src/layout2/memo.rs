@@ -1480,6 +1480,56 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn font_sizes_compute_with_container_units_and_inherit_absolute_lengths() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            #outer { container-type:size; width:500px; height:200px }
+            #inner { container-type:inline-size }
+            #label {
+                --size:calc(4cqw + 2cqh);
+                font:italic 700 clamp(10px, var(--size), 40px) / 1.25 sans-serif;
+            }
+            #inherited { width:2em }
+            #half { font-size:50%; width:4em }
+            #fallback { font-size:5cqw }
+        </style><div id=outer><div id=inner><div id=label>
+            <div id=inherited>Label</div><div id=half>Caption</div>
+        </div></div></div><div id=fallback>Outside</div>"#,
+        );
+        dom.set_viewport_px(640., 480.);
+        let base = Url::parse("https://example.com/").unwrap();
+        let vp = Viewport::new(640., 480.);
+        let id = |name| dom.get_by_id(name).unwrap();
+        let (inner, label, inherited, half, fallback) = (
+            id("inner"),
+            id("label"),
+            id("inherited"),
+            id("half"),
+            id("fallback"),
+        );
+        for (width, font) in [(200, 12.), (350, 18.), (100, 10.)] {
+            dom.set_attr(inner, "style", &format!("width:{width}px"));
+            let layout = measure_retained_layout(
+                &dom,
+                &base,
+                vp,
+                &[],
+                &ControlMap::new(),
+                &ImageSizes::new(),
+            );
+            assert_eq!(
+                dom.cssom_resolved_value(label, "font-size"),
+                Some(format!("{font}px"))
+            );
+            assert_eq!(dom.font_px(inherited), font);
+            assert_eq!(dom.font_px(half), font / 2.);
+            assert_eq!(dom.font_px(fallback), 32.);
+            assert_eq!(layout.boxes[&inherited].width, f64::from(font) * 2.);
+            assert_eq!(layout.boxes[&half].width, f64::from(font) * 2.);
+        }
+    }
+
+    #[test]
     fn gallery_edit_reuses_independent_cards_with_bounded_storage() {
         use super::super::diagnostics::{Op, measure};
         let base = Url::parse("https://gallery.test/").unwrap();

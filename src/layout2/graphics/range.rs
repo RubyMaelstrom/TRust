@@ -500,6 +500,74 @@ mod tests {
     }
 
     #[test]
+    fn styled_range_parts_resolve_container_units_on_first_paint_and_resize() {
+        // CSS Conditional 5 #container-lengths: a slider part can query the
+        // input itself or another ancestor, independently for each axis.
+        // The host boxes use px only, so no layout style reads these units.
+        const HTML: &str = "<!doctype html><style>
+            #container { container-type: size; width: 240px; height: 80px }
+            #container.wide { width: 300px; height: 120px }
+            input { display: block; width: 100px; height: 35px; margin: 0; appearance: none }
+            #nested { container-type: inline-size }
+            input::-moz-range-track { height: var(--track-height); background: transparent }
+            input::-moz-range-thumb {
+                font-size: var(--thumb-size);
+                width: calc(1em + 2px);
+                height: var(--track-height);
+                background: red;
+            }
+            </style><section id=container style='--thumb-size:10cqw; --track-height:25cqh'>
+                <input id=outer type=range value=25>
+                <input id=nested type=range value=25>
+            </section>";
+        let mut dom = Dom::parse_document(HTML);
+        let base = Url::parse("https://example.test/").unwrap();
+        let viewport = Viewport::new(500.0, 400.0);
+        dom.set_viewport_px(viewport.width, viewport.height);
+        let container = dom.get_by_id("container").unwrap();
+        for (class, outer_width, height) in [("", 26.0, 20.0), ("wide", 32.0, 30.0)] {
+            if !class.is_empty() {
+                dom.set_attr(container, "class", class);
+            }
+            let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+            let rendered = crate::layout2::lay_out_graphical(
+                &dom,
+                &base,
+                viewport,
+                &forms,
+                &controls,
+                &HashMap::new(),
+            );
+            for (id, expected_width) in [("outer", outer_width), ("nested", 12.0)] {
+                let node = dom.get_by_id(id).unwrap();
+                let (minimum, maximum, track, thumb) = rendered
+                    .paint
+                    .primitives
+                    .iter()
+                    .find_map(|command| match command {
+                        DisplayCommand::RangeControl {
+                            node: owner,
+                            minimum,
+                            maximum,
+                            track: Some((track, _)),
+                            thumb: Some((thumb, _)),
+                            ..
+                        } if *owner == node => Some((*minimum, *maximum, *track, *thumb)),
+                        _ => None,
+                    })
+                    .expect("styled parts of the range");
+                assert_eq!([track.width, track.height], [100.0, height]);
+                assert_eq!([thumb.width, thumb.height], [expected_width, height]);
+                assert_eq!(maximum.x - minimum.x, 100.0 - expected_width);
+                assert_eq!(
+                    thumb.x + thumb.width / 2.0,
+                    minimum.x + (maximum.x - minimum.x) * 0.25
+                );
+            }
+        }
+    }
+
+    #[test]
     fn range_endpoints_follow_direction_writing_mode_and_host_transform() {
         // HTML Rendering #the-input-element-as-a-range-control explicitly
         // sets minimum to bottom in a vertical RTL range. CSS Transforms 1
