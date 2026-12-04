@@ -1436,6 +1436,22 @@ pub(crate) enum Align2 {
     Justify,
 }
 
+/// Computed value on a generated box or an element's principal box.
+/// CSS Pseudo 4 #generated-content gives ::before and ::after their own
+/// style, while anonymous boxes use property-specific defaults.
+pub(super) fn box_value(
+    dom: &Dom,
+    node: NodeId,
+    pseudo: Option<(NodeId, PseudoEl)>,
+    property: &str,
+) -> Option<String> {
+    match pseudo {
+        Some((origin, which)) => dom.pseudo_layout_value(origin, which, property),
+        None if node != NO_NODE => dom.computed_value_resolved(node, property),
+        None => None,
+    }
+}
+
 /// Whose computed text properties (`text-align`, `text-align-last`,
 /// `text-indent`, `direction`) govern a block container's line boxes. An
 /// anonymous box inherits its parent element's (CSS 2 §9.2.1.1). A generated
@@ -1462,13 +1478,12 @@ impl TextSource {
     }
 
     fn value(self, dom: &Dom, prop: &str) -> Option<String> {
-        if self.node == NO_NODE {
-            return None;
-        }
-        match self.pseudo {
-            Some(which) => dom.pseudo_layout_value(self.node, which, prop),
-            None => dom.computed_value_resolved(self.node, prop),
-        }
+        box_value(
+            dom,
+            self.node,
+            self.pseudo.map(|which| (self.node, which)),
+            prop,
+        )
     }
 
     /// The font-relative units its lengths resolve against.

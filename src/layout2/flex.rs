@@ -10,9 +10,10 @@
 //! cases over definite values and honest intrinsic queries, and §9.7 is the
 //! spec's freeze loop verbatim.
 
-use crate::dom::{Dom, NodeId};
+use crate::dom::{Dom, NodeId, PseudoEl};
 use crate::layout2::Units;
 
+use super::style::{box_value, pseudo_units};
 use super::value::{Len, Vp};
 
 /// Container-level flex style, resolved once per container.
@@ -120,20 +121,24 @@ impl FlexStyle {
     /// Keep writing-mode-relative `start` distinct from flex cross-start.
     /// CSS Align 3 #positional-values also resolves self-start against the
     /// item's writing direction, rather than the container's direction.
-    pub(super) fn item_alignment(&self, dom: &Dom, id: NodeId) -> AlignItem {
-        let own = (id != super::NO_NODE)
-            .then(|| dom.computed_value_resolved(id, "align-self"))
-            .flatten();
+    pub(super) fn item_alignment(
+        &self,
+        dom: &Dom,
+        id: NodeId,
+        pseudo: Option<(NodeId, PseudoEl)>,
+    ) -> AlignItem {
+        let value_of = |property: &str| box_value(dom, id, pseudo, property);
+        let own = value_of("align-self");
         let value = own
             .as_deref()
             .filter(|value| !matches!(value.trim(), "" | "auto"))
             .unwrap_or(&self.align_items_value);
         let (safe, keyword) = overflow_position(value);
         let normal_reverse = if matches!(keyword.as_str(), "self-start" | "self-end") {
-            if id == super::NO_NODE {
+            if id == super::NO_NODE && pseudo.is_none() {
                 self.cross_normal_reverse
             } else {
-                !self.row && horizontal_rtl(dom, id)
+                !self.row && horizontal_rtl(value_of)
             }
         } else {
             self.cross_normal_reverse
@@ -155,10 +160,9 @@ impl FlexStyle {
     }
 }
 
-fn horizontal_rtl(dom: &Dom, id: NodeId) -> bool {
-    dom.computed_value_resolved(id, "direction").as_deref() == Some("rtl")
-        && !dom
-            .computed_value_resolved(id, "writing-mode")
+fn horizontal_rtl(value_of: impl Fn(&str) -> Option<String>) -> bool {
+    value_of("direction").as_deref() == Some("rtl")
+        && !value_of("writing-mode")
             .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-"))
 }
 
@@ -204,7 +208,7 @@ pub(crate) fn container_style(dom: &Dom, id: NodeId, u: Units, vp: Vp) -> FlexSt
     // horizontal writing's inline-start follows direction. A row's main
     // axis and a column's cross axis therefore reverse in RTL, independently
     // of the explicit row/column-reverse and wrap-reverse keywords.
-    let horizontal_rtl = horizontal_rtl(dom, id);
+    let horizontal_rtl = horizontal_rtl(cv);
     let physical_reverse = reverse ^ (row && horizontal_rtl);
     let physical_cross_reverse = wrap_reverse ^ (!row && horizontal_rtl);
     // CSS Box Alignment 3 #positional-values: `flex-start`/`flex-end` name
@@ -315,12 +319,22 @@ pub(crate) fn align_item_from(v: &str, auto: AlignItem) -> AlignItem {
 /// The `flex` shorthand + longhands → (grow, shrink, basis). Longhands win
 /// over shorthand components when both are present (the cascade tracks them
 /// as separate properties, so per-property winners are already resolved).
-pub(crate) fn item_flex(dom: &Dom, id: NodeId, u: Units, vp: Vp) -> (f32, f32, Len) {
+pub(super) fn item_flex(
+    dom: &Dom,
+    id: NodeId,
+    pseudo: Option<(NodeId, PseudoEl)>,
+    vp: Vp,
+) -> (f32, f32, Len) {
     // Shorthand per css-flexbox-1 §7.1: `none` = 0 0 auto; `initial` = 0 1
     // auto; one number = <grow> 1 0; number number = <grow> <shrink> 0;
     // a width alone = 1 1 <basis>.
     let (mut grow, mut shrink, mut basis) = (0.0f32, 1.0f32, Len::Auto);
-    let cv = |prop: &str| dom.computed_value_resolved(id, prop);
+    let u = match pseudo {
+        Some((node, which)) => pseudo_units(dom, node, which),
+        None if id == super::NO_NODE => return (grow, shrink, basis),
+        None => Units::of(dom, id),
+    };
+    let cv = |prop: &str| box_value(dom, id, pseudo, prop);
     if let Some(sh) = cv("flex") {
         let sh = sh.trim().to_ascii_lowercase();
         match sh.as_str() {

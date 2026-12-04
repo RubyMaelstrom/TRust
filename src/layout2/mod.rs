@@ -15254,6 +15254,46 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn positioned_pseudo_overflow_follows_its_containing_block() {
+        // CSS Overflow 3 #scrollable-overflow-calculation: an out-of-flow
+        // overlay uses its containing block's overflow area without adding
+        // the end padding reserved for in-flow content.
+        let dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            body{margin:0}
+            .frame{display:grid;position:relative;box-sizing:border-box;width:100px;height:40px;padding:8px 14px}
+            .frame::before{content:"";position:absolute;inset:0;border:8px solid transparent}
+            .clip{width:23px;height:15px;overflow:hidden}
+            #clip::after{content:"";position:absolute;top:0;left:100%;width:25px;height:10px}
+            </style><div class=frame id=ordinary><div class=clip></div></div>
+            <div class=frame id=escaping><div class=clip id=clip></div></div>"#,
+        );
+        let (_, _, scrolling_areas) = measure_boxes_css(
+            &dom,
+            &Url::parse("https://example.test/").unwrap(),
+            Viewport::new(125.0, 160.0),
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let size = |id| {
+            let rect = scrolling_areas[&node_by_id(&dom, id)];
+            (rect.width, rect.height)
+        };
+        assert_eq!(size("ordinary"), (100.0, 40.0), "no duplicate end padding");
+        assert_eq!(
+            size("escaping"),
+            (125.0, 40.0),
+            "overflow reaches its containing block"
+        );
+        assert_eq!(
+            size("clip"),
+            (23.0, 15.0),
+            "out-of-flow box bypasses this clip"
+        );
+    }
+
+    #[test]
     fn boxless_elements_do_not_borrow_descendant_geometry() {
         // CSSOM View #dom-element-getclientrects and CSS Display 3 #box-tree:
         // display:contents preserves descendant layout, not a principal box.

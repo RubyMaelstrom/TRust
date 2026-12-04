@@ -1867,7 +1867,7 @@ impl Flow<'_> {
 
         // §8.5 note: order-modified document order.
         let mut idx: Vec<usize> = (0..items.len()).collect();
-        idx.sort_by_key(|&i| self.order_of(items[i].node));
+        idx.sort_by_key(|&i| self.order_of(items[i].node, items[i].style.pseudo));
         let ordered: Vec<&'t BoxNode> = idx.iter().map(|&i| items[i].as_ref()).collect();
 
         // Per-item grid lines: grid-area, overridden by grid-row/column

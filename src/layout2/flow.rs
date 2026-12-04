@@ -19,7 +19,7 @@
 use url::Url;
 
 use crate::doc::Form;
-use crate::dom::{Dom, NodeId};
+use crate::dom::{Dom, NodeId, PseudoEl};
 use crate::layout2::{Emphasis, ImageSizes, NO_NODE};
 
 use super::flex::{
@@ -31,7 +31,7 @@ use super::inline::{AtomBoxSize, FloatEnv, Ifc, InlineItem, LineOut, OofMark, Pi
 use super::intrinsic::IMode;
 use super::style::{
     BOTTOM, BoxStyle, InlineStyle, LEFT, Outline, Pos, RIGHT, TOP, TextSource, block_align,
-    legacy_descendant_align,
+    box_value, legacy_descendant_align,
 };
 use super::table::{TableItemSize, TableWidth};
 use super::tree::{Atom, AtomKind, BoxNode, Content, Inline, SharedBox};
@@ -1951,7 +1951,11 @@ impl Flow<'_> {
                     .get_mut(&(frag.node, frag.paint.pseudo))
                     .and_then(|indices| indices.pop_front())
                     .unwrap_or(fallback);
-                (self.order_of(frag.node), index * 2 + 1, frag)
+                (
+                    self.order_of(frag.node, frag.paint.pseudo),
+                    index * 2 + 1,
+                    frag,
+                )
             })
             .collect();
         let flex = matches!(b.content, Content::Flex(_)).then(|| {
@@ -1974,7 +1978,7 @@ impl Flow<'_> {
                 } else {
                     fs.justify
                 };
-                let cross = match fs.item_alignment(self.dom, ob.node) {
+                let cross = match fs.item_alignment(self.dom, ob.node, ob.style.pseudo) {
                     AlignItem::Center => Justify::Center,
                     AlignItem::End => Justify::End,
                     AlignItem::SafeCenter => Justify::SafeCenter,
@@ -3103,7 +3107,7 @@ impl Flow<'_> {
         let gap_cross = gap_cross.unwrap_or(0.0).max(0.0);
         // §5.4 `order`: stable reorder.
         let mut idx: Vec<usize> = (0..items.len()).collect();
-        idx.sort_by_key(|&i| self.order_of(items[i].node));
+        idx.sort_by_key(|&i| self.order_of(items[i].node, items[i].style.pseudo));
         let ordered: Vec<&BoxNode> = idx.iter().map(|&i| items[i].as_ref()).collect();
         let run = |round: Collapse<'_>, anchors: &mut Vec<(NodeId, f32)>| {
             if fs.row {
@@ -3225,16 +3229,7 @@ impl Flow<'_> {
             let bp_t = s.border[TOP] + self.pad(s, TOP, content_w);
             let bp_b = s.border[BOTTOM] + self.pad(s, BOTTOM, content_w);
             let bp_main = bp_l + bp_r;
-            let (grow, shrink, basis) = if it.node == NO_NODE {
-                (0.0, 1.0, Len::Auto)
-            } else {
-                item_flex(
-                    self.dom,
-                    it.node,
-                    crate::layout2::Units::of(self.dom, it.node),
-                    self.vp,
-                )
-            };
+            let (grow, shrink, basis) = item_flex(self.dom, it.node, s.pseudo, self.vp);
             // Content-box normalization WITHOUT the zero floor — §9.2.3's
             // own note (border-box basis 0 with padding ⇒ negative inner
             // base, corrected by the §9.7 clamp).
@@ -3305,7 +3300,7 @@ impl Flow<'_> {
             let def_h = self
                 .height_value(&s.height, it, bp_t, bp_b, def_ch, content_w)
                 .map(|v| v.clamp(hmin, hmax));
-            let align = fs.item_alignment(self.dom, it.node);
+            let align = fs.item_alignment(self.dom, it.node, s.pseudo);
             // #algo-visibility: a collapsed item has a zero main size.
             calcs.push(if collapsed {
                 FlexCalc::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -3649,17 +3644,8 @@ impl Flow<'_> {
             let bp_b = s.border[BOTTOM] + self.pad(s, BOTTOM, content_w);
             let bp_cross = bp_l + bp_r;
             let bp_main = bp_t + bp_b;
-            let (grow, shrink, basis) = if it.node == NO_NODE {
-                (0.0, 1.0, Len::Auto)
-            } else {
-                item_flex(
-                    self.dom,
-                    it.node,
-                    crate::layout2::Units::of(self.dom, it.node),
-                    self.vp,
-                )
-            };
-            let align = fs.item_alignment(self.dom, it.node);
+            let (grow, shrink, basis) = item_flex(self.dom, it.node, s.pseudo, self.vp);
+            let align = fs.item_alignment(self.dom, it.node, s.pseudo);
             // Cross size (width): definite → that; stretch-eligible → fill;
             // else fit-content (§9.4.1 "treating auto as fit-content").
             let to_content_h = |v: f32| {
@@ -4908,12 +4894,9 @@ impl Flow<'_> {
         )
     }
 
-    pub(super) fn order_of(&self, node: NodeId) -> i32 {
-        if node == NO_NODE {
-            return 0;
-        }
-        self.dom
-            .computed_value_resolved(node, "order")
+    /// CSS Display 3 #order-property orders boxes, including generated items.
+    pub(super) fn order_of(&self, node: NodeId, pseudo: Option<(NodeId, PseudoEl)>) -> i32 {
+        box_value(self.dom, node, pseudo, "order")
             .and_then(|v| crate::dom::css_integer(&v))
             .unwrap_or(0)
     }

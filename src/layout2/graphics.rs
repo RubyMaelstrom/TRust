@@ -9164,6 +9164,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generated_flex_item_keeps_order_basis_and_alignment() {
+        // CSS Pseudo 4 #generated-content and Flexbox #flex-items: an
+        // in-flow ::after is a fully styleable flex item.
+        let pixel = render_pixels(
+            r#"<!doctype html><style>
+            body{margin:0;background:white}
+            .items{display:flex;align-items:flex-start;gap:4px;width:100px;height:24px}
+            .items::after{
+                content:"";order:-1;flex:0 0 24px;align-self:flex-end;
+                width:8px;height:8px;background:red
+            }
+            .items span{flex:none;width:10px;height:10px;background:lime}
+            </style><div class=items><span></span></div>"#,
+        );
+        assert_eq!(pixel(20, 20), [255, 0, 0], "pseudo occupies its flex basis");
+        assert_eq!(pixel(20, 4), [255, 255, 255], "pseudo aligns to flex-end");
+        assert_eq!(pixel(32, 4), [0, 255, 0], "pseudo precedes the DOM child");
+    }
+
+    #[test]
+    fn generated_item_order_interleaves_with_positioned_pseudo() {
+        // CSS Display 3 #order-property: the in-flow pseudo has order -1,
+        // and its out-of-flow sibling acts as order 0 for painting.
+        for display in ["flex", "grid"] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body{{margin:0;background:white}}
+                .items{{
+                    display:{display};position:relative;width:100px;height:48px;
+                    grid-auto-flow:column;grid-auto-columns:30px;grid-auto-rows:20px
+                }}
+                .items::before{{
+                    content:"";position:absolute;top:0;left:0;order:-2;
+                    width:30px;height:20px;background:blue;transform:translateY(0)
+                }}
+                .items::after{{
+                    content:"";position:relative;order:-1;
+                    width:30px;height:20px;background:red;transform:translateY(0)
+                }}
+                .items span{{width:20px;height:20px;background:lime}}
+                </style><div class=items><span></span></div>"#
+            );
+            let pixel = render_pixels(&html);
+            assert_eq!(pixel(10, 10), [0, 0, 255], "{display} painting order");
+            assert_eq!(pixel(35, 10), [0, 255, 0], "{display} item order");
+        }
+    }
+
     /// The pixels of a fixture rendered at 800x600, as RGB triples.
     fn render_pixels(html: &str) -> impl Fn(usize, usize) -> [u8; 3] {
         let (_, layout) = render_fixture(html);

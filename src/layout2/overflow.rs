@@ -327,7 +327,7 @@ impl ScrollAreas {
         for child in &f.children {
             let edge = self.walk(dom, child, viewport_source, false, &mut pending);
             area.union(edge);
-            if edge.0 != 0. || edge.1 != 0. {
+            if !child.paint.position.out_of_flow() && (edge.0 != 0. || edge.1 != 0.) {
                 flow_end.union(Edge::point(child.x + child.w, child.y + child.h));
             }
         }
@@ -401,8 +401,11 @@ impl ScrollAreas {
             );
             area.union(Edge::rect(r.x, r.y, r.x + r.width, r.y + r.height));
         }
-        if !root && f.node != NO_NODE {
-            match dom.position_scheme(f.node) {
+        // Fully styleable generated boxes can be positioned without owning
+        // a DOM node. Follow the fragment's positioning scheme so they reach
+        // the same containing block as positioned element boxes.
+        if !root {
+            match f.paint.position {
                 // Its containing block is an inline box of the parent's
                 // formatting context, so it joins the parent's area.
                 super::style::Pos::Absolute if f.flow.inline_cb => {}
