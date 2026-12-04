@@ -1424,13 +1424,14 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
     // ancestor scrollport before this stacking context's transform, so the
     // scrollport remains fixed in its own coordinate system instead of being
     // scaled/translated along with the page layer.
-    let scroll_depth = if let Some((origin, _)) = fragment.paint.pseudo {
-        // CSS Pseudo 4 #generated-content: a generated box is a child of its
-        // originating element. Its host's overflow belongs outside the
-        // pseudo-element's transform, just like a real child's ancestor clip.
-        builder.push_scroll_content_chain(origin)
-    } else {
-        builder.push_scroll_ancestors(fragment.node)
+    let scroll_depth = match fragment.paint.pseudo {
+        // CSS Position 4 #top-styling: ::backdrop is a root sibling. It
+        // escapes the originating element's overflow clip.
+        Some((_, PseudoEl::Backdrop)) => 0,
+        // CSS Pseudo 4 #generated-content: other generated children follow
+        // their originating element's overflow before applying a transform.
+        Some((origin, _)) => builder.push_scroll_content_chain(origin),
+        None => builder.push_scroll_ancestors(fragment.node),
     };
     let sticky = builder
         .sticky_constraints
@@ -2034,13 +2035,19 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
     let skips_contents = fragment.paint.skips_contents
         || (matches!(style, Some(PaintStyle::Element(_)))
             && builder.content_skipped(style_node, true));
-    let scroll_depth = builder.push_scroll_ancestors(style_node);
+    // For clipping, the backdrop is a root sibling (CSS Position 4 #backdrop).
+    let clip_node = if matches!(style, Some(PaintStyle::Pseudo(_, PseudoEl::Backdrop))) {
+        NO_NODE
+    } else {
+        style_node
+    };
+    let scroll_depth = builder.push_scroll_ancestors(clip_node);
     // Anonymous lines acquire their scroll scope per piece below. Their
     // inherited clip is in content coordinates too: establishing it here,
     // before BeginScroll, would leave it at the card's unscrolled position.
     let anonymous_line = fragment.node == NO_NODE && matches!(fragment.kind, FragKind::Line(_));
     let fragment_clip = (!anonymous_line)
-        .then(|| builder.ancestor_clip(style_node, fragment.clip))
+        .then(|| builder.ancestor_clip(clip_node, fragment.clip))
         .flatten();
     let pushed_fragment_clip = fragment_clip.is_some_and(|clip| builder.push_hard_clip(clip));
     // A descendant block's background, border, outline, and hit region are

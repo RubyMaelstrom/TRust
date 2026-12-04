@@ -15549,16 +15549,22 @@ b</xmp></body>"#;
 
     #[test]
     fn modal_dialog_centers_over_its_backdrop_and_the_inert_page_has_no_hit_regions() {
+        use crate::render::{CssRect, DisplayCommand, PaintBrush, PaintColor, PaintShape};
+
         // HTML #flow-content-3 (`dialog:modal`), CSS Position 4 #top-layer and
         // #backdrop, HTML #modal-dialogs-and-inert-subtrees (local WHATWG HTML
-        // e5071a20c856, csswg-drafts 81c27f68): the modal dialog is a fixed,
+        // c4aab9ee4477, csswg-drafts 5e83e63e7561): the modal dialog is a fixed,
         // centered root sibling painted after its viewport-sized ::backdrop,
-        // whose hits target the dialog, while the blocked page is inert.
+        // whose hits target the dialog. The blocked page is inert. The
+        // dialog's clip and overflow confine its own paint and contents.
         let dom = Dom::parse_document(
-            r#"<html data-trust-blocked=""><body style="margin:0">
+            r#"<html data-trust-blocked=""><style>
+            dialog::backdrop { background: rgba(20, 10, 30, 0.4) }
+            </style><body style="margin:0">
             <button id="out" data-trust-hover="5">outside</button>
             <dialog id="d" open data-trust-modal="" data-trust-blocking="" data-trust-top-layer="0"
-                    data-trust-hover="7" style="width:200px;height:100px;padding:0;border:0">
+                    data-trust-hover="7" style="width:200px;height:100px;padding:0;border:0;
+                    overflow:hidden;clip:rect(0px,200px,100px,0px)">
               <button id="in" data-trust-hover="8">inside</button></dialog>
             </body></html>"#,
         );
@@ -15578,16 +15584,31 @@ b</xmp></body>"#;
         assert!((dialog.left - 300.0).abs() < 0.01, "{dialog:?}");
         assert!((dialog.top - 250.0).abs() < 0.01, "{dialog:?}");
         assert_eq!(layout.paint.top_layer.len(), 2, "backdrop, then the dialog");
-        let hits = |primitives: &[crate::render::DisplayCommand], actor: usize| {
+        let hits = |primitives: &[DisplayCommand], actor: usize| {
             primitives.iter().any(|command| {
                 matches!(command,
-                crate::render::DisplayCommand::HitRegion(region) if region.actor == Some(actor))
+                DisplayCommand::HitRegion(region) if region.actor == Some(actor))
             })
         };
         let backdrop = &layout.paint.top_layer[0].primitives;
         assert!(
             backdrop.iter().any(|command| matches!(command,
-                crate::render::DisplayCommand::HitRegion(region)
+                DisplayCommand::Fill {
+                    shape: PaintShape::Rect(rect),
+                    brush: PaintBrush::Solid(PaintColor::Rgba(20, 10, 30, 102)),
+                } if *rect == CssRect::new(0.0, 0.0, 800.0, 600.0))),
+            "the backdrop paints its tint across the viewport"
+        );
+        assert!(
+            backdrop.iter().all(|command| !matches!(
+                command,
+                DisplayCommand::PushClip(_) | DisplayCommand::BeginScroll(_)
+            )),
+            "the dialog's overflow and legacy clip do not apply to the backdrop"
+        );
+        assert!(
+            backdrop.iter().any(|command| matches!(command,
+                DisplayCommand::HitRegion(region)
                     if region.actor == Some(7) && region.rect.width >= 800.0 && region.rect.height >= 600.0)),
             "the ::backdrop covers the viewport and targets its dialog"
         );
