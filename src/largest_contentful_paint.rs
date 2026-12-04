@@ -167,7 +167,7 @@ fn eligible_image(dom: &Dom, node: usize, source: &str, base: &url::Url) -> bool
     }
     dom.computed_value_resolved(node, "background-image")
         .is_some_and(|value| {
-            crate::dom::css_urls(&value)
+            crate::dom::css_image_urls(&value, dom.device_pixel_ratio())
                 .iter()
                 .any(|url| base.join(url).is_ok_and(|url| url.as_str() == source) || url == source)
         })

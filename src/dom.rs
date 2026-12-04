@@ -19,6 +19,8 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, Namespace, ParseOpts, Prefix, QualName, local_name, ns};
 use style_view::{ClassMemo, StyleView};
 
+pub(crate) use properties::{select_css_image, select_image_set_option};
+
 #[cfg(feature = "architecture-diagnostics")]
 pub(crate) mod architecture_diagnostics;
 pub(crate) mod arena;
@@ -4385,7 +4387,9 @@ impl Dom {
             || {
                 Self::CSS_IMAGE_PROPERTIES.iter().any(|property| {
                     self.computed_value_resolved(id, property)
-                        .is_some_and(|value| css_urls(&value).iter().any(|url| !url.is_empty()))
+                        .is_some_and(|value| {
+                            !css_image_urls(&value, self.device_pixel_ratio()).is_empty()
+                        })
                 })
             },
         )
@@ -18753,34 +18757,50 @@ pub fn css_url_prefix(text: &str) -> Option<(String, &str)> {
     Some((url, rest))
 }
 
-/// Every `<url>` in a CSS value, in order, including those nested in other
-/// functions such as `image-set()`. See [`css_url_prefix`].
-pub(crate) fn css_urls(text: &str) -> Vec<String> {
-    fn collect<'i>(parser: &mut cssparser::Parser<'i>, urls: &mut Vec<String>) {
+/// Discover image requests in a computed property, including nested functions and cursor lists.
+/// CSS Images 4 #image-set-notation loads only the selected candidate.
+pub(crate) fn css_image_urls(text: &str, device_pixel_ratio: f32) -> Vec<String> {
+    fn collect(parser: &mut cssparser::Parser<'_>, ratio: f32, urls: &mut Vec<String>) {
         while !parser.is_exhausted() {
             if let Ok(url) = parser.try_parse(parse_css_url) {
-                urls.push(url);
+                if !url.is_empty() {
+                    urls.push(url);
+                }
                 continue;
             }
-            let Ok(token) = parser.next() else {
-                return;
-            };
-            if matches!(
-                token,
-                cssparser::Token::Function(_)
+            match parser.next() {
+                Ok(cssparser::Token::Function(name))
+                    if name.eq_ignore_ascii_case("image-set")
+                        || name.eq_ignore_ascii_case("-webkit-image-set") =>
+                {
+                    if let Ok(Some(image)) =
+                        parser.parse_nested_block(|p| select_image_set_option(p, ratio))
+                    {
+                        collect(&mut cssparser::Parser::new(&image.value), ratio, urls);
+                    }
+                }
+                Ok(
+                    cssparser::Token::Function(_)
                     | cssparser::Token::ParenthesisBlock
                     | cssparser::Token::SquareBracketBlock
-                    | cssparser::Token::CurlyBracketBlock
-            ) {
-                let _ = parser.parse_nested_block(|nested| {
-                    collect(nested, urls);
-                    Ok::<_, cssparser::ParseError<()>>(())
-                });
+                    | cssparser::Token::CurlyBracketBlock,
+                ) => {
+                    let _ = parser.parse_nested_block(|nested| {
+                        collect(nested, ratio, urls);
+                        Ok::<_, cssparser::ParseError<()>>(())
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => return,
             }
         }
     }
     let mut urls = Vec::new();
-    collect(&mut cssparser::Parser::new(text), &mut urls);
+    collect(
+        &mut cssparser::Parser::new(text),
+        device_pixel_ratio,
+        &mut urls,
+    );
     urls
 }
 
@@ -22963,6 +22983,13 @@ fn background_length_percentage(token: &str) -> bool {
 /// declaration, not an image that clears a preceding solid-color fallback.
 fn valid_background_image(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
+    if (lower.starts_with("image-set(")
+        || lower.starts_with("-webkit-image-set(")
+        || lower.contains('\\'))
+        && let Some(valid) = properties::valid_image_set(token)
+    {
+        return valid;
+    }
     if lower.starts_with('-') || !lower.ends_with(')') {
         return false;
     }
@@ -22996,7 +23023,6 @@ fn valid_background_image(token: &str) -> bool {
     [
         "url(",
         "image(",
-        "image-set(",
         "cross-fade(",
         "radial-gradient(",
         "repeating-radial-gradient(",
@@ -28729,8 +28755,11 @@ mod tests {
             assert_eq!(css_url_prefix(invalid), None, "{invalid}");
         }
         assert_eq!(
-            css_urls(r#"url("a,(.png"), image-set(url("b\".png") 1x, url(c.png) 2x), none"#),
-            ["a,(.png", r#"b".png"#, "c.png"]
+            css_image_urls(
+                r#"url("a,(.png"), image-set(url("b\".png") 1x, url(c.png) 2x), none"#,
+                1.0
+            ),
+            ["a,(.png", r#"b".png"#]
         );
     }
 

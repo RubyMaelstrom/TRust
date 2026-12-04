@@ -4576,6 +4576,11 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
         lengths,
         cors,
     } = layer;
+    let Some(selected) = crate::dom::select_css_image(image, builder.dom.device_pixel_ratio())
+    else {
+        return false;
+    };
+    let image = selected.value.as_ref();
     // A gradient is an image with no natural size or ratio: CSS
     // Backgrounds 3 #background-size resolves its `auto` axes, and
     // cover/contain, to the positioning area. It is then positioned,
@@ -4583,7 +4588,7 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
     let gradient = is_gradient(image);
     let (handle, (mut tile_w, mut tile_h)) = if gradient {
         (None, gradient_size(size, positioning, lengths))
-    } else if let Some(url) = css_url(image) {
+    } else if let Some(url) = css_url(image).filter(|url| !url.is_empty()) {
         let base = builder.dom.style_resource_base(node, builder.base);
         let mut source = resolve_image_source(&base, &url);
         if cors && !source.starts_with("data:") && !source.starts_with("blob:") {
@@ -4596,6 +4601,15 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
         // fallback pixels are not intrinsic width/height. This also keeps
         // the exact ratio for contain/cover and a single definite axis.
         let ratio_only = builder.svg_ratio(&source);
+        let density = if ratio_only.is_some() {
+            1.
+        } else {
+            selected.density
+        };
+        if density == 0. {
+            // A zero raster resolution cannot supply finite natural sizes.
+            return false;
+        }
         // CSS Backgrounds 3 #background-image and CSS Images 3
         // #invalid-image: a loading image, or one that failed to load,
         // still counts as a layer but draws nothing. Only decoded
@@ -4603,7 +4617,7 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
         let Some(natural) = builder
             .image_size(&source)
             .filter(|(w, h)| *w > 0 && *h > 0 && *w != u32::MAX && *h != u32::MAX)
-            .map(|(w, h)| (w as f32, h as f32))
+            .map(|(w, h)| (w as f32 / density, h as f32 / density))
         else {
             return false;
         };
@@ -11257,6 +11271,113 @@ mod tests {
                 [source]
             );
         }
+    }
+
+    #[test]
+    fn image_set_backgrounds_select_type_then_density_for_canvas_and_pseudo_boxes() {
+        // CSS Images 4 #image-set-notation: unsupported types are discarded
+        // before deduplicating densities. The selected resolution determines
+        // a raster's natural CSS size. Backgrounds 3 #body-background
+        // propagates the body set to the canvas.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+                body {
+                    margin: 0;
+                    min-height: 600px;
+                    background: image-set(url(unsupported.jxl) type("image/jxl"),
+                        "backdrop.avif" type("IMAGE/AVIF"), url(backdrop.webp) 96dpi)
+                        no-repeat center / cover;
+                }
+                #panel::before {
+                    content: "";
+                    display: block;
+                    width: 120px;
+                    height: 80px;
+                    background: -webkit-image-set(url(chrome.png) type("image/png") calc(96dpi + 1x),
+                        url(chrome-dense.png) 3dppx) no-repeat;
+                }
+            </style><div id="panel"></div>"#,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let images = [
+            ("backdrop.avif", (800, 600)),
+            ("chrome.png", (100, 60)),
+            ("chrome-dense.png", (120, 90)),
+        ]
+        .into_iter()
+        .map(|(name, size)| (base.join(name).unwrap().to_string(), size))
+        .collect();
+        for (ratio, file, width, height) in [
+            (1., "chrome.png", 50., 30.),
+            (2.5, "chrome-dense.png", 40., 30.),
+            (4., "chrome-dense.png", 40., 30.),
+        ] {
+            dom.set_device_pixel_ratio(ratio);
+            let layout = crate::layout2::lay_out_graphical(
+                &dom,
+                &base,
+                crate::layout2::Viewport::new(800., 600.),
+                &[],
+                &Default::default(),
+                &images,
+            );
+            let backdrop = base.join("backdrop.avif").unwrap();
+            let chrome = base.join(file).unwrap();
+            let backdrop_tile = ImageHandle::for_source(backdrop.as_str());
+            let chrome_tile = ImageHandle::for_source(chrome.as_str());
+            let tiles: Vec<_> = layout
+                .paint
+                .primitives
+                .iter()
+                .filter_map(|command| match command {
+                    DisplayCommand::Image { rect, handle, .. } => Some((*handle, *rect)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                tiles,
+                [
+                    (backdrop_tile, CssRect::new(0., 0., 800., 600.)),
+                    (chrome_tile, CssRect::new(0., 0., width, height)),
+                ]
+            );
+            let sources: Vec<_> = layout
+                .paint
+                .image_requests
+                .iter()
+                .map(|request| request.source.as_str())
+                .collect();
+            assert_eq!(sources, [backdrop.as_str(), chrome.as_str()]);
+        }
+    }
+
+    #[test]
+    fn image_set_background_distinguishes_invalid_declarations_from_unusable_candidates() {
+        // An unsupported MIME type leaves a syntactically valid image-set
+        // with no visible layer. A negative literal is outside the CSS
+        // Values 4 #resolution range and the preceding declaration survives.
+        let (_, layout) = render_fixture(
+            r#"<!doctype html><style>
+                div { width: 50px; height: 50px; background-image: url(fallback.png); }
+                #invalid { background-image: image-set(url(negative.png) -1x); }
+                #unsupported { background-image: image-set(url(unsupported.png) type("image/unknown")); }
+                #gradient { background-image: image-set(linear-gradient(red, blue)); }
+            </style><div id="invalid"></div><div id="unsupported"></div><div id="gradient"></div>"#,
+        );
+        let sources: Vec<_> = layout
+            .paint
+            .image_requests
+            .iter()
+            .map(|request| request.source.as_str())
+            .collect();
+        assert_eq!(sources, ["https://example.test/fallback.png"]);
+        assert!(layout.paint.primitives.iter().any(|command| matches!(
+            command,
+            DisplayCommand::Fill {
+                brush: PaintBrush::LinearGradient { .. },
+                ..
+            }
+        )));
     }
 
     /// A 4x4 alpha mask: opaque top-left and bottom-right quadrants.

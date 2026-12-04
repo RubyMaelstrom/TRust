@@ -707,6 +707,147 @@ fn parse_image<'i>(p: &mut Parser<'i>, ctx: &Context<'_>, depth: usize) -> Parse
     image_value(p, ctx, depth, false)
 }
 
+pub(crate) struct SelectedCssImage<'i> {
+    pub value: Cow<'i, str>,
+    pub density: f32,
+}
+
+struct ImageSetOption<'i> {
+    image: Cow<'i, str>,
+    density: f32,
+    mime: Option<String>,
+}
+
+/// CSS Images 4 #image-set-notation. Read the same option grammar for style
+/// computation and for selection. Keep the original image component for used
+/// values, so the normal paint path resolves a gradient's lengths and colors.
+fn image_set_options<'i>(
+    p: &mut Parser<'i>,
+    ctx: &Context<'_>,
+    depth: usize,
+    preserve_image: bool,
+) -> ParseResult<Vec<ImageSetOption<'i>>> {
+    p.parse_comma_separated(|p| {
+        p.skip_whitespace();
+        let start = p.position();
+        let image = if let Ok(value) = p.try_parse(|p| p.expect_string_cloned()) {
+            let url = ctx
+                .base
+                .filter(|_| !value.is_empty() && !value.starts_with('#'))
+                .and_then(|base| base.join(&value).ok())
+                .map(|url| url.to_string())
+                .unwrap_or_else(|| value.to_string());
+            Cow::Owned(format!("url({})", string_text(&url)))
+        } else {
+            let computed = image_value(p, ctx, depth + 1, true)?;
+            if preserve_image {
+                Cow::Borrowed(p.slice_from(start).trim())
+            } else {
+                Cow::Owned(computed)
+            }
+        };
+        let mut resolution = None;
+        let mut mime = None;
+        while !p.is_exhausted() {
+            if let Ok(density) = p.try_parse(|p| {
+                math::computed_number(p, &Kind::Resolution, ctx, 0., f64::INFINITY)?
+                    .ok_or_else(|| cssparser::ParseError::custom(()))
+            }) {
+                if resolution.replace(density as f32).is_some() {
+                    return Err(cssparser::ParseError::custom(()));
+                }
+            } else {
+                p.expect_function_matching("type")?;
+                let value = p.parse_nested_block(|p| Ok(p.expect_string_cloned()?.to_string()))?;
+                if mime.replace(value).is_some() {
+                    return Err(cssparser::ParseError::custom(()));
+                }
+            }
+        }
+        Ok(ImageSetOption {
+            image,
+            density: resolution.unwrap_or(1.),
+            mime,
+        })
+    })
+}
+
+fn with_image_set<'i, T>(
+    value: &'i str,
+    parse: impl FnOnce(&mut Parser<'i>) -> ParseResult<T>,
+) -> Option<ParseResult<T>> {
+    let mut p = Parser::new(value);
+    if !p.expect_function().is_ok_and(|name| {
+        name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set")
+    }) {
+        return None;
+    }
+    Some(p.parse_nested_block(parse).and_then(|result| {
+        p.expect_exhausted()?;
+        Ok(result)
+    }))
+}
+
+pub(in crate::dom) fn valid_image_set(value: &str) -> Option<bool> {
+    with_image_set(value, |p| {
+        image_set_options(p, &Context::validation(), 0, false)
+    })
+    .map(|parsed| parsed.is_ok())
+}
+
+/// Select one used candidate from the contents of an image-set function.
+/// Discard unsupported types before comparing resolutions. Among equal
+/// densities the first wins. Prefer the lowest density at or above the
+/// device's, or the highest available density if all are lower.
+pub(crate) fn select_image_set_option<'i>(
+    p: &mut Parser<'i>,
+    device_pixel_ratio: f32,
+) -> ParseResult<Option<SelectedCssImage<'i>>> {
+    let target = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0. {
+        device_pixel_ratio
+    } else {
+        1.
+    };
+    let selected = image_set_options(p, &Context::validation(), 0, true)?
+        .into_iter()
+        .filter(|candidate| {
+            candidate.mime.as_deref().is_none_or(|mime| {
+                crate::media::container::parse_mime_type(mime).is_some_and(|mime| {
+                    let essence = mime.essence();
+                    essence == "image/svg+xml" || crate::img::raster_mime_supported(&essence)
+                })
+            })
+        })
+        .min_by(|left, right| {
+            let left_low = left.density < target;
+            let right_low = right.density < target;
+            left_low.cmp(&right_low).then_with(|| {
+                if left_low {
+                    right.density.total_cmp(&left.density)
+                } else {
+                    left.density.total_cmp(&right.density)
+                }
+            })
+        });
+    Ok(selected.map(|candidate| SelectedCssImage {
+        value: candidate.image,
+        density: candidate.density,
+    }))
+}
+
+pub(crate) fn select_css_image(
+    value: &str,
+    device_pixel_ratio: f32,
+) -> Option<SelectedCssImage<'_>> {
+    match with_image_set(value, |p| select_image_set_option(p, device_pixel_ratio)) {
+        Some(selected) => selected.ok().flatten(),
+        None => Some(SelectedCssImage {
+            value: Cow::Borrowed(value),
+            density: 1.,
+        }),
+    }
+}
+
 fn image_value<'i>(
     p: &mut Parser<'i>,
     ctx: &Context<'_>,
@@ -738,44 +879,19 @@ fn image_value<'i>(
             if in_set {
                 return Err(cssparser::ParseError::custom(()));
             }
-            let options = p.parse_comma_separated(|p| {
-                let image = if let Ok(value) = p.try_parse(|p| p.expect_string_cloned()) {
-                    let url = ctx
-                        .base
-                        .filter(|_| !value.is_empty() && !value.starts_with('#'))
-                        .and_then(|base| base.join(&value).ok())
-                        .map(|u| u.to_string())
-                        .unwrap_or(value.to_string());
-                    format!("url({})", string_text(&url))
-                } else {
-                    image_value(p, ctx, depth + 1, true)?
-                };
-                let mut resolution = None;
-                let mut mime = None;
-                while !p.is_exhausted() {
-                    if let Ok(value) =
-                        p.try_parse(|p| math::parse(p, &Kind::Resolution, ctx, depth + 1))
-                    {
-                        if resolution.replace(value).is_some() {
-                            return Err(cssparser::ParseError::custom(()));
-                        }
-                    } else {
-                        p.expect_function_matching("type")?;
-                        let value =
-                            p.parse_nested_block(|p| Ok(p.expect_string_cloned()?.to_string()))?;
-                        if mime.replace(value).is_some() {
-                            return Err(cssparser::ParseError::custom(()));
-                        }
-                    }
-                }
-                Ok(format!(
-                    "{image} {}{}",
-                    resolution.unwrap_or_else(|| "1dppx".into()),
-                    mime.map(|v| format!(" type({})", string_text(&v)))
-                        .unwrap_or_default()
-                ))
-            })?;
-            Ok(options.join(", "))
+            let options = image_set_options(p, ctx, depth, false)?;
+            Ok(options
+                .into_iter()
+                .map(|option| {
+                    let density = math::number(option.density.into());
+                    let mime = option
+                        .mime
+                        .map(|mime| format!(" type({})", string_text(&mime)))
+                        .unwrap_or_default();
+                    format!("{} {density}dppx{mime}", option.image)
+                })
+                .collect::<Vec<_>>()
+                .join(", "))
         }
         "cross-fade" => {
             let images = p.parse_comma_separated(|p| {

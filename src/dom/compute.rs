@@ -1092,7 +1092,9 @@ mod typed_memo_tests {
             for id in [p, a] {
                 let names = Dom::CSS_IMAGE_PROPERTIES.iter().any(|property| {
                     dom.computed_value_resolved(id, property)
-                        .is_some_and(|value| css_urls(&value).iter().any(|url| !url.is_empty()))
+                        .is_some_and(|value| {
+                            !css_image_urls(&value, dom.device_pixel_ratio()).is_empty()
+                        })
                 });
                 assert_eq!(dom.names_css_images(id), names);
                 assert_eq!(dom.names_css_images(id), names);

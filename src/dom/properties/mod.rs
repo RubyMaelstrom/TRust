@@ -17,6 +17,8 @@ mod values;
 pub(super) use matrix::transform_list_matrix;
 pub(super) use resolution::State;
 pub(super) use resolution::{registry_bytes, substitute};
+pub(super) use values::valid_image_set;
+pub(crate) use values::{select_css_image, select_image_set_option};
 
 use super::*;
 use cssparser::{Delimiter, Parser, Token};

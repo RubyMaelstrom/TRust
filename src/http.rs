@@ -9223,209 +9223,121 @@ fn unquote_css_url(value: &str) -> String {
 }
 
 fn absolutize_css_urls(css: &str, base: &Url) -> String {
+    use cssparser::{ToCss as _, Token};
+
     let mut out = String::with_capacity(css.len());
-    let mut cursor = 0usize;
-    let mut i = 0usize;
+    let mut cursor = 0;
     // An `@import` keeps its URL as written: CSSOM #dom-cssimportrule-href
     // returns it, and imports resolve against the sheet's response URL.
     let imports = stylesheet_imports(css);
     let mut imports = imports.iter().peekable();
-    while i < css.len() {
-        if let Some(import) = imports.peek()
-            && i >= import.start
-        {
-            i = i.max(import.end);
-            imports.next();
-            continue;
-        }
-        if css[i..].starts_with("/*") {
-            i = css[i + 2..]
-                .find("*/")
-                .map_or(css.len(), |end| i + 2 + end + 2);
-            continue;
-        }
-        let ch = css[i..].chars().next().unwrap();
-        if matches!(ch, '\'' | '"') {
-            i = css_string_end(css, i, ch);
-            continue;
-        }
-        if css_url_function_starts(css, i)
-            && let Some(span) = css_url_span(css, i)
-        {
-            let raw = css_unescape_url(&css[span.value_start..span.value_end]);
+    visit_stylesheet_url_tokens(
+        &mut cssparser::Parser::new(css),
+        false,
+        &mut |span, token| {
+            while imports
+                .peek()
+                .is_some_and(|import| import.end <= span.start)
+            {
+                imports.next();
+            }
+            if imports
+                .peek()
+                .is_some_and(|import| import.start <= span.start)
+            {
+                return;
+            }
+            let raw = match token {
+                Token::UnquotedUrl(raw) | Token::QuotedString(raw) => raw,
+                _ => unreachable!(),
+            };
             let lower = raw.to_ascii_lowercase();
-            let resolved = if raw.is_empty()
+            if raw.is_empty()
                 || raw.starts_with('#')
                 || lower.starts_with("data:")
                 || lower.starts_with("blob:")
             {
-                None
-            } else {
-                base.join(&raw).ok()
-            };
-            if let Some(url) = resolved {
-                out.push_str(&css[cursor..span.value_start]);
-                out.push_str(url.as_str());
-                cursor = span.value_end;
+                return;
             }
-            i = span.function_end;
-            continue;
-        }
-        i += ch.len_utf8();
-    }
+            let Ok(url) = base.join(raw) else { return };
+            let url = url.as_str();
+            out.push_str(&css[cursor..span.start]);
+            if matches!(token, Token::UnquotedUrl(_)) {
+                Token::UnquotedUrl(url.into()).to_css(&mut out).unwrap();
+            } else if css.as_bytes()[span.start] == b'\''
+                && !url
+                    .bytes()
+                    .any(|b| matches!(b, b'\'' | b'\\' | 0..=31 | 127))
+            {
+                out.push('\'');
+                out.push_str(url);
+                out.push('\'');
+            } else {
+                cssparser::serialize_string(url, &mut out).unwrap();
+            }
+            cursor = span.end;
+        },
+    );
     out.push_str(&css[cursor..]);
     out
 }
 
-#[derive(Clone, Copy)]
-struct CssUrlSpan {
-    value_start: usize,
-    value_end: usize,
-    function_end: usize,
-}
+/// CSS Images 4 #image-set-notation treats a string in the first component
+/// of an option as a URL. The linked sheet is its base (CSS Values 4
+/// #relative-urls). Token boundaries leave commas inside strings and
+/// functions intact and distinguish the image URL from a type() descriptor.
+fn visit_stylesheet_url_tokens(
+    parser: &mut cssparser::Parser<'_>,
+    image_set: bool,
+    visit: &mut impl FnMut(std::ops::Range<usize>, &cssparser::Token<'_>),
+) {
+    use cssparser::Token;
 
-fn css_url_function_starts(css: &str, start: usize) -> bool {
-    let Some(candidate) = css.get(start..start + 4) else {
-        return false;
-    };
-    if !candidate.eq_ignore_ascii_case("url(") {
-        return false;
-    }
-    css[..start]
-        .chars()
-        .next_back()
-        .is_none_or(|ch| !css_ident_continue(ch))
-}
-
-fn css_ident_continue(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii()
-}
-
-/// Return the URL value and complete function boundaries for one real CSS
-/// `url()` token/function. CSS Syntax 3 §§4.3.4–4.3.6 distinguish this from
-/// the characters `url(` occurring inside a string or comment; quoted values
-/// may themselves contain `)` and arbitrary text such as an SVG `url(#id)`.
-fn css_url_span(css: &str, start: usize) -> Option<CssUrlSpan> {
-    let mut i = start + 4;
-    while css[i..].chars().next().is_some_and(char::is_whitespace) {
-        i += css[i..].chars().next().unwrap().len_utf8();
-    }
-    let first = css[i..].chars().next()?;
-    if matches!(first, '\'' | '"') {
-        let value_start = i + first.len_utf8();
-        let quote_end = css_string_end(css, i, first);
-        if quote_end <= value_start || !css[..quote_end].ends_with(first) {
-            return None;
-        }
-        let value_end = quote_end - first.len_utf8();
-        let function_end = css_function_end(css, quote_end)?;
-        return Some(CssUrlSpan {
-            value_start,
-            value_end,
-            function_end,
-        });
-    }
-
-    let value_start = i;
-    let mut escaped = false;
-    while i < css.len() {
-        let ch = css[i..].chars().next().unwrap();
-        if escaped {
-            escaped = false;
-            i += ch.len_utf8();
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                i += 1;
+    let mut first_component = image_set;
+    loop {
+        parser.skip_whitespace();
+        let start = parser.position().byte_index();
+        let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
+            break;
+        };
+        match &token {
+            Token::UnquotedUrl(_) => visit(start..parser.position().byte_index(), &token),
+            Token::QuotedString(_) if first_component => {
+                visit(start..parser.position().byte_index(), &token);
             }
-            ')' => {
-                let value_end = css[value_start..i].trim_end().len() + value_start;
-                return Some(CssUrlSpan {
-                    value_start,
-                    value_end,
-                    function_end: i + 1,
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let block_start = parser.state();
+                let result = parser.parse_nested_block(|nested| {
+                    if matches!(&token, Token::Function(name) if name.eq_ignore_ascii_case("url")) {
+                        nested.skip_whitespace();
+                        let start = nested.position().byte_index();
+                        if let Ok(token @ Token::QuotedString(_)) = nested.next().cloned() {
+                            visit(start..nested.position().byte_index(), &token);
+                        }
+                        while nested.next().is_ok() {}
+                    } else {
+                        let image_set = matches!(
+                            &token,
+                            Token::Function(name)
+                                if name.eq_ignore_ascii_case("image-set")
+                                   || name.eq_ignore_ascii_case("-webkit-image-set")
+                        );
+                        visit_stylesheet_url_tokens(nested, image_set, visit);
+                    }
+                    Ok::<_, cssparser::ParseError<()>>(())
                 });
-            }
-            '\'' | '"' | '(' => return None,
-            _ => i += ch.len_utf8(),
-        }
-    }
-    None
-}
-
-fn css_string_end(css: &str, start: usize, quote: char) -> usize {
-    let mut i = start + quote.len_utf8();
-    let mut escaped = false;
-    while i < css.len() {
-        let ch = css[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == quote {
-            return i;
-        }
-    }
-    css.len()
-}
-
-fn css_function_end(css: &str, mut i: usize) -> Option<usize> {
-    let mut depth = 1usize;
-    while i < css.len() {
-        if css[i..].starts_with("/*") {
-            i = css[i + 2..]
-                .find("*/")
-                .map_or(css.len(), |end| i + 2 + end + 2);
-            continue;
-        }
-        let ch = css[i..].chars().next().unwrap();
-        if matches!(ch, '\'' | '"') {
-            i = css_string_end(css, i, ch);
-            continue;
-        }
-        i += ch.len_utf8();
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+                if result.is_err() {
+                    // At the parser's nesting limit, skip the entire block.
+                    parser.reset(&block_start);
                 }
             }
             _ => {}
         }
+        first_component = image_set && matches!(token, Token::Comma);
     }
-    None
-}
-
-fn css_unescape_url(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let mut hex = String::new();
-        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            hex.push(chars.next().unwrap());
-        }
-        if !hex.is_empty() {
-            if chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-                chars.next();
-            }
-            let value = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
-            out.push(char::from_u32(value).unwrap_or('\u{FFFD}'));
-        } else if let Some(escaped) = chars.next()
-            && !matches!(escaped, '\n' | '\r' | '\u{c}')
-        {
-            out.push(escaped);
-        }
-    }
-    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -11817,7 +11729,7 @@ fn collect_image_urls_for_boxes(
             let Some(value) = dom.computed_value_resolved(id, property) else {
                 continue;
             };
-            for source in css_image_sources(&value) {
+            for source in crate::dom::css_image_urls(&value, dom.device_pixel_ratio()) {
                 let Some(url) = resolve_css_image_source(style_base(), &source) else {
                     continue;
                 };
@@ -11913,19 +11825,10 @@ fn pseudo_image_sources(dom: &crate::dom::Dom, id: crate::dom::NodeId) -> Vec<St
             _ => None,
         }));
         if let Some(value) = dom.pseudo_layout_value(id, pseudo, "background-image") {
-            sources.extend(css_image_sources(&value));
+            sources.extend(crate::dom::css_image_urls(&value, dom.device_pixel_ratio()));
         }
     }
     sources
-}
-
-/// Every non-empty `<url>` in a computed image value, with CSS escapes
-/// resolved and quoted URLs kept whole (see [`crate::dom::css_urls`]).
-fn css_image_sources(value: &str) -> Vec<String> {
-    crate::dom::css_urls(value)
-        .into_iter()
-        .filter(|source| !source.is_empty())
-        .collect()
 }
 
 fn resolve_css_image_source(base: &Url, source: &str) -> Option<String> {
@@ -14969,6 +14872,34 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_image_set_strings_use_the_sheet_base_url() {
+        let base = Url::parse("https://cdn.example.test/static/css/app.css").unwrap();
+        let css = r##"@import url("theme.css") supports(background-image: image-set("condition.png"));
+            .hero { background-image: image-set(
+                /* AVIF first */ "../img/banner\2c wide).avif" type("image/avif"),
+                url(../img/banner.webp) 2x type("image/webp"),
+                linear-gradient(rgb(255, 0, 0), blue) 3x,
+                "#scene" type("image/svg+xml"),
+                "data:image/png;base64,AAAA" 4x
+            ) }
+            .icon { background-image: -\77 ebkit-image-set('small.png' 1x, 'large.png' 2x) }
+            .label::before { content: 'image-set("literal.png")' }"##;
+        assert_eq!(
+            absolutize_css_urls(css, &base),
+            r##"@import url("theme.css") supports(background-image: image-set("condition.png"));
+            .hero { background-image: image-set(
+                /* AVIF first */ "https://cdn.example.test/static/img/banner,wide).avif" type("image/avif"),
+                url(https://cdn.example.test/static/img/banner.webp) 2x type("image/webp"),
+                linear-gradient(rgb(255, 0, 0), blue) 3x,
+                "#scene" type("image/svg+xml"),
+                "data:image/png;base64,AAAA" 4x
+            ) }
+            .icon { background-image: -\77 ebkit-image-set('https://cdn.example.test/static/css/small.png' 1x, 'https://cdn.example.test/static/css/large.png' 2x) }
+            .label::before { content: 'image-set("literal.png")' }"##
+        );
+    }
+
+    #[test]
     fn font_faces_read_their_unicode_range() {
         // CSS Fonts 4 #unicode-range-desc with CSS Syntax 3 <urange>s;
         // an invalid item invalidates the descriptor (all of Unicode). A
@@ -15165,6 +15096,46 @@ mod tests {
                 .image_urls
                 .contains(&"https://example.test/images/HeartDot.png".to_string())
         );
+    }
+
+    #[test]
+    fn background_image_set_discovers_only_the_selected_resource_per_layer() {
+        let base = Url::parse("https://images.example/").unwrap();
+        let mut dom = crate::dom::Dom::parse_document(
+            r#"<style>
+          body { background-image: image-set("skip.png" type("image/unknown"),
+                     "one.png" 1x, url(duplicate.png) 1x, url(two.png) 2x), url(layer.png) }
+          body::before { content:""; display:block; background-image:image-set("generated.png") }
+        </style><body>x</body>"#,
+        );
+        for (ratio, expected, other) in [(1.0, "one.png", "two.png"), (2.0, "two.png", "one.png")] {
+            dom.set_device_pixel_ratio(ratio);
+            let page = render_arena(
+                &dom,
+                &base,
+                crate::layout2::Viewport::new(200.0, 100.0),
+                ratio,
+                None,
+                &Default::default(),
+            );
+            for file in [expected, "generated.png", "layer.png"] {
+                assert!(
+                    page.image_urls
+                        .contains(&base.join(file).unwrap().to_string()),
+                    "{file}: {:?}",
+                    page.image_urls
+                );
+            }
+            for file in [other, "skip.png", "duplicate.png"] {
+                assert!(
+                    !page
+                        .image_urls
+                        .contains(&base.join(file).unwrap().to_string()),
+                    "{file}: {:?}",
+                    page.image_urls
+                );
+            }
+        }
     }
 
     #[test]
