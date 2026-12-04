@@ -26,6 +26,7 @@ use super::ImageSizes;
 use super::NO_NODE;
 use super::Units;
 use super::flow::{Clip, Frag, FragKind, TopFrag};
+use super::inline::{EmptyInlineBox, InlineBoxKey, InlineOpacity, Piece};
 use super::overflow::{ScrollAreas, overflow_axes, viewport_overflow_disabled};
 use super::style::{Outline, OutlineStyle, outline_of};
 use super::value::{Len, Vp};
@@ -174,6 +175,9 @@ struct Builder<'a> {
     original_text_indices: rustc_hash::FxHashMap<NodeId, Vec<usize>>,
     /// Elements whose images are replaced content (`PagePaint::replaced_images`).
     replaced_images: HashSet<NodeId>,
+    /// Source order used when one inline formatting context interleaves
+    /// generated opacity groups and its separately laid positioned boxes.
+    inline_source_order: std::cell::OnceCell<InlineSourceOrder>,
     /// The retained leaf cache of this paint (`paint_cache`); `None` paints
     /// every fragment afresh.
     retained: Option<Box<paint_cache::Session>>,
@@ -422,6 +426,7 @@ impl<'a> Builder<'a> {
             last_selection_paint: None,
             selection_rules: dom.has_selection_rules(),
             replaced_images: Default::default(),
+            inline_source_order: Default::default(),
             retained: None,
             recording: Default::default(),
         };
@@ -1508,34 +1513,21 @@ fn build_sc(fragment: &Frag, builder: &mut Builder<'_>) {
             .is_some_and(CssAnimationScope::owns_opacity),
     );
     paint_cache::paint_leaf(fragment, builder);
-    let mut negative = Vec::new();
-    let mut zero = Vec::new();
-    let mut positive = Vec::new();
-    collect_positioned(
-        builder.dom,
-        fragment,
-        builder.fixed,
-        &mut negative,
-        &mut zero,
-        &mut positive,
-    );
-    negative.sort_by_key(|child| positioned_z(child, builder.fixed));
-    positive.sort_by_key(|child| positioned_z(child, builder.fixed));
-    for child in negative {
-        build_positioned(child, builder, true);
+    let mut positioned = PositionedChildren::default();
+    collect_positioned(builder, fragment, &mut positioned);
+    positioned.negative.sort_by_key(|(z, _)| *z);
+    positioned.positive.sort_by_key(|(z, _)| *z);
+    for (_, child) in positioned.negative {
+        build_positioned(child, builder, &positioned.inline);
     }
     inflow_backgrounds(fragment, builder);
     paint_floats(fragment, builder);
     inflow_content(fragment, builder);
-    for (child, real_context) in zero {
-        match child {
-            PositionedChild::Fragment(child) if real_context => build_sc(child, builder),
-            PositionedChild::Fragment(child) => build_pseudo(child, builder),
-            PositionedChild::Fixed(index) => build_fixed(index, builder),
-        }
+    for child in positioned.zero {
+        build_positioned(child, builder, &positioned.inline);
     }
-    for child in positive {
-        build_positioned(child, builder, true);
+    for (_, child) in positioned.positive {
+        build_positioned(child, builder, &positioned.inline);
     }
     if layers.filtered {
         builder.commands.push(DisplayCommand::PopLayer);
@@ -1840,23 +1832,124 @@ fn complete_animation_track_with(track: &mut Vec<CssAnimationPoint>, underlying:
 
 enum PositionedChild<'f> {
     Fragment(&'f Frag),
+    Auto(&'f Frag),
     Fixed(usize),
+    GeneratedInline(usize),
 }
 
-fn positioned_z(child: &PositionedChild<'_>, fixed: &[Frag]) -> i32 {
-    match child {
-        PositionedChild::Fragment(fragment) => fragment.paint.z.unwrap_or(0),
-        PositionedChild::Fixed(index) => fixed
-            .get(*index)
-            .and_then(|fragment| fragment.paint.z)
-            .unwrap_or(0),
+/// One generated inline box and all the line fragments it occupies.
+struct GeneratedInlineGroup<'f> {
+    key: InlineBoxKey,
+    paint: InlineOpacity,
+    lines: Vec<GeneratedInlineLine<'f>>,
+}
+
+struct GeneratedInlineLine<'f> {
+    fragment: &'f Frag,
+    pieces: Vec<&'f Piece>,
+    empty_boxes: Vec<EmptyInlineBox>,
+}
+
+#[derive(Default)]
+struct PositionedChildren<'f> {
+    negative: Vec<(i32, PositionedChild<'f>)>,
+    zero: Vec<PositionedChild<'f>>,
+    positive: Vec<(i32, PositionedChild<'f>)>,
+    inline: Vec<GeneratedInlineGroup<'f>>,
+    inline_indices: rustc_hash::FxHashMap<InlineBoxKey, usize>,
+}
+
+impl<'f> PositionedChildren<'f> {
+    fn push(&mut self, z: i32, child: PositionedChild<'f>) {
+        match z.cmp(&0) {
+            std::cmp::Ordering::Less => self.negative.push((z, child)),
+            std::cmp::Ordering::Equal => self.zero.push(child),
+            std::cmp::Ordering::Greater => self.positive.push((z, child)),
+        }
+    }
+
+    fn collect_inline(&mut self, fragment: &'f Frag, line: &'f super::flow::LineFrag) {
+        for piece in &line.pieces {
+            if let Some((key, paint)) = inline_opacity_box(piece) {
+                self.inline_line(fragment, key, paint).pieces.push(piece);
+            }
+        }
+        for empty in &line.empty_boxes {
+            if let Some(paint) = empty.entry.opacity_group {
+                self.inline_line(fragment, empty.entry.key, paint)
+                    .empty_boxes
+                    .push(*empty);
+            }
+        }
+    }
+
+    fn inline_line(
+        &mut self,
+        fragment: &'f Frag,
+        key: InlineBoxKey,
+        paint: InlineOpacity,
+    ) -> &mut GeneratedInlineLine<'f> {
+        let group = *self.inline_indices.entry(key).or_insert_with(|| {
+            let index = self.inline.len();
+            self.inline.push(GeneratedInlineGroup {
+                key,
+                paint,
+                lines: Vec::new(),
+            });
+            index
+        });
+        let lines = &mut self.inline[group].lines;
+        if lines
+            .last()
+            .is_none_or(|last| !std::ptr::eq(last.fragment, fragment))
+        {
+            lines.push(GeneratedInlineLine {
+                fragment,
+                pieces: Vec::new(),
+                empty_boxes: Vec::new(),
+            });
+        }
+        lines.last_mut().unwrap()
     }
 }
 
-fn build_positioned(child: PositionedChild<'_>, builder: &mut Builder<'_>, _real_context: bool) {
+fn inline_opacity_box(piece: &Piece) -> Option<(InlineBoxKey, InlineOpacity)> {
+    piece.item.pseudo?;
+    piece
+        .boxes
+        .as_ref()?
+        .chain
+        .iter()
+        .find_map(|entry| entry.opacity_group.map(|paint| (entry.key, paint)))
+}
+
+fn build_positioned(
+    child: PositionedChild<'_>,
+    builder: &mut Builder<'_>,
+    inline: &[GeneratedInlineGroup<'_>],
+) {
     match child {
         PositionedChild::Fragment(fragment) => build_sc(fragment, builder),
+        PositionedChild::Auto(fragment) => build_pseudo(fragment, builder),
         PositionedChild::Fixed(index) => build_fixed(index, builder),
+        PositionedChild::GeneratedInline(index) => {
+            let group = &inline[index];
+            let scroll_depth = builder.push_scroll_content_chain(group.key.0);
+            // CSS Color 4 #transparency: composite the whole pseudo-element
+            // together, including backgrounds and runs on different lines.
+            builder
+                .commands
+                .push(DisplayCommand::PushLayer(CompositingLayer::new(
+                    group.paint.alpha,
+                    BlendMode::Normal,
+                    std::sync::Arc::from([]),
+                )));
+            for line in &group.lines {
+                paint_fragment_in_scope(line.fragment, builder, Some((group.key, line)));
+            }
+            builder.commands.push(DisplayCommand::PopLayer);
+            builder.pop_scroll_ancestors(scroll_depth);
+        }
     }
 }
 
@@ -1968,47 +2061,143 @@ fn paint_floats(fragment: &Frag, builder: &mut Builder<'_>) {
 }
 
 fn collect_positioned<'a>(
-    dom: &Dom,
+    builder: &Builder<'_>,
     fragment: &'a Frag,
-    fixed: &[Frag],
-    negative: &mut Vec<PositionedChild<'a>>,
-    zero: &mut Vec<(PositionedChild<'a>, bool)>,
-    positive: &mut Vec<PositionedChild<'a>>,
+    children: &mut PositionedChildren<'a>,
 ) {
-    if fragment_skips_children(dom, fragment) {
+    if fragment_skips_children(builder.dom, fragment) {
         return;
     }
+    let start = children.inline.len();
     for child in &fragment.children {
-        if let FragKind::Fixed(index) = child.kind {
-            let z = fixed
-                .get(index)
-                .and_then(|fragment| fragment.paint.z)
-                .unwrap_or(0);
-            match z.cmp(&0) {
-                std::cmp::Ordering::Less => negative.push(PositionedChild::Fixed(index)),
-                std::cmp::Ordering::Equal => zero.push((PositionedChild::Fixed(index), true)),
-                std::cmp::Ordering::Greater => positive.push(PositionedChild::Fixed(index)),
-            }
-            continue;
+        if let FragKind::Line(line) = &child.kind {
+            children.collect_inline(child, line);
         }
-        if child.paint.sc {
-            match child.paint.z.unwrap_or(0) {
-                z if z < 0 => negative.push(PositionedChild::Fragment(child)),
-                0 => zero.push((PositionedChild::Fragment(child), true)),
-                _ => positive.push(PositionedChild::Fragment(child)),
-            }
-            continue;
+    }
+    let groups = start..children.inline.len();
+    if groups.is_empty() {
+        for child in &fragment.children {
+            collect_positioned_child(builder, child, children);
         }
+        return;
+    }
+
+    // CSS 2 Appendix E #stacking-defs: ties follow logical rendering tree
+    // order. Within this IFC the flow pass emits line boxes before the
+    // floats, atomic inlines and out-of-flow boxes it has placed. Merge the
+    // generated inline groups into that sequence using their source order.
+    enum Sibling<'f> {
+        Fragment(&'f Frag),
+        Generated(usize),
+    }
+    let mut siblings: Vec<_> = fragment
+        .children
+        .iter()
+        .filter(|child| !matches!(child.kind, FragKind::Line(_)))
+        .map(Sibling::Fragment)
+        .chain(groups.map(Sibling::Generated))
+        .collect();
+    if siblings.len() > 1 {
+        let order = builder
+            .inline_source_order
+            .get_or_init(|| InlineSourceOrder::new(builder.dom));
+        siblings.sort_by_key(|sibling| {
+            let key = match *sibling {
+                Sibling::Fragment(fragment) => {
+                    let fragment = match fragment.kind {
+                        FragKind::Fixed(index) => builder.fixed.get(index).unwrap_or(fragment),
+                        _ => fragment,
+                    };
+                    fragment
+                        .paint
+                        .pseudo
+                        .map_or((fragment.node, None), |(node, pseudo)| (node, Some(pseudo)))
+                }
+                Sibling::Generated(index) => children.inline[index].key,
+            };
+            order.of(key)
+        });
+    }
+    for sibling in siblings {
+        match sibling {
+            Sibling::Fragment(fragment) => collect_positioned_child(builder, fragment, children),
+            Sibling::Generated(index) => children.push(
+                children.inline[index].paint.z,
+                PositionedChild::GeneratedInline(index),
+            ),
+        }
+    }
+}
+
+fn collect_positioned_child<'a>(
+    builder: &Builder<'_>,
+    child: &'a Frag,
+    children: &mut PositionedChildren<'a>,
+) {
+    if let FragKind::Fixed(index) = child.kind {
+        let z = builder
+            .fixed
+            .get(index)
+            .and_then(|fragment| fragment.paint.z)
+            .unwrap_or(0);
+        children.push(z, PositionedChild::Fixed(index));
+    } else if child.paint.sc {
+        children.push(child.paint.z.unwrap_or(0), PositionedChild::Fragment(child));
+    } else {
         if child.paint.positioned {
-            zero.push((PositionedChild::Fragment(child), false));
-            collect_positioned(dom, child, fixed, negative, zero, positive);
-            continue;
+            children.zero.push(PositionedChild::Auto(child));
         }
-        collect_positioned(dom, child, fixed, negative, zero, positive);
+        collect_positioned(builder, child, children);
+    }
+}
+
+struct InlineSourceOrder(rustc_hash::FxHashMap<NodeId, [usize; 2]>);
+
+impl InlineSourceOrder {
+    fn new(dom: &Dom) -> Self {
+        let mut order = rustc_hash::FxHashMap::<NodeId, [usize; 2]>::default();
+        let mut stack = vec![(dom.document(), false)];
+        for position in 0.. {
+            let Some((node, end)) = stack.pop() else {
+                break;
+            };
+            if end {
+                if let Some(entry) = order.get_mut(&node) {
+                    entry[1] = position;
+                }
+            } else {
+                order.insert(node, [position, position]);
+                stack.push((node, true));
+                stack.extend(
+                    dom.flat_children(node)
+                        .into_iter()
+                        .rev()
+                        .map(|node| (node, false)),
+                );
+            }
+        }
+        Self(order)
+    }
+
+    fn of(&self, (node, pseudo): InlineBoxKey) -> (usize, bool) {
+        let [start, end] = self.0.get(&node).copied().unwrap_or([usize::MAX; 2]);
+        match pseudo {
+            Some(PseudoEl::Before) => (start, true),
+            Some(PseudoEl::After) => (end, false),
+            _ => (start, false),
+        }
     }
 }
 
 fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
+    paint_fragment_in_scope(fragment, builder, None);
+}
+
+fn paint_fragment_in_scope(
+    fragment: &Frag,
+    builder: &mut Builder<'_>,
+    generated_inline: Option<(InlineBoxKey, &GeneratedInlineLine<'_>)>,
+) {
     if fragment.flow.hidden || fragment.flow.elided {
         return;
     }
@@ -2219,14 +2408,40 @@ fn paint_fragment(fragment: &Frag, builder: &mut Builder<'_>) {
         }
     }
     if let FragKind::Line(line) = &fragment.kind {
-        builder.lines.push(PaintLine {
-            rect: CssRect::new(fragment.x, fragment.y, line.width, line.height),
-            baseline: fragment.y + line.baseline,
-            ascent: line.ascent,
-            descent: line.descent,
+        if generated_inline.is_none() {
+            builder.lines.push(PaintLine {
+                rect: CssRect::new(fragment.x, fragment.y, line.width, line.height),
+                baseline: fragment.y + line.baseline,
+                ascent: line.ascent,
+                descent: line.descent,
+            });
+        }
+        let normal_pieces = if generated_inline.is_some() {
+            &[][..]
+        } else {
+            line.pieces.as_slice()
+        };
+        let pieces = normal_pieces.iter().chain(
+            generated_inline
+                .into_iter()
+                .flat_map(|(_, part)| part.pieces.iter().copied()),
+        );
+        let empty = generated_inline.map_or(line.empty_boxes.as_slice(), |(_, part)| {
+            part.empty_boxes.as_slice()
         });
-        paint_inline_box_decorations(builder, fragment, line, anonymous_line);
-        for piece in &line.pieces {
+        paint_inline_box_decorations(
+            builder,
+            fragment,
+            line,
+            anonymous_line,
+            generated_inline.map(|(key, _)| key),
+            pieces.clone(),
+            empty,
+        );
+        for piece in pieces {
+            if generated_inline.is_none() && inline_opacity_box(piece).is_some() {
+                continue;
+            }
             let node = piece.item.node;
             let style_node = piece.item.style_node;
             // CSS Lists 3 #marker-pseudo: generated markers belong to the list
@@ -5575,11 +5790,14 @@ fn border_shade(color: PaintColor, light: bool) -> PaintColor {
 /// area (its own font's ascent to descent, CSS 2.2 §10.6.1) plus vertical
 /// padding and border; with `slice`, the start/end edges appear only where
 /// the box begins/ends.
-fn paint_inline_box_decorations(
+fn paint_inline_box_decorations<'p>(
     builder: &mut Builder<'_>,
     fragment: &Frag,
     line: &super::flow::LineFrag,
     anonymous_line: bool,
+    generated_inline: Option<InlineBoxKey>,
+    pieces: impl Iterator<Item = &'p Piece> + Clone,
+    empty_boxes: &[EmptyInlineBox],
 ) {
     struct Run {
         node: super::inline::InlineBoxKey,
@@ -5598,22 +5816,24 @@ fn paint_inline_box_decorations(
     // CSS 2 §10.8 / Appendix E #each-box: empty inline boxes retain their
     // font-based content area and paint their background and borders too.
     let runs =
-        super::inline::line_box_fragments(&line.pieces, &line.empty_boxes, |entry| entry.decorated)
-            .into_iter()
-            .map(|run| {
-                let (top, bottom) = run
-                    .entry
-                    .content_area(fragment.y, line.height, line.baseline);
-                Run {
-                    node: run.entry.key,
-                    left: fragment.x + run.x0,
-                    right: fragment.x + run.x1,
-                    top,
-                    bottom,
-                    left_edge: run.left_edge,
-                    right_edge: run.right_edge,
-                }
-            });
+        super::inline::line_box_fragments_in_groups(pieces.clone(), empty_boxes, |entry, group| {
+            entry.decorated && group == generated_inline
+        })
+        .into_iter()
+        .map(|run| {
+            let (top, bottom) = run
+                .entry
+                .content_area(fragment.y, line.height, line.baseline);
+            Run {
+                node: run.entry.key,
+                left: fragment.x + run.x0,
+                right: fragment.x + run.x1,
+                top,
+                bottom,
+                left_edge: run.left_edge,
+                right_edge: run.right_edge,
+            }
+        });
     for run in runs {
         let (node, pseudo) = run.node;
         let style = match pseudo {
@@ -5677,7 +5897,7 @@ fn paint_inline_box_decorations(
             paint,
             clip: fragment.clip,
             kind: FragKind::Block,
-            children: text_clip_line(builder.dom, style, fragment, line, run.node)
+            children: text_clip_line(builder.dom, style, fragment, line, run.node, pieces.clone())
                 .into_iter()
                 .collect(),
         };
@@ -5723,12 +5943,13 @@ fn paint_inline_box_decorations(
 /// is masked by the text of the element and its in-flow descendants. For an
 /// inline box that is its pieces on this line, which `background_text_shape`
 /// finds as a line child of the box's decoration fragment.
-fn text_clip_line(
+fn text_clip_line<'p>(
     dom: &Dom,
     style: PaintStyle,
     fragment: &Frag,
     line: &super::flow::LineFrag,
     node: super::inline::InlineBoxKey,
+    pieces: impl Iterator<Item = &'p Piece>,
 ) -> Option<Frag> {
     let clips = style.value(dom, "background-clip")?;
     if !split_top_level(&clips, ',')
@@ -5737,9 +5958,7 @@ fn text_clip_line(
     {
         return None;
     }
-    let pieces = line
-        .pieces
-        .iter()
+    let pieces = pieces
         .filter(|piece| {
             piece
                 .boxes
@@ -10129,6 +10348,101 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn generated_inline_opacity_composites_one_group_across_lines() {
+        // CSS Color 4 #transparency and CSS 2 Appendix E: this in-flow
+        // pseudo-element paints over the earlier positioned backdrop at
+        // stack level 0. Its red background and black glyphs composite
+        // together, including where the two line fragments overlap.
+        let (_, layout) = render_fixture(
+            r#"<!doctype html><style>
+                body { margin: 0; background: white }
+                #backdrop { position: absolute; inset: 0; background: lime }
+                p { margin: 32px 0 0; width: 70px; font: 36px/20px monospace }
+                p::before { content: 'XX XX'; color: black; background: red; opacity: 50% }
+                p::first-letter { background: blue }
+            </style><div id=backdrop></div><p></p>"#,
+        );
+        let commands = &layout.paint.primitives;
+        let groups: Vec<_> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| {
+                matches!(command, DisplayCommand::PushLayer(layer) if layer.opacity == 0.5)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let [group] = groups.as_slice() else {
+            panic!("expected one opacity group, got {groups:?}");
+        };
+        let mut lines: Vec<_> = commands[*group + 1..]
+            .iter()
+            .take_while(|command| !matches!(command, DisplayCommand::PopLayer))
+            .filter_map(|command| match command {
+                DisplayCommand::GlyphRun { origin, .. } => Some(origin.y),
+                _ => None,
+            })
+            .collect();
+        lines.dedup();
+        assert_eq!(lines.len(), 2);
+        let frame =
+            crate::render::headless::render_paint(&layout.paint, CssSize::new(800., 600.)).unwrap();
+        let pixels = frame.pixels.as_chunks::<4>().0;
+        let count = |red: std::ops::RangeInclusive<u8>| {
+            pixels
+                .iter()
+                .filter(|[r, g, b, _]| red.contains(r) && (126..=129).contains(g) && *b == 0)
+                .count()
+        };
+        assert!(count(126..=129) > 50, "red background over green");
+        assert!(
+            count(0..=1) > 20,
+            "black glyphs cover the red before compositing"
+        );
+        assert!(
+            pixels
+                .iter()
+                .any(|[r, g, b, _]| *r == 0 && (126..=129).contains(g) && (126..=129).contains(b)),
+            "the first-letter background shares its generated parent's opacity"
+        );
+    }
+
+    #[test]
+    fn generated_inline_opacity_follows_tree_order_around_positioned_inlines() {
+        // CSS 2 Appendix E #stacking-defs: ::before, the positioned
+        // inline-block, then ::after. All three occupy stack level zero
+        // and their inline boxes can overlap.
+        let (_, layout) = render_fixture(
+            r#"<!doctype html><style>
+                p { font: 24px/40px monospace }
+                p::before { content: ''; opacity: .5; background: red; padding: 0 20px }
+                span { display: inline-block; position: relative; z-index: 0;
+                       width: 48px; height: 40px; margin-left: -40px; background: lime }
+                p::after { content: 'X'; opacity: .5; background: blue;
+                           position: relative; left: -48px; padding: 0 20px }
+            </style><p><span></span></p>"#,
+        );
+        let expected = [
+            PaintColor::Rgba(255, 0, 0, 255),
+            PaintColor::Rgba(0, 255, 0, 255),
+            PaintColor::Rgba(0, 0, 255, 255),
+        ];
+        let backgrounds: Vec<_> = layout
+            .paint
+            .primitives
+            .iter()
+            .filter_map(|command| match command {
+                DisplayCommand::FillRect { color, .. }
+                | DisplayCommand::Fill {
+                    brush: PaintBrush::Solid(color),
+                    ..
+                } if expected.contains(color) => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backgrounds, expected);
     }
 
     #[test]

@@ -387,6 +387,9 @@ pub(crate) struct InlineBoxEntry {
     pub key: InlineBoxKey,
     /// Whether the box paints a background, border or shadow.
     pub decorated: bool,
+    /// Generated inline boxes with opacity below 1 establish a stacking
+    /// context without becoming atomic for layout (CSS Color 4 #transparency).
+    pub opacity_group: Option<InlineOpacity>,
     /// Top and bottom padding plus border, which surround the box's content
     /// area (CSS 2 #inline-non-replaced).
     pub vertical_edges: [f32; 2],
@@ -411,6 +414,12 @@ pub(crate) struct InlineBoxEntry {
     /// Its horizontal edges: left margin, left border plus padding, right
     /// border plus padding, right margin.
     pub edges: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InlineOpacity {
+    pub alpha: f32,
+    pub z: i32,
 }
 
 impl InlineBoxEntry {
@@ -509,6 +518,17 @@ pub(crate) fn line_box_fragments<'p>(
     empty: &[EmptyInlineBox],
     mut keep: impl FnMut(&InlineBoxEntry) -> bool,
 ) -> Vec<BoxFragment> {
+    line_box_fragments_in_groups(pieces, empty, |entry, _| keep(entry))
+}
+
+/// Like `line_box_fragments`, with the box's enclosing generated opacity
+/// group available to paint. An inline `::first-letter` within `::before`
+/// or `::after` shares the surrounding box's compositing group.
+pub(crate) fn line_box_fragments_in_groups<'p>(
+    pieces: impl IntoIterator<Item = &'p Piece>,
+    empty: &[EmptyInlineBox],
+    mut keep: impl FnMut(&InlineBoxEntry, Option<InlineBoxKey>) -> bool,
+) -> Vec<BoxFragment> {
     let mut pieces: Vec<&Piece> = pieces.into_iter().collect();
     let reordered = pieces.iter().any(|piece| piece.bidi_level != 0);
     if reordered {
@@ -521,8 +541,12 @@ pub(crate) fn line_box_fragments<'p>(
         let Some(boxes) = &piece.boxes else {
             continue;
         };
+        let mut group = None;
         for entry in boxes.chain.iter() {
-            if !keep(entry) {
+            if entry.opacity_group.is_some() {
+                group = Some(entry.key);
+            }
+            if !keep(entry, group) {
                 continue;
             }
             let (start, end) = piece.extent_in(entry);
@@ -559,7 +583,8 @@ pub(crate) fn line_box_fragments<'p>(
     }
     let mut runs: Vec<BoxFragment> = runs.into_iter().map(|(run, _)| run).collect();
     for empty in empty {
-        if keep(&empty.entry) {
+        let group = empty.entry.opacity_group.map(|_| empty.entry.key);
+        if keep(&empty.entry, group) {
             runs.push(BoxFragment {
                 entry: empty.entry,
                 x0: empty.x0 + empty.entry.offset[0],
@@ -1721,38 +1746,50 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 let tracked = key.filter(|_| !self.measuring).and_then(|key| {
                     let decorated = inline_box_decorated(self.dom, key, style);
                     let edge = |side: usize| self.bp_px(style, side);
-                    (decorated || key.1.is_none() || positioned).then(|| {
-                        // The box's own strut, like the block container's
-                        // (CSS 2 #inline-non-replaced, #leading).
-                        let strut = crate::text::shape(" ", &inner.text_style());
-                        // CSS 2 §9.4.3 / CSS Positioned Layout 3
-                        // #relpos-insets: percentages refer to the containing
-                        // block, this formatting context's content box (CSS 2
-                        // §10.1 item 2). The offsets of enclosing boxes add.
-                        let (dx, dy) = if positioned {
-                            style.paint_offset(self.cb_w_px, self.cb_h_px, 0.0, 0.0)
+                    let opacity_group = (style.opacity < 1.0
+                        && matches!(key.1, Some(PseudoEl::Before | PseudoEl::After)))
+                    .then(|| InlineOpacity {
+                        alpha: style.opacity,
+                        z: if style.position.positioned() {
+                            style.z_index.unwrap_or(0)
                         } else {
-                            (0.0, 0.0)
-                        };
-                        let outer = self.box_stack.last().map_or([0.0; 2], |entry| entry.offset);
-                        InlineBoxEntry {
-                            key,
-                            decorated,
-                            vertical_edges: [edge(TOP), edge(BOTTOM)],
-                            ascent: strut.ascent,
-                            descent: strut.descent,
-                            baseline: strut.baseline,
-                            line_height: strut.line_height,
-                            vertical_align: inner.vertical_align,
-                            offset: [outer[0] + dx, outer[1] + dy],
-                            rtl: style.rtl,
-                            edges: [
-                                self.margin_px(style, LEFT),
-                                edge(LEFT),
-                                edge(RIGHT),
-                                self.margin_px(style, RIGHT),
-                            ],
-                        }
+                            0
+                        },
+                    });
+                    if key.1.is_some() && !decorated && !positioned && opacity_group.is_none() {
+                        return None;
+                    }
+                    // The box's own strut, like the block container's
+                    // (CSS 2 #inline-non-replaced, #leading).
+                    let strut = crate::text::shape(" ", &inner.text_style());
+                    // CSS 2 §9.4.3 / CSS Positioned Layout 3
+                    // #relpos-insets: percentages refer to the containing
+                    // block, this formatting context's content box (CSS 2
+                    // §10.1 item 2). The offsets of enclosing boxes add.
+                    let (dx, dy) = if positioned {
+                        style.paint_offset(self.cb_w_px, self.cb_h_px, 0.0, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let outer = self.box_stack.last().map_or([0.0; 2], |entry| entry.offset);
+                    Some(InlineBoxEntry {
+                        key,
+                        decorated,
+                        opacity_group,
+                        vertical_edges: [edge(TOP), edge(BOTTOM)],
+                        ascent: strut.ascent,
+                        descent: strut.descent,
+                        baseline: strut.baseline,
+                        line_height: strut.line_height,
+                        vertical_align: inner.vertical_align,
+                        offset: [outer[0] + dx, outer[1] + dy],
+                        rtl: style.rtl,
+                        edges: [
+                            self.margin_px(style, LEFT),
+                            edge(LEFT),
+                            edge(RIGHT),
+                            self.margin_px(style, RIGHT),
+                        ],
                     })
                 });
                 if *node != crate::layout2::NO_NODE {
