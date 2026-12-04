@@ -1444,8 +1444,7 @@ struct CachedShape {
     bytes: usize,
 }
 
-/// CSS Fonts 4 §2.1 treats the value as a prioritized list and recommends a
-/// generic family as the final alternative when named faces are unavailable.
+/// Resolve installed aliases and the UA's fallback for a family list.
 fn font_family_source(family: &str) -> Cow<'_, str> {
     crate::font_system::css_family_source(family)
 }
@@ -3982,24 +3981,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_css_family_falls_back_to_a_generic_system_face() {
-        let shaped = shape(
-            "fallback works",
-            &TextStyle {
-                family: String::from("\"TRust Definitely Missing\", sans-serif"),
-                ..TextStyle::default()
-            },
-        );
-        assert!(!shaped.runs.is_empty());
-        assert!(shaped.runs.iter().all(|run| !run.glyphs.is_empty()));
-        assert!(shaped.advance > 0.0);
+    fn missing_css_family_uses_the_ua_or_author_generic() {
+        let shape_with_family = |family: &str| {
+            shape(
+                "fallback works",
+                &TextStyle {
+                    family: family.into(),
+                    ..TextStyle::default()
+                },
+            )
+        };
+        for (family, generic) in [
+            (r#""TRust Definitely Missing""#, "serif"),
+            (r#""TRust Definitely Missing", sans-serif"#, "sans-serif"),
+        ] {
+            let shaped = shape_with_family(family);
+            assert!(shaped.advance > 0.0);
+            assert_eq!(shaped, shape_with_family(generic));
+        }
     }
 
     #[test]
     fn custom_family_lists_get_a_generic_fallback_without_overriding_generics() {
         assert_eq!(
             font_family_source("faustina,faustina-fallback").as_ref(),
-            "faustina,faustina-fallback, sans-serif"
+            "faustina,faustina-fallback, serif"
         );
         assert_eq!(font_family_source("serif").as_ref(), "serif");
         assert_eq!(font_family_source("SANS-SERIF").as_ref(), "sans-serif");

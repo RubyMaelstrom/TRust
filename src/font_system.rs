@@ -1909,7 +1909,10 @@ fn add_default_generic(family: &str) -> Cow<'_, str> {
     }) {
         Cow::Borrowed(family)
     } else {
-        Cow::Owned(format!("{family}, sans-serif"))
+        // CSS Fonts 4 #font-style-matching leaves installed-font fallback
+        // to the UA. Use the same serif fallback as SVG when an authored
+        // list contains only named families.
+        Cow::Owned(format!("{family}, serif"))
     }
 }
 
@@ -2722,7 +2725,7 @@ mod tests {
 
     #[test]
     fn quoted_generic_keyword_remains_a_named_family() {
-        assert_eq!(add_default_generic(r#""serif""#), r#""serif", sans-serif"#);
+        assert_eq!(add_default_generic(r#""serif""#), r#""serif", serif"#);
     }
 
     #[test]
@@ -2878,7 +2881,7 @@ mod tests {
         let cases = [
             ("\"Liberation Sans\", serif", "\"Liberation Sans\", serif"),
             ("Arial, serif", "\"Liberation Sans\", serif"),
-            ("Liberation Sans", "Liberation Sans, sans-serif"),
+            ("Liberation Sans", "Liberation Sans, serif"),
             (" Serif ", "serif"),
             ("monospace", "monospace"),
         ];
