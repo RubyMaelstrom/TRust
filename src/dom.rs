@@ -4985,26 +4985,28 @@ impl Dom {
         }
     }
 
-    /// HTML's post-connection steps for an inserted node now connected: the
-    /// script elements not already started, and the `link` and `base`
-    /// elements, among its shadow-including inclusive descendants in tree
-    /// order. Empty when the node is not connected.
-    pub(crate) fn connected_insertion_resources(&self, root: NodeId) -> Vec<NodeId> {
+    /// Resources among the inserted roots' shadow-including inclusive
+    /// descendants in tree order, for HTML's script, link and base steps.
+    pub(crate) fn connected_insertion_resources(
+        &self,
+        roots: impl IntoIterator<Item = NodeId>,
+    ) -> Vec<NodeId> {
         let mut out = Vec::new();
-        // Connected, in a document with a browsing context (scripts of a
-        // DOMParser or createHTMLDocument document never run).
-        if !self.is_valid(root) || !self.is_dom_connected(root) || !self.scripting_enabled_for(root)
-        {
-            return out;
-        }
-        self.visit_shadow_including_subtree(root, |id| {
-            match self.tag_name(id) {
-                Some("script") if !self.started_scripts.contains(&id) => out.push(id),
-                Some("link" | "base") => out.push(id),
-                _ => {}
+        for root in roots {
+            // Connected, in a document with a browsing context (scripts of a
+            // DOMParser or createHTMLDocument document never run).
+            if !self.is_dom_connected(root) || !self.scripting_enabled_for(root) {
+                continue;
             }
-            true
-        });
+            self.visit_shadow_including_subtree(root, |id| {
+                match self.tag_name(id) {
+                    Some("script") if !self.started_scripts.contains(&id) => out.push(id),
+                    Some("link" | "base") => out.push(id),
+                    _ => {}
+                }
+                true
+            });
+        }
         out
     }
 

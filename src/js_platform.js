@@ -1759,22 +1759,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // pending until the CSS link loads, stalling every `React.lazy` route whose
     // `Promise.all` of chunks includes a CSS chunk (Twitch's whole page body).
     function maybeLoadStylesheet(node, useParsedSheet = false) {
-        if (!node || node.localName !== "link") return;
+        if (!node || node.localName !== "link" || node.namespaceURI !== HTML_NS) return;
+        const id = nodeIds.get(node);
+        // A link in a connected shadow tree also becomes browsing-context
+        // connected (HTML #browsing-context-connected).
+        if (!__dom_is_connected(id)) return;
         // Loaders set `link.rel`/`link.href` as PROPERTIES (webpack's mini-css
         // loader: `c.rel="stylesheet"; c.href=url`), so read the property first
         // (the `rel` IDL attribute doesn't always reflect to getAttribute).
         const rel = (node.rel || node.getAttribute("rel") || "").toLowerCase();
-        const rels = rel.split(/\s+/);
-        if (rels.includes("modulepreload") && node.isConnected)
-            __dom_modulepreload_link(nodeIds.get(node));
+        const rels = rel.split(/[\t\n\f\r ]+/);
+        if (rels.includes("modulepreload")) __dom_modulepreload_link(id);
         if (internalsFor(node).cssStarted) return;
-        let n = node, connected = false;
-        while (n) { if (n.nodeType === 9) { connected = true; break; } n = n.parentNode; }
-        if (!connected) return;
         if (rels.indexOf("stylesheet") >= 0) {
             if (!(node.href || node.getAttribute("href"))) return;
             internalsFor(node).cssStarted = true;
-            __dom_load_injected_stylesheet(nodeIds.get(node), useParsedSheet);
+            __dom_load_injected_stylesheet(id, useParsedSheet);
             return;
         }
         // HTML #link-type-preload fetches the resource into the document's
@@ -1784,7 +1784,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // load/error events BEFORE the view-transition swap.
         if (rels.indexOf("preload") >= 0) {
             internalsFor(node).cssStarted = true;
-            __dom_preload_link(nodeIds.get(node));
+            __dom_preload_link(id);
             return;
         }
         // Other resource hints (`prefetch`/`preconnect`/
@@ -8897,16 +8897,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (faceElements.size) faceIdTreeChanged();
         // HTML's script, link and base post-connection steps, for each such
         // element the insertion connected (the node or its descendants).
-        if (effects & (INSERT_SCRIPT | INSERT_LINK | INSERT_BASE)) insertionResourceSteps(node);
+        if (effects & (INSERT_SCRIPT | INSERT_LINK | INSERT_BASE))
+            insertionResourceSteps(__dom_insertion_resources(id));
         // HTML's iframe post-connection steps can run author code (an
         // about:blank load event); they follow the operation's record too.
         if (deferredScriptRuns !== null) deferredScriptRuns.push(() => maybeProcessInsertedFrames(node, parent));
         else maybeProcessInsertedFrames(node, parent);
     }
-    // The script, link and base elements an insertion connected, from the
-    // host in shadow-including tree order; already-started scripts excluded.
-    function insertionResourceSteps(node) {
-        const ids = __dom_insertion_resources(nodeIds.get(node));
+    // HTML #link-type-stylesheet: fragment insertion also connects its links.
+    // The host supplies the resource elements in shadow-including tree order,
+    // excluding already-started scripts (including fragment-parsed scripts).
+    function insertionResourceSteps(ids) {
+        if (!ids) return;
         for (let i = 0; i < ids.length; i++) {
             const element = wrap(ids[i]);
             const name = nodeLocalName(element);
@@ -9120,10 +9122,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const removedWrapperIds = snapshotRemovedWrapperSubtrees(target, removedRoots);
         if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
         const removed = MO.length ? Array.from(target.childNodes) : null;
-        __dom_set_inner_html(id, markup, false, undefined, declarative);
+        const resources = __dom_set_inner_html(id, markup, false, undefined, declarative);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
         syncKnownWrapperRetention(removedWrapperIds, false);
         baseHrefCache = null;
+        insertionResourceSteps(resources);
         if (ceDefined) { for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]); ceScan(target); }
         if (__dom_slot_scope(id)) {
             slotCheckId(id, true);
@@ -11363,7 +11366,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const index = rangeIndex(this);
             // A DocumentFragment parent parses in a body context; the native
             // insertion falls back to an equivalent flow-content context.
-            __dom_insert_adjacent(nodeIds.get(this), "beforebegin", v);
+            const resources = __dom_insert_adjacent(nodeIds.get(this), "beforebegin", v);
             baseHrefCache = null;
             const added = before ? Array.from(parent.childNodes).filter((k) => !before.has(nodeIds.get(k))) : [];
             // DOM #concept-node-replace removes this, then inserts the
@@ -11382,6 +11385,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             slotQueueCheck(this);
             if (MO.length && moHasChildList) moNotify({ type: "childList", target: parent, addedNodes: added,
                 removedNodes: [this], previousSibling: prev, nextSibling: next });
+            insertionResourceSteps(resources);
             if (ceDefined) { ceDisconnect(this); ceScan(parent); }
             queueFrameNavigationsIn(parent);
             processTrackChanges();
@@ -11402,20 +11406,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             h = String(h);
             if (__dom_insert_adjacent(nodeIds.get(this), p, h, true) === false) throw notWellFormedMarkup();
             if (!MO.length || !container) {
-                __dom_insert_adjacent(nodeIds.get(this), p, String(h));
+                const resources = __dom_insert_adjacent(nodeIds.get(this), p, h);
                 baseHrefCache = null;
                 slotQueueCheck(container, true);
+                insertionResourceSteps(resources);
                 if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
                 queueFrameNavigationsIn(container || this);
                 processTrackChanges();
                 return;
             }
             const before = new Set(Array.from(container.childNodes).map((k) => nodeIds.get(k)));
-            __dom_insert_adjacent(nodeIds.get(this), p, String(h));
+            const resources = __dom_insert_adjacent(nodeIds.get(this), p, h);
             baseHrefCache = null;
             slotQueueCheck(container, true);
             const added = Array.from(container.childNodes).filter((k) => !before.has(nodeIds.get(k)));
             moChildBulk(container, [], added);
+            insertionResourceSteps(resources);
             if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
             queueFrameNavigationsIn(container);
             processTrackChanges();

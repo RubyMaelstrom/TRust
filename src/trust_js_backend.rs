@@ -25556,7 +25556,7 @@ fn host_insertion_resources<'s>(
         let dom = host_dom(ctx);
         let dom = dom.borrow();
         host_arg_node(&dom, args, 0)
-            .map(|root| dom.connected_insertion_resources(root))
+            .map(|root| dom.connected_insertion_resources([root]))
             .unwrap_or_default()
     };
     Ok(host_ids_array(ctx, ids))
@@ -31813,7 +31813,8 @@ fn host_xml_serialize<'s>(
 /// `context` (default `node`; DOM Parsing #dom-range-createcontextualfragment
 /// passes its own). It returns false, without mutating, when an XML
 /// document's markup is not well-formed (a SyntaxError); `checkOnly`
-/// validates without replacing.
+/// validates without replacing. A successful replacement returns the IDs
+/// for the resource steps of the newly connected fragment.
 fn host_set_inner_html<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -31826,42 +31827,46 @@ fn host_set_inner_html<'s>(
     );
     let dom = host_dom(ctx);
     let mut dom = dom.borrow_mut();
-    if let Some(id) = host_arg_node(&dom, args, 0) {
-        let target = dom.content_target(id);
-        // The fragment parsing algorithm's target is the node itself, or, for
-        // Range.createContextualFragment(), the given context element (a new
-        // body element of the node document without one), whose custom
-        // element registry the parsed elements receive.
-        let (context, registry_source) = match args.get(3).map(|value| value.kind()) {
-            None | Some(ValueKind::Undefined) => (Some(id), id),
-            Some(_) => {
-                let context = host_arg_node(&dom, args, 3);
-                let source = context
-                    .filter(|&context| {
-                        matches!(dom.node(context).data, crate::dom::NodeData::Element { .. })
-                    })
-                    .unwrap_or_else(|| dom.owner_document(id).unwrap_or(id));
-                (context, source)
-            }
-        };
-        // HTML's innerHTML setter parses first, then DOM's replace-all
-        // operation removes the old children and inserts the parsed fragment.
-        // A fifth argument true: setHTMLUnsafe(), whose fragment parse allows
-        // declarative shadow roots (HTML #unsafely-set-html).
-        let declarative = matches!(
-            args.get(4).map(|value| value.kind()),
-            Some(ValueKind::Bool(true))
-        );
-        let Some(nodes) =
-            dom.fragment_parse_from(id, registry_source, context, &html, check_only, declarative)
-        else {
-            return Ok(Value::Bool(false));
-        };
-        if !check_only {
-            dom.replace_all_children(target, nodes);
+    let Some(id) = host_arg_node(&dom, args, 0) else {
+        return Ok(Value::Undefined);
+    };
+    let target = dom.content_target(id);
+    // The fragment parsing algorithm's target is the node itself, or, for
+    // Range.createContextualFragment(), the given context element (a new
+    // body element of the node document without one), whose custom
+    // element registry the parsed elements receive.
+    let (context, registry_source) = match args.get(3).map(|value| value.kind()) {
+        None | Some(ValueKind::Undefined) => (Some(id), id),
+        Some(_) => {
+            let context = host_arg_node(&dom, args, 3);
+            let source = context
+                .filter(|&context| {
+                    matches!(dom.node(context).data, crate::dom::NodeData::Element { .. })
+                })
+                .unwrap_or_else(|| dom.owner_document(id).unwrap_or(id));
+            (context, source)
         }
+    };
+    // HTML's innerHTML setter parses first, then DOM's replace-all
+    // operation removes the old children and inserts the parsed fragment.
+    // A fifth argument true: setHTMLUnsafe(), whose fragment parse allows
+    // declarative shadow roots (HTML #unsafely-set-html).
+    let declarative = matches!(
+        args.get(4).map(|value| value.kind()),
+        Some(ValueKind::Bool(true))
+    );
+    let Some(nodes) =
+        dom.fragment_parse_from(id, registry_source, context, &html, check_only, declarative)
+    else {
+        return Ok(Value::Bool(false));
+    };
+    if check_only {
+        return Ok(Value::Bool(true));
     }
-    Ok(Value::Bool(true))
+    dom.replace_all_children(target, nodes);
+    let resources = dom.connected_insertion_resources(dom.child_iter(target));
+    drop(dom);
+    Ok(host_fragment_resource_ids(ctx, resources))
 }
 
 /// HTML #dom-element-outerhtml: fragment serializing a fictional parent
@@ -31886,7 +31891,8 @@ fn host_outer_html<'s>(
 }
 
 /// `__dom_insert_adjacent(node, position, markup, checkOnly)`: false, without
-/// mutating, when an XML document's markup is not well-formed.
+/// mutating, when an XML document's markup is not well-formed. Returns newly
+/// connected resource IDs after inserting the fragment.
 fn host_insert_adjacent<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -31925,35 +31931,29 @@ fn host_insert_adjacent<'s>(
     if check_only {
         return Ok(Value::Bool(true));
     }
-    match position.as_str() {
-        "afterbegin" => {
-            let first = dom.node(id).first_child;
-            for node in nodes {
-                dom.insert_before(id, node, first);
-            }
-        }
-        "beforebegin" => {
-            if let Some(parent) = dom.node(id).parent {
-                for node in nodes {
-                    dom.insert_before(parent, node, Some(id));
-                }
-            }
-        }
-        "afterend" => {
-            if let Some(parent) = dom.node(id).parent {
-                let after = dom.node(id).next_sibling;
-                for node in nodes {
-                    dom.insert_before(parent, node, after);
-                }
-            }
-        }
-        _ => {
-            for node in nodes {
-                dom.append(id, node);
-            }
-        }
+    let (parent, before) = match position.as_str() {
+        "afterbegin" => (Some(id), dom.node(id).first_child),
+        "beforebegin" => (dom.node(id).parent, Some(id)),
+        "afterend" => (dom.node(id).parent, dom.node(id).next_sibling),
+        _ => (Some(id), None),
+    };
+    let Some(parent) = parent else {
+        return Ok(Value::Undefined);
+    };
+    for &node in &nodes {
+        dom.insert_before(parent, node, before);
     }
-    Ok(Value::Bool(true))
+    let resources = dom.connected_insertion_resources(nodes);
+    drop(dom);
+    Ok(host_fragment_resource_ids(ctx, resources))
+}
+
+fn host_fragment_resource_ids<'s>(ctx: &mut Ctx<'s>, resources: Vec<usize>) -> Value<'s> {
+    if resources.is_empty() {
+        Value::Undefined
+    } else {
+        host_ids_array(ctx, resources)
+    }
 }
 
 fn host_elements_by_tag<'s>(
@@ -32244,7 +32244,7 @@ fn host_insertion_effects<'s>(
     // node is connected in a document with scripting (see
     // `Dom::connected_insertion_resources`).
     if dom.is_dom_connected(parent) && dom.scripting_enabled_for(parent) {
-        for id in dom.connected_insertion_resources(node) {
+        for id in dom.connected_insertion_resources([node]) {
             effects |= match dom.tag_name(id) {
                 Some("script") => 8,
                 Some("link") => 16,

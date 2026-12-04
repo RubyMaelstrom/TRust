@@ -22062,6 +22062,97 @@ mod tests {
         server.abort();
     }
 
+    /// HTML #link-type-stylesheet and DOM #concept-node-insert: external
+    /// links start loading when HTML fragment insertion connects them.
+    #[tokio::test]
+    async fn fragment_insertions_load_linked_stylesheets() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const PAGE: &str = r#"<!doctype html><body>
+            <div id="inner"></div><div id="outer"></div><div id="adjacent"></div><div id="shadow"></div>
+            <script>
+                const loaded = [];
+                let scriptRan = false;
+                function markup(name) {
+                    return '<section><link rel="StyleSheet" href="/linked.css?v=2">' +
+                        '<p id="' + name + '-content">styled</p></section>';
+                }
+                function watch(root, name) {
+                    const link = root.querySelector('link');
+                    const target = root.querySelector('#' + name + '-content');
+                    link.addEventListener('load', () => loaded.push(
+                        name + ':' + (link.sheet.ownerNode === link) + ':' +
+                        getComputedStyle(target).display));
+                    link.addEventListener('error', () => loaded.push(name + ':error'));
+                }
+                const inner = document.getElementById('inner');
+                inner.innerHTML = markup('inner') +
+                    '<template><link rel="stylesheet" href="/inert.css"></template>' +
+                    '<scr' + 'ipt src="/inert.js"></scr' + 'ipt>' +
+                    '<scr' + 'ipt>scriptRan = true;</scr' + 'ipt>';
+                watch(inner, 'inner');
+                document.getElementById('outer').outerHTML = '<div id="replaced">' + markup('outer') + '</div>';
+                watch(document.getElementById('replaced'), 'outer');
+                const adjacent = document.getElementById('adjacent');
+                adjacent.insertAdjacentHTML('beforeend', markup('adjacent'));
+                watch(adjacent, 'adjacent');
+                const shadow = document.getElementById('shadow').attachShadow({mode: 'open'});
+                shadow.innerHTML = markup('shadow');
+                watch(shadow, 'shadow');
+                window.addEventListener('load', () => document.body.setAttribute(
+                    'data-fragment-links', loaded.sort().join(',') + '|' + scriptRan));
+            </script>
+            </body>"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requested_inert = std::sync::Arc::new(AtomicBool::new(false));
+        let observed_inert = requested_inert.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buffer = [0; 2048];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(length) => request.extend_from_slice(&buffer[..length]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let (status, content_type, body) = match path {
+                    "/page" => ("200 OK", "text/html", PAGE),
+                    "/linked.css?v=2" => ("200 OK", "text/css", "p { display: grid }"),
+                    "/inert.css" | "/inert.js" => {
+                        observed_inert.store(true, Ordering::Relaxed);
+                        ("404 Not Found", "text/plain", "")
+                    }
+                    _ => ("404 Not Found", "text/plain", ""),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let url = parse_url(&format!("http://127.0.0.1:{port}/page")).unwrap();
+        let response = fetch(&Request::get(url)).await.unwrap();
+        let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+        let snapshot = navigation_timing_snapshot_after(response, "data-fragment-links=").await;
+        server.abort();
+        assert!(
+            snapshot.contains(
+                "data-fragment-links=\"adjacent:true:grid,inner:true:grid,outer:true:grid,shadow:true:grid|false\""
+            ),
+            "{snapshot}"
+        );
+        assert!(!requested_inert.load(Ordering::Relaxed));
+    }
+
     /// HTML #link-type-stylesheet and #link-type-preload: parser-inserted
     /// links fire `load`/`error`, a preload fetches its `as` destination
     /// (a non-network-error response is `load`), and setting `rel` to
