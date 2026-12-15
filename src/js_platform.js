@@ -123,7 +123,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     const frameAboutBaseURLs = new WeakMap();
     const documentContentTypes = new WeakMap();
-    const documentURLs = new WeakMap();
     const frameNavigationURLs = new WeakMap();
     const frameBlobOrigins = new WeakMap();
     const frameResponseOrigins = new WeakMap();
@@ -187,6 +186,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // opened (`__traversable_create`), whose Documents have their own arena.
     const topDocumentId = __dom_top_document();
     const internalSlots = __platform_slots("internals", privateSlots());
+    // URL metadata belongs to the Document even through a borrowed
+    // cross-realm getter or a Window that has since changed documents.
+    const documentURLs = internalsFor(internalSlots).documentURLs ||= privateSlots();
     const noInternals = Object.freeze(Object.create(null));
     // Web IDL #dfn-attribute-getter: a regular attribute's getter throws a
     // TypeError unless its receiver is a platform object implementing the
@@ -1862,7 +1864,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Bulk HTML insertion invalidates the cache as a whole because parsing can
     // insert a <base> below an arbitrary target, and the HTML attribute setter
     // already invalidates for case variants.
-    let baseHrefCache = null;
+    let baseHrefCache = null, baseHrefEpoch = -1;
     // HTML §7.2.2: Window.frameElement is a readonly IDL attribute whose
     // getter derives the value from the current browsing context. Keep that
     // value outside the page-visible object: challenge scripts are allowed to
@@ -2598,9 +2600,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return focusedArea ? elementIdentity(focusedArea) : null;
     };
     function baseHref() {
-        if (baseHrefCache !== null) return baseHrefCache;
-        const currentFrame = trust.__activeFrame || null;
-        return (baseHrefCache = documentBaseURL(currentFrame));
+        const epoch = __dom_epoch();
+        if (baseHrefCache !== null && baseHrefEpoch === epoch) return baseHrefCache;
+        baseHrefEpoch = epoch;
+        return (baseHrefCache = documentBaseURL(trust.__activeFrame || null));
     }
     // Resolve a (possibly relative) request URL against the document base URL —
     // the base for fetch()/XHR per Fetch §"Request" and XHR `open()` (the API
@@ -9793,6 +9796,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const attr = internalsOf(this).attrNode;
             if (attr) return createAttrNode(attr.document, null, attr.namespace, attr.prefix, attr.localName, attrValue(attr));
             const clone = wrap(__dom_clone(nodeIds.get(this), !!deep));
+            if (nodeTypeOf(this) === 9) {
+                // DOM #concept-node-clone: a Document copy keeps its URL
+                // and snapshots the base even when the copy has no children.
+                documentURLs.set(clone, documentURLs.get(this) || cfg.url);
+                internalsFor(clone).baseURLOverride = baseForDocument(this);
+            }
             // Cloning creates a fresh script element rather than a
             // parser-inserted one, so its force-async flag starts true.
             if (clone instanceof HTMLScriptElement) internalsFor(clone).trustForceAsync = true;
@@ -20985,7 +20994,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get referrer() { return documentReferrers.get(this) || ""; }
         get lastModified() { return lastModifiedString(this); }
         get documentURI() { return this.URL; }
-        get URL() { return documentURLs.get(this) || g.location.href; }
+        get URL() { return documentURLs.get(this) || cfg.url; }
         get currentScript() { return wrap(trust.currentScript); }
         get implementation() {
             if (!(this instanceof Document)) throw new TypeError("Illegal invocation");
@@ -21342,10 +21351,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Parent-side access must use this child document's base rather than
         // the currently active page scope.
         get baseURI() {
-            const base = this.querySelector("base[href]");
-            const fallback = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(this.URL) ? internalsFor(this).fallbackBaseURL : this.URL;
-            const parsed = base && __url_parse(base.getAttribute("href"), fallback);
-            return parsed ? parsed[0] : fallback;
+            return baseForDocument(this);
         }
         get [Symbol.toStringTag]() { return "HTMLDocument"; }
         get currentScript() {
@@ -21727,50 +21733,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function frameURLFor(frame) {
         return frame && internalsOf(frame).frameUrl ? String(internalsOf(frame).frameUrl) : "about:blank";
     }
-    // HTML §2.4.3 document base URLs and DOM §4.4 Node.baseURI. Nested
-    // documents share TRust's presentation arena, so select <base href> by
-    // node-Document ownership rather than by whichever Window happens to be
-    // active. `locState` remains the top Document URL while scoped child
-    // execution temporarily replaces the global Location object.
-    function documentBaseURL(frame) {
-        const owner = frame || null;
-        const documentURL = owner ? frameURLFor(owner) : locState.href;
-        // HTML #fallback-base-url: about:blank/srcdoc retain the creator's
-        // base at document creation; later changes to the parent's base do not
-        // retarget that document's own relative resources or <base href>.
-        const inherited = owner === realmRootFrame ? cfg.aboutBaseURL : frameAboutBaseURLs.get(owner);
-        const fallback = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(documentURL) && inherited
-            ? inherited : documentURL;
-        const doc = owner ? frameDocument(owner) : wrap(topDocumentId);
-        let bases = [];
-        try { bases = doc.querySelectorAll("base[href]"); } catch (e) {}
-        for (let i = 0; i < bases.length; i++) {
-            if ((frameOwnerForNode(bases[i]) || null) !== owner) continue;
-            const parsed = __url_parse(bases[i].getAttribute("href") || "", fallback);
-            if (parsed) return parsed[0];
-            break;
-        }
-        return fallback;
+    // HTML #fallback-base-url: inherited at creation for about:blank
+    // (including queries) and about:srcdoc (no query). A later change to the
+    // creator's base never retargets an already-created Document.
+    function fallbackBaseURL(document) {
+        const url = documentURLs.get(document) || cfg.url;
+        if (!/^about:(?:blank(?:\?[^#]*)?|srcdoc)(?:#|$)/.test(url)) return url;
+        return internalsOf(document).fallbackBaseURL || (document === g.document && cfg.aboutBaseURL) || url;
     }
-    // HTML #document-base-url of a Document without a browsing context
-    // (DOMParser, createDocument, createHTMLDocument): its first HTML base
-    // element with an href, parsed against the document's URL (its fallback
-    // base URL), else that URL.
-    function detachedDocumentBaseURL(document) {
-        const url = documentURLs.get(document) || "about:blank";
-        const bases = Document.prototype.querySelectorAll.call(document, "base[href]");
-        for (let i = 0; i < bases.length; i++) {
-            if (bases[i].namespaceURI !== HTML_NS) continue;
-            const parsed = __url_parse(bases[i].getAttribute("href"), url);
-            return parsed ? parsed[0] : url;
-        }
-        return url;
+    function baseForDocument(document) {
+        const fallback = fallbackBaseURL(document);
+        const first = __dom_document_base(nodeIds.get(document), fallback, false);
+        return first ?? internalsOf(document).baseURLOverride ?? fallback;
+    }
+    function documentBaseURL(frame) {
+        if (frame === realmRootFrame && windowAttributes.document)
+            return baseForDocument(windowAttributes.document);
+        return baseForDocument(frame ? frameDocument(frame) : wrap(topDocumentId));
     }
     function nodeBaseHref(node) {
-        const document = node && __dom_owner_document(node);
-        if (document && typeof document === "object" && internalsOf(document).frame) return document.baseURI;
-        if (document && typeof document === "object" && nodeIds.get(document) !== topDocumentId && documentURLs.get(document) !== undefined)
-            return detachedDocumentBaseURL(document);
+        const document = node && (nodeTypeOf(node) === 9 ? node : __dom_owner_document(node));
+        if (document === g.document) return baseHref();
+        if (document && typeof document === "object") return baseForDocument(document);
         const owner = frameOwnerForNode(node);
         return (owner || null) === (trust.__activeFrame || null)
             ? baseHref() : documentBaseURL(owner);
@@ -21844,8 +21828,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             target = element.getAttribute("target");
             if (target === null) {
                 const document = element.ownerDocument;
-                const base = document && document.querySelector("base[target]");
-                target = base ? base.getAttribute("target") : null;
+                const bases = document && Document.prototype.querySelectorAll.call(document, "base[target]");
+                for (let i = 0; bases && i < bases.length; ++i) {
+                    if (bases[i].namespaceURI !== HTML_NS) continue;
+                    target = bases[i].getAttribute("target");
+                    break;
+                }
             }
         }
         if (target === null) return "";
@@ -27310,8 +27298,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     reflectedGetterOverrides.set("HTMLBaseElement.href", function () {
         const value = reflectedValue(this, "href");
         const url = value === null ? "" : value;
-        const document = this.ownerDocument;
-        const parsed = __url_parse(url, document ? document.URL : g.location.href);
+        const document = __dom_owner_document(this);
+        const parsed = encodingParseURL(url, fallbackBaseURL(document), document);
         return parsed ? parsed[0] : url;
     });
     // HTML #dom-button-type.
@@ -30320,6 +30308,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.DOMStringMap = DOMStringMap;
     // HTML #dom-document-2: [LegacyUnforgeable].
     windowAttributes.document = realmRootFrame ? frameDocument(realmRootFrame) : wrap(topDocumentId);
+    if (!realmRootFrame) {
+        documentURLs.set(windowAttributes.document, cfg.url);
+        if (cfg.aboutBaseURL) internalsFor(windowAttributes.document).fallbackBaseURL = cfg.aboutBaseURL;
+    }
     defineWindowAttribute("document", "unforgeable", () => windowAttributes.document);
     cookieDocuments.set(g.document, [realmRootFrame ? nodeIds.get(realmRootFrame) : topDocumentId, Number(cfg.hostSettingsContext) || 0, !!cfg.cookieOpaque, String(cfg.url)]);
     pointerDefine(Element.prototype, "requestPointerLock", {
@@ -30362,7 +30354,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // rewrites, but not a pending cross-document Location navigation.
         const cookieSlot = cookieDocuments.get(g.document);
         if (documentChanged && cookieSlot) cookieSlot[3] = p[0];
-        if (documentChanged) documentURLs.set(g.document, p[0]);
+        if (documentChanged) {
+            const document = g.document;
+            const previous = documentURLs.get(document);
+            if (previous && previous !== p[0])
+                __dom_document_base(nodeIds.get(document), fallbackBaseURL(document), true);
+            documentURLs.set(document, p[0]);
+        }
         baseHrefCache = null; // the base resolves against location.href
     };
     const withoutHash = (u) => {
@@ -30538,6 +30536,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             linkedStylesheetWaits.delete(previousDocument);
             detachListenerTarget(previousDocument);
         }
+        cfg.url = String(url);
+        cfg.aboutBaseURL = aboutBaseURL;
         internalsFor(realmRootFrame).contentDoc = new FrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
         trust.downloadsBlocked = sandboxedDownloads();
@@ -30546,8 +30546,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         documentReferrers.set(g.document, referrer);
         documentContentTypes.set(g.document, contentType);
         internalsFor(g.document).trustContentType = undefined;
-        cfg.url = String(url);
-        cfg.aboutBaseURL = aboutBaseURL;
         updateLoc(url);
         historyRecord(historyObject).length = historyTop.sessionLength();
         historyObject = newDocumentHistory();

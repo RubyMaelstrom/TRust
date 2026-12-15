@@ -10471,16 +10471,18 @@ fn detect_declarative_refresh(response: &Response, html: &str) -> Option<Declara
 /// the JS pipeline). Takes the raw HTML so it works before the real arena
 /// exists (the prefetch phase needs it too).
 fn base_with_doc_base(html: &str, doc_url: &Url) -> Url {
-    let dom = crate::dom::Dom::parse_document(html);
-    for id in dom.flat_descendants(dom.document()) {
-        if dom.tag_name(id) == Some("base")
-            && let Some(href) = dom.attr(id, "href")
-            && let Ok(u) = doc_url.join(href.trim())
-        {
-            return u;
-        }
+    // HTML never inserts an implied base element. Avoid a second full parse
+    // for the common case, including long pages without metadata.
+    let bytes = html.as_bytes();
+    if !html.match_indices('<').any(|(i, _)| {
+        bytes
+            .get(i + 1..i + 5)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"base"))
+    }) {
+        return doc_url.clone();
     }
-    doc_url.clone()
+    let dom = crate::dom::Dom::parse_document(html);
+    dom.resource_base_url(dom.document(), doc_url)
 }
 
 /// Resolve a frame's `src` to the URL it would navigate to, applying the same
@@ -12272,20 +12274,19 @@ fn close_static_dialogs(dom: &mut crate::dom::Dom, seed: Option<&[Form]>) {
 /// `target` attribute, else the first `base` element's in its node
 /// document, else the empty string.
 fn element_target(dom: &crate::dom::Dom, element: usize) -> String {
-    if let Some(target) = dom.attr(element, "target") {
-        return target.to_string();
-    }
-    let owner = dom.frame_owner(element);
-    let root = owner.unwrap_or(dom.document());
-    dom.descendants(root)
-        .find(|&node| {
-            dom.tag_name(node) == Some("base")
-                && dom.attr(node, "target").is_some()
-                && dom.frame_owner(node) == owner
+    let target = dom
+        .attr(element, "target")
+        .or_else(|| {
+            let document = dom.owner_document(element).unwrap_or(dom.document());
+            dom.first_base_with(document, "target")
+                .and_then(|node| dom.attr(node, "target"))
         })
-        .and_then(|node| dom.attr(node, "target"))
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    if target.contains('<') && target.contains(['\t', '\n', '\r']) {
+        String::from("_blank")
+    } else {
+        target.to_owned()
+    }
 }
 
 /// HTML #concept-submit-button's form submission attributes
@@ -14788,6 +14789,22 @@ mod tests {
         );
         assert!(parse_declarative_refresh_input("soon; url=/no").is_none());
         assert!(parse_declarative_refresh_input("1x; url=/no").is_none());
+    }
+
+    #[test]
+    fn base_target_is_separate_and_only_supplies_an_absent_target() {
+        // HTML #get-an-element's-target checks presence, including target="".
+        let mut dom = crate::dom::Dom::parse_document(
+            r#"<base href="/one/"><base target="chosen"><base target="later">
+               <body><a id="a" target="" href="x"></a><form id="f"></form>"#,
+        );
+        let a = dom.get_by_id("a").unwrap();
+        assert_eq!(element_target(&dom, a), "");
+        assert_eq!(element_target(&dom, dom.get_by_id("f").unwrap()), "chosen");
+        dom.remove_attr(a, "target");
+        assert_eq!(element_target(&dom, a), "chosen");
+        dom.set_attr(a, "target", "dangling\n<name");
+        assert_eq!(element_target(&dom, a), "_blank");
     }
 
     #[test]

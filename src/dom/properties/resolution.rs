@@ -10,6 +10,7 @@ const MAX_RESOLUTION_DEPTH: usize = 256;
 pub(in crate::dom) struct State {
     pub javascript: FxHashMap<NodeId, Registry>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
+    pub frozen_bases: FxHashMap<NodeId, (NodeId, url::Url)>,
     /// The raster resource currently represented by an HTML object or embed.
     pub embedded_images: FxHashMap<NodeId, (String, (u32, u32))>,
     /// Browser-owned cookie context of installed frame documents, independent
@@ -87,6 +88,7 @@ impl State {
         remove!(
             javascript,
             document_bases,
+            frozen_bases,
             embedded_images,
             document_cookie_restrictions,
             adopted_sources
@@ -113,6 +115,7 @@ impl State {
         retain!(
             javascript,
             document_bases,
+            frozen_bases,
             embedded_images,
             document_cookie_restrictions,
             adopted_sources
@@ -209,6 +212,12 @@ impl State {
                 .embedded_images
                 .values()
                 .map(|(source, _)| source.capacity())
+                .sum::<usize>()
+            + self.frozen_bases.capacity() * std::mem::size_of::<(NodeId, NodeId, url::Url)>()
+            + self
+                .frozen_bases
+                .values()
+                .map(|(_, u)| u.as_str().len())
                 .sum::<usize>()
             + self.document_bases.capacity() * std::mem::size_of::<(NodeId, url::Url)>()
             + self

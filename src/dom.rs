@@ -25,6 +25,7 @@ pub(crate) use properties::{select_css_image, select_image_set_option};
 pub(crate) mod architecture_diagnostics;
 pub(crate) mod arena;
 mod autofocus;
+mod base_url;
 mod child_collections;
 mod class_tokens;
 pub(crate) mod color_scheme;
@@ -975,6 +976,8 @@ pub struct Dom {
     /// absence), keyed by both arena revision and document; no URLs or retired
     /// document trees are retained, and every DOM mutation expires the search.
     resource_base_element_cache: Cell<Option<(u64, NodeId, Option<NodeId>)>>,
+    /// Monotonic fast rejection. Most documents never allocate a base element.
+    has_base_elements: bool,
     /// The CSS-pixel viewport used to evaluate `@media` queries when the
     /// cascade is built; `(0, 0)` = unknown
     /// (width/height queries then conservatively don't match, as if skipped).
@@ -1471,6 +1474,7 @@ impl Dom {
             decoration_cache,
             serialization_cache,
             svg_image_memo,
+            has_base_elements: _,
             resource_base_element_cache: _, // Inline IDs/revision only; no owned allocation.
             viewport_px,
             device_pixel_ratio,
@@ -2168,6 +2172,7 @@ impl Dom {
             serialization_cache: RefCell::new((u64::MAX, FxHashMap::default())),
             svg_image_memo: RefCell::new(SvgImageMemo::default()),
             resource_base_element_cache: Cell::new(None),
+            has_base_elements: false,
             viewport_px: (0.0, 0.0),
             device_pixel_ratio: 1.0,
             scroll_state: FxHashMap::default(),
@@ -4214,6 +4219,9 @@ impl Dom {
 
     pub(crate) fn set_child_writer_document_base(&mut self, document: NodeId, base: url::Url) {
         if let Some(frame) = self.frame_owner(document) {
+            self.properties
+                .document_bases
+                .insert(document, base.clone());
             self.properties.document_bases.insert(frame, base);
         }
     }
@@ -4701,7 +4709,8 @@ impl Dom {
     }
 
     fn new_node(&mut self, data: NodeData) -> NodeId {
-        if let NodeData::Element { attrs, .. } = &data {
+        if let NodeData::Element { name, attrs, .. } = &data {
+            self.has_base_elements |= name.local == local_name!("base") && name.ns == ns!(html);
             self.observe_wheel_attributes(attrs);
         }
         if let NodeData::Element { name, .. } = &data
@@ -5109,6 +5118,7 @@ impl Dom {
         // orphan case skips the check entirely — the fresh-node append path
         // stays one tag check total, paid on the append side).
         if parent.is_some() {
+            self.before_base_removal(id);
             self.clear_focus_in_subtree(id);
             self.note_tree_style_mutation(parent, id);
             self.invalidate_style_subtree(id, true);
@@ -5402,6 +5412,7 @@ impl Dom {
                 self.nodes[child].next_sibling = None;
                 continue;
             }
+            self.before_base_removal(child);
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
             self.reset_auto_content_subtree_observations(child);
@@ -5449,6 +5460,9 @@ impl Dom {
         } else {
             changed.extend(self.child_iter(parent));
             self.touch_content(Some(parent), &changed);
+        }
+        if !text_only && !self.properties.frozen_bases.is_empty() {
+            self.check_base_precedence(owner_document);
         }
         self.child_lists.get_mut().remove(parent);
     }
@@ -5978,6 +5992,7 @@ impl Dom {
         // sheet set (`<link rel/href/disabled>`; conservatively any).
         let sheet_el = matches!(self.tag_name(id), Some("style" | "link"));
         let scheme_meta = self.color_scheme_meta_attribute(id, name);
+        let base_reset = self.reset_base_href(id, name);
         if let NodeData::Element {
             name: qname, attrs, ..
         } = &mut self.nodes[id].data
@@ -5996,7 +6011,12 @@ impl Dom {
                     let cssom_reset = is_inline_style_attribute(&a.name)
                         && self.cssom_inline.remove(&id).is_some();
                     // Idempotent writes are free: no dirty, no redraw.
-                    if *a.value == *value && !canvas_reset && !cssom_reset && !input_reset {
+                    if *a.value == *value
+                        && !canvas_reset
+                        && !cssom_reset
+                        && !input_reset
+                        && !base_reset
+                    {
                         return identity;
                     }
                     // Keep namespaced, newly inserted and internal snapshot
@@ -6029,6 +6049,12 @@ impl Dom {
                     });
                     (identity, form_attribute, false)
                 };
+            if !self.properties.frozen_bases.is_empty()
+                && name.eq_ignore_ascii_case("href")
+                && self.tag_name(id) == Some("base")
+            {
+                self.check_base_precedence(self.nodes[id].owner_document);
+            }
             if form_attribute {
                 self.reset_form_attribute(id);
                 self.refresh_input_form_reference(id);
@@ -6104,6 +6130,7 @@ impl Dom {
             return;
         };
         let name = name.as_str();
+        self.reset_base_href(id, name);
         let old_class = name
             .eq_ignore_ascii_case("class")
             .then(|| self.attr(id, "class").unwrap_or("").to_owned());
@@ -13057,36 +13084,6 @@ impl Dom {
         self.style_view().frame_owner(id)
     }
 
-    /// HTML #document-base-url / #updating-the-image-data: a resource uses
-    /// its node Document's base, including after script inserts or changes
-    /// relative attributes in a nested document. Installed frame URLs also
-    /// retain redirects and the inherited base of about:srcdoc documents.
-    pub(crate) fn resource_base_url(&self, id: NodeId, page_url: &url::Url) -> url::Url {
-        let owner = self.frame_owner(id);
-        let root = owner.unwrap_or(self.document());
-        let fallback = self
-            .properties
-            .document_bases
-            .get(&root)
-            .unwrap_or(page_url);
-        let first_base = match self.resource_base_element_cache.get() {
-            Some((epoch, document, first)) if epoch == self.epoch && document == root => first,
-            _ => {
-                let first = self.descendants(root).find(|&node| {
-                    self.tag_name(node) == Some("base")
-                        && self.attr(node, "href").is_some()
-                        && self.frame_owner(node) == owner
-                });
-                self.resource_base_element_cache
-                    .set(Some((self.epoch, root, first)));
-                first
-            }
-        };
-        first_base
-            .and_then(|node| fallback.join(self.attr(node, "href")?.trim()).ok())
-            .unwrap_or_else(|| fallback.clone())
-    }
-
     /// CSS Values 4 #style-resource-base-url: a `url()` from an embedded
     /// sheet or a `style` attribute resolves against its Document's base
     /// URL. Linked sheets are made absolute against their own URL when they
@@ -13283,7 +13280,19 @@ impl Dom {
         base: &str,
     ) -> Option<NodeId> {
         let doc = Dom::parse_document(html);
-        self.install_parsed_frame_document(frame, &doc, base)
+        self.install_parsed_frame_document(frame, &doc, base, true)
+    }
+
+    // Live documents retain authored attributes. Only a flattened static
+    // snapshot has to bake relative URLs into its output.
+    pub(crate) fn install_live_frame_document(
+        &mut self,
+        frame: NodeId,
+        html: &str,
+        base: &str,
+    ) -> Option<NodeId> {
+        let doc = Dom::parse_document(html);
+        self.install_parsed_frame_document(frame, &doc, base, false)
     }
 
     pub(crate) fn install_frame_text_document(
@@ -13293,7 +13302,7 @@ impl Dom {
         base: &str,
     ) -> Option<NodeId> {
         let doc = Dom::parse_text_document(text);
-        self.install_parsed_frame_document(frame, &doc, base)
+        self.install_parsed_frame_document(frame, &doc, base, true)
     }
 
     /// HTML #read-xml ("Loading XML documents"): a navigation response with
@@ -13316,12 +13325,6 @@ impl Dom {
         }
         self.append(frame, document);
         if let Ok(base_url) = url::Url::parse(base) {
-            let root = self
-                .child_iter(document)
-                .find(|&c| matches!(self.nodes[c].data, NodeData::Element { .. }));
-            if let Some(root) = root {
-                self.absolutize_subtree_urls(root, &base_url);
-            }
             self.properties
                 .document_bases
                 .insert(document, base_url.clone());
@@ -13334,6 +13337,7 @@ impl Dom {
         frame: NodeId,
         doc: &Dom,
         base: &str,
+        flatten: bool,
     ) -> Option<NodeId> {
         let src_html = doc
             .children(doc.document())
@@ -13368,17 +13372,12 @@ impl Dom {
         self.document_modes
             .insert(document, doc.document_mode(doc.document()));
         if let Ok(base_url) = url::Url::parse(base) {
-            // HTML #document-base-url: a frame's first base[href] resolves
-            // against its own fallback base, before rewriting its resource
-            // attributes for the shared presentation arena.
-            let resource_base = self
-                .descendants(new_html)
-                .find(|&node| {
-                    self.tag_name(node) == Some("base") && self.attr(node, "href").is_some()
-                })
-                .and_then(|node| base_url.join(self.attr(node, "href")?.trim()).ok())
-                .unwrap_or_else(|| base_url.clone());
-            self.absolutize_subtree_urls(new_html, &resource_base);
+            if flatten {
+                let resource_base = self
+                    .base_for_document(document, &base_url)
+                    .unwrap_or_else(|| base_url.clone());
+                self.absolutize_subtree_urls(new_html, &resource_base);
+            }
             self.properties
                 .document_bases
                 .insert(document, base_url.clone());
@@ -13387,35 +13386,64 @@ impl Dom {
         self.frame_body(frame)
     }
 
+    const FRAME_URL_ATTRS: &[(&str, &str)] = &[
+        ("a", "href"),
+        ("area", "href"),
+        ("link", "href"),
+        ("img", "src"),
+        ("script", "src"),
+        ("source", "src"),
+        ("iframe", "src"),
+        ("frame", "src"),
+        ("embed", "src"),
+        ("audio", "src"),
+        ("video", "src"),
+        ("video", "poster"),
+        ("object", "data"),
+        ("form", "action"),
+        ("input", "formaction"),
+        ("button", "formaction"),
+    ];
+
+    // A flattened presentation has no child Document to resolve relative
+    // references against. Serialize its resolved URLs without rewriting any
+    // author attributes in the live arena (HTML #reflecting-content-attributes).
+    fn frame_snapshot_url(&self, id: NodeId, name: &str, value: &str) -> Option<String> {
+        let doc = self.owner_document(id)?;
+        if doc == self.document()
+            || !matches!(
+                name,
+                "href" | "src" | "data" | "action" | "formaction" | "poster"
+            )
+        {
+            return None;
+        }
+        let value = value.trim();
+        if value.is_empty()
+            || value.starts_with('#')
+            || !Self::FRAME_URL_ATTRS.contains(&(self.tag_name(id)?, name))
+        {
+            return None;
+        }
+        let fallback = self.properties.document_bases.get(&doc)?;
+        let base = self.resource_base_url(id, fallback);
+        crate::form_encoding::encoding_parse_url(value, Some(&base), self.document_encoding(doc))
+            .ok()
+            .filter(|url| url.as_str() != value)
+            .map(String::from)
+    }
+
     /// Rewrite a subtree's relative URL attributes to absolute, resolved
     /// against `base`. Absolute URLs and non-relative schemes (`javascript:`,
     /// `mailto:`, `data:`) pass through `Url::join` unchanged; fragment-only
     /// hrefs are left alone (they're in-page anchors, not navigations).
     fn absolutize_subtree_urls(&mut self, root: NodeId, base: &url::Url) {
-        const URL_ATTRS: &[(&str, &str)] = &[
-            ("a", "href"),
-            ("area", "href"),
-            ("link", "href"),
-            ("img", "src"),
-            ("script", "src"),
-            ("source", "src"),
-            ("iframe", "src"),
-            ("frame", "src"),
-            ("embed", "src"),
-            ("audio", "src"),
-            ("video", "src"),
-            ("video", "poster"),
-            ("object", "data"),
-            ("form", "action"),
-            ("input", "formaction"),
-            ("button", "formaction"),
-        ];
         let mut edits: Vec<(NodeId, &'static str, String)> = Vec::new();
         for id in self.shadow_including_subtree(root) {
             let Some(tag) = self.tag_name(id) else {
                 continue;
             };
-            for &(t, attr) in URL_ATTRS {
+            for &(t, attr) in Self::FRAME_URL_ATTRS {
                 if t != tag {
                     continue;
                 }
@@ -14269,6 +14297,10 @@ impl Dom {
         while let Some(node) = stack.pop() {
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
+            } else if !self.properties.frozen_bases.is_empty()
+                && self.tag_name(node) == Some("base")
+            {
+                self.check_base_precedence(self.nodes[node].owner_document);
             }
             let mut next = self.nodes[node].last_child;
             while let Some(kid) = next {
@@ -15872,7 +15904,8 @@ impl Dom {
             {
                 continue;
             }
-            let replaced = rewrite(name, &a.value);
+            let replaced =
+                rewrite(name, &a.value).or_else(|| self.frame_snapshot_url(id, name, &a.value));
             let value = replaced.as_deref().unwrap_or(&a.value);
             out.push(' ');
             out.push_str(name);

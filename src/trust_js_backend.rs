@@ -6757,15 +6757,7 @@ mod desktop {
             .unwrap_or_else(|_| url::Url::parse(DEFAULT_URL).expect("default URL parses"));
         let base = {
             let dom = dom.borrow();
-            dom.descendants(dom.document())
-                .into_iter()
-                .find_map(|node| {
-                    (dom.tag_name(node) == Some("base"))
-                        .then(|| dom.attr(node, "href"))
-                        .flatten()
-                        .and_then(|href| response_url.join(href.trim()).ok())
-                })
-                .unwrap_or_else(|| response_url.clone())
+            dom.resource_base_url(dom.document(), &response_url)
         };
         let referrer_policy = dom
             .borrow()
@@ -9892,9 +9884,6 @@ mod desktop {
                 applied,
             } => {
                 prepare_interaction(page, interrupt);
-                page.dom
-                    .borrow_mut()
-                    .set_doc_url(url::Url::parse(&url).ok());
                 let url = TrustValue::from_text(url);
                 let _ = call_trust(
                     page,
@@ -19597,6 +19586,7 @@ host_functions! {
     ("__dom_template_document", 1, host_template_document, [0]),
     ("__dom_document_quirks", 1, host_document_quirks, [0]),
     ("__dom_document_encoding", 1, host_document_encoding, [0]),
+    ("__dom_document_base", 3, host_document_base, [0]),
     ("__document_decode", 4, host_document_decode, []),
     ("__xhr_decode", 3, host_xhr_decode, []),
     ("__html_char_ref", 2, host_html_char_ref, []),
@@ -20224,7 +20214,9 @@ fn host_history_binding<'s>(
             .expect("History requires HostState");
         if state.is_top_level_context(context) {
             state.window_request_urls.insert(context, url.clone());
-            dom.borrow_mut().set_doc_url(Some(url));
+            let mut dom = dom.borrow_mut();
+            let document = dom.document();
+            dom.update_document_url(document, url);
         } else if let Some((frame, document_url, _)) =
             state.window_cookie_contexts.get_mut(&context)
         {
@@ -20233,7 +20225,7 @@ fn host_history_binding<'s>(
                 state.window_request_urls.insert(context, url.clone());
                 let mut dom = dom.borrow_mut();
                 if let Some(document) = dom.frame_document(*frame) {
-                    dom.set_child_writer_document_base(document, url);
+                    dom.update_document_url(document, url);
                 }
             }
         }
@@ -30216,6 +30208,27 @@ fn host_arg_encoding<'s>(
     }
 }
 
+/// HTML #document-base-url, using the same base selection as layout.
+fn host_document_base<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let Some(document) = host_arg_node(&dom.borrow(), args, 0) else {
+        return Ok(Value::Null);
+    };
+    let Ok(fallback) = url::Url::parse(&host_arg_usv(ctx, args, 1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true))) {
+        dom.borrow_mut().freeze_document_base(document, &fallback);
+        return Ok(Value::Undefined);
+    }
+    let base = dom.borrow().base_for_document(document, &fallback);
+    Ok(base.map_or(Value::Null, |base| ctx.string(String::from(base))))
+}
+
 /// DOM #dom-document-characterset: the name of a document's encoding.
 fn host_document_encoding<'s>(
     ctx: &mut Ctx<'s>,
@@ -35380,7 +35393,7 @@ fn host_load_frame<'s>(
         ) {
             dom.install_frame_text_document(frame, &html, &base);
         } else {
-            dom.install_frame_document(frame, &html, &base);
+            dom.install_live_frame_document(frame, &html, &base);
         }
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
@@ -49073,7 +49086,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 294, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 295, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -66720,6 +66733,75 @@ mod tests {
         let node_type = eval_test_value(&mut engine, "document.nodeType", "node type").unwrap();
         assert_eq!(node_type.as_num_opt(), Some(9.0));
         assert_eq!(crate::dom::DOCUMENT, 0);
+    }
+
+    #[test]
+    fn document_base_history_getters_and_clones_observe_independent_urls() {
+        // HTML #dom-base-href, #set-the-frozen-base-url, DOM #concept-node-clone.
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            eval(&mut engine, r##"
+                const check=(ok,v)=>{if(!ok)throw Error(v)};
+                const page=location.origin;
+                history.replaceState(null,"","/original/page");
+                const base=document.createElement("base");
+                base.href="assets/"; document.head.append(base);
+                // No getter before the rewrite. Freezing cannot wait for the first read.
+                history.replaceState(null,"","/next/path");
+                check(base.href===page+"/next/assets/","getter follows fallback "+base.href);
+                check(document.baseURI===page+"/original/assets/","frozen base "+document.baseURI);
+                const copy=document.cloneNode(false);
+                check(copy.URL===document.URL && copy.baseURI===document.baseURI,"clone override "+copy.baseURI);
+                const link=document.createElement("a");link.setAttribute("href","file");
+                check(link.href===page+"/original/assets/file","link uses frozen base");
+                const second=document.createElement("base"); second.href="/second/";
+                document.head.append(second);
+                check(document.baseURI===page+"/original/assets/","later base had no effect");
+                base.remove();
+                check(document.baseURI===page+"/second/","next candidate");
+                document.head.prepend(base);
+                check(document.baseURI===page+"/next/assets/","reinsertion refresh");
+                base.href="data:/none";
+                check(document.baseURI===document.URL && base.href==="data:/none","blocked scheme affects base only");
+                base.removeAttribute("href"); second.remove();
+                check(link.href===page+"/next/file","removal restores fallback");
+                const foreign=document.createElementNS("http://www.w3.org/2000/svg","base");
+                foreign.setAttribute("href","https://wrong.test");
+                document.head.prepend(foreign);
+                check(document.baseURI===document.URL,"foreign base");
+                check(copy.baseURI===page+"/original/assets/","clone stays independent");
+            "##, "document base transitions").unwrap();
+        }
+    }
+
+    #[test]
+    fn document_base_inherited_by_initial_and_inline_frame_documents() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r##"
+            const check=(ok,label)=>{if(!ok)throw Error(label)};
+            const parentBase=document.createElement("base");
+            parentBase.href="/one/";document.head.append(parentBase);
+            const f=document.createElement("iframe");document.body.append(f);
+            const old=f.contentDocument;
+            const a=old.createElement("base");a.href="file";
+            parentBase.href="/two/";
+            check(a.href===location.origin+"/one/file","initial snapshot "+a.href);
+            f.srcdoc="<base href='inside/'><body><a href='x'>child</a>";
+            __trust.hydrateFrames();
+            const doc=f.contentDocument, link=doc.querySelector("a"), b=doc.createElement("base");
+            b.href="file";
+            parentBase.href="/three/";
+            check(a.href===location.origin+"/one/file","old document snapshot");
+            check(b.href===location.origin+"/two/file","detached base "+b.href);
+            check(doc.baseURI===location.origin+"/two/inside/","inline base "+doc.baseURI);
+            check(link.getAttribute("href")==="x" && link.href===doc.baseURI+"x","raw relative attribute "+link.href);
+            doc.querySelector("base").remove();
+            check(link.href===location.origin+"/two/x","live removal "+link.href);
+            doc.head.append(b);
+            check(doc.baseURI===b.href && document.baseURI===location.origin+"/three/","separate scopes");
+        "##, "frame fallback bases").unwrap();
     }
 
     #[test]
