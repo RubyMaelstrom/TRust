@@ -6007,39 +6007,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!changed && !locationNavigation && slot.loadedSrc === url) return;
         slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode, data:navigationURL?.navigationData};
         slot.trustNavigationToken = null;
-        // HTML §7.4.2.3.2: a javascript: URL navigates by running its decoded
-        // classic-script source in the target navigable. A normal completion
-        // whose value is a string replaces the active document with that HTML;
-        // other completions leave the active document in place. Navigation
-        // initiated by the script itself (for example location.replace(...))
-        // is picked up by the ordinary queued src-attribute navigation below.
-        if (/^javascript:/i.test(url)) {
-            if (frameAncestorHasUrl(frame, url)) return;
-            if (!locationNavigation) internalsFor(frame).loadedSrc = url;
-            const generation = beginFrameLoad(frame);
-            const oldSrc = frame.getAttribute("src");
-            let result = null;
-            try {
-                result = runInFrame(frame, function () {
-                    const encoded = String(url).slice("javascript:".length);
-                    let source = encoded;
-                    try { source = decodeURIComponent(encoded); } catch (e) {}
-                    try { return (0, eval)(source); }
-                    catch (e) {
-                        trust.errors.push("frame javascript URL: " + ((e && e.message) || e));
-                        return null;
-                    }
-                });
-            } catch (e) {
-                trust.errors.push("frame javascript URL: " + ((e && e.message) || e));
-            }
-            if (typeof result === "string" && frame.getAttribute("src") === oldSrc) {
-                loadFrameMarkup(frame, result, frameBaseURL(frame), frameURLFor(frame), generation);
-            } else if (!locationNavigation) {
-                fireFrameLoad(frame, generation);
-            } else {
-                retireFrameNavigation(frame, generation);
-                internalsFor(frame).trustLoadGeneration = generation - 1;
+        // HTML #navigate-to-a-javascript:-url. Attribute navigation
+        // already runs on a queued task. Use the actual child Realm, never
+        // the parent's global temporarily bound to the child's Document.
+        if (parsed[1]==="javascript:") {
+            if (!locationNavigation) slot.loadedSrc=url;
+            const child=slot.contentRealmWindow || createInitialFrameWindow(frame,false);
+            const initial=slot.trustInitialAboutBlank && !slot.trustInitialLoadFired;
+            const control=child && trustOf(child);
+            if (!control) return;
+            const result=control.runScriptNavigation(trust.scriptRequest(url));
+            if (!frame.isConnected || slot.contentRealmWindow!==child || frameNavigationURLs.has(frame) || control.navigation) return;
+            if (result) trust.replaceByScript(frame,child,result);
+            else if (initial && slot.trustInitialAboutBlank) {
+                slot.trustInitialLoadFired=true;
+                fireIframeElementLoad(frame,frameDocument(frame));
             }
             return;
         }
@@ -6072,11 +6054,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return;
         }
-        if (url.toLowerCase() === "about:blank") {
+        if (/^about:blank(?:[?#]|$)/.test(url)) {
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             const generation = beginFrameLoad(frame, url);
-            loadFrameMarkup(frame, "", locationNavigation ? navigationURL.base : nodeBaseHref(frame), "about:blank", generation);
+            loadFrameMarkup(frame, "", locationNavigation ? navigationURL.base : nodeBaseHref(frame), url, generation);
             return;
         }
         // File navigation shares the native document loader; it retains the
@@ -22364,8 +22346,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     });
             return null;
         }
-        if (/^javascript:/i.test(url)) return null;
-
         const rawTarget = elementTarget(anchor);
         const keyword = rawTarget.toLowerCase();
         // The user asked for a new tab: a fresh top-level traversable with
@@ -30985,6 +30965,78 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const ev = createTrustedEvent(HashChangeEvent, "hashchange", {oldURL: String(oldURL), newURL: String(newURL)});
         dispatch(g, ev, false);
     };
+    // HTML #navigate-to-a-javascript:-url. The request is synthetic: its
+    // client supplies the policies, and the target Window runs the script.
+    // Snapshot the settings identity before queueing and recheck the active
+    // Document after the default policy and after author script.
+    let scriptNavigation=null;
+    trust.scriptRequest=function(url) {
+        const document=g.document,origin=messageWindowState.originKey;
+        return {__proto__:null,origin,check(){
+            if (document!==g.document || !documentFullyActive(document)) return null;
+            const parsed=trustedInputs.navigation(url,__url_parse);
+            if (!parsed || !__dom_script_policy(nodeIds.get(document),false,parsed,true)) return null;
+            return parsed;
+        }};
+    };
+    trust.runScriptNavigation=function(client) {
+        if (!client || client.origin!==messageWindowState.originKey || !navigationController.active() ||
+            internalsOf(g.document).scriptsSandboxed || unloadCounter) return null;
+        const document=g.document;
+        const request=scriptNavigation={};
+        const current=()=>scriptNavigation===request && document===g.document && navigationController.active();
+        try {
+            const url=client.check();
+            if (url===null || !current()) return null;
+            const value=__classic_script_run(url.slice(11),baseHref(),true);
+            if (!current() || typeof value!=="string") return null;
+            return {__proto__:null,html:idlUSVString(value),url:documentURLs.get(document)||locState.href,
+                referrer:documentReferrers.get(document)||"",base:fallbackBaseURL(document),
+                policy:historyBinding("policy",topWindowState.hostSettingsContext)};
+        } catch (error) {
+            reportException(error,"javascript: URL");
+            return null;
+        } finally {
+            if (scriptNavigation===request) scriptNavigation=null;
+        }
+    };
+    trust.replaceByScript=function(frame,child,result) {
+        if (!frame.isConnected || internalsOf(frame).contentRealmWindow!==child || frameNavigationURLs.has(frame)) return;
+        const slot=internalsFor(frame);
+        slot.historyNavigation={mode:"replace",data:{__proto__:null,beforeUnload:true}};
+        slot.trustNavigationToken=null;
+        // Clone the replaced Document's policy container, even if it is
+        // different from the parent Document's policy.
+        frameBasePolicies.set(frame,"previous");
+        frameResponsePolicies.set(frame,result.policy);
+        const generation=beginFrameLoad(frame);
+        loadFrameMarkup(frame,result.html,result.base,result.url,generation,result.referrer);
+    };
+    function queueScriptNavigation(url,incumbent) {
+        navigationController.interrupt();
+        if (!sameOriginWindow(incumbent)) return;
+        const client=trustOf(incumbent)?.scriptRequest(url);
+        if (!client) return;
+        const queued=scriptNavigation={};
+        __queue_dom_task(()=>{
+            if (scriptNavigation!==queued) return;
+            const result=trust.runScriptNavigation(client);
+            if (!result) return;
+            if (realmRootFrame) {
+                trustOf(cfg.parentWindow).replaceByScript(realmRootFrame,g,result);
+                return;
+            }
+            // The frontend creates a new Document and Realm from these
+            // response bytes. The javascript: URL never enters history.
+            trust.navigation=result.url;
+            trust.navigationData={__proto__:null,script:result.html,referrer:result.referrer};
+            trust.navigationReplace=true;
+            trust.navigationReload=false;
+            trust.navigationSourceContext=topWindowState.hostSettingsContext;
+            trust.navigationSourceBase=result.base;
+            trust.navigationSourceURL=result.url;
+        });
+    }
     const navigateLoc = (u, hashOnly, replace, source = g, incumbent = source, referrerPolicy = "", details = null) => {
         // HTML #dom-location-href / #dom-location-assign / #dom-location-replace:
         // encoding-parse relative to the ENTRY settings object's API base URL,
@@ -30996,6 +31048,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #navigate: while the navigable's Document is unloading (its
         // beforeunload, pagehide or unload handlers run), nothing navigates.
         if (unloadCounter > 0) return;
+        if (p[1]==="javascript:") {
+            queueScriptNavigation(p[0],incumbent);
+            return;
+        }
         const old = locState.href;
         // Only the hash setter suppresses an unchanged fragment (HTML
         // §7.2.4, location.hash). href/assign/replace must still navigate.
@@ -31521,11 +31577,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // One host call at a task boundary, with no allocation on the ordinary
         // no-navigation path. Capture the disposition before consuming it.
         if (!trust.navigation) return null;
-        const result = [trust.navigation, trust.navigationReload ? 'reload' :
+        const script=typeof trust.navigationData?.script==="string";
+        const result = [trust.navigation, script ? "script" : trust.navigationReload ? 'reload' :
             trust.navigationReplace ? 'replace' : 'navigate', realmRootFrame ? nodeIds.get(realmRootFrame) : 0,
             trust.navigationSourceBase || baseHref(), trust.navigationSourceURL || g.document.URL,
             trust.navigationReferrerPolicy || "", trust.navigationSourceContext ?? topWindowState.hostSettingsContext,
-            null,trust.navigationData];
+            null,trust.navigationData,script ? trust.navigationData : null];
         trust.navigationData=null;
         trust.navigation = null; trust.navigationReplace = false; trust.navigationReload = false;
         trust.navigationReferrerPolicy = ""; trust.navigationSourceContext = null;
@@ -38186,7 +38243,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // creator's origin, a child navigable's parent's or an auxiliary
     // browsing context's opener's.
     const creatorWindow = cfg.parentWindow || (cfg.initialAboutBlank ? cfg.openerWindow : null);
-    const inheritedMessageState = (cfg.url === "about:blank" || cfg.url === "about:srcdoc")
+    const inheritedMessageState = (/^about:blank(?:[?#]|$)/.test(cfg.url) || cfg.url === "about:srcdoc")
         && creatorWindow ? windowMessageState(creatorWindow) : null;
     const messageWindowState = {
         window: g,
@@ -41304,7 +41361,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const markup = streaming ? null : string(value,H,sink,required);
             return {markup,parsed};
         }
-        return {__proto__:null, string, parser, data, inputValue, urlValue, attribute, typeError, required:ttAdapter.required};
+        function navigation(url,parse) {
+            if (!ttAdapter.required()) return url;
+            const source=url.slice(11),sink="Location href";
+            if (state.defaultPolicy) {
+                try {
+                    const trusted=issue(policyState(state.defaultPolicy),S,source,[S,sink],false);
+                    if (trusted!==null) {
+                        const converted=parse("javascript:"+data(trusted,S),null);
+                        if (converted) return converted[0];
+                    }
+                } catch (_) {
+                    // A failed default policy reports a blocked navigation,
+                    // not a synchronous exception from the href setter.
+                }
+            }
+            return state.check(null,false,sink,source) ? null : url;
+        }
+        return {__proto__:null, string, parser, navigation, data, inputValue, urlValue, attribute, typeError, required:ttAdapter.required};
     })();
     /*__TRUSTED_TYPES_END__*/
     trustedInputs.fragmentReaction = fragmentReaction;
@@ -43689,6 +43763,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         function interrupt() {
+            scriptNavigation=null;
             while (ongoing) abort(ongoing,navError("AbortError"),true);
         }
         function destroyed() {

@@ -2046,6 +2046,54 @@ fn has_noreferrer(dom: &Dom, node: usize) -> bool {
     })
 }
 
+/// A javascript: URL needs an active target Window even when the page
+/// contains no script or event handlers. Match the scheme with the same
+/// preprocessing as URL #concept-basic-url-parser, without resolving every
+/// hyperlink or copying the URL's potentially large source.
+fn javascript_link(dom: &Dom, node: usize) -> bool {
+    dom.attr(node, "href")
+        .or_else(|| dom.attr(node, "xlink:href"))
+        .is_some_and(|href| {
+            let mut bytes = href
+                .bytes()
+                .skip_while(|&b| b <= 0x20)
+                .filter(|b| !matches!(b, b'\t' | b'\r' | b'\n'));
+            b"javascript:".iter().all(|expected| {
+                bytes
+                    .next()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            })
+        })
+}
+
+#[test]
+fn javascript_url_links_keep_a_page_actor_without_other_active_content() {
+    for href in [
+        "javascript:1",
+        "  JavaScRiPt:void 0",
+        "jav&#x9;a&#10;script:'new'",
+    ] {
+        let dom = Dom::parse_document(&format!(r#"<a id="link" href="{href}">x</a>"#));
+        let (links, live) = clickable_set_for_dom(&dom, &Default::default());
+        assert!(
+            live && links.contains(&dom.get_by_id("link").unwrap()),
+            "{href}"
+        );
+    }
+    for href in [
+        "/javascript:path",
+        "./?javascript:test",
+        "java script:",
+        "javascript2:",
+    ] {
+        let dom = Dom::parse_document(&format!(r#"<a id="link" href="{href}">x</a>"#));
+        assert!(
+            !javascript_link(&dom, dom.get_by_id("link").unwrap()),
+            "{href}"
+        );
+    }
+}
+
 pub(crate) fn clickable_set_for_dom(
     dom: &Dom,
     listeners: &std::collections::HashSet<usize>,
@@ -2118,7 +2166,9 @@ fn clickable_set_in(
         .iter()
         .filter(|&&(node, listening)| {
             matches!(dom.tag_name(node), Some("a" | "area"))
-                && (listening || hyperlink_chooses_referrer(dom, node))
+                && (listening
+                    || hyperlink_chooses_referrer(dom, node)
+                    || javascript_link(dom, node))
         })
         .map(|&(node, _)| node)
         .collect();

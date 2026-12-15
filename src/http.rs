@@ -10887,10 +10887,47 @@ pub(crate) fn document_referrer_policy(
         .unwrap_or(container)
 }
 
+/// HTML #evaluate-a-javascript:-url. A normal String completion is a
+/// synthetic UTF-8 HTML response at the active Document's URL. It must never
+/// turn into a GET, a history entry with a javascript: address, or a bypass
+/// of the replaced Document's content policies.
+#[derive(Debug)]
+pub(crate) struct ScriptDocument {
+    pub(crate) html: String,
+    pub(crate) policies: Vec<embedding::ContentPolicy>,
+    pub(crate) referrer: String,
+}
+
+impl ScriptDocument {
+    pub(crate) fn response(
+        &self,
+        url: &Url,
+        policy: crate::referrer_policy::ReferrerPolicy,
+    ) -> Response {
+        let mut response = local_navigation_response(
+            url,
+            "text/html;charset=UTF-8".into(),
+            self.html.as_bytes().to_vec(),
+            self.referrer.clone(),
+            policy,
+        );
+        for p in &self.policies {
+            let header = if p.report_only {
+                "content-security-policy-report-only"
+            } else {
+                "content-security-policy"
+            };
+            response.headers.push((header.into(), p.text.clone()));
+        }
+        response
+    }
+}
+
 /// HTML #navigate's source Document as its navigation request sees it (the
 /// request's client), with the hyperlink's or form's referrer policy.
 #[derive(Clone, Debug)]
 pub struct NavigationInitiator {
+    pub(crate) script_document: Option<std::sync::Arc<ScriptDocument>>,
     pub(crate) service_worker_context:
         Option<crate::trust_js_backend::service_worker_fetch::Context>,
     pub(crate) service_worker_reply: Option<std::sync::Arc<crate::service_worker::WindowReply>>,
@@ -10920,6 +10957,7 @@ impl NavigationInitiator {
     /// referrer `policy`, with no element-specific referrer policy.
     pub fn document(url: &Url, policy: crate::referrer_policy::ReferrerPolicy) -> Self {
         Self {
+            script_document: None,
             service_worker_context: None,
             service_worker_reply: None,
             document_aborted: false,
@@ -10941,6 +10979,7 @@ impl NavigationInitiator {
         entry: std::sync::Arc<crate::blob_url_store::BlobUrlEntry>,
     ) -> Self {
         Self {
+            script_document: None,
             client: url.clone(),
             referrer: None,
             service_worker_context: None,
@@ -11043,7 +11082,25 @@ pub fn blob_navigation_response(
             initiator.referrer_policy.determine(source, url)
         })
         .map_or_else(String::new, String::from);
-    Ok(Response {
+    Ok(local_navigation_response(
+        url,
+        content_type,
+        body,
+        referrer,
+        initiator.map_or(entry.referrer_policy, |initiator| {
+            initiator.policy_container
+        }),
+    ))
+}
+
+fn local_navigation_response(
+    url: &Url,
+    content_type: String,
+    body: Vec<u8>,
+    referrer: String,
+    policy: crate::referrer_policy::ReferrerPolicy,
+) -> Response {
+    Response {
         internal: None,
         service_client: None,
         url: url.clone(),
@@ -11065,10 +11122,8 @@ pub fn blob_navigation_response(
         from_post: false,
         timing: None,
         referrer,
-        referrer_policy: Some(initiator.map_or(entry.referrer_policy, |initiator| {
-            initiator.policy_container
-        })),
-    })
+        referrer_policy: Some(policy),
+    }
 }
 
 /// The `Referer` value to send when the document at `page` requests

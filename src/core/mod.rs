@@ -3151,6 +3151,7 @@ impl BrowserController {
             _ => initiator,
         };
         if matches!(intent, NavigationIntent::New | NavigationIntent::Replace)
+            && !initiator.as_ref().is_some_and(|i|i.script_document.is_some())
             && let Link::Http(url) = &target
             && url.fragment().is_some()
             && self.current.as_ref().is_some_and(|page|
@@ -5654,6 +5655,13 @@ pub(crate) async fn fetch_protocol_in_profile(
         Link::Dict(url) => crate::dict::fetch(url).await.map(|reply| {
             FetchedDocument::Dict(Box::new(crate::dict::Page::new(url.clone(), reply)))
         }),
+        Link::Http(url) if initiator.is_some_and(|source| source.script_document.is_some()) => {
+            let source = initiator.expect("checked initiator");
+            let document = source.script_document.as_ref().expect("checked response");
+            Ok(FetchedDocument::Http(Box::new(
+                document.response(url, source.policy_container),
+            )))
+        }
         Link::Http(url) if url.scheme() == "blob" => http::blob_navigation_response(url, initiator)
             .map(|response| FetchedDocument::Http(Box::new(response))),
         Link::Http(url) => {
@@ -5760,7 +5768,11 @@ async fn fetch_protocol_interactive(
         ))));
     }
     if let Link::Http(url) = target {
-        let (mut response, body) = if url.scheme() == "blob" {
+        let (mut response, body) = if let Some(source) = initiator
+            && let Some(script) = source.script_document.as_ref()
+        {
+            (script.response(url, source.policy_container), None)
+        } else if url.scheme() == "blob" {
             // Fetch #scheme-fetch: the GET method restriction applies to a
             // blob: form submission too.
             if post_body.is_some() {
@@ -6742,6 +6754,56 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("expected {expected}, got {}", browser.status))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn javascript_url_navigation_string_creates_a_new_document_without_refetch_or_beforeunload()
+     {
+        let server=crate::http::referer_server::Server::start(|_|{
+            let body=r##"<!doctype html><meta charset=utf-8>
+                <script>
+                window.oldRealm=1;
+                onbeforeunload=()=>sessionStorage.unloaded="bad";
+                onload=()=>setTimeout(()=>{
+                    const markup=`<!doctype html><body><p>€</p><scr`+
+                    `ipt>const n=navigation;
+                    fetch('/check/'+[location.pathname.slice(1),location.hash.slice(1),
+                        history.length,n.activation.navigationType,typeof window.oldRealm,
+                        sessionStorage.unloaded||'ok',document.characterSet,
+                        document.querySelector('p').textContent.codePointAt(0)].join('-'))</scr`+'ipt>';
+                    location.assign('javascript:'+encodeURIComponent(JSON.stringify(markup)));
+                },0);
+                </script>"##;
+            ("text/html".into(),String::new(),body.as_bytes().to_vec())
+        }).await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+        browser.handle_action(UserAction::Navigate(format!("{}/start#place", server.base)));
+        let path = observe_browser(&mut browser, "a script URL HTML response", |_| {
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, _)| p.starts_with("/check/"))
+                .map(|(p, _)| p.clone())
+        })
+        .await;
+        assert_eq!(path, "/check/start-place-1-replace-undefined-ok-UTF-8-8364");
+        assert_eq!(
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == "/start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            browser.snapshot().address,
+            format!("{}/start#place", server.base)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

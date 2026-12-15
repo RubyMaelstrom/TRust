@@ -11681,7 +11681,7 @@ mod desktop {
     }
 
     fn take_navigation(page: &mut TrustJsPage) -> Option<(String, NavigationAction)> {
-        let (url, action, policy, context) = call_trust_read(
+        let (url, action, policy, context, script) = call_trust_read(
             page,
             "takeNavigationRequest",
             &[],
@@ -11707,20 +11707,40 @@ mod desktop {
                     .and_then(|value| value.as_num_opt())
                     .filter(|context| context.is_finite() && *context >= 0.0)
                     .map_or(0, |context| context as u64);
-                Some((url, action, policy, context))
+                let script = if action == "script" {
+                    let value = ctx.member_get(&value, "9").ok()?;
+                    let source = ctx.member_get(&value, "script").ok()?;
+                    let referrer = ctx.member_get(&value, "referrer").ok()?;
+                    let html = ctx.coerce_usv_string(&source).ok()?;
+                    let referrer = ctx.coerce_usv_string(&referrer).ok()?;
+                    Some((html, referrer))
+                } else {
+                    None
+                };
+                Some((url, action, policy, context, script))
             },
         )
         .flatten()?;
         let kind = match action.as_str() {
             "reload" => NavigationKind::Reload,
-            "replace" => NavigationKind::Replace,
+            "replace" | "script" => NavigationKind::Replace,
             _ => NavigationKind::New,
         };
         let url = url.trim().to_string();
         if url.is_empty() {
             return None;
         }
-        let initiator = navigation_initiator(page, &url, &policy, context);
+        let mut initiator = navigation_initiator(page, &url, &policy, context);
+        if let Some((html, referrer)) = script {
+            let source = initiator.as_mut()?;
+            let dom = page.dom.borrow();
+            let policies = dom.content_policies(dom.document()).to_vec();
+            source.script_document = Some(Arc::new(crate::http::ScriptDocument {
+                html,
+                policies,
+                referrer,
+            }));
+        }
         Some((url, NavigationAction { kind, initiator }))
     }
 
@@ -11897,6 +11917,7 @@ mod desktop {
                     .or_else(|| state.blobs.resolve(key))
             });
         Some(Box::new(crate::http::NavigationInitiator {
+            script_document: None,
             service_worker_context: service_worker_host::fetch::for_context(state, context),
             service_worker_reply: state.service_workers.top_navigation_reply.take(),
             document_aborted: false,
@@ -11978,10 +11999,20 @@ mod desktop {
         url: String,
         mut action: NavigationAction,
     ) -> bool {
-        match leave_for_navigation(page, events) {
-            Leave::Canceled => return finish_task_with_ack(page, events, true),
-            Leave::Closed => return false,
-            Leave::Proceed => {}
+        // #navigate-to-a-javascript:-url finalizes directly, without
+        // firing beforeunload. Abort the replaced Document's pending work.
+        if action
+            .initiator
+            .as_ref()
+            .is_some_and(|v| v.script_document.is_some())
+        {
+            abort_for_navigation(page);
+        } else {
+            match leave_for_navigation(page, events) {
+                Leave::Canceled => return finish_task_with_ack(page, events, true),
+                Leave::Closed => return false,
+                Leave::Proceed => {}
+            }
         }
         // An activation can start a navigation before the ordinary
         // end-of-task flush. Commit earlier pushes and state changes first.
@@ -27544,10 +27575,19 @@ fn host_classic_script_run<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let source = host_arg_usv(ctx, args, 0);
+    // HTML #evaluate-a-javascript:-url. Percent decoding is byte based,
+    // including lone % and malformed UTF-8. A literal + remains a plus.
+    let script_url = matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true)));
+    let source = if script_url {
+        let bytes = crate::url_bytes::percent_decode_bytes(&source);
+        String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned()
+    } else {
+        source
+    };
     let url = host_arg_string(ctx, args, 1);
     let origin = trust_js::SourceOrigin::new(&url);
     match ctx.eval_classic_script_interruptible_with_origin(&source, Some(&origin)) {
-        Ok(Ok(_)) => Ok(Value::Undefined),
+        Ok(Ok(value)) => Ok(if script_url { value } else { Value::Undefined }),
         Ok(Err(EvalError::Throw(error))) => Err(error),
         Ok(Err(EvalError::Interrupted(reason))) => Err(ctx.make_error("Error", reason.message())),
         Err(error) => Err(ctx.make_error(
@@ -36479,6 +36519,12 @@ fn host_load_frame<'s>(
         {
             desktop::retire_child_writer(state, context);
         }
+        let previous = if args.get(5).and_then(Value::as_text).as_deref() == Some("previous") {
+            dom.frame_document(frame)
+                .map(|doc| dom.content_policies(doc).to_vec())
+        } else {
+            None
+        };
         if let Some(content_type) = xml_type {
             dom.install_frame_xml_document(
                 frame,
@@ -36497,6 +36543,7 @@ fn host_load_frame<'s>(
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
             let policies = match args.get(5).map(|v| v.kind()) {
+                _ if previous.is_some() => previous.unwrap_or_default(),
                 Some(ValueKind::Bool(true)) => dom.inherited_content_policies(frame),
                 _ => args
                     .get(5)
@@ -70422,6 +70469,105 @@ mod tests {
                 "[timerNavigation.contentDocument.body.getAttribute('data-old-timeout'), timerNavigation.contentDocument.body.getAttribute('data-old-interval'), timerNavigation.contentDocument.body.getAttribute('data-new-timeout'), timerNavigation.contentDocument.body.getAttribute('data-new-id')].join('|')"
             ),
             "||yes|1"
+        );
+    }
+
+    #[test]
+    fn javascript_url_navigation_is_queued_uses_classic_scope_and_only_replaces_on_string() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r##"
+            const calls=[];
+            window.onerror=(_,file,line,column,error)=>{calls.push(error.name);return true};
+            const link=document.body.appendChild(document.createElement('a'));
+            link.href="javascript:var declaredByURL=7;calls.push('%C3%A9+%xy%FF?query#hash');void 0";
+            link.click();
+            calls.push("sync");
+        "##,"queue URL from hyperlink").unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[...calls,window.declaredByURL,__trust.takeNavigationRequest()].join('|')"
+            ),
+            "sync|é+%xy�?query#hash|7|"
+        );
+        for script in [
+            "({ toString(){throw Error('conversion')} })",
+            "new String('not markup')",
+            "%+#@?",
+        ] {
+            eval(
+                &mut engine,
+                &format!(
+                    "location.href='javascript:'+{}",
+                    serde_json::to_string(script).unwrap()
+                ),
+                "non-string completions",
+            )
+            .unwrap();
+            drain_platform_tasks(&mut engine, "__trust");
+            assert_eq!(
+                string_value(&mut engine, "String(__trust.takeNavigationRequest())"),
+                "null"
+            );
+        }
+        assert_eq!(string_value(&mut engine, "calls.at(-1)"), "SyntaxError");
+        eval(
+            &mut engine,
+            r#"location.assign("javascript:'<p>%E2%82%AC</p>'")"#,
+            "URL markup",
+        )
+        .unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "(()=>{const r=__trust.takeNavigationRequest();return [r[0],r[1],r[9].script].join('|')})()"
+            ),
+            "https://example.com/|script|<p>€</p>"
+        );
+    }
+
+    #[test]
+    fn javascript_url_navigation_uses_initiator_policy_and_respects_reentrancy() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const f=document.createElement('iframe');
+            f.srcdoc='<p>unchanged</p>';
+            document.body.append(f);__trust.hydrateFrames();
+            const log=window.log=[];
+            document.addEventListener('securitypolicyviolation',e=>log.push(e.effectiveDirective));
+            document.head.innerHTML=`<meta http-equiv=Content-Security-Policy content="script-src 'none'">`;
+            f.contentWindow.location.href="javascript:parent.log.push('forbidden')";
+            window.location.href="javascript:log.push('forbidden')";
+        "#,"initiator policies").unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "script-src-elem|script-src-elem"
+        );
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const f=window.testFrame=document.createElement("iframe");
+            window.side=0;
+            f.src="javascript:parent.side++;frameElement.remove();'<p>discarded</p>'";
+            f.onload=()=>window.side+=10;
+            document.body.append(f);
+            location.href="javascript:window.side+=100;void 0";
+            location.href="javascript:window.side+=2;void 0";
+        "#,
+            "navigation request replacement",
+        )
+        .unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[window.side,window.testFrame.isConnected].join('|')"
+            ),
+            "3|false"
         );
     }
 
