@@ -3614,17 +3614,29 @@ impl Scene {
     }
 
     /// HTML sequential focus order is independent of paint order. Retain
-    /// transformed, offscreen geometry and one anchor per eligible DOM node.
+    /// transformed, offscreen geometry and one anchor per focusable area.
     pub fn ordered_focus_hits(&self, order: &[usize]) -> Vec<PageHit> {
         let states = primitive_states(&self.primitives);
-        let mut hits = std::collections::HashMap::new();
+        // Most nodes occur once, even when their box is fragmented. A
+        // shared image map deliberately repeats each area's node in the
+        // order. Keep one result per requested occurrence without cloning
+        // page hits for every unrelated text and background box.
+        let mut wanted = std::collections::HashMap::with_capacity(order.len());
+        let mut next = vec![None; order.len()];
+        let mut hits = vec![None; order.len()];
+        for (i, &node) in order.iter().enumerate().rev() {
+            next[i] = wanted.insert(node, i);
+        }
         for (index, primitive) in self.primitives.iter().enumerate() {
-            if let DisplayCommand::HitRegion(region) = primitive {
-                hits.entry(region.node)
-                    .or_insert_with(|| region.page_hit(states[index].transform));
+            if let DisplayCommand::HitRegion(region) = primitive
+                && let Some(slot) = wanted.get_mut(&region.node)
+                && *slot != usize::MAX
+            {
+                hits[*slot] = Some(region.page_hit(states[index].transform));
+                *slot = next[*slot].unwrap_or(usize::MAX);
             }
         }
-        order.iter().filter_map(|node| hits.remove(node)).collect()
+        hits.into_iter().flatten().collect()
     }
 
     /// Return the closest Parley cluster boundary under a pointer.

@@ -1201,6 +1201,7 @@ pub fn adapt_terminal(
     let boundaries = filter_boundaries(candidates, &out.regions, &out.carousels);
     let mut rows = out.rows;
     page_media_fallback(terminal, viewport.columns, &mut rows);
+    terminal.append_image_maps(viewport.columns, &mut rows);
     Output {
         rows,
         anchor_rows: out.anchor_rows,
@@ -2247,6 +2248,30 @@ mod tests {
             .flat_map(|row| row.items.iter())
             .map(|item| item.text.as_str())
             .collect()
+    }
+
+    #[test]
+    fn terminal_image_map_keeps_the_legend_and_associated_links() {
+        let out = lay(
+            r##"<img alt="Campus" usemap="#floors" src="floor.png" width=40 height=20>
+        <map name=floors>
+           <area href=/north alt=""><area href=/north alt="North entrance">
+           <area alt=Dead><area href=/south alt=South><area href=/help>
+           <p>Visible legend</p>
+        </map>"##,
+            40,
+        );
+        let text = terminal_text(&out);
+        assert!(text.contains("Visible legend"), "{text}");
+        assert!(text.contains("CampusNorth entranceSouth/help"), "{text}");
+        let links: Vec<_> = out
+            .rows
+            .iter()
+            .flat_map(|row| &row.items)
+            .filter(|item| item.is_interactive())
+            .map(|item| item.text.as_str())
+            .collect();
+        assert_eq!(links, ["North entrance", "South", "/help"]);
     }
 
     #[test]

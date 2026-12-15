@@ -19415,6 +19415,7 @@ host_functions! {
     ("__geometry_parse_matrix", 1, geometry_host::parse_matrix, []),
     ("__svg_geometry", 5, guarded_svg_geometry, [0]),
     ("__dom_elements_from_point", 5, guarded_elements_from_point, [0]),
+    ("__dom_image_map", 5, guarded_image_map, [0]),
     ("__dom_scroll_get", 2, guarded_scroll_get, [0]),
     ("__dom_scroll_set", 3, guarded_scroll_set, [0]),
     ("__dom_load_frame", 3, guarded_load_frame, [0]),
@@ -20336,6 +20337,7 @@ node_access_guards! {
     guarded_doctype = host_doctype, [0], Invalidate;
     guarded_create_fragment = host_create_fragment, [0], Throw;
     guarded_elements_from_point = host_elements_from_point, [0], Throw;
+    guarded_image_map = host_image_map, [0], Throw;
     guarded_append = host_append, [0, 1], Invalidate;
     guarded_insert_before = host_insert_before, [0, 1, 2], Invalidate;
     guarded_adopt = host_adopt, [0, 1], Invalidate;
@@ -33798,6 +33800,86 @@ fn reusable_top_hit_test_cache<'s>(ctx: &mut Ctx<'s>) -> Option<Rc<RefCell<Trust
         resample_hit_test_scroll(&mut cached, &dom.borrow());
     }
     Some(cache)
+}
+
+/// HTML #image-map-processing-model and #get-the-focusable-area. Area
+/// shapes use a rendered img as anchor but never acquire CSSOM boxes.
+fn host_image_map<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let Some(id) = host_arg_node(&dom.borrow(), args, 0) else {
+        return Ok(Value::Null);
+    };
+    if dom.borrow().tag_name(id) == Some("area") {
+        let cache = ensure_host_geom_cache(ctx, "image-map-focus");
+        let dom = dom.borrow();
+        let cache = cache.borrow();
+        for &image in dom.composed_document_order().iter() {
+            if dom.tag_name(image) != Some("img") || dom.attr(image, "usemap").is_none() {
+                continue;
+            }
+            let Some(rect) = cache.boxes.get(&image) else {
+                continue;
+            };
+            if dom.is_inert(image)
+                || dom.visibility_hidden(image)
+                || dom.inside_hidden_contents(image)
+            {
+                continue;
+            }
+            let bounds = crate::render::CssRect::new(0., 0., rect.width as f32, rect.height as f32);
+            if dom.image_map_areas(image).is_some_and(|areas| {
+                areas
+                    .iter()
+                    .any(|a| a.node == id && a.bounds(bounds).is_some())
+            }) {
+                return Ok(Value::Num(image as f64));
+            }
+        }
+        return Ok(Value::Null);
+    }
+    if dom.borrow().tag_name(id) != Some("img") {
+        return Ok(Value::Null);
+    }
+    let xy = |i: usize| args.get(i).and_then(Value::as_num_opt).unwrap_or(0.) as f32;
+    let scroll = crate::core::CssPoint::new(xy(3), xy(4));
+    let mut point = crate::core::CssPoint::new(xy(1), xy(2));
+    let viewport = ctx
+        .host_mut::<HostState>()
+        .expect("HostState installed")
+        .viewport
+        .get();
+    let cache = ensure_host_hit_test_cache(ctx);
+    let mut cache = cache.borrow_mut();
+    let TrustJsGeomCache {
+        paint, hit_index, ..
+    } = &mut *cache;
+    let (Some(paint), Some(index)) = (paint.as_ref(), hit_index.as_mut()) else {
+        return Ok(Value::Null);
+    };
+    if let Some(frame) = dom.borrow().frame_owner(id)
+        && let Some(c) = paint.scroll_containers.iter().find(|c| c.node == frame)
+    {
+        point.x += c.viewport.x - scroll.x;
+        point.y += c.viewport.y - scroll.y;
+    }
+    let Some(offset) = index.image_offset(
+        paint,
+        crate::core::CssSize::new(viewport.width, viewport.height),
+        scroll,
+        id,
+        point,
+    ) else {
+        return Ok(Value::Null);
+    };
+    drop(cache);
+    Ok(ctx.make_array(vec![
+        Value::Num(offset.x as f64),
+        Value::Num(offset.y as f64),
+    ]))
 }
 
 /// CSSOM View §5 `elementsFromPoint()`: return paint-ordered arena node ids.
@@ -60183,6 +60265,63 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "slottedEventResult"),
             "true|true|true|span|span|span,slot,button,#fragment,x-open,body,html,#document,window|true|true|span,slot,button,#fragment,x-closed-slot,body,html,#document,window|span,x-closed-slot,body,html,#document,window|true"
+        );
+    }
+
+    #[test]
+    fn image_map_server_activation_uses_trusted_local_content_coordinates() {
+        let mut engine = platform_engine();
+        eval(&mut engine, r##"
+            const html = document.createElement("html");
+            document.appendChild(html);
+            html.innerHTML = '<body style="margin:0"><a href="/route?q=1"><img src="map.png" ismap width=100 height=40 style="display:block;padding:5px;border:2px solid;transform-origin:0 0;transform:scale(2)"></a></body>';
+            const image = document.querySelector("img"), link = image.parentNode;
+            const activate = (x,y) => {
+                if (x !== undefined) {
+                    __trust.pointerButton(image.__id,true,x,y,x,y,0,0);
+                    __trust.pointerButton(image.__id,false,x,y,x,y,0,0);
+                }
+                __trust.click(image.__id);
+                return __trust.followAnchorDefault(image.__id);
+            };
+            const result = [activate(54,34), activate(2,2), activate(), link.href];
+            image.isMap = false;
+            result.push(activate(54,34));
+            globalThis.imageMapResult = result.join("|");
+        "##, "HTML server image map").unwrap();
+        assert_eq!(
+            string_value(&mut engine, "imageMapResult"),
+            "https://example.com/route?q=1?20,10|https://example.com/route?q=1?0,0|https://example.com/route?q=1?0,0|https://example.com/route?q=1|https://example.com/route?q=1"
+        );
+    }
+
+    #[test]
+    fn image_map_live_targets_follow_visibility_mutations_and_focus() {
+        let mut engine = platform_engine();
+        eval(&mut engine, r##"
+            const html = document.createElement("html");
+            document.appendChild(html);
+            html.innerHTML = '<body style="margin:0"><img id=i src="map.png" usemap="#M" width=100 height=60 style="display:block"><map name=M><area id=d shape="circle" coords="20,20,10"><area id=a shape=default href="/link"></map></body>';
+            const area = document.getElementById("a"), dead = document.getElementById("d");
+            const hit = () => document.elementFromPoint(20,20).id;
+            const sequence = [hit()];
+            dead.coords = "5,5,1";
+            sequence.push(hit());
+            area.focus();
+            sequence.push(document.activeElement === area,area.getClientRects().length);
+            area.parentNode.name = "m";
+            sequence.push(hit());
+            area.blur(); area.focus();
+            sequence.push(document.activeElement === area);
+            document.getElementById("i").useMap = "#m";
+            sequence.push(hit());
+            area.remove();
+            sequence.push(hit());
+            globalThis.imageMapResult = sequence.join("|");
+        "##, "HTML live map").unwrap();
+        assert_eq!(
+            string_value(&mut engine, "imageMapResult"),
+            "d|a|true|0|i|false|a|i"
         );
     }
 

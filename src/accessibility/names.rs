@@ -103,6 +103,17 @@ impl<'a> Names<'a> {
         )
     }
 
+    pub(super) fn aria_excluded(&self, node: NodeId) -> bool {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            if super::aria_bool(self.dom, id, "aria-hidden") == Some(true) {
+                return true;
+            }
+            current = self.dom.parent_flat(id);
+        }
+        false
+    }
+
     fn hidden_reference(&self, node: NodeId) -> bool {
         let dom = self.dom;
         if dom.is_inert(node) || dom.visibility_hidden(node) || dom.inside_hidden_contents(node) {

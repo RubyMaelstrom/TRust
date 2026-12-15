@@ -344,27 +344,13 @@ impl PageHitIndex {
         }
     }
 
-    pub(crate) fn query(
+    fn sample_spaces(
         &mut self,
         page: &PagePaint,
         viewport: CssSize,
         scroll: CssPoint,
-        point: CssPoint,
         elapsed_seconds: f32,
-    ) -> Vec<PageHit> {
-        if !CssRect::new(0., 0., viewport.width, viewport.height).contains(point) {
-            return Vec::new();
-        }
-        self.serial = self.serial.wrapping_add(1);
-        if self.serial == 0 {
-            self.clip_marks.fill((0, false));
-            self.serial = 1;
-        }
-        self.candidates.clear();
-        #[cfg(test)]
-        {
-            self.visited_entries = 0;
-        }
+    ) {
         for (id, space) in self.spaces.iter().enumerate() {
             let parent_sticky = self.sticky_movements[space.parent.dynamic];
             self.sticky_movements[id] = parent_sticky;
@@ -425,6 +411,58 @@ impl PageHitIndex {
                 .then(space.parent.local)
                 .then(Affine2d::translate(offset.x, offset.y));
         }
+    }
+
+    /// HTML #the-a-element (server-side image maps). A replaced content
+    /// hit is later in paint order than its outer CSS border box. Measure
+    /// from that content origin after inverting the same sampled transforms
+    /// as the original hit test. Pointer capture can move beyond the box.
+    pub(crate) fn image_offset(
+        &mut self,
+        page: &PagePaint,
+        viewport: CssSize,
+        scroll: CssPoint,
+        image: usize,
+        point: CssPoint,
+    ) -> Option<CssPoint> {
+        self.sample_spaces(page, viewport, scroll, 0.);
+        let entry = self
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.region.node == image)?;
+        let local = self.world[entry.space.dynamic]
+            .then(entry.space.local)
+            .inverse()?
+            .map_point(point);
+        Some(CssPoint::new(
+            (local.x - entry.region.rect.x).max(0.).floor(),
+            (local.y - entry.region.rect.y).max(0.).floor(),
+        ))
+    }
+
+    pub(crate) fn query(
+        &mut self,
+        page: &PagePaint,
+        viewport: CssSize,
+        scroll: CssPoint,
+        point: CssPoint,
+        elapsed_seconds: f32,
+    ) -> Vec<PageHit> {
+        if !CssRect::new(0., 0., viewport.width, viewport.height).contains(point) {
+            return Vec::new();
+        }
+        self.serial = self.serial.wrapping_add(1);
+        if self.serial == 0 {
+            self.clip_marks.fill((0, false));
+            self.serial = 1;
+        }
+        self.candidates.clear();
+        #[cfg(test)]
+        {
+            self.visited_entries = 0;
+        }
+        self.sample_spaces(page, viewport, scroll, elapsed_seconds);
         for (space, group) in self.groups.iter().enumerate() {
             if group.branches.is_empty() {
                 continue;
@@ -611,6 +649,84 @@ mod tests {
                 assert!((a - b).abs() < 0.001, "{actual:?} != {expected:?}");
             }
         }
+    }
+
+    #[test]
+    fn image_map_transforms_clip_scroll_priority_and_repeated_shapes() {
+        let dom = crate::dom::Dom::parse_document(
+            r##"<!doctype html>
+          <style>body{margin:0}div{width:120px;height:100px;overflow:hidden}
+          img {display:block;width:100px;height:80px}
+          div img {transform:scale(2); transform-origin:0 0}</style>
+          <div><img src="one.png" usemap="#maps"></div>
+          <img src="two.png" usemap="#maps" alt="">
+          <map name=maps>
+            <area id=dead shape=circ coords="15 15 10">
+            <area id=poly shape=poly coords="0,0 60,0 0,60" alt=Triangle href=/poly>
+            <area id=base shape=default alt=Rest href=/base>
+          </map>"##,
+        );
+        let base = url::Url::parse("https://example.org/").unwrap();
+        let viewport = CssSize::new(320., 240.);
+        let (forms, controls) = crate::http::extract_forms_arena(&dom, &base, None);
+        let layout = crate::layout2::lay_out_graphical(
+            &dom,
+            &base,
+            crate::layout2::Viewport::new(320., 240.),
+            &forms,
+            &controls,
+            &Default::default(),
+        );
+        let [dead, poly, rest] = ["dead", "poly", "base"].map(|name| dom.get_by_id(name).unwrap());
+        let page = &layout.paint;
+        let mut index = PageHitIndex::new(page);
+        let scroll = CssPoint::new(0., 20.);
+        let scene = chromeless_scene(page, viewport, scroll);
+        for (x, y, expected) in [
+            (30., 10., dead), // the hole covers both links
+            (12., 0., poly),  // inside the bounding square, outside the circle
+            (76., 6., poly),
+            (95., 44., rest), // inside the triangular bounds, outside its polygon
+            (15., 95., dead),
+            (45., 90., poly),
+            (80., 100., rest),
+        ] {
+            let point = CssPoint::new(x, y);
+            compare(&mut index, page, scroll, point);
+            let hit = scene.page_hit_at(point).expect("interactive area");
+            assert_eq!(hit.node, expected, "at {point:?}");
+            assert_eq!(hit.link.is_some(), expected != dead);
+        }
+        let outside = CssPoint::new(125., 15.);
+        compare(&mut index, page, scroll, outside);
+        assert!(
+            !index
+                .query(page, viewport, scroll, outside, 0.)
+                .iter()
+                .any(|h| [dead, poly, rest].contains(&h.node))
+        );
+        let order = dom.sequential_focus_order(&layout.boxes);
+        assert_eq!(order, [poly, rest, poly, rest]);
+        let hits = scene.ordered_focus_hits(&order);
+        assert_eq!(hits.len(), 4);
+        assert_ne!(hits[0].rect, hits[2].rect);
+        let tree = crate::accessibility::SemanticTree::for_document(
+            &dom,
+            &layout.boxes,
+            &forms,
+            &controls,
+            Some(poly),
+        );
+        let links: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|n| n.role == crate::accessibility::Role::Link)
+            .collect();
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].name, "Triangle");
+        assert_ne!(links[0].id, links[2].id);
+        assert_eq!(links[0].id, tree.focus);
+        assert!(links[0].focused && !links[2].focused);
     }
 
     #[test]

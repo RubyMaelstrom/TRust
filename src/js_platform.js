@@ -2404,6 +2404,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             || tag === "button" || tag === "select" || tag === "textarea"
             || tag === "iframe" || tag === "summary" || ceHost(el);
         if (!candidate) return false;
+        if (tag === "area") return __dom_image_map(nodeIds.get(el)) !== null;
         // HTML #table-fa and CSS Display #invisible: focus needs rendered
         // content, not merely a connected node with a tabindex. Checking the
         // current fragments also observes synchronous style/container changes.
@@ -5171,7 +5172,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (eventSlots.eventCanceled) cancelInputActivation(inputActivation);
             else {
                 const handled = finishInputActivation(inputActivation)
-                    ? false : runClickActivation(activationTarget, clickContext, target, ev.isTrusted);
+                    ? false : runClickActivation(activationTarget, clickContext, target, ev.isTrusted, ev);
                 if (clickContext) clickContext.handled = handled;
             }
         }
@@ -6401,7 +6402,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return tag === "button" || tag === "details" || tag === "embed"
             || tag === "iframe" || tag === "label" || tag === "select" || tag === "textarea";
     }
-    function runClickActivation(t, context, originalTarget, trusted) {
+    // HTML #the-a-element. Only trusted pointing input has a location.
+    // This suffix is appended to the serialized URL, including any query
+    // or fragment, and does not change the anchor's href.
+    function imageMapSuffix(anchor, target, event) {
+        if (anchor.localName !== "a" || htmlElementName(target) !== "img" || !target.hasAttribute("ismap")) return "";
+        if (!event || !event.isTrusted || !event.detail) return "?0,0";
+        const point = __dom_image_map(nodeIds.get(target), event.clientX, event.clientY,
+            +windowAttributes.scrollX, +windowAttributes.scrollY);
+        return point ? "?" + point[0] + "," + point[1] : "?0,0";
+    }
+    function runClickActivation(t, context, originalTarget, trusted, event) {
         if (isActuallyDisabled(t)) return false;
         if (t.localName === "label") {
             // HTML §4.10.4: interactive descendants keep their own activation;
@@ -6421,9 +6432,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return true;
         }
         if (t.localName === "a" || t.localName === "area") {
-            if (context && context.record) pendingClickHyperlink = t;
+            const suffix = imageMapSuffix(t, originalTarget, event);
+            if (context && context.record) pendingClickHyperlink = { anchor: t, suffix };
             else {
-                const url = followHyperlink(t);
+                const url = followHyperlink(t, null, suffix);
                 const followed = trust.hyperlinkNavigation;
                 trust.hyperlinkNavigation = null;
                 if (url) navigateLoc(url, false, false, g, g, followed ? followed[0] : "");
@@ -7236,7 +7248,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // #following-hyperlinks-2), in front with Shift.
                 if (button === 1 && !aux.defaultPrevented) {
                     const anchor = hyperlinkActivationTarget(clickTarget);
-                    if (anchor) followHyperlink(anchor, { foreground: !!init.shiftKey });
+                    if (anchor) followHyperlink(anchor, { foreground: !!init.shiftKey }, imageMapSuffix(anchor, clickTarget, aux));
                 }
             }
         }
@@ -21524,13 +21536,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             pointerInput.clickDefault = null;
             nodeId = nodeIds.get(clicked.target);
         }
-        let anchor = pendingClickHyperlink;
+        const activation = pendingClickHyperlink;
+        let anchor = activation && activation.anchor;
         pendingClickHyperlink = null;
         const newTab = pendingClickNewTab;
         pendingClickNewTab = null;
         if (!anchor) anchor = hyperlinkActivationTarget(wrap(nodeId));
         if (!anchor) return null;
-        return followHyperlink(anchor, newTab);
+        return followHyperlink(anchor, newTab, activation ? activation.suffix : imageMapSuffix(anchor, wrap(nodeId), null));
     };
     // HTML #hyperlink-referrer-policy: "no-referrer" for a noreferrer link,
     // else the state of its referrerpolicy attribute (#referrer-policy-attributes).
@@ -21625,7 +21638,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const control = child && trustOf(child);
         return !!(control && control !== trust && control.unloading());
     }
-    function followHyperlink(anchor, newTab = null) {
+    function followHyperlink(anchor, newTab = null, suffix = "") {
         const raw = anchor.getAttribute("href");
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
         // resolves to the document's current base URL.
@@ -21635,8 +21648,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // subject's node document.
         const parsed = encodingParseForNode(String(raw), anchor);
         if (!parsed) return null;
-        const url = String(parsed[0] || "");
-        if (!url || /^javascript:/i.test(url)) return null;
+        if (!parsed[0]) return null;
+        const url = String(parsed[0]) + suffix;
+        if (/^javascript:/i.test(url)) return null;
 
         const rawTarget = elementTarget(anchor);
         const keyword = rawTarget.toLowerCase();

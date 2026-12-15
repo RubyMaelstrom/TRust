@@ -138,6 +138,7 @@ pub(super) enum Taint {
     TextClip = 1 << 6,
     Pinned = 1 << 7,
     Unbalanced = 1 << 8,
+    ImageMap = 1 << 9,
 }
 
 /// A table lookup a chunk made while it was built. Reuse re-evaluates each

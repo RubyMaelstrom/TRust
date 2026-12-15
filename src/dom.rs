@@ -45,6 +45,7 @@ mod gc;
 mod generated;
 mod html_hints;
 pub(crate) mod html_parser;
+mod image_map;
 mod input;
 mod invalidation;
 pub(crate) mod media;
@@ -123,6 +124,7 @@ pub(crate) struct FragmentOptions {
 struct DocumentOrders {
     flat: Option<(u64, std::sync::Arc<[NodeId]>)>,
     composed: Option<(u64, std::sync::Arc<[NodeId]>)>,
+    image_maps: Option<(u64, Box<image_map::Maps>)>,
 }
 
 impl DocumentOrders {
@@ -145,7 +147,10 @@ impl DocumentOrders {
             .into_iter()
             .flatten()
             .map(|(_, order)| order.len() * std::mem::size_of::<NodeId>())
-            .sum()
+            .sum::<usize>()
+            + self.image_maps.as_ref().map_or(0, |(_, maps)| {
+                size_of_val(maps.as_ref()) + maps.retained_bytes()
+            })
     }
 }
 
@@ -20970,7 +20975,7 @@ fn ua_display(tag: &str) -> &'static str {
         // user agents without embed support; TRust gives every embed a box).
         "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "noscript"
         | "template" | "source" | "track" | "datalist" | "noframes" | "noembed" | "param"
-        | "basefont" => "none",
+        | "basefont" | "area" => "none",
         // HTML Rendering #frames-and-framesets: a frameset's cols/rows grid
         // (see `html_presentational_hints`); its frames fill their cells.
         "frameset" => "grid",

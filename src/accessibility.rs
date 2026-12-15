@@ -162,6 +162,9 @@ pub struct SemanticTree {
 impl SemanticTree {
     pub const ROOT: u64 = 1;
     pub const DOM_BASE: u64 = 1_000;
+    /// A second shape of the same area needs its own platform identity.
+    /// Its backing DOM node is still the area (HTML #table-fa).
+    pub const EXTRA_AREA_BASE: u64 = 1 << 62;
 
     /// Compare actor-derived semantic content while excluding focus bookkeeping.
     /// Native frontends own their current focus target and apply it when they
@@ -229,6 +232,7 @@ impl SemanticTree {
         let mut todo = Vec::new();
         let mut boxless = Vec::new();
         let mut have_headers = false;
+        let mut exposed_areas = std::collections::HashSet::new();
         let root = Context::default();
         push_children(dom, dom.document(), root, &mut todo);
         while let Some((id, parent)) = todo.pop() {
@@ -269,7 +273,12 @@ impl SemanticTree {
                 }
                 continue;
             };
-            if dom.is_hidden(id) || dom.inside_hidden_contents(id) {
+            // An area is projected once per associated image below.
+            // Its position under map is not another operable link.
+            if (tag == "area" && dom.is_html_element(id))
+                || dom.is_hidden(id)
+                || dom.inside_hidden_contents(id)
+            {
                 continue;
             }
             let hidden = parent.aria_hidden || aria_bool(dom, id, "aria-hidden") == Some(true);
@@ -301,7 +310,19 @@ impl SemanticTree {
             if tag == "table" && dom.is_html_element(id) {
                 tables.add(dom, id, &names);
             }
-            let native = Role::native(dom, id, field, tables.role(id), parent.section, parent.main);
+            let mapped =
+                if tag == "img" && dom.attr(id, "usemap").is_some() && !dom.hides_contents(id) {
+                    dom.image_map_areas(id)
+                } else {
+                    None
+                };
+            let native = if mapped.as_ref().is_some_and(|areas| !areas.is_empty()) {
+                // AccessKit has no ImageMap role. A named group retains the
+                // links even on platforms that make images into leaves.
+                Role::Group
+            } else {
+                Role::native(dom, id, field, tables.role(id), parent.section, parent.main)
+            };
             let explicit = explicit_role(dom, id);
             let actually_disabled =
                 field.is_some_and(|f| f.disabled) || dom.actually_disabled(id, tag);
@@ -443,7 +464,50 @@ impl SemanticTree {
                 && (role != Role::Generic
                     || parent.text
                     || !nodes[parent.index].role.from_content());
+            let image = node.bounds;
             nodes.push(node);
+            if let Some(areas) = mapped {
+                for area in areas.iter() {
+                    let target = area.node;
+                    if dom.attr(target, "href").is_none()
+                        || dom.is_inert(target)
+                        || dom.visibility_hidden(target)
+                        || names.aria_excluded(target)
+                    {
+                        continue;
+                    }
+                    let Some(bounds) = area.bounds(image) else {
+                        continue;
+                    };
+                    let first = exposed_areas.insert(target);
+                    let is_focused = first && focused == Some(target);
+                    let (mut name, description) = names.alternatives(target, Role::Link);
+                    if name.is_empty() {
+                        name = names::flat(dom.attr(target, "href").unwrap_or_default());
+                    }
+                    let mut link = SemanticNode {
+                        id: if first {
+                            Self::id(target)
+                        } else {
+                            Self::EXTRA_AREA_BASE + nodes.len() as u64
+                        },
+                        role: Role::Link,
+                        dom_node: Some(target),
+                        name,
+                        bounds,
+                        description,
+                        focused: is_focused,
+                        disabled: aria_bool(dom, target, "aria-disabled").unwrap_or(next.disabled),
+                        ..Default::default()
+                    };
+                    link.control(dom, target, None, true);
+                    if is_focused {
+                        focus = link.id;
+                    }
+                    nodes[next.index].children.push(link.id);
+                    nodes.push(link);
+                }
+            }
             push_children(dom, id, next, &mut todo);
         }
         if !boxless.is_empty() || have_headers {

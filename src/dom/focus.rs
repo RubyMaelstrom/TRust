@@ -339,8 +339,41 @@ impl Dom {
             if index.is_some_and(|index| index < 0) {
                 continue;
             }
+            // HTML #table-fa. Each rendered use contributes its own
+            // shapes at the img's position in the focus scope. An area
+            // never needs a CSS box or a second stop at the map itself.
+            if tag == "area" {
+                continue;
+            }
+            if tag == "img"
+                && self.attr(node, "usemap").is_some()
+                && let Some(rect) = boxes.get(&node)
+                && !(blocked && self.is_inert(node))
+                && !self.visibility_hidden(node)
+                && !self.hides_contents(node)
+                && let Some(areas) = self.image_map_areas(node)
+            {
+                let image =
+                    crate::render::CssRect::new(0., 0., rect.width as f32, rect.height as f32);
+                for area in areas.iter() {
+                    let tab = self.attr(area.node, "tabindex").and_then(tabindex);
+                    if tab.is_some_and(|n| n < 0)
+                        || (tab.is_none() && self.attr(area.node, "href").is_none())
+                        || self.is_inert(area.node)
+                        || self.visibility_hidden(area.node)
+                        || area.bounds(image).is_none()
+                    {
+                        continue;
+                    }
+                    scopes.entry(owner).or_default().push((
+                        area.node,
+                        tab.or(index).unwrap_or(0),
+                        true,
+                    ));
+                }
+            }
             let default = match tag {
-                "a" | "area" => self.attr(node, "href").is_some(),
+                "a" => self.attr(node, "href").is_some(),
                 "button" | "select" | "textarea" | "iframe" | "frame" | "object" => true,
                 "input" => !self
                     .attr(node, "type")

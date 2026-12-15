@@ -2063,6 +2063,9 @@ fn clickable_set_in(
         .filter(|&node| match dom.tag_name(node) {
             None => false,
             Some("button") => true,
+            // HTML #the-a-element: keep the original image click target and
+            // derive ismap coordinates only for an uncancelled activation.
+            Some("img") if dom.attr(node, "ismap").is_some() => true,
             Some("summary") if dom.is_details_summary(node) => true,
             Some(_) => {
                 dom.attr(node, "onclick").is_some() || dom.attr(node, "role") == Some("button")
@@ -2074,7 +2077,8 @@ fn clickable_set_in(
     let anchors: Vec<usize> = walk
         .iter()
         .filter(|&&(node, listening)| {
-            dom.tag_name(node) == Some("a") && (listening || hyperlink_chooses_referrer(dom, node))
+            matches!(dom.tag_name(node), Some("a" | "area"))
+                && (listening || hyperlink_chooses_referrer(dom, node))
         })
         .map(|&(node, _)| node)
         .collect();

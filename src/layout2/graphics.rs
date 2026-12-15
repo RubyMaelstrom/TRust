@@ -511,6 +511,61 @@ impl<'a> Builder<'a> {
         }
     }
 
+    // HTML #image-map-processing-model. Areas have no CSS boxes of
+    // their own. Put their hit regions in the image's transform and clip
+    // stacks in reverse tree order. The earliest matching one wins even
+    // when it is a dead area. The image still owns the scroll target.
+    fn image_map(&mut self, image: NodeId, content: CssRect, clip: Option<PaintShape>) {
+        // Resolution depends on the map's subtree, potentially far away
+        // from this fragment. A newly inserted map can also start matching.
+        paint_cache::taint(paint_cache::Taint::ImageMap);
+        let Some(areas) = self.dom.image_map_areas(image) else {
+            return;
+        };
+        let scroll_target = self.hit_scroll_target(image);
+        let scope = self.marquee_scope(image, true);
+        if let Some(scope) = scope.clone() {
+            self.push_marquee_scope(scope);
+        }
+        let clipped = clip.is_some();
+        if let Some(clip) = clip {
+            self.commands.push(DisplayCommand::PushClip(clip));
+        }
+        for area in areas.iter().rev() {
+            let Some(rect) = area.bounds(content) else {
+                continue;
+            };
+            let node = area.node;
+            if !self.dom.point_hit_testable(node) {
+                continue;
+            }
+            let clip = area.clip(content);
+            let shaped = clip.is_some();
+            if let Some(shape) = clip {
+                self.commands.push(DisplayCommand::PushClip(shape));
+            }
+            self.commands.push(DisplayCommand::HitRegion(HitRegion {
+                rect,
+                node,
+                scroll_target,
+                actor: interaction_actor(self.dom, node),
+                link: self.dom.image_map_link(node, self.base),
+                cursor: cursor_value(self.dom, node)
+                    .or_else(|| cursor_value(self.dom, image))
+                    .or_else(|| Some("auto".to_owned())),
+            }));
+            if shaped {
+                self.commands.push(DisplayCommand::PopClip);
+            }
+        }
+        if clipped {
+            self.commands.push(DisplayCommand::PopClip);
+        }
+        if scope.is_some() {
+            self.pop_marquee_scope();
+        }
+    }
+
     fn marquee_scope(&self, node: NodeId, include_node: bool) -> Option<MarqueeScope> {
         // Most pages have no marquee: skip the flat-tree ancestor walk.
         if self.marquee_scopes.is_empty() {
@@ -3139,11 +3194,18 @@ fn paint_fragment_in_scope(
                             node,
                             link: piece.item.link.clone(),
                         },
-                        content_clip,
+                        content_clip.clone(),
                     );
                 }
                 // Hit testing follows the element's box, not the object.
-                let rect = if piece.item.crop { content } else { rect };
+                let server_map = node != NO_NODE
+                    && builder.dom.tag_name(node) == Some("img")
+                    && builder.dom.attr(node, "ismap").is_some();
+                let rect = if piece.item.crop || server_map {
+                    content
+                } else {
+                    rect
+                };
                 if style_node == NO_NODE || builder.dom.point_hit_testable(style_node) {
                     builder.note_media_hit(node);
                     builder.push_marquee_content(
@@ -3157,6 +3219,13 @@ fn paint_fragment_in_scope(
                             cursor: cursor_value(builder.dom, style_node),
                         }),
                     );
+                    if !skips_contents
+                        && node != NO_NODE
+                        && builder.dom.tag_name(node) == Some("img")
+                        && builder.dom.attr(node, "usemap").is_some()
+                    {
+                        builder.image_map(node, content, content_clip);
+                    }
                 }
             }
             if writing_transform.is_some() {

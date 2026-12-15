@@ -60,6 +60,10 @@ pub(crate) struct TerminalPaintModel {
     has_editing_hosts: bool,
     page_media: Option<TerminalPageMedia>,
     media_fallbacks: HashMap<NodeId, url::Url>,
+    /// HTML #image-map-processing-model, text alternatives grouped by image.
+    /// The group heading carries the image's alt text. Links retain their
+    /// actual targets even for an area with no usable geometric shape.
+    image_map_text: Vec<(NodeId, String, Option<Link>)>,
     /// Canonical layout measured text in the terminal's cell font
     /// (`crate::text::cells`): every line already fits its box in cells, so
     /// the adapter quantizes positions instead of adapting proportional runs.
@@ -145,6 +149,7 @@ impl TerminalPaintModel {
         needed: Option<&std::collections::HashSet<NodeId>>,
     ) -> Self {
         let mut links = HashMap::new();
+        let mut image_map_text = Vec::new();
         let mut inert = std::collections::HashSet::new();
         let mut skip_contents = std::collections::HashSet::new();
         let mut skipped_descendants = std::collections::HashSet::new();
@@ -177,6 +182,38 @@ impl TerminalPaintModel {
             }
             if dom.in_top_layer(node) && terminal_backdrop_covers(dom, node) {
                 backdrop_covers.insert(node);
+            }
+            if tag.as_deref() == Some("img")
+                && dom.attr(node, "usemap").is_some()
+                && !dom.is_inert(node)
+                && !dom.visibility_hidden(node)
+                && !skip_contents.contains(&node)
+            {
+                let mut heading = true;
+                for area in dom.image_map_links(node) {
+                    if dom.is_inert(area) {
+                        continue;
+                    }
+                    let Some(link) = dom.image_map_link(area, base) else {
+                        continue;
+                    };
+                    let label = |id, fallback: &str| {
+                        let text = ["alt", "aria-label", "title", "href"]
+                            .into_iter()
+                            .filter_map(|key| dom.attr(id, key))
+                            .find(|text| !text.trim().is_empty())
+                            .unwrap_or(fallback);
+                        crate::dom::display_text(text)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    if heading {
+                        image_map_text.push((node, label(node, "Image map"), None));
+                        heading = false;
+                    }
+                    image_map_text.push((area, label(area, "Link"), Some(link)));
+                }
             }
             if point_hit {
                 if dom.is_contenteditable_host(node)
@@ -351,6 +388,7 @@ impl TerminalPaintModel {
             links,
             page_media: None,
             media_fallbacks: dom.retained_media_controls(),
+            image_map_text,
             cell_text: crate::text::cell_metrics().is_some(),
             focus_only,
             inert,
@@ -436,6 +474,55 @@ impl TerminalPaintModel {
                 .map(|(width, height)| (source, width, height))
         });
         self.page_media = Some((Link::Media(target), poster));
+    }
+
+    /// Group map destinations with the associated image label at the end
+    /// of the page. Appending keeps anchors, scroll regions and incremental
+    /// row ranges stable. Split long labels once, on grapheme boundaries.
+    pub(crate) fn append_image_maps(&self, cols: usize, rows: &mut Vec<Row>) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let cols = cols.clamp(1, usize::from(u16::MAX));
+        for (node, label, link) in &self.image_map_text {
+            let emit = |text: &str, width: usize, rows: &mut Vec<Row>| {
+                if text.is_empty() {
+                    return;
+                }
+                rows.push(Row {
+                    items: vec![Item {
+                        col: 0,
+                        width: width.clamp(1, cols) as u16,
+                        height: 1,
+                        text: text.to_owned(),
+                        kind: if link.is_some() {
+                            ItemKind::Link
+                        } else {
+                            ItemKind::Text
+                        },
+                        image: None,
+                        emph: Emphasis::default(),
+                        node: *node,
+                        link: link.clone(),
+                        crop: false,
+                        pixelated: false,
+                        invisible: false,
+                        terminal_band: None,
+                        image_clip: None,
+                    }],
+                    hits: Vec::new(),
+                });
+            };
+            let (mut start, mut width) = (0, 0);
+            for (index, grapheme) in label.grapheme_indices(true) {
+                let advance = display_width(grapheme);
+                if width + advance > cols && width != 0 {
+                    emit(&label[start..index], width, rows);
+                    start = index;
+                    width = 0;
+                }
+                width += advance;
+            }
+            emit(&label[start..], width, rows);
+        }
     }
 
     pub(crate) fn page_media(&self) -> Option<&TerminalPageMedia> {

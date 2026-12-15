@@ -7428,9 +7428,19 @@ impl DesktopWindow {
             .keyboard_target
             .as_ref()
             .and_then(|current| {
+                // One area may have several shapes on different images.
+                // Prefer the current occurrence before falling back to the
+                // DOM identity after a layout change.
                 controls
                     .iter()
-                    .position(|candidate| same_page_target(candidate, current))
+                    .position(|candidate| {
+                        candidate.rect == current.rect && same_page_target(candidate, current)
+                    })
+                    .or_else(|| {
+                        controls
+                            .iter()
+                            .position(|candidate| same_page_target(candidate, current))
+                    })
             })
             .or_else(|| {
                 let FocusTarget::Form { form, field } = self.tab.focus else {
@@ -10065,7 +10075,30 @@ impl DesktopWindow {
                 _ => {}
             },
             AccessNodeId(id) if id >= PAGE_ACCESS_BASE + SemanticTree::DOM_BASE => {
-                let node = (id - PAGE_ACCESS_BASE - SemanticTree::DOM_BASE) as usize;
+                let semantic = id - PAGE_ACCESS_BASE;
+                let (node, occurrence) = if semantic >= SemanticTree::EXTRA_AREA_BASE {
+                    let Some(page) = &self.tab.page_layout else {
+                        return;
+                    };
+                    let nodes = &page.document.semantics.nodes;
+                    let index = (semantic - SemanticTree::EXTRA_AREA_BASE) as usize;
+                    let Some(node) = nodes
+                        .get(index)
+                        .filter(|n| n.id == semantic)
+                        .and_then(|n| n.dom_node)
+                    else {
+                        return;
+                    };
+                    (
+                        node,
+                        nodes[..index]
+                            .iter()
+                            .filter(|n| n.dom_node == Some(node))
+                            .count(),
+                    )
+                } else {
+                    ((semantic - SemanticTree::DOM_BASE) as usize, 0)
+                };
                 let control = self
                     .tab
                     .page_layout
@@ -10100,7 +10133,8 @@ impl DesktopWindow {
                         scene
                             .interactive_hits()
                             .into_iter()
-                            .find(|target| target.node == node)
+                            .filter(|target| target.node == node)
+                            .nth(occurrence)
                     });
                     if let Some(target) = target {
                         if request.action == AccessAction::Click {
@@ -10970,7 +11004,6 @@ fn build_accessibility_update(frame: AccessibilityFrame<'_>, initial: bool) -> T
         FocusTarget::Page if has_terminal_input => ACCESS_TERMINAL_INPUT,
         FocusTarget::Page if has_terminal => ACCESS_TERMINAL,
         FocusTarget::Page => keyboard_node
-            .filter(|node| page.is_some_and(|page| page.layout.boxes.contains_key(node)))
             .map(|node| AccessNodeId(PAGE_ACCESS_BASE + SemanticTree::DOM_BASE + node as u64))
             .unwrap_or(ACCESS_ROOT),
     };
