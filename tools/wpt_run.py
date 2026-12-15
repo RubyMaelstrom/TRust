@@ -60,6 +60,9 @@ REPORT_JS = r"""// TRust WPT runner reporter (tools/wpt_run.py); replaces testha
 (function () {
   "use strict";
   var start = String(location.href);
+  // The test can change <base href> to another origin or to a URL that
+  // cannot serve reports. Keep the endpoint on the original harness origin.
+  var endpoint = String(location.origin) + "/__trust_wpt__/report.py";
   var XHR = self.XMLHttpRequest, proto = XHR && XHR.prototype;
   var open = proto && proto.open, send = proto && proto.send;
   var setHeader = proto && proto.setRequestHeader;
@@ -86,11 +89,11 @@ REPORT_JS = r"""// TRust WPT runner reporter (tools/wpt_run.py); replaces testha
     }
     try {
       var xhr = new XHR();
-      call.call(open, xhr, "POST", "/__trust_wpt__/report.py", true);
+      call.call(open, xhr, "POST", endpoint, true);
       call.call(setHeader, xhr, "Content-Type", "text/plain;charset=UTF-8");
       call.call(send, xhr, body);
     } catch (e) {
-      try { fetch("/__trust_wpt__/report.py", {method: "POST", body: body}); } catch (e2) {}
+      try { fetch(endpoint, {method: "POST", body: body}); } catch (e2) {}
     }
   });
   setup({output: false, explicit_timeout: false, timeout_multiplier: %(multiplier)s});
