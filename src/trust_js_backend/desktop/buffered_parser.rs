@@ -97,12 +97,35 @@ impl BufferedParser {
         } else {
             HtmlParser::new(dom)
         };
+        Self::with_tree(
+            tree,
+            arena,
+            document,
+            child.map(|(context, _)| context),
+            input,
+            script_created,
+            resident.then(RefCell::default),
+            source_abort,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_tree(
+        tree: HtmlParser,
+        arena: usize,
+        document: usize,
+        child_context: Option<u64>,
+        input: BufferQueue,
+        script_created: bool,
+        resident: Option<RefCell<HashMap<usize, TrustJsHostTask>>>,
+        source_abort: Option<tokio::task::AbortHandle>,
+    ) -> Self {
         Self {
             arena,
             tree,
             document,
-            child_context: child.map(|(context, _)| context),
-            child_load_delays: child.map(|_| Arc::new(AtomicUsize::new(0))),
+            child_context,
+            child_load_delays: child_context.map(|_| Arc::new(AtomicUsize::new(0))),
             dcl_fired: Cell::new(false),
             constructing: Cell::new(false),
             input,
@@ -114,7 +137,7 @@ impl BufferedParser {
             insertion_depth: Cell::new(0),
             waiting_for_script: Cell::new(false),
             script_created,
-            resident: resident.then(RefCell::default),
+            resident,
             close_requested: Cell::new(false),
             ended: Cell::new(false),
             source_abort,
@@ -135,6 +158,11 @@ impl BufferedParser {
         for &node in self.deferred.borrow().iter() {
             trace(node);
         }
+    }
+
+    pub(in crate::trust_js_backend) fn abort_stream(&self) {
+        self.tree.abort_fragment();
+        self.abort();
     }
 
     pub(in crate::trust_js_backend) fn abort(&self) {
@@ -435,6 +463,8 @@ impl BufferedParser {
                     | Effect::StyleClosed(node)
                     | Effect::MediaCreated(node)
                     | Effect::MediaClosed(node)
+                    | Effect::FragmentTemplate(node)
+                    | Effect::FragmentReaction(node, _)
                     | Effect::CustomInserted(node) => {
                         nodes.insert(*node);
                     }
@@ -474,13 +504,24 @@ impl BufferedParser {
             }
             match effect {
                 Effect::Mutation(mutation) => deliver_mutation(ctx, mutation),
+                Effect::FragmentTemplate(node) => {
+                    let _ =
+                        host_call_trust(ctx, "parserTemplateUpgrade", &[Value::Num(node as f64)]);
+                }
+                Effect::FragmentReaction(node, added) => {
+                    let _ = host_call_trust(
+                        ctx,
+                        "parserFragmentReaction",
+                        &[Value::Num(node as f64), Value::Bool(added)],
+                    );
+                }
                 Effect::CustomInserted(node) => {
                     let _ =
                         host_call_trust(ctx, "parserCustomInserted", &[Value::Num(node as f64)]);
                 }
 
                 Effect::Nonce(node) => {
-                    let _=host_call_trust(ctx,"hideConnectedNonce",&[Value::Num(node as f64)]);
+                    let _ = host_call_trust(ctx, "hideConnectedNonce", &[Value::Num(node as f64)]);
                 }
                 Effect::SelectInserted(node) => {
                     let _ = host_call_trust(ctx, "parserSelectStep", &[Value::Num(node as f64)]);
@@ -858,6 +899,171 @@ pub(in crate::trust_js_backend) fn start_child_load_delay(
         pending: pending.clone(),
         document,
     })
+}
+
+/// WHATWG HTML c4aab9ee #stream-html and #run-a-fragment-parser.
+/// A write appends input independently of stepping the tokenizer. This lets
+/// a blocked parser, or a reentrant write, queue more input without taking
+/// a second mutable borrow of the tree builder. Never run the document
+/// parser's readiness or stylesheet waits for a fragment.
+pub(in crate::trust_js_backend) fn host_stream_html<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let Some(token) = args.get(2) else {
+        return Ok(Value::Bool(false));
+    };
+    let Some(identity) = token.as_obj().map(|o| o.addr()) else {
+        return Ok(Value::Bool(false));
+    };
+    let op = args.get(3).and_then(Value::as_num_opt).unwrap_or(-1.) as i32;
+    let dom = host_dom(ctx);
+    if op == 0 {
+        let filter = host_parser_filter(ctx, args, 4)?;
+        let flags = args.get(5).and_then(Value::as_num_opt).unwrap_or(0.) as u8;
+        let (target, reference, document) = {
+            let dom = dom.borrow();
+            let Some(target) = host_arg_node(&dom, args, 0) else {
+                return Ok(Value::Bool(false));
+            };
+            (
+                target,
+                host_arg_node(&dom, args, 1),
+                dom.owner_document(target).unwrap_or(target),
+            )
+        };
+        let Some(tree) = HtmlParser::fragment(
+            dom.clone(),
+            target,
+            reference,
+            flags & 1 != 0,
+            flags & 2 != 0,
+            filter,
+        ) else {
+            return Ok(Value::Bool(false));
+        };
+        let owner = hold_weakly(ctx, token);
+        let child_context = parser_owner(ctx, Some(document as f64))
+            .and_then(|p| p.child())
+            .map(|(id, _)| id);
+        let parser = BufferedParser::with_tree(
+            tree,
+            Rc::as_ptr(&dom) as usize,
+            document,
+            child_context,
+            BufferQueue::default(),
+            true,
+            None,
+            None,
+        );
+        ctx.host_mut::<HostState>()
+            .expect("DOM host")
+            .parser
+            .fragments
+            .insert(identity, (owner, Rc::new(parser)));
+        return Ok(Value::Bool(true));
+    }
+    if matches!(op, 5..=7) {
+        let Some(node) = host_arg_node(&dom.borrow(), args, 4) else {
+            return Ok(Value::Bool(false));
+        };
+        if op == 5 {
+            let owner = hold_weakly(ctx, token);
+            let state = ctx.host_mut::<HostState>().expect("DOM host");
+            state
+                .parser
+                .fragment_deferred
+                .insert(node, DeferredFragmentScript { owner, task: None });
+        } else {
+            let state = ctx.host_mut::<HostState>().expect("DOM host");
+            if op == 7 {
+                state.parser.abandoned.insert(node);
+            }
+            if let Some(DeferredFragmentScript {
+                task: Some(task), ..
+            }) = state.parser.fragment_deferred.remove(&node)
+                && let Some(events) = &state.task_events
+            {
+                let _ = events.send(*task);
+            }
+        }
+        return Ok(Value::Undefined);
+    }
+    let Some(parser) = ctx
+        .host::<HostState>()
+        .and_then(|state| state.parser.fragments.get(&identity))
+        .map(|(_, p)| p.clone())
+    else {
+        return Ok(Value::Bool(false));
+    };
+    match op {
+        1 => {
+            let text = host_arg_string(ctx, args, 4);
+            if !text.is_empty() {
+                parser
+                    .input
+                    .push_back(StrTendril::from(dom_text_in(&text).as_ref()));
+            }
+            return Ok(Value::Undefined);
+        }
+        2 => parser.close_requested.set(true),
+        3 => {}
+        4 => {
+            parser.abort_stream();
+            ctx.host_mut::<HostState>()
+                .unwrap()
+                .parser
+                .fragments
+                .remove(&identity);
+            return Ok(Value::Undefined);
+        }
+        _ => return Ok(Value::Bool(false)),
+    }
+    loop {
+        if parser.aborted.get() || parser.tree.fragment_invalid() {
+            return Ok(Value::Bool(false));
+        }
+        let kinds = BufferedParser::observed_mutations(ctx);
+        parser.tree.set_observer_kinds(kinds);
+        let boundary = if kinds & PARSER_CUSTOM_ELEMENT != 0 {
+            parser
+                .tree
+                .step_with_element_creation(&parser.input, |step| {
+                    if matches!(step, ElementHookStep::AfterPlacement) {
+                        let _callback = parser.protect_callback();
+                        parser.apply_effects(ctx);
+                    }
+                    None
+                })
+        } else {
+            parser.tree.step(&parser.input)
+        };
+        parser.apply_effects(ctx);
+        if parser.aborted.get() || parser.tree.fragment_invalid() {
+            return Ok(Value::Bool(false));
+        }
+        match boundary {
+            Boundary::Effects => continue,
+            Boundary::Script(script) => return Ok(Value::Num(script as f64)),
+            Boundary::InputNeeded => {
+                if !parser.close_requested.get() {
+                    return Ok(Value::Null);
+                }
+                parser.tree.end();
+                parser.apply_effects(ctx);
+                if parser.tree.fragment_invalid() {
+                    return Ok(Value::Bool(false));
+                }
+                ctx.host_mut::<HostState>()
+                    .unwrap()
+                    .parser
+                    .fragments
+                    .remove(&identity);
+                return Ok(Value::Bool(true));
+            }
+        }
+    }
 }
 
 pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(

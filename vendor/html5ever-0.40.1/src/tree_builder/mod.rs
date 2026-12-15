@@ -104,6 +104,10 @@ pub struct TreeBuilderOpts {
     /// context document for scripts independently of noscript tokenization.
     pub fragment_run_scripts: bool,
 
+    /// A live sink can validate the adjusted insertion location before
+    /// removing the adoption agency's last node (HTML #adoption-agency-algorithm).
+    pub sink_reparents_on_insert: bool,
+
     /// Have the sink check the actual element's form attribute when
     /// associating it. Sanitization and custom element construction can
     /// change the attributes between tokenization and association.
@@ -127,6 +131,7 @@ impl Default for TreeBuilderOpts {
             exact_errors: false,
             scripting_enabled: true,
             fragment_run_scripts: false,
+            sink_reparents_on_insert: false,
             sink_checks_form_attribute: false,
             iframe_srcdoc: false,
             drop_doctype: false,
@@ -983,8 +988,11 @@ where
                 // 13.11.
             }
 
-            // 14.
-            self.sink.remove_from_parent(&last_node);
+            // 14. A live redirected reference can have been removed. If so,
+            // leave last_node where it is instead of detaching it eagerly.
+            if !self.opts.sink_reparents_on_insert {
+                self.sink.remove_from_parent(&last_node);
+            }
             self.insert_appropriately(AppendNode(last_node.clone()), Some(common_ancestor));
 
             // 15.
@@ -1570,7 +1578,9 @@ where
         // HTML #insert-an-element-at-the-adjusted-insertion-location invokes
         // reactions before #insert-a-foreign-element pushes the new element.
         // Reentrant document.write still sees the previous current node.
-        if run_insertion_reactions {
+        // A streaming fragment's custom elements are upgraded on
+        // insertion. This can abort even midway through reconstruction.
+        if run_insertion_reactions || (self.is_fragment() && self.element_creation_hook.get().is_some()) {
             let _ = self.run_element_hook(ElementHookStep::AfterPlacement);
         }
 

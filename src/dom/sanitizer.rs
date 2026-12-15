@@ -614,7 +614,7 @@ impl ParserFilter {
     // H 150617–150780. When reconstructing formatting elements, the sink
     // first sees an insertion into a detached element. If that element is
     // later replaced too, follow the pending redirect to its final location.
-    fn adjusted(
+    pub(super) fn adjusted(
         &self,
         parent: NodeId,
         reference: Option<NodeId>,
@@ -628,6 +628,22 @@ impl ParserFilter {
             location = *next;
         }
         None
+    }
+
+    pub(super) fn redirect(&self, node: NodeId, parent: NodeId, reference: Option<NodeId>) {
+        self.redirects
+            .borrow_mut()
+            .insert(node, (parent, reference));
+    }
+
+    pub(super) fn trace(&self, trace: &mut dyn FnMut(NodeId)) {
+        for (&node, &(parent, reference)) in self.redirects.borrow().iter() {
+            trace(node);
+            trace(parent);
+            if let Some(before) = reference {
+                trace(before);
+            }
+        }
     }
 
     pub(super) fn retarget(&self, element: NodeId, below: &[NodeId]) {
@@ -666,7 +682,7 @@ impl ParserFilter {
                     match self.action(dom, id) {
                         Action::Remove => return,
                         Action::Replace => {
-                            self.redirects.borrow_mut().insert(id, (parent, reference));
+                            self.redirect(id, parent, reference);
                             // Adoption agency reconstruction can populate a
                             // detached formatting element before placing it.
                             while let Some(c) = dom.nodes[id].first_child {

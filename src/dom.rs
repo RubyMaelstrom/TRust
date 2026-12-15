@@ -12751,6 +12751,9 @@ impl Dom {
     /// remains cached while inactive, allowing a later media/viewport change
     /// to activate it without another network request.
     fn style_sheet_applies(&self, id: NodeId) -> bool {
+        if self.stream_style_open(id) {
+            return false;
+        }
         let eligible = match self.tag_name(id) {
             Some("style") => self
                 .attr(id, "type")
@@ -28983,6 +28986,207 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             .map_or(dom.document(), |effects| effects.document)
     }
 
+    fn fragment(&self) -> Option<&html_parser::Fragment> {
+        self.live_effects.as_ref()?.fragment.as_ref()
+    }
+
+    fn queue_template_upgrade(&self, dom: &mut Dom, template: NodeId, parent: NodeId) {
+        if let Some(effects) = &self.live_effects
+            && effects.fragment.is_some()
+            && self.observing(html_parser::PARSER_CUSTOM_ELEMENT)
+            && dom.is_custom_element_candidate(template)
+        {
+            dom.set_element_registry(template, dom.lookup_registry(parent));
+            effects
+                .items
+                .borrow_mut()
+                .push(html_parser::Effect::FragmentTemplate(template));
+        }
+    }
+
+    fn fragment_reaction(&self, dom: &Dom, node: NodeId, added: bool) {
+        if let Some(effects) = &self.live_effects
+            && effects.fragment.is_some()
+            && self.observing(html_parser::PARSER_CUSTOM_ELEMENT)
+            && (dom.is_custom_element_candidate(node) || dom.nodes[node].first_child.is_some())
+        {
+            effects
+                .items
+                .borrow_mut()
+                .push(html_parser::Effect::FragmentReaction(node, added));
+        }
+    }
+
+    // The parser owns private, inert elements for removed subtrees.
+    // Replacement redirects are resolved at insertion, including when an
+    // earlier callback has moved the live target or its reference child.
+    fn insert_at(
+        &self,
+        dom: &mut Dom,
+        parent: NodeId,
+        reference: Option<NodeId>,
+        child: NodeOrText<NodeId>,
+    ) {
+        let Some(fragment) = self.fragment() else {
+            if let Some(filter) = &self.filter {
+                return filter.insert(dom, parent, reference, child);
+            }
+            return self.insert_unfiltered(dom, parent, reference, child);
+        };
+        if fragment.invalid.get() {
+            return;
+        }
+        if parent == fragment.temp {
+            if let NodeOrText::AppendNode(root) = child {
+                fragment.root.set(Some(root));
+                dom.nodes[root].owner_document = fragment.temp;
+                dom.set_element_registry(root, dom.lookup_registry(fragment.target));
+                dom.parser_append(parent, root);
+            }
+            return;
+        }
+        let (mut parent, mut reference) = (parent, reference);
+        if let Some(filter) = &self.filter {
+            let Some(adjusted) = filter.adjusted(parent, reference) else {
+                return;
+            };
+            (parent, reference) = adjusted;
+        }
+        if fragment.root.get() == Some(parent) {
+            (parent, reference) = (fragment.target, fragment.reference);
+        }
+        if let Some(before) = reference
+            && dom.nodes[before].parent != Some(parent)
+        {
+            if reference == fragment.reference && parent == fragment.target {
+                fragment.invalid.set(true);
+                self.live_effects
+                    .as_ref()
+                    .unwrap()
+                    .stop_after_token
+                    .set(true);
+            }
+            return;
+        }
+        if matches!(dom.nodes[parent].data, NodeData::Document) {
+            match child {
+                NodeOrText::AppendText(_) => return,
+                NodeOrText::AppendNode(id)
+                    if dom
+                        .ensure_pre_insert_validity(id, parent, reference, &|_| false)
+                        .is_err() =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let NodeOrText::AppendNode(id) = child {
+            if (dom.nodes[id].first_child.is_some()
+                || id == parent
+                || dom.shadow_root(id).is_some())
+                && dom.is_host_including_inclusive_ancestor(id, parent)
+            {
+                return;
+            }
+            if let Some(filter) = &self.filter {
+                match filter.action(dom, id) {
+                    sanitizer::Action::Remove => {
+                        dom.set_owner_document_subtree(id, fragment.temp);
+                        dom.set_element_registry(id, custom_registry::CeRegistry::Null);
+                        return;
+                    }
+                    sanitizer::Action::Replace => {
+                        filter.redirect(id, parent, reference);
+                        while let Some(c) = dom.nodes[id].first_child {
+                            dom.parser_detach(c);
+                            self.insert_unfiltered(
+                                dom,
+                                parent,
+                                reference,
+                                NodeOrText::AppendNode(c),
+                            );
+                        }
+                        return;
+                    }
+                    sanitizer::Action::Keep => {}
+                }
+            }
+            if dom.tag_name(id) == Some("script") {
+                fragment.script.set(Some(id));
+            } else if dom.tag_name(id) == Some("style") && dom.is_html_element(id) {
+                dom.begin_stream_style(id);
+                fragment.style.set(Some(id));
+            }
+        }
+        self.insert_unfiltered(dom, parent, reference, child);
+    }
+
+    fn insert_unfiltered(
+        &self,
+        dom: &mut Dom,
+        parent: NodeId,
+        reference: Option<NodeId>,
+        child: NodeOrText<NodeId>,
+    ) {
+        match child {
+            NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
+                self.flush_pending_text_record();
+                if !self.can_insert_constructed(dom, n, parent) {
+                    return;
+                }
+                self.inherit_new_child_registry(dom, n, parent);
+                if dom.nodes[n].parent.is_some() {
+                    self.record_child(dom, n, false);
+                    self.fragment_reaction(dom, n, false);
+                }
+                if reference.is_some() {
+                    dom.insert_before(parent, n, reference);
+                } else {
+                    dom.append(parent, n);
+                }
+                self.record_child(dom, n, true);
+                self.inserted(dom, n);
+            }
+            NodeOrText::AppendText(t) if self.live_effects.is_some() => {
+                let previous = reference.map_or_else(
+                    || dom.nodes[parent].last_child,
+                    |id| dom.nodes[id].prev_sibling,
+                );
+                let last_text =
+                    previous.filter(|&node| matches!(dom.nodes[node].data, NodeData::Text(_)));
+                if let Some(node) = last_text {
+                    self.record_text_append(dom, node);
+                }
+                if reference.is_none() {
+                    dom.append_text(parent, &t);
+                    if last_text.is_none()
+                        && let Some(node) = dom.nodes[parent].last_child
+                    {
+                        self.record_new_text(dom, node);
+                    }
+                } else if let Some(previous) = last_text {
+                    if let NodeData::Text(existing) = &mut dom.nodes[previous].data {
+                        existing.push_str(&t);
+                    }
+                    dom.touch_content(Some(parent), &[previous]);
+                } else {
+                    let node = dom.create_text(&t);
+                    dom.insert_before(parent, node, reference);
+                    self.record_new_text(dom, node);
+                }
+            }
+            NodeOrText::AppendNode(n) => match reference {
+                Some(before) => dom.parser_insert_before(parent, n, before),
+                None => dom.parser_append(parent, n),
+            },
+            NodeOrText::AppendText(t) => match reference {
+                Some(before) => dom.parser_insert_text_before(before, &t),
+                None => dom.parser_append_text(parent, &t),
+            },
+        }
+    }
+
     fn retarget_replacements(&self, element: &NodeId, below: &[NodeId]) {
         if let Some(filter) = &self.filter {
             filter.retarget(*element, below);
@@ -29104,6 +29308,11 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             if constructed {
                 effects.constructed.set(None);
             }
+            if let Some(fragment) = &effects.fragment
+                && dom.owner_document(node) != Some(fragment.temp)
+            {
+                self.fragment_reaction(dom, node, true);
+            }
             if dom.owner_document(node) != Some(effects.document) || !dom.is_dom_connected(node) {
                 return;
             }
@@ -29193,7 +29402,8 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> NodeId {
-        self.document(&self.arena().borrow())
+        self.fragment()
+            .map_or_else(|| self.document(&self.arena().borrow()), |f| f.temp)
     }
 
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> Ref<'a, QualName> {
@@ -29271,39 +29481,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
     }
 
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
-        let mut dom = self.arena().borrow_mut();
-        if let Some(filter) = &self.filter {
-            return filter.insert(&mut dom, *parent, None, child);
-        }
-        match child {
-            NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
-                self.flush_pending_text_record();
-                if !self.can_insert_constructed(&dom, n, *parent) {
-                    return;
-                }
-                self.inherit_new_child_registry(&mut dom, n, *parent);
-                self.record_child(&dom, n, false);
-                dom.append(*parent, n);
-                self.record_child(&dom, n, true);
-                self.inserted(&dom, n);
-            }
-            NodeOrText::AppendText(t) if self.live_effects.is_some() => {
-                let last_text = dom.nodes[*parent]
-                    .last_child
-                    .filter(|&node| matches!(dom.nodes[node].data, NodeData::Text(_)));
-                if let Some(node) = last_text {
-                    self.record_text_append(&dom, node);
-                }
-                dom.append_text(*parent, &t);
-                if last_text.is_none()
-                    && let Some(node) = dom.nodes[*parent].last_child
-                {
-                    self.record_new_text(&dom, node);
-                }
-            }
-            NodeOrText::AppendNode(n) => dom.parser_append(*parent, n),
-            NodeOrText::AppendText(t) => dom.parser_append_text(*parent, &t),
-        }
+        self.insert_at(&mut self.arena().borrow_mut(), *parent, None, child);
     }
 
     fn append_based_on_parent_node(
@@ -29368,9 +29546,12 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
                 return false;
             }
         }
-        self.arena()
-            .borrow_mut()
-            .attach_declarative_shadow(*host, *template)
+        let mut dom = self.arena().borrow_mut();
+        let attached = dom.attach_declarative_shadow(*host, *template);
+        if attached {
+            self.queue_template_upgrade(&mut dom, *template, *host);
+        }
+        attached
     }
 
     fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
@@ -29385,45 +29566,15 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
 
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
         let mut dom = self.arena().borrow_mut();
-        let Some(parent) = dom.nodes[*sibling].parent else {
-            return;
-        };
-        if let Some(filter) = &self.filter {
-            return filter.insert(&mut dom, parent, Some(*sibling), new_node);
-        }
-        match new_node {
-            NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
-                self.flush_pending_text_record();
-                if !self.can_insert_constructed(&dom, n, parent) {
-                    return;
-                }
-                self.inherit_new_child_registry(&mut dom, n, parent);
-                self.record_child(&dom, n, false);
-                dom.insert_before(parent, n, Some(*sibling));
-                self.record_child(&dom, n, true);
-                self.inserted(&dom, n);
-            }
-            NodeOrText::AppendText(t) if self.live_effects.is_some() => {
-                if let Some(previous) = dom.nodes[*sibling].prev_sibling
-                    && matches!(dom.nodes[previous].data, NodeData::Text(_))
-                {
-                    self.record_text_append(&dom, previous);
-                    if let NodeData::Text(existing) = &mut dom.nodes[previous].data {
-                        existing.push_str(&t);
-                    }
-                    dom.touch_content(Some(parent), &[previous]);
-                } else {
-                    let node = dom.create_text(&t);
-                    dom.insert_before(parent, node, Some(*sibling));
-                    self.record_new_text(&dom, node);
-                }
-            }
-            NodeOrText::AppendNode(n) => dom.parser_insert_before(parent, n, *sibling),
-            NodeOrText::AppendText(t) => dom.parser_insert_text_before(*sibling, &t),
+        if let Some(parent) = dom.nodes[*sibling].parent {
+            self.insert_at(&mut dom, parent, Some(*sibling), new_node);
         }
     }
 
     fn add_attrs_if_missing(&self, target: &NodeId, mut new_attrs: Vec<Attribute>) {
+        if self.fragment().is_some_and(|f| f.invalid.get()) {
+            return;
+        }
         let mut dom = self.arena().borrow_mut();
         if let Some(filter) = &self.filter
             && let NodeData::Element { name, .. } = &dom.nodes[*target].data
@@ -29501,6 +29652,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         if self.live_effects.is_some() {
             self.flush_pending_text_record();
             self.record_child(&dom, *target, false);
+            self.fragment_reaction(&dom, *target, false);
             dom.detach(*target);
         } else {
             dom.parser_detach(*target);
@@ -29508,6 +29660,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
     }
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
+        if self.fragment().is_some_and(|f| f.invalid.get()) {
+            return;
+        }
         let mut dom = self.arena().borrow_mut();
         if self
             .filter
@@ -29520,6 +29675,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             if self.live_effects.is_some() {
                 self.flush_pending_text_record();
                 self.record_child(&dom, child, false);
+                self.fragment_reaction(&dom, child, false);
                 dom.append(*new_parent, child);
                 self.record_child(&dom, child, true);
                 self.inserted(&dom, child);
@@ -29530,6 +29686,17 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
     }
 
     fn pop(&self, target: &NodeId) {
+        if let Some(fragment) = self.fragment()
+            && fragment.style.get() == Some(*target)
+        {
+            fragment.style.set(None);
+            self.arena().borrow_mut().finish_stream_style(*target);
+        }
+        if let Some(fragment) = self.fragment()
+            && fragment.script.get() == Some(*target)
+        {
+            fragment.script.set(None);
+        }
         self.flush_pending_text_record();
         if let Some(effects) = &self.live_effects {
             let mut dom = self.arena().borrow_mut();

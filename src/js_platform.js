@@ -7182,12 +7182,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!t) return;
         const slots = internalsFor(t);
         slots.trustResourceSettled = type || "complete";
+        const resume = slots.streamScriptSettled;
+        if (resume) slots.streamScriptSettled = null;
         const finish = slots.frameResourceSettled;
         slots.frameResourceSettled = null;
         // A successful inline module unblocks its document without
         // dispatching load (#execute-the-script-element).
         if (type) dispatch(t, createTrustedEvent(Event, type), false);
         if (finish) finish();
+        if (resume) resume();
         if (stylesheet) {
             trust.fontStylesheetSettled();
             checkLinkedStylesheetWaits();
@@ -23588,6 +23591,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             resetControl(element);
         return id;
     };
+    trust.parserTemplateUpgrade = function(id) {
+        const template = wrap(id);
+        promiseJob(() => ceScan(template,true));
+    };
+    function fragmentReaction(id, added) {
+        const node = wrap(id);
+        if (added) ceScan(node,true);
+        else ceDisconnect(node);
+    }
+    trust.parserFragmentReaction = function (id, added) {
+        const doc = wrap(__dom_owner_document(id));
+        const realm = internalsOf(doc).ttInputs;
+        if (realm) realm.fragmentReaction(id,added);
+        else fragmentReaction(id,added);
+    };
     trust.parserCustomInserted = function (id) {
         const node = wrap(id);
         if (node) ceScan(node);
@@ -30963,6 +30981,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         historyRecord(historyObject).length = historyTop.sessionLength();
         historyObject = newDocumentHistory();
         internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();
+        internalsFor(g.document).ttInputs = trustedInputs;
         watchDocumentStorage();
         // HTML #event-handler-attributes. A body in the replacement
         // Document sets its attributes on the reused Window. Its existing
@@ -40881,7 +40900,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         function urlValue(value) {return data(value,U) === undefined ? text(value,U) : value;}
         function inputValue(value) {return data(value,H) === undefined ? toString(value) : value;}
-        function parser(input, options, sink, streaming=false, document=false, legacy=false, xml=false) {
+        function parser(input, options, sink, streaming=false, document=false, legacy=false, xml=false, exception=typeError) {
             const value = streaming ? null : inputValue(input);
             const vetted = data(options,O);
             if (!xml && vetted !== undefined) return {markup:data(value,H) ?? value,parsed:vetted};
@@ -40895,7 +40914,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (approved !== null) return {markup:data(value,H) ?? value,parsed:data(approved,O)};
                 }
                 if ((provided || streaming || (!legacy && (parsed.runScripts || parsed.needsVetting)))
-                    && state.check(null,false,sink,"")) throw new typeError("This parse requires trusted parser options");
+                    && state.check(null,false,sink,"")) throw new exception("This parse requires trusted parser options");
             }
             const markup = streaming ? null : string(value,H,sink,required);
             return {markup,parsed};
@@ -40903,6 +40922,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return {__proto__:null, string, parser, data, inputValue, urlValue, attribute, typeError, required:ttAdapter.required};
     })();
     /*__TRUSTED_TYPES_END__*/
+    trustedInputs.fragmentReaction = fragmentReaction;
+    trustedInputs.stream = createMarkupStream;
     internalsFor(g.document).ttInputs = trustedInputs;
 
 
@@ -41002,6 +41023,143 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         slotNoteNativeSignals();
     }
 
+    // HTML #stream-html, #run-a-fragment-parser, #abort-a-parser. The
+    // writable's private algorithms retain the native tokenizer through
+    // their token. No input string or past DOM snapshot is replayed.
+    function streamMarkup(receiver, position, options, safe, sink) {
+        const realm = trustedForNode(receiver);
+        const parsed = safe ? htmlSanitizer(options, true)
+            : realm.parser(null, options, sink, true, false, false, false, trustedInputs.typeError).parsed;
+        return realm.stream(receiver,position,markupLocation(receiver,position,true),parsed);
+    }
+    function createMarkupStream(receiver, position, {target, reference, context}, parsed) {
+        const token = {__proto__:null};
+        const id = nodeIds.get(target), before = reference === null ? null : nodeIds.get(reference);
+        const scriptDocument = __dom_owner_document(nodeIds.get(context));
+        const sandboxed = !!internalsOf(wrap(scriptDocument)).scriptsSandboxed;
+        const flags = (parsed.runScripts ? 1 : 0) | (sandboxed ? 2 : 0);
+        const call = (op, data) => __dom_stream_html(id,before,token,op,data,flags);
+        if (!call(0,parsed.config)) throw new DOMException("Invalid HTML context","HierarchyRequestError");
+        let stream, running = false, blocked = null, pending = null, stopped = false, writeError = null;
+        let resolveClose = null, rejectClose = null, ordered = [], next = 0;
+        function abort() {
+            if (stopped) return;
+            stopped = true;
+            if (pending !== null) markScriptStarted(wrap(pending));
+            call(4);
+            if (blocked) {
+                internalsFor(blocked).streamScriptSettled = null;
+                call(7,nodeIds.get(blocked));
+                blocked = null;
+            }
+            for (let i = next; i < ordered.length; ++i) call(7,nodeIds.get(ordered[i]));
+            ordered = [];
+        }
+        function invalid() {
+            if (stopped) return;
+            writeError = new DOMException("HTML insertion reference was moved","HierarchyRequestError");
+            markupStreams.writableErrorIfNeeded(stream,writeError);
+            if (rejectClose) rejectClose(writeError);
+            abort();
+        }
+        function startNext() {
+            if (next === ordered.length) return;
+            const script = ordered[next++];
+            internalsFor(script).streamScriptSettled = startNext;
+            call(6,nodeIds.get(script));
+        }
+        function prepare(scriptId) {
+            if (!parsed.runScripts) return;
+            const node = wrap(scriptId);
+            if (!node) return;
+            const record = internalsFor(node);
+            record.ttScriptText = __dom_text(scriptId,true);
+            if (sandboxed || __dom_owner_document(scriptId) !== scriptDocument) {
+                markScriptStarted(node);
+                return;
+            }
+            const kind = scriptKind(node);
+            if (kind === undefined) {
+                record.trustForceAsync = __dom_get_attr(scriptId,"async") === null;
+                return;
+            }
+            markScriptStarted(node);
+            if (kind === "suppressed" || !scriptPolicyAllows(node,true)) return;
+            const module = kind === "module";
+            const external = scriptSource(node) !== null;
+            if ((module || (kind === "classic" && external)) && __dom_get_attr(scriptId,"async") === null) {
+                if (module || __dom_get_attr(scriptId,"defer") !== null) {
+                    // Begin fetching now. The result remains in the actor
+                    // until close has fulfilled and it is this script's turn.
+                    call(5,scriptId);
+                    ordered[ordered.length] = node;
+                } else {
+                    blocked = node;
+                    record.streamScriptSettled = () => {
+                        blocked = null;
+                        run(true);
+                    };
+                }
+            }
+            __dom_run_injected_script(scriptId,true);
+        }
+        function run(resumed = false) {
+            if (running || stopped || blocked || pending !== null) return;
+            running = true;
+            try {
+                while (!blocked && !stopped) {
+                    const result = call(resolveClose ? 2 : 3);
+                    slotNoteNativeSignals();
+                    if (result === null || stopped) return;
+                    if (result === false) return invalid();
+                    if (result === true) {
+                        stopped = true;
+                        resolveClose(undefined);
+                        if (ordered.length) __queue_dom_task(startNext);
+                        return;
+                    }
+                    if (resumed && parsed.runScripts) {
+                        // #parsing-main-incdata. The resumption is a task
+                        // with no author script on the stack. Give queued
+                        // mutation observers their checkpoint before preparing
+                        // the script, keeping reentrant input behind this token.
+                        pending = result;
+                        promiseJob(() => {
+                            if (stopped) return;
+                            running = true;
+                            pending = null;
+                            try { prepare(result); } finally { running = false; }
+                            run(true);
+                        });
+                        return;
+                    }
+                    prepare(result);
+                }
+            } finally { running = false; }
+        }
+        function write(chunk) {
+            let text;
+            try { text = idlDOMString(chunk); }
+            catch (error) { abort(); throw error; }
+            if (reference !== null && nodeTreeParent(reference) !== target) invalid();
+            if (writeError) throw writeError;
+            call(1,text);
+            run();
+            if (writeError) throw writeError;
+        }
+        function close() {
+            return new PlatformPromise((resolve,reject) => {
+                resolveClose = resolve;
+                rejectClose = reject;
+                run();
+            });
+        }
+        stream = markupStreams.createWritable(write,close,abort);
+        if (position === "set") messageApply(parentReplaceChildren,target,[]);
+        else if (position === "replaceWith") removeChildSteps(target,receiver);
+        return stream;
+    }
+
     // The child-node methods implement NonDocumentTypeChildNode. Each
     // interface has its own Web IDL operation and receiver check.
     function defineMarkupMethods(prototype, kind, positions) {
@@ -41015,6 +41173,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 insertMarkup(this, position, html, arguments[1], safe, sink);
             }}[name];
             Object.defineProperty(prototype, name, {configurable:true, enumerable:true, writable:true, value:method});
+            const streamName = position === "set" ? "stream" + name.slice(3) :
+                "stream" + name[0].toUpperCase() + name.slice(1);
+            const streamSink = (child ? "Node" : kind) + " " + streamName;
+            const streamMethod = { [streamName]() {
+                markupReceiver(this,kind);
+                return streamMarkup(this,position,arguments[0],safe,streamSink);
+            }}[streamName];
+            Object.defineProperty(prototype, streamName, {configurable:true, enumerable:true, writable:true, value:streamMethod});
         }
     }
     const containerMarkup = ["set","append","prepend"], siblingMarkup = ["before","after","replaceWith"];
@@ -45614,6 +45780,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     })(globalThis);
     /*__STREAMS_END__*/
+    const markupStreams = g.__streams_api;
     const AbortSignal = g.AbortSignal;
     // Web Animations remains a compatibility shell. The canonical page actor
     // has no keyframe-effect stack or interpolated computed-style pipeline;

@@ -181,7 +181,7 @@ impl Dom {
     /// style element (or stylesheet link), whose shadow-including root is any
     /// Document, a DOMParser document included (CSSOM #dom-document-stylesheets).
     pub(crate) fn cssom_sheet_version(&self, id: NodeId) -> Option<u64> {
-        if !self.is_dom_connected(id) {
+        if !self.is_dom_connected(id) || self.stream_style_open(id) {
             return None;
         }
         let associated = match self.tag_name(id)? {

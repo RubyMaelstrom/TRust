@@ -2,7 +2,7 @@
 //! suspended at script end tags and after tokens that admit a resource.
 //! See WHATWG HTML c4aab9ee, #read-html and #parsing-main-incdata.
 
-use super::{Dom, NodeId, ParseOpts, Sink};
+use super::{Dom, NodeData, NodeId, ParseOpts, Sink, sanitizer};
 use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer};
 use html5ever::tree_builder::{ElementHookStep, Tracer, TreeBuilder};
 use html5ever::{TokenizerResult, buffer_queue::BufferQueue};
@@ -26,6 +26,8 @@ pub(crate) enum Effect {
     MediaClosed(NodeId),
     Mutation(Mutation),
     CustomInserted(NodeId),
+    FragmentReaction(NodeId, bool),
+    FragmentTemplate(NodeId),
 }
 
 pub(crate) struct Mutation {
@@ -55,11 +57,26 @@ pub(super) const ATTRIBUTES: u8 = 2;
 pub(super) const CHARACTER_DATA: u8 = 4;
 pub(crate) const PARSER_CUSTOM_ELEMENT: u8 = 8;
 
+/// HTML #initialise-the-html-fragment-parser. The tree builder keeps its
+/// private document and html root. Only the *insertion location* of this
+/// root is redirected, so open elements, table foster parenting, and the
+/// template stack continue to work across arbitrary input boundaries.
+pub(super) struct Fragment {
+    pub temp: NodeId,
+    pub root: Cell<Option<NodeId>>,
+    pub target: NodeId,
+    pub reference: Option<NodeId>,
+    pub invalid: Cell<bool>,
+    pub script: Cell<Option<NodeId>>,
+    pub style: Cell<Option<NodeId>>,
+}
+
 #[derive(Default)]
 pub(super) struct LiveEffects {
     /// The parser's Document may share its arena with parent and sibling
     /// Documents. The container edge of a frame belongs to presentation.
     pub document: NodeId,
+    pub fragment: Option<Fragment>,
     pub items: RefCell<Vec<Effect>>,
     pub observer_kinds: Cell<u8>,
     pub current_line: Cell<u64>,
@@ -152,6 +169,93 @@ impl HtmlParser {
         Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer))
     }
 
+    pub(crate) fn fragment(
+        dom: Rc<RefCell<Dom>>,
+        target: NodeId,
+        reference: Option<NodeId>,
+        run_scripts: bool,
+        sandboxed: bool,
+        filter: Option<std::sync::Arc<sanitizer::Config>>,
+    ) -> Option<Self> {
+        let mut options = ParseOpts::default();
+        let (context, document, temp, form) = {
+            let mut dom = dom.borrow_mut();
+            let context = match dom.node(target).data {
+                NodeData::Element { .. } => target,
+                NodeData::Fragment => dom.fragment_host(target)?,
+                _ => return None,
+            };
+            let document = dom.owner_document(context)?;
+            options.tree_builder.quirks_mode = dom.document_mode(document);
+            options.tree_builder.scripting_enabled =
+                !sandboxed && dom.scripting_enabled_for(context);
+            options.tree_builder.sink_reparents_on_insert = true;
+            options.tree_builder.fragment_run_scripts = run_scripts;
+            options.tree_builder.sink_checks_form_attribute = true;
+            let temp = dom.new_node(NodeData::Document);
+            dom.nodes[temp].owner_document = temp;
+            dom.document_modes
+                .insert(temp, options.tree_builder.quirks_mode);
+            (
+                context,
+                document,
+                temp,
+                dom.inclusive_form_ancestor(context),
+            )
+        };
+        let sink = Sink {
+            dom,
+            allow_declarative_shadow_roots: true,
+            filter: filter.map(|c| sanitizer::ParserFilter::new(c, true)),
+            live_effects: Some(LiveEffects {
+                document,
+                fragment: Some(Fragment {
+                    temp,
+                    target,
+                    reference,
+                    root: Cell::new(None),
+                    invalid: Cell::new(false),
+                    script: Cell::new(None),
+                    style: Cell::new(None),
+                }),
+                ..LiveEffects::default()
+            }),
+        };
+        let mut tree = TreeBuilder::new_for_fragment(sink, context, form, options.tree_builder);
+        if tree.sink.filter.is_some() {
+            tree.after_formatting_reconstruction = Some(Sink::retarget_replacements);
+        }
+        options.tokenizer.initial_state =
+            Some(tree.tokenizer_state_for_context_elem(options.tree_builder.scripting_enabled));
+        Some(Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer)))
+    }
+
+    pub(crate) fn fragment_invalid(&self) -> bool {
+        self.0
+            .sink
+            .0
+            .sink
+            .fragment()
+            .is_some_and(|f| f.invalid.get())
+    }
+
+    pub(crate) fn abort_fragment(&self) {
+        // HTML #abort-a-parser. A partly received script must remain
+        // inert even if author code later moves or edits it.
+        let sink = &self.0.sink.0.sink;
+        if let Some(fragment) = sink.fragment() {
+            fragment.invalid.set(true);
+            if let Ok(mut dom) = sink.dom.try_borrow_mut() {
+                if let Some(script) = fragment.script.take() {
+                    dom.mark_script_started(script);
+                }
+                if let Some(style) = fragment.style.take() {
+                    dom.finish_stream_style(style);
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_observer_kinds(&self, kinds: u8) {
         let effects = self
             .0
@@ -235,6 +339,21 @@ impl HtmlParser {
                 (self.0.borrow_mut())(*id);
             }
         }
+        let sink = &self.0.sink.0.sink;
+        if let Some(f) = sink.fragment() {
+            trace(f.target);
+            trace(f.temp);
+            trace(sink.live_effects.as_ref().unwrap().document);
+            if let Some(id) = f.reference {
+                trace(id);
+            }
+            if let Some(id) = f.script.get() {
+                trace(id);
+            }
+        }
+        if let Some(filter) = &sink.filter {
+            filter.trace(trace);
+        }
         self.0.sink.0.trace_handles(&Trace(RefCell::new(trace)));
     }
 }
@@ -242,7 +361,6 @@ impl HtmlParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dom::NodeData;
     use html5ever::tendril::StrTendril;
 
     fn empty_frame_document() -> (Rc<RefCell<Dom>>, NodeId, NodeId) {

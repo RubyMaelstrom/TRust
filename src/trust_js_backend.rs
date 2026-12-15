@@ -1293,6 +1293,10 @@ struct ParserProgress {
     /// A child parser belongs to the current Document of its Window Realm.
     child_writers: std::collections::BTreeMap<(u64, usize), Rc<desktop::BufferedParser>>,
     child_destructive_writes: HashMap<u64, usize>,
+    /// One independently suspended tree builder per HTML WritableStream.
+    /// The private algorithms own the token, never the other way around.
+    fragments: HashMap<usize, (WeakHandle, Rc<desktop::BufferedParser>)>,
+    fragment_deferred: HashMap<usize, DeferredFragmentScript>,
     /// Generation retired by document.open() while its native driver or
     /// an author callback may still hold it on the Rust stack.
     retired: Vec<std::rc::Weak<desktop::BufferedParser>>,
@@ -1310,7 +1314,34 @@ struct ParserProgress {
     abandoned: std::collections::HashSet<usize>,
 }
 
+struct DeferredFragmentScript {
+    owner: WeakHandle,
+    task: Option<Box<TrustJsHostTask>>,
+}
+
 impl ParserProgress {
+    fn sweep_fragments(&mut self, events: Option<&TrustJsTaskSender>) {
+        self.fragments.retain(|_, (token, parser)| {
+            if !token.is_cleared() {
+                return true;
+            }
+            parser.abort_stream();
+            false
+        });
+        self.fragment_deferred.retain(|&node, script| {
+            if !script.owner.is_cleared() {
+                return true;
+            }
+            self.abandoned.insert(node);
+            if let Some(task) = script.task.take()
+                && let Some(events) = events
+            {
+                let _ = events.send(*task);
+            }
+            false
+        });
+    }
+
     fn traced_parsers(&self) -> impl Iterator<Item = Rc<desktop::BufferedParser>> + '_ {
         self.buffered
             .iter()
@@ -3079,6 +3110,31 @@ impl HostTrace for HostState {
             });
             dom.visit_gc_pending_allocations(|node| visitor.native_root(node_id(owner, node)));
         }
+        for (token, parser) in self.parser.fragments.values().chain(
+            self.traversables
+                .parked
+                .iter()
+                .flat_map(|(_, state)| state.parser.fragments.values()),
+        ) {
+            if parser.constructing() {
+                if let Some((owner, arena)) = arenas
+                    .iter()
+                    .find(|(owner, _)| *owner == parser.arena_identity())
+                {
+                    for node in arena.live_ids() {
+                        if !minor || arena.is_young_gc_node(node) {
+                            visitor.native_root(node_id(*owner, node));
+                        }
+                    }
+                }
+                continue;
+            }
+            parser.trace_handles(&mut |node| {
+                if let Some(owner) = owner_of(node) {
+                    visitor.js_to_native(token, node_id(owner, node));
+                }
+            });
+        }
         for parser in self.parser.traced_parsers().chain(
             self.traversables
                 .parked
@@ -3153,6 +3209,10 @@ impl HostGc for HostState {
     fn sweep_gc_with_native(&mut self, native_is_live: &dyn Fn(NativeGcId) -> bool) {
         self.wasm.sweep_gc();
         self.live_ranges.sweep();
+        self.parser.sweep_fragments(self.task_events.as_ref());
+        for (_, state) in &mut self.traversables.parked {
+            state.parser.sweep_fragments(self.task_events.as_ref());
+        }
         self.geometry.sweep();
         self.webgl_fast.sweep();
         // Forget the owners this collection found dead, whether or not it could trace the
@@ -3674,8 +3734,8 @@ mod desktop {
     use crate::js::{FormSubmission, Outcome, PageCmd, PageEnv, PageEvt, PageHandle, PageHover};
     pub(super) use buffered_parser::{
         BufferedParser, ChildLoadDelay, host_buffered_parser_close, host_buffered_parser_open,
-        host_buffered_parser_reset, host_buffered_parser_write, retire_child_writer,
-        start_child_load_delay,
+        host_buffered_parser_reset, host_buffered_parser_write, host_stream_html,
+        retire_child_writer, start_child_load_delay,
     };
     use std::collections::HashSet;
 
@@ -19729,6 +19789,7 @@ host_functions! {
     ("__dom_buffered_parser_reset", 1, desktop::host_buffered_parser_reset, [0]),
     ("__dom_buffered_parser_write", 2, desktop::host_buffered_parser_write, [0]),
     ("__dom_buffered_parser_close", 1, desktop::host_buffered_parser_close, [0]),
+    ("__dom_stream_html", 6, guarded_stream_html, [0,1]),
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
     ("__dom_script_kind", 1, guarded_script_kind, [0]),
     ("__dom_script_policy", 2, guarded_script_policy, [0]),
@@ -20827,6 +20888,7 @@ node_access_guards! {
     guarded_resume_frame = host_resume_frame, [0], Invalidate;
     guarded_parsed_style_resources = host_parsed_style_resources, [0], Invalidate;
     guarded_create_window_realm = host_create_window_realm, [1], Invalidate;
+    guarded_stream_html = desktop::host_stream_html, [0,1], Throw;
     guarded_run_injected_script = host_run_injected_script, [0], Invalidate;
     guarded_script_kind = host_script_kind, [0], Invalidate;
     guarded_script_policy = host_script_policy, [0], Invalidate;
@@ -29976,6 +30038,15 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
 }
 
 fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> Result<(), String> {
+    // HTML #the-end for fragments. Fetch in parallel, but retain the
+    // result and its resource lease until the script's ordered task.
+    if let TrustJsHostTask::ResourceDone { node_id, .. } = &task
+        && let Some(state) = engine.host_mut::<HostState>()
+        && let Some(entry) = state.parser.fragment_deferred.get_mut(node_id)
+    {
+        entry.task = Some(Box::new(task));
+        return Ok(());
+    }
     match task {
         TrustJsHostTask::NavigationTransferDone { timing } => {
             if engine.host_job_context() == 0 {
@@ -32614,6 +32685,7 @@ fn host_input<'s>(
                 state
                     .parser
                     .traced_parsers()
+                    .chain(state.parser.fragments.values().map(|(_, p)| p.clone()))
                     .any(|parser| parser.has_open_select(id))
             })));
         }
@@ -42716,6 +42788,127 @@ mod tests {
     }
 
     #[test]
+    fn streamed_html_retains_open_elements_across_gc_but_releases_abandoned_parsers() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"
+            const container = document.createElement("div");
+            const log = [];
+            let writer = container.streamHTML({sanitizer:{replaceWithChildrenElements:["b"]}}).getWriter();
+            writer.write("<b><span>A&amp").then(()=>log.push(container.innerHTML));
+            (() => {
+                const spare = document.createElement("div");
+                spare.streamHTML().getWriter().write("<p>");
+            })();
+        "#, "open fragment parsers").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        engine.collect_garbage_at_idle();
+        assert_eq!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .parser
+                .fragments
+                .len(),
+            1
+        );
+        eval(
+            &mut engine,
+            r#"
+            writer.write(";B</span><script>FAIL()</script>C</b>")
+                .then(() => writer.close()).then(() => log.push(container.innerHTML))
+                .catch(e=>log.push(String(e)));
+        "#,
+            "resume fragment parser",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "<span>A</span>|<span>A&amp;B</span>C"
+        );
+        assert!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .parser
+                .fragments
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn streamed_html_flushes_text_and_reactions_before_scripts_and_checks_live_reference() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"
+            const log = [];
+            customElements.define("x-stream",class extends HTMLElement {
+                connectedCallback(){log.push("connected")}
+            });
+            const holder = document.body.appendChild(document.createElement("div"));
+            const end = holder.appendChild(document.createComment("ref"));
+            const writer = end.streamBeforeHTMLUnsafe({runScripts:true}).getWriter();
+            writer.closed.catch(e=>log.push("closed "+e.name));
+            writer.write("<x-stream>ok</x-stream><script>log.push(holder.firstChild.textContent);end.remove()</script><b>drop</b>")
+                .catch(e=>log.push("write "+e.name));
+        "#, "live streamed HTML").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[log.slice(0,2).join('/'),log.slice(2).sort().join('/'),!!holder.querySelector('b')].join('|')"
+            ),
+            "connected/ok|closed HierarchyRequestError/write HierarchyRequestError|false"
+        );
+    }
+
+    #[test]
+    fn streamed_html_abort_keeps_the_prefix_and_inerts_open_scripts() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const log = [];
+            const content = document.body.appendChild(document.createElement("div"));
+            const writer = content.streamHTMLUnsafe({runScripts:true}).getWriter();
+            writer.write("<p>ok</p><script>log.push('bad')").then(()=>writer.abort("stop"))
+                .then(()=>{document.body.append(content.lastChild);log.push(content.innerHTML)});
+        "#,
+            "abort streamed HTML",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(string_value(&mut engine, "log.join('|')"), "<p>ok</p>");
+    }
+
+    #[test]
+    fn streamed_html_adjacent_text_coalesces_and_template_contents_stay_inert() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const log = [], t = document.createElement("template");
+            t.content.append("A");
+            const first = t.content.firstChild;
+            const observer = new MutationObserver(list => {
+                for (const e of list) if (e.type==="characterData") log.push(e.oldValue);
+            });
+            observer.observe(t.content,{subtree:true, characterDataOldValue:true});
+            const w = t.streamAppendHTMLUnsafe({runScripts:true}).getWriter();
+            w.write("&amp;B").then(()=>w.write("C<script>log.push('bad')</script>"))
+                .then(()=>w.close()).then(()=>log.push(first===t.content.firstChild,first.data,
+                    t.content.lastChild.ownerDocument===t.content.ownerDocument));
+        "#,
+            "template stream",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "A|A&B|true|A&BC|true"
+        );
+    }
+
+    #[test]
     fn trusted_types_factories_hold_private_strings_in_windows_and_workers() {
         for mut engine in [platform_engine_with_body(), worker_platform_engine()] {
             assert_eq!(
@@ -50482,7 +50675,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 302, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 303, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

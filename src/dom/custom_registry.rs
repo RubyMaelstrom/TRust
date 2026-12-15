@@ -514,7 +514,7 @@ impl Dom {
 
     /// HTML #look-up-a-custom-element-definition can only find a definition
     /// for a valid custom element name or an element with an `is` value.
-    fn is_custom_element_candidate(&self, id: NodeId) -> bool {
+    pub(super) fn is_custom_element_candidate(&self, id: NodeId) -> bool {
         self.tag_name(id).is_some_and(|tag| {
             input::is_valid_custom_element_name(tag)
                 || self.attr(id, "is").is_some()

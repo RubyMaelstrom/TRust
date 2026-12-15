@@ -20,19 +20,21 @@ use super::*;
 pub(crate) struct State {
     /// Whether style block updates are recorded (a page Realm takes them).
     recording: bool,
+    open: FxHashSet<NodeId>,
     /// `style` elements whose style block was updated, in order, each once.
     updates: Vec<NodeId>,
 }
 
 impl State {
     pub(super) fn retained_bytes(&self) -> usize {
-        self.updates.capacity() * std::mem::size_of::<NodeId>()
+        (self.updates.capacity() + self.open.capacity()) * std::mem::size_of::<NodeId>()
     }
 
     /// A collected element has no load event to fire: the record holds its
     /// elements weakly.
     pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
         self.updates.retain(|&id| keep(id));
+        self.open.retain(|&id| keep(id));
     }
 }
 
@@ -70,10 +72,28 @@ pub(crate) enum ImportState {
 }
 
 impl Dom {
+    /// HTML #update-a-style-block. Keep the sheet out of CSSOM and
+    /// cascade until its parser pops the element, even between chunks.
+    pub(super) fn stream_style_open(&self, node: NodeId) -> bool {
+        self.style_load.open.contains(&node)
+    }
+
+    pub(super) fn begin_stream_style(&mut self, node: NodeId) {
+        self.style_load.open.insert(node);
+    }
+
+    pub(super) fn finish_stream_style(&mut self, node: NodeId) {
+        if self.style_load.open.remove(&node) && self.is_valid(node) {
+            self.reset_cssom_sheet(node);
+            self.touch_style_at(node);
+        }
+    }
+
     /// The style block of `id` was updated.
     pub(super) fn note_style_block_update(&mut self, id: NodeId) {
         if self.style_load.recording
             && self.tag_name(id) == Some("style")
+            && !self.stream_style_open(id)
             && !self.style_load.updates.contains(&id)
         {
             self.style_load.updates.push(id);
