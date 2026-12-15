@@ -185,15 +185,14 @@ pub(super) fn resolve_contextual_font_units(
                 | (b'r', b'l' | b'c' | b'i')
                 | (b'e', b'x')
                 | (b'i', b'c')
-                | (b'v', b'i' | b'b') => true,
+                | (b'v', b'i' | b'b' | b'h' | b'w' | b'm') => true,
                 (b'r', b'e') => value
                     .as_bytes()
                     .get(i + 3)
                     .is_some_and(|b| b.eq_ignore_ascii_case(&b'x')),
-                (b's' | b'l' | b'd', b'v') => value
-                    .as_bytes()
-                    .get(i + 3)
-                    .is_some_and(|b| matches!(b.to_ascii_lowercase(), b'i' | b'b')),
+                (b's' | b'l' | b'd', b'v') => value.as_bytes().get(i + 3).is_some_and(|b| {
+                    matches!(b.to_ascii_lowercase(), b'i' | b'b' | b'h' | b'w' | b'm')
+                }),
                 _ => false,
             }
         })
@@ -208,7 +207,7 @@ pub(super) fn resolve_contextual_font_units(
         property: Some(property),
         independent: false,
     };
-    let mut scales = [None; 12];
+    let mut scales = [None; 16];
     rewrite_lengths(value, |unit| {
         let index = match unit {
             "lh" => 0,
@@ -223,6 +222,12 @@ pub(super) fn resolve_contextual_font_units(
             "ex" => 9,
             "vi" | "svi" | "lvi" | "dvi" => 10,
             "vb" | "svb" | "lvb" | "dvb" => 11,
+            // For the main Document these resolve in layout with its
+            // normal viewport. Only nested Documents need an earlier pass.
+            "vw" | "svw" | "lvw" | "dvw" if dom.child_viewport(id).is_some() => 12,
+            "vh" | "svh" | "lvh" | "dvh" if dom.child_viewport(id).is_some() => 13,
+            "vmin" | "svmin" | "lvmin" | "dvmin" if dom.child_viewport(id).is_some() => 14,
+            "vmax" | "svmax" | "lvmax" | "dvmax" if dom.child_viewport(id).is_some() => 15,
             _ => return None,
         };
         *scales[index].get_or_insert_with(|| values::length_scale(unit, &ctx))
@@ -508,7 +513,8 @@ pub(in crate::dom) trait Host {
     fn computed_value_resolved(&self, id: NodeId, name: &str) -> Option<String>;
     fn color_scheme(&self, id: NodeId, pseudo: Option<PseudoEl>) -> color_scheme::ColorScheme;
     fn style_parent(&self, id: NodeId) -> Option<NodeId>;
-    fn viewport_px(&self) -> (f32, f32);
+    fn child_viewport(&self, id: NodeId) -> Option<NodeId>;
+    fn length_viewport(&self, id: NodeId) -> (f32, f32);
     fn device_pixel_ratio(&self) -> f32;
     fn record_container_read(&self, subject: NodeId, container: NodeId, axes: u8, units: bool);
     fn container_size(&self, container: NodeId) -> Option<[f32; 2]>;
@@ -549,7 +555,22 @@ impl<B: StyleBackend + ?Sized> Host for ComputeView<'_, B> {
     fn style_parent(&self, id: NodeId) -> Option<NodeId> {
         self.0.style_parent(id)
     }
-    fn viewport_px(&self) -> (f32, f32) {
+    fn child_viewport(&self, id: NodeId) -> Option<NodeId> {
+        let view = self.style_view();
+        let frame = view.frame_owner(id)?;
+        view.frame_document(frame)
+    }
+    // HTML Rendering #the-page and CSS Values 4 #viewport-relative-lengths.
+    // Reuse the layout dependency journal, keyed by the nested Document.
+    // A non-rendered frame has no content box, hence a zero-size viewport.
+    fn length_viewport(&self, id: NodeId) -> (f32, f32) {
+        if let Some(document) = self.child_viewport(id) {
+            // One edge covers all readers of this viewport, including
+            // siblings that borrowed a shared, already computed style.
+            self.0.record_container_read(document, document, 3, true);
+            let [w, h] = self.0.container_size(document).unwrap_or([0., 0.]);
+            return (w, h);
+        }
         self.0.viewport_px()
     }
     fn device_pixel_ratio(&self) -> f32 {

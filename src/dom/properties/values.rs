@@ -112,7 +112,7 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
         };
         return Some(f64::from(n));
     }
-    let (w, h) = ctx.dom.map_or((1000., 800.), |d| d.viewport_px());
+    let (w, h) = ctx.dom.map_or((1000., 800.), |d| d.length_viewport(ctx.id));
     let vertical_at = |id| {
         ctx.dom.is_some_and(|dom| {
             dom.computed_value_resolved(id, "writing-mode")

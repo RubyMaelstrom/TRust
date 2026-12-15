@@ -617,6 +617,13 @@ fn collect_container_sizes(
     sizes: &mut rustc_hash::FxHashMap<NodeId, [f32; 2]>,
 ) {
     if let Some(mut size) = frag.content_size {
+        if frag.paint.child_viewport
+            && let Some(document) = dom.frame_document(frag.node)
+        {
+            // Keep both physical axes separate from the embedding element's
+            // own query-container size and any inline-only containment.
+            sizes.insert(document, size);
+        }
         let kind = dom.size_container_kind(frag.node);
         if kind != 0 {
             if kind == 1 {

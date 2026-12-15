@@ -508,6 +508,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let parent = self
             .style_parent(id)
             .map(|parent| self.prepare_computed_row(parent, depth + 1));
+        // A child Document has its own viewport. Its root row anchors
+        // the computed identities of all descendants. Keep just that
+        // root private, so after a resize it cannot reacquire a previous
+        // generation from the graph. Siblings still share as usual.
+        if parent.is_none() && document != self.document() {
+            return original;
+        }
         let key = ComputationInput {
             cascade: Identity(Rc::downgrade(&maps)),
             parent: parent.as_ref().map(|row| Identity(Rc::downgrade(row))),

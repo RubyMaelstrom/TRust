@@ -69649,6 +69649,41 @@ mod tests {
     }
 
     #[test]
+    fn iframe_viewport_units_follow_content_size_through_resize_and_hiding() {
+        let mut engine = platform_engine_with_body();
+        let value = string_value(
+            &mut engine,
+            r#"(() => {
+    const f = document.createElement("iframe");
+    f.style.cssText = "width:300px;height:160px;border:5px solid;padding:7px";
+    document.body.appendChild(f);
+    const d = f.contentDocument, w = f.contentWindow;
+    d.body.innerHTML = '<div style="width:10vw;height:10vh"></div>' +
+        '<math><mspace width="10vi" height="10vb"/></math>' +
+        '<i style="display:block;width:calc(10dvmin + 1px);height:10svmax"></i>';
+    const sizes = () => ["div", "mspace", "i"].map(name => {
+        const e = d.querySelector(name), box = e.getBoundingClientRect();
+        return [Math.round(box.width), Math.round(box.height), w.getComputedStyle(e).width].join(",");
+    }).join("/");
+    const result = [sizes()];
+    f.style.width = "200px";
+    f.style.height = "120px";
+    result.push(sizes());
+    f.style.display = "none";
+    result.push(sizes());
+    f.style.display = "block";
+    result.push(sizes());
+    return result.join("|");
+})()
+"#,
+        );
+        assert_eq!(
+            value,
+            "30,16,30px/30,16,30px/17,30,17px|20,12,20px/20,12,20px/13,20,13px|0,0,0px/0,0,0px/0,0,1px|20,12,20px/20,12,20px/13,20,13px"
+        );
+    }
+
+    #[test]
     fn iframe_geometry_uses_the_owning_document_viewport() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();
