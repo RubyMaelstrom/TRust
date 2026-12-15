@@ -162,6 +162,9 @@ pub(crate) struct FlexStatic {
 #[derive(Clone, Debug)]
 pub(crate) enum FragKind {
     Block,
+    /// Non-selectable rule belonging to a math box. Its geometry is
+    /// relative to that box until normal fragment placement.
+    MathBar(NodeId),
     /// A table cell with row/row-group background layers underneath it.
     /// Relative positioning rectangles survive every later fragment offset.
     TableCell(Box<[(NodeId, [f32; 4])]>),
@@ -463,12 +466,14 @@ fn button_content_bounds(f: &Frag) -> Option<ButtonContentBounds> {
                     })
                 })
         }
-        FragKind::Block | FragKind::TableCell(_) => Some(ButtonContentBounds {
-            x0: f.x,
-            y0: f.y,
-            x1: f.x + f.w,
-            y1: f.y + f.h,
-        }),
+        FragKind::Block | FragKind::TableCell(_) | FragKind::MathBar(_) => {
+            Some(ButtonContentBounds {
+                x0: f.x,
+                y0: f.y,
+                x1: f.x + f.w,
+                y1: f.y + f.h,
+            })
+        }
         FragKind::Oof(..) | FragKind::Fixed(_) => None,
     };
     for child in &f.children {
@@ -599,6 +604,7 @@ fn first_line(frags: &[Frag]) -> Option<(f32, f32)> {
         let line = match &f.kind {
             FragKind::Line(line) => Some((f.y, line.baseline)),
             FragKind::Block | FragKind::TableCell(_) => first_line(&f.children),
+            FragKind::MathBar(_) => None,
             FragKind::Oof(..) | FragKind::Fixed(_) => None,
         };
         if let Some(line) = line
@@ -737,6 +743,7 @@ impl Flow<'_> {
                     match &f.kind {
                         FragKind::Block | FragKind::TableCell(_) => "B",
                         FragKind::Line(_) => "L",
+                        FragKind::MathBar(_) => "RULE",
                         FragKind::Oof(..) => "OOF",
                         FragKind::Fixed(_) => "FIXED",
                     },
@@ -1123,6 +1130,7 @@ impl Flow<'_> {
         // Where this item's own marker line box sits below its content top,
         // when it has to make one.
         let mut own_marker_line = None;
+        let mut math_baseline = None;
         {
             let cfc: &mut FloatCtx = if own_bfc { &mut own_fc } else { fc };
             if let Some((n, col_w, gap_px)) = multicol {
@@ -1148,6 +1156,28 @@ impl Flow<'_> {
                 cur.y = top + laid.height;
             } else {
                 match &b.content {
+                    Content::Math(m) => {
+                        let yb = *y_border.get_or_insert_with(|| {
+                            let yb = cur.flush();
+                            cur.y = yb;
+                            yb
+                        });
+                        let top = content_top_of(yb).max(cur.y);
+                        let result = self.math_layout(
+                            b,
+                            m,
+                            &inl,
+                            h.content_w,
+                            child_cb_h,
+                            [content_x, top],
+                            None,
+                        );
+                        cur.y = top + result.height;
+                        math_baseline = Some(top - yb + result.baseline);
+                        cur.anchors.extend(result.anchors);
+                        children.extend(result.children);
+                        self.container_oof(b, &inl, content_x, top, &mut children);
+                    }
                     // Ruby columns only occur inside the container's inline list.
                     Content::RubyColumn(_) => unreachable!("ruby column outside an inline context"),
                     Content::Blocks(kids) => {
@@ -1726,6 +1756,7 @@ impl Flow<'_> {
             cur,
             a0,
         );
+        frag.flow.baseline = math_baseline;
         frag.paint.column_rules = column_rules;
         frag
     }
@@ -1932,8 +1963,10 @@ impl Flow<'_> {
         if b.oof.is_empty() {
             return;
         }
-        let (Content::Flex(items) | Content::Grid(items)) = &b.content else {
-            return;
+        let items = match &b.content {
+            Content::Flex(items) | Content::Grid(items) => items,
+            Content::Math(m) => &m.children,
+            _ => return,
         };
         // CSS Flexbox #abspos-items / CSS2 Appendix E: removing a child
         // from layout must preserve its place in painting order. In particular
@@ -4333,6 +4366,7 @@ impl Flow<'_> {
             parent_inl,
             transfer_preferred_ratio,
             table_size,
+            None,
         );
         let inputs = inputs.finish();
         if reuse {
@@ -4347,6 +4381,30 @@ impl Flow<'_> {
         result
     }
 
+    /// A constraint from a surrounding embellished operator is additional
+    /// input to this one wrapper. Skip the normal independent item memo
+    /// for that wrapper. Descendants still use their own normal entries.
+    pub(super) fn math_wrapper(
+        &self,
+        b: &BoxNode,
+        width: f32,
+        basis: f32,
+        def_h: Option<f32>,
+        parent: &InlineStyle,
+        inherited: super::math::Inherited,
+    ) -> (Frag, Vec<(NodeId, f32)>) {
+        self.item_frag_uncached(
+            b,
+            width,
+            basis,
+            def_h,
+            parent,
+            true,
+            TableItemSize::Inline,
+            Some(inherited),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn item_frag_uncached(
         &self,
@@ -4357,6 +4415,7 @@ impl Flow<'_> {
         parent_inl: &InlineStyle,
         transfer_preferred_ratio: bool,
         table_size: TableItemSize,
+        inherited: Option<super::math::Inherited>,
     ) -> (Frag, Vec<(NodeId, f32)>) {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::ItemCompute);
         let s = &b.style;
@@ -4419,6 +4478,15 @@ impl Flow<'_> {
         let mut table_has_captions = false;
         let mut baseline = None;
         match &b.content {
+            Content::Math(m) => {
+                let result = self.math_layout(b, m, &inl, content_w, def_h, [bp_l, bt], inherited);
+                content_w = result.width;
+                cur.y = bt + result.height;
+                baseline = Some(bt + result.baseline);
+                cur.anchors.extend(result.anchors);
+                children.extend(result.children);
+                self.container_oof(b, &inl, bp_l, bt, &mut children);
+            }
             Content::RubyColumn(levels) => {
                 let column = self.ruby_column(levels, content_w, &inl);
                 baseline = Some(column.baseline);
@@ -5641,6 +5709,9 @@ impl Flow<'_> {
     /// Flex/grid/table items and out-of-flow boxes lay through `item_frag`,
     /// which establishes its own context directly.
     fn establishes_bfc(&self, b: &BoxNode) -> bool {
+        if matches!(b.content, Content::Math(_)) {
+            return true;
+        }
         // CSS Containment 2 #containment-layout / #containment-paint.
         if b.style.size_container != 0
             || b.style.vertical.is_some()

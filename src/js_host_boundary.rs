@@ -104,6 +104,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_input", 3),
     ("__dom_computed", 2),
     ("__dom_rendered_text", 1),
+    ("__dom_selected_text", 5),
     ("__dom_transition_events", 0),
     ("__dom_animation_events", 0),
     ("__dom_offset_style", 1),

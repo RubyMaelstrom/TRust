@@ -3213,14 +3213,15 @@ impl Dom {
     /// HTML #rules-for-parsing-non-negative-integers and table span limits.
     /// CSS Tables 3 uses HTML attributes only on the corresponding HTML type.
     pub(crate) fn table_span(&self, id: NodeId, attr: &str) -> usize {
-        if self.namespace_uri(id) != Some("http://www.w3.org/1999/xhtml")
-            || !matches!(
-                (self.tag_name(id), attr),
-                (Some("td" | "th"), "colspan" | "rowspan") | (Some("col" | "colgroup"), "span")
-            )
-        {
-            return 1;
-        }
+        // MathML Core #entry-in-table-or-matrix-mtd uses HTML's
+        // processing-rows algorithm with columnspan in place of colspan.
+        let attr = match (self.namespace_uri(id), self.tag_name(id), attr) {
+            (Some(HTML_NAMESPACE), Some("td" | "th"), "colspan" | "rowspan")
+            | (Some(HTML_NAMESPACE), Some("col" | "colgroup"), "span")
+            | (Some(mathml::NS), Some("mtd"), "rowspan") => attr,
+            (Some(mathml::NS), Some("mtd"), "colspan") => "columnspan",
+            _ => return 1,
+        };
         let Some(value) = self.attr(id, attr) else {
             return 1;
         };

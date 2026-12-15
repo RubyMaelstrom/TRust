@@ -65,6 +65,7 @@ pub(crate) use highlight::selection_highlight;
 mod inline;
 pub(crate) use inline::{ControlText, media_target};
 mod intrinsic;
+mod math;
 mod measure;
 mod memo;
 mod overflow;
@@ -7924,6 +7925,50 @@ b</xmp></body>"#;
         assert!(r("x").top < r("mono").top && r("y").top > r("mono").top);
         assert!(!layout.boxes.contains_key(&dom.get_by_id("dup").unwrap()));
         assert!(r("main").top > r("reading").top);
+    }
+
+    #[test]
+    fn mathml_terminal_fraction_and_root_have_separate_rules_and_text() {
+        let out = lay_with_cells(
+            r#"<!doctype html><body style="margin:0">
+         <div><math><mfrac><mn>123</mn><mn>456</mn></mfrac></math></div>
+         <div><math><msqrt><mn>789</mn></msqrt></math></div>"#,
+            60,
+            8.,
+            16.,
+        );
+        let rows = painted_rows(&out);
+        let at = |word: &str| {
+            rows.iter()
+                .position(|(_, s)| s.contains(word))
+                .unwrap_or_else(|| panic!("{word} in {rows:?}"))
+        };
+        assert!(at("123") < at("─") && at("─") < at("456"));
+        assert!(at("456") < at("√") && at("456") < at("789"));
+    }
+
+    #[test]
+    fn mathml_and_html_table_cells_align_baselines_in_physical_rtl_columns() {
+        let html = r#"<!doctype html>
+            <math><mtable dir=rtl><mtr>
+                <mtd><mspace id=x width="10px" height="40px" depth="0px"/></mtd>
+                <mtd><mspace id=y width="10px" height="0px" depth="40px"/></mtd>
+            </mtr></mtable></math>
+            <table dir=rtl style="border-collapse:collapse"><col style="width:100px"><col style="width:40px">
+              <tr style="vertical-align:baseline">
+              <td id=a><img id=i width=10 height=30></td><td id=b><img id=j width=10 height=10></td>
+              </tr><tr><td id=c colspan=2>span</td></tr>
+            </table>
+            <math><mrow id=held style="contain:size;contain-intrinsic-inline-size:111px"><mn>2</mn></mrow></math>"#;
+        let dom = Dom::parse_document(html);
+        let layout = lay_graphical(html, 640., &HashMap::new());
+        let r = |id| layout.boxes[&dom.get_by_id(id).unwrap()];
+        assert!(r("x").left > r("y").left);
+        assert!((r("x").top + 40. - r("y").top).abs() < 0.1);
+        assert!(r("a").left > r("b").left && r("a").width > r("b").width);
+        assert!((r("i").top + 30. - r("j").top - 10.).abs() < 0.1);
+        assert!((r("c").left - r("b").left).abs() < 0.1);
+        assert_eq!(r("held").width, 111.);
     }
 
     #[test]

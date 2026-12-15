@@ -2306,6 +2306,29 @@ fn paint_fragment_in_scope(
     if fragment.flow.hidden || fragment.flow.elided {
         return;
     }
+    if let FragKind::MathBar(owner) = fragment.kind {
+        if builder.dom.visibility_hidden(owner) || builder.content_skipped(owner, true) {
+            return;
+        }
+        let depth = builder.push_scroll_content_chain(owner);
+        let area = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
+        let clip = builder.effective_clip(owner, fragment.clip);
+        if let Some(rect) = clip {
+            builder.push_marquee_content(owner, DisplayCommand::PushClip(PaintShape::Rect(rect)));
+        }
+        builder.push_marquee_content(
+            owner,
+            DisplayCommand::Fill {
+                shape: PaintShape::Rect(area),
+                brush: PaintBrush::Solid(text_color(builder.dom, owner, false)),
+            },
+        );
+        if clip.is_some() {
+            builder.push_marquee_content(owner, DisplayCommand::PopClip);
+        }
+        builder.pop_scroll_ancestors(depth);
+        return;
+    }
     if let Some(PaintStyle::Element(node)) = PaintStyle::of(fragment) {
         touch::record(builder, node, false);
     }

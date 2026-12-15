@@ -19750,6 +19750,7 @@ host_functions! {
     ("__worker_self_close", 0, host_worker_self_close, []),
     ("__dom_computed", 2, guarded_computed_style, [0]),
     ("__dom_rendered_text", 1, guarded_rendered_text, [0]),
+    ("__dom_selected_text", 5, guarded_selected_text, [0,1,3]),
     ("__dom_transition_events", 0, host_transition_events, []),
     ("__dom_animation_events", 0, host_animation_events, []),
     ("__dom_offset_style", 1, guarded_offset_style, [0]),
@@ -20767,6 +20768,7 @@ node_access_guards! {
     guarded_input = host_input, [0], Invalidate;
     guarded_computed_style = host_computed_style, [0], Invalidate;
     guarded_rendered_text = host_rendered_text, [0], Invalidate;
+    guarded_selected_text = host_selected_text, [0,1,3], Invalidate;
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
@@ -35076,6 +35078,31 @@ fn host_rendered_text<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
+    host_text_in_box(ctx, args, None)
+}
+
+fn host_selected_text<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let mut point = |i: usize| {
+        Some((
+            host_arg_node(&host_dom(ctx).borrow(), args, i)?,
+            args.get(i + 1)?.as_num_opt()? as u32,
+        ))
+    };
+    let (Some(start), Some(end)) = (point(1), point(3)) else {
+        return Ok(Value::Null);
+    };
+    host_text_in_box(ctx, args, Some([start, end]))
+}
+
+fn host_text_in_box<'s>(
+    ctx: &mut Ctx<'s>,
+    args: &[Value<'s>],
+    points: Option<[(crate::dom::NodeId, u32); 2]>,
+) -> Result<Value<'s>, Value<'s>> {
     let Some(root) = host_arg_node(&host_dom(ctx).borrow(), args, 0) else {
         return Ok(Value::Null);
     };
@@ -35093,7 +35120,11 @@ fn host_rendered_text<'s>(
         None
     };
     let text = read_layout_dependent_style(ctx, |dom| {
-        crate::layout2::rendered_text::get(dom, root, fragments.as_deref())
+        if let Some(points) = points {
+            crate::layout2::rendered_text::selected(dom, root, fragments.as_deref(), points)
+        } else {
+            crate::layout2::rendered_text::get(dom, root, fragments.as_deref())
+        }
     });
     Ok(text.map_or(Value::Null, |text| ctx.string_from_engine_text(text)))
 }
@@ -40514,9 +40545,70 @@ mod tests {
     }
 
     #[test]
+    fn mathml_anchor_uses_the_document_url_and_independent_focus_and_event_handlers() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+            document.body.innerHTML='<base href="https://example.org/path/"><math tabindex="-1"><a href="x">math</a></math>';
+            const m=document.querySelector('math'),a=m.firstChild;
+            const r=[a instanceof MathMLAnchorElement,a instanceof MathMLElement,String(a),a.href];
+            a.hash='section'; a.target='_self'; a.relList.add("noopener");
+            r.push(a.getAttribute("href"),a.target,a.rel,a.relList.supports("noopener"));
+            for(const f of [()=>new MathMLElement(1),()=>new MathMLAnchorElement(1),
+                ()=>Object.getOwnPropertyDescriptor(MathMLAnchorElement.prototype,'href').get.call(m)]){
+                try{f();r.push('accepted');}catch(e){r.push(e.name);}
+            }
+            __trust.systemFocusChanged(true);
+            m.focus();r.push(m.matches(':focus'),m===document.activeElement);
+            __trust.systemFocusChanged(false);
+            r.push(m.matches(':focus'),m===document.activeElement);
+            let handlers=[];
+            m.onwebkitanimationend=e=>handlers.push(e.type);
+            m.dispatchEvent(new Event('webkitanimationend'));
+            m.dispatchEvent(new Event('webkitAnimationEnd'));
+            m.onwebkitanimationend=null;
+            m.dispatchEvent(new Event('webkitAnimationEnd'));
+            m.setAttribute('onwebkittransitionend','this.setAttribute("result",event.type)');
+            m.dispatchEvent(new Event('webkitTransitionEnd'));
+            return r.concat(handlers,m.getAttribute('result')).join('|');
+        })()"#
+            ),
+            "true|true|[object MathMLAnchorElement]|https://example.org/path/x|https://example.org/path/x#section|_self|noopener|true|TypeError|TypeError|TypeError|true|true|false|true|webkitAnimationEnd|webkitTransitionEnd"
+        );
+    }
+
+    #[test]
+    fn mathml_selection_stringifies_rendered_characters_without_changing_range_or_copy() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+            document.body.innerHTML='<div><b>skip</b><math><mi>A</mi></math><span hidden>hide</span>'+
+                '<span style="text-transform:uppercase">abc</span><br><i>tail</i></div>';
+            const d=document.body.firstChild,s=getSelection(),a=d.children[1].firstChild.firstChild;
+            s.setBaseAndExtent(a,0,a,1);
+            const results=[String(s),String(s.getRangeAt(0))];
+            __trust.userCopy();
+            s.setBaseAndExtent(d,1,d,4); results.push(String(s));
+            s.setBaseAndExtent(d.lastChild.firstChild,2,a,0); results.push(String(s));
+            s.setBaseAndExtent(d.children[3].firstChild,1,d.children[3].firstChild,3); results.push(String(s));
+            return results.join('|');
+        })()"#
+            ),
+            "𝐴|A|𝐴ABC|𝐴ABC\nta|BC"
+        );
+        let writes = &engine.host_mut::<HostState>().unwrap().clipboard_requests;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].1.text.as_deref(), Some("A"));
+    }
+
+    #[test]
     fn selection_api_tracks_its_range_and_direction() {
         // Selection API #selection-interface: collapse/extend/setBaseAndExtent
-        // set the direction, toString() is the range's text, and
+        // set the direction, toString() is the rendered text, and
         // getComposedRanges() returns StaticRanges.
         let mut engine = platform_engine_with_body();
         assert_eq!(
@@ -40631,7 +40723,7 @@ mod tests {
                     return out.join('|');
                 })()"#
             ),
-            "\"First line of\\n  the paragraph\"|\"after break\"|\"two\"|\"e paragraph\""
+            "\"First line of the paragraph\"|\"after break\"|\"two\"|\"e paragraph\""
         );
     }
 
@@ -42184,11 +42276,11 @@ mod tests {
             const out=[a.innerText,b.innerText,c.innerText,d.innerText];
             getSelection().setBaseAndExtent(b.firstChild,0,b.firstChild,3);
             __trust.userCopy();
-            out.push(b.textContent,getSelection().toString());
+            out.push(b.textContent,getSelection().toString(),getSelection().getRangeAt(0).toString());
             return out.join('|');
         })()"#
             ),
-            "Hello-ǲUNGLE|ASSB|İＳＴＡＮＢＵＬ|ℎ|aßb|aßb"
+            "Hello-ǲUNGLE|ASSB|İＳＴＡＮＢＵＬ|ℎ|aßb|ASSB|aßb"
         );
         let written =
             std::mem::take(&mut engine.host_mut::<HostState>().unwrap().clipboard_requests);
@@ -49959,7 +50051,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 299, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 300, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

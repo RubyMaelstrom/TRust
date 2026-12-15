@@ -45,6 +45,7 @@ enum Part {
         transform: TextTransform,
     },
     Required(u8),
+    Unselectable,
     Hard(char),
     StartAtom,
     EndAtom,
@@ -189,6 +190,61 @@ fn next_mode(tag: &str, display: &str, svg: bool, mode: Contents) -> Contents {
     }
 }
 
+/// Selection API #dom-selection-stringifier. On each path up to the
+/// common ancestor, retain just the first/last intersecting child. This
+/// avoids creating wrappers and walking all preceding and following
+/// siblings on each Selection.toString() call.
+#[derive(Default)]
+struct Clip {
+    first: FxHashMap<NodeId, Option<NodeId>>,
+    last: FxHashMap<NodeId, Option<NodeId>>,
+    start: Option<(NodeId, u32)>,
+    end: Option<(NodeId, u32)>,
+}
+
+impl Clip {
+    fn new(dom: &Dom, root: NodeId, points: [(NodeId, u32); 2]) -> Option<Self> {
+        let mut clip = Self::default();
+        for (i, (mut id, offset)) in points.into_iter().enumerate() {
+            let bounds = if i == 0 {
+                &mut clip.first
+            } else {
+                &mut clip.last
+            };
+            if matches!(dom.node(id).data, NodeData::Text(_) | NodeData::CData(_)) {
+                if i == 0 {
+                    clip.start = Some((id, offset));
+                } else {
+                    clip.end = Some((id, offset));
+                }
+            } else {
+                let index = offset.checked_sub(i as u32);
+                bounds.insert(id, index.and_then(|v| dom.child_iter(id).nth(v as usize)));
+            }
+            while id != root {
+                let parent = dom.node(id).parent?;
+                bounds.insert(parent, Some(id));
+                id = parent;
+            }
+        }
+        Some(clip)
+    }
+    fn text(&self, node: NodeId, data: &str) -> std::ops::Range<usize> {
+        let mut range = 0..data.len();
+        if let Some((start, from)) = self.start
+            && node == start
+        {
+            range.start = advance_utf16(data, from);
+        }
+        if let Some((end, to)) = self.end
+            && node == end
+        {
+            range.end = advance_utf16(data, to);
+        }
+        range
+    }
+}
+
 struct Collector<'a> {
     dom: &'a Dom,
     parts: Vec<Part>,
@@ -241,8 +297,9 @@ impl Collector<'_> {
         last.is_none_or(|last| last == id)
     }
 
-    fn collect(&mut self, root: NodeId) {
+    fn collect(&mut self, root: NodeId, clip: Option<&Clip>) {
         let dom = self.dom;
+        let mut select = FxHashMap::default();
         let mut stack = vec![Step::Visit(root, Contents::Normal)];
         let may_skip = dom.may_have_content_visibility();
         while let Some(step) = stack.pop() {
@@ -268,11 +325,18 @@ impl Collector<'_> {
                     continue;
                 }
             };
-            if (may_skip && dom.inside_skipped_contents(node)) || unassigned(dom, node) {
+            let skip = may_skip
+                && if clip.is_some() {
+                    dom.inside_hidden_contents(node)
+                } else {
+                    dom.inside_skipped_contents(node)
+                };
+            if skip || unassigned(dom, node) {
                 continue;
             }
             if let NodeData::Text(data) | NodeData::CData(data) = &dom.node(node).data {
                 if data.is_empty()
+                    || clip.is_some_and(|c| c.text(node, data).is_empty())
                     || matches!(mode, Contents::Select | Contents::Optgroup | Contents::Svg)
                     || (mode == Contents::Table && data.chars().all(super::is_collapsible_space))
                 {
@@ -282,6 +346,16 @@ impl Collector<'_> {
                     continue;
                 };
                 if dom.visibility_hidden(parent) {
+                    continue;
+                }
+                if clip.is_some()
+                    && dom.user_select_memo(node, &mut select) == crate::dom::UserSelect::None
+                {
+                    // Exclude these glyphs from the selection only *after*
+                    // whitespace processing on either side of visible ink.
+                    if data.chars().any(|c| !super::is_collapsible_space(c)) {
+                        self.parts.push(Part::Unselectable);
+                    }
                     continue;
                 }
                 let white = WhiteSpace::of(dom, parent);
@@ -299,6 +373,9 @@ impl Collector<'_> {
                 continue;
             }
             let Some(tag) = dom.tag_name(node) else {
+                if node == root && clip.is_some() {
+                    children(dom, &mut stack, node, mode, clip);
+                }
                 continue;
             };
             if dom.is_hidden(node) {
@@ -348,6 +425,9 @@ impl Collector<'_> {
             let replaced = replaced(dom, node, name);
             if node != root && !omitted && display != "contents" && !dom.visibility_hidden(node) {
                 let required = match display.as_str() {
+                    // MathML operands participate in a math formatting
+                    // context. The outer math box determines line breaks.
+                    "block math" if tag != "math" => 0,
                     _ if name == "p" => 2,
                     "block" | "flow-root" | "list-item" | "table" | "flex" | "grid"
                     | "table-caption" => 1,
@@ -391,12 +471,27 @@ impl Collector<'_> {
             // generated and shadow content. A light child must still have a
             // box in the flat tree to contribute.
             let mode = next_mode(tag, &display, svg, mode);
-            let mut child = dom.node(node).last_child;
-            while let Some(id) = child {
-                stack.push(Step::Visit(id, mode));
-                child = dom.node(id).prev_sibling;
-            }
+            children(dom, &mut stack, node, mode, clip);
         }
+    }
+}
+
+fn children(dom: &Dom, stack: &mut Vec<Step>, node: NodeId, mode: Contents, clip: Option<&Clip>) {
+    let mut child = dom.node(node).last_child;
+    let mut first = dom.node(node).first_child;
+    if let Some(clip) = clip {
+        first = clip.first.get(&node).copied().unwrap_or(first);
+        child = clip.last.get(&node).copied().unwrap_or(child);
+        if first.is_none() {
+            return;
+        }
+    }
+    while let Some(id) = child {
+        stack.push(Step::Visit(id, mode));
+        if first == Some(id) {
+            break;
+        }
+        child = dom.node(id).prev_sibling;
     }
 }
 
@@ -471,6 +566,25 @@ fn advance_utf16(data: &str, offset: u32) -> usize {
 }
 
 pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) -> Option<String> {
+    collect_text(dom, root, fragments, None)
+}
+
+pub(crate) fn selected(
+    dom: &Dom,
+    root: NodeId,
+    fragments: Option<&LayoutFragments>,
+    points: [(NodeId, u32); 2],
+) -> Option<String> {
+    let clip = Clip::new(dom, root, points)?;
+    collect_text(dom, root, fragments, Some(&clip))
+}
+
+fn collect_text(
+    dom: &Dom,
+    root: NodeId,
+    fragments: Option<&LayoutFragments>,
+    clip: Option<&Clip>,
+) -> Option<String> {
     if !rendered_root(dom, root) {
         return None;
     }
@@ -479,7 +593,7 @@ pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) 
         parts: Vec::new(),
         last: FxHashMap::default(),
     };
-    collector.collect(root);
+    collector.collect(root, clip);
     let contexts = DomTextContexts::new(
         dom,
         collector.parts.iter().filter_map(|part| match part {
@@ -494,6 +608,7 @@ pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) 
     for part in collector.parts {
         match part {
             Part::Required(n) => out.boundary(n),
+            Part::Unselectable => out.space(),
             Part::Hard(c) => out.hard(c),
             Part::StartAtom => {
                 out.space();
@@ -513,9 +628,19 @@ pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) 
                     continue;
                 };
                 let collapsible = white.collapses_spaces();
-                let mut position = 0;
-                let mut original = 0;
-                let mut collapsed = 0;
+                let selected = clip.map_or(0..data.len(), |c| c.text(node, data));
+                if selected.start > 0 && collapsible {
+                    out.inline = !normalize(&data[..selected.start], white)
+                        .trim_end_matches(' ')
+                        .is_empty();
+                }
+                let mut position = selected.start;
+                let mut original = data[..position].encode_utf16().count() as u32;
+                let mut collapsed = if position > 0 && transform.needs_context() {
+                    normalize(&data[..position], white).len()
+                } else {
+                    0
+                };
                 let single = !transform.is_math() || data.chars().count() == 1;
                 let mut emit = |out: &mut Output, raw: &str, laid: Option<&str>| {
                     if raw.is_empty() {
@@ -546,13 +671,22 @@ pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) 
                         let start =
                             position + advance_utf16(&data[position..], run.start - original);
                         let end = start + advance_utf16(&data[start..], run.end - run.start);
+                        if end > selected.end {
+                            break;
+                        }
                         emit(&mut out, &data[position..start], None);
                         emit(&mut out, &data[start..end], Some(run.text));
                         position = end;
                         original = run.end;
                     }
                 }
-                emit(&mut out, &data[position..], None);
+                emit(&mut out, &data[position..selected.end], None);
+                if selected.end < data.len()
+                    && out.pending_space
+                    && !data[selected.end..].trim().is_empty()
+                {
+                    out.space();
+                }
             }
         }
     }

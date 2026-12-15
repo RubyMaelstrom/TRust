@@ -1470,6 +1470,13 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         } else {
             &self.strut
         };
+        // Quirks Mode #the-line-height-calculation-quirk. An empty
+        // inline with no inline-axis border or padding (including a br
+        // recorded for CSSOM) keeps its rect without growing this line.
+        // An otherwise empty forced line still receives its own strut.
+        let empty_boxes = self.cur_empty.iter().filter(|e| {
+            self.quirky_strut_root.is_none() || e.entry.edges[1] != 0. || e.entry.edges[2] != 0.
+        });
         // CSS 2 #line-height: top/bottom-aligned boxes constrain the whole
         // line's height, not its baseline ascent/descent. Counting a tall
         // top-aligned slide as an ascent adds an unnecessary descender gap.
@@ -1482,7 +1489,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 )
             })
             .map(Piece::layout_height)
-            .chain(self.cur_empty.iter().filter_map(|empty| {
+            .chain(empty_boxes.clone().filter_map(|empty| {
                 matches!(
                     empty.entry.vertical_align,
                     VerticalAlign::Top | VerticalAlign::Bottom
@@ -1500,7 +1507,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 VerticalAlign::TextBottom(descent) => p.layout_height() - descent,
                 _ => p.ascent,
             })
-            .chain(self.cur_empty.iter().map(|empty| {
+            .chain(empty_boxes.clone().map(|empty| {
                 let entry = empty.entry;
                 match entry.vertical_align {
                     VerticalAlign::Top | VerticalAlign::Bottom => 0.,
@@ -1524,7 +1531,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             })
             // CSS 2.2 §10.8.1: a line-height below the content area gives a
             // negative half-leading, so these depths can be negative.
-            .chain(self.cur_empty.iter().map(|empty| {
+            .chain(empty_boxes.clone().map(|empty| {
                 let entry = empty.entry;
                 let descent = entry.line_height - entry.baseline;
                 match entry.vertical_align {

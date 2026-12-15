@@ -179,6 +179,8 @@ pub(crate) enum Disp {
     Inline,
     /// A ruby container, possibly with a block-level wrapper (CSS Ruby 1).
     Ruby { block: bool },
+    /// MathML Core #the-display-math-value.
+    Math { block: bool },
     /// Block-level with a `::marker` (CSS Lists).
     ListItem,
     /// Flex container (`flex`/`inline-flex`).
@@ -200,6 +202,8 @@ pub(crate) fn display_of(dom: &Dom, id: NodeId) -> Disp {
     match d.as_str() {
         "none" => Disp::None,
         "contents" => Disp::Contents,
+        "block math" => Disp::Math { block: true },
+        "inline math" => Disp::Math { block: false },
         "ruby" => Disp::Ruby { block: false },
         "block ruby" => Disp::Ruby { block: true },
         "list-item" => Disp::ListItem,
@@ -2127,6 +2131,10 @@ impl InlineStyle {
             })
             .unwrap_or(TabSize::Spaces(8.0));
         s.ws = WhiteSpace::of(dom, id);
+        if dom.namespace_uri(id) == Some(crate::dom::mathml::NS) {
+            // MathML Core #css-styling: no soft line breaking inside a formula.
+            s.ws = WhiteSpace::Nowrap;
+        }
         s.wrap_style = WrapStyle::from_css(
             dom.computed_value_resolved(id, "text-wrap-style")
                 .as_deref(),

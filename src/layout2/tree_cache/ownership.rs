@@ -128,6 +128,10 @@ impl Ownership {
                             .map(|i| self.inline(i, &mut children))
                             .sum::<usize>()
                 }
+                Content::Math(m) => {
+                    size_of::<crate::layout2::math::MathBox>()
+                        + self.boxes(&m.children, &mut children)
+                }
                 Content::Atomic(atom) => atom_bytes(atom),
                 Content::Table(table) => {
                     for cell in &table.cells {

@@ -11,7 +11,13 @@ use skrifa::{
 };
 
 pub(crate) fn x_height(style: &TextStyle) -> f32 {
-    let shaped = super::shape("x", style);
+    glyph_height(style, false)
+}
+pub(crate) fn cap_height(style: &TextStyle) -> f32 {
+    glyph_height(style, true)
+}
+fn glyph_height(style: &TextStyle, cap: bool) -> f32 {
+    let shaped = super::shape(if cap { "H" } else { "x" }, style);
     let height = shaped.runs.first().and_then(|run| {
         let font =
             FontRef::from_index(run.font.data().data.as_ref(), run.font.collection_index()).ok()?;
@@ -21,12 +27,26 @@ pub(crate) fn x_height(style: &TextStyle) -> f32 {
             .copied()
             .map(NormalizedCoord::from_bits)
             .collect();
-        font.metrics(Size::new(run.font_size), coords.as_slice())
-            .x_height
+        let size = Size::new(run.font_size);
+        let metrics = font.metrics(size, coords.as_slice());
+        let metric = if cap {
+            metrics.cap_height
+        } else {
+            metrics.x_height
+        };
+        metric.filter(|h| h.is_finite() && *h > 0.).or_else(|| {
+            let glyph = run.glyphs.first()?;
+            if glyph.id == 0 {
+                return None;
+            }
+            font.glyph_metrics(size, coords.as_slice())
+                .bounds(skrifa::GlyphId::new(glyph.id))
+                .map(|b| b.y_max)
+        })
     });
     height
         .filter(|h| h.is_finite() && *h > 0.)
-        .unwrap_or(style.size * 0.5)
+        .unwrap_or(if cap { shaped.ascent } else { style.size * 0.5 })
 }
 
 struct Pen<'a> {

@@ -237,6 +237,7 @@ impl Flow<'_> {
             return 0.0;
         }
         match &b.content {
+            Content::Math(m) => self.math_width(b, m, &here),
             Content::RubyColumn(levels) => self.ruby_width(levels, &here),
             Content::Blocks(kids) => kids
                 .iter()

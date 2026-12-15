@@ -21,6 +21,7 @@
 //! margin, border and padding, the last only the end edge's — and the
 //! block-level boxes become their siblings (`Builder::split_inline`).
 
+mod math;
 mod ruby;
 
 use std::sync::Arc;
@@ -182,6 +183,7 @@ pub(crate) enum Content {
     Blocks(Vec<SharedBox>),
     /// A base and its attached readings, laid together on the parent line.
     RubyColumn(Vec<SharedBox>),
+    Math(Box<super::math::MathBox>),
     Inlines(Vec<Inline>),
     /// A block-level replaced element (`<img style="display:block">`).
     Atomic(Atom),
@@ -656,6 +658,9 @@ impl Builder<'_> {
         if disp == Disp::None {
             return Built::Skip;
         }
+        if let Disp::Math { block } = disp {
+            return self.math_element(id, tag, block);
+        }
         // HTML #the-wbr-element and Rendering #br-wbr-content. This
         // element never projects children, even after a scripted insertion.
         if tag == "wbr" && self.dom.is_html_element(id) {
@@ -852,7 +857,9 @@ impl Builder<'_> {
                     })
                 }
             }
-            Disp::None | Disp::Contents | Disp::Ruby { .. } => unreachable!("handled above"),
+            Disp::None | Disp::Contents | Disp::Ruby { .. } | Disp::Math { .. } => {
+                unreachable!("handled above")
+            }
         }
     }
 
@@ -1965,7 +1972,7 @@ impl Builder<'_> {
         // Rows in visual order (§17.2.1: header group → body/implicit rows →
         // footer group), placed on the grid with `colspan`/`rowspan`.
         let rows = self.table_cell_rows(id);
-        let (col_specs, col_boxes) = self.table_col_specs(id);
+        let (mut col_specs, mut col_boxes) = self.table_col_specs(id);
         let (placed, ncols, nrows, row_boxes) =
             self.build_grid(&rows, col_specs.len(), fixed_layout);
         let mut cells: Vec<TableCell> = placed
@@ -1978,6 +1985,18 @@ impl Builder<'_> {
                 colspan,
             })
             .collect();
+        // CSS 2.2 §17.5: resolve occupancy in logical order, then
+        // assign physical columns once, before collapsed border conflict
+        // resolution. Cell iteration stays in document order.
+        if style.rtl {
+            col_specs.resize(ncols, None);
+            col_specs.reverse();
+            col_boxes.resize(ncols, (None, None));
+            col_boxes.reverse();
+            for cell in &mut cells {
+                cell.col = ncols.saturating_sub(cell.col + cell.colspan);
+            }
+        }
         // CSS 2.2 §17.6.2: in the collapsing border model the used border
         // widths of the table and its cells come from the resolved grid
         // edges, so layout sizes every box from them. CSS Tables 3
@@ -2149,7 +2168,15 @@ impl Builder<'_> {
         for child in children {
             if self.table_child_display(child).as_deref() == Some("table-cell") {
                 self.flush_anonymous_table_cell(&mut pending, &mut cells);
-                cells.push(Arc::new(self.container(child, Disp::Block)));
+                if self.dom.namespace_uri(child) == Some(crate::dom::mathml::NS)
+                    && self.dom.tag_name(child) == Some("mtd")
+                {
+                    if let Built::Block(b) = self.math_element(child, "mtd", true) {
+                        cells.push(b);
+                    }
+                } else {
+                    cells.push(Arc::new(self.container(child, Disp::Block)));
+                }
             } else {
                 pending.push(child);
             }

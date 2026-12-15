@@ -86,6 +86,7 @@ pub(crate) struct TerminalPaintModel {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct TerminalNodePaint {
+    hide_math_bar: bool,
     parent: Option<NodeId>,
     clip_path: Option<super::clip_path::ClipPath>,
     tag: Option<String>,
@@ -296,6 +297,8 @@ impl TerminalPaintModel {
             nodes.insert(
                 node,
                 TerminalNodePaint {
+                    hide_math_bar: matches!(tag.as_deref(), Some("mfrac" | "msqrt" | "mroot"))
+                        && dom.visibility_hidden(node),
                     parent: dom.parent_flat(node),
                     clip_path: dom
                         .computed_value_resolved(node, "clip-path")
@@ -2804,6 +2807,35 @@ fn inflow_content(
         }
         if !matches!(c.kind, FragKind::Block | FragKind::TableCell(_)) {
             hit_op(c, ops, cw, ch, ox, oy, links);
+        }
+        if let FragKind::MathBar(owner) = c.kind {
+            if !dom.node(owner).is_some_and(|n| n.hide_math_bar) {
+                let width = (c.w / cw).round().clamp(1., f32::from(u16::MAX)) as u16;
+                ops.push(Op::Item {
+                    row: ((c.y - oy) / ch).round() as i64,
+                    col: ((c.x - ox) / cw).round() as i64,
+                    item: Item {
+                        col: 0,
+                        width,
+                        height: 1,
+                        text: "─".repeat(width as usize),
+                        kind: ItemKind::Text,
+                        image: None,
+                        emph: Default::default(),
+                        node: owner,
+                        link: dom.item_link(owner, &None),
+                        crop: false,
+                        pixelated: false,
+                        invisible: false,
+                        terminal_band: None,
+                        image_clip: None,
+                    },
+                    clip: clip_cells(c.clip, ox, oy, cw, ch),
+                    bounds: clipped_paint_bounds(c.x, c.y, c.x + c.w, c.y + c.h, c.clip),
+                    text_clip_resolved: false,
+                });
+            }
+            continue;
         }
         if let FragKind::Line(line) = &c.kind {
             if line.sideways {

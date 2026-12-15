@@ -176,6 +176,10 @@ pub(super) fn box_bytes_with(b: &BoxNode, child: &mut dyn FnMut(&SharedBox) -> u
                 is.capacity() * size_of::<Inline>()
                     + is.iter().map(|i| inline_bytes(i, child)).sum::<usize>()
             }
+            Content::Math(m) => {
+                size_of::<super::math::MathBox>()
+                    + boxes_bytes(&m.children, m.children.capacity(), child)
+            }
             Content::Atomic(a) => atom_bytes(a),
             Content::Table(t) => {
                 size_of::<super::tree::TableBox>()

@@ -981,6 +981,7 @@ pub(crate) mod audit {
 fn kind_name(kind: &FragKind) -> &'static str {
     match kind {
         FragKind::Block => "block",
+        FragKind::MathBar(_) => "math bar",
         FragKind::TableCell(_) => "cell",
         FragKind::Line(_) => "line",
         FragKind::Oof(..) => "oof",
@@ -1102,6 +1103,10 @@ fn chunk_key(fragment: &Frag) -> u64 {
     fragment.h.to_bits().hash(&mut hasher);
     match &fragment.kind {
         FragKind::Block => 0u8.hash(&mut hasher),
+        FragKind::MathBar(id) => {
+            5u8.hash(&mut hasher);
+            id.hash(&mut hasher);
+        }
         FragKind::TableCell(layers) => {
             1u8.hash(&mut hasher);
             layers.len().hash(&mut hasher);
@@ -1260,6 +1265,7 @@ pub(super) fn frag_shallow_eq(a: &Frag, b: &Frag) -> bool {
 fn kind_eq(a: &FragKind, b: &FragKind) -> bool {
     match (a, b) {
         (FragKind::Block, FragKind::Block) => true,
+        (FragKind::MathBar(a), FragKind::MathBar(b)) => a == b,
         (FragKind::TableCell(a), FragKind::TableCell(b)) => {
             a.len() == b.len()
                 && a.iter()
@@ -1339,6 +1345,7 @@ fn chunk_nodes(fragment: &Frag) -> Box<[NodeId]> {
         add(node);
     }
     match &fragment.kind {
+        FragKind::MathBar(node) => add(*node),
         FragKind::TableCell(layers) => {
             for (node, _) in layers.iter() {
                 add(*node);
@@ -1970,6 +1977,7 @@ mod tests {
             })
         );
         vary!(kind = FragKind::Fixed(1));
+        vary!(kind = FragKind::MathBar(1));
         vary!(kind = FragKind::TableCell(vec![(1, [0.0; 4])].into()));
         vary!(paint.position = Pos::Absolute);
         vary!(paint.overflow = [Overflow::Hidden, Overflow::Visible]);

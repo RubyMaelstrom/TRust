@@ -174,17 +174,28 @@ pub(super) fn resolve_contextual_font_units(
     property: &str,
     value: &str,
 ) -> Option<String> {
-    let font_size = property == "font-size";
     if !value.contains('\\')
-        && !value.as_bytes().windows(3).any(|candidate| {
-            candidate[0].is_ascii_digit()
-                && ([b"lh", b"ch", b"rl", b"rc"]
-                    .iter()
-                    .any(|prefix| candidate[1..].eq_ignore_ascii_case(*prefix))
-                    || font_size
-                        && [b"ca", b"ic", b"re", b"ri"]
-                            .iter()
-                            .any(|prefix| candidate[1..].eq_ignore_ascii_case(*prefix)))
+        && !value.as_bytes().windows(3).enumerate().any(|(i, t)| {
+            if !t[0].is_ascii_digit() {
+                return false;
+            }
+            match (t[1].to_ascii_lowercase(), t[2].to_ascii_lowercase()) {
+                (b'l', b'h')
+                | (b'c', b'h' | b'a')
+                | (b'r', b'l' | b'c' | b'i')
+                | (b'e', b'x')
+                | (b'i', b'c')
+                | (b'v', b'i' | b'b') => true,
+                (b'r', b'e') => value
+                    .as_bytes()
+                    .get(i + 3)
+                    .is_some_and(|b| b.eq_ignore_ascii_case(&b'x')),
+                (b's' | b'l' | b'd', b'v') => value
+                    .as_bytes()
+                    .get(i + 3)
+                    .is_some_and(|b| matches!(b.to_ascii_lowercase(), b'i' | b'b')),
+                _ => false,
+            }
         })
     {
         return None;
@@ -197,18 +208,21 @@ pub(super) fn resolve_contextual_font_units(
         property: Some(property),
         independent: false,
     };
-    let mut scales = [None; 9];
+    let mut scales = [None; 12];
     rewrite_lengths(value, |unit| {
         let index = match unit {
             "lh" => 0,
             "rlh" => 1,
             "ch" => 2,
             "rch" => 3,
-            "rex" if font_size => 4,
-            "cap" if font_size => 5,
-            "rcap" if font_size => 6,
-            "ic" if font_size => 7,
-            "ric" if font_size => 8,
+            "rex" => 4,
+            "cap" => 5,
+            "rcap" => 6,
+            "ic" => 7,
+            "ric" => 8,
+            "ex" => 9,
+            "vi" | "svi" | "lvi" | "dvi" => 10,
+            "vb" | "svb" | "lvb" | "dvb" => 11,
             _ => return None,
         };
         *scales[index].get_or_insert_with(|| values::length_scale(unit, &ctx))

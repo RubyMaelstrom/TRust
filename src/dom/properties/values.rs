@@ -104,10 +104,10 @@ pub(super) fn length_scale(unit: &str, ctx: &Context<'_>) -> Option<f64> {
             "em" => size,
             "ch" => crate::text::zero_advance(&style()),
             "ic" => crate::text::shape("水", &style()).advance,
-            // CSS Values permits the x-height fallback when measuring is
-            // impractical; cap uses actual font ascent.
-            "ex" => size * 0.5,
-            "cap" => crate::text::shape("H", &style()).ascent,
+            // CSS Values 4 #font-relative-lengths. Use the selected
+            // face, including variations, before falling back to half an em.
+            "ex" => crate::text::x_height(&style()),
+            "cap" => crate::text::cap_height(&style()),
             _ => return None,
         };
         return Some(f64::from(n));

@@ -1526,9 +1526,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parts = __dom_element_name(nodeIds.get(element)) || ["", null, null];
         return seedElementName(element, parts[0], parts[1], parts[2]);
     }
+    function constructElementWrapper(id, localName, namespace) {
+        const C = classFor(localName, namespace);
+        return namespace === MATHML_NS ? newNodeWrapper(C, id) : new C(id);
+    }
     function newElementWrapper(id, localName, namespace, prefix) {
         const wrapper = seedElementName(
-            new (classFor(localName, namespace))(id),
+            constructElementWrapper(id, localName, namespace),
             localName,
             namespace,
             prefix
@@ -1577,7 +1581,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // interface chain without adding a syscall to this hot path.
             const parts = __dom_element_name(id) || ["", null, null];
             w = seedElementName(
-                new (classFor(parts[0], parts[1]))(id),
+                constructElementWrapper(id, parts[0], parts[1]),
                 parts[0], parts[1], parts[2]
             );
             elementSlots.set(w, id);
@@ -4685,10 +4689,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const map = eventHandlerMaps.get(eventHandlerKey(target));
         return map ? map.get(name) : undefined;
     }
+    // HTML #event-handler-attributes uses lowercase IDL names but
+    // case-sensitive event types. DOM #concept-event-listener-invoke also
+    // tries these type names on trusted animation/transition events when
+    // this target has no listener of the modern type.
+    function eventHandlerType(name) {
+        switch (name) {
+        case "webkitanimationend": return "webkitAnimationEnd";
+        case "webkitanimationiteration": return "webkitAnimationIteration";
+        case "webkitanimationstart": return "webkitAnimationStart";
+        case "webkittransitionend": return "webkitTransitionEnd";
+        default: return name;
+        }
+    }
+    function legacyAnimationType(type) {
+        switch (type) {
+        case "animationend": return "webkitAnimationEnd";
+        case "animationiteration": return "webkitAnimationIteration";
+        case "animationstart": return "webkitAnimationStart";
+        case "transitionend": return "webkitTransitionEnd";
+        default: return null;
+        }
+    }
+    function handlerNameForType(type) {
+        if (type[0] !== "w" || !type.startsWith("webkit")) return type;
+        const name = type.toLowerCase();
+        return eventHandlerType(name) === type ? name : null;
+    }
     // HTML #deactivate-an-event-handler.
     function deactivateEventHandler(target, name, record) {
         record.value = null;
-        if (record.listener) removeL(target, name, record.listener, false);
+        if (record.listener) removeL(target, eventHandlerType(name), record.listener, false);
         record.listener = null;
         record.implicit = false;
     }
@@ -4715,7 +4746,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const listener = function (event) { return eventHandlerProcessing(target, name, event); };
         record.listener = listener;
         record.frame = trust.__activeFrame || null;
-        addL(target, name, listener, false);
+        addL(target, eventHandlerType(name), listener, false);
     }
     // HTML #event-handler-attributes: the IDL attribute setter. Web IDL
     // [LegacyTreatNonObjectAsNull]: a non-object value is null.
@@ -4915,6 +4946,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const eventSlots = internalsFor(ev);
         const type = eventSlots.eventType;
         const list = lsFor(cur, type);
+        const legacy = !list.length && legacyAnimationType(type);
+        if (legacy && messageApply(trustedEventHas, trustedEvents, [ev]) && !implicitEventHandler(cur, type)) {
+            eventSlots.eventType = legacy;
+            try { invokeListeners(cur, ev, capture); }
+            finally { eventSlots.eventType = type; }
+            return;
+        }
         const capN = list.length ? list.capN : 0;
         const hasListeners = capture ? capN > 0 : capN < list.length;
         const count = hasListeners ? list.length : 0;
@@ -4925,10 +4963,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // ordinary Array in source order without consulting Array species.
         const listeners = count > 1 ? messageApply(listenerListCopy, list, []) : null;
         if (!capture) {
-            const implicit = implicitEventHandler(cur, type);
+            const name = handlerNameForType(type);
+            const implicit = name && implicitEventHandler(cur, name);
             if (implicit) {
                 invokeEventListener(cur, ev, eventSlots,
-                    function (event) { return eventHandlerProcessing(cur, type, event); }, false, implicit.frame);
+                    function (event) { return eventHandlerProcessing(cur, name, event); }, false, implicit.frame);
                 if (eventSlots.stopNow) return;
             }
         }
@@ -20317,7 +20356,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const name = svgInterfaceName(local);
             C = name === "SVGElement" ? SVGElement : g[name] || SVGElement;
         } else if (namespace === MATHML_NS) {
-            C = MathMLElement;
+            C = localKey === "a" ? MathMLAnchorElement : MathMLElement;
         } else {
             C = Element;
         }
@@ -20331,10 +20370,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // parameter so the getter never captures a block-scoped loop local (trap
     // #6 hygiene). An href-less hyperlink has a null URL: protocol is ":" and
     // the other decomposition members are empty; setters are no-ops.
-    function urlPartDesc(i, readOnly) {
+    function checkHyperlink(receiver, C) {
+        const slots = internalsOf(receiver);
+        const valid = elementIdentity(receiver) !== undefined && (C === MathMLAnchorElement
+            ? slots.trustNS === MATHML_NS && slots.trustLN === "a"
+            : slots.trustNS === HTML_NS && slots.trustLN === (C === HTMLAreaElement ? "area" : "a"));
+        if (!valid) throw new TypeError("Illegal invocation");
+    }
+    function urlPartDesc(i, readOnly, C) {
         const d = { configurable: true, enumerable: true,
             get() {
-                const raw = this.getAttribute("href");
+                checkHyperlink(this, C);
+                const raw = reflectedValue(this, "href");
                 if (raw === null) return i === 1 ? ":" : "";
                 // HTML #concept-hyperlink-url-set: encoding-parse relative to
                 // the element's node document.
@@ -20344,7 +20391,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             } };
         if (!readOnly) {
             d.set = function (value) {
-                const raw = this.getAttribute("href");
+                checkHyperlink(this, C);
+                value = idlUSVString(value);
+                const raw = reflectedValue(this, "href");
                 if (raw === null) return;
                 const document = this.ownerDocument;
                 const u = encodingParseURL(raw, document ? document.baseURI : baseHref(), document);
@@ -20352,8 +20401,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const updated = __url_set(u[0], [
                     "", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin",
                     "username", "password",
-                ][i], String(value));
-                if (updated) this.setAttribute("href", updated[0]);
+                ][i], value);
+                if (updated) setReflectedValue(this, "href", updated[0]);
             };
         }
         return d;
@@ -20363,33 +20412,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // setter sets the href content attribute. `href` is the stringifier.
     function hyperlinkHref() {
         if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-        const raw = this.getAttribute("href");
+        const raw = reflectedValue(this, "href");
         if (raw === null) return "";
         const document = this.ownerDocument;
         const parsed = encodingParseURL(raw, document ? document.baseURI : baseHref(), document);
         return parsed ? parsed[0] : raw;
     }
-    function installUrlParts(Cls) {
+    function installUrlParts(Cls, math = false) {
         Object.defineProperty(Cls.prototype, "href", {enumerable: true, configurable: true,
-            get: { href() { return Reflect.apply(hyperlinkHref, this, []); } }.href,
+            get: { href() { checkHyperlink(this, Cls); return Reflect.apply(hyperlinkHref, this, []); } }.href,
             set: { href(value) {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-                this.setAttribute("href", idlUSVString(value));
+                checkHyperlink(this, Cls);
+                setReflectedValue(this, "href", idlUSVString(value));
             } }.href});
-        Object.defineProperty(Cls.prototype, "toString", {enumerable: true, configurable: true, writable: true,
-            value: { toString() { return Reflect.apply(hyperlinkHref, this, []); } }.toString});
-        Object.defineProperty(Cls.prototype, "protocol", urlPartDesc(1, false));
-        Object.defineProperty(Cls.prototype, "host", urlPartDesc(2, false));
-        Object.defineProperty(Cls.prototype, "hostname", urlPartDesc(3, false));
-        Object.defineProperty(Cls.prototype, "port", urlPartDesc(4, false));
-        Object.defineProperty(Cls.prototype, "pathname", urlPartDesc(5, false));
-        Object.defineProperty(Cls.prototype, "search", urlPartDesc(6, false));
-        Object.defineProperty(Cls.prototype, "hash", urlPartDesc(7, false));
-        Object.defineProperty(Cls.prototype, "origin", urlPartDesc(8, true));
+        if (!math) Object.defineProperty(Cls.prototype, "toString", {enumerable: true, configurable: true, writable: true,
+            value: { toString() { checkHyperlink(this, Cls); return Reflect.apply(hyperlinkHref, this, []); } }.toString});
+        Object.defineProperty(Cls.prototype, "protocol", urlPartDesc(1, false, Cls));
+        Object.defineProperty(Cls.prototype, "host", urlPartDesc(2, false, Cls));
+        Object.defineProperty(Cls.prototype, "hostname", urlPartDesc(3, false, Cls));
+        Object.defineProperty(Cls.prototype, "port", urlPartDesc(4, false, Cls));
+        Object.defineProperty(Cls.prototype, "pathname", urlPartDesc(5, false, Cls));
+        Object.defineProperty(Cls.prototype, "search", urlPartDesc(6, false, Cls));
+        Object.defineProperty(Cls.prototype, "hash", urlPartDesc(7, false, Cls));
+        Object.defineProperty(Cls.prototype, "origin", urlPartDesc(8, true, Cls));
         // HTML "API for hyperlink elements" (local whatwg/html@e5071a2):
         // HyperlinkElementUtils also exposes the URL's username and password.
-        Object.defineProperty(Cls.prototype, "username", urlPartDesc(9, false));
-        Object.defineProperty(Cls.prototype, "password", urlPartDesc(10, false));
+        Object.defineProperty(Cls.prototype, "username", urlPartDesc(9, false, Cls));
+        Object.defineProperty(Cls.prototype, "password", urlPartDesc(10, false, Cls));
     }
     installUrlParts(HTMLAnchorElement);
     installUrlParts(HTMLAreaElement);
@@ -25240,7 +25289,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             super(args[0]);
         }
     }
-    class MathMLElement extends Element {}
+    // MathML Core #linking-a. The anchor includes HyperlinkElementUtils
+    // and supplies href of its own, without HTML's href stringifier.
+    class MathMLElement extends Element {
+        constructor() { throw new TypeError("Illegal constructor"); }
+    }
+    class MathMLAnchorElement extends MathMLElement {}
+    installUrlParts(MathMLAnchorElement, true);
+    for (const C of [MathMLElement, MathMLAnchorElement]) {
+        Object.defineProperty(C.prototype, Symbol.toStringTag, {value: C.name, configurable: true});
+        Object.defineProperty(g, C.name, {value: C, writable: true, configurable: true});
+    }
     // (HTMLInputElement/HTMLSelectElement/… are defined with their real per-
     // interface bodies right after Element, above — not empty stubs anymore.)
 
@@ -26649,7 +26708,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         defineWindowAttribute("customElements", "readonly", () => currentCustomElementRegistry());
     }
     g.SVGElement = SVGElement;
-    g.MathMLElement = MathMLElement;
     g.HTMLInputElement = HTMLInputElement; g.HTMLSelectElement = HTMLSelectElement;
     g.HTMLTextAreaElement = HTMLTextAreaElement; g.HTMLFormElement = HTMLFormElement;
     // Web IDL #js-iterable: HTML's HTMLFormElement `getter Element (unsigned
@@ -27134,6 +27192,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ["HTMLTableRowElement","bgColor",0,"sn"], ["HTMLUListElement","compact",0,"b"],
         ["HTMLUListElement","type",0,"s"], ["MathMLElement","autofocus",0,"b"],
         ["MathMLElement","tabIndex",0,"l","S"],
+        ["MathMLAnchorElement","hreflang",0,"s"], ["MathMLAnchorElement","type",0,"s"],
+        ["MathMLAnchorElement","target",0,"s"], ["MathMLAnchorElement","rel",0,"s"],
+        ["MathMLAnchorElement","relList","rel","tl"], ["MathMLAnchorElement","download",0,"s"],
+        ["MathMLAnchorElement","ping",0,"u"],
     ];
     // HTML #rules-for-parsing-integers / #rules-for-parsing-non-negative-integers.
     function htmlInteger(value) {
@@ -27184,7 +27246,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         [["HTMLLinkElement"], "as", "as", {keywords: LINK_AS_KEYWORDS, missing: "", invalid: ""}],
         [["HTMLLinkElement", "HTMLImageElement", "HTMLMediaElement", "HTMLScriptElement"], "crossOrigin", "crossorigin", CROSS_ORIGIN],
         [["HTMLLinkElement", "HTMLImageElement", "HTMLIFrameElement", "HTMLScriptElement", "HTMLAnchorElement",
-            "HTMLAreaElement"], "referrerPolicy", "referrerpolicy", REFERRER_POLICY],
+            "HTMLAreaElement", "MathMLAnchorElement"], "referrerPolicy", "referrerpolicy", REFERRER_POLICY],
         [["HTMLLinkElement", "HTMLImageElement", "HTMLScriptElement"], "fetchPriority", "fetchpriority", FETCH_PRIORITY],
         [["HTMLImageElement"], "decoding", "decoding", {keywords: {sync: "sync", async: "async", auto: "auto"}, missing: "auto", invalid: "auto"}],
         [["HTMLImageElement", "HTMLIFrameElement"], "loading", "loading", LAZY_LOADING],
@@ -27463,6 +27525,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Web IDL attributes are enumerable accessors.
             if (!existing.enumerable) Object.defineProperty(C.prototype, idlName, {enumerable: true});
             return;
+        }
+        if (C === MathMLAnchorElement || C === HTMLAnchorElement || C === HTMLAreaElement) {
+            const {get, set} = descriptor;
+            descriptor = {
+                get: get && function () { checkHyperlink(this, C); return Reflect.apply(get, this, []); },
+                set: set && function (value) { checkHyperlink(this, C); Reflect.apply(set, this, [value]); },
+            };
         }
         const named = {get [idlName]() {}, set [idlName](value) {}};
         const names = Object.getOwnPropertyDescriptor(named, idlName);
@@ -34633,7 +34702,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 rangeOrder(boundary.endNode, boundary.endOffset, node, 0) !== -1;
         }
         // Selection API stringifier: the selected substring of a focused text
-        // control's value, otherwise the range's text.
+        // control's value, otherwise the rendered text (Selection API
+        // #dom-selection-stringifier). Range and plain-text copy preserve
+        // their separate DOM and CSS Text stringification behavior.
         toString() {
             const s = selectionState(this);
             const active = s.document.activeElement;
@@ -34642,7 +34713,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const selection = __dom_input(elementIdentity(active), "selection-get", null);
                 if (selection) return String(active.value).slice(selection[0], selection[1]);
             }
-            return s.range ? s.range.toString() : "";
+            if (!s.range) return "";
+            const r = rangeState(s.range);
+            if (rangeIsCollapsed(r)) return "";
+            let root = rangeCommonAncestor(r);
+            if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) root = rangeParent(root);
+            if (!root) return "";
+            return __dom_selected_text(nodeIds.get(root), nodeIds.get(r.startNode), r.startOffset,
+                nodeIds.get(r.endNode), r.endOffset) ?? "";
         }
     }
     for (const name of Object.getOwnPropertyNames(Selection.prototype)) {
@@ -34754,7 +34832,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 end++;
                 if (breaks.has(end)) break;
             }
-            if (granularity.endsWith("boundary")) return toPoint(forwards ? end : start);
+            if (granularity.endsWith("boundary")) {
+                // At a forced break a flattened offset has two DOM points.
+                // End on the preceding text, so the break stays unselected.
+                if (forwards && end > position) {
+                    const [last, offset] = toPoint(end - 1);
+                    return [last, offset + 1];
+                }
+                return toPoint(forwards ? end : start);
+            }
             if (forwards) {
                 let next = end;
                 while (next < text.length && newlines.has(next)) next++;
@@ -39769,7 +39855,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let breaks = 0;
         if (name === "p") breaks = 2;
         const float = computedOf(node, "float"), position = computedOf(node, "position");
-        if (BLOCK_LEVEL_DISPLAYS.test(display) || (float && float !== "none") ||
+        const mathOperand = display === "block math" && node.localName !== "math";
+        if ((!mathOperand && BLOCK_LEVEL_DISPLAYS.test(display)) || (float && float !== "none") ||
             position === "absolute" || position === "fixed") breaks = Math.max(breaks, 1);
         if (breaks) items.push(breaks);
         for (let i = 0; i < inner.length; i++) items.push(inner[i]);

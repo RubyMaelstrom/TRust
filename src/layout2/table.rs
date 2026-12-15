@@ -22,6 +22,13 @@ use super::style::{Align2, BOTTOM, InlineStyle, LEFT, RIGHT, TOP};
 use super::tree::{BoxNode, ColSpec, TableBox, declared_track_width};
 use super::value::{LENGTH_LIMIT, Len, Node};
 
+#[derive(Clone, Copy)]
+enum CellAlign {
+    Baseline,
+    Block(super::style::BlockContentAlign),
+    Offset(f32),
+}
+
 /// The resolved column geometry of a table.
 pub(super) struct TableCols {
     /// Per-column used width (px): the border-box width available to a
@@ -272,7 +279,10 @@ impl Flow<'_> {
             /// alignment distributes the rest of the row against (CSS 2.2
             /// §17.5.3), even when its 'height' made the cell taller.
             content_h: f32,
+            align: CellAlign,
+            baseline: f32,
         }
+        let mut row_baselines = vec![0_f32; nrows];
         let mut laid: Vec<Laid> = Vec::with_capacity(tb.cells.len());
         for cell in &tb.cells {
             let end = (cell.col + cell.colspan).min(ncols);
@@ -308,7 +318,16 @@ impl Flow<'_> {
                 }
                 _ => natural,
             };
+            let align = self.cell_align(cell.b.node);
+            let mut baseline = 0.;
+            if matches!(align, CellAlign::Baseline) && cell.row < nrows {
+                baseline = super::flow::first_baseline(&frag)
+                    .unwrap_or_else(|| content_h - s.border[BOTTOM] - self.pad(s, BOTTOM, cell_w));
+                row_baselines[cell.row] = row_baselines[cell.row].max(baseline);
+            }
             laid.push(Laid {
+                align,
+                baseline,
                 frag,
                 anchors: anc,
                 cell_w,
@@ -350,13 +369,22 @@ impl Flow<'_> {
             })
             .collect();
 
-        // Row heights (§17.5.3): the tallest single-row cell sets each row; a
+        // CSS 2.2 §17.5.3: space above each baseline-aligned cell is
+        // part of the height needed in its row or row span. The tallest
+        // single-row cell (including this space) sets each row; a
         // row-spanning cell whose box exceeds its spanned rows pushes the
         // deficit onto its last row.
+        let required = |l: &Laid, row: usize| {
+            if matches!(l.align, CellAlign::Baseline) {
+                l.frag.h.max(l.content_h + row_baselines[row] - l.baseline)
+            } else {
+                l.frag.h
+            }
+        };
         let mut row_h = vec![0.0f32; nrows];
         for (cell, l) in tb.cells.iter().zip(&laid) {
             if cell.rowspan <= 1 && cell.row < nrows {
-                row_h[cell.row] = row_h[cell.row].max(l.frag.h);
+                row_h[cell.row] = row_h[cell.row].max(required(l, cell.row));
             }
         }
         // A row's own 'height' is also a minimum (HTML maps `tr height`).
@@ -383,7 +411,7 @@ impl Flow<'_> {
             if end <= cell.row {
                 continue;
             }
-            let need = l.frag.h;
+            let need = required(l, cell.row);
             let have: f32 =
                 row_h[cell.row..end].iter().sum::<f32>() + bs_y * (end - cell.row - 1) as f32;
             if need > have {
@@ -446,7 +474,15 @@ impl Flow<'_> {
             {
                 size[0] = l.frag.w;
             }
-            let dy_valign = self.cell_valign_offset(cell.b.node, l.content_h, span_h);
+            let slack = span_h - l.content_h;
+            let dy_valign = match l.align {
+                CellAlign::Baseline => row_baselines[cell.row] - l.baseline,
+                CellAlign::Block(align) => align.offset(slack),
+                CellAlign::Offset(fraction) => slack.max(0.) * fraction,
+            };
+            if let Some(baseline) = &mut l.frag.flow.baseline {
+                *baseline += dy_valign;
+            }
             // §9.4.3 relative offset / transform translation — a cell's CB for
             // percentages is its own box.
             let (rx, ry) = self.paint_offset(&cell.b.style, l.cell_w, Some(span_h), &mut l.frag);
@@ -774,39 +810,34 @@ impl Flow<'_> {
         length.resolve(table_h).filter(|height| *height > 0.0)
     }
 
-    /// Vertical offset of a cell within its (possibly taller) row band (CSS
-    /// 2.1 §17.5.4 + the HTML rendering hints): author `vertical-align` beats
-    /// the `valign` presentational hint; an undeclared cell inherits through
-    /// its row and row group (the UA `td,th,tr { vertical-align: inherit }` +
-    /// `thead,tbody,tfoot { vertical-align: middle }`), so a bare cell defaults
-    /// to MIDDLE. `baseline`/inline-only values ≈ top in the cell line model.
-    fn cell_valign_offset(&self, cell: NodeId, cell_h: f32, span_h: f32) -> f32 {
-        // Anonymous cells have initial (baseline) alignment, not HTML's
-        // td/th presentational hints, and no DOM identity to query.
+    /// CSS 2.2 §17.5.3. HTML cells inherit alignment through the row
+    /// and its group. CSS anonymous cells, MathML and ordinary CSS cells
+    /// have initial baseline alignment.
+    fn cell_align(&self, cell: NodeId) -> CellAlign {
         if cell == super::NO_NODE {
-            return 0.0;
+            return CellAlign::Baseline;
         }
-        // CSS Box Alignment 3 #distribution-block: a table cell's
-        // `align-content` other than `normal` replaces its vertical-align.
         if let Some(align) = super::style::block_content_align(self.dom, cell) {
-            return align.offset(span_h - cell_h);
+            return CellAlign::Block(align);
         }
-        let slack = (span_h - cell_h).max(0.0);
-        if slack <= 0.0 {
-            return 0.0;
-        }
-        let mut v = None;
+        let html =
+            self.dom.is_html_element(cell) && matches!(self.dom.tag_name(cell), Some("td" | "th"));
         let mut cur = Some(cell);
         while let Some(n) = cur {
-            v = self
-                .dom
-                .computed_style(n, "vertical-align")
-                .or_else(|| self.dom.attr(n, "valign").map(str::to_owned))
-                .map(|s| s.trim().to_ascii_lowercase());
-            if v.is_some() {
+            if let Some(value) = self.dom.computed_style(n, "vertical-align").or_else(|| {
+                html.then(|| self.dom.attr(n, "valign").map(str::to_owned))
+                    .flatten()
+            }) {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "top" => return CellAlign::Offset(0.),
+                    "middle" => return CellAlign::Offset(0.5),
+                    "bottom" => return CellAlign::Offset(1.),
+                    "inherit" => {}
+                    _ => return CellAlign::Baseline,
+                }
+            } else if !html {
                 break;
             }
-            // Climb cell → row → row group only.
             cur = self.dom.parent_composed(n).filter(|&p| {
                 matches!(
                     self.dom.tag_name(p),
@@ -814,11 +845,10 @@ impl Flow<'_> {
                 )
             });
         }
-        match v.as_deref() {
-            Some("bottom") => slack,
-            Some("top" | "baseline") => 0.0,
-            Some("middle") | None => slack / 2.0,
-            _ => 0.0,
+        if html {
+            CellAlign::Offset(0.5)
+        } else {
+            CellAlign::Baseline
         }
     }
 
