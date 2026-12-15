@@ -95,7 +95,9 @@ impl AncestorKey {
         let mut current = dom.parent_composed(node);
         while let Some(ancestor) = current {
             if match self {
-                Self::Tag(tag) => dom.tag_name(ancestor) == Some(tag.as_str()),
+                Self::Tag(tag) => dom
+                    .tag_name(ancestor)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(tag)),
                 Self::Id(id) => dom.attr(ancestor, "id") == Some(id.as_str()),
                 Self::Class(class) => {
                     dom.tag_name(ancestor).is_some()
@@ -181,13 +183,15 @@ impl Step {
     }
 
     fn matches(&self, dom: &Dom, node: NodeId, changed: NodeId, name: &str) -> bool {
-        dom.tag_name(node)
-            .is_some_and(|tag| self.tag.as_ref().is_none_or(|want| want == tag))
-            && (node == changed && name == "id"
-                || self
-                    .id
-                    .as_ref()
-                    .is_none_or(|id| dom.attr(node, "id") == Some(id)))
+        dom.tag_name(node).is_some_and(|tag| {
+            self.tag
+                .as_ref()
+                .is_none_or(|want| want.eq_ignore_ascii_case(tag))
+        }) && (node == changed && name == "id"
+            || self
+                .id
+                .as_ref()
+                .is_none_or(|id| dom.attr(node, "id") == Some(id)))
             && (node == changed && name == "class"
                 || if self.any_class {
                     self.classes
@@ -439,6 +443,8 @@ impl Dependencies {
         let path = guarded_path.as_slice();
         // Keep this exhaustive: adding a selector requires a dependency choice.
         let Compound {
+            source_tag: _,
+            namespace: _,
             tag,
             id,
             classes,
@@ -810,11 +816,10 @@ impl Dependencies {
     ) -> Option<()> {
         let node = changed;
         for route in routes {
-            if route
-                .source_tag
-                .as_ref()
-                .is_some_and(|tag| dom.tag_name(node) != Some(tag.as_str()))
-            {
+            if route.source_tag.as_ref().is_some_and(|tag| {
+                !dom.tag_name(node)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(tag))
+            }) {
                 continue;
             }
             let mut current = vec![node];

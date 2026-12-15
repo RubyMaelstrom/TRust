@@ -212,7 +212,9 @@ impl AncestorMatches {
             let matches = match kind {
                 0 => dom.matches_classes(node, std::slice::from_ref(&entry.name), context.classes),
                 1 => dom.attr(node, "id") == Some(value),
-                _ => dom.tag_name(node) == Some(value),
+                _ => dom
+                    .tag_name(node)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(value)),
             };
             if matches {
                 if self.entries == Self::MAX_EDGES {
@@ -290,7 +292,11 @@ fn key_hash(kind: u8, value: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = rustc_hash::FxHasher::default();
     kind.hash(&mut hash);
-    value.hash(&mut hash);
+    if kind == 2 && value.bytes().any(|b| b.is_ascii_uppercase()) {
+        value.to_ascii_lowercase().hash(&mut hash);
+    } else {
+        value.hash(&mut hash);
+    }
     hash.finish()
 }
 

@@ -282,7 +282,7 @@ impl KeyIndex {
         !self.by_tag.is_empty()
             && dom
                 .tag_name(node)
-                .and_then(|tag| self.by_tag.get(tag))
+                .and_then(|tag| super::tag_bucket(&self.by_tag, tag))
                 .is_some_and(|indices| indices.iter().any(|&index| visit(index)))
     }
 
@@ -342,12 +342,12 @@ impl StructureGuard {
             let Some(((direct_parent, tag, id, classes), rest)) = parts.split_last() else {
                 return true;
             };
-            if !dom
-                .tag_name(node)
-                .is_some_and(|name| tag.as_ref().is_none_or(|tag| tag == "*" || tag == name))
-                || id
-                    .as_ref()
-                    .is_some_and(|id| dom.attr(node, "id") != Some(id))
+            if !dom.tag_name(node).is_some_and(|name| {
+                tag.as_ref()
+                    .is_none_or(|tag| tag == "*" || tag.eq_ignore_ascii_case(name))
+            }) || id
+                .as_ref()
+                .is_some_and(|id| dom.attr(node, "id") != Some(id))
                 || !dom.matches_classes(node, classes)
             {
                 return false;
@@ -895,6 +895,8 @@ fn logical_arguments(compound: &Compound) -> impl Iterator<Item = &Complex> {
 /// The caller handles logical and structural tests in its own tree context.
 fn local_element_tests(compound: &Compound) -> bool {
     let Compound {
+        source_tag: _,
+        namespace: _,
         tag: _,
         id: _,
         classes: _,
@@ -1106,7 +1108,7 @@ impl RelationalDependency {
         dom.tag_name(node).is_some_and(|tag| {
             self.tag
                 .as_ref()
-                .is_none_or(|want| want == "*" || want == tag)
+                .is_none_or(|want| want == "*" || want.eq_ignore_ascii_case(tag))
                 && self
                     .id
                     .as_ref()
@@ -1572,6 +1574,8 @@ impl SelectorDependencies {
         let anchor = outer.and(compound);
         // Exhaustive so future selector forms require a dependency decision.
         let Compound {
+            source_tag: _,
+            namespace: _,
             tag: _,
             id: _,
             classes: _,

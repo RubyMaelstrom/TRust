@@ -153,6 +153,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // #a-promise-rejected-with use the realm's intrinsic %Promise%: the
     // Window's platform steps call these captures, never the replaceable
     // global Promise or its statics.
+    const setForwardedAttribute = Reflect.set;
     const PlatformPromise = Promise, platformPromiseResolve = Promise.resolve;
     const platformPromiseReject = Promise.reject, platformPromiseThen = Promise.prototype.then;
     const resolvedPromise = value => messageApply(platformPromiseResolve, PlatformPromise, [value]);
@@ -11944,13 +11945,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             this.insertAdjacentElement(String(p).toLowerCase(), document.createTextNode(String(text)));
         }
         get style() { if (!internalsFor(this).style) internalsFor(this).style = styleFor(this); return internalsFor(this).style; }
-        // `.sheet` (<style>/<link> CSSOM) moved to HTMLStyleElement/HTMLLinkElement.
-        // `el.style = "color:red"` — the [PutForwards=cssText] behaviour: assigning
-        // a string to .style sets inline cssText (a getter-only .style throws in
-        // strict mode, which silently broke YouTube's renderers in attr callbacks).
-        set style(v) {
-            if (v === null || v === undefined || String(v).trim() === "") this.removeAttribute("style");
-            else this.setAttribute("style", String(v));
+        // CSSOM #dom-elementcssinlinestyle-style and Web IDL
+        // [PutForwards=cssText]. Even an empty declaration block writes
+        // the empty style attribute, which can itself affect selectors.
+        set style(value) {
+            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+            setForwardedAttribute(this.style, "cssText", value);
         }
         get dataset() {
             if (!internalsFor(this).ds) {

@@ -128,6 +128,7 @@ impl Cache {
                 media,
                 &mut after,
                 "",
+                None,
             );
             let mut fresh = Entry {
                 hash,

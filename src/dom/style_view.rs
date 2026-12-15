@@ -190,8 +190,22 @@ impl<'a> NodesRef<'a> {
         };
         attrs
             .iter()
-            .filter(|attribute| attribute.name.ns.is_empty())
-            .map(|attribute| (attribute.name.local.as_ref(), attribute.value.as_ref()))
+            .filter(|a| a.name.ns.is_empty())
+            .map(|a| (a.name.local.as_ref(), a.value.as_ref()))
+    }
+
+    #[inline]
+    pub(super) fn selector_attrs(
+        self,
+        id: NodeId,
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
+        let attrs = match &self.0[id].data {
+            NodeData::Element { attrs, .. } => attrs.as_slice(),
+            _ => &[],
+        };
+        attrs
+            .iter()
+            .map(|a| (a.name.ns.as_ref(), a.name.local.as_ref(), a.value.as_ref()))
     }
 
     /// Every attribute's local name, in source order.
@@ -245,6 +259,7 @@ pub(super) struct ViewState<'a> {
     pub(super) element_states: &'a FxHashMap<NodeId, input::ElementState>,
     pub(super) render_live: bool,
     pub(super) document_modes: &'a FxHashMap<NodeId, QuirksMode>,
+    pub(super) document_content_types: &'a FxHashMap<NodeId, String>,
     pub(super) document_encodings: &'a FxHashMap<NodeId, &'static encoding_rs::Encoding>,
     pub(super) cssom_inline: &'a FxHashMap<NodeId, cssom::Declarations>,
     pub(super) manual_slots: &'a slotting::ManualSlots,
@@ -294,6 +309,7 @@ impl Dom {
                 element_states: &self.element_states,
                 render_live: self.render_live,
                 document_modes: &self.document_modes,
+                document_content_types: &self.document_content_types,
                 document_encodings: &self.document_encodings,
                 cssom_inline: &self.cssom_inline,
                 manual_slots: &self.manual_slots,

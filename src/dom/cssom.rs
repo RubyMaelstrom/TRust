@@ -2113,72 +2113,107 @@ pub(crate) fn operation(op: &str, text: &str, extra: &str) -> Value {
     }
 }
 
+fn serialize_attribute(block: &mut cssparser::Parser<'_>) -> Option<String> {
+    let mut out = String::from("[");
+    block.skip_whitespace();
+    // `[ns|name]`, `[*|name]`, `[|name]` or `[name]`.
+    let first = block.next().ok()?.clone();
+    let name = match first {
+        cssparser::Token::Ident(name) => {
+            if block.try_parse(|p| p.expect_delim('|')).is_ok() {
+                properties::identifier_text_into(&name, &mut out);
+                out.push('|');
+                block.expect_ident_cloned().ok()?
+            } else {
+                name
+            }
+        }
+        cssparser::Token::Delim('*') => {
+            block.expect_delim('|').ok()?;
+            out.push_str("*|");
+            block.expect_ident_cloned().ok()?
+        }
+        cssparser::Token::Delim('|') => {
+            out.push('|');
+            block.expect_ident_cloned().ok()?
+        }
+        _ => return None,
+    };
+    properties::identifier_text_into(&name, &mut out);
+    block.skip_whitespace();
+    if block.is_exhausted() {
+        out.push(']');
+        return Some(out);
+    }
+    out.push_str(match block.next().ok()? {
+        cssparser::Token::Delim('=') => "=",
+        cssparser::Token::IncludeMatch => "~=",
+        cssparser::Token::DashMatch => "|=",
+        cssparser::Token::PrefixMatch => "^=",
+        cssparser::Token::SuffixMatch => "$=",
+        cssparser::Token::SubstringMatch => "*=",
+        _ => return None,
+    });
+    block.skip_whitespace();
+    let value = match block.next().ok()? {
+        cssparser::Token::Ident(value) | cssparser::Token::QuotedString(value) => value.clone(),
+        _ => return None,
+    };
+    let _ = cssparser::serialize_string(&value, &mut out);
+    block.skip_whitespace();
+    if let Ok(flag) = block.try_parse(|p| p.expect_ident_cloned()) {
+        if !flag.eq_ignore_ascii_case("i") && !flag.eq_ignore_ascii_case("s") {
+            return None;
+        }
+        out.push(' ');
+        out.push_str(&flag.to_ascii_lowercase());
+        block.skip_whitespace();
+    }
+    block.is_exhausted().then(|| {
+        out.push(']');
+        out
+    })
+}
+// Selectors 4 #invalid and #attribute-selectors. Validate attribute
+// grammar even in the text view of rules whose other features need no
+// style match. Leave forgiving lists to their own selector-list parser.
+pub(super) fn valid_attribute_selectors(source: &str) -> bool {
+    if !source.contains('[') {
+        return true;
+    }
+    let mut parser = cssparser::Parser::new(source);
+    let mut after = false;
+    while let Ok(token) = parser.next_including_whitespace() {
+        if after
+            && matches!(
+                token,
+                cssparser::Token::Ident(_) | cssparser::Token::Delim('*')
+            )
+        {
+            return false;
+        }
+        after = matches!(token, cssparser::Token::SquareBracketBlock);
+        if after {
+            let mut valid = false;
+            let result = parser.parse_nested_block(|p| {
+                valid = serialize_attribute(p).is_some();
+                Ok::<_, cssparser::ParseError<()>>(())
+            });
+            if !valid || result.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// CSSOM #serialize-a-selector for the parts TRust does not keep as written:
 /// an attribute selector serializes its name as an identifier and its value
 /// as a string (#serialize-a-simple-selector: `[lang|="en"]`, with a case
 /// flag as ` i`), and other strings (`:lang("en")`) as #serialize-a-string.
 pub(crate) fn serialize_selector_text(text: &str) -> String {
-    fn attribute(block: &mut cssparser::Parser<'_>) -> Option<String> {
-        let mut out = String::from("[");
-        block.skip_whitespace();
-        // `[ns|name]`, `[*|name]`, `[|name]` or `[name]`.
-        let first = block.next().ok()?.clone();
-        let name = match first {
-            cssparser::Token::Ident(name) => {
-                if block.try_parse(|p| p.expect_delim('|')).is_ok() {
-                    properties::identifier_text_into(&name, &mut out);
-                    out.push('|');
-                    block.expect_ident_cloned().ok()?
-                } else {
-                    name
-                }
-            }
-            cssparser::Token::Delim('*') => {
-                block.expect_delim('|').ok()?;
-                out.push_str("*|");
-                block.expect_ident_cloned().ok()?
-            }
-            cssparser::Token::Delim('|') => {
-                out.push('|');
-                block.expect_ident_cloned().ok()?
-            }
-            _ => return None,
-        };
-        properties::identifier_text_into(&name, &mut out);
-        block.skip_whitespace();
-        if block.is_exhausted() {
-            out.push(']');
-            return Some(out);
-        }
-        out.push_str(match block.next().ok()? {
-            cssparser::Token::Delim('=') => "=",
-            cssparser::Token::IncludeMatch => "~=",
-            cssparser::Token::DashMatch => "|=",
-            cssparser::Token::PrefixMatch => "^=",
-            cssparser::Token::SuffixMatch => "$=",
-            cssparser::Token::SubstringMatch => "*=",
-            _ => return None,
-        });
-        block.skip_whitespace();
-        let value = match block.next().ok()? {
-            cssparser::Token::Ident(value) | cssparser::Token::QuotedString(value) => value.clone(),
-            _ => return None,
-        };
-        let _ = cssparser::serialize_string(&value, &mut out);
-        block.skip_whitespace();
-        if let Ok(flag) = block.try_parse(|p| p.expect_ident_cloned()) {
-            if !flag.eq_ignore_ascii_case("i") && !flag.eq_ignore_ascii_case("s") {
-                return None;
-            }
-            out.push(' ');
-            out.push_str(&flag.to_ascii_lowercase());
-            block.skip_whitespace();
-        }
-        block.is_exhausted().then(|| {
-            out.push(']');
-            out
-        })
-    }
+    let uncommented = strip_css_comments(text);
+    let text = uncommented.trim();
     fn walk(parser: &mut cssparser::Parser<'_>, out: &mut String) {
         loop {
             let start = parser.position();
@@ -2195,7 +2230,7 @@ pub(crate) fn serialize_selector_text(text: &str) -> String {
                     let mut end = None;
                     let _ = parser.parse_nested_block(|block| {
                         let state = block.state();
-                        serialized = attribute(block);
+                        serialized = serialize_attribute(block);
                         if serialized.is_none() {
                             block.reset(&state);
                             let mut inner = String::new();
@@ -2270,7 +2305,7 @@ fn serialize_keyframes_name(name: &str) -> String {
 /// An `@namespace` prelude, `<namespace-prefix>? [ <string> | <url> ]`
 /// (CSS Namespaces 3 #syntax): its prefix (empty without one) and its
 /// namespace URL, with string escapes resolved. `None` when invalid.
-fn namespace_prelude(text: &str) -> Option<(String, String)> {
+pub(super) fn namespace_prelude(text: &str) -> Option<(String, String)> {
     let mut parser = cssparser::Parser::new(text);
     parser.skip_whitespace();
     let prefix = parser
@@ -2279,7 +2314,11 @@ fn namespace_prelude(text: &str) -> Option<(String, String)> {
         .unwrap_or_default();
     parser.skip_whitespace();
     let url = parser
-        .try_parse(|p| p.expect_string_cloned().map(|s| s.to_string()))
+        .try_parse(|p| {
+            let value = p.expect_string_cloned()?;
+            p.expect_exhausted()?;
+            Ok::<_, cssparser::BasicParseError>(value.to_string())
+        })
         .ok()
         .or_else(|| {
             crate::dom::css_url_prefix(&text[parser.position().byte_index()..])

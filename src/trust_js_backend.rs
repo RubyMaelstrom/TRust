@@ -42801,6 +42801,109 @@ mod tests {
     }
 
     #[test]
+    fn selector_html_attribute_case_is_scoped_to_sheets_and_null_namespace() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const div = document.body.appendChild(document.createElement("div"));
+                div.setAttributeNS("urn:x","x:lang","EN");
+                div.setAttributeNS("urn:x","x:Foo","yes");
+                const style = text => {
+                    const element = document.head.appendChild(document.createElement("style"));
+                    element.textContent = text;
+                    return element.sheet;
+                };
+                style('@namespace p "urn:x"; @media all {[p|lang="en" i] {width: 42px}}'+
+                    '[p|lang="en"] {width: 13px} [P|lang] {height: 3px} [p|Foo] {height: 5px}');
+                style('[p|lang] {height: 4px}');
+                const values = [div.matches("[*|lang=en]"),div.matches("[*|lang=en i]"),
+                    div.matches("[lang]"),div.matches("[*|foo]"),getComputedStyle(div).width,
+                    getComputedStyle(div).height];
+                div.style="";values.push(div.matches("[style]"),div.matches('[style=""]'));
+                const sheet = style('[lang="value" I s]{} [lang=html]{}');
+                values.push(sheet.cssRules.length);
+                sheet.cssRules[0].selectorText = '[id="test" /**/ i] /*ignored*/';
+                values.push(sheet.cssRules[0].selectorText);
+                return values.join("|");
+            })()"#
+            ),
+            r#"false|true|false|false|42px|5px|true|true|1|[id="test" i]"#
+        );
+    }
+
+    #[test]
+    fn selector_html_attribute_case_uses_the_node_document_and_explicit_flags() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const htmlNS="http://www.w3.org/1999/xhtml", xml=new Document();
+            const a=document.createElement("a");
+            a.hreflang="hEy";
+            if (!a.hasAttribute("hreflang")) a.setAttribute("hreflang","hEy");
+            const out=[];
+            for (const [op,actual,needle] of [
+                ["=","hEy","HEY"],["^=","hEy","HE"],["$=","hEy","EY"],
+                ["*=","ahEy!","HEY"],["~=","z hEy w","HEY"],["|=","heY-uk","HEY"]]) {
+                a.setAttribute("hreflang",actual);
+                for (const flag of [""," i"," S"]) {
+                    const sel='A[HREFLANG'+op+needle+flag+']';
+                    out.push(+a.matches(sel));
+                }
+            }
+            a.setAttribute("hreflang","ÄZ");
+            out.push(+a.matches('[hreflang="äz"]'),+a.matches('[hreflang="Äz"]'));
+            a.setAttribute("data-x","Yes");
+            out.push(+a.matches("[DATA-X=yes]"),+a.matches("[DATA-X=yes I]"));
+            a.setAttribute("hreflang","HEY");
+            xml.adoptNode(a);
+            out.push(+a.matches("[hreflang=hey]"),+a.matches("[hreflang=hey i]"),+a.matches("[HREFLANG]"));
+            document.body.append(a);
+            out.push(+a.matches("[hreflang=hey]"));
+            const upper=document.createElementNS(htmlNS,"A");
+            out.push(+upper.matches("A"),+upper.matches("a"));
+            return out.join("");
+        })()"#
+            ),
+            "1101101101101101100101010100"
+        );
+    }
+
+    #[test]
+    fn selector_html_attribute_case_restyles_ancestors_and_preserves_svg_case() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const style=document.createElement('style');
+            style.textContent='A[HREFLANG^=en] span{width:37px} A[hreflang^=en s] span{height:13px}'+
+                'foreignObject[viewBox] div{width:57px} foreignobject div{width:97px}';
+            document.head.append(style);
+            const root=document.createElement("main");
+            root.innerHTML='<a hreflang="EN"><span></span></a><svg><foreignObject viewBox="ok"><div></div></foreignObject></svg>';
+            document.body.append(root);
+            const span=root.querySelector("span"), a=root.firstChild;
+            const width=n=>getComputedStyle(n).width;
+            const out=[width(span), getComputedStyle(span).height!=="13px",root.querySelectorAll("a[HREFLANG|=en]").length];
+            a.setAttribute("hreflang","fr");out.push(width(span)!=="37px");
+            a.setAttribute("hreflang","en");out.push(width(span),getComputedStyle(span).height);
+            const g=root.querySelector('foreignObject'), d=g.firstChild;
+            out.push(width(d),g.matches("[viewbox]"),root.querySelector("foreignobject")===null);
+            g.removeAttribute("viewBox");out.push(width(d)!=="57px");
+            g.setAttributeNS("urn:test","t:viewBox","ab");
+            out.push(g.matches("[viewBox]"),g.matches("[*|viewBox=AB i]"));
+            return out.join("|");
+        })()"#
+            ),
+            "37px|true|1|true|37px|13px|57px|false|true|true|false|true"
+        );
+    }
+
+    #[test]
     fn processing_instruction_attributes_track_data_clones_and_observers() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

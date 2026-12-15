@@ -17653,11 +17653,29 @@ impl<'a> StyleView<'a> {
         if c.root && tag != "html" {
             return false;
         }
-        if let Some(want) = &c.tag
-            && want != "*"
-            && want != tag
+        if !matches!(c.namespace, SelectorNamespace::Any)
+            && !c.namespace.matches(self.namespace_uri(id).unwrap_or(""))
         {
             return false;
+        }
+        let html_rules = || {
+            self.namespace_uri(id) == Some(HTML_NAMESPACE)
+                && !self
+                    .state
+                    .document_content_types
+                    .get(&self.nodes.owner_document(id))
+                    .is_some_and(|ty| crate::js::is_xml_mime_type(ty))
+        };
+        if let Some(want) = &c.tag
+            && want != "*"
+        {
+            let name = match &c.source_tag {
+                Some(source) if !html_rules() => source.as_ref(),
+                _ => want.as_str(),
+            };
+            if name != tag {
+                return false;
+            }
         }
         if let Some(want) = &c.id
             && self.attr(id, "id") != Some(want.as_str())
@@ -17667,14 +17685,16 @@ impl<'a> StyleView<'a> {
         if !self.matches_classes(id, &c.classes, scope.classes) {
             return false;
         }
-        for sel in &c.attrs {
-            match self.attr(id, &sel.name) {
-                None => return false,
-                Some(got) => {
-                    if !sel.matches(got) {
-                        return false;
-                    }
-                }
+        if !c.attrs.is_empty() {
+            // Lowercase, case-sensitive selectors never need a document
+            // lookup, e.g. the common [data-*] and [class] queries.
+            let html = c
+                .attrs
+                .iter()
+                .any(|a| a.source_name.is_some() || a.html_insensitive)
+                && html_rules();
+            if !c.attrs.iter().all(|sel| sel.matches(self.nodes, id, html)) {
+                return false;
             }
         }
         if !c
@@ -18549,7 +18569,7 @@ struct HasArg {
 /// combinator (`>`/`+`/`~`, default descendant) then a complex selector.
 /// Returns `None` (invalidating the list) for an unparsable argument, a
 /// pseudo-element, or a NESTED `:has()` (both invalid per Selectors 4).
-fn parse_relative(part: &str) -> Option<HasArg> {
+fn parse_relative(part: &str, namespaces: &SelectorNamespaces) -> Option<HasArg> {
     let part = part.trim();
     let mut chars = part.chars().peekable();
     let (comb, sibling) = match chars.peek() {
@@ -18562,7 +18582,7 @@ fn parse_relative(part: &str) -> Option<HasArg> {
         chars.next(); // consume the leading combinator
     }
     let rest: String = chars.collect();
-    let mut cx = parse_complex(rest.trim())?;
+    let mut cx = parse_resolved_complex(rest.trim(), namespaces, false)?;
     // A pseudo-element is invalid inside `:has()`; nested `:has()` too.
     if cx.0.iter().any(|(_, c)| c.has_pseudo_element()) || complex_uses_has(&cx.0) {
         return None;
@@ -18878,6 +18898,8 @@ pub(crate) enum GeneratedContent {
 #[derive(Default, PartialEq, Eq)]
 struct Compound {
     tag: Option<String>,
+    source_tag: Option<Box<str>>,
+    namespace: SelectorNamespace,
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<AttrSel>,
@@ -18976,8 +18998,10 @@ struct AttrSel {
     name: String,
     op: AttrOp,
     value: Option<String>,
-    /// `[attr=value i]` (Selectors 4): compare ASCII case-insensitively.
-    ci: bool,
+    source_name: Option<Box<str>>,
+    namespace: SelectorNamespace,
+    case: AttributeCase,
+    html_insensitive: bool,
 }
 
 /// `An+B` (the `:nth-child` micro-grammar): position `p` (1-based) matches
@@ -19302,31 +19326,170 @@ enum AttrOp {
     Substring,
 }
 
-impl AttrSel {
-    fn matches(&self, got: &str) -> bool {
-        let Some(want) = &self.value else {
-            return true; // bare [attr]: presence is enough
-        };
-        if self.ci {
-            // The `i` flag: fold both sides (ASCII, per Selectors 4).
-            return attr_op_matches(
-                self.op,
-                &got.to_ascii_lowercase(),
-                &want.to_ascii_lowercase(),
-            );
-        }
-        attr_op_matches(self.op, got, want)
+// HTML #case-sensitivity-of-selectors, snapshot c4aab9ee. Fold
+// selector names only for HTML elements in HTML documents. Rule indexes
+// keep the ASCII-lowercase key, and the matcher retains the exact CSS
+// spelling when it differs. This also works across document adoption.
+fn selector_name(source: String) -> (String, Option<Box<str>>) {
+    if source.bytes().any(|b| b.is_ascii_uppercase()) {
+        (source.to_ascii_lowercase(), Some(source.into_boxed_str()))
+    } else {
+        (source, None)
     }
 }
 
-fn attr_op_matches(op: AttrOp, got: &str, want: &str) -> bool {
+fn tag_bucket<'a, T>(index: &'a FxHashMap<String, T>, tag: &str) -> Option<&'a T> {
+    index.get(tag).or_else(|| {
+        if !index.is_empty() && tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            index.get(&tag.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttributeCase {
+    Default,
+    Sensitive,
+    Insensitive,
+}
+
+impl AttrSel {
+    fn new(
+        name: String,
+        namespace: SelectorNamespace,
+        op: AttrOp,
+        value: Option<String>,
+        case: AttributeCase,
+    ) -> Self {
+        let (name, source_name) = selector_name(name);
+        let html_insensitive = matches!(
+            name.as_str(),
+            "accept"
+                | "accept-charset"
+                | "align"
+                | "alink"
+                | "axis"
+                | "bgcolor"
+                | "charset"
+                | "checked"
+                | "clear"
+                | "codetype"
+                | "color"
+                | "compact"
+                | "declare"
+                | "defer"
+                | "dir"
+                | "direction"
+                | "disabled"
+                | "enctype"
+                | "face"
+                | "frame"
+                | "hreflang"
+                | "http-equiv"
+                | "lang"
+                | "language"
+                | "link"
+                | "media"
+                | "method"
+                | "multiple"
+                | "nohref"
+                | "noresize"
+                | "noshade"
+                | "nowrap"
+                | "readonly"
+                | "rel"
+                | "rev"
+                | "rules"
+                | "scope"
+                | "scrolling"
+                | "selected"
+                | "shape"
+                | "target"
+                | "text"
+                | "type"
+                | "valign"
+                | "valuetype"
+                | "vlink"
+        );
+        Self {
+            name,
+            source_name,
+            namespace,
+            case,
+            html_insensitive,
+            op,
+            value,
+        }
+    }
+
+    fn matches(&self, nodes: style_view::NodesRef<'_>, id: NodeId, html: bool) -> bool {
+        if matches!(self.namespace, SelectorNamespace::Null) {
+            let local = if html {
+                &self.name
+            } else {
+                self.source_name.as_deref().unwrap_or(&self.name)
+            };
+            let insensitive = self.case == AttributeCase::Insensitive
+                || (self.case == AttributeCase::Default && html && self.html_insensitive);
+            return nodes.null_attr(id, local).is_some_and(|value| {
+                self.value
+                    .as_ref()
+                    .is_none_or(|want| attr_op_matches(self.op, value, want, insensitive))
+            });
+        }
+        nodes.selector_attrs(id).any(|(uri, name, value)| {
+            if !self.namespace.matches(uri) {
+                return false;
+            }
+            let fold = html && uri.is_empty();
+            let local = if fold {
+                &self.name
+            } else {
+                self.source_name.as_deref().unwrap_or(&self.name)
+            };
+            let insensitive = match self.case {
+                AttributeCase::Default => fold && self.html_insensitive,
+                AttributeCase::Sensitive => false,
+                AttributeCase::Insensitive => true,
+            };
+            name == local
+                && self
+                    .value
+                    .as_ref()
+                    .is_none_or(|want| attr_op_matches(self.op, value, want, insensitive))
+        })
+    }
+}
+
+fn attr_op_matches(op: AttrOp, got: &str, want: &str, insensitive: bool) -> bool {
+    // No allocation for exact, token, dash, prefix or suffix tests.
+    // Folding operates on ASCII bytes. Non-ASCII is always compared exactly.
+    let same = |actual: &[u8]| {
+        if insensitive {
+            actual.eq_ignore_ascii_case(want.as_bytes())
+        } else {
+            actual == want.as_bytes()
+        }
+    };
+    let bytes = got.as_bytes();
     match op {
-        AttrOp::Exact => got == want,
-        AttrOp::Includes => got.split_ascii_whitespace().any(|w| w == want),
-        AttrOp::Dash => got == want || got.strip_prefix(want).is_some_and(|r| r.starts_with('-')),
-        AttrOp::Prefix => !want.is_empty() && got.starts_with(want),
-        AttrOp::Suffix => !want.is_empty() && got.ends_with(want),
-        AttrOp::Substring => !want.is_empty() && got.contains(want),
+        AttrOp::Exact => same(bytes),
+        AttrOp::Includes => got.split_ascii_whitespace().any(|w| same(w.as_bytes())),
+        AttrOp::Dash => {
+            bytes.get(..want.len()).is_some_and(same)
+                && matches!(bytes.get(want.len()), None | Some(b'-'))
+        }
+        AttrOp::Prefix => !want.is_empty() && bytes.get(..want.len()).is_some_and(same),
+        AttrOp::Suffix => !want.is_empty() && same(&bytes[got.len().saturating_sub(want.len())..]),
+        AttrOp::Substring if want.is_empty() || want.len() > got.len() => false,
+        AttrOp::Substring if !insensitive => got.contains(want),
+        AttrOp::Substring if want.len() <= 16 => bytes.windows(want.len()).any(same),
+        // Retain str's linear-time search for arbitrarily long inputs.
+        AttrOp::Substring => got
+            .to_ascii_lowercase()
+            .contains(&want.to_ascii_lowercase()),
     }
 }
 
@@ -19869,11 +20032,95 @@ fn localize_svg_sprites(mut svg: String, base: &url::Url) -> Option<String> {
     Some(svg)
 }
 
+/// CSS Namespaces 3 §§3–5. Bindings belong to this style sheet. CSSOM
+/// selector queries outside a sheet have no declared prefixes.
+type SelectorNamespaces = FxHashMap<String, Arc<str>>;
+
+fn sheet_namespaces(mut css: &str) -> SelectorNamespaces {
+    let mut names = SelectorNamespaces::default();
+    while css.trim_start().starts_with('@') {
+        let rule = consume_at_rule(css.trim_start());
+        if rule.block.is_some() {
+            break;
+        }
+        if rule.name.eq_ignore_ascii_case("namespace") {
+            if let Some((prefix, uri)) = cssom::namespace_prelude(rule.prelude.trim()) {
+                names.insert(prefix, Arc::from(uri));
+            }
+        } else if !(rule.name.eq_ignore_ascii_case("charset")
+            || rule.name.eq_ignore_ascii_case("import"))
+        {
+            break;
+        }
+        css = rule.tail;
+    }
+    names
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum SelectorNamespace {
+    #[default]
+    Any,
+    Null,
+    Exact(Arc<str>),
+}
+impl SelectorNamespace {
+    fn named(uri: &Arc<str>) -> Self {
+        if uri.is_empty() {
+            Self::Null
+        } else {
+            Self::Exact(uri.clone())
+        }
+    }
+    fn matches(&self, uri: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Null => uri.is_empty(),
+            Self::Exact(value) => value.as_ref() == uri,
+        }
+    }
+}
+
+// Selectors 4 #typedef-wq-name. In [lang|=en], |= is a single
+// dash-match token, not the start of a namespace separator.
+fn selector_qualified_name(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    namespaces: &SelectorNamespaces,
+    attribute: bool,
+) -> Option<(SelectorNamespace, String)> {
+    if chars.peek() == Some(&'|') {
+        chars.next();
+        return Some((SelectorNamespace::Null, take_name(chars)?));
+    }
+    let first = take_name(chars)?;
+    if chars.peek() == Some(&'|') && chars.clone().nth(1) != Some('=') {
+        chars.next();
+        let ns = if first == "*" {
+            SelectorNamespace::Any
+        } else {
+            SelectorNamespace::named(namespaces.get(&first)?)
+        };
+        return Some((ns, take_name(chars)?));
+    }
+    let ns = if attribute {
+        SelectorNamespace::Null
+    } else {
+        namespaces
+            .get("")
+            .map_or(SelectorNamespace::Any, SelectorNamespace::named)
+    };
+    Some((ns, first))
+}
+
 impl SelectorList {
     pub fn parse(input: &str) -> Option<SelectorList> {
+        Self::parse_in(input, &SelectorNamespaces::default())
+    }
+    fn parse_in(input: &str, namespaces: &SelectorNamespaces) -> Option<SelectorList> {
+        let input = strip_css_comments(input);
         let mut list = Vec::new();
-        for part in split_top_level(input, ',') {
-            list.push(parse_complex(part.trim())?);
+        for part in split_top_level(input.as_ref(), ',') {
+            list.push(parse_resolved_complex(part.trim(), namespaces, false)?);
         }
         if list.is_empty() {
             None
@@ -19901,9 +20148,10 @@ impl SelectorList {
 
     #[inline]
     fn might_match_subject_tag(&self, tag: &str) -> bool {
-        self.1
-            .as_ref()
-            .is_none_or(|tags| tags.iter().any(|candidate| candidate == tag))
+        self.1.as_ref().is_none_or(|tags| {
+            tags.iter()
+                .any(|candidate| candidate == tag || candidate.eq_ignore_ascii_case(tag))
+        })
     }
 
     /// `parse`, memoized per thread — the JS `querySelector*`/`matches`
@@ -19932,6 +20180,14 @@ impl SelectorList {
 }
 
 fn parse_complex(input: &str) -> Option<Complex> {
+    parse_resolved_complex(input, &SelectorNamespaces::default(), false)
+}
+
+fn parse_resolved_complex(
+    input: &str,
+    namespaces: &SelectorNamespaces,
+    logical_subject: bool,
+) -> Option<Complex> {
     let mut parts: Vec<(Combinator, Compound)> = Vec::new();
     let mut chars = input.chars().peekable();
     let mut pending = Combinator::None;
@@ -19979,7 +20235,12 @@ fn parse_complex(input: &str) -> Option<Complex> {
         if parts.last().is_some_and(|(_, c)| c.has_pseudo_element()) {
             return None;
         }
-        let mut compound = parse_compound(&mut chars)?;
+        let mut compound = parse_compound(&mut chars, namespaces)?;
+        if compound.tag.is_none()
+            && let Some(uri) = namespaces.get("")
+        {
+            compound.namespace = SelectorNamespace::named(uri);
+        }
         if let Some(names) = compound.part_follows.take() {
             // CSS Shadow 1 #part: `A::part(n)` — A is the originating
             // element (`*` when omitted); the part element compound follows.
@@ -19987,7 +20248,10 @@ fn parse_complex(input: &str) -> Option<Complex> {
                 compound.tag = Some("*".into());
             }
             parts.push((std::mem::replace(&mut pending, Combinator::None), compound));
-            parts.push((Combinator::Part, parse_part_compound(&mut chars, names)?));
+            parts.push((
+                Combinator::Part,
+                parse_part_compound(&mut chars, names, namespaces)?,
+            ));
             continue;
         }
         if compound.is_empty() {
@@ -19998,6 +20262,14 @@ fn parse_complex(input: &str) -> Option<Complex> {
     if parts.is_empty() {
         None
     } else {
+        // §4.2–4.4. An implicit universal on the subject of a
+        // selector in :is(), :where() or :not() ignores the default.
+        if logical_subject
+            && let Some((_, last)) = parts.last_mut()
+            && last.tag.is_none()
+        {
+            last.namespace = SelectorNamespace::Any;
+        }
         Some(Complex(parts))
     }
 }
@@ -20009,9 +20281,10 @@ fn parse_complex(input: &str) -> Option<Complex> {
 fn parse_part_compound(
     chars: &mut std::iter::Peekable<std::str::Chars>,
     names: Box<[String]>,
+    namespaces: &SelectorNamespaces,
 ) -> Option<Compound> {
     let mut after = if chars.peek() == Some(&':') {
-        parse_compound(chars)?
+        parse_compound(chars, namespaces)?
     } else {
         Compound::default()
     };
@@ -20026,7 +20299,7 @@ fn parse_part_compound(
     }
     while let Some(nested) = after.part_follows.take() {
         drop(nested);
-        let rest = parse_part_compound(chars, Box::new([]))?;
+        let rest = parse_part_compound(chars, Box::new([]), namespaces)?;
         after.never = true;
         after.pseudo = rest.pseudo;
         after.pseudos += rest.pseudos;
@@ -20044,7 +20317,10 @@ fn parse_part_compound(
     Some(after)
 }
 
-fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Compound> {
+fn parse_compound(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    namespaces: &SelectorNamespaces,
+) -> Option<Compound> {
     let mut compound = Compound::default();
     // CSS Pseudo 4 #element-backed: every pseudo-class and pseudo-element is
     // syntactically allowed after an element-backed pseudo-element.
@@ -20075,7 +20351,9 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
             }
             '[' => {
                 chars.next();
-                compound.attrs.push(parse_attribute_selector(chars)?);
+                compound
+                    .attrs
+                    .push(parse_attribute_selector(chars, namespaces)?);
             }
             ':' => {
                 chars.next();
@@ -20259,7 +20537,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         if part.is_empty() {
                             return None;
                         }
-                        let inner = parse_complex(part)?;
+                        let inner = parse_resolved_complex(part, namespaces, true)?;
                         if inner.0.iter().any(|(_, c)| c.has_pseudo_element()) {
                             return None;
                         }
@@ -20282,7 +20560,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         if part.is_empty() {
                             continue;
                         }
-                        if let Some(cx) = parse_complex(part)
+                        if let Some(cx) = parse_resolved_complex(part, namespaces, true)
                             && !cx.0.iter().any(|(_, c)| c.has_pseudo_element())
                         {
                             group.push(cx);
@@ -20296,7 +20574,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     // matches. Only :is() and :where() use forgiving lists.
                     let mut group = Vec::new();
                     for part in split_top_level(&arg?, ',') {
-                        group.push(parse_relative(part)?);
+                        group.push(parse_relative(part, namespaces)?);
                     }
                     compound.has.push(group);
                 } else if name == "slotted" {
@@ -20307,7 +20585,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     // ordinary in-tree selector matching.
                     let raw = arg?;
                     let mut ic = raw.trim().chars().peekable();
-                    let inner = parse_compound(&mut ic)?;
+                    let inner = parse_compound(&mut ic, namespaces)?;
                     if inner.is_empty() || ic.peek().is_some() {
                         return None;
                     }
@@ -20362,7 +20640,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     compound.pseudos += 1;
                     if let Some(a) = &arg {
                         let mut ic = a.trim().chars().peekable();
-                        let inner = parse_compound(&mut ic)?;
+                        let inner = parse_compound(&mut ic, namespaces)?;
                         if inner.is_empty() || ic.peek().is_some() {
                             return None;
                         }
@@ -20394,10 +20672,11 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     };
                     let nth = parse_nth(nth_text)?;
                     let of = match of_sel {
-                        Some(sel) => Some(parse_selector_list_without_pseudo_elements(
-                            sel,
-                            parse_complex,
-                        )?),
+                        Some(sel) => {
+                            Some(parse_selector_list_without_pseudo_elements(sel, |part| {
+                                parse_resolved_complex(part, namespaces, false)
+                            })?)
+                        }
                         None => None,
                     };
                     compound.structural.push(Structural::Nth {
@@ -20449,11 +20728,14 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
             _ => {
                 // Selectors 4 #typedef-compound-selector: at most one type
                 // selector (`*div` is two).
-                if compound.tag.is_some() {
+                if !compound.is_empty() {
                     return None;
                 }
-                let tag = take_name(chars)?;
-                compound.tag = Some(tag.to_ascii_lowercase());
+                let (namespace, tag) = selector_qualified_name(chars, namespaces, false)?;
+                compound.namespace = namespace;
+                let (folded, source) = selector_name(tag);
+                compound.tag = Some(folded);
+                compound.source_tag = source;
             }
         }
     }
@@ -20654,7 +20936,10 @@ fn is_ident_code_point(c: char) -> bool {
 /// <ident-token> ] <attr-modifier>? ]`. Strings and identifiers decode their
 /// escapes (#consume-string-token, #consume-escaped-code-point); a `]`
 /// inside a string does not end the selector.
-fn parse_attribute_selector(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<AttrSel> {
+fn parse_attribute_selector(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    namespaces: &SelectorNamespaces,
+) -> Option<AttrSel> {
     fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars>) {
         while chars
             .peek()
@@ -20720,29 +21005,20 @@ fn parse_attribute_selector(chars: &mut std::iter::Peekable<std::str::Chars>) ->
             .unwrap_or('\u{FFFD}')
     }
     skip_whitespace(chars);
-    // <wq-name>: `*|name` (any namespace) and `|name` (no namespace) match
-    // the attribute's local name; no other prefix is declared.
-    if chars.peek() == Some(&'*') {
-        chars.next();
-        if chars.next()? != '|' {
-            return None;
-        }
-    } else if chars.peek() == Some(&'|') {
-        chars.next();
-    }
-    let name = take_name(chars)?;
+    let (namespace, name) = selector_qualified_name(chars, namespaces, true)?;
     if name == "*" {
         return None;
     }
     skip_whitespace(chars);
     let op = match chars.next()? {
         ']' => {
-            return Some(AttrSel {
-                name: name.to_ascii_lowercase(),
-                op: AttrOp::Exact,
-                value: None,
-                ci: false,
-            });
+            return Some(AttrSel::new(
+                name,
+                namespace,
+                AttrOp::Exact,
+                None,
+                AttributeCase::Default,
+            ));
         }
         '=' => AttrOp::Exact,
         c @ ('~' | '|' | '^' | '$' | '*') => {
@@ -20781,24 +21057,23 @@ fn parse_attribute_selector(chars: &mut std::iter::Peekable<std::str::Chars>) ->
         }
     };
     skip_whitespace(chars);
-    let mut ci = false;
-    match chars.next()? {
-        ']' => {}
-        flag @ ('i' | 'I' | 's' | 'S') => {
-            ci = flag.eq_ignore_ascii_case(&'i');
-            skip_whitespace(chars);
-            if chars.next()? != ']' {
-                return None;
-            }
+    let case = if chars.peek() == Some(&']') {
+        AttributeCase::Default
+    } else {
+        let flag = take_name(chars)?;
+        skip_whitespace(chars);
+        if flag.eq_ignore_ascii_case("i") {
+            AttributeCase::Insensitive
+        } else if flag.eq_ignore_ascii_case("s") {
+            AttributeCase::Sensitive
+        } else {
+            return None;
         }
-        _ => return None,
+    };
+    if chars.next()? != ']' {
+        return None;
     }
-    Some(AttrSel {
-        name: name.to_ascii_lowercase(),
-        op,
-        value: Some(value),
-        ci,
-    })
+    Some(AttrSel::new(name, namespace, op, Some(value), case))
 }
 
 fn take_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
@@ -24955,6 +25230,8 @@ impl Compound {
     fn retained_bytes(&self) -> usize {
         let Compound {
             tag,
+            source_tag,
+            namespace: _,
             id,
             classes,
             attrs,
@@ -25000,6 +25277,7 @@ impl Compound {
                     + names.iter().map(String::capacity).sum::<usize>()
             })
             .sum::<usize>()
+            + source_tag.as_ref().map_or(0, |s| s.len())
             + tag
                 .as_ref()
                 .map_or(0, String::capacity)
@@ -25024,7 +25302,7 @@ impl Compound {
             bytes = bytes
                 .saturating_add(attr.name.capacity())
                 .saturating_add(attr.value.as_ref().map_or(0, String::capacity));
-            let _ = (&attr.op, attr.ci);
+            bytes = bytes.saturating_add(attr.source_name.as_ref().map_or(0, |s| s.len()));
         }
         bytes = bytes.saturating_add(nots.capacity() * std::mem::size_of::<Vec<Complex>>());
         for group in nots {
@@ -25444,7 +25722,9 @@ impl HoverProbe {
             return true;
         }
         if let Some(t) = &self.tag
-            && dom.tag_name(e) != Some(t.as_str())
+            && !dom
+                .tag_name(e)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(t))
         {
             return false;
         }
@@ -25703,7 +25983,7 @@ impl RuleBuckets {
             }
         }
         if let Some(tag) = view.tag_name(id)
-            && let Some(indices) = self.by_tag.get(tag)
+            && let Some(indices) = tag_bucket(&self.by_tag, tag)
             && indices.iter().any(|&rule| admitted(rule))
         {
             return true;
@@ -25759,7 +26039,7 @@ impl RuleBuckets {
             }
         }
         if let Some(tag) = view.tag_name(id)
-            && let Some(indices) = self.by_tag.get(tag)
+            && let Some(indices) = tag_bucket(&self.by_tag, tag)
         {
             out.extend(indices.iter().copied());
         }
@@ -27184,9 +27464,17 @@ fn parse_sheet(
     media: MediaEnvironment,
     layers: &mut LayerRegistry,
     layer: &str,
+    inherited_namespaces: Option<&SelectorNamespaces>,
 ) {
     let css = strip_css_comments(css);
     let mut rest = css.as_ref();
+    let local;
+    let namespaces = if let Some(map) = inherited_namespaces {
+        map
+    } else {
+        local = sheet_namespaces(rest);
+        &local
+    };
     // The enclosing layer's path stamps every rule this call emits.
     // `declare` is idempotent — the layer was declared when its block was
     // entered, so this is a lookup.
@@ -27328,6 +27616,7 @@ fn parse_sheet(
                     media,
                     layers,
                     layer,
+                    Some(namespaces),
                 );
                 continue;
             } else {
@@ -27346,6 +27635,7 @@ fn parse_sheet(
                 media,
                 layers,
                 qualified_layer.as_deref().unwrap_or(layer),
+                Some(namespaces),
             );
             if let Some(query) = container {
                 for rule in &mut out[start..] {
@@ -27357,11 +27647,22 @@ fn parse_sheet(
             }
             continue;
         }
-        let Some(brace) = rest.find('{') else { return };
+        let Some(brace) = qualified_rule_brace(rest) else {
+            return;
+        };
         let selector_text = rest[..brace].trim();
         let (block, after) = take_block(&rest[brace..]);
         rest = after;
-        parse_style_rule(selector_text, block, order, out, media, &lpath, base);
+        parse_style_rule(
+            selector_text,
+            block,
+            order,
+            out,
+            media,
+            &lpath,
+            base,
+            namespaces,
+        );
     }
 }
 
@@ -27555,6 +27856,7 @@ fn consume_at_rule(source: &str) -> CssAtRule<'_> {
 /// width-reservation/underline idiom `.tab { &::after { width:100% } }` (Steam's
 /// `.supernav`, Primer, many design systems) would make `.tab` itself
 /// `width:100%`, breaking horizontal nav layouts.
+#[allow(clippy::too_many_arguments)]
 fn parse_style_rule(
     resolved: &str,
     block: &str,
@@ -27563,11 +27865,13 @@ fn parse_style_rule(
     media: MediaEnvironment,
     layer: &[u32],
     base: Option<&url::Url>,
+    namespaces: &SelectorNamespaces,
 ) {
     let (decl_text, nested) = split_block(block);
     let decls = collect_decls(&decl_text, media.quirks);
     if !decls.is_empty()
-        && let Some(SelectorList(complexes, _)) = SelectorList::parse(resolved.trim())
+        && let Some(SelectorList(complexes, _)) =
+            SelectorList::parse_in(resolved.trim(), namespaces)
     {
         for selector in complexes {
             out.push(StyleRule {
@@ -27597,12 +27901,12 @@ fn parse_style_rule(
                 && media_query_matches_with_density(prelude, media.viewport, media.density))
                 || (name.eq_ignore_ascii_case("supports") && supports_condition(prelude))
             {
-                parse_style_rule(resolved, nblock, order, out, media, layer, base);
+                parse_style_rule(resolved, nblock, order, out, media, layer, base, namespaces);
             }
             if name.eq_ignore_ascii_case("container") && container_queries::valid_prelude(prelude) {
                 let query = std::sync::Arc::new(container_queries::Query::parse(prelude, base));
                 let start = out.len();
-                parse_style_rule(resolved, nblock, order, out, media, layer, base);
+                parse_style_rule(resolved, nblock, order, out, media, layer, base, namespaces);
                 for rule in &mut out[start..] {
                     std::sync::Arc::get_mut(&mut rule.data)
                         .expect("freshly parsed rule")
@@ -27613,7 +27917,7 @@ fn parse_style_rule(
             continue;
         }
         let child = expand_nesting(nsel, resolved);
-        parse_style_rule(&child, nblock, order, out, media, layer, base);
+        parse_style_rule(&child, nblock, order, out, media, layer, base, namespaces);
     }
 }
 
@@ -28696,6 +29000,22 @@ enum CssomRule<'a> {
     Style { selector: &'a str, block: &'a str },
 }
 
+// CSS Syntax 3 #consume-a-qualified-rule consumes blocks as component
+// values. A brace in an attribute value cannot start the declarations.
+fn qualified_rule_brace(source: &str) -> Option<usize> {
+    let first = source.find('{')?;
+    if !source[..first].contains(['[', '(', '\\']) {
+        return Some(first);
+    }
+    let mut parser = cssparser::Parser::new(source);
+    while let Ok(token) = parser.next() {
+        if matches!(token, cssparser::Token::CurlyBracketBlock) {
+            return Some(parser.position().byte_index() - 1);
+        }
+    }
+    None
+}
+
 impl<'a> CssomRule<'a> {
     fn consume(source: &'a str) -> Option<(Self, &'a str)> {
         if source.starts_with('@') {
@@ -28703,7 +29023,7 @@ impl<'a> CssomRule<'a> {
             let tail = rule.tail;
             return Some((Self::At(rule), tail));
         }
-        let brace = source.find('{')?;
+        let brace = qualified_rule_brace(source)?;
         let selector = source[..brace].trim();
         let (block, tail) = take_block(&source[brace..]);
         Some((Self::Style { selector, block }, tail))
@@ -28764,7 +29084,6 @@ impl<'a> CssomRule<'a> {
             Self::At(rule) => return at_rule_json(rule, quirks),
             Self::Style { selector, block } => (selector, block),
         };
-        // Preserve every nonempty selector in the CSSOM text view.
         if selector.is_empty() {
             return None;
         }
@@ -28806,6 +29125,13 @@ fn cssom_rule_list(css: &str, quirks: bool, defer: bool) -> String {
             }
         };
     while let Some((rule, tail)) = CssomRule::consume(rest) {
+        if let CssomRule::Style { selector, .. } = &rule
+            && !cssom::valid_attribute_selectors(selector)
+        {
+            flush(&mut pending, rest, &mut out, &mut first);
+            rest = tail.trim_start();
+            continue;
+        }
         if defer && rule.can_defer() {
             pending.get_or_insert((rest, 0)).1 += 1;
         } else {
@@ -38000,7 +38326,7 @@ mod tests {
 
     #[test]
     fn attr_selector_case_flags_match() {
-        // Selectors 4 `[attr=value i]` (and the no-op `s`). The flag used to
+        // Selectors 4 `[attr=value i]` and explicit sensitivity with `s`. The flag used to
         // be glued onto the value, so such selectors never matched.
         let dom = Dom::parse_document(
             "<body><a id=x href='FILE.PDF'>d</a><a id=y href='file.txt'>t</a></body>",
