@@ -724,7 +724,12 @@ fn commit(record: &FrameDocument) -> Option<DocumentClient> {
     Some(owner)
 }
 
-fn attach_sheets(dom: &mut crate::dom::Dom, document: usize, base: &Url, sheets: &[PageSheet]) {
+fn attach_static_sheets(
+    dom: &mut crate::dom::Dom,
+    document: usize,
+    base: &Url,
+    sheets: &[PageSheet],
+) {
     // Imported and linked sheets stay scoped to this owning Document. Their
     // original source remains intact when a deferred page gains a CSSOM.
     let scoped: Vec<_> = sheets
@@ -745,6 +750,7 @@ fn attach_sheets(dom: &mut crate::dom::Dom, document: usize, base: &Url, sheets:
 fn prepared_stylesheet_results(
     dom: &crate::dom::Dom,
     document: usize,
+    base: &Url,
     sheets: &FrameStyleSheets,
 ) -> HashMap<usize, (String, bool)> {
     let results: HashMap<_, _> = sheets
@@ -755,14 +761,15 @@ fn prepared_stylesheet_results(
         .chain(sheets.failed.iter().map(|url| (url.as_str(), false)))
         .collect();
     let mut occurrences = HashMap::new();
+    let encoding = dom.document_encoding(document);
     for node in dom.shadow_including_subtree(document) {
         if dom.owner_document(node) != Some(document) {
             continue;
         }
         if let Some(attached) = dom.parsed_link_sheet(node)
-            && let Some(href) = dom
-                .attr(node, "href")
-                .filter(|href| results.contains_key(*href))
+            && let Some(raw) = dom.attr(node, "href")
+            && let Ok(url) = crate::form_encoding::encoding_parse_url(raw, Some(base), encoding)
+            && let Some((&href, _)) = results.get_key_value(url.as_str())
         {
             occurrences
                 .entry(href)
@@ -866,7 +873,7 @@ pub(super) fn install_page_frames_with_clients(
             if let Some(record) = record
                 && let Some(sheets) = record.sheets.lock().unwrap().as_ref()
             {
-                attach_sheets(dom, child_document, &record.base, &sheets.sheets);
+                attach_static_sheets(dom, child_document, &record.base, &sheets.sheets);
             }
             let mut child = record.and_then(|record| commit(record));
             if child.is_none()
@@ -1028,10 +1035,14 @@ impl ActorFrames {
         }
         if let Some(document) = dom.frame_document(frame) {
             if let Some(sheets) = record.sheets.take() {
-                let base = dom.resource_base_url(document, &Url::parse("about:blank").unwrap());
-                attach_sheets(dom, document, &base, &sheets.sheets);
+                // Live documents preserve the literal href. Match it to the
+                // parser's link, then use the encoding-parsed URL for the
+                // request identity (HTML #rel-stylesheet, #concept-link-obtain).
+                dom.attach_document_sheets(document, &sheets.sheets);
                 if !self.restoring.contains(&frame) {
-                    record.prepared_sheets = prepared_stylesheet_results(dom, document, &sheets);
+                    let base = dom.resource_base_url(document, &Url::parse("about:blank").unwrap());
+                    record.prepared_sheets =
+                        prepared_stylesheet_results(dom, document, &base, &sheets);
                 }
             }
             record.markup.clear();

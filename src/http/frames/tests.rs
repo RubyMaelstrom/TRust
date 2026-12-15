@@ -230,3 +230,32 @@ fn static_frames_document_imports_preserve_original_sources_and_cascades() {
         dom.imported_sheet_source(import_url, b)
     );
 }
+
+#[test]
+fn live_frame_prepared_links_use_document_encoding_and_leave_raw_href_intact() {
+    let page = Url::parse("https://frames.test/page").unwrap();
+    let mut dom = crate::dom::Dom::parse_document("<iframe id=f></iframe>");
+    let frame = dom.get_by_id("f").unwrap();
+    dom.install_live_frame_document(frame, "<base href='s/'><link rel=stylesheet href='a?é'><link rel=stylesheet href='b'><link rel=stylesheet href='./b'>",page.as_str());
+    let document = dom.frame_document(frame).unwrap();
+    dom.set_document_encoding(document, encoding_rs::WINDOWS_1252);
+    let base = dom.resource_base_url(document, &page);
+    let failed = vec![
+        "https://frames.test/s/a?%E9".to_owned(),
+        "https://frames.test/s/b".to_owned(),
+    ];
+    let sheets = FrameStyleSheets {
+        failed,
+        ..Default::default()
+    };
+    let results = prepared_stylesheet_results(&dom, document, &base, &sheets);
+    assert_eq!(
+        results.len(),
+        1,
+        "duplicate request URLs require a live fetch"
+    );
+    let (&node, (url, obtained)) = results.iter().next().unwrap();
+    assert_eq!(dom.attr(node, "href"), Some("a?é"));
+    assert_eq!(url, &sheets.failed[0]);
+    assert!(!obtained);
+}
