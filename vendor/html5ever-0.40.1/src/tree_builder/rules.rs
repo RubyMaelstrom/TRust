@@ -1655,7 +1655,13 @@ where
 
             Token::Tag(tag @ tag!(<>)) => self.foreign_start_tag(tag),
 
-            // FIXME(#118): </script> in SVG
+            // HTML #parsing-main-inforeign pauses after popping an SVG
+            // script, so the host can run it at the parser insertion point.
+            Token::Tag(tag!(</script>))
+                if self.current_node_in(|n| *n.ns == ns!(svg) && *n.local == local_name!("script")) =>
+            {
+                ProcessResult::Script(self.pop())
+            },
             Token::Tag(tag @ tag!(</>)) => {
                 let mut first = true;
                 let mut stack_idx = self.open_elems.borrow().len() - 1;

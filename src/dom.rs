@@ -5111,6 +5111,10 @@ impl Dom {
                 continue;
             }
             self.visit_shadow_including_subtree(root, |id| {
+                if active && self.should_hide_nonce(id) {
+                    out.push(id);
+                    return true;
+                }
                 match self.tag_name(id) {
                     Some("script") if active && !self.started_scripts.contains(&id) => out.push(id),
                     Some("link" | "base") if active => out.push(id),
@@ -5298,7 +5302,7 @@ impl Dom {
         self.nodes[parent].last_child = Some(child);
         self.child_collection_changed(parent, child, true);
         if self.tag_name(child) == Some("meta") {
-            self.note_base_policy_meta(child);
+            self.note_content_policy_meta(child);
         }
         self.details_subtree_entered_tree(child);
         self.radio_tree_changed(child);
@@ -6069,6 +6073,18 @@ impl Dom {
         } else {
             name
         };
+        if name.eq_ignore_ascii_case("nonce")
+            && match target {
+                AttributeTarget::Qualified(_) => {
+                    name == "nonce" || (html_document && self.is_html_element(id))
+                }
+                AttributeTarget::Namespaced { namespace, .. } => {
+                    namespace.is_empty() && name == "nonce"
+                }
+            }
+        {
+            self.set_nonce(id, None);
+        }
         let prior_select = if matches!(target, AttributeTarget::Namespaced { namespace, .. } if !namespace.is_empty())
         {
             None
@@ -6220,6 +6236,11 @@ impl Dom {
             return;
         };
         let name = name.as_str();
+        if name == "nonce"
+            && !matches!(target,AttributeTarget::Namespaced{namespace,..} if !namespace.is_empty())
+        {
+            self.set_nonce(id, None);
+        }
         let prior_details = self.details_before_change(id, name);
         let prior_select = self.select_before_attribute(id, name);
         self.reset_base_href(id, name);
@@ -14506,7 +14527,7 @@ impl Dom {
             self.details_entered_tree(node);
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
-                self.note_base_policy_meta(node);
+                self.note_content_policy_meta(node);
             } else if !self.properties.frozen_bases.is_empty()
                 && self.tag_name(node) == Some("base")
             {
@@ -28735,6 +28756,12 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                     .borrow_mut()
                     .push(html_parser::Effect::CustomInserted(node));
             }
+            if dom.should_hide_nonce(node) {
+                effects
+                    .items
+                    .borrow_mut()
+                    .push(html_parser::Effect::Nonce(node));
+            }
             let effect = match dom.tag_name(node) {
                 Some("link") => html_parser::Effect::Link(node),
                 Some("base") => html_parser::Effect::Base,
@@ -28785,6 +28812,12 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         self.dom
     }
 
+    fn set_current_line(&self, line: u64) {
+        if let Some(effects) = &self.live_effects {
+            effects.current_line.set(line);
+        }
+    }
+
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> NodeId {
@@ -28832,11 +28865,18 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             attrs,
             template_contents: contents,
         });
+        if flags.had_duplicate_attributes && dom.tag_name(node) == Some("script") {
+            dom.update_control_state(node, |state| state.duplicate_attributes = true);
+        }
         if let Some(value) = is {
             dom.set_is_value(node, Some(&value));
         }
         if let Some(effects) = &self.live_effects {
             dom.nodes[node].owner_document = effects.document;
+            if dom.tag_name(node) == Some("script") && !dom.content_policies(node).is_empty() {
+                let line = effects.current_line.get().clamp(1, u32::MAX as u64) as u32;
+                dom.update_control_state(node, |s| s.script_line = line);
+            }
             effects.created.set(Some(node));
         }
         node
@@ -29041,6 +29081,17 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
                     }
                 }
             }
+        }
+        // #parsing-main-inbody can add attributes to html/body after
+        // connection, skipping ordinary insertion. Preserve the nonce
+        // hiding invariant for these parser-supplied attributes as well.
+        if let Some(effects) = &self.live_effects
+            && dom.should_hide_nonce(*target)
+        {
+            effects
+                .items
+                .borrow_mut()
+                .push(html_parser::Effect::Nonce(*target));
         }
         if matches!(dom.nodes[*target].data, NodeData::Element { .. }) {
             dom.refresh_input_form_reference(*target);

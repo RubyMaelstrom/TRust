@@ -155,22 +155,24 @@ fn matches_source(source: &str, ancestor: &Origin, destination: &Origin) -> bool
     host.eq_ignore_ascii_case(domain)
 }
 
-/// The part of a CSP list used by HTML #set-the-frozen-base-url. CSP3
-/// #directive-base-uri has no default-src fallback. Each enforced policy
-/// must permit the URL, and report-only policies never block it.
+/// One member of a document's CSP list. Keep header delivery separate
+/// from the policy's disposition for HTML #attr-nonce.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub(crate) struct BasePolicy {
+pub(crate) struct ContentPolicy {
     pub(crate) text: String,
     pub(crate) report_only: bool,
+    pub(crate) header: bool,
 }
 
-impl BasePolicy {
-    pub(crate) fn parse(text: &str, report_only: bool) -> Option<Self> {
-        base_sources(text)?;
-        Some(Self {
+impl ContentPolicy {
+    /// A meta element contributes an enforced policy, never report-only.
+    pub(crate) fn meta(text: &str) -> Option<Self> {
+        let policy = Self {
             text: text.trim_ascii().to_owned(),
-            report_only,
-        })
+            report_only: false,
+            header: false,
+        };
+        (!policy.text.is_empty()).then_some(policy)
     }
 
     pub(crate) fn headers(headers: &[(String, String)]) -> Vec<Self> {
@@ -178,33 +180,60 @@ impl BasePolicy {
         for (name, value) in headers {
             let report_only = name.eq_ignore_ascii_case("content-security-policy-report-only");
             if report_only || name.eq_ignore_ascii_case("content-security-policy") {
-                list.extend(value.split(',').filter_map(|s| Self::parse(s, report_only)));
+                for text in value
+                    .split(',')
+                    .map(str::trim_ascii)
+                    .filter(|s| !s.is_empty())
+                {
+                    list.push(Self {
+                        text: text.to_owned(),
+                        report_only,
+                        header: true,
+                    });
+                }
             }
         }
         list
     }
 
+    /// #directive-base-uri has no default-src fallback.
     pub(crate) fn permits(&self, url: &url::Url, document: &Origin) -> bool {
-        let origin = url.origin();
         base_sources(&self.text).is_none_or(|mut sources| {
-            sources.any(|source| {
-                if source == "*" || source.eq_ignore_ascii_case("'self'") {
-                    return matches_source(source, &origin, document);
-                }
-                if let Some(scheme) = source.strip_suffix(':') {
-                    return !scheme.contains('/') && scheme_matches(scheme, url.scheme());
-                }
-                let authority_start = source.find("://").map_or(0, |i| i + 3);
-                let path_at = source[authority_start..]
-                    .find('/')
-                    .map_or(source.len(), |i| authority_start + i);
-                let (host, path) = source.split_at(path_at);
-                !host.is_empty()
-                    && matches_source(host, &origin, document)
-                    && path_matches(path, url.path())
-            })
+            sources.any(|source| url_source_matches(source, url, document, false))
         })
     }
+}
+
+// CSP3 #match-url-to-source-expression. Keep URL and origin checks
+// distinct: a blob URL can have its creator's tuple origin.
+pub(super) fn url_source_matches(
+    source: &str,
+    url: &url::Url,
+    document: &Origin,
+    redirected: bool,
+) -> bool {
+    if source == "*" {
+        return matches!(url.scheme(), "http" | "https")
+            || matches!(document, Origin::Tuple(scheme,..) if scheme==url.scheme());
+    }
+    if let Some(scheme) = source.strip_suffix(':') {
+        return !scheme.contains('/') && scheme_matches(scheme, url.scheme());
+    }
+    if url.scheme() == "blob" {
+        return false;
+    }
+    let origin = url.origin();
+    if source.eq_ignore_ascii_case("'self'") {
+        return matches_source(source, &origin, document);
+    }
+    let authority_start = source.find("://").map_or(0, |i| i + 3);
+    let path_at = source[authority_start..]
+        .find('/')
+        .map_or(source.len(), |i| authority_start + i);
+    let (host, path) = source.split_at(path_at);
+    !host.is_empty()
+        && matches_source(host, &origin, document)
+        && (redirected || path_matches(path, url.path()))
 }
 
 fn base_sources(text: &str) -> Option<std::str::SplitAsciiWhitespace<'_>> {
@@ -250,12 +279,13 @@ mod tests {
     #[test]
     fn base_uri_checks_each_policy_and_percent_decodes_path_components() {
         let own = origin("https://example.test/");
-        let list = BasePolicy::headers(&[
+        let list = ContentPolicy::headers(&[
             ("Content-Security-Policy".into(), "default-src 'none'; base-uri 'self' https://*.cdn.test:00443/a%20b/; base-uri *, base-uri https:".into()),
             ("content-security-policy-report-only".into(), "base-uri 'none'".into()),
             ("content-security-policy".into(), "default-src 'none'".into()),
         ]);
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 4);
+        assert!(list[3].permits(&url::Url::parse("https://other.example/").unwrap(), &own));
         let allowed = |i: usize, url: &str| list[i].permits(&url::Url::parse(url).unwrap(), &own);
         assert!(allowed(0, "https://example.test/"));
         assert!(allowed(0, "https://x.cdn.test/a%20b/x"));

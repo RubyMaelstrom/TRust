@@ -35,6 +35,7 @@ pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
 pub(crate) mod response_cache;
+pub(crate) mod script_policy;
 #[cfg(test)]
 use frames::install_page_frames;
 use frames::{FrameDocuments, install_page_frames_with_clients, prefetch_frame_documents};
@@ -371,6 +372,7 @@ pub(crate) struct WebRequestOptions {
     pub cache: &'static str,
     pub(crate) cache_access: response_cache::Access,
     pub integrity: String,
+    pub(crate) script_policy: Option<std::sync::Arc<script_policy::RequestPolicy>>,
     pub keepalive: bool,
     pub priority: &'static str,
     pub reload_navigation: bool,
@@ -397,6 +399,7 @@ impl Default for WebRequestOptions {
             cache: "default",
             cache_access: Default::default(),
             integrity: String::new(),
+            script_policy: None,
             keepalive: false,
             priority: "auto",
             reload_navigation: false,
@@ -3452,6 +3455,19 @@ async fn fetch_redirecting_inner(
     let mut timing_allowed = client.is_some();
     let mut cross_origin_response = false;
     for redirect_count in 0..=MAX_REDIRECTS {
+        // Fetch #main-fetch checks CSP before the cache, service worker
+        // or network on each hop. Redirect targets ignore only the path.
+        if request
+            .web
+            .script_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.permits(&request.url, redirect_count != 0))
+        {
+            return Err(TimedFetchError::network(
+                "Script blocked by Content Security Policy".into(),
+                navigation_start,
+            ));
+        }
         // Fetch #potentially-override-response-for-a-request applies to the
         // current URL, including after HTTP-redirect fetch. Reject a blocked
         // subresource before service workers, the HTTP cache or CORS preflight.
@@ -7492,6 +7508,13 @@ pub(crate) fn prefetch_page_scripts(
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
     report: std::sync::Arc<dyn Fn(crate::performance::ResourceTiming) + Send + Sync>,
 ) {
+    if env
+        .content_policies
+        .iter()
+        .any(embedding::ContentPolicy::controls_scripts)
+    {
+        return;
+    }
     let Some(handle) = env.net.as_ref() else {
         return;
     };
@@ -8066,7 +8089,11 @@ async fn execute_js_with_presentation(
     // instead of when the page engine has started. Their timing reports wait
     // in the cache for the document's Window (Fetch #fetch-finale).
     let held = std::sync::Arc::downgrade(&cache);
-    if !buffered_parser {
+    if !buffered_parser
+        && !embedding::ContentPolicy::headers(&response.headers)
+            .iter()
+            .any(embedding::ContentPolicy::controls_scripts)
+    {
         prefetch_parser_scripts(
             &html,
             &response.url,
@@ -8244,7 +8271,7 @@ async fn execute_js_with_presentation(
     let sheets: std::sync::Arc<[PageSheet]> = sheets.into();
     let env = crate::js::PageEnv {
         referrer_policy: response_referrer_policy(&response),
-        base_policies: crate::http::embedding::BasePolicy::headers(&response.headers),
+        content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
         referrer: response.referrer.clone(),
         url: response.url.to_string(),
         navigation_timing: response.timing.clone(),

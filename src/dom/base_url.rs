@@ -3,13 +3,13 @@
 //! node document participates. Its href getter still uses the live fallback.
 
 use super::{Dom, NodeId};
-use crate::http::embedding::BasePolicy;
+use crate::http::embedding::ContentPolicy;
 use url::Url;
 
 impl Dom {
     // HTML #attr-meta-http-equiv-content-security-policy takes a snapshot at
     // insertion. Removing or modifying the meta element cannot relax it.
-    pub(super) fn note_base_policy_meta(&mut self, node: NodeId) {
+    pub(super) fn note_content_policy_meta(&mut self, node: NodeId) {
         if !self
             .attr(node, "http-equiv")
             .is_some_and(|s| s.eq_ignore_ascii_case("content-security-policy"))
@@ -25,15 +25,12 @@ impl Dom {
         if self.tree_scope(node) != doc {
             return;
         }
-        let Some(policy) = self
-            .attr(node, "content")
-            .and_then(|s| BasePolicy::parse(s, false))
-        else {
+        let Some(policy) = self.attr(node, "content").and_then(ContentPolicy::meta) else {
             return;
         };
         if self
             .properties
-            .base_policies
+            .content_policies
             .get(&doc)
             .is_some_and(|policies| policies.contains(&policy))
         {
@@ -54,25 +51,42 @@ impl Dom {
             self.freeze_document_base(doc, &fallback);
         }
         self.properties
-            .base_policies
+            .content_policies
             .entry(doc)
             .or_default()
             .push(policy);
     }
 
-    pub(crate) fn add_base_policies(&mut self, document: NodeId, policies: Vec<BasePolicy>) {
+    pub(crate) fn content_policies(&self, node: NodeId) -> &[ContentPolicy] {
+        self.properties
+            .content_policies
+            .get(&self.nodes[node].owner_document)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn add_content_policies(&mut self, document: NodeId, policies: Vec<ContentPolicy>) {
         if !policies.is_empty() {
+            let hide_nonces = policies.iter().any(|p| p.header);
             self.properties
-                .base_policies
+                .content_policies
                 .entry(document)
                 .or_default()
                 .extend(policies);
+            // Prebuilt parser documents already contain their elements.
+            // A live parser hides each nonce at the insertion boundary.
+            if hide_nonces && self.nodes[document].first_child.is_some() {
+                for node in self.shadow_including_subtree(document) {
+                    if self.owner_document(node) == Some(document) {
+                        self.hide_nonce(node);
+                    }
+                }
+            }
         }
     }
 
-    pub(crate) fn inherited_base_policies(&self, frame: NodeId) -> Vec<BasePolicy> {
+    pub(crate) fn inherited_content_policies(&self, frame: NodeId) -> Vec<ContentPolicy> {
         self.properties
-            .base_policies
+            .content_policies
             .get(&self.nodes[frame].owner_document)
             .cloned()
             .unwrap_or_default()
@@ -82,8 +96,8 @@ impl Dom {
         &mut self,
         document: NodeId,
         fallback: &Url,
-    ) -> (Option<Url>, Vec<BasePolicy>) {
-        if !self.properties.base_policies.contains_key(&document)
+    ) -> (Option<Url>, Vec<ContentPolicy>) {
+        if !self.properties.content_policies.contains_key(&document)
             || self.properties.frozen_bases.contains_key(&document)
         {
             return (self.base_for_document(document, fallback), Vec::new());
@@ -142,7 +156,7 @@ impl Dom {
         document: NodeId,
         base: NodeId,
         fallback: &Url,
-        mut reports: Option<&mut Vec<BasePolicy>>,
+        mut reports: Option<&mut Vec<ContentPolicy>>,
     ) -> Url {
         let href = self
             .get_attribute_ns(base, None, "href")
@@ -156,7 +170,7 @@ impl Dom {
         .ok()
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
         .filter(|url| {
-            let Some(list) = self.properties.base_policies.get(&document) else {
+            let Some(list) = self.properties.content_policies.get(&document) else {
                 return true;
             };
             let origin = self

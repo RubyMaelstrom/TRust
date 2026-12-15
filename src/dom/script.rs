@@ -56,6 +56,95 @@ fn classify(ty: Option<&str>, lang: Option<&str>) -> Option<ScriptKind> {
 }
 
 impl Dom {
+    pub(crate) fn script_line(&self, id: NodeId) -> u32 {
+        self.element_states.get(&id).map_or(0, |s| s.script_line)
+    }
+
+    pub(crate) fn nonce(&self, id: NodeId) -> &str {
+        self.element_states
+            .get(&id)
+            .and_then(|s| s.nonce.as_deref())
+            .or_else(|| self.get_attribute_ns(id, None, "nonce"))
+            .unwrap_or("")
+    }
+
+    pub(crate) fn set_nonce(&mut self, id: NodeId, nonce: Option<String>) {
+        self.update_control_state(id, |state| state.nonce = nonce);
+    }
+
+    pub(crate) fn should_hide_nonce(&self, id: NodeId) -> bool {
+        !self.properties.content_policies.is_empty()
+            && self
+                .get_attribute_ns(id, None, "nonce")
+                .is_some_and(|s| !s.is_empty())
+            && matches!(
+                self.namespace_uri(id),
+                Some(HTML_NAMESPACE | SVG_NAMESPACE | "http://www.w3.org/1998/Math/MathML")
+            )
+            && self.content_policies(id).iter().any(|p| p.header)
+            && self.is_dom_connected(id)
+            && self.scripting_enabled_for(id)
+    }
+
+    pub(crate) fn hide_nonce(&mut self, id: NodeId) -> Option<String> {
+        if !self.should_hide_nonce(id) {
+            return None;
+        }
+        let old = self.get_attribute_ns(id, None, "nonce")?.to_owned();
+        let nonce = self.nonce(id).to_owned();
+        self.set_attribute_ns(id, None, None, "nonce", "");
+        self.set_nonce(id, Some(nonce));
+        Some(old)
+    }
+
+    /// CSP3 #is-element-nonceable. Never grant a script permission on
+    /// the basis of a duplicate or ambiguous attribute.
+    pub(crate) fn script_nonce(&self, id: NodeId) -> &str {
+        let nonce = self.nonce(id);
+        if nonce.is_empty() {
+            return "";
+        }
+        if self
+            .element_states
+            .get(&id)
+            .is_some_and(|s| s.duplicate_attributes)
+        {
+            return "";
+        }
+        if let NodeData::Element { attrs, .. } = &self.nodes[id].data {
+            let ambiguous = |text: &str| {
+                text.as_bytes().split(|b| *b == b'<').skip(1).any(|tail| {
+                    [b"link".as_slice(), b"script", b"style"].iter().any(|tag| {
+                        tail.get(..tag.len())
+                            .is_some_and(|v| v.eq_ignore_ascii_case(tag))
+                    })
+                })
+            };
+            if self.tag_name(id) == Some("script")
+                && attrs.iter().any(|a| {
+                    ambiguous(&a.name.local)
+                        || a.name.prefix.as_ref().is_some_and(|p| ambiguous(p))
+                        || ambiguous(&a.value)
+                })
+            {
+                return "";
+            }
+        }
+        nonce
+    }
+
+    /// SVG 2 #ScriptElement uses href in place of HTML src. Legacy
+    /// xlink:href only participates when href is absent (#XLinkRefAttrs).
+    pub(crate) fn script_source(&self, node: NodeId) -> Option<&str> {
+        if self.namespace_uri(node) == Some(SVG_NAMESPACE) {
+            self.get_attribute_ns(node, None, "href").or_else(|| {
+                self.get_attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href")
+            })
+        } else {
+            self.get_attribute_ns(node, None, "src")
+        }
+    }
+
     /// No source-string allocation, including for non-executable data blocks.
     pub(crate) fn script_kind(&self, node: NodeId) -> Option<ScriptKind> {
         if self.tag_name(node) != Some("script") {
@@ -94,7 +183,7 @@ impl Dom {
     /// already started flag. They can still be prepared by a later mutation.
     pub(crate) fn preparable_script(&self, node: NodeId) -> Option<ScriptKind> {
         let kind = self.script_kind(node)?;
-        if self.get_attribute_ns(node, None, "src").is_none()
+        if self.script_source(node).is_none()
             && !self.child_text_parts(node).any(|part| !part.is_empty())
         {
             return None;

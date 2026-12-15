@@ -429,6 +429,7 @@ impl BufferedParser {
                     Effect::Link(node)
                     | Effect::Details(node)
                     | Effect::SelectInserted(node)
+                    | Effect::Nonce(node)
                     | Effect::Image(node)
                     | Effect::Frame(node)
                     | Effect::StyleClosed(node)
@@ -478,6 +479,9 @@ impl BufferedParser {
                         host_call_trust(ctx, "parserCustomInserted", &[Value::Num(node as f64)]);
                 }
 
+                Effect::Nonce(node) => {
+                    let _=host_call_trust(ctx,"hideConnectedNonce",&[Value::Num(node as f64)]);
+                }
                 Effect::SelectInserted(node) => {
                     let _ = host_call_trust(ctx, "parserSelectStep", &[Value::Num(node as f64)]);
                 }
@@ -620,7 +624,7 @@ impl BufferedParser {
                 return;
             };
             let module = kind == ScriptKind::Module;
-            let src = dom.get_attribute_ns(node, None, "src").is_some();
+            let src = dom.script_source(node).is_some();
             let asynchronous =
                 (src || module) && dom.get_attribute_ns(node, None, "async").is_some();
             (

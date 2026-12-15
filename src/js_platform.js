@@ -1703,6 +1703,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const SCRIPTS_STARTED = new WeakSet();
     // The element's "already started" flag, also kept on the arena node so
     // it outlives this wrapper and is seen when an ancestor is inserted.
+    // HTML #prepare-the-script-element and CSP3 #script-pre-request.
+    // An inline CSP refusal is silent apart from the violation. A failed
+    // external script fetch also queues an error on its element.
+    function scriptSource(node) {
+        if (internalsOf(node).trustNS === SVG_NS) {
+            return messageApply(elementGetAttributeNS, node, [null,"href"]) ??
+                messageApply(elementGetAttributeNS, node, ["http://www.w3.org/1999/xlink","href"]);
+        }
+        return messageApply(elementGetAttributeNS, node, [null,"src"]);
+    }
+    function scriptPolicyAllows(node, parser) {
+        const id = nodeIds.get(node);
+        if (__dom_script_policy(id, parser) === true) return true;
+        if (nodeLocalName(node) === "link" || scriptSource(node) !== null)
+            __queue_dom_task(() => trust.scriptEvent(nodeIds.get(node), "error", false));
+        return false;
+    }
+    function preloadLink(node, module) {
+        if ((module || (readAttributeByName(node, "as") || "").toLowerCase() === "script") &&
+            !scriptPolicyAllows(node, false)) return;
+        if (module) __dom_modulepreload_link(nodeIds.get(node));
+        else __dom_preload_link(nodeIds.get(node));
+    }
     function markScriptStarted(script) {
         SCRIPTS_STARTED.add(script);
         __dom_script_started(nodeIds.get(script));
@@ -1754,7 +1777,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const kind = scriptKind(node,written);
         if (kind === undefined) return;
         markScriptStarted(node);
-        if (kind !== "suppressed") __dom_run_injected_script(nodeIds.get(node));
+        if (kind !== "suppressed" && scriptPolicyAllows(node, written)) __dom_run_injected_script(nodeIds.get(node), written);
     }
     function scriptChildrenChanged(parent) {
         // #the-script-element. Run after an atomic child change, before
@@ -1781,7 +1804,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // (the `rel` IDL attribute doesn't always reflect to getAttribute).
         const rel = (node.rel || node.getAttribute("rel") || "").toLowerCase();
         const rels = rel.split(/[\t\n\f\r ]+/);
-        if (rels.includes("modulepreload")) __dom_modulepreload_link(id);
+        if (rels.includes("modulepreload")) preloadLink(node, true);
         if (internalsFor(node).cssStarted) return;
         if (rels.indexOf("stylesheet") >= 0) {
             if (!(node.href || node.getAttribute("href"))) return;
@@ -1796,7 +1819,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // load/error events BEFORE the view-transition swap.
         if (rels.indexOf("preload") >= 0) {
             internalsFor(node).cssStarted = true;
-            __dom_preload_link(id);
+            preloadLink(node, false);
             return;
         }
         // Other resource hints (`prefetch`/`preconnect`/
@@ -1823,13 +1846,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const changed = (type) => rels.indexOf(type) >= 0 &&
             (before.indexOf(type) < 0 || name === "href" || (type === "preload" &&
                 ["as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(name)));
-        if (changed("modulepreload")) __dom_modulepreload_link(nodeIds.get(node));
+        if (changed("modulepreload")) preloadLink(node, true);
         if (changed("stylesheet") && node.getAttribute("href")) {
             internalsFor(node).cssStarted = true;
             __dom_load_injected_stylesheet(nodeIds.get(node));
         } else if (changed("preload")) {
             internalsFor(node).cssStarted = true;
-            __dom_preload_link(nodeIds.get(node));
+            preloadLink(node, false);
         }
     }
 
@@ -4635,7 +4658,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const body = document && document.body;
             if (!body || !reflectsWindowHandlers(body)) return null;
             const body_ = __dom_handler_attribute(nodeIds.get(body), "on" + name, false);
-            return body_ === null ? null : {body: body_, element: null};
+            return body_ === null || !__dom_script_policy(nodeIds.get(body), false, body_) ? null : {body: body_, element: null};
         }
         const id = elementIdentity(target);
         if (id === undefined || !EVENT_HANDLER_CONTENT_TYPES.has(name)) return null;
@@ -4643,7 +4666,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const namespace = internalsFor(target).trustNS === undefined ? target.namespaceURI : internalsFor(target).trustNS;
         if (namespace !== HTML_NS && namespace !== SVG_NS && namespace !== MATHML_NS) return null;
         const body = __dom_handler_attribute(id, "on" + name, false);
-        return body === null ? null : {body, element: target};
+        return body === null || !__dom_script_policy(id, false, body) ? null : {body, element: target};
     }
     function eventHandlerRecord(target, name, implicitSource) {
         const key = eventHandlerKey(target);
@@ -4730,9 +4753,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // The state before this change: an attribute that existed before any
         // record did activate the handler when its element was created.
         const record = eventHandlerRecord(target, name,
-            wasInactive ? null
+            wasInactive || oldValue === null ? null
                 : target === element && oldValue !== null ? {body: oldValue, element} : undefined);
         if (value === null) { deactivateEventHandler(target, name, record); return; }
+        if (!__dom_script_policy(nodeIds.get(element), false, value)) return;
         record.value = {raw: {body: value, element: target === element ? element : null}};
         activateEventHandler(target, name, record);
     }
@@ -7087,7 +7111,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const node = wrap(id);
         if (!node || !__dom_is_connected(id) || SCRIPTS_STARTED.has(node)) return false;
         markScriptStarted(node);
-        return true;
+        return scriptPolicyAllows(node, true);
     };
     // Fire a load/error event on an injected resource. GlobalEventHandlers
     // backs `onload`/`onerror` with the same listener registry, so dispatch
@@ -9288,12 +9312,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i = 0; i < ids.length; i++) {
             const element = wrap(ids[i]);
             const name = nodeLocalName(element);
+            trust.hideConnectedNonce(ids[i]);
             if (name === "script") maybeRunScript(element);
             else if (name === "link") maybeLoadStylesheet(element);
             else if (name === "option" || name === "selectedcontent") {
                 if (deferredScriptRuns !== null) deferredScriptRuns.push(() => selectPostConnection(element));
                 else selectPostConnection(element);
-            } else {
+            } else if (name === "base") {
                 baseHrefCache = null;
                 baseForDocument(__dom_owner_document(element));
             }
@@ -12123,6 +12148,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (__dom_scroll_set(nodeIds.get(this), this.scrollTop, v)) queueElementScroll(this);
         }
     }
+    const elementGetAttributeNS = Element.prototype.getAttributeNS;
     const readAttributeByName = Function.prototype.call.bind(Element.prototype.getAttribute);
 
     // --- per-interface element prototypes (the DOM IDL hierarchy) -------------
@@ -21889,6 +21915,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (url[1] !== "https:" && url[1] !== "http:") return url[1].slice(0, -1);
         return url[1] + "//" + url[2] + url[5] + url[6];
     }
+    const parsePolicyList = JSON.parse;
+    trust.reportScriptViolations = function (id, encoded, url, attribute, sample, line = 0) {
+        const element = wrap(id), doc = nodeDocumentOf(element);
+        const documentURI = reportURL(documentURLs.get(doc)), referrer = reportURL(documentReferrers.get(doc));
+        const directive = attribute ? "script-src-attr" : "script-src-elem";
+        const blockedURI = url === null ? "inline" : reportURL(url);
+        for (const [policy, includeSample] of parsePolicyList(encoded)) {
+            __queue_dom_task(() => {
+                if (g.document !== doc) return;
+                const event = createTrustedEvent(htmlEventsAPI.SecurityPolicyViolationEvent, "securitypolicyviolation", {
+                    bubbles: true, composed: true, documentURI, referrer, blockedURI,
+                    effectiveDirective: directive, violatedDirective: directive,
+                    originalPolicy: policy.text, disposition: policy.report_only ? "report" : "enforce",
+                    sample: includeSample ? sample : "", sourceFile: line ? documentURI : "", lineNumber: line
+                });
+                const target = url === null && __dom_is_connected(id) && nodeDocumentOf(element) === doc ? element : doc;
+                dispatch(target, event, false);
+            });
+        }
+    };
     trust.reportBaseViolations = function (document, policies) {
         const documentURI = reportURL(documentURLs.get(document));
         const referrer = reportURL(documentReferrers.get(document));
@@ -21921,7 +21967,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function frameResourceURL(node) {
         if (!node) return "";
-        const raw = node.getAttribute("src") || node.getAttribute("href") || "";
+        const raw = nodeLocalName(node) === "script" ? scriptSource(node) || "" :
+            node.getAttribute("src") || node.getAttribute("href") || "";
         if (!String(raw).trim()) return "";
         // HTML #encoding-parsing-a-url: element resource URLs (img, script,
         // link, media, frame) parse relative to the node document with its
@@ -22649,14 +22696,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     parserImages(nodeIds.get(script));
                     const type = scriptKind(script);
                     if (type === undefined) continue;
-                    if (type === "suppressed") { markScriptStarted(script); continue; }
+                    if (type === "suppressed" || !scriptPolicyAllows(script, true)) { markScriptStarted(script); continue; }
                     if (type === "importmap" || type === "speculationrules") {
                         markScriptStarted(script);
                         __dom_run_injected_script(nodeIds.get(script), true);
                         continue;
                     }
                     const module = type === "module";
-                    const external = script.hasAttribute("src");
+                    const external = scriptSource(script) !== null;
                     if ((module || external) && script.hasAttribute("async")) {
                         startResource(script, function () {});
                     } else if (module || (external && script.hasAttribute("defer"))) {
@@ -25350,6 +25397,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             n = changed[1];
             if (namespace !== null) {
                 moAttr(element, n, old, namespace);
+                if (localName === "script" && internalsOf(element).trustNS === SVG_NS &&
+                    namespace === "http://www.w3.org/1999/xlink" && n === "href") maybeRunScript(element);
                 ceAttrChanged(element, n, old, v, namespace);
                 return;
             }
@@ -25360,7 +25409,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM #handle-attribute-changes queues this record before reactions.
         // A custom element callback can mutate again or synchronously take it.
         moAttr(element, n, old);
-        if (localName === "script" && n === "src") maybeRunScript(element);
+        if (localName === "script" && (n === "src" || (n === "href" && internalsOf(element).trustNS === SVG_NS))) maybeRunScript(element);
         if (topLayerOld !== undefined) topLayerAttributeChanged(element, lower, topLayerOld, v);
         if (handlerOld !== undefined) eventHandlerAttributeChanged(element, lower, handlerOld, v);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
@@ -40149,22 +40198,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-noncedelement-nonce: the element's [[CryptographicNonce]]
     // slot, set from the nonce content attribute when it changes; setting
     // the IDL attribute changes only the slot.
-    function elementNonce(el) {
-        const slots = internalsOf(el);
-        if (slots.cryptographicNonce !== undefined) return slots.cryptographicNonce;
-        const value = messageApply(elementGetAttribute, el, ["nonce"]);
-        return value === null ? "" : value;
-    }
+    trust.hideConnectedNonce = function (id) {
+        const old = __dom_nonce(id, 2);
+        if (typeof old !== "string") return;
+        const element = wrap(id);
+        attributesChanged(element);
+        moAttr(element, "nonce", old);
+        if (ceDefined) ceAttrChanged(element, "nonce", old, "");
+    };
     for (const C of [HTMLElement, SVGElement, g.MathMLElement]) {
         if (!C) continue;
         Object.defineProperty(C.prototype, "nonce", {configurable: true, enumerable: true,
             get: Object.getOwnPropertyDescriptor({ get nonce() {
                 if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-                return elementNonce(this);
+                return __dom_nonce(elementIdentity(this));
             } }, "nonce").get,
             set: Object.getOwnPropertyDescriptor({ set nonce(value) {
                 if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-                internalsFor(this).cryptographicNonce = idlDOMString(value);
+                __dom_nonce(elementIdentity(this), 1, idlDOMString(value));
             } }, "nonce").set});
     }
     // CSSOM View #dom-element-checkvisibility.

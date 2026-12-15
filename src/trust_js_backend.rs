@@ -3735,7 +3735,7 @@ mod desktop {
             fullscreen_supported: env.fullscreen_supported,
             traversable: env.traversable,
             referrer_policy: env.referrer_policy,
-            base_policies: env.base_policies.clone(),
+            content_policies: env.content_policies.clone(),
             referrer: env.referrer.clone(),
             #[cfg(test)]
             test_cross_origin_isolated: env.test_cross_origin_isolated,
@@ -6736,7 +6736,7 @@ mod desktop {
             dom.set_doc_url(url::Url::parse(&env.url).ok());
             let document = dom.document();
             dom.set_document_encoding(document, env.document_encoding);
-            dom.add_base_policies(document, env.base_policies.clone());
+            dom.add_content_policies(document, env.content_policies.clone());
             // Graphical frontends play media inline; the terminal offers an
             // external player instead.
             dom.set_inline_media(!env.terminal_presentation);
@@ -6937,7 +6937,7 @@ mod desktop {
                 let Some(kind) = dom.preparable_script(node) else {
                     continue;
                 };
-                let src = dom.get_attribute_ns(node, None, "src").map(str::to_owned);
+                let src = dom.script_source(node).map(str::to_owned);
                 let inline = (kind == ScriptKind::Classic && src.is_none())
                     .then(|| dom_text_out(&dom.child_text_content(node)).into_owned());
                 (kind, src, inline)
@@ -19724,6 +19724,8 @@ host_functions! {
     ("__dom_buffered_parser_close", 1, desktop::host_buffered_parser_close, [0]),
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
     ("__dom_script_kind", 1, guarded_script_kind, [0]),
+    ("__dom_script_policy", 2, guarded_script_policy, [0]),
+    ("__dom_nonce", 1, guarded_nonce, [0]),
     ("__dom_script_started", 1, guarded_script_started, [0]),
     ("__dom_insertion_resources", 1, guarded_insertion_resources, [0]),
     ("__dom_run_classic_script", 3, guarded_run_classic_script, [0]),
@@ -20816,6 +20818,8 @@ node_access_guards! {
     guarded_create_window_realm = host_create_window_realm, [1], Invalidate;
     guarded_run_injected_script = host_run_injected_script, [0], Invalidate;
     guarded_script_kind = host_script_kind, [0], Invalidate;
+    guarded_script_policy = host_script_policy, [0], Invalidate;
+    guarded_nonce = host_nonce, [0], Invalidate;
     guarded_script_started = host_script_started, [0], Invalidate;
     guarded_insertion_resources = host_insertion_resources, [0], Invalidate;
     guarded_run_classic_script = host_run_classic_script, [0], Invalidate;
@@ -22761,11 +22765,12 @@ fn navigation_result_value<'s>(
         }
         _ => Value::Null,
     };
-    let base_policies = crate::http::embedding::BasePolicy::headers(&details.response.headers);
+    let content_policies =
+        crate::http::embedding::ContentPolicy::headers(&details.response.headers);
     let result = trust_js_fetch_result(details.response);
     let result = host_fetch_result_value(ctx, result);
-    if !base_policies.is_empty() {
-        let policies = serde_json::to_string(&base_policies).expect("base policies serialize");
+    if !content_policies.is_empty() {
+        let policies = serde_json::to_string(&content_policies).expect("base policies serialize");
         ctx.member_set(&result, "11", ctx.string(policies))?;
     }
     ctx.member_set(&result, "5", ctx.string(final_url))?;
@@ -24918,7 +24923,9 @@ fn host_fetch_classic_script<'s>(
     };
     let request = node.and_then(|node| {
         let target = host_resource_url(ctx, node, None)?;
-        prepare_element_request(ctx, node, &target, "script", false)
+        let mut request = prepare_element_request(ctx, node, &target, "script", false)?;
+        attach_script_policy(ctx, node, true, &mut request);
+        Some(request)
     });
     let network = ctx
         .host_mut::<HostState>()
@@ -25280,8 +25287,14 @@ fn host_preload_link<'s>(
         }
         return Ok(Value::Undefined);
     }
-    let fetched = prepare_element_request(ctx, node_id, &href, destination, false)
-        .is_some_and(|request| spawn_preload_fetch(ctx, node_id, destination, request));
+    let fetched = prepare_element_request(ctx, node_id, &href, destination, false).is_some_and(
+        |mut request| {
+            if destination == "script" {
+                attach_script_policy(ctx, node_id, false, &mut request);
+            }
+            spawn_preload_fetch(ctx, node_id, destination, request)
+        },
+    );
     if !fetched {
         queue_resource_error(ctx, node_id, TrustJsResourceKind::Preload, href);
     }
@@ -25425,6 +25438,9 @@ fn host_modulepreload_link<'s>(
             request.service_worker = None;
         }
         request.web.integrity.clone_from(&integrity);
+        if destination == "script" {
+            attach_script_policy(ctx, node, false, &mut request);
+        }
         request.web.priority = priority;
         let client = element_request_client_url(ctx, node);
         let credentials = request
@@ -25675,6 +25691,28 @@ fn spawn_resource_fetch<'s>(
     mut request: crate::http::Request,
     parser_inserted: bool,
 ) -> bool {
+    if matches!(
+        kind,
+        TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
+    ) {
+        attach_script_policy(ctx, node_id, parser_inserted, &mut request);
+    }
+    // A CSP hash permits the *request* on the condition that SRI
+    // verifies the bytes. A preloaded module can have been fetched
+    // under different integrity metadata. Check this consumer too.
+    let element_integrity = if matches!(
+        kind,
+        TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
+    ) {
+        host_dom(ctx)
+            .borrow()
+            .get_attribute_ns(node_id, None, "integrity")
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let redirect_policy = request.web.script_policy.clone();
     let started = crate::performance::now_ms();
     let name = request.url.to_string();
     let client = element_request_client_url(ctx, node_id);
@@ -25844,6 +25882,11 @@ fn spawn_resource_fetch<'s>(
                 ),
             },
         };
+        // Check the actual response (including one returned by a preload
+        // or a service worker) before decoding or evaluating its bytes.
+        let result=result.filter(|(_,_,body,_)|
+            (element_integrity.is_empty() || crate::import_maps::integrity_matches(&element_integrity,body))
+            && redirect_policy.as_ref().is_none_or(|p|p.permits(&response_url,response_url!=request.url)));
         if let Some(entry) = &mut timing {
             entry.timing.render_blocking = render_blocking;
         }
@@ -26051,6 +26094,206 @@ fn host_script_kind<'s>(
         .map_or(Value::Undefined, |kind| ctx.str(kind.keyword())))
 }
 
+// HTML #attr-nonce. A write to the IDL attribute never changes the
+// content attribute. The connection steps use the same native slot so
+// cloning, CSS matching and a subsequent script fetch agree.
+fn host_nonce<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let handle = host_dom(ctx);
+    let Some(node) = host_arg_node(&handle.borrow(), args, 0) else {
+        return Ok(Value::Null);
+    };
+    match args.get(1).and_then(Value::as_num_opt).unwrap_or(0.) as u8 {
+        1 => {
+            let value = host_arg_string(ctx, args, 2);
+            handle.borrow_mut().set_nonce(node, Some(value));
+            Ok(Value::Undefined)
+        }
+        2 => {
+            let old = handle.borrow_mut().hide_nonce(node);
+            Ok(old.map_or(Value::Null, |s| ctx.string_from_engine_text(s)))
+        }
+        _ => {
+            let nonce = handle.borrow().nonce(node).to_owned();
+            Ok(ctx.string_from_engine_text(nonce))
+        }
+    }
+}
+
+/// CSP3 #should-block-inline and #script-pre-request. Script preparation
+/// decides once, including data/blob URLs which do not enter HTTP. A
+/// request reaching Fetch also carries its outstanding URL checks.
+fn host_script_policy<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::http::script_policy::{Behavior, Match};
+    let handle = host_dom(ctx);
+    let parser = matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
+    let inline_source = args
+        .get(2)
+        .is_some_and(|value| !matches!(value.kind(), ValueKind::Undefined | ValueKind::Null));
+    let navigation = matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(true)));
+    let (node, external, behavior) = {
+        let dom = handle.borrow();
+        let Some(node) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Bool(false));
+        };
+        if dom.content_policies(node).is_empty() {
+            return Ok(Value::Bool(true));
+        }
+        if inline_source {
+            (
+                node,
+                None,
+                if navigation {
+                    Behavior::Navigation
+                } else {
+                    Behavior::Attribute
+                },
+            )
+        } else {
+            let link = dom.tag_name(node) == Some("link");
+            let kind = dom.script_kind(node);
+            if !link && (kind.is_none() || kind == Some(ScriptKind::Suppressed)) {
+                return Ok(Value::Bool(true));
+            }
+            let source = if link {
+                dom.get_attribute_ns(node, None, "href")
+            } else {
+                dom.script_source(node)
+            }
+            .map(str::to_owned);
+            if source.is_some() && kind.is_some_and(ScriptKind::is_metadata) {
+                return Ok(Value::Bool(true)); // HTML queues its own error.
+            }
+            (
+                node,
+                source,
+                if kind == Some(ScriptKind::SpeculationRules) {
+                    Behavior::SpeculationRules
+                } else {
+                    Behavior::Script
+                },
+            )
+        }
+    };
+    let attribute = inline_source.then(|| host_arg_string(ctx, args, 2));
+    let request = if let Some(src) = external {
+        let Some(target) = host_resource_url(ctx, node, Some(src)) else {
+            return Ok(Value::Bool(true));
+        };
+        let Some(state) = ctx.host_mut::<HostState>() else {
+            return Ok(Value::Bool(false));
+        };
+        let Some(context) = node_window_context(state, &handle.borrow(), node) else {
+            return Ok(Value::Bool(false));
+        };
+        let origin = realm_origin(state, context);
+        let Ok(url) = url::Url::parse(&target).or_else(|_| state.base.join(&target)) else {
+            return Ok(Value::Bool(true));
+        };
+        Some((url, origin))
+    } else {
+        None
+    };
+    let dom = handle.borrow();
+    let mut violations = Vec::new();
+    let mut blocked = false;
+    let mut sample = String::new();
+    let source = if request.is_some() {
+        String::new()
+    } else {
+        dom_text_out(&attribute.unwrap_or_else(|| dom.child_text_content(node))).into_owned()
+    };
+    let nonce = dom.script_nonce(node);
+    let integrity = dom.get_attribute_ns(node, None, "integrity").unwrap_or("");
+    for policy in dom.content_policies(node) {
+        let allowed = if let Some((url, origin)) = &request {
+            match policy.script_request(parser, nonce, integrity) {
+                Match::Allowed => true,
+                Match::Blocked => false,
+                Match::CheckUrl => policy.permits_script_url(url, origin, false),
+            }
+        } else {
+            policy.permits_inline(behavior, &source, nonce, parser)
+        };
+        if !allowed {
+            blocked |= !policy.report_only;
+            if policy.report_sample(behavior) && request.is_none() && sample.is_empty() {
+                sample = source.chars().take(40).collect();
+            }
+            violations.push((policy, policy.report_sample(behavior)));
+        }
+    }
+    if !violations.is_empty() {
+        let line = if parser && request.is_none() {
+            dom.script_line(node)
+        } else {
+            0
+        };
+        let policies =
+            serde_json::to_string(&violations).expect("script policy violations serialize");
+        drop(dom);
+        let policies = ctx.string(policies);
+        let url = request
+            .as_ref()
+            .map_or(Value::Null, |(url, _)| ctx.string(url.to_string()));
+        let sample = ctx.string(sample);
+        let attribute = Value::Bool(behavior == Behavior::Attribute);
+        let _ = host_call_trust(
+            ctx,
+            "reportScriptViolations",
+            &[
+                Value::Num(node as f64),
+                policies,
+                url,
+                attribute,
+                sample,
+                Value::Num(line as f64),
+            ],
+        );
+    }
+    Ok(Value::Bool(!blocked))
+}
+
+fn attach_script_policy(
+    ctx: &mut Ctx<'_>,
+    node: usize,
+    parser: bool,
+    request: &mut crate::http::Request,
+) {
+    use crate::http::script_policy::{Match, RequestPolicy};
+    let Some(state) = ctx.host_mut::<HostState>() else {
+        return;
+    };
+    let dom = state.dom.clone();
+    let dom = dom.borrow();
+    if dom.content_policies(node).is_empty() {
+        return;
+    }
+    let nonce = dom.script_nonce(node);
+    let integrity = dom.get_attribute_ns(node, None, "integrity").unwrap_or("");
+    let lists: Vec<_> = dom
+        .content_policies(node)
+        .iter()
+        .filter(|policy| policy.script_request(parser, nonce, integrity) == Match::CheckUrl)
+        .cloned()
+        .collect();
+    if lists.is_empty() {
+        return;
+    }
+    let Some(context) = node_window_context(state, &dom, node) else {
+        return;
+    };
+    let origin = realm_origin(state, context);
+    request.web.script_policy = Some(std::sync::Arc::new(RequestPolicy { origin, lists }));
+}
+
 /// `__dom_script_started(script)`: set the element's "already started" flag
 /// (HTML #already-started) when the prelude prepares it to run.
 fn host_script_started<'s>(
@@ -26102,9 +26345,7 @@ fn host_run_injected_script<'s>(
         if kind == ScriptKind::Suppressed {
             return Ok(Value::Undefined);
         }
-        let src = dom
-            .get_attribute_ns(node_id, None, "src")
-            .map(str::to_owned);
+        let src = dom.script_source(node_id).map(str::to_owned);
         let text = if src.is_none() {
             dom_text_out(&dom.child_text_content(node_id)).into_owned()
         } else {
@@ -26178,6 +26419,12 @@ fn host_run_injected_script<'s>(
             } else {
                 blob_resource_result(ctx, node_id, &src)
             };
+            let result = result.filter(|(_, _, body, _)| {
+                let dom = host_dom(ctx);
+                dom.borrow()
+                    .get_attribute_ns(node_id, None, "integrity")
+                    .is_none_or(|metadata| crate::import_maps::integrity_matches(metadata, body))
+            });
             if !send_resource_completion(
                 ctx,
                 node_id,
@@ -35605,14 +35852,14 @@ fn host_load_frame<'s>(
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
             let policies = match args.get(5).map(|v| v.kind()) {
-                Some(ValueKind::Bool(true)) => dom.inherited_base_policies(frame),
+                Some(ValueKind::Bool(true)) => dom.inherited_content_policies(frame),
                 _ => args
                     .get(5)
                     .and_then(Value::as_text)
                     .and_then(|json| serde_json::from_str(json.as_ref()).ok())
                     .unwrap_or_default(),
             };
-            dom.add_base_policies(document, policies);
+            dom.add_content_policies(document, policies);
         }
         if let Some(state) = ctx.host_mut::<HostState>() {
             state
@@ -41389,6 +41636,102 @@ mod tests {
             "x-el|false|true|x-el|TypeError|TypeError|TypeError|TypeError|SyntaxError|NotSupportedError|RangeError|\
              NotSupportedError||true|true|x:null:1,x:1:1,connected|true|true|0|false|false|true|true|button|\
              <button is=\"fancy-button\"></button>|true|false"
+        );
+    }
+
+    #[test]
+    fn script_policy_blocks_before_execution_and_keeps_report_only_non_blocking() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            let dom = engine.host::<HostState>().unwrap().dom.clone();
+            let document = dom.borrow().document();
+            dom.borrow_mut().add_content_policies(
+                document,
+                crate::http::embedding::ContentPolicy::headers(&[
+                    (
+                        "content-security-policy-report-only".into(),
+                        "script-src 'none'".into(),
+                    ),
+                    (
+                        "content-security-policy".into(),
+                        "script-src-elem 'nonce-good' 'report-sample'; script-src-attr 'none'"
+                            .into(),
+                    ),
+                ]),
+            );
+            eval(&mut engine, r#"
+                const log=[], events=[];
+                document.addEventListener('securitypolicyviolation', e=>{
+                    if (!e.isTrusted || !e.bubbles || !e.composed) throw Error('bad event');
+                    events.push([e.disposition,e.effectiveDirective,e.blockedURI,e.sample].join('/'));
+                });
+                function add(nonce,source) {
+                    const s=document.createElement('script');
+                    s.nonce="initial";s.setAttribute('nonce',nonce);s.text=source;
+                    if (s.getAttribute('nonce') !== nonce) throw Error('pre-insertion nonce');
+                    document.head.append(s);return s;
+                }
+                const good=add('good',"log.push('allowed')");
+                const bad=add('wrong',"log.push('blocked')");
+                bad.remove();bad.nonce='good';document.head.append(bad);
+                const btn=document.createElement('button');
+                document.body.append(btn);
+                btn.setAttribute('onclick',"log.push('attribute')");btn.click();
+                const blocked=document.createElement('script');
+                blocked.onerror = e=>log.push(e.type);
+                blocked.src='data:text/javascript,log.push(42)';document.head.append(blocked);
+                const copy=good.cloneNode(true);
+                const observed=[good.getAttribute('nonce'),good.nonce,copy.nonce,bad.nonce,events.length];
+            "#,"script policy fixtures").unwrap();
+            drain_platform_tasks(&mut engine, "__trust");
+            assert_eq!(
+                string_value(&mut engine, "observed.join('|')"),
+                "|good|good|good|0",
+                "{tier:?}"
+            );
+            assert_eq!(
+                string_value(&mut engine, "log.join('|')"),
+                "allowed|error",
+                "{tier:?}"
+            );
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r#"
+                [events.filter(v=>v.startsWith("report/")).length,
+                 events.includes("enforce/script-src-elem/inline/log.push('blocked')"),
+                 events.includes("enforce/script-src-elem/data/"),
+                 events.includes("enforce/script-src-attr/inline/")].join("|")
+            "#
+                ),
+                "4|true|true|true",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_policy_meta_is_prospective_and_does_not_hide_nonces() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const meta = document.createElement('meta');
+            meta.httpEquiv="Content-Security-Policy"; meta.content="script-src 'nonce-ok'";
+            const probe = n => {
+                const script=document.createElement('script');
+                script.setAttribute('nonce', n);script.text="window.n++";
+                document.body.append(script);return script;
+            };
+            window.n=0;probe("other");document.head.append(meta);
+            probe("other");meta.remove();probe("other");
+            const script=probe("ok");
+            [window.n,script.getAttribute("nonce"),script.nonce].join("|")
+        "#
+            ),
+            "2|ok|ok"
         );
     }
 
@@ -49526,7 +49869,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 297, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 299, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

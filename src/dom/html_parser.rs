@@ -15,6 +15,7 @@ pub(crate) enum Effect {
     Base,
     Details(NodeId),
     SelectInserted(NodeId),
+    Nonce(NodeId),
     SelectParsed(NodeId, Vec<NodeId>),
     MetaRefresh(String),
     Link(NodeId),
@@ -61,6 +62,7 @@ pub(super) struct LiveEffects {
     pub document: NodeId,
     pub items: RefCell<Vec<Effect>>,
     pub observer_kinds: Cell<u8>,
+    pub current_line: Cell<u64>,
     /// Consecutive character writes to one Text share HTML's pending-text
     /// flush. Native text is already concatenated, and no script runs here,
     /// so one DOM record describes the resulting append at the boundary.
@@ -268,6 +270,31 @@ mod tests {
                 return boundary;
             }
         }
+    }
+
+    #[test]
+    fn svg_script_boundaries_use_href_and_leave_fragment_scripts_inert() {
+        let arena = Rc::new(RefCell::new(Dom::new()));
+        let parser = HtmlParser::new(arena.clone());
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from("<svg><script href='x' xlink:href='ignored'/><script xlink:href='y'></script><script><![CDATA[abc]]></script></svg><div id=after>"));
+        for (source, text) in [(Some("x"), ""), (Some("y"), ""), (None, "abc")] {
+            let Boundary::Script(node) = consume_until_boundary(&parser, &input) else {
+                panic!("parser did not pause after SVG script");
+            };
+            assert_eq!(arena.borrow().script_source(node), source);
+            assert_eq!(arena.borrow().child_text_content(node), text);
+            assert!(arena.borrow().get_by_id("after").is_none());
+        }
+        let _ = consume_until_boundary(&parser, &input);
+        assert!(arena.borrow().get_by_id("after").is_some());
+        let mut dom = arena.borrow_mut();
+        let roots = dom.parse_fragment_into("div", "<svg><script>ignored()</script></svg>");
+        let script = dom
+            .descendants(roots[0])
+            .find(|&n| dom.tag_name(n) == Some("script"))
+            .unwrap();
+        assert!(dom.script_started(script));
     }
 
     #[test]

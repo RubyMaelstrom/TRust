@@ -239,19 +239,29 @@ fn imports_match(map: &Specifiers, specifier: &str, special: bool) -> Result<Opt
     Ok(None)
 }
 
+/// SRI #parse-metadata-section, shared by CSP source matching and
+/// verification of the response's strongest supported digest.
+pub(crate) fn integrity_tokens(metadata: &str) -> impl Iterator<Item = (&str, &str)> {
+    metadata.split_ascii_whitespace().filter_map(|item| {
+        let mut parts = item.split('?').next()?.split('-');
+        let algorithm = parts.next()?;
+        matches!(algorithm, "sha256" | "sha384" | "sha512")
+            .then(|| (algorithm, parts.next().unwrap_or("")))
+    })
+}
+
 pub(crate) fn integrity_matches(metadata: &str, bytes: &[u8]) -> bool {
     use sha2::{Digest, Sha256, Sha384, Sha512};
-    let parsed: Vec<_> = metadata
-        .split_ascii_whitespace()
-        .filter_map(|item| {
-            let mut parts = item.split('?').next()?.split('-');
-            let rank = match parts.next()? {
-                "sha256" => 1,
-                "sha384" => 2,
-                "sha512" => 3,
-                _ => return None,
-            };
-            Some((rank, parts.next().unwrap_or("")))
+    let parsed: Vec<_> = integrity_tokens(metadata)
+        .map(|(algorithm, hash)| {
+            (
+                match algorithm {
+                    "sha256" => 1,
+                    "sha384" => 2,
+                    _ => 3,
+                },
+                hash,
+            )
         })
         .collect();
     let Some(rank) = parsed.iter().map(|(rank, _)| *rank).max() else {

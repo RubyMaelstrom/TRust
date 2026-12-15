@@ -48,6 +48,10 @@ pub(super) struct InputValue {
 /// creation (DOM #concept-element-is-value) that serialization writes.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ElementState {
+    /// HTML #attr-nonce. None reads the untouched content attribute.
+    pub(super) nonce: Option<String>,
+    pub(super) duplicate_attributes: bool,
+    pub(super) script_line: u32,
     pub(super) checked: Option<bool>,
     pub(super) checked_dirty: bool,
     pub(super) indeterminate: bool,
@@ -114,7 +118,10 @@ pub(super) const MUTED_DEPENDENCY: &str = "\0muted";
 
 impl ElementState {
     fn is_default(&self) -> bool {
-        self.checked.is_none()
+        self.nonce.is_none()
+            && !self.duplicate_attributes
+            && self.script_line == 0
+            && self.checked.is_none()
             && !self.checked_dirty
             && !self.indeterminate
             && self.selected.is_none()
@@ -137,7 +144,8 @@ impl ElementState {
             && self.muted.is_none()
     }
     pub(super) fn retained_bytes(&self) -> usize {
-        self.raw_value.as_ref().map_or(0, String::capacity)
+        self.nonce.as_ref().map_or(0, String::capacity)
+            + self.raw_value.as_ref().map_or(0, String::capacity)
             + self.is_value.as_ref().map_or(0, String::capacity)
             + self.custom_states.capacity() * std::mem::size_of::<String>()
             + self
@@ -159,6 +167,7 @@ impl ElementState {
     /// files.
     pub(super) fn for_clone(&self) -> Option<Self> {
         let copy = Self {
+            nonce: self.nonce.clone(),
             checked: self.checked,
             checked_dirty: self.checked_dirty,
             indeterminate: self.indeterminate,

@@ -2043,8 +2043,21 @@ where
             _ => (),
         }
         self.adjust_foreign_attributes(&mut tag);
+        // HTML #parsing-main-inforeign. A self-closing SVG script
+        // acknowledges its slash and runs the same end-tag steps.
+        if current_ns == ns!(svg) && tag.name == local_name!("script") {
+            let closed = tag.self_closing;
+            self.insert_element(PushFlag::Push, current_ns, tag.name, tag.attrs, tag.had_duplicate_attributes);
+            if self.is_fragment() {
+                self.sink.mark_script_already_started(&self.current_node());
+            }
+            if closed {
+                let script = self.pop();
+                return ProcessResult::Script(script);
+            }
+            return ProcessResult::Done;
+        }
         if tag.self_closing {
-            // FIXME(#118): <script /> in SVG
             self.insert_element(
                 PushFlag::NoPush,
                 current_ns,

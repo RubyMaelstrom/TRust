@@ -350,7 +350,7 @@ pub(crate) fn start_page(
     let env = crate::js::PageEnv {
         referrer: response.referrer.clone(),
         referrer_policy: response_referrer_policy(&response),
-        base_policies: crate::http::embedding::BasePolicy::headers(&response.headers),
+        content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
         viewport,
         cell_px: (1, 1),
         device_pixel_ratio,

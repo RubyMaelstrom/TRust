@@ -11,7 +11,7 @@ pub(in crate::dom) struct State {
     pub javascript: FxHashMap<NodeId, Registry>,
     pub document_names: RefCell<FxHashMap<NodeId, crate::dom::document_names::Names>>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
-    pub base_policies: FxHashMap<NodeId, Vec<crate::http::embedding::BasePolicy>>,
+    pub content_policies: FxHashMap<NodeId, Vec<crate::http::embedding::ContentPolicy>>,
     pub frozen_bases: FxHashMap<NodeId, (NodeId, url::Url)>,
     /// The raster resource currently represented by an HTML object or embed.
     pub embedded_images: FxHashMap<NodeId, (String, (u32, u32))>,
@@ -92,7 +92,7 @@ impl State {
             javascript,
             document_bases,
             frozen_bases,
-            base_policies,
+            content_policies,
             embedded_images,
             document_cookie_restrictions,
             adopted_sources
@@ -121,7 +121,7 @@ impl State {
             javascript,
             document_bases,
             frozen_bases,
-            base_policies,
+            content_policies,
             embedded_images,
             document_cookie_restrictions,
             adopted_sources
@@ -219,13 +219,13 @@ impl State {
                 .values()
                 .map(|(source, _)| source.capacity())
                 .sum::<usize>()
-            + self.base_policies.capacity()
-                * std::mem::size_of::<(NodeId, Vec<crate::http::embedding::BasePolicy>)>()
+            + self.content_policies.capacity()
+                * std::mem::size_of::<(NodeId, Vec<crate::http::embedding::ContentPolicy>)>()
             + self
-                .base_policies
+                .content_policies
                 .values()
                 .map(|list| {
-                    list.capacity() * std::mem::size_of::<crate::http::embedding::BasePolicy>()
+                    list.capacity() * std::mem::size_of::<crate::http::embedding::ContentPolicy>()
                         + list.iter().map(|p| p.text.capacity()).sum::<usize>()
                 })
                 .sum::<usize>()

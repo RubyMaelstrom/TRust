@@ -246,7 +246,7 @@ pub struct PageEnv {
     /// the navigation response's `Referrer-Policy` header, or cloned from the
     /// initiator for a local URL (HTML #determining-navigation-params-policy-container).
     pub(crate) referrer_policy: crate::referrer_policy::ReferrerPolicy,
-    pub(crate) base_policies: Vec<crate::http::embedding::BasePolicy>,
+    pub(crate) content_policies: Vec<crate::http::embedding::ContentPolicy>,
     /// HTML #dom-document-referrer: the navigation request's final referrer, or empty.
     pub(crate) referrer: String,
     /// Fullscreen API #fullscreen-is-supported: whether the frontend can
@@ -343,7 +343,7 @@ impl PageEnv {
             document_encoding: encoding_rs::UTF_8,
             content_type: String::from("text/html"),
             referrer_policy: Default::default(),
-            base_policies: Vec::new(),
+            content_policies: Vec::new(),
             referrer: String::new(),
             fullscreen_supported: true,
             traversable: TraversableState::SHOWN,
@@ -2378,7 +2378,7 @@ pub fn external_scripts(html: &str) -> Vec<String> {
     dom.script_nodes()
         .into_iter()
         .filter(|&node| dom.script_kind(node) == Some(ScriptKind::Classic))
-        .filter_map(|node| dom.get_attribute_ns(node, None, "src").map(str::to_owned))
+        .filter_map(|node| dom.script_source(node).map(str::to_owned))
         .collect()
 }
 
@@ -2554,21 +2554,30 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
     let mut seen_sheets = std::collections::HashSet::new();
     let mut seen_modules = std::collections::HashSet::new();
     let mut seen_sprites = std::collections::HashSet::new();
-    for node in dom.script_nodes() {
-        if let Some(source) = dom.get_attribute_ns(node, None, "src")
-            && dom.script_kind(node) == Some(ScriptKind::Classic)
-        {
-            scripts.push(ExternalResource {
-                kind: ExternalResourceKind::Script,
-                source: source.to_owned(),
-                cross_origin: dom.attr(node, "crossorigin").map(str::to_string),
-                initiator: "script",
-                render_blocking: blocks(node),
-                charset: dom.attr(node, "charset").map(str::to_string),
-                referrer_policy: dom
-                    .attr(node, "referrerpolicy")
-                    .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
-            });
+    // HTML #speculative-html-parsing. The scanner may discover a meta
+    // policy whose execution boundary only the real parser knows. Defer
+    // script fetches there. Reuse this parse, including character references.
+    let scan_scripts = !dom
+        .content_policies(dom.document())
+        .iter()
+        .any(crate::http::embedding::ContentPolicy::controls_scripts);
+    if scan_scripts {
+        for node in dom.script_nodes() {
+            if let Some(source) = dom.script_source(node)
+                && dom.script_kind(node) == Some(ScriptKind::Classic)
+            {
+                scripts.push(ExternalResource {
+                    kind: ExternalResourceKind::Script,
+                    source: source.to_owned(),
+                    cross_origin: dom.attr(node, "crossorigin").map(str::to_string),
+                    initiator: "script",
+                    render_blocking: blocks(node),
+                    charset: dom.attr(node, "charset").map(str::to_string),
+                    referrer_policy: dom
+                        .attr(node, "referrerpolicy")
+                        .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
+                });
+            }
         }
     }
     for node in dom.shadow_including_subtree(dom.document()) {
@@ -2613,14 +2622,16 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
         {
             sheets.push(request(ExternalResourceKind::Sheet, source));
         }
-        let module = if tag == Some("link") && rel_has("modulepreload") {
+        let module = if !scan_scripts {
+            None
+        } else if tag == Some("link") && rel_has("modulepreload") {
             // Only matching script-destination requests can feed the authoritative
             // modulepreload fetch. A differently configured link will fetch when processed.
             (modulepreload_destination(dom.attr(node, "as").unwrap_or_default()) == Some("script"))
                 .then(|| dom.attr(node, "href"))
                 .flatten()
         } else if tag == Some("script") && dom.script_kind(node) == Some(ScriptKind::Module) {
-            dom.get_attribute_ns(node, None, "src")
+            dom.script_source(node)
         } else {
             None
         };
@@ -2698,7 +2709,7 @@ pub fn module_preloads(html: &str) -> Vec<String> {
                 dom.attr(node, "href")
             }
             Some("script") if dom.script_kind(node) == Some(ScriptKind::Module) => {
-                dom.get_attribute_ns(node, None, "src")
+                dom.script_source(node)
             }
             _ => None,
         };
