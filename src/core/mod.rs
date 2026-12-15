@@ -994,6 +994,7 @@ fn event_variant_name(event: &crate::js::PageEvt) -> &'static str {
         crate::js::PageEvt::DeclarativeRefresh { .. } => "DeclarativeRefresh",
         crate::js::PageEvt::Reload(_) => "Reload",
         crate::js::PageEvt::HistoryUpdate { .. } => "HistoryUpdate",
+        crate::js::PageEvt::HistoryPrune(_) => "HistoryPrune",
         crate::js::PageEvt::ScrollToFragment(_) => "ScrollToFragment",
         crate::js::PageEvt::ViewportScrolled { .. } => "ViewportScrolled",
         crate::js::PageEvt::WheelDefaultSettled => "WheelDefaultSettled",
@@ -3041,6 +3042,9 @@ impl BrowserController {
             self.send_user(crate::js::PageCmd::TraverseHistory {
                 url: address,
                 delta,
+                index: self.back.len(),
+                length: self.back.len() + 1 + self.forward.len(),
+                applied: self.history_updates_applied,
             });
             self.send_user(crate::js::PageCmd::Scroll {
                 x: f64::from(entry.scroll.x),
@@ -4791,6 +4795,15 @@ impl BrowserController {
                 } else {
                     false
                 }
+            }
+            PageEvt::HistoryPrune(offsets) => {
+                self.history_updates_applied += 1;
+                self.session_history_unsent = true;
+                let generation = Some(self.document_generation);
+                crate::history::prune(&mut self.back, &mut self.forward, &offsets, |entry| {
+                    entry.same_document_generation == generation
+                });
+                true
             }
             PageEvt::HistoryUpdate { url, replace } => {
                 self.history_updates_applied += 1;

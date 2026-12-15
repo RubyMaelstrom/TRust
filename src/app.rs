@@ -6810,7 +6810,7 @@ impl App {
             None;
         // History API URL writes are same-document updates, not fetch
         // navigations. Preserve their task order while coalescing renders.
-        let mut history_updates: Vec<(String, bool)> = Vec::new();
+        let mut history_updates = Vec::new();
         let mut history_traversals = Vec::new();
         // A same-document fragment scroll the page requested; applied AFTER the
         // render below so it targets the freshly-rendered doc's `anchor_rows`.
@@ -6911,7 +6911,10 @@ impl App {
                 Some(PageEvt::Reload(url)) => navigate = Some((url, true, true, None)),
                 Some(PageEvt::HistoryTraverse { delta }) => history_traversals.push(delta),
                 Some(PageEvt::HistoryUpdate { url, replace }) => {
-                    history_updates.push((url, replace));
+                    history_updates.push(crate::history::Change::Update { url, replace });
+                }
+                Some(PageEvt::HistoryPrune(prune)) => {
+                    history_updates.push(crate::history::Change::Prune { prune });
                 }
                 Some(PageEvt::ScrollToFragment(frag)) => scroll_fragment = Some(frag),
                 Some(PageEvt::ViewportScrolled { x: _, y }) => viewport_scroll = Some(y),
@@ -7025,9 +7028,21 @@ impl App {
                 browser.scroll = row;
             }
         }
-        for (url, replace) in history_updates {
+        for change in history_updates {
             self.page_history_updates += 1;
-            self.apply_same_document_history_update(&url, replace);
+            match change {
+                crate::history::Change::Update { url, replace } => {
+                    self.apply_same_document_history_update(&url, replace)
+                }
+                crate::history::Change::Prune { prune } => {
+                    if let Some(g) = self.browser.as_mut() {
+                        let generation = Some(self.document_generation);
+                        crate::history::prune(&mut g.history, &mut g.forward, &prune, |entry| {
+                            entry.same_document_generation == generation
+                        });
+                    }
+                }
+            }
         }
         for delta in history_traversals {
             if self
@@ -10479,6 +10494,9 @@ impl App {
                 let _ = page.try_send_user(crate::js::PageCmd::TraverseHistory {
                     url: g.doc.url.to_string(),
                     delta,
+                    index: g.history.len(),
+                    length: g.history.len() + 1 + g.forward.len(),
+                    applied: self.page_history_updates,
                 });
             }
             self.sync_page_scroll();

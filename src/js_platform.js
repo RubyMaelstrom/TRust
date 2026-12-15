@@ -2897,6 +2897,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function destroyFrameNavigable(frame) {
         if (!frame) return;
         frameNavigationURLs.delete(frame);
+        const owner = internalsOf(frame).historyOwner;
+        if (owner) {
+            historyTop.removeHistoryOwner(owner);
+            owner.activate = owner.load = owner.point = owner.document = null;
+            internalsFor(frame).historyOwner = undefined;
+        }
+        internalsFor(frame).historyNavigation = undefined;
         frameBlobOrigins.delete(frame);
         let descendants = [];
         try { descendants = internalsOf(frame).contentDoc ? internalsOf(frame).contentDoc.querySelectorAll("iframe, frame, object, embed") : []; } catch (e) {}
@@ -5420,6 +5427,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // navigable is navigated (Permissions Policy container policy).
         snapshotFullscreenContainerPolicy(frame, frameUrl);
         const windowState = windowStateForFrame(frame);
+        const owner = internalsFor(frame).historyOwner ||= {};
+        owner.load = entry => queueFrameNavigation(frame, [entry.url, "traverse",
+            nodeIds.get(frame), entry.base || nodeBaseHref(frame), frame.ownerDocument.URL,
+            "", topWindowState.hostSettingsContext, entry]);
         let childWindow;
         try {
             childWindow = __dom_create_window_realm(
@@ -5747,6 +5758,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!frame) return false;
         internalsFor(frame).contentRealmWindow = g;
         internalsFor(frame).contentDoc = frameDocument(frame);
+        installFrameHistory(frame);
         finishParsedFrameLoad(frame, Number(generation), mediaDocument);
         return true;
     };
@@ -5773,15 +5785,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // srcdoc takes priority over src (spec).
         // A Location navigation targets the child navigable directly; it does
         // not reprocess or mutate the embedding element's src/srcdoc attributes.
-        const srcdoc = locationNavigation ? null : frame.getAttribute("srcdoc");
+        const slot = internalsFor(frame);
+        // HTML #navigate-an-iframe-or-frame: snapshot the disposition before
+        // starting the fetch. A pending load can complete before the response.
+        const mode = locationNavigation ? navigationURL.mode :
+            slot.trustInitialAboutBlank || slot.trustReadyState !== "complete" ? "replace" : "navigate";
+        const restored = mode === "traverse" ? navigationURL.entry :
+            mode === "reload" ? slot.historyOwner?.point?.entry : null;
+        const srcdoc = locationNavigation ? restored?.srcdoc ?? null : frame.getAttribute("srcdoc");
         if (srcdoc !== null) {
-            if (!changed && internalsFor(frame).loadedSrcdoc === srcdoc) return;
-            internalsFor(frame).loadedSrcdoc = srcdoc;
+            if (!locationNavigation && !changed && slot.loadedSrcdoc === srcdoc) return;
+            slot.historyNavigation = {mode};
+            slot.trustNavigationToken = null;
+            if (!locationNavigation) slot.loadedSrcdoc = srcdoc;
             internalsFor(frame).loadedSrc = undefined;
             // about:srcdoc: the markup IS the document; base/origin inherit the
             // parent document.
             const generation = beginFrameLoad(frame, "about:srcdoc");
-            loadFrameMarkup(frame, srcdoc, nodeBaseHref(frame), "about:srcdoc", generation);
+            loadFrameMarkup(frame, srcdoc, restored?.base || nodeBaseHref(frame), restored?.url || "about:srcdoc", generation);
             return;
         }
         if (!locationNavigation) internalsFor(frame).loadedSrcdoc = undefined;
@@ -5799,7 +5820,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parsed = capturedURL ? capturedURL.parsed : encodingParseForNode(src, frame);
         if (!parsed) return;
         const url = parsed[0];
-        if (!changed && !locationNavigation && internalsFor(frame).loadedSrc === url) return;
+        if (!changed && !locationNavigation && slot.loadedSrc === url) return;
+        slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode};
+        slot.trustNavigationToken = null;
         // HTML §7.4.2.3.2: a javascript: URL navigates by running its decoded
         // classic-script source in the target navigable. A normal completion
         // whose value is a string replaces the active document with that HTML;
@@ -6160,6 +6183,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const url = parsed[0], hash = url.indexOf("#");
                 const key = hash < 0 ? url : url.slice(0, hash);
                 frameNavigationURLs.set(frame, { source, parsed, location:!!locationRequest,
+                    mode:locationRequest ? locationRequest[1] : null,
+                    entry:locationRequest ? locationRequest[7] : null,
                     base:locationRequest ? locationRequest[3] : null,
                     sourceURL:locationRequest ? locationRequest[4] : null,
                     sourcePolicy:locationRequest ? locationRequest[5] : "",
@@ -6273,22 +6298,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             queueFrameContainerLoad(realmRootFrame, generation, document, streamGeneration);
         }
     };
-    // Lazy realization when a script reads a frame's contentDocument before the
-    // load sweep (or for a frame inserted after load). The de-dup guards keep a
-    // repeat call cheap; a frame with neither src nor srcdoc stays about:blank.
+    // HTML #dom-iframe-contentwindow and #dom-iframe-contentdocument
+    // expose the active document. Reading a getter must not synchronously
+    // fetch a pending src or run the replacement Document's scripts.
     function ensureFrameProcessed(frame) {
-        if (embeddedTag(frame)) return;
+        if (embeddedTag(frame) || internalsOf(frame).contentRealmWindow) return;
         const src = frame.getAttribute("src");
-        const blank = frame.getAttribute("srcdoc") === null &&
-            (src === null || src.trim() === "");
+        const blank = frame.getAttribute("srcdoc") === null && (!src || src.trim() === "");
         createInitialFrameWindow(frame, blank);
-        if (internalsFor(frame).trustNavigationQueued && frameNavigationURLs.get(frame)?.location) return;
-        if (blank) return;
-        if (frame.getAttribute("src") !== null || frame.getAttribute("srcdoc") !== null) {
-            try { processIframeAttributes(frame); } catch (e) {}
-        }
+        if (!blank) queueFrameNavigation(frame);
     }
-    trust.hydrateFrames = function () { return hydrateFramesIn(g.document); };
+    // Explicit one-shot hydration walks each child in its owning Realm,
+    // including nested navigations queued since the initial sweep.
+    trust.hydrateFrames = function () {
+        const count = hydrateFramesIn(g.document);
+        for (const child of childWindowTrusts) child.hydrateFrames();
+        return count;
+    };
     // The actor's entry points: dispatch a user click; enumerate nodes
     // with click listeners (delegation hosts included — the actor sorts
     // containers from buttons).
@@ -21641,8 +21667,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const record = historyRecord(g.history);
                     // The URL/history update retains the classic history
                     // state and scroll-restoration mode of this entry.
-                    commitHistoryEntry(record, parsed[0], true);
-                    record.commit(parsed, true);
+                    record.commit(parsed, true, record.owner.point.entry.serialized, true);
                 }
                 const fallback = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(locState.href)
                     ? flags.fallbackBaseURL : locState.href;
@@ -30369,13 +30394,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // routers can deliberately suspend the old page until this completes.
         // The serializer preserves a bare '#' even though Location.hash is ''.
         if (p[0].includes("#") && withoutHash(old) === withoutHash(p[0])) {
-            setLocParts(p);
             if (old !== p[0]) {
-                const record = historyRecord(g.history);
-                record.state = null;
-                commitHistoryEntry(record, p[0], !!replace);
-                trust.historyUpdates.push({url:p[0], replace:!!replace});
-                __queue_dom_task(() => fireHashChange(old, p[0]));
+                const record = historyRecord(historyObject);
+                record.commit(p, !!replace || isInitialDocument(), null);
+                fireHistoryEvents(old, p[0], null);
             }
             // Same document, only the fragment moved (or was re-set): HTML's
             // "navigate to a fragment" scrolls the indicated element into view.
@@ -30405,7 +30427,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // with automatic history handling replaces the current entry, as
             // does any navigation away from an initial about:blank Document
             // (HTML #navigate).
-            trust.navigationReplace = !!replace || old === p[0] || initialAboutBlank;
+            trust.navigationReplace = !!replace || old === p[0] || isInitialDocument();
         }
     };
     const updateLoc = (u) => {
@@ -30414,21 +30436,91 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (p) setLocParts(p);
     };
     trust.navigateFragment = function (url, replace) { navigateLoc(url, false, replace); };
-    trust.traverseHistory = function (url, delta) {
-        const old = locState.href, record = historyRecord(g.history);
-        record.index = Math.max(0, Math.min(record.entries.length - 1, record.index + delta));
-        const entry = record.entries[record.index];
-        try { record.state = entry && entry.url === url ? record.clone(entry.state) : null; }
-        catch (_) { record.state = null; }
-        updateLoc(url);
-        __dom_fragment_target(url.includes('#') ? locState.hash.slice(1) : null, nodeIds.get(g.document));
-        // Already executing the asynchronous traversal task. HTML's update
-        // document for history step application fires popstate now, and queues
-        // hashchange separately on the DOM manipulation task source.
-        dispatch(g, createTrustedEvent(PopStateEvent, "popstate", {state:record.state}), false);
+    // HTML #get-all-used-history-steps. A step changes just one navigable.
+    // Store the two endpoints of that change, not a snapshot of every frame
+    // at every push. Endpoints are shared: replaceState edits the current
+    // endpoint even if a different navigable made the most recent push.
+    const sessionSteps = [];
+    let sessionPosition = 0;
+    let historyTraversalQueued = false;
+    trust.noteHistoryTraversal = function () { historyTraversalQueued = true; };
+    trust.sessionLength = function () {
+        const reported = jointSessionHistory();
+        return reported ? reported.length : sessionSteps.length + 1;
+    };
+    trust.historyChange = function (owner, entry, replace) {
+        if (replace) {
+            owner.point.entry = entry;
+        } else {
+            if (historyTraversalQueued) historyBinding("pushed");
+            sessionSteps.length = sessionPosition;
+            const before = owner.point, after = {entry};
+            owner.point = after;
+            sessionSteps.push({owner, before, after});
+            sessionPosition++;
+        }
+        // A child push creates a session step with the top document's URL.
+        // Child replacements never rewrite the parent's address bar.
+        if (owner === historyOwner || !replace)
+            trust.historyUpdates.push({url:owner === historyOwner ? entry.url : historyOwner.point.entry.url, replace});
+    };
+    trust.removeHistoryOwner = function (owner) {
+        const prune = [];
+        let write = 0, back = 0;
+        for (let i = 0; i < sessionSteps.length; ++i) {
+            const step = sessionSteps[i];
+            if (step.owner === owner) {
+                prune.push(i + 1 - sessionPosition);
+                if (i < sessionPosition) back++;
+            } else sessionSteps[write++] = step;
+        }
+        if (!prune.length) return;
+        sessionSteps.length = write;
+        sessionPosition -= back;
+        trust.historyUpdates.push({prune});
+    };
+    trust.traverseHistory = function (url, delta, index, length, applied) {
+        // The frontend's interaction channel can overtake the ordinary
+        // session-history report. Install its destination before any script.
+        if (index !== undefined) trust.setSessionHistory(index, length, applied);
+        const destination = sessionPosition + delta;
+        if (destination < 0 || destination > sessionSteps.length) {
+            // A preexisting frontend entry predates this actor's ledger.
+            historyOwner.point.entry = {...historyOwner.point.entry, url, serialized:null};
+            historyOwner.activate(historyOwner.point.entry);
+            return;
+        }
+        const changed = new Set();
+        while (sessionPosition !== destination) {
+            const step = delta < 0 ? sessionSteps[--sessionPosition] : sessionSteps[sessionPosition++];
+            step.owner.point = delta < 0 ? step.before : step.after;
+            changed.add(step.owner);
+        }
+        // A multi-step delta may span several nested histories. Only the final
+        // destination in each navigable is activated, once.
+        for (const owner of changed) {
+            if (!owner.activate) continue;
+            const entry = owner.point.entry;
+            if (entry.document === owner.document) owner.activate(entry);
+            else if (owner.load) owner.load(entry);
+        }
+    };
+    function restoreHistoryEntry(entry) {
+        const record = historyRecord(historyObject), old = record.location.href;
+        record.state = record.deserialize(entry.serialized);
+        updateLoc(entry.url);
+        if (realmRootFrame) internalsFor(realmRootFrame).frameUrl = entry.url;
+        historyBinding("url", record.context, entry.url);
+        __dom_fragment_target(entry.url.includes('#') ? locState.hash.slice(1) : null, nodeIds.get(g.document));
+        fireHistoryEvents(old, entry.url, record.state);
+    }
+    function fireHistoryEvents(old, url, state) {
+        // HTML #update-document-for-history-step-application: popstate is
+        // synchronous within this step. hashchange has its own task.
+        dispatch(g, createTrustedEvent(PopStateEvent, "popstate", {state}), false);
         if (old.slice(withoutHash(old).length) !== url.slice(withoutHash(url).length))
             __queue_dom_task(() => fireHashChange(old, url));
-    };
+    }
     trust.replaceInitialDocument = function (frameId, url, referrer = "", contentType = "text/html", navigationTiming = null, aboutBaseURL = null, responsePolicy = "") {
         if (!realmRootFrame || Number(frameId) !== nodeIds.get(realmRootFrame))
             return false;
@@ -30457,6 +30549,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cfg.url = String(url);
         cfg.aboutBaseURL = aboutBaseURL;
         updateLoc(url);
+        historyRecord(historyObject).length = historyTop.sessionLength();
+        historyObject = newDocumentHistory();
         watchDocumentStorage();
         // HTML #event-handler-attributes. A body in the replacement
         // Document sets its attributes on the reused Window. Its existing
@@ -30683,9 +30777,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.historyUpdates = [];
     trust.takeHistoryUpdates = function () {
         const updates = trust.historyUpdates;
+        historyTraversalQueued = false;
         trust.historyUpdates = [];
         for (const update of updates) {
-            unappliedHistoryUpdates.push(update.replace);
+            unappliedHistoryUpdates.push(update.prune || update.replace);
             // A frontend that never reports leaves at most this many.
             if (unappliedHistoryUpdates.length > 1024) {
                 unappliedHistoryUpdates.shift();
@@ -30707,20 +30802,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const unappliedHistoryUpdates = [];
     let unappliedHistoryUpdatesFrom = 0;
     trust.setSessionHistory = function (index, length, applied) {
-        while (unappliedHistoryUpdatesFrom < applied && unappliedHistoryUpdates.length) {
-            unappliedHistoryUpdates.shift();
-            unappliedHistoryUpdatesFrom++;
-        }
+        if (applied < unappliedHistoryUpdatesFrom) return;
+        if (applied > unappliedHistoryUpdatesFrom)
+            unappliedHistoryUpdates.splice(0, applied - unappliedHistoryUpdatesFrom);
         unappliedHistoryUpdatesFrom = Math.max(unappliedHistoryUpdatesFrom, applied);
         reportedSessionHistory = {index, length};
     };
     function jointSessionHistory() {
         if (!reportedSessionHistory) return null;
         let {index, length} = reportedSessionHistory;
-        const replay = (replace) => { if (!replace) { index++; length = index + 1; } };
-        for (const replace of unappliedHistoryUpdates) replay(replace);
-        for (const update of trust.historyUpdates) replay(update.replace);
-        return {index, length};
+        function replay(change) {
+            if (!change) { index++; length = index + 1; }
+            else if (change !== true) {
+                for (const offset of change) if (offset <= 0) index--;
+                length -= change.length;
+            }
+        }
+        for (const change of unappliedHistoryUpdates) replay(change);
+        for (const update of trust.historyUpdates) replay(update.prune || update.replace);
+        return {index:Math.max(0, index), length:Math.max(1, length)};
     }
     trust.jointSessionHistory = jointSessionHistory;
     // The pending same-document fragment scroll (see `navigateLoc`). `undefined`
@@ -32374,75 +32474,71 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new DOMException("Document is not fully active", "SecurityError");
         return record;
     };
-    const updateHistoryState = (receiver, s, unused, u, replace, count) => {
-            const record = historyRecord(receiver);
-            if (count < 2) throw new TypeError("History state updates require two arguments");
-            domString(unused);
-            u = u == null ? null : domString(u);
-            activeHistoryRecord(receiver);
-            // StructuredSerializeForStorage/deserialize gives history.state a
-            // detached value and propagates DataCloneError for unsupported
-            // input. Deserialize in the receiver's Realm as required by HTML
-            // #restore-the-history-object-state, including borrowed methods.
-            const state = record.clone(s);
-            const current = record.location;
-            let parsed = __url_parse(current.href, null);
-            if (u !== null && u !== "") {
-                // HTML #shared-history-push/replace-state-steps: encoding-parse
-                // relative to the History object's relevant settings object.
-                parsed = __url_parse(u, record.baseURL(), documentQueryEncoding(g.document));
-                const currentURL = __url_parse(current.href, null);
-                if (!parsed || !canRewriteHistoryURL(currentURL, parsed)) {
-                    throw new DOMException(
-                        "History state URL cannot be created in a document with origin '" + current.origin + "'.",
-                        "SecurityError");
-                }
-            }
-            // The current URL is already valid; this is only a defensive guard
-            // for synthetic test realms whose configured URL failed parsing.
-            if (!parsed) throw new DOMException("Invalid history state URL.", "SecurityError");
-            record.state = state;
-            commitHistoryEntry(record, parsed[0], replace);
-            record.commit(parsed, replace);
-    };
-    function commitHistoryEntry(record, url, replace) {
-        if (!replace) {
-            record.entries.length = record.index + 1;
-            record.index++;
+    const historyTop = (cfg.topWindow && trustOf(cfg.topWindow)) || trust;
+    const historyOwner = realmRootFrame
+        ? (internalsFor(realmRootFrame).historyOwner ||= {}) : {};
+    function isInitialDocument() {
+        return realmRootFrame ? !!internalsOf(realmRootFrame).trustInitialAboutBlank : initialAboutBlank;
+    }
+    // HTML #allowed-to-perform-a-navigation-or-history-update permits
+    // throttling. Limit a burst per navigable, after conversion, storage
+    // serialization and URL validation. Never accumulate a list of timestamps.
+    function historyAllowed(owner) {
+        const now = __clockNow();
+        if (owner.started === undefined || now - owner.started >= 10000) {
+            owner.started = now;
+            owner.requests = 0;
         }
-        record.entries[record.index] = {url, state:record.clone(record.state)};
-        record.length = record.entries.length;
+        if (owner.requests >= 256) return false;
+        owner.requests++;
+        return true;
+    }
+    function updateHistoryState(receiver, s, unused, u, replace, count) {
+        historyRecord(receiver);
+        if (count < 2) throw new TypeError("History state updates require two arguments");
+        domString(unused);
+        u = u == null ? null : domString(u);
+        const record = activeHistoryRecord(receiver).current();
+        const serialized = record.serialize(s);
+        const current = record.location;
+        let parsed = __url_parse(record.url(), null);
+        if (u !== null && u !== "") {
+            const target = __url_parse(u, record.baseURL(), record.encoding());
+            if (!target || !canRewriteHistoryURL(parsed, target))
+                throw new DOMException("History state URL cannot be created in a document with origin '" + current.origin + "'.", "SecurityError");
+            parsed = target;
+        }
+        if (!parsed) throw new DOMException("Invalid history state URL.", "SecurityError");
+        if (!historyAllowed(record.owner)) return;
+        record.commit(parsed, replace || record.initial(), serialized);
     }
     function deltaTraverse(receiver, delta) {
-        const record = activeHistoryRecord(receiver);
+        const record = activeHistoryRecord(receiver).current();
+        if (!historyAllowed(record.owner)) return;
         if (delta === 0) record.reload();
-        else historyBinding("traverse", delta, record.context);
+        else {
+            record.top.noteHistoryTraversal();
+            historyBinding("traverse", delta, record.context);
+        }
     }
     class History {
         constructor() { throw new TypeError("Illegal constructor"); }
-        // HTML #dom-history-length: the top-level traversable's session
-        // history (every Document of it reads the same length). Before the
-        // frontend has reported it, the Document's own entries.
         get length() {
             const record = activeHistoryRecord(this);
-            const top = cfg.topWindow && cfg.topWindow !== g ? trustOf(cfg.topWindow) : trust;
-            const joint = top && typeof top.jointSessionHistory === "function" ? top.jointSessionHistory() : null;
-            return joint ? joint.length : record.length;
+            return record.length === null ? record.top.sessionLength() : record.length;
         }
         get state() { return activeHistoryRecord(this).state; }
-        get scrollRestoration() { return activeHistoryRecord(this).scrollRestoration; }
+        get scrollRestoration() { return activeHistoryRecord(this).owner.point.entry.mode; }
         set scrollRestoration(value) {
-            const record = activeHistoryRecord(this);
+            historyRecord(this);
             value = domString(value);
-            if (value !== "auto" && value !== "manual")
-                throw new TypeError("Invalid scroll restoration mode");
-            record.scrollRestoration = value;
+            // Web IDL #dfn-create-attribute-setter: invalid enum values are
+            // ignored by attribute setters.
+            if (value !== "auto" && value !== "manual") return;
+            activeHistoryRecord(this).owner.point.entry.mode = value;
         }
         pushState(s, unused, u) { updateHistoryState(this, s, unused, u, false, arguments.length); }
         replaceState(s, unused, u) { updateHistoryState(this, s, unused, u, true, arguments.length); }
-        // HTML #dom-history-go / #delta-traverse: conversion precedes the
-        // fully-active check; the traversal is asynchronous and targets the
-        // receiver's traversable, even for a borrowed operation.
         back() { deltaTraverse(this, -1); }
         forward() { deltaTraverse(this, 1); }
         go(delta = 0) { historyRecord(this); deltaTraverse(this, (+delta) | 0); }
@@ -32450,23 +32546,64 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     Object.defineProperty(History.prototype, Symbol.toStringTag, {
         value: "History", configurable: true,
     });
-    const historyObject = Object.create(History.prototype);
-    historySet(historyObject, {
-        context: Number(cfg.hostSettingsContext) || 0,
-        location: locState, length: 1, state: null,
-        scrollRestoration: "auto",
-        index: 0, entries: [{url:locState.href, state:null}],
-        baseURL() { return documentBaseURL(realmRootFrame); },
-        reload: loc.reload.bind(loc),
-        clone(value) { return messageDeserialize(messageSerialize(value, true)); },
-        commit(parsed, replace) {
-            setLocParts(parsed);
-            if (realmRootFrame) internalsFor(realmRootFrame).frameUrl = parsed[0];
-            trust.historyUpdates.push({ url: parsed[0], replace: !!replace });
-        },
-    });
+    // HTML #concept-document-history-object. The initial about:blank Window
+    // can survive a change of Document. Its old History retains its own
+    // state and length. Operations targeting the relevant global's navigable
+    // still use the active Document of that Window.
+    function newDocumentHistory() {
+        const object = Object.create(History.prototype);
+        const record = {
+            context:Number(cfg.hostSettingsContext) || 0,
+            location:locState, length:null, state:null, owner:historyOwner, top:historyTop,
+            current() { return historyRecord(historyObject); },
+            initial:isInitialDocument,
+            url() { return documentURLs.get(g.document) || cfg.url; },
+            baseURL() { return documentBaseURL(realmRootFrame); },
+            encoding() { return documentQueryEncoding(g.document); },
+            reload:loc.reload.bind(loc),
+            serialize(value) { return messageSerialize(value, true); },
+            deserialize(value) { return value === null ? null : messageDeserialize(value); },
+            commit(parsed, replace, serialized, preserve = false) {
+                const entry = {__proto__:null, ...historyOwner.point.entry, url:parsed[0], serialized};
+                if (!preserve) record.state = record.deserialize(serialized);
+                setLocParts(parsed);
+                if (realmRootFrame) internalsFor(realmRootFrame).frameUrl = parsed[0];
+                historyBinding("url", record.context, parsed[0]);
+                historyTop.historyChange(historyOwner, entry, !!replace);
+            },
+        };
+        historySet(object, record);
+        // A serialized endpoint may outlive its Window. No prototype or
+        // identity marker may retain a retired Realm through Object.prototype.
+        if (!historyOwner.point) {
+            const document = initialNavigationCreate(null);
+            historyOwner.document = document;
+            historyOwner.point = {__proto__:null, entry:{__proto__:null, document, url:locState.href, mode:"auto", serialized:null}};
+        }
+        historyOwner.activate = restoreHistoryEntry;
+        return object;
+    }
+    let historyObject = newDocumentHistory();
+    function installFrameHistory(frame) {
+        const slot = internalsFor(frame), owner = historyOwner;
+        const request = slot.historyNavigation;
+        slot.historyNavigation = undefined;
+        const active = owner.point.entry;
+        const mode = request?.mode;
+        const restoring = mode === "traverse" || mode === "reload";
+        if (restoring && active.url === locState.href && active.origin === windowMessageState(g).originKey) {
+            owner.document = active.document;
+            historyRecord(historyObject).state = historyRecord(historyObject).deserialize(active.serialized);
+            return;
+        }
+        const document = initialNavigationCreate(null);
+        const entry = {__proto__:null, document, url:locState.href, mode:"auto", serialized:null,
+            origin:windowMessageState(g).originKey,
+            srcdoc:locState.href === "about:srcdoc" ? slot.loadedSrcdoc : undefined, base:cfg.aboutBaseURL};
+        owner.document = document;
+        historyTop.historyChange(owner, entry, mode !== "navigate" || active.url === locState.href);
+    }
     g.History = History;
-    // HTML #dom-history: a readonly attribute.
     defineWindowAttribute("history", "readonly", () => historyObject);
     // getComputedStyle is now cascade-backed (read-only): __dom_computed
     // returns the inherited / UA-defaulted value for tracked properties and

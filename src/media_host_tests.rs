@@ -600,8 +600,7 @@ fn a_video_keeps_painting_after_a_same_document_url_change() {
         (rect, inside.iter().any(|p| *p != [0, 0, 0]))
     };
     assert_eq!(paint(&mut engine), ("96,64".to_string(), true));
-    // The page's `history.pushState()`: the actor applies each update to the
-    // arena's document URL (`take_history_updates`) as its task ends.
+    // The page's `history.pushState()` updates the arena synchronously.
     eval(
         &mut engine,
         "history.pushState(null, '', '/details/clip/episode.avi');",
@@ -613,9 +612,11 @@ fn a_video_keeps_painting_after_a_same_document_url_change() {
         "__trust.takeHistoryUpdates()",
     ));
     assert_eq!(updates.len(), 1, "{updates:?}");
-    dom.borrow_mut()
-        .set_doc_url(url::Url::parse(&updates[0].0).ok());
-    assert!(updates[0].0.ends_with("/details/clip/episode.avi"));
+    let crate::history::Change::Update { url, .. } = &updates[0] else {
+        panic!("expected history update")
+    };
+    assert!(url.ends_with("/details/clip/episode.avi"));
+    assert_eq!(dom.borrow().doc_url().unwrap().as_str(), url);
     assert_eq!(
         paint(&mut engine),
         ("96,64".to_string(), true),

@@ -16,8 +16,11 @@ inner.srcdoc = '<body><script>globalThis.probe = function (ancestor, fallback) {
     'const ad = document.createElement("iframe");' +
     'ad.src = "javascript:\'<body id=ad>advertisement</body>\'";' +
     'document.body.appendChild(ad);' +
-    'return same + "|" + ad.contentDocument.body.id;' +
+    'return {same,ad};' +
     '};<\/script>';
+__trust.hydrateFrames();
 const child = inner.contentWindow;
 const result = child.probe(outer, fallback);
-[outer.contentDocument === original, outer.contentDocument.getElementById('sentinel').textContent, result].join('|')
+__trust.hydrateFrames();
+[outer.contentDocument === original, outer.contentDocument.getElementById('sentinel').textContent,
+ result.same, result.ad.contentDocument.body.id].join('|')

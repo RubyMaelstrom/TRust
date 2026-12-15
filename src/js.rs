@@ -475,9 +475,14 @@ pub enum PageCmd {
         url: String,
         replace: bool,
     },
+    /// Apply the destination position before firing popstate. A handler can
+    /// push another entry before the ordinary SessionHistory report arrives.
     TraverseHistory {
         url: String,
         delta: i32,
+        index: usize,
+        length: usize,
+        applied: u64,
     },
     /// The top-level traversable's session history, which the frontend owns:
     /// the current entry's `index` and the number of entries (`length`),
@@ -1101,6 +1106,7 @@ pub enum PageEvt {
         url: String,
         replace: bool,
     },
+    HistoryPrune(Vec<i32>),
     HistoryTraverse {
         delta: i32,
     },
@@ -1932,25 +1938,8 @@ fn wrapped_platform_block(begin: &str, end: &str) -> String {
 }
 
 const WORKER_SCOPE: &str = include_str!("js_worker.js");
-pub(crate) fn decode_history_updates(json: &str) -> Vec<(String, bool)> {
-    let Ok(serde_json::Value::Array(updates)) = serde_json::from_str(json) else {
-        return Vec::new();
-    };
-    updates
-        .into_iter()
-        .filter_map(|update| {
-            let object = update.as_object()?;
-            let url = object.get("url")?.as_str()?.trim();
-            if url.is_empty() {
-                return None;
-            }
-            let replace = object
-                .get("replace")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            Some((url.to_string(), replace))
-        })
-        .collect()
+pub(crate) fn decode_history_updates(json: &str) -> Vec<crate::history::Change> {
+    serde_json::from_str(json).unwrap_or_default()
 }
 
 fn phase(label: &str) {

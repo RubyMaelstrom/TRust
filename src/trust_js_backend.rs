@@ -7736,8 +7736,30 @@ mod desktop {
                 {
                     return None;
                 }
+                let pending_history = self.events.is_some()
+                    && page
+                        .engine
+                        .host::<HostState>()
+                        .is_some_and(|state| !state.history_traversals.is_empty());
+                if pending_history && self.render_after.is_none() {
+                    // A fully buffered load normally waits for EOF. Publish
+                    // its first eligible frame while a resource blocks it so
+                    // traversal can reach the controller before load.
+                    self.render_after = Some(page.started + RENDER_INTERVAL);
+                }
                 if !self.maybe_publish_first_render(page)
                     || (input.is_none() && !wait_for_author && !has_pending_host_work(page))
+                {
+                    return None;
+                }
+                // HTML #spin-the-event-loop: parser-blocking resource
+                // waits also service history traversal. Once the frontend
+                // owns this document it can reply before load fires.
+                if pending_history
+                    && page.before_dom_content_loaded
+                    && let Some(events) = self.events
+                    && (!send_history_updates(page, events)
+                        || !send_history_traversals(page, events))
                 {
                     return None;
                 }
@@ -9862,7 +9884,13 @@ mod desktop {
                 checkpoint(page, "fragment navigation");
                 finish_task(page, events)
             }
-            PageCmd::TraverseHistory { url, delta } => {
+            PageCmd::TraverseHistory {
+                url,
+                delta,
+                index,
+                length,
+                applied,
+            } => {
                 prepare_interaction(page, interrupt);
                 page.dom
                     .borrow_mut()
@@ -9871,7 +9899,13 @@ mod desktop {
                 let _ = call_trust(
                     page,
                     "traverseHistory",
-                    &[url, TrustValue::Num(delta as f64)],
+                    &[
+                        url,
+                        TrustValue::Num(delta as f64),
+                        TrustValue::Num(index as f64),
+                        TrustValue::Num(length as f64),
+                        TrustValue::Num(applied as f64),
+                    ],
                     "history traversal",
                 );
                 checkpoint(page, "history traversal");
@@ -11090,16 +11124,8 @@ mod desktop {
             let _ = call_trust(page, "updateCssTransitions", &[], "CSS transition events");
             checkpoint(page, "CSS transition events");
         }
-        for (url, replace) in take_history_updates(page) {
-            page.dom
-                .borrow_mut()
-                .set_doc_url(url::Url::parse(&url).ok());
-            if events
-                .blocking_send(PageEvt::HistoryUpdate { url, replace })
-                .is_err()
-            {
-                return false;
-            }
+        if !send_history_updates(page, events) {
+            return false;
         }
         for request in take_new_traversables(page) {
             if events
@@ -11112,21 +11138,8 @@ mod desktop {
         if let Some((url, replace)) = take_navigation(page) {
             return send_navigation(page, events, url, replace);
         }
-        let traversals = {
-            let state = page.engine.host_mut::<HostState>().expect("History host");
-            std::mem::take(&mut state.history_traversals)
-                .into_iter()
-                .filter(|(context, _)| *context == 0 || state.window_realms.contains_key(context))
-                .map(|(_, delta)| delta)
-                .collect::<Vec<_>>()
-        };
-        for delta in traversals {
-            if events
-                .blocking_send(PageEvt::HistoryTraverse { delta })
-                .is_err()
-            {
-                return false;
-            }
+        if !send_history_traversals(page, events) {
+            return false;
         }
         let fragment = take_scroll_fragment(page);
         let viewport_scroll = call_trust_read(
@@ -11782,7 +11795,48 @@ mod desktop {
         }))
     }
 
-    fn take_history_updates(page: &mut TrustJsPage) -> Vec<(String, bool)> {
+    fn send_history_updates(
+        page: &mut TrustJsPage,
+        events: &tokio::sync::mpsc::Sender<PageEvt>,
+    ) -> bool {
+        for change in take_history_updates(page) {
+            let event = match change {
+                crate::history::Change::Update { url, replace } => {
+                    PageEvt::HistoryUpdate { url, replace }
+                }
+                crate::history::Change::Prune { prune } => PageEvt::HistoryPrune(prune),
+            };
+            if events.blocking_send(event).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send_history_traversals(
+        page: &mut TrustJsPage,
+        events: &tokio::sync::mpsc::Sender<PageEvt>,
+    ) -> bool {
+        let traversals = {
+            let state = page.engine.host_mut::<HostState>().expect("History host");
+            std::mem::take(&mut state.history_traversals)
+                .into_iter()
+                .filter(|(context, _)| *context == 0 || state.window_realms.contains_key(context))
+                .map(|(_, delta)| delta)
+                .collect::<Vec<_>>()
+        };
+        for delta in traversals {
+            if events
+                .blocking_send(PageEvt::HistoryTraverse { delta })
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn take_history_updates(page: &mut TrustJsPage) -> Vec<crate::history::Change> {
         let Some(value) = call_trust(page, "takeHistoryUpdates", &[], "history update") else {
             return Vec::new();
         };
@@ -18266,6 +18320,9 @@ mod desktop {
                     .try_send_user(PageCmd::TraverseHistory {
                         url: "https://example.test/start".into(),
                         delta: -1,
+                        index: 0,
+                        length: 2,
+                        applied: 2,
                     })
                     .unwrap();
                 loop {
@@ -20153,11 +20210,51 @@ fn host_history_binding<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let op = host_arg_string(ctx, args, 0);
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if op == "url" {
+        // HTML #url-and-history-update-steps changes the URL synchronously.
+        // Fetch's client referrer and cookie path must see that URL even in
+        // the same script turn, including a borrowed child History method.
+        let context = value.as_num_opt().unwrap_or(0.) as u64;
+        let Ok(url) = url::Url::parse(&host_arg_usv(ctx, args, 2)) else {
+            return Ok(Value::Undefined);
+        };
+        let dom = host_dom(ctx);
+        let state = ctx
+            .host_mut::<HostState>()
+            .expect("History requires HostState");
+        if state.is_top_level_context(context) {
+            state.window_request_urls.insert(context, url.clone());
+            dom.borrow_mut().set_doc_url(Some(url));
+        } else if let Some((frame, document_url, _)) =
+            state.window_cookie_contexts.get_mut(&context)
+        {
+            *document_url = url.clone();
+            if !(url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc")) {
+                state.window_request_urls.insert(context, url.clone());
+                let mut dom = dom.borrow_mut();
+                if let Some(document) = dom.frame_document(*frame) {
+                    dom.set_child_writer_document_base(document, url);
+                }
+            }
+        }
+        return Ok(Value::Undefined);
+    }
     let state = ctx
         .host_mut::<HostState>()
         .expect("History requires HostState");
     if op == "slots" {
         return Ok(shared_slot(ctx, |state| &mut state.history_slots, value));
+    }
+    if op == "pushed" {
+        // HTML #traverse-the-history-by-a-delta selects its target before
+        // later synchronous pushes jump the traversal queue. The controller
+        // sees all of this turn's pushes first, so retain the selected target.
+        if let Some((_, delta)) = state.history_traversals.first_mut()
+            && *delta < 0
+        {
+            *delta = delta.saturating_sub(1);
+        }
+        return Ok(Value::Undefined);
     }
     if op == "traverse" {
         let delta = value.as_num_opt().unwrap_or(0.) as i32;
@@ -52535,6 +52632,7 @@ mod tests {
                 const initial=f.contentDocument;
                 if(initial.referrer!==document.URL)throw Error('initial blank creator referrer');
                 f.referrerPolicy=policy;f.src={origin:?}+'child?policy='+policy;
+                __trust.hydrateFrames();
                 const doc=f.contentDocument;
                 if(doc===initial || initial.referrer!==document.URL)throw Error('old Document metadata changed');
                 results.push(doc.referrer);
@@ -62063,6 +62161,7 @@ mod tests {
         eval(
             &mut engine,
             r##"
+            __trust.hydrateFrames();
             const frameAfterChildMutation = document.getElementById("frame");
             frameAfterChildMutation.contentDocument.querySelector("#child").textContent = "two";
             "##,
@@ -64145,6 +64244,89 @@ mod tests {
             string_value(&mut engine, "permissionRealmResult"),
             "TypeError|InvalidStateError:true|TypeError|false"
         );
+    }
+
+    #[test]
+    fn history_follows_the_document_across_window_reuse() {
+        // HTML #dom-history and #shared-history-push/replace-state-steps.
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            eval(&mut engine, r##"
+                const check=(value,label)=>{if(!value) throw Error(label)};
+                const frame=document.createElement("iframe");
+                frame.srcdoc="<p>next</p>"; document.body.append(frame);
+                const child=frame.contentWindow, before=child.history, old=child.document;
+                check(old.URL==="about:blank", "getter ran a pending navigation");
+                before.pushState("initial","","about:blank#one");
+                check(history.length===1 && before.state==="initial","initial push replaces");
+                __trust.hydrateFrames();
+                const active=child.history;
+                check(child===frame.contentWindow && child.document!==old, "reused Window");
+                check(active!==before && active.state===null && before.state==="initial","per-document state");
+                check(history.length===1, "first navigation replaces");
+                before.replaceState(1,"");
+                check(active.state===1 && before.state==="initial", "operation uses relevant global");
+                active.scrollRestoration="manual"; active.scrollRestoration="unknown";
+                active.pushState({n:2},"","about:srcdoc#two");
+                active.scrollRestoration="auto";
+                check(active===child.history && active.length===2 && before.length===1,"same document");
+                let log=[];
+                child.addEventListener("popstate",e=>log.push([e.isTrusted,e.state,active.scrollRestoration].join("/")));
+                child.addEventListener("hashchange",e=>log.push("hash"));
+                __trust.traverseHistory(location.href,-1);
+                check(log.join()==="true/1/manual","popstate sees restored entry "+log);
+                for(let i=0;i<15 && log.length<2;i++) __trust.runPlatformTask();
+                check(log.join()==="true/1/manual,hash","queued hashchange "+log);
+                __trust.traverseHistory(location.href,1);
+                check(active.state.n===2 && active.scrollRestoration==="auto","forward");
+                child.document.open();
+                check(active===child.history && active.state.n===2,"open preserves history");
+                child.document.close();
+                frame.remove();
+                check(history.length===1, "nested steps removed");
+                for (const handle of [active,before]) {
+                    let name; try { handle.state; } catch(e) { name=e.name; }
+                    check(name==="SecurityError","inactive relevant global");
+                }
+            "##, "history object association").unwrap();
+        }
+    }
+
+    #[test]
+    fn history_joint_steps_restore_only_changed_documents_and_prune_removed_frames() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r##"
+            const check=(value,label)=>{if(!value) throw Error(label)};
+            const f=document.createElement("iframe"); f.srcdoc="<body></body>"; document.body.append(f);
+            __trust.hydrateFrames();
+            const h=f.contentWindow.history, url=location.href;
+            __trust.setSessionHistory(0,1,0);
+            history.pushState("parent","","#p");
+            h.pushState("first","","about:srcdoc#child");
+            history.replaceState("replaced","","#new");
+            h.pushState("last","");
+            check(history.length===4 && h.length===4,"joint length");
+            const events=[];
+            f.contentWindow.onpopstate=e=>events.push("child");
+            onpopstate=e=>events.push("parent");
+            __trust.takeHistoryUpdates();
+            __trust.traverseHistory(location.href,-2,1,4,4);
+            check(events.join()==="child" && h.state===null && history.state==="replaced","child only");
+            __trust.traverseHistory(url,-1,0,4,4);
+            check(events.join()==="child,parent" && history.state===null,"parent only");
+            __trust.traverseHistory(url+"#new",2,2,4,4);
+            check(events.length===4 && h.state==="first" && history.state==="replaced","skipped entries");
+            f.remove();
+            check(history.length===2 && history.state==="replaced","prune both stacks");
+            const updates=JSON.parse(__trust.takeHistoryUpdates());
+            check(updates.length===1 && updates[0].prune.join()==="0,1","prune offsets");
+            __trust.setSessionHistory(1,2,5);
+            onpopstate=e=>history.pushState("inside","","#inside");
+            __trust.traverseHistory(url,-1,0,2,5);
+            check(history.length===2 && history.state==="inside","new push drops forward steps");
+        "##, "nested history traversal").unwrap();
     }
 
     #[test]
