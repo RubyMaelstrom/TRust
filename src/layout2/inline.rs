@@ -988,6 +988,9 @@ pub(crate) struct Ifc<'a, 'f, 't> {
     /// lets the box containing a space control the opportunity there, and
     /// of a run of collapsible spaces the first is the one kept.
     pending_space_wraps: bool,
+    /// Explicit soft wrap before the next run. Unlike a collapsed space
+    /// this has no advance, and can occur inside preserved white space.
+    pending_wbr: bool,
     /// The last character of the text just placed in a collapsing mode,
     /// while no space or atomic inline has followed it: a following text run
     /// continues its word unless UAX #14 breaks between them.
@@ -1115,7 +1118,7 @@ impl InlineTextContext {
                     Inline::Box { kids, .. } => collect(kids, text, offsets),
                     Inline::Br => text.push('\n'),
                     Inline::Atom(_) | Inline::AtomBox(_) => text.push('\u{fffc}'),
-                    Inline::OutOfFlow(_) | Inline::Float(_) => {}
+                    Inline::OutOfFlow(_) | Inline::Float(_) | Inline::Opportunity => {}
                 }
             }
         }
@@ -1263,6 +1266,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             pending_space: false,
             pending_space_width: None,
             pending_space_wraps: false,
+            pending_wbr: false,
             word_end: None,
             preserved_break: false,
             pending_gap_px: 0.0,
@@ -1369,6 +1373,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         self.pen = self.line_start;
         self.pending_space = false;
         self.preserved_break = false;
+        self.pending_wbr = false;
         // Empty boxes at the start of a line that moves past floats move
         // with it.
         for empty in &mut self.cur_empty {
@@ -1639,6 +1644,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         match inl {
             Inline::Text(t, origin) => self.text_followed(t, *origin, ctx, Some(following)),
             Inline::Br => self.forced_break(),
+            Inline::Opportunity => {
+                self.word_end = None;
+                self.pending_wbr = true;
+            }
             // An inline-level replaced box: its margin/border/padding edges
             // take real inline space around the content box (§9.4.2/§10.8),
             // through the same owed-edge channel as inline boxes — a
@@ -2124,11 +2133,11 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                             if let Some(bidi) = self.bidi.as_mut() {
                                 bidi.text.push('\t');
                             }
-                            if ctx.ws.breaks_spaces() {
+                            let explicit = std::mem::take(&mut self.pending_wbr);
+                            if ctx.ws.breaks_spaces() || explicit {
                                 let advance =
                                     |pen: f32, start: f32| tab - (pen - start).max(0.0) % tab;
-                                if self.preserved_break
-                                    && ctx.ws.wraps()
+                                if (explicit || self.preserved_break && ctx.ws.wraps())
                                     && self.pen > self.line_start
                                     && !super::css_px_fits(
                                         advance(self.pen, self.line_start),
@@ -2141,7 +2150,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                                 // U+0020: merging it into a text run would
                                 // replace its tab-stop width when reshaped.
                                 self.pen += advance(self.pen, self.line_start);
-                                self.preserved_break = true;
+                                self.preserved_break = ctx.ws.breaks_spaces();
                             } else {
                                 let rel = (self.pen - self.line_start).max(0.0);
                                 self.pen = self.line_start + (rel / tab).floor().mul_add(tab, tab);
@@ -2320,7 +2329,9 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     *width += self.edge_px(style, end_side);
                 }
                 Inline::Float(_) | Inline::OutOfFlow(_) => {}
-                Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br => return Continues::Stopped,
+                Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br | Inline::Opportunity => {
+                    return Continues::Stopped;
+                }
             }
         }
         Continues::Through
@@ -2329,6 +2340,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     /// Preserved-mode text: wrap at CSS/Unicode opportunities when permitted,
     /// overflowing when wrapping is disabled (`pre`/`nowrap`).
     fn preserved(&mut self, t: &str, ctx: &InlineStyle) {
+        if self.pending_wbr && !ctx.ws.breaks_spaces() {
+            self.place_wrapped(t, ctx, true, false, true, 0.);
+            return;
+        }
         if !ctx.ws.wraps() {
             self.place(t, ctx, false, true);
             return;
@@ -2440,6 +2455,8 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         // advances that slice together with the source cursor, rather than
         // comparing the whole shrinking source tail on every line.
         let mut context = self.context_for(rest);
+        let explicit = std::mem::take(&mut self.pending_wbr);
+        let may_wrap = may_wrap || explicit;
         while !rest.is_empty() {
             // A control's scrollport can expose only the budgeted lines.
             // Preserve the whole paragraph's shaping context, but do not
@@ -2476,11 +2493,9 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             // in wrapping content, so a nowrap word may still move to the
             // next line there (`web <nobr>[input]</nobr>`).
             if !break_style.wrap
-                && spaced
-                && self.pending_space
-                && self.pending_space_wraps
+                && (explicit || (spaced && self.pending_space && self.pending_space_wraps))
                 && self.pen > self.line_start
-                && !fits(full)
+                && !fits(full + continuation)
             {
                 self.soft_break();
                 spaced = false;
@@ -3634,7 +3649,8 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         let space_width = if space { space_advance.max(0.0) } else { 0.0 };
         // A space kept from wrapping content still offers a soft wrap
         // before a nowrap atom.
-        let can_wrap = can_wrap || (space && self.pending_space_wraps);
+        let explicit = std::mem::take(&mut self.pending_wbr);
+        let can_wrap = explicit || can_wrap || (space && self.pending_space_wraps);
         let gap = self.take_gap();
         if can_wrap
             && !super::css_px_fits(
@@ -3919,6 +3935,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     /// A forced break always terminates the current line — an empty one
     /// still yields a line box (`<br><br>` shows a blank row).
     pub fn forced_break(&mut self) {
+        self.pending_wbr = false;
         self.pen += self.take_gap();
         // A box opened before the break begins on this (contentless) line;
         // its later pieces are continuation fragments.

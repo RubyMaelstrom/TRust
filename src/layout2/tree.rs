@@ -108,6 +108,9 @@ pub(crate) enum Inline {
     Atom(Atom),
     /// `<br>` — a forced line break (HTML §14.3.8).
     Br,
+    /// HTML #the-wbr-element: a soft wrap with no advance, DOM text or
+    /// bidi paragraph boundary.
+    Opportunity,
     /// An out-of-flow (`position:absolute`/`fixed`) box, riding the inline
     /// list ONLY to mark its static position (§10.3.7/§10.6.4 — the position
     /// its hypothetical in-flow first box would have had). It contributes no
@@ -550,7 +553,7 @@ impl Built {
 /// heading written as a body `<title>`, as in Gecko and Blink). A scripting
 /// UA hides `noscript` with `!important`; a template's contents are not its
 /// children.
-const SKIP: &[&str] = &["math", "noscript", "template", "wbr"];
+const SKIP: &[&str] = &["math", "noscript", "template"];
 
 /// How an `embed` or `object` element renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,6 +651,15 @@ impl Builder<'_> {
         let disp = display_of(self.dom, id);
         if disp == Disp::None {
             return Built::Skip;
+        }
+        // HTML #the-wbr-element and Rendering #br-wbr-content. This
+        // element never projects children, even after a scripted insertion.
+        if tag == "wbr" && self.dom.is_html_element(id) {
+            return if disp != Disp::Contents && super::WhiteSpace::of(self.dom, id).wraps() {
+                Built::Inline(Inline::Opportunity)
+            } else {
+                Built::Skip
+            };
         }
         if disp == Disp::Contents {
             let kids = self.children(id);
@@ -1390,7 +1402,7 @@ impl Builder<'_> {
                 // and flex gaps, not a line. Next to text it breaks the line
                 // inside that text's anonymous item.
                 let only_breaks = run.iter().all(|inline| {
-                    matches!(inline, Inline::Br)
+                    matches!(inline, Inline::Br | Inline::Opportunity)
                         || matches!(inline, Inline::Text(text, _) if text.chars().all(is_collapsible_space))
                 });
                 if only_breaks {
@@ -2370,6 +2382,7 @@ fn inline_has_content(i: &Inline) -> bool {
         // An atomic inline box is opaque content on the line (like an atom).
         Inline::AtomBox(_) => true,
         Inline::Br => true,
+        Inline::Opportunity => false,
         // Keeps its run alive so the static-position mark has a host box;
         // the box emits no lines, so a placeholder-only run still
         // self-collapses to zero height.

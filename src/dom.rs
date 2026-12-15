@@ -9478,6 +9478,22 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             "white-space" if tag == "nobr" => "nowrap",
             "white-space-collapse" if tag == "nobr" => "collapse",
             "text-wrap-mode" if tag == "nobr" => "nowrap",
+            // HTML Rendering #br-wbr-content: nobr wbr { white-space: normal }.
+            "white-space" | "white-space-collapse" | "text-wrap-mode"
+                if tag == "wbr" && self.namespace_uri(id) == Some(HTML_NAMESPACE) && {
+                    let nodes = self.style_view().nodes;
+                    std::iter::successors(nodes.parent(id), |&p| nodes.parent(p)).any(|p| {
+                        self.tag_name(p) == Some("nobr")
+                            && self.namespace_uri(p) == Some(HTML_NAMESPACE)
+                    })
+                } =>
+            {
+                match name {
+                    "white-space" => "normal",
+                    "white-space-collapse" => "collapse",
+                    _ => "wrap",
+                }
+            }
             // HTML Rendering #form-controls: `textarea { white-space:
             // pre-wrap }`. Gecko's and Blink's UA sheets also give it
             // `overflow-wrap: break-word`, so an unbreakable word wraps

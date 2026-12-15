@@ -2043,7 +2043,7 @@ impl Flow<'_> {
                             .chars()
                             .all(|c| c <= '\u{052f}' || ('\u{2000}'..='\u{206f}').contains(&c))
                 }
-                Inline::Br => true,
+                Inline::Br | Inline::Opportunity => true,
                 Inline::Box { kids, .. } => text_only(kids, sideways),
                 _ => false,
             })

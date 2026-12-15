@@ -7897,6 +7897,49 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn wbr_opportunity_uses_its_own_wrap_mode_across_runs_and_intrinsic_probes() {
+        let html = r#"<!doctype html><style>
+        body{margin:0;font:16px/20px monospace} div{width:6ch}
+        #keep{word-break:keep-all}#none{white-space:nowrap}
+        #pre{white-space:pre}#preserve{white-space:pre-wrap}#spaces{white-space:break-spaces}
+        #min{width:min-content}#max{width:max-content}
+        </style><div id=plain>aaaaabbbbb</div><div id=split>aaaaa<wbr>bbbbb</div>
+        <div id=none>aaaaa<wbr>bbbbb</div><div id=pre>aaaaa<wbr>bbbbb</div>
+        <div id=preserve>aaaaa<wbr>bbbbb</div><div id=spaces>aaaaa<wbr>bbbbb</div>
+        <div id=legacy><nobr>aaaaa<i><wbr></i>bbbbb</nobr></div>
+        <div id=keep>a<b>aaaa</b><wbr><b>bbbb</b>b</div>
+        <div id=override>aaaaa<wbr style='white-space:nowrap'>bbbbb</div>
+        <div id=hidden>aaaaa<wbr hidden>bbbbb</div>
+        <div id=min>aaaaa<wbr>bbbbb</div><div id=max>aaaaa<wbr>bbbbb</div>
+        <div id=empty><wbr><wbr></div><div id=edges><wbr>ab<wbr><wbr>c<wbr></div>
+        <div id=rtl dir=rtl>אבגדה<wbr>וזחטי</div>"#;
+        let dom = Dom::parse_document(html);
+        let layout = lay_graphical(html, 640., &HashMap::new());
+        let rect = |id| layout.boxes[&dom.get_by_id(id).unwrap()];
+        for id in [
+            "split", "preserve", "spaces", "legacy", "keep", "min", "rtl",
+        ] {
+            assert_eq!(rect(id).height, 40., "{id}");
+        }
+        for id in ["plain", "none", "pre", "override", "hidden", "max", "edges"] {
+            assert_eq!(rect(id).height, 20., "{id}");
+        }
+        assert_eq!(rect("empty").height, 0.);
+        assert!((rect("min").width * 2. - rect("max").width).abs() < 1.);
+    }
+
+    #[test]
+    fn wbr_keeps_text_and_only_splits_overflow_in_cells() {
+        let html = "<!doctype html><body style='margin:0'>abcdef<wbr><span>ghijkl</span>";
+        let narrow = lay(html, 10);
+        assert_eq!(row_text(&narrow.rows[0]), "abcdef");
+        assert_eq!(row_text(&narrow.rows[1]), "ghijkl");
+        let wide = lay(html, 30);
+        assert_eq!(row_text(&wide.rows[0]), "abcdefghijkl");
+        assert_eq!(wide.rows.len(), 1);
+    }
+
+    #[test]
     fn nowrap_does_not_wrap() {
         let out = lay(
             r#"<body style="margin:0"><p style="margin:0;white-space:nowrap">aaa bbb ccc ddd eee</p></body>"#,

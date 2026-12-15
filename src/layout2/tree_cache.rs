@@ -139,7 +139,7 @@ fn inline_bytes(inline: &Inline, child: &mut dyn FnMut(&SharedBox) -> usize) -> 
         }
         Inline::Atom(atom) => atom_bytes(atom),
         Inline::OutOfFlow(b) | Inline::Float(b) | Inline::AtomBox(b) => child(b),
-        Inline::Br => 0,
+        Inline::Br | Inline::Opportunity => 0,
     }
 }
 
