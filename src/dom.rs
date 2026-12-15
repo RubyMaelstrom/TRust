@@ -40,6 +40,7 @@ pub(crate) mod custom_registry;
 mod editing;
 mod focus;
 mod form_owner;
+pub(crate) mod gauge;
 mod gc;
 mod generated;
 mod html_hints;
@@ -3166,6 +3167,45 @@ impl Dom {
     /// `assignedSlot` IDL getter additionally hides closed-tree slots.
     pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         self.style_view().assigned_slot(id)
+    }
+
+    /// HTML #rules-for-parsing-non-negative-integers and table span limits.
+    /// CSS Tables 3 uses HTML attributes only on the corresponding HTML type.
+    pub(crate) fn table_span(&self, id: NodeId, attr: &str) -> usize {
+        if self.namespace_uri(id) != Some("http://www.w3.org/1999/xhtml")
+            || !matches!(
+                (self.tag_name(id), attr),
+                (Some("td" | "th"), "colspan" | "rowspan") | (Some("col" | "colgroup"), "span")
+            )
+        {
+            return 1;
+        }
+        let Some(value) = self.attr(id, attr) else {
+            return 1;
+        };
+        let value = value.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        let negative = value.starts_with('-');
+        let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+        if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return 1;
+        }
+        let maximum = if attr == "rowspan" {
+            65_534usize
+        } else {
+            1000usize
+        };
+        let mut number = 0;
+        for digit in digits.bytes().take_while(u8::is_ascii_digit) {
+            number = (number * 10 + usize::from(digit - b'0')).min(maximum);
+        }
+        if negative && number != 0 {
+            return 1;
+        }
+        if attr == "rowspan" {
+            number
+        } else {
+            number.max(1)
+        }
     }
 
     fn labeled_control(&self, label: NodeId) -> Option<NodeId> {
@@ -10468,6 +10508,37 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl Dom {
+    /// A name-from-content walk over a single Text child can take its
+    /// value directly only if there is no generated content or projection.
+    pub(crate) fn plain_child_text(&self, id: NodeId) -> Option<&str> {
+        let first = self.nodes[id].first_child?;
+        if self.nodes[first].next_sibling.is_some()
+            || self.shadow_root(id).is_some()
+            || matches!(self.tag_name(id), Some("q" | "slot"))
+        {
+            return None;
+        }
+        let (NodeData::Text(text) | NodeData::CData(text)) = &self.nodes[first].data else {
+            return None;
+        };
+        let css = self.cascaded_maps(id);
+        if css.before.contains_key("content")
+            || css.after.contains_key("content")
+            || css.marker.contains_key("content")
+        {
+            return None;
+        }
+        if !self.render_live
+            && let NodeData::Element { attrs, .. } = &self.nodes[id].data
+            && attrs
+                .iter()
+                .any(|a| a.name.local.starts_with("data-trust-"))
+        {
+            return None;
+        }
+        Some(text)
+    }
+
     /// Textual projection of generated content. Image items still generate a
     /// pseudo box but contribute no characters to this projection.
     pub fn pseudo_content(&self, id: NodeId, which: PseudoEl) -> Option<String> {

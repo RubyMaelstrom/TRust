@@ -685,21 +685,19 @@ impl StyleView<'_> {
 
     /// HTML #selector-heading / #selector-heading-functional.
     pub(super) fn matches_heading(&self, id: NodeId, tag: &str, levels: Option<&[i64]>) -> bool {
-        let Some(level) = tag
+        let Some(level) = self.heading_level(id, tag) else {
+            return false;
+        };
+        levels.is_none_or(|levels| levels.contains(&i64::from(level)))
+    }
+
+    fn heading_level(&self, id: NodeId, tag: &str) -> Option<u32> {
+        let level = tag
             .strip_prefix('h')
             .and_then(|level| level.parse::<u32>().ok())
-            .filter(|level| (1..=6).contains(level) && tag.len() == 2)
-        else {
-            return false;
-        };
-        if !self.is_html_element(id) {
-            return false;
-        }
-        let Some(levels) = levels else {
-            return true;
-        };
-        let level = i64::from(level) + self.heading_offset(id) as i64;
-        levels.contains(&level.min(9))
+            .filter(|level| (1..=6).contains(level) && tag.len() == 2)?;
+        self.is_html_element(id)
+            .then(|| level.saturating_add(self.heading_offset(id)).min(9))
     }
 
     /// HTML "get an element's computed heading offset": `headingoffset`
@@ -755,6 +753,11 @@ impl MediaState {
 }
 
 impl Dom {
+    /// HTML #get-an-elements-computed-heading-level, shared with :heading().
+    pub(crate) fn heading_level(&self, id: NodeId) -> Option<u32> {
+        self.style_view().heading_level(id, self.tag_name(id)?)
+    }
+
     /// HTML #selector-active: `target` is being activated (actively pointed
     /// at, or in a formal activation state), or nothing is. Its flat tree
     /// inclusive ancestors match `:active`, as does the labeled control of

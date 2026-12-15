@@ -10845,62 +10845,15 @@ fn build_accessibility_update(frame: AccessibilityFrame<'_>, initial: bool) -> T
     }
 
     if let Some(page) = page {
-        let mut semantic = page.document.semantics.clone();
-        for node in &mut semantic.nodes {
-            let Some(field) = node
-                .dom_node
-                .and_then(|dom_node| page.document.controls.get(&dom_node))
-                .and_then(|(form, field)| page.document.forms.get(*form)?.fields.get(*field))
-            else {
-                continue;
-            };
-            // HTML-AAM #el-input-range: keep an authored aria-valuetext as
-            // the slider's text and refresh its numerical value separately.
-            if !matches!(field.kind, FieldKind::Range(_)) {
-                node.value = match field.kind {
-                    FieldKind::Password => Some(String::new()),
-                    FieldKind::Hidden => None,
-                    FieldKind::Number => Some(field.editing_value().to_string()),
-                    FieldKind::File(_) => Some(field.label.clone()),
-                    _ => Some(field.value.clone()),
-                };
-            }
-            if matches!(field.kind, FieldKind::Number | FieldKind::Range(_)) {
-                node.numeric_value = field.value.parse::<f64>().ok().filter(|n| n.is_finite());
-            }
-            node.checked = matches!(field.kind, FieldKind::Checkbox | FieldKind::Radio)
-                .then_some(field.checked);
-        }
+        let semantic = &page.document.semantics;
         children.push(AccessNodeId(PAGE_ACCESS_BASE + semantic.root));
-        for semantic_node in semantic.nodes {
+        for semantic_node in &semantic.nodes {
             let id = AccessNodeId(PAGE_ACCESS_BASE + semantic_node.id);
-            let mut node = AccessNode::new(access_role(semantic_node.role));
-            if semantic_node.role == SemanticRole::Slider
-                && semantic_node.dom_node.is_some_and(|node| {
-                    page.document
-                        .controls
-                        .get(&node)
-                        .and_then(|&(form, field)| page.document.forms.get(form)?.fields.get(field))
-                        .is_some_and(|field| field.disabled)
-                })
-            {
-                node.set_disabled();
-            }
-            if !semantic_node.name.is_empty() {
-                node.set_label(semantic_node.name.as_str());
-            }
-            if let Some(value) = semantic_node.value {
-                node.set_value(value);
-            }
-            if let Some(value) = semantic_node.numeric_value {
-                node.set_numeric_value(value);
-            }
-            if let Some(value) = semantic_node.numeric_min {
-                node.set_min_numeric_value(value);
-            }
-            if let Some(value) = semantic_node.numeric_max {
-                node.set_max_numeric_value(value);
-            }
+            let field = semantic_node
+                .dom_node
+                .and_then(|n| page.document.controls.get(&n))
+                .and_then(|&(form, field)| page.document.forms.get(form)?.fields.get(field));
+            let mut node = access_web_node(semantic_node, field);
             node.set_bounds(AccessRect::new(
                 f64::from(content_viewport.x + semantic_node.bounds.x - scroll.x),
                 f64::from(content_viewport.y + semantic_node.bounds.y - scroll.y),
@@ -10913,31 +10866,6 @@ fn build_accessibility_update(frame: AccessibilityFrame<'_>, initial: bool) -> T
                         - scroll.y,
                 ),
             ));
-            node.set_children(
-                semantic_node
-                    .children
-                    .into_iter()
-                    .map(|child| AccessNodeId(PAGE_ACCESS_BASE + child))
-                    .collect::<Vec<_>>(),
-            );
-            for action in semantic_node.actions {
-                node.add_action(match action {
-                    trust::accessibility::Action::Focus => AccessAction::Focus,
-                    trust::accessibility::Action::Activate => AccessAction::Click,
-                    trust::accessibility::Action::SetValue => AccessAction::SetValue,
-                    trust::accessibility::Action::Increment => AccessAction::Increment,
-                    trust::accessibility::Action::Decrement => AccessAction::Decrement,
-                    trust::accessibility::Action::SetSelection => AccessAction::SetTextSelection,
-                    trust::accessibility::Action::ScrollIntoView => AccessAction::ScrollIntoView,
-                });
-            }
-            if let Some(checked) = semantic_node.checked {
-                node.set_toggled(if checked {
-                    accesskit::Toggled::True
-                } else {
-                    accesskit::Toggled::False
-                });
-            }
             nodes.push((id, node));
         }
     }
@@ -11045,6 +10973,16 @@ fn build_accessibility_update(frame: AccessibilityFrame<'_>, initial: bool) -> T
             .filter(|node| page.is_some_and(|page| page.layout.boxes.contains_key(node)))
             .map(|node| AccessNodeId(PAGE_ACCESS_BASE + SemanticTree::DOM_BASE + node as u64))
             .unwrap_or(ACCESS_ROOT),
+    };
+    // An excluded or removed control no longer has an AccessKit id.
+    // Preserve the actual Document focus if the native cursor is absent.
+    let focus = if focus == ACCESS_ROOT || !nodes.iter().any(|(id, _)| *id == focus) {
+        page.filter(|page| page.document.semantics.focus != SemanticTree::ROOT)
+            .map_or(ACCESS_ROOT, |page| {
+                AccessNodeId(PAGE_ACCESS_BASE + page.document.semantics.focus)
+            })
+    } else {
+        focus
     };
     TreeUpdate {
         nodes,
@@ -11180,10 +11118,138 @@ fn nearest_common_inclusive_ancestor(
     }
 }
 
+/// HTML-AAM and Core-AAM, w3c/aria 90cf7d99e51d. Native form editing can
+/// have advanced beyond the most recent semantic snapshot. Project the
+/// current field without cloning the page's tree on every update.
+fn access_web_node(
+    semantic: &trust::accessibility::SemanticNode,
+    field: Option<&trust::doc::Field>,
+) -> AccessNode {
+    use trust::accessibility::{Action, TableLocation};
+    let role = semantic.role;
+    let mut node = AccessNode::new(access_role(role));
+    if semantic.disabled || field.is_some_and(|f| f.disabled) {
+        node.set_disabled();
+    }
+    if semantic.read_only {
+        node.set_read_only();
+    }
+    if semantic.modal {
+        node.set_modal();
+    }
+    if semantic.required {
+        node.set_required();
+    }
+    if let Some(level) = semantic.level {
+        node.set_level(level as usize);
+    }
+    if let Some(state) = semantic.expanded {
+        node.set_expanded(state);
+    }
+    if let Some(state) = semantic.selected {
+        node.set_selected(state);
+    }
+    if let Some(description) = semantic.description.as_deref() {
+        node.set_description(description);
+    }
+    if role == SemanticRole::Text {
+        node.set_value(semantic.name.as_str());
+    } else if !semantic.name.is_empty() {
+        node.set_label(semantic.name.as_str());
+    }
+    match role {
+        SemanticRole::Alert => node.set_live(accesskit::Live::Assertive),
+        SemanticRole::Status | SemanticRole::Log => node.set_live(accesskit::Live::Polite),
+        _ => {}
+    }
+    let mut text = semantic.value.as_deref();
+    let mut number = semantic.numeric_value;
+    let mut checked = semantic.checked;
+    if let Some(field) = field {
+        match field.kind {
+            FieldKind::Checkbox | FieldKind::Radio => checked = Some(field.checked),
+            FieldKind::Range(_) => {}
+            FieldKind::Number => text = Some(field.editing_value()),
+            FieldKind::Hidden => text = None,
+            FieldKind::Password => text = Some(""),
+            FieldKind::File(_) => text = Some(&field.label),
+            _ => text = Some(&field.value),
+        }
+        if matches!(field.kind, FieldKind::Number | FieldKind::Range(_)) {
+            number = field.value.parse::<f64>().ok().filter(|n| n.is_finite());
+        }
+    }
+    if semantic.mixed {
+        node.set_toggled(accesskit::Toggled::Mixed);
+    } else if let Some(value) = checked {
+        node.set_toggled(value.into());
+    }
+    if let Some(text) = text {
+        if role == SemanticRole::Link {
+            node.set_url(text);
+        } else {
+            node.set_value(text);
+        }
+    }
+    if let Some(n) = number {
+        node.set_numeric_value(n);
+    }
+    if let Some(n) = semantic.numeric_min {
+        node.set_min_numeric_value(n);
+    }
+    if let Some(n) = semantic.numeric_max {
+        node.set_max_numeric_value(n);
+    }
+    if let Some(table) = semantic.table.as_deref() {
+        match table {
+            TableLocation::Table { rows, columns } => {
+                node.set_row_count(*rows);
+                node.set_column_count(*columns);
+            }
+            TableLocation::Row(row) => node.set_row_index(*row),
+            TableLocation::Cell {
+                row,
+                column,
+                row_span,
+                column_span,
+                headers,
+            } => {
+                node.set_row_index(*row);
+                node.set_column_index(*column);
+                node.set_row_span(*row_span);
+                node.set_column_span(*column_span);
+                // AccessKit 0.25 has header roles and cell coordinates but
+                // no dedicated list of assigned headers. Preserve links to
+                // structured header content without replacing a cell's name.
+                for &header in headers {
+                    node.push_detail(AccessNodeId(PAGE_ACCESS_BASE + header));
+                }
+            }
+        }
+    }
+    for child in &semantic.children {
+        node.push_child(AccessNodeId(PAGE_ACCESS_BASE + child));
+    }
+    for &action in &semantic.actions {
+        node.add_action(match action {
+            Action::Focus => AccessAction::Focus,
+            Action::Activate => AccessAction::Click,
+            Action::SetValue => AccessAction::SetValue,
+            Action::Increment => AccessAction::Increment,
+            Action::Decrement => AccessAction::Decrement,
+            Action::SetSelection => AccessAction::SetTextSelection,
+            Action::ScrollIntoView => AccessAction::ScrollIntoView,
+        });
+    }
+    node
+}
+
 fn access_role(role: SemanticRole) -> AccessRole {
     match role {
         SemanticRole::Document => AccessRole::RootWebArea,
         SemanticRole::Generic => AccessRole::GenericContainer,
+        SemanticRole::Presentation => AccessRole::GenericContainer,
+        SemanticRole::Text => AccessRole::Label,
         SemanticRole::Heading => AccessRole::Heading,
         SemanticRole::Paragraph => AccessRole::Paragraph,
         SemanticRole::Link => AccessRole::Link,
@@ -11193,15 +11259,83 @@ fn access_role(role: SemanticRole) -> AccessRole {
         SemanticRole::Slider => AccessRole::Slider,
         SemanticRole::PasswordInput => AccessRole::PasswordInput,
         SemanticRole::Textarea => AccessRole::MultilineTextInput,
+        SemanticRole::SearchInput => AccessRole::SearchInput,
         SemanticRole::Checkbox => AccessRole::CheckBox,
+        SemanticRole::Switch => AccessRole::Switch,
         SemanticRole::Radio => AccessRole::RadioButton,
         SemanticRole::Select => AccessRole::ComboBox,
+        SemanticRole::ListBox => AccessRole::ListBox,
+        SemanticRole::Option => AccessRole::ListBoxOption,
         SemanticRole::Image => AccessRole::Image,
         SemanticRole::List => AccessRole::List,
         SemanticRole::ListItem => AccessRole::ListItem,
         SemanticRole::Table => AccessRole::Table,
+        SemanticRole::Grid => AccessRole::Grid,
+        SemanticRole::GridCell => AccessRole::GridCell,
         SemanticRole::Row => AccessRole::Row,
+        SemanticRole::RowGroup => AccessRole::RowGroup,
         SemanticRole::Cell => AccessRole::Cell,
+        SemanticRole::RowHeader => AccessRole::RowHeader,
+        SemanticRole::ColumnHeader => AccessRole::ColumnHeader,
+        SemanticRole::Navigation => AccessRole::Navigation,
+        SemanticRole::Main => AccessRole::Main,
+        SemanticRole::Complementary => AccessRole::Complementary,
+        SemanticRole::Region => AccessRole::Region,
+        SemanticRole::Search => AccessRole::Search,
+        SemanticRole::Banner => AccessRole::Banner,
+        SemanticRole::ContentInfo => AccessRole::ContentInfo,
+        SemanticRole::SectionHeader => AccessRole::SectionHeader,
+        SemanticRole::SectionFooter => AccessRole::SectionFooter,
+        SemanticRole::Form => AccessRole::Form,
+        SemanticRole::Article => AccessRole::Article,
+        SemanticRole::Dialog => AccessRole::Dialog,
+        SemanticRole::AlertDialog => AccessRole::AlertDialog,
+        SemanticRole::ProgressBar => AccessRole::ProgressIndicator,
+        SemanticRole::Meter => AccessRole::Meter,
+        SemanticRole::Group => AccessRole::Group,
+        SemanticRole::Details => AccessRole::Details,
+        SemanticRole::Summary => AccessRole::DisclosureTriangle,
+        SemanticRole::Status => AccessRole::Status,
+        SemanticRole::Alert => AccessRole::Alert,
+        SemanticRole::Log => AccessRole::Log,
+        SemanticRole::Figure => AccessRole::Figure,
+        SemanticRole::Caption => AccessRole::Caption,
+        SemanticRole::Frame => AccessRole::Iframe,
+        SemanticRole::Menu => AccessRole::Menu,
+        SemanticRole::MenuBar => AccessRole::MenuBar,
+        SemanticRole::MenuItem => AccessRole::MenuItem,
+        SemanticRole::MenuItemCheckbox => AccessRole::MenuItemCheckBox,
+        SemanticRole::MenuItemRadio => AccessRole::MenuItemRadio,
+        SemanticRole::RadioGroup => AccessRole::RadioGroup,
+        SemanticRole::ScrollBar => AccessRole::ScrollBar,
+        SemanticRole::Separator => AccessRole::Splitter,
+        SemanticRole::Tab => AccessRole::Tab,
+        SemanticRole::TabList => AccessRole::TabList,
+        SemanticRole::TabPanel => AccessRole::TabPanel,
+        SemanticRole::Toolbar => AccessRole::Toolbar,
+        SemanticRole::Tooltip => AccessRole::Tooltip,
+        SemanticRole::Tree => AccessRole::Tree,
+        SemanticRole::TreeItem => AccessRole::TreeItem,
+        SemanticRole::TreeGrid => AccessRole::TreeGrid,
+        SemanticRole::Math => AccessRole::Math,
+        SemanticRole::Definition => AccessRole::Definition,
+        SemanticRole::Term => AccessRole::Term,
+        SemanticRole::Note => AccessRole::Note,
+        SemanticRole::Code => AccessRole::Code,
+        SemanticRole::Strong => AccessRole::Strong,
+        SemanticRole::Emphasis => AccessRole::Emphasis,
+        SemanticRole::Blockquote => AccessRole::Blockquote,
+        SemanticRole::Time => AccessRole::Time,
+        SemanticRole::Insertion => AccessRole::ContentInsertion,
+        SemanticRole::Deletion => AccessRole::ContentDeletion,
+        SemanticRole::DescriptionList => AccessRole::DescriptionList,
+        SemanticRole::Video => AccessRole::Video,
+        SemanticRole::Audio => AccessRole::Audio,
+        SemanticRole::Canvas => AccessRole::Canvas,
+        SemanticRole::EmbeddedObject => AccessRole::EmbeddedObject,
+        SemanticRole::Application => AccessRole::Application,
+        SemanticRole::Feed => AccessRole::Feed,
+        SemanticRole::Timer => AccessRole::Timer,
     }
 }
 
@@ -14699,6 +14833,50 @@ mod tests {
             &scene.primitives[app.overlay_start..],
             &before.primitives[before.primitives.len() - overlay_len..]
         );
+    }
+
+    #[test]
+    fn accesskit_preserves_document_roles_and_native_states() {
+        use trust::accessibility::{SemanticNode, TableLocation};
+        let entry = SemanticNode {
+            role: SemanticRole::ColumnHeader,
+            name: "Balance".into(),
+            description: Some("USD".into()),
+            level: Some(2),
+            expanded: Some(false),
+            disabled: true,
+            read_only: true,
+            mixed: true,
+            table: Some(Box::new(TableLocation::Cell {
+                row: 2,
+                column: 1,
+                row_span: 2,
+                column_span: 1,
+                headers: vec![1011],
+            })),
+            ..Default::default()
+        };
+        let node = access_web_node(&entry, None);
+        assert_eq!(node.role(), AccessRole::ColumnHeader);
+        assert_eq!(node.label(), Some("Balance"));
+        assert_eq!(node.description(), Some("USD"));
+        assert!(node.is_read_only() && node.is_disabled());
+        assert_eq!(node.is_expanded(), Some(false));
+        assert_eq!(node.toggled(), Some(accesskit::Toggled::Mixed));
+        assert_eq!(node.row_index(), Some(2));
+        assert_eq!(node.column_index(), Some(1));
+        assert_eq!(node.row_span(), Some(2));
+        assert_eq!(node.details(), &[AccessNodeId(PAGE_ACCESS_BASE + 1011)]);
+        assert_eq!(node.level(), Some(2));
+        assert_eq!(
+            access_role(SemanticRole::Navigation),
+            AccessRole::Navigation
+        );
+        assert_eq!(
+            access_role(SemanticRole::ProgressBar),
+            AccessRole::ProgressIndicator
+        );
+        assert_eq!(access_role(SemanticRole::Meter), AccessRole::Meter);
     }
 
     #[test]

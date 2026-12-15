@@ -5,17 +5,27 @@
 //! with chrome/scroll transforms by the frontend, never reverse-engineered
 //! from Vello drawing operations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use crate::doc::{FieldKind, Form};
-use crate::dom::{Dom, NodeId};
+use crate::doc::{Field, FieldKind, Form};
+use crate::dom::{Dom, NodeData, NodeId};
+
+mod names;
+mod roles;
+mod tables;
 use crate::layout2::{ControlMap, PxRect};
 use crate::render::CssRect;
+use names::Names;
+use roles::explicit_role;
+pub use tables::TableLocation;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Role {
     Document,
+    #[default]
     Generic,
+    Presentation,
+    Text,
     Heading,
     Paragraph,
     Link,
@@ -25,15 +35,83 @@ pub enum Role {
     Slider,
     PasswordInput,
     Textarea,
+    SearchInput,
     Checkbox,
+    Switch,
     Radio,
     Select,
+    ListBox,
+    Option,
     Image,
     List,
     ListItem,
     Table,
+    Grid,
+    GridCell,
     Row,
+    RowGroup,
     Cell,
+    RowHeader,
+    ColumnHeader,
+    Navigation,
+    Main,
+    Complementary,
+    Region,
+    Search,
+    Banner,
+    ContentInfo,
+    SectionHeader,
+    SectionFooter,
+    Form,
+    Article,
+    Dialog,
+    AlertDialog,
+    ProgressBar,
+    Meter,
+    Group,
+    Details,
+    Summary,
+    Status,
+    Alert,
+    Log,
+    Figure,
+    Caption,
+    Frame,
+    Menu,
+    MenuBar,
+    MenuItem,
+    MenuItemCheckbox,
+    MenuItemRadio,
+    RadioGroup,
+    ScrollBar,
+    Separator,
+    Tab,
+    TabList,
+    TabPanel,
+    Toolbar,
+    Tooltip,
+    Tree,
+    TreeItem,
+    TreeGrid,
+    Math,
+    Definition,
+    Term,
+    Note,
+    Code,
+    Strong,
+    Emphasis,
+    Blockquote,
+    Time,
+    Insertion,
+    Deletion,
+    DescriptionList,
+    Video,
+    Audio,
+    Canvas,
+    EmbeddedObject,
+    Application,
+    Feed,
+    Timer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +125,7 @@ pub enum Action {
     ScrollIntoView,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SemanticNode {
     pub id: u64,
     pub dom_node: Option<NodeId>,
@@ -62,6 +140,16 @@ pub struct SemanticNode {
     pub actions: Vec<Action>,
     pub focused: bool,
     pub checked: Option<bool>,
+    pub mixed: bool,
+    pub disabled: bool,
+    pub read_only: bool,
+    pub required: bool,
+    pub modal: bool,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub level: Option<u32>,
+    pub description: Option<Box<str>>,
+    pub table: Option<Box<TableLocation>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -96,7 +184,21 @@ impl SemanticTree {
                     && left.children == right.children
                     && left.actions == right.actions
                     && left.checked == right.checked
+                    && left.mixed == right.mixed
+                    && left.disabled == right.disabled
+                    && left.read_only == right.read_only
+                    && left.required == right.required
+                    && left.modal == right.modal
+                    && left.selected == right.selected
+                    && left.expanded == right.expanded
+                    && left.level == right.level
+                    && left.description == right.description
+                    && left.table == right.table
             })
+    }
+
+    fn id(node: NodeId) -> u64 {
+        Self::DOM_BASE + node as u64
     }
 
     pub fn for_document(
@@ -106,144 +208,265 @@ impl SemanticTree {
         controls: &ControlMap,
         focused: Option<NodeId>,
     ) -> Self {
-        let mut range_names = range_control_names(dom, boxes, controls, forms);
-        let mut nodes = Vec::new();
-        let root_children = dom
-            .flat_children(dom.document())
-            .into_iter()
-            .filter_map(|node| semantic_id(dom, boxes, node))
-            .collect();
+        // Walk rendered children with the last *exposed* ancestor, so a
+        // display:contents, presentation or inert wrapper cannot leave an
+        // orphan. A modal descendant can escape an inert ancestor (HTML
+        // #modal-dialogs-and-inert-subtrees), and the focused node escapes
+        // ARIA tree exclusion. Never prune those subtrees wholesale.
+        let names = Names::new(dom, forms, controls);
+        let mut tables = tables::Tables::default();
+        let mut nodes = Vec::with_capacity(boxes.len() + 1);
         nodes.push(SemanticNode {
             id: Self::ROOT,
             dom_node: Some(dom.document()),
             role: Role::Document,
             name: document_title(dom),
-            value: None,
-            numeric_value: None,
-            numeric_min: None,
-            numeric_max: None,
             bounds: document_bounds(boxes),
-            children: root_children,
-            actions: Vec::new(),
             focused: focused == Some(dom.document()),
-            checked: None,
+            ..Default::default()
         });
-        for &node in dom.flat_document_order().iter() {
-            let Some(bounds) = boxes.get(&node).copied() else {
+        let mut focus = Self::ROOT;
+        let mut todo = Vec::new();
+        let mut boxless = Vec::new();
+        let mut have_headers = false;
+        let root = Context::default();
+        push_children(dom, dom.document(), root, &mut todo);
+        while let Some((id, parent)) = todo.pop() {
+            let Some(tag) = dom.tag_name(id) else {
+                if parent.text
+                    && !parent.aria_hidden
+                    && !parent.presentational
+                    && let NodeData::Text(text) | NodeData::CData(text) = &dom.node(id).data
+                    && !text.trim_ascii().is_empty()
+                    && !dom.is_inert(id)
+                    && !dom.inside_hidden_contents(id)
+                {
+                    let bounds = boxes
+                        .get(&id)
+                        .map(css_rect)
+                        .unwrap_or(nodes[parent.index].bounds);
+                    let node = SemanticNode {
+                        id: Self::id(id),
+                        dom_node: Some(id),
+                        role: Role::Text,
+                        name: names::flat(text),
+                        bounds,
+                        ..Default::default()
+                    };
+                    nodes[parent.index].children.push(node.id);
+                    nodes.push(node);
+                } else if matches!(dom.node(id).data, NodeData::Document | NodeData::Fragment) {
+                    push_children(
+                        dom,
+                        id,
+                        Context {
+                            index: parent.index,
+                            aria_hidden: parent.aria_hidden,
+                            ..Default::default()
+                        },
+                        &mut todo,
+                    );
+                }
                 continue;
             };
-            if dom.inside_hidden_contents(node)
-                || dom.is_hidden(node)
-                || dom.visibility_hidden(node)
+            if dom.is_hidden(id) || dom.inside_hidden_contents(id) {
+                continue;
+            }
+            let hidden = parent.aria_hidden || aria_bool(dom, id, "aria-hidden") == Some(true);
+            if hidden && focused.is_none() {
+                continue;
+            }
+            let mut next = Context {
+                aria_hidden: hidden,
+                disabled: aria_bool(dom, id, "aria-disabled").unwrap_or(parent.disabled),
+                section: parent.section || matches!(tag, "article" | "aside" | "nav" | "section"),
+                main: parent.main || tag == "main",
+                text: false,
+                ..parent
+            };
+            let is_focused = focused == Some(id);
+            let bounds = boxes.get(&id);
+            let contents = bounds.is_none() && !dom.generates_principal_box(id);
+            if (hidden && !is_focused)
+                || dom.is_inert(id)
+                || dom.visibility_hidden(id)
+                || (bounds.is_none()
+                    && !contents
+                    && !matches!(tag, "thead" | "tbody" | "tfoot" | "tr"))
             {
+                push_children(dom, id, next, &mut todo);
                 continue;
             }
-            let role = node_role(dom, node, controls, forms);
-            let interactive = matches!(
-                role,
-                Role::Link
-                    | Role::Button
-                    | Role::TextInput
-                    | Role::SpinButton
-                    | Role::Slider
-                    | Role::PasswordInput
-                    | Role::Textarea
-                    | Role::Checkbox
-                    | Role::Radio
-                    | Role::Select
-            );
-            let field = controls
-                .get(&node)
-                .and_then(|(form, field)| forms.get(*form)?.fields.get(*field));
-            let mut actions = Vec::new();
-            if interactive {
-                if role != Role::Slider || field.is_some_and(|field| !field.disabled) {
-                    actions.push(Action::Focus);
+            let field = names.field(id);
+            if tag == "table" && dom.is_html_element(id) {
+                tables.add(dom, id, &names);
+            }
+            let native = Role::native(dom, id, field, tables.role(id), parent.section, parent.main);
+            let explicit = explicit_role(dom, id);
+            let actually_disabled =
+                field.is_some_and(|f| f.disabled) || dom.actually_disabled(id, tag);
+            let focusable = !actually_disabled
+                && (is_focused
+                    || dom.has_tabindex(id)
+                    || matches!(
+                        native,
+                        Role::Button
+                            | Role::Link
+                            | Role::TextInput
+                            | Role::SearchInput
+                            | Role::SpinButton
+                            | Role::Slider
+                            | Role::Checkbox
+                            | Role::Switch
+                            | Role::Radio
+                            | Role::PasswordInput
+                            | Role::Textarea
+                            | Role::ListBox
+                            | Role::Select
+                            | Role::Summary
+                            | Role::Frame
+                            | Role::Dialog
+                    )
+                    || (dom.attr(id, "contenteditable").is_some()
+                        && dom.is_contenteditable_host(id)));
+            let mut role = explicit.unwrap_or(native);
+            // ARIA #conflict_resolution_presentation_none. Inherit a
+            // presentational list/table role only through required children.
+            let inherited = parent.flatten_structure
+                && matches!(
+                    native,
+                    Role::RowGroup
+                        | Role::Row
+                        | Role::Cell
+                        | Role::RowHeader
+                        | Role::ColumnHeader
+                        | Role::ListItem
+                );
+            if role == Role::Presentation
+                || parent.presentational
+                || (inherited && explicit.is_none())
+            {
+                if focusable || roles::global_aria(dom, id) {
+                    if role == Role::Presentation {
+                        role = if native == Role::Presentation {
+                            Role::Image
+                        } else {
+                            native
+                        };
+                    }
+                } else {
+                    next.flatten_structure = matches!(
+                        native,
+                        Role::Table | Role::List | Role::RowGroup | Role::Row
+                    );
+                    next.text = parent.text;
+                    push_children(dom, id, next, &mut todo);
+                    continue;
                 }
-                if role != Role::Slider {
-                    actions.push(Action::Activate);
-                }
-                actions.push(Action::ScrollIntoView);
             }
-            if matches!(
-                role,
-                Role::TextInput
-                    | Role::SpinButton
-                    | Role::PasswordInput
-                    | Role::Textarea
-                    | Role::Select
-            ) {
-                actions.push(Action::SetValue);
+            let (name, description) = names.alternatives(id, role);
+            if explicit.is_none()
+                && name.is_empty()
+                && (role == Role::Region || (role == Role::Complementary && parent.section))
+            {
+                role = Role::Generic;
             }
-            if matches!(role, Role::TextInput | Role::PasswordInput | Role::Textarea) {
-                actions.push(Action::SetSelection);
-            }
-            // HTML-AAM #el-input-number and #el-input-range: expose the
-            // native numeric range and increment/decrement operations.
-            let numeric_control = matches!(role, Role::SpinButton | Role::Slider);
-            if numeric_control && dom.input_mutable(node) {
-                actions.push(Action::Increment);
-                actions.push(Action::Decrement);
-                if role == Role::Slider {
-                    actions.push(Action::SetValue);
-                }
-            }
-            let numeric = numeric_control.then(|| dom.numeric_input(node)).flatten();
-            let children = dom
-                .flat_children(node)
-                .into_iter()
-                .filter_map(|child| semantic_id(dom, boxes, child))
-                .collect();
-            // WAI-ARIA 1.2 §5.2.8.6 makes the generic role name-prohibited.
-            // In particular, do not flatten an html/body/div container's whole
-            // DOM subtree into a name: that leaks display:none and script text
-            // into accessibility metadata. Meaningful descendants remain
-            // represented by their own semantic nodes.
-            let name = if role == Role::Generic {
-                String::new()
+            let disabled = actually_disabled || next.disabled;
+            let read_only = aria_bool(dom, id, "aria-readonly") == Some(true)
+                || (matches!(tag, "input" | "textarea") && dom.attr(id, "readonly").is_some());
+            let expanded = if role == Role::Summary {
+                dom.node(id)
+                    .parent
+                    .map(|parent| dom.attr(parent, "open").is_some())
+            } else if role == Role::Details {
+                Some(dom.attr(id, "open").is_some())
             } else {
-                range_names.remove(&node).unwrap_or_else(|| {
-                    accessible_name(dom, node, field.map(|field| field.label.as_str()))
-                })
+                aria_bool(dom, id, "aria-expanded")
             };
-            nodes.push(SemanticNode {
-                id: Self::DOM_BASE + node as u64,
-                dom_node: Some(node),
+            let selected = if tag == "option" && dom.is_html_element(id) {
+                Some(dom.option_selectedness(id))
+            } else {
+                aria_bool(dom, id, "aria-selected")
+            };
+            let (checked, mixed) = role.checked(dom, id, field);
+            let level = if role == Role::Heading {
+                dom.attr(id, "aria-level")
+                    .and_then(|s| s.trim_ascii().parse::<u32>().ok())
+                    .filter(|&n| n > 0)
+                    .or_else(|| dom.heading_level(id))
+                    .or(Some(2))
+            } else {
+                None
+            };
+            let mut node = SemanticNode {
+                id: Self::id(id),
+                dom_node: Some(id),
                 role,
                 name,
-                value: field.and_then(|field| match field.kind {
-                    FieldKind::Password => Some(String::new()),
-                    FieldKind::Hidden => None,
-                    FieldKind::Number => Some(field.editing_value().to_string()),
-                    FieldKind::Range(_) => dom
-                        .attr(node, "aria-valuetext")
-                        .map(|text| crate::dom::display_text(text).into_owned()),
-                    // The selection summary, not the filename-mode value.
-                    FieldKind::File(_) => Some(field.label.clone()),
-                    _ => Some(field.value.clone()),
-                }),
-                numeric_value: numeric.and_then(|c| field.and_then(|f| c.kind.parse(&f.value))),
-                numeric_min: numeric.and_then(|c| c.min),
-                numeric_max: numeric.and_then(|c| c.max),
-                bounds: CssRect::new(
-                    bounds.left as f32,
-                    bounds.top as f32,
-                    bounds.width as f32,
-                    bounds.height as f32,
-                ),
-                children,
-                actions,
-                focused: focused == Some(node),
-                checked: field.and_then(|field| {
-                    matches!(field.kind, FieldKind::Checkbox | FieldKind::Radio)
-                        .then_some(field.checked)
-                }),
-            });
+                description,
+                bounds: bounds.map(css_rect).unwrap_or_default(),
+                focused: is_focused,
+                checked,
+                mixed,
+                level,
+                disabled,
+                read_only,
+                expanded,
+                selected,
+                modal: dom.is_modal(id) || aria_bool(dom, id, "aria-modal") == Some(true),
+                required: aria_bool(dom, id, "aria-required") == Some(true)
+                    || (matches!(tag, "input" | "textarea" | "select")
+                        && dom.attr(id, "required").is_some()),
+                table: tables.take(id),
+                ..Default::default()
+            };
+            if node.table.is_some() {
+                have_headers = true;
+            }
+            node.control(dom, id, field, focusable);
+            nodes[parent.index].children.push(node.id);
+            if is_focused {
+                focus = node.id;
+            }
+            if bounds.is_none() {
+                boxless.push(nodes.len());
+            }
+            next.index = nodes.len();
+            next.flatten_structure = false;
+            next.presentational = role.presentational_children();
+            next.text = !role.from_content()
+                && !matches!(
+                    tag,
+                    "select" | "textarea" | "script" | "style" | "title" | "noscript" | "template"
+                )
+                && (!parent.presentational || focusable)
+                && (role != Role::Generic
+                    || parent.text
+                    || !nodes[parent.index].role.from_content());
+            nodes.push(node);
+            push_children(dom, id, next, &mut todo);
         }
-        let focus = focused
-            .map(|node| Self::DOM_BASE + node as u64)
-            .filter(|id| nodes.iter().any(|node| node.id == *id))
-            .unwrap_or(Self::ROOT);
+        if !boxless.is_empty() || have_headers {
+            let positions: HashMap<_, _> =
+                nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+            for i in boxless.into_iter().rev() {
+                let bounds = nodes[i]
+                    .children
+                    .iter()
+                    .filter_map(|child| Some(nodes[*positions.get(child)?].bounds))
+                    .reduce(union);
+                if let Some(rect) = bounds {
+                    nodes[i].bounds = rect;
+                }
+            }
+            if have_headers {
+                for node in &mut nodes {
+                    if let Some(TableLocation::Cell { headers, .. }) = node.table.as_deref_mut() {
+                        headers.retain(|id| positions.contains_key(id));
+                    }
+                }
+            }
+        }
         Self {
             root: Self::ROOT,
             focus,
@@ -252,192 +475,152 @@ impl SemanticTree {
     }
 }
 
-/// AccName 1.2 #comp_labelledby / #comp_label / #comp_host_language_label.
-/// Index IDs once per DOM tree containing a slider. Use the DOM's labeled
-/// control algorithm for both `for` and implicitly wrapping labels.
-fn range_control_names(
-    dom: &Dom,
-    boxes: &HashMap<NodeId, PxRect>,
-    controls: &ControlMap,
-    forms: &[Form],
-) -> HashMap<NodeId, String> {
-    let mut scopes: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
-    for (&node, &(form, field)) in controls {
-        if boxes.contains_key(&node)
-            && forms
-                .get(form)
-                .and_then(|form| form.fields.get(field))
-                .is_some_and(|field| matches!(field.kind, FieldKind::Range(_)))
-        {
-            scopes.entry(dom.tree_scope(node)).or_default().insert(node);
+#[derive(Clone, Copy, Default)]
+struct Context {
+    index: usize,
+    aria_hidden: bool,
+    presentational: bool,
+    flatten_structure: bool,
+    disabled: bool,
+    text: bool,
+    section: bool,
+    main: bool,
+}
+
+// CSS Shadow 1 #flattening. Keep the actual slots in the walk so their
+// exclusion, assigned descendants and fallback text are evaluated in order.
+// Ordinary siblings have back-links and need no temporary allocation.
+fn rendered_children_rev(dom: &Dom, id: NodeId, mut visit: impl FnMut(NodeId)) {
+    if dom.tag_name(id) == Some("slot") && dom.is_html_element(id) {
+        let assigned = dom.slot_assigned_nodes(id);
+        if !assigned.is_empty() {
+            for child in assigned.into_iter().rev() {
+                visit(child);
+            }
+            return;
         }
     }
-    let mut names: HashMap<NodeId, String> = HashMap::new();
-    for (scope, ranges) in scopes {
-        let mut ids = HashMap::new();
-        let mut labels = Vec::new();
-        for node in dom.descendants(scope) {
-            if let Some(id) = dom.attr(node, "id") {
-                ids.entry(id).or_insert(node);
-            }
-            if dom.tag_name(node) == Some("label") {
-                labels.push(node);
-            }
+    let mut next = dom.node(dom.shadow_root(id).unwrap_or(id)).last_child;
+    while let Some(child) = next {
+        next = dom.node(child).prev_sibling;
+        visit(child);
+    }
+}
+
+fn push_children(dom: &Dom, id: NodeId, context: Context, stack: &mut Vec<(NodeId, Context)>) {
+    let closed = dom.tag_name(id) == Some("details") && dom.attr(id, "open").is_none();
+    rendered_children_rev(dom, id, |child| {
+        if !closed || dom.is_details_summary(child) {
+            stack.push((child, context));
         }
-        for label in labels {
-            if let Some(control) =
-                dom.labeled_control_with(label, |_, target| ids.get(target).copied())
-                && ranges.contains(&control)
-            {
-                let text = label_text(dom, label);
-                if !text.is_empty() {
-                    let name = names.entry(control).or_default();
-                    if !name.is_empty() {
-                        name.push(' ');
-                    }
-                    name.push_str(&text);
+    });
+}
+
+fn aria_bool(dom: &Dom, id: NodeId, key: &str) -> Option<bool> {
+    match dom.attr(id, key)?.trim_ascii() {
+        s if s.eq_ignore_ascii_case("true") => Some(true),
+        s if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+fn css_rect(rect: &PxRect) -> CssRect {
+    CssRect::new(
+        rect.left as f32,
+        rect.top as f32,
+        rect.width as f32,
+        rect.height as f32,
+    )
+}
+fn union(a: CssRect, b: CssRect) -> CssRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    CssRect::new(
+        x,
+        y,
+        (a.x + a.width).max(b.x + b.width) - x,
+        (a.y + a.height).max(b.y + b.height) - y,
+    )
+}
+
+impl SemanticNode {
+    fn control(&mut self, dom: &Dom, id: NodeId, field: Option<&Field>, focusable: bool) {
+        let role = self.role;
+        if focusable {
+            self.actions.push(Action::Focus);
+        }
+        if role.activatable() && !self.disabled {
+            self.actions.push(Action::Activate);
+        }
+        if focusable || role.activatable() || role == Role::Slider {
+            self.actions.push(Action::ScrollIntoView);
+        }
+        if !self.disabled {
+            if role.takes_text() {
+                self.actions.push(Action::SetSelection);
+            }
+            if !self.read_only {
+                if role.takes_text()
+                    || matches!(
+                        role,
+                        Role::Select | Role::ListBox | Role::SpinButton | Role::Slider
+                    )
+                {
+                    self.actions.push(Action::SetValue);
+                }
+                if matches!(role, Role::Slider | Role::SpinButton) && dom.input_mutable(id) {
+                    self.actions.extend([Action::Increment, Action::Decrement]);
                 }
             }
         }
-        for node in ranges {
-            let mut seen = HashSet::new();
-            let references = dom
-                .attr(node, "aria-labelledby")
-                .unwrap_or("")
-                .split_ascii_whitespace()
-                .filter_map(|id| ids.get(id).copied())
-                .filter(|&target| seen.insert(target))
-                .map(|target| label_text(dom, target))
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let name = if !references.is_empty() {
-                references
-            } else if let Some(label) = dom
-                .attr(node, "aria-label")
-                .filter(|label| !label.trim().is_empty())
-            {
-                label.to_string()
-            } else if let Some(name) = names.remove(&node) {
-                name
-            } else {
-                dom.attr(node, "title").unwrap_or("").to_string()
+        if role == Role::Link {
+            self.value = dom
+                .attr(id, "href")
+                .map(|s| crate::dom::display_text(s).into_owned());
+        } else if let Some(field) = field {
+            self.value = match field.kind {
+                FieldKind::Password => Some(String::new()),
+                FieldKind::Number => Some(field.editing_value().to_owned()),
+                FieldKind::Range(_) | FieldKind::Hidden => None,
+                FieldKind::File(_) => Some(field.label.clone()),
+                _ => Some(field.value.clone()),
             };
-            names.insert(node, crate::dom::display_text(&name).into_owned());
         }
-    }
-    names
-}
-
-fn label_text(dom: &Dom, node: NodeId) -> String {
-    dom.attr(node, "aria-label")
-        .filter(|label| !label.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| dom.text_content(node))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn semantic_id(dom: &Dom, boxes: &HashMap<NodeId, PxRect>, node: NodeId) -> Option<u64> {
-    (boxes.contains_key(&node)
-        && !dom.inside_hidden_contents(node)
-        && !dom.is_hidden(node)
-        && !dom.visibility_hidden(node))
-    .then_some(SemanticTree::DOM_BASE + node as u64)
-}
-
-fn node_role(dom: &Dom, node: NodeId, controls: &ControlMap, forms: &[Form]) -> Role {
-    if let Some(role) = dom.attr(node, "role") {
-        match role.split_ascii_whitespace().next().unwrap_or("") {
-            "link" => return Role::Link,
-            "button" => return Role::Button,
-            "textbox" => return Role::TextInput,
-            "checkbox" => return Role::Checkbox,
-            "radio" => return Role::Radio,
-            "combobox" | "listbox" => return Role::Select,
-            "heading" => return Role::Heading,
-            "img" => return Role::Image,
-            "list" => return Role::List,
-            "listitem" => return Role::ListItem,
-            "table" | "grid" => return Role::Table,
-            "row" => return Role::Row,
-            "cell" | "gridcell" => return Role::Cell,
-            _ => {}
-        }
-    }
-    if let Some((form, field)) = controls.get(&node)
-        && let Some(field) = forms.get(*form).and_then(|form| form.fields.get(*field))
-    {
-        return match field.kind {
-            FieldKind::Text => Role::TextInput,
-            FieldKind::Number => Role::SpinButton,
-            FieldKind::Range(_) => Role::Slider,
-            FieldKind::Password => Role::PasswordInput,
-            FieldKind::Textarea => Role::Textarea,
-            FieldKind::Checkbox => Role::Checkbox,
-            FieldKind::Radio => Role::Radio,
-            FieldKind::Select(_) => Role::Select,
-            // HTML-AAM: a File Upload control is exposed as a button.
-            FieldKind::Submit | FieldKind::Button | FieldKind::Reset | FieldKind::File(_) => {
-                Role::Button
+        if matches!(
+            role,
+            Role::Slider | Role::SpinButton | Role::Meter | Role::ProgressBar | Role::ScrollBar
+        ) {
+            if let Some(label) = dom.attr(id, "aria-valuetext") {
+                self.value = Some(crate::dom::display_text(label).into_owned());
             }
-            FieldKind::Hidden => Role::Generic,
-        };
-    }
-    match dom.tag_name(node) {
-        Some("a") if dom.attr(node, "href").is_some() => Role::Link,
-        Some("button") => Role::Button,
-        Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6") => Role::Heading,
-        Some("p") => Role::Paragraph,
-        Some("img") => Role::Image,
-        Some("ul" | "ol") => Role::List,
-        Some("li") => Role::ListItem,
-        Some("table") => Role::Table,
-        Some("tr") => Role::Row,
-        Some("td" | "th") => Role::Cell,
-        _ => Role::Generic,
-    }
-}
-
-/// Accessibility output is text: DOM strings are engine text (see `crate::dom::display_text`).
-fn accessible_name(dom: &Dom, node: NodeId, field_label: Option<&str>) -> String {
-    let field_label = field_label.filter(|label| !label.is_empty());
-    let button_contents = dom.tag_name(node) == Some("button") && dom.may_have_content_visibility();
-    let name = dom
-        .attr(node, "aria-label")
-        .or_else(|| dom.attr(node, "alt"))
-        .or_else(|| dom.attr(node, "title"))
-        .or(field_label.filter(|_| !button_contents))
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let mut omitted = false;
-            let text = if dom.may_have_content_visibility() {
-                let mut visible = String::new();
-                // AccName 1.2 #comp_hidden_not_referenced: ordinary
-                // name-from-content skips hidden descendants. Explicit
-                // label references retain their separately computed names.
-                for child in dom.descendants(node) {
-                    if let crate::dom::NodeData::Text(text) | crate::dom::NodeData::CData(text) =
-                        &dom.node(child).data
-                    {
-                        if dom.inside_hidden_contents(child) {
-                            omitted = true;
-                        } else {
-                            visible.push_str(text);
-                        }
-                    }
+            if let Some(gauge) = dom.gauge(id) {
+                self.numeric_value = gauge.value;
+                if gauge.value.is_some() {
+                    self.numeric_min = Some(gauge.min);
+                    self.numeric_max = Some(gauge.max);
                 }
-                visible
+            } else if let Some(control) = dom.numeric_input(id) {
+                self.numeric_value = field
+                    .and_then(|f| control.kind.parse(&f.value))
+                    .or_else(|| control.kind.parse(&dom.input_value(id)));
+                self.numeric_min = control.min;
+                self.numeric_max = control.max;
             } else {
-                dom.text_content(node)
-            };
-            if !omitted && let Some(label) = field_label {
-                return label.to_owned();
+                let number = |key| {
+                    dom.attr(id, key)?
+                        .trim_ascii()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                };
+                self.numeric_value = number("aria-valuenow");
+                self.numeric_min =
+                    number("aria-valuemin").or_else(|| (role != Role::SpinButton).then_some(0.));
+                self.numeric_max =
+                    number("aria-valuemax").or_else(|| (role != Role::SpinButton).then_some(100.));
             }
-            text.split_whitespace().collect::<Vec<_>>().join(" ")
-        });
-    crate::dom::display_text(&name).into_owned()
+        }
+    }
 }
 
 /// The document's title as `document.title` reads it (HTML #document.title).
@@ -460,6 +643,216 @@ fn document_bounds(boxes: &HashMap<NodeId, PxRect>) -> CssRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_tree(dom: &Dom, focus: Option<NodeId>) -> SemanticTree {
+        let base = url::Url::parse("https://example.test/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(dom, &base, None);
+        let layout = crate::layout2::lay_out_graphical(
+            dom,
+            &base,
+            crate::layout2::Viewport::new(800., 600.),
+            &forms,
+            &controls,
+            &Default::default(),
+        );
+        let tree = SemanticTree::for_document(dom, &layout.boxes, &forms, &controls, focus);
+        let ids: std::collections::HashSet<_> = tree.nodes.iter().map(|n| n.id).collect();
+        assert_eq!(ids.len(), tree.nodes.len());
+        let children: Vec<_> = tree
+            .nodes
+            .iter()
+            .flat_map(|n| &n.children)
+            .copied()
+            .collect();
+        assert_eq!(children.len() + 1, tree.nodes.len());
+        assert!(children.iter().all(|id| ids.contains(id)));
+        assert!(ids.contains(&tree.focus));
+        tree
+    }
+
+    fn named<'a>(tree: &'a SemanticTree, name: &str) -> &'a SemanticNode {
+        tree.nodes
+            .iter()
+            .find(|n| n.name == name && n.role != Role::Text)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing name {name}: {:?}",
+                    tree.nodes
+                        .iter()
+                        .map(|n| (n.role, &n.name))
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    #[test]
+    fn accessibility_keeps_slot_exclusions_and_omits_skipped_text() {
+        let dom = Dom::parse_document(
+            r#"<div><template shadowrootmode=open>
+                <button>Start<slot name=label>Unused</slot><slot aria-hidden=true></slot></button>
+                <slot name=hidden aria-hidden=true></slot>
+                <button><slot name=empty>Fallback</slot></button>
+            </template><span slot=label> here</span>hidden text<button slot=hidden>Hidden action</button></div>
+            <button style="display:block;content-visibility:hidden" title="Visible">Hidden content</button>
+            <button>OK<span style="display:block;content-visibility:hidden">Hidden detail</span></button>"#,
+        );
+        let tree = render_tree(&dom, None);
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|n| n.role == Role::Button)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(buttons, ["Start here", "Fallback", "Visible", "OK"]);
+        assert!(!tree.nodes.iter().any(|n| n.name.contains("Hidden")));
+    }
+
+    #[test]
+    fn accessibility_uses_scoped_label_references_hidden_exceptions_and_description_order() {
+        let dom = Dom::parse_document(
+            r#"<div id=x hidden>Hidden <span hidden>detail</span></div>
+            <span id=y>Visible <i hidden>no</i></span>
+            <button aria-labelledby="bad x y x" aria-label=wrong title="Extra">wrong</button>
+            <button title=Hint>Send <span aria-hidden=true>hidden</span></button>
+            <button id=self aria-labelledby="self x" aria-label="Prefix">Other</button>
+            <span id=extra hidden>Information</span>
+            <input aria-describedby="extra" aria-description="bad" id=control title="hint" placeholder="unused">
+            <label for=control>First</label><label for=control>Second</label>
+            <label>Enclosed <input value=private title=unused></label>
+            <div><template shadowrootmode=open>
+                <span id=x>Scoped</span><button aria-labelledby=x>Other</button>
+                <button><slot></slot></button>
+            </template><span>Assigned</span></div>"#,
+        );
+        let tree = render_tree(&dom, None);
+        assert_eq!(
+            named(&tree, "Hidden detail Visible").description.as_deref(),
+            Some("Extra")
+        );
+        assert_eq!(named(&tree, "Send").description.as_deref(), Some("Hint"));
+        assert_eq!(named(&tree, "Prefix Hidden detail").role, Role::Button);
+        assert_eq!(
+            named(&tree, "First Second").description.as_deref(),
+            Some("Information")
+        );
+        assert_eq!(named(&tree, "Enclosed").role, Role::TextInput);
+        assert_eq!(named(&tree, "Scoped").role, Role::Button);
+        assert_eq!(named(&tree, "Assigned").role, Role::Button);
+    }
+
+    #[test]
+    fn accessibility_exclusions_keep_focus_and_modal_exceptions_reachable() {
+        let mut dom = Dom::parse_document(
+            r#"<section aria-hidden=true><button id=f aria-hidden=false>Focus</button><button>Other</button></section>
+            <div role=none><button role=presentation>Native</button></div>
+            <div style="display:contents"><button>Visible</button></div>
+            <button>Outer <span role=button tabindex=0 aria-label="Child">text</span></button>
+            <div inert><button>Inert</button><dialog open id=modal aria-label=Panel><button>Inside</button></dialog></div>"#,
+        );
+        let f = dom.get_by_id("f").unwrap();
+        let modal = dom.get_by_id("modal").unwrap();
+        let tree = render_tree(&dom, Some(f));
+        assert_eq!(tree.focus, named(&tree, "Focus").id);
+        assert_eq!(named(&tree, "Native").role, Role::Button);
+        assert_eq!(named(&tree, "Visible").role, Role::Button);
+        assert_eq!(named(&tree, "Child").role, Role::Button);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| matches!(&*n.name, "Other" | "Inert" | "Inside"))
+        );
+        dom.set_dialog_modal(modal, true);
+        let modal_tree = render_tree(&dom, None);
+        let dialog = named(&modal_tree, "Panel");
+        assert!(dialog.modal);
+        assert!(modal_tree.nodes[0].children.contains(&dialog.id));
+        assert_eq!(named(&modal_tree, "Inside").role, Role::Button);
+        assert!(!modal_tree.nodes.iter().any(|n| n.name == "Visible"));
+    }
+
+    #[test]
+    fn accessibility_exposes_native_and_aria_states_and_respects_disabled_controls() {
+        let dom = Dom::parse_document(
+            r#"<main aria-label=Main headingoffset=2><nav aria-label=Links>Content</nav>
+            <h2>Title</h2><div role="bad heading" aria-level=5>Chapter</div>
+            <button disabled>Disabled</button>
+            <input type=checkbox checked aria-label=Choice><div role=checkbox aria-checked=mixed aria-label=Partial>mixed</div>
+            <details open><summary>Show</summary>Detail</details>
+            <input aria-label=Required required readonly value=text>
+            <div role=button aria-disabled=true aria-expanded=false>Collapse</div>
+            <progress value=12 max=5 aria-label=Task>fallback</progress>
+            <meter min=1 max=8 value=3 aria-label=Rating>rating</meter></main>"#,
+        );
+        let tree = render_tree(&dom, None);
+        assert_eq!(named(&tree, "Main").role, Role::Main);
+        assert_eq!(named(&tree, "Links").role, Role::Navigation);
+        assert_eq!(named(&tree, "Title").level, Some(4));
+        assert_eq!(named(&tree, "Chapter").level, Some(5));
+        assert_eq!(named(&tree, "Choice").checked, Some(true));
+        assert!(named(&tree, "Partial").mixed);
+        assert_eq!(named(&tree, "Show").expanded, Some(true));
+        assert!(named(&tree, "Required").read_only && named(&tree, "Required").required);
+        assert_eq!(named(&tree, "Collapse").expanded, Some(false));
+        for name in ["Disabled", "Collapse"] {
+            let node = named(&tree, name);
+            assert!(node.disabled && !node.actions.contains(&Action::Activate));
+        }
+        let progress = named(&tree, "Task");
+        assert_eq!(
+            (progress.role, progress.numeric_value, progress.numeric_max),
+            (Role::ProgressBar, Some(5.), Some(5.))
+        );
+        let meter = named(&tree, "Rating");
+        assert_eq!(
+            (
+                meter.role,
+                meter.numeric_min,
+                meter.numeric_value,
+                meter.numeric_max
+            ),
+            (Role::Meter, Some(1.), Some(3.), Some(8.))
+        );
+    }
+
+    #[test]
+    fn accessibility_assigns_spanning_headers_and_explicit_references_without_a_dense_grid() {
+        let dom = Dom::parse_document(
+            r#"<table><caption>Balances</caption>
+        <tr><th>Names</th><th colspan=2 id=c>Accounts</th></tr>
+        <tr><th id=r scope=row>Alba</th><td>A</td><td headers="c c missing r">B</td></tr>
+        <tr><th scope=row>Bea</th><td headers="">C</td><td>D</td></tr></table>"#,
+        );
+        let tree = render_tree(&dom, None);
+        let row = named(&tree, "Alba");
+        let col = named(&tree, "Accounts");
+        assert_eq!(col.role, Role::ColumnHeader);
+        assert_eq!(row.role, Role::RowHeader);
+        assert_eq!(named(&tree, "Balances").role, Role::Table);
+        let headers = |s| match named(&tree, s).table.as_deref().unwrap() {
+            TableLocation::Cell { headers, .. } => headers.clone(),
+            _ => panic!("missing cell location"),
+        };
+        assert_eq!(headers("A"), [row.id, col.id]);
+        assert_eq!(headers("B"), [col.id, row.id]);
+        assert!(headers("C").is_empty());
+        assert_eq!(headers("D"), [named(&tree, "Bea").id, col.id]);
+        let dom = Dom::parse_document(
+            "<table id=t><tr><th id=h rowspan=65534 colspan=1000 scope=col>Huge</th></tr></table>",
+        );
+        let controls = ControlMap::default();
+        let names = Names::new(&dom, &[], &controls);
+        let mut tables = tables::Tables::default();
+        tables.add(&dom, dom.get_by_id("t").unwrap(), &names);
+        assert!(matches!(
+            tables.take(dom.get_by_id("h").unwrap()).as_deref(),
+            Some(TableLocation::Cell {
+                row_span: 65534,
+                column_span: 1000,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn semantics_come_from_dom_and_layout_not_paint() {

@@ -422,6 +422,12 @@ impl Dom {
         }
     }
 
+    /// CSS Containment 2 #accessibility. Automatically skipped subtrees
+    /// remain eligible for names. Explicitly hidden content does not.
+    pub(crate) fn hides_contents(&self, id: NodeId) -> bool {
+        self.may_have_content_visibility() && self.own_skipped_contents(id) & HIDDEN != 0
+    }
+
     pub(crate) fn skips_contents(&self, id: NodeId) -> bool {
         self.may_have_content_visibility() && self.own_skipped_contents(id) != 0
     }

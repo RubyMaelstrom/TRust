@@ -2176,8 +2176,8 @@ impl Builder<'_> {
                     while occupied.get(c).is_some_and(|&end| end > r) {
                         c += 1;
                     }
-                    let colspan = self.cell_span(cell.node, "colspan");
-                    let span = self.cell_span(cell.node, "rowspan");
+                    let colspan = self.dom.table_span(cell.node, "colspan");
+                    let span = self.dom.table_span(cell.node, "rowspan");
                     let rowspan = span.max(1);
                     if occupied.len() < c + colspan {
                         occupied.resize(c + colspan, 0);
@@ -2251,45 +2251,6 @@ impl Builder<'_> {
         )
     }
 
-    /// HTML #rules-for-parsing-non-negative-integers and table span limits.
-    /// CSS Tables 3 uses HTML attributes only on the corresponding HTML type.
-    fn cell_span(&self, id: NodeId, attr: &str) -> usize {
-        if self.dom.namespace_uri(id) != Some("http://www.w3.org/1999/xhtml")
-            || !matches!(
-                (self.dom.tag_name(id), attr),
-                (Some("td" | "th"), "colspan" | "rowspan") | (Some("col" | "colgroup"), "span")
-            )
-        {
-            return 1;
-        }
-        let Some(value) = self.dom.attr(id, attr) else {
-            return 1;
-        };
-        let value = value.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
-        let negative = value.starts_with('-');
-        let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-        if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            return 1;
-        }
-        let maximum = if attr == "rowspan" {
-            65_534usize
-        } else {
-            1000usize
-        };
-        let mut number = 0;
-        for digit in digits.bytes().take_while(u8::is_ascii_digit) {
-            number = (number * 10 + usize::from(digit - b'0')).min(maximum);
-        }
-        if negative && number != 0 {
-            return 1;
-        }
-        if attr == "rowspan" {
-            number
-        } else {
-            number.max(1)
-        }
-    }
-
     /// Per-column width preferences from `<col>`/`<colgroup>` (CSS 2.1
     /// §17.5.2; HTML §4.9.3/§4.9.4). `<col span=N>` repeats its width over N
     /// columns; a CHILDLESS `<colgroup span=N width=…>` acts as N such
@@ -2305,7 +2266,7 @@ impl Builder<'_> {
         };
         let mut push_cols = |el: NodeId, column: Option<NodeId>, group: Option<NodeId>| {
             let w = declared_track_width(self.dom, el);
-            for _ in 0..self.cell_span(el, "span") {
+            for _ in 0..self.dom.table_span(el, "span") {
                 specs.push(w);
                 boxes.push((column, group));
             }

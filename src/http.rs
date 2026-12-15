@@ -1114,12 +1114,20 @@ pub(crate) fn render_arena_with_layout(
                 .flatten(),
         );
     }
+    // ARIA #tree_inclusion preserves the currently focused object,
+    // including one in a child document or an aria-hidden subtree.
+    let mut focused = dom.focused_area(dom.document());
+    while let Some(child) = focused.and_then(|node| dom.frame_document(node))
+        && let Some(target) = dom.focused_area(child)
+    {
+        focused = Some(target);
+    }
     let semantics = crate::accessibility::SemanticTree::for_document(
         dom,
         &layout.boxes,
         &forms,
         &controls,
-        None,
+        focused,
     );
     if let (Some(started), Some(forms_elapsed), Some(resources_elapsed), Some(layout_elapsed)) =
         (started, forms_elapsed, resources_elapsed, layout_elapsed)
