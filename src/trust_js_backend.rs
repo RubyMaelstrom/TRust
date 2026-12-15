@@ -51572,13 +51572,19 @@ mod tests {
                 r#"(() => {
                     const leaks = [];
                     if (frame.contentDocument !== null) leaks.push('contentDocument');
-                    if (frame.contentWindow.document !== null) leaks.push('contentWindow.document');
+                    try {
+                        void frame.contentWindow.document;
+                        leaks.push('contentWindow.document');
+                    } catch (e) { if (e.name !== 'SecurityError') throw e; }
                     const internal = ['__id', '__contentRealmWindow', '__contentDoc', '__contentWin',
                         '__frameUrl', '__frame', '__trustParentWindow', '__trustTopWindow', '__sr'];
                     for (const object of [globalThis, document, document.documentElement, frame,
                         frame.contentWindow])
                         for (const key of internal)
-                            if (key in object) leaks.push(key);
+                            try { if (key in object) leaks.push(key); }
+                            catch (e) {
+                                if (object !== frame.contentWindow || e.name !== 'SecurityError') throw e;
+                            }
                     return leaks.join() || 'sealed';
                 })()"#
             ),
@@ -58967,6 +58973,9 @@ mod tests {
             eval(
                 &mut engine,
                 r#"
+                // Keep a closure in the retired Realm. The WindowProxy now
+                // resolves globals in the replacement instead.
+                globalThis.readWorkerResult = ownerWindow.eval("() => errorResult");
                 workerFrame.srcdoc = '<body>replacement</body>';
                 __trust.hydrateFrames();
             "#,
@@ -58992,8 +59001,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                string_value(&mut engine, "ownerWindow.errorResult"),
-                "true|true|true|true"
+                string_value(
+                    &mut engine,
+                    "[ownerWindow === workerFrame.contentWindow, typeof ownerWindow.errorResult, readWorkerResult()].join('|')"
+                ),
+                "true|undefined|true|true|true|true"
             );
         }
     }
@@ -70201,6 +70213,51 @@ mod tests {
     }
 
     #[test]
+    fn iframe_window_proxy_follows_the_active_document_and_origin_until_removal() {
+        // HTML #windowproxy, #cross-origin-objects, #destroy-a-child-navigable.
+        let mut engine = platform_engine();
+        eval(
+            &mut engine,
+            r#"
+            const html = document.appendChild(document.createElement("html"));
+            const body = html.appendChild(document.createElement("body"));
+            const child = body.appendChild(document.createElement("iframe"));
+            const view = child.contentWindow;
+            const check = (ok, message) => { if (!ok) throw new Error(message); };
+            check(view === window[0] && view === child.contentDocument.defaultView, "initial view");
+            check(!Reflect.setPrototypeOf(view, null), "immutable prototype");
+            child.srcdoc = "<body>local";
+            __trust.hydrateFrames();
+            view.marker = 1;
+            check(view === child.contentWindow && view === view.window && view === view.self, "same origin");
+            check(view.document.body.textContent === "local", "local document");
+            child.removeAttribute("srcdoc");
+            child.src = "data:text/html,<p>opaque";
+            __trust.hydrateFrames();
+            check(view === child.contentWindow && child.contentDocument === null, "opaque origin");
+            check(view === view.frames && view.parent === window && view.length === 0, "allowed names");
+            check(Object.getPrototypeOf(view) === null && !Reflect.setPrototypeOf(view, {}), "prototype");
+            for (const get of [() => view.document, () => view.marker, () => view.location.href,
+                    () => Object.getOwnPropertyDescriptor(view, "document"), () => { view.marker = 2; }]) {
+                try { get(); throw new Error("unrestricted access"); }
+                catch (e) { if (e.name !== "SecurityError") throw e; }
+            }
+            child.srcdoc = "<body>returned";
+            __trust.hydrateFrames();
+            check(view === child.contentWindow && view === child.contentDocument.defaultView, "returned view");
+            check(view.document.body.textContent === "returned" && view.marker === undefined, "returned globals");
+            child.remove();
+            check(view.closed && child.contentWindow === null, "closed");
+            body.appendChild(child);
+            __trust.hydrateFrames();
+            check(view !== child.contentWindow && !child.contentWindow.closed && view.closed, "reinserted");
+            "#,
+            "WindowProxy retargeting",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn iframe_navigation_replaces_intrinsics_and_platform_prototypes() {
         // ECMA-262 §9.3 gives every Realm its own intrinsics, and HTML §7.5.1
         // creates a new Window Realm for a replacement Document. Zone.js is a
@@ -70240,7 +70297,7 @@ mod tests {
                 const secondWindow = frame.contentWindow;
                 globalThis.windowRealmIntrinsicNavigationResult = [
                     firstProbe,
-                    secondWindow !== firstWindow,
+                    secondWindow === firstWindow,
                     secondWindow.EventTarget !== firstEventTarget,
                     secondWindow.Array.prototype !== firstArrayPrototype,
                     frame.contentDocument.body.getAttribute("data-isolation"),
