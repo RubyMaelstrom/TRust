@@ -235,20 +235,23 @@ impl Snapshot {
         Some(selected)
     }
 
-    /// Include just the contiguous same-origin portion. A single null or
-    /// opaque record ends the scan. Repeated entries encode child-only steps
-    /// with null, avoiding duplicate copies of potentially large state.
+    /// Only descriptors travel into a fresh Realm. Serialized state stays
+    /// in the joint history slot until an operation needs that value. The
+    /// index is private to this Window and never indexes another origin.
     pub(crate) fn bootstrap(
         &self,
         url: &Url,
         origin: &url::Origin,
         crossed: bool,
-    ) -> Option<String> {
+    ) -> Option<Restoration> {
         if !origin.is_tuple() || *origin != url.origin() {
             return None;
         }
         let current = self.active(url, crossed)?;
-        let matching = |slot: &Slot| slot.as_ref().is_some_and(|v| v.origin == current.origin);
+        let matching = |slot: &Slot| {
+            slot.as_ref()
+                .is_some_and(|value| value.origin == current.origin)
+        };
         let mut first = self.position;
         let mut last = first;
         while first > 0 && matching(&self.entries[first - 1]) {
@@ -257,32 +260,38 @@ impl Snapshot {
         while last + 1 < self.entries.len() && matching(&self.entries[last + 1]) {
             last += 1;
         }
+        let mut values = Vec::new();
         let mut entries = Vec::with_capacity(last - first + 1);
         let mut previous_id = None;
         for slot in &self.entries[first..=last] {
-            let value = slot.as_deref()?;
+            let value = slot.as_ref()?;
             let value = if value.id == current.id {
-                current.as_ref()
+                &current
             } else {
                 value
             };
-            entries.push((previous_id != Some(&value.id)).then_some(value));
+            let include_reasons = matches!(self.mode, Mode::Traverse(_)) && value.id == current.id;
+            entries.push(
+                (previous_id != Some(&value.id))
+                    .then(|| Summary::new(value, &mut values, include_reasons)),
+            );
             previous_id = Some(&value.id);
         }
         let from = self
             .previous
-            .as_deref()
-            .filter(|entry| entry.origin == current.origin && self.mode != Mode::Restore);
+            .as_ref()
+            .filter(|entry| entry.origin == current.origin && self.mode != Mode::Restore)
+            .map(|entry| Summary::new(entry, &mut values, false));
         #[derive(Serialize)]
         struct Data<'a> {
-            entries: Vec<Option<&'a Entry>>,
+            entries: Vec<Option<Summary<'a>>>,
             at: usize,
             index: usize,
             length: usize,
-            from: Option<&'a Entry>,
+            from: Option<Summary<'a>>,
             kind: &'static str,
         }
-        serde_json::to_string(&Data {
+        let header = serde_json::to_string(&Data {
             entries,
             at: self.position - first,
             index: self.position,
@@ -290,7 +299,88 @@ impl Snapshot {
             from,
             kind: self.mode.label(),
         })
-        .ok()
+        .ok()?;
+        Some(Restoration { header, values })
+    }
+}
+
+pub(crate) struct Restoration {
+    pub(crate) header: String,
+    values: Vec<Arc<Entry>>,
+}
+
+impl Restoration {
+    pub(crate) fn state(&self, index: usize, classic: bool) -> Option<&str> {
+        let entry = self.values.get(index)?;
+        if classic {
+            entry.serialized.as_deref()
+        } else {
+            entry.nav_state.as_deref()
+        }
+    }
+
+    pub(crate) fn allocations(&self, mut visit: impl FnMut(usize, usize)) {
+        if self.header.capacity() > 0 {
+            visit(self.header.as_ptr() as usize, self.header.capacity());
+        }
+        if self.values.capacity() > 0 {
+            visit(
+                self.values.as_ptr() as usize,
+                self.values.capacity() * std::mem::size_of::<Arc<Entry>>(),
+            );
+        }
+        for v in &self.values {
+            visit(
+                Arc::as_ptr(v) as usize,
+                std::mem::size_of::<Entry>()
+                    + v.url.capacity()
+                    + v.origin.capacity()
+                    + v.key.capacity()
+                    + v.id.capacity()
+                    + v.document.capacity()
+                    + v.policy.capacity()
+                    + v.mode.capacity()
+                    + [&v.serialized, &v.nav_state, &v.reasons]
+                        .into_iter()
+                        .flatten()
+                        .map(String::capacity)
+                        .sum::<usize>(),
+            );
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Summary<'a> {
+    url: &'a str,
+    origin: &'a str,
+    key: &'a str,
+    id: &'a str,
+    document: &'a str,
+    policy: &'a str,
+    mode: &'a str,
+    state: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasons: Option<&'a str>,
+}
+impl<'a> Summary<'a> {
+    fn new(value: &'a Arc<Entry>, values: &mut Vec<Arc<Entry>>, include_reasons: bool) -> Self {
+        let state = (value.serialized.is_some() || value.nav_state.is_some()).then(|| {
+            let index = values.len();
+            values.push(value.clone());
+            index
+        });
+        Self {
+            url: &value.url,
+            origin: &value.origin,
+            key: &value.key,
+            id: &value.id,
+            document: &value.document,
+            policy: &value.policy,
+            mode: &value.mode,
+            state,
+            reasons: value.reasons.as_deref().filter(|_| include_reasons),
+        }
     }
 }
 
@@ -334,6 +424,24 @@ mod tests {
     }
 
     #[test]
+    fn navigation_api_does_not_copy_dormant_serialized_state_into_bootstrap() {
+        let url = address("history");
+        let mut current = Entry::fresh(&url).unwrap();
+        Arc::make_mut(&mut current).nav_state = Some("x".repeat(64 * 1024));
+        let mut state = Cursor {
+            current: Some(current),
+            ..Default::default()
+        };
+        let next = address("new");
+        let snapshot = plan(&mut state, Mode::Push, &next, &[], &[]);
+        let view = snapshot.bootstrap(&next, &next.origin(), false).unwrap();
+        assert!(view.header.len() < 2048);
+        assert_eq!(view.state(0, false).unwrap().len(), 65536);
+        assert!(view.state(0, true).is_none());
+        assert!(view.state(20, false).is_none());
+    }
+
+    #[test]
     fn navigation_api_redacts_other_origins_before_the_realm_exists() {
         let here = address("current");
         let away = Url::parse("https://remote.test/never").unwrap();
@@ -345,7 +453,10 @@ mod tests {
         let back = [hidden, Entry::fresh(&away), state.current.clone()];
         let next = address("new");
         let snapshot = plan(&mut state, Mode::Push, &next, &back, &[]);
-        let visible = snapshot.bootstrap(&next, &next.origin(), false).unwrap();
+        let visible = snapshot
+            .bootstrap(&next, &next.origin(), false)
+            .unwrap()
+            .header;
         assert!(!visible.contains("older-secret") && !visible.contains("remote.test"));
         assert!(visible.contains("current"));
         assert!(snapshot.bootstrap(&away, &away.origin(), false).is_none());

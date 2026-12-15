@@ -43323,9 +43323,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Use one opaque document identity for all its same-document entries.
         // Null slots are extra joint steps contributed by a child navigable.
         function restoreWindow() {
-            if (realmRootFrame || !cfg.navigationHistory) return;
-            const data=initialNavigationParse(cfg.navigationHistory);
-            cfg.navigationHistory=null;
+            if (realmRootFrame) return;
+            const header=historyBinding("restore",context);
+            if (!header) return;
+            const data=initialNavigationParse(header);
             const documents=new Map(), entries=new Map();
             function revive(item) {
                 if (item.origin!==messageWindowState.originKey) return null;
@@ -43337,8 +43338,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     messageApply(mapSet,documents,[item.document,doc]);
                 }
                 const entry={__proto__:null,document:doc,key:item.key,id:item.id,
-                    url:item.url,origin:item.origin,mode:item.mode,serialized:item.serialized,
-                    navState:item.navState ?? undefined};
+                    url:item.url,origin:item.origin,mode:item.mode,serialized:null,navState:undefined};
+                if (item.state!==null) {
+                    // The native slot already owns the serialized state.
+                    // Reading entries or URLs must not copy or deserialize
+                    // the payloads of every other entry in the list.
+                    for (const key of ["serialized","navState"]) {
+                        define(entry,key,{__proto__:null,configurable:true,enumerable:true,
+                            get() {
+                                const value=historyBinding("state",context,item.state,key==="serialized");
+                                return entry[key]=value ?? (key==="serialized" ? null : undefined);
+                            },
+                            set(value) {define(entry,key,{__proto__:null,value,writable:true,
+                                configurable:true,enumerable:true});}
+                        });
+                    }
+                }
                 messageApply(mapSet,entries,[item.id,entry]);
                 return entry;
             }

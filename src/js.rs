@@ -304,7 +304,10 @@ impl TraversableState {
 }
 
 impl PageEnv {
-    pub(crate) fn navigation_bootstrap(&self, url: &url::Url) -> Option<String> {
+    pub(crate) fn navigation_bootstrap(
+        &self,
+        url: &url::Url,
+    ) -> Option<crate::history::Restoration> {
         let snapshot = self.navigation_history.as_ref()?;
         let origin = self
             .service_client

@@ -3,7 +3,7 @@
 
 mod navigation;
 pub use navigation::Metadata;
-pub(crate) use navigation::{Cursor, Load, Mode, Slot, http_url};
+pub(crate) use navigation::{Cursor, Load, Mode, Restoration, Slot, http_url};
 
 pub(crate) fn entry<'a, T>(back: &'a [T], forward: &'a [T], delta: i32) -> Option<&'a T> {
     let source = if delta > 0 { forward } else { back };

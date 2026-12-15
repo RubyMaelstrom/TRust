@@ -1420,6 +1420,9 @@ struct HostState {
     wasm: trust_js_wasm::PageWasm,
     next_window_context: u64,
     window_realms: HashMap<u64, Handle>,
+    /// Same-origin entry data still available to the active Window. Shared
+    /// native slots are released when that Window retires.
+    restored_history: HashMap<u64, crate::history::Restoration>,
     /// Fetch/XHR's client settings belong to the initiating Window, not its
     /// embedding page. about:blank/srcdoc inherit their creator's origin.
     window_request_urls: HashMap<u64, url::Url>,
@@ -1782,6 +1785,7 @@ impl HostState {
             wasm: trust_js_wasm::PageWasm::new(),
             next_window_context: 1,
             window_realms: HashMap::new(),
+            restored_history: HashMap::new(),
             window_request_urls: HashMap::new(),
             window_cookie_contexts: HashMap::new(),
             realm_origins: HashMap::new(),
@@ -1905,6 +1909,7 @@ impl HostState {
         // File API #lifeTime: the Window's entries go away with its Document.
         self.blobs
             .remove_environment(self.blob_agent, Some(context));
+        self.restored_history.remove(&context);
         self.window_request_urls.remove(&context);
         self.window_cookie_contexts.remove(&context);
         self.cookie_subscriptions.remove(&context);
@@ -2414,6 +2419,7 @@ impl RetainedMemory for HostState {
             wasm,
             next_window_context,
             window_realms,
+            restored_history,
             window_request_urls,
             window_cookie_contexts,
             realm_origins,
@@ -2913,6 +2919,15 @@ impl RetainedMemory for HostState {
                 Arc::as_ptr(permission_store) as usize,
                 permission_entries,
             ));
+        }
+        for restored in restored_history.values() {
+            restored.allocations(|key, bytes| {
+                visitor.allocation(RetainedManagedAllocation::new(
+                    "trust.session-history",
+                    key,
+                    bytes,
+                ))
+            });
         }
         if history_traversals.capacity() != 0 {
             visitor.allocation(RetainedManagedAllocation::new(
@@ -4784,6 +4799,9 @@ mod desktop {
                 .window_request_urls
                 .insert(context, response_url.clone());
             state.referrer_policies.insert(context, referrer_policy);
+            if let Some(history) = env.navigation_bootstrap(&response_url) {
+                state.restored_history.insert(context, history);
+            }
             if let Some(client) = &env.service_client {
                 state
                     .realm_origins
@@ -4828,7 +4846,6 @@ mod desktop {
                 MainWindowTraces::from_environment(),
                 env.traversable,
                 env.service_client.as_ref(),
-                env.navigation_bootstrap(&response_url),
             ),
             agent_time(page),
             id.0,
@@ -5056,6 +5073,7 @@ mod desktop {
         {
             state.window_realms.remove(&context);
             state.pending_stylesheets.remove(&context);
+            state.restored_history.remove(&context);
             state.window_request_urls.remove(&context);
             state.forget_realm_origin(context);
         }
@@ -6501,6 +6519,9 @@ mod desktop {
         // Windows: otherwise a relative base is applied twice to images,
         // and a remote page's <base href=file:...> could grant file access.
         state.window_request_urls.insert(0, response_url.clone());
+        if let Some(history) = env.navigation_bootstrap(&response_url) {
+            state.restored_history.insert(0, history);
+        }
         state.referrer_policies.insert(0, referrer_policy);
         state.storage = env.storage.clone().unwrap_or_default();
         state.blobs = env.blobs.clone();
@@ -6610,7 +6631,6 @@ mod desktop {
             MainWindowTraces::from_environment(),
             env.traversable,
             env.service_client.as_ref(),
-            env.navigation_bootstrap(&response_url),
         );
         if env.resume_static {
             config.push_str("globalThis.__trust_cfg.resumedDocument = true;\n");
@@ -20413,6 +20433,29 @@ fn host_history_binding<'s>(
     if op == "slots" {
         return Ok(shared_slot(ctx, |state| &mut state.history_slots, value));
     }
+    if op == "restore" || op == "state" {
+        let context = value.as_num_opt().unwrap_or(0.) as u64;
+        let Some(history) = state.restored_history.get_mut(&context) else {
+            return Ok(Value::Undefined);
+        };
+        if op == "restore" {
+            let data = std::mem::take(&mut history.header);
+            return Ok(ctx.string(data));
+        }
+        let Some(index) = args
+            .get(2)
+            .and_then(Value::as_num_opt)
+            .filter(|&n| n >= 0. && n.fract() == 0.)
+        else {
+            return Ok(Value::Undefined);
+        };
+        let classic = matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(true)));
+        let Some(text) = history.state(index as usize, classic) else {
+            return Ok(Value::Undefined);
+        };
+        let text = text.to_owned();
+        return Ok(ctx.string(text));
+    }
     if op == "policy" {
         let context = value.as_num_opt().unwrap_or(0.) as u64;
         let policy = environment_referrer_policy(state, context);
@@ -24241,12 +24284,11 @@ fn main_window_config(
     traces: MainWindowTraces,
     traversable: crate::js::TraversableState,
     service_client: Option<&crate::service_worker::DocumentClient>,
-    navigation_history: Option<String>,
 ) -> String {
     let origin =
         service_client.map_or_else(|| response_url.origin(), |client| client.client().origin());
     format!(
-        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, navigationHistory: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
+        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
         json_string(response_url.as_str()),
         json_string(&origin.ascii_serialization()),
         json_string(referrer),
@@ -24270,9 +24312,6 @@ fn main_window_config(
         traces.frames,
         traces.challenge_messages,
         navigation_timing,
-        navigation_history
-            .as_deref()
-            .map_or_else(|| "null".to_owned(), json_string),
         last_modified.map_or_else(|| String::from("null"), |time| time.to_string()),
         fullscreen_supported,
         inline_media,
@@ -47439,7 +47478,6 @@ mod tests {
                 true,
                 MainWindowTraces::default(),
                 crate::js::TraversableState::SHOWN,
-                None,
                 None,
             )
             .contains("fullscreenSupported: false")
