@@ -415,6 +415,13 @@ impl UnicodeBidi {
     }
 }
 
+/// HTML Rendering #the-progress-element-2 / #the-meter-element-2.
+/// Inline and blockified boxes use the same em-based widget dimensions.
+pub(super) fn natural_gauge_size(tag: &str, vertical: bool, em: f32) -> [f32; 2] {
+    let length = em * if tag == "meter" { 5. } else { 10. };
+    if vertical { [em, length] } else { [length, em] }
+}
+
 impl BoxStyle {
     pub(super) fn contained_intrinsic_width(&self) -> Option<f32> {
         contained_axis(
@@ -614,9 +621,18 @@ impl BoxStyle {
         // `svg` element is 100%. Preserve that percentage in the typed style
         // so flex/grid and ordinary containing-block resolution size the SVG
         // viewport before its viewBox maps vector coordinates into it.
+        let gauge_size = matches!(tag, "progress" | "meter").then(|| {
+            let vertical = cv("writing-mode")
+                .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-"));
+            natural_gauge_size(tag, vertical, u.fs)
+        });
         let size = |prop: &str| {
             let value = Len::parse_or(cv(prop).as_deref(), u, vp, Len::Auto);
-            if tag == "svg" && matches!(&value, Len::Auto) {
+            if let Some([width, height]) = gauge_size
+                && value.is_auto()
+            {
+                Len::px(if prop == "width" { width } else { height })
+            } else if tag == "svg" && matches!(&value, Len::Auto) {
                 Len::parse_or(Some("100%"), u, vp, Len::Auto)
             } else {
                 value
@@ -2067,7 +2083,9 @@ impl InlineStyle {
         // inline boxes into pieces, so an undeclared descendant must retain
         // the enclosing box's accumulated alignment instead of snapping its
         // text back to the line baseline.
-        if dom.author_declares(id, "vertical-align") {
+        if dom.author_declares(id, "vertical-align")
+            || matches!(dom.tag_name(id), Some("progress" | "meter"))
+        {
             s.vertical_align = match dom.computed_value_resolved(id, "vertical-align") {
                 Some(value) => vertical_align_value(&value, parent, &s, u),
                 None => VerticalAlign::Baseline,

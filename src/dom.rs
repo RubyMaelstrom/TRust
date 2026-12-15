@@ -9355,6 +9355,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             // automatic outline when the UA indicates focus. As a UA
             // declaration it participates in the ordinary cascade.
             "outline-style" if self.style_view().matches_focus_visible(id) => "auto",
+            "vertical-align"
+                if matches!(tag, "meter" | "progress")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "-0.2em"
+            }
             // HTML Rendering #form-controls, #the-meter-element and
             // #the-progress-element: these widgets begin with auto appearance.
             "appearance"
@@ -27571,6 +27577,7 @@ fn length_percentage_minimum(name: &str) -> Option<f64> {
         | "outline-offset"
         | "letter-spacing"
         | "word-spacing"
+        | "vertical-align"
         | "text-indent" => Some(f64::NEG_INFINITY),
         "padding-top"
         | "padding-right"

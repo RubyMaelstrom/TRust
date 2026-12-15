@@ -55,6 +55,8 @@ pub(crate) enum AtomKind {
     /// CSS generated content's anonymous replaced image, sized by its natural
     /// dimensions rather than the originating element's dimensions.
     GeneratedImage { url: String },
+    /// HTML gauge. Read its current state at layout, never from the tree cache.
+    Gauge,
     /// A form control, rendered as its widget label (`Field::row_label`).
     Control { form: usize, field: usize },
     /// A `<video>`/`<audio>` media representation (the "play in mpv"
@@ -160,7 +162,7 @@ impl BoxNode {
     /// for a control. With none, the control sizes its empty widget.
     pub(super) fn contained_intrinsic_height(&self) -> Option<f32> {
         let height = self.style.contained_intrinsic_height();
-        if matches!(&self.content, Content::Atomic(atom) if matches!(atom.kind, AtomKind::Control { .. }))
+        if matches!(&self.content, Content::Atomic(atom) if matches!(atom.kind, AtomKind::Control { .. } | AtomKind::Gauge))
         {
             height.and(self.style.contain_intrinsic[1])
         } else {
@@ -1034,6 +1036,9 @@ impl Builder<'_> {
     /// Classify a replaced element (shared by the in-flow and out-of-flow
     /// paths): its atom kind, a skip (nothing to draw), or not-replaced.
     fn replaced(&mut self, id: NodeId, tag: &str) -> Replaced {
+        if matches!(tag, "progress" | "meter") && self.dom.is_html_element(id) {
+            return Replaced::Atom(AtomKind::Gauge);
+        }
         if tag == "canvas" {
             return Replaced::Atom(AtomKind::Img {
                 // Canvas pixels are captured at paint, not serialized into an

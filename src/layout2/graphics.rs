@@ -31,6 +31,7 @@ use super::overflow::{ScrollAreas, overflow_axes, viewport_overflow_disabled};
 use super::style::{Outline, OutlineStyle, outline_of};
 use super::value::{Len, Vp};
 
+mod gauge;
 mod paint_cache;
 mod range;
 mod touch;
@@ -2669,20 +2670,18 @@ fn paint_fragment_in_scope(
             if let Some((Some(widget), rect)) = checkable {
                 paint_checkable_widget(builder, node, style_node, widget, rect, clip);
             }
-            if let Some(control) = piece.control_range.filter(|_| !skips_contents) {
-                range::paint(
-                    builder,
-                    node,
-                    CssRect::new(
-                        fragment.x + piece.x + piece.paint_x,
-                        fragment.y + piece.y + piece.paint_y,
-                        piece.paint_width,
-                        piece.paint_height,
-                    ),
-                    control,
-                    &piece.item.link,
-                    clip,
+            if let Some(control) = piece.control_track.filter(|_| !skips_contents) {
+                let content = CssRect::new(
+                    fragment.x + piece.x + piece.paint_x,
+                    fragment.y + piece.y + piece.paint_y,
+                    piece.paint_width,
+                    piece.paint_height,
                 );
+                if let Some(indication) = control.gauge {
+                    gauge::paint(builder, node, content, control, indication, clip);
+                } else {
+                    range::paint(builder, node, content, control, &piece.item.link, clip);
+                }
             }
             if piece_rect.is_some() {
                 // A control's label is clipped to its content paint rectangle,
@@ -9750,6 +9749,61 @@ mod tests {
         assert!(white(111, 11), "outside the radio's circle");
         // appearance: none paints nothing for the widget.
         assert!((160..188).all(|x| white(x, 24)), "no native widget");
+    }
+
+    #[test]
+    fn gauge_boxes_honor_em_axes_sizing_and_fallback_suppression() {
+        for display in ["block", "flex", "grid"] {
+            let (dom, layout) = render_fixture(&format!(
+                "<!doctype html><style>
+                 progress,meter{{font-size:20px}} #v{{writing-mode:vertical-rl}}
+                 #s{{width:50%;max-width:130px;min-height:30px;padding:4px;box-sizing:border-box}}
+                </style><div style='display:{display};width:600px'>
+                <progress id=p>NOFALLBACK</progress><meter id=m></meter>
+                <progress id=v></progress><meter id=s></meter></div>"
+            ));
+            for (id, expected) in [
+                ("p", (200., 20.)),
+                ("m", (100., 20.)),
+                ("v", (20., 200.)),
+                ("s", (130., 30.)),
+            ] {
+                let rect = layout.boxes[&dom.get_by_id(id).unwrap()];
+                assert_eq!((rect.width, rect.height), expected, "{display} #{id}");
+            }
+            assert!(!layout.paint.primitives.iter().any(|c| matches!(c, DisplayCommand::RangeControl{..}) || matches!(c, DisplayCommand::GlyphRun{shaped,..} if shaped.text.contains("NOFALLBACK"))));
+        }
+    }
+
+    #[test]
+    fn native_gauge_paints_fill_from_inline_start_with_css_and_thresholds() {
+        let pixel = render_pixels(
+            r#"<!doctype html><body style="margin:0;background:white"><style>
+        progress,meter{display:block;width:100px;height:20px;accent-color:#00f}
+        .v{writing-mode:vertical-rl;width:20px;height:100px}
+        </style><progress value=.25></progress><progress dir=rtl value=.25></progress>
+        <progress></progress><progress value=invalid></progress>
+        <progress style="appearance:none"></progress>
+        <progress style="background:lime" value=1></progress>
+        <meter value=.75></meter>
+        <meter value=.75 low=.25 high=.5 optimum=.5></meter>
+        <meter value=.75 low=.25 high=.5 optimum=0></meter>
+        <progress dir=rtl value=.25 class=v></progress>"#,
+        );
+        let blue = [0, 0, 255];
+        assert_eq!(pixel(10, 10), blue);
+        assert_ne!(pixel(40, 10), blue);
+        assert_eq!(pixel(90, 30), blue);
+        assert_ne!(pixel(60, 30), blue);
+        assert_eq!(pixel(20, 50), blue);
+        assert_ne!(pixel(35, 50), blue);
+        assert_ne!(pixel(20, 70), blue);
+        assert_eq!(pixel(30, 90), [255; 3]);
+        assert_eq!(pixel(30, 110), [0, 255, 0]);
+        let colors = [130, 150, 170].map(|y| pixel(20, y));
+        assert_eq!(colors, [[22, 148, 81], [210, 133, 0], [204, 54, 40]]);
+        assert_ne!(pixel(10, 200), blue);
+        assert_eq!(pixel(10, 270), blue);
     }
 
     #[test]

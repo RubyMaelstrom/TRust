@@ -3,14 +3,14 @@
 //! same paint scope as the replaced control and its ancestor transforms.
 
 use super::*;
-use crate::layout2::inline::ControlRange;
+use crate::layout2::inline::ControlTrack;
 use crate::layout2::style::{BOTTOM, BoxStyle, LEFT, RIGHT, TOP};
 
 pub(super) fn paint(
     builder: &mut Builder<'_>,
     node: NodeId,
     content: CssRect,
-    range: ControlRange,
+    range: ControlTrack,
     link: &Option<crate::doc::Link>,
     clip: Option<CssRect>,
 ) {

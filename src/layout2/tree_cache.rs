@@ -120,7 +120,7 @@ fn atom_bytes(atom: &Atom) -> usize {
     match &atom.kind {
         AtomKind::Img { url, alt, .. } => url.as_ref().map_or(0, String::capacity) + alt.capacity(),
         AtomKind::GeneratedImage { url } => url.capacity(),
-        AtomKind::Control { .. } | AtomKind::Media { .. } => 0,
+        AtomKind::Control { .. } | AtomKind::Media { .. } | AtomKind::Gauge => 0,
     }
 }
 

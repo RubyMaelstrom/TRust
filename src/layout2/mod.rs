@@ -2254,6 +2254,36 @@ mod tests {
     }
 
     #[test]
+    fn terminal_gauge_shows_value_direction_thresholds_and_indeterminate_state() {
+        let out = lay_with_cells(
+            r#"<!doctype html><style>
+           progress,meter{width:80px;height:16px;display:block}
+           #vert{width:10px;height:64px;writing-mode:vertical-lr}
+           </style><progress value=.25>FALLBACK</progress><progress value=.25 dir=rtl></progress>
+           <progress></progress>
+           <meter value=.5 low=.6 optimum=.7></meter>
+           <meter value=.5 low=.6 high=.8 optimum=.9></meter>
+           <progress id=vert dir=rtl value=.5></progress>"#,
+            80,
+            10.,
+            16.,
+        );
+        let text = terminal_text(&out);
+        assert!(!text.contains("FALLBACK"), "{text}");
+        for pattern in ["██░░░░░░", "░░░░░░██", "◆ ◆ ◆ ◆", "▓▓▓▓░░░░", "▒▒▒▒░░░░"]
+        {
+            assert!(text.contains(pattern), "{pattern} missing from {text:?}");
+        }
+        assert!(text.ends_with("░░██"), "{text:?}");
+        assert!(
+            !out.rows
+                .iter()
+                .flat_map(|row| &row.items)
+                .any(|item| matches!(item.kind, ItemKind::Range(_)))
+        );
+    }
+
+    #[test]
     fn terminal_image_map_keeps_the_legend_and_associated_links() {
         let out = lay(
             r##"<img alt="Campus" usemap="#floors" src="floor.png" width=40 height=20>

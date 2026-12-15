@@ -2207,7 +2207,7 @@ fn terminal_piece_row_extent(piece: &super::inline::Piece, cell_h: f32) -> i64 {
 /// Graphical paint and CSSOM continue to consume `item.text`; this adapter may
 /// add character-cell widget punctuation without feeding it back into either.
 fn terminal_piece_text(piece: &super::inline::Piece) -> &str {
-    if piece.control_range.is_some() {
+    if piece.control_track.is_some() {
         // The slider is a quantized box. Its value is not a text run and
         // cannot change the size or cause a wrap as the thumb moves.
         return "";
@@ -3086,8 +3086,8 @@ fn inflow_content(
                     {
                         item_clip.c1 = item_clip.c1.min(right);
                     }
-                    if let Some(range) = &p.control_range {
-                        paint_range(ops, item, row, col, item_clip, bounds, range);
+                    if let Some(range) = &p.control_track {
+                        paint_track(ops, item, row, col, item_clip, bounds, range);
                     } else {
                         ops.push(Op::Item {
                             row,
@@ -3123,16 +3123,17 @@ fn inflow_content(
     }
 }
 
-/// HTML rendering #the-input-element-as-a-range-control, adapted to cells.
-/// The endpoints are the centers of the first and last track cells.
-fn paint_range(
+/// A range's endpoints are the centers of its first and last cells. A
+/// meter or progress bar fills a fraction of its entire length and keeps
+/// the ordinary item kind (no slider hit testing).
+fn paint_track(
     ops: &mut Vec<Op>,
     mut item: Item,
     row: i64,
     col: i64,
     clip: ClipCells,
     bounds: Option<Clip>,
-    range: &super::inline::ControlRange,
+    range: &super::inline::ControlTrack,
 ) {
     let length = if range.vertical {
         item.height
@@ -3151,6 +3152,37 @@ fn paint_range(
         offset: 0,
         thumb,
     };
+    let filled = (range.fraction * f32::from(length)).round() as u16;
+    let symbol = |cell| {
+        use crate::dom::gauge::Indication;
+        let Some(state) = range.gauge else {
+            return if cell == thumb {
+                '●'
+            } else if range.vertical {
+                '│'
+            } else {
+                '─'
+            };
+        };
+        let index = if range.reversed {
+            length - 1 - cell
+        } else {
+            cell
+        };
+        match state {
+            Indication::Indeterminate => {
+                if index % 2 == 0 {
+                    '◆'
+                } else {
+                    ' '
+                }
+            }
+            _ if index >= filled => '░',
+            Indication::Progress | Indication::Optimum => '█',
+            Indication::Suboptimal => '▓',
+            Indication::EvenLessGood => '▒',
+        }
+    };
     let center_row = row + i64::from((item.height - 1) / 2);
     item.height = 1;
     if range.vertical {
@@ -3158,8 +3190,12 @@ fn paint_range(
         item.width = 1;
         for r in row.max(clip.r0).max(0)..(row + i64::from(length)).min(clip.r1) {
             let offset = (r - row) as u16;
-            let kind = ItemKind::Range(RangeTrack { offset, ..track });
-            let text = String::from(if offset == thumb { "●" } else { "│" });
+            let kind = if range.gauge.is_some() {
+                item.kind
+            } else {
+                ItemKind::Range(RangeTrack { offset, ..track })
+            };
+            let text = symbol(offset).to_string();
             ops.push(Op::Item {
                 row: r,
                 col,
@@ -3174,10 +3210,10 @@ fn paint_range(
             });
         }
     } else {
-        item.kind = ItemKind::Range(track);
-        item.text = (0..length)
-            .map(|cell| if cell == thumb { '●' } else { '─' })
-            .collect();
+        if range.gauge.is_none() {
+            item.kind = ItemKind::Range(track);
+        }
+        item.text = (0..length).map(symbol).collect();
         ops.push(Op::Item {
             row: center_row,
             col,

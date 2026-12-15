@@ -124,8 +124,8 @@ pub(crate) struct Piece {
     /// present, graphical paint draws its line runs instead of `shaped`,
     /// which remains the single-run label for the other consumers.
     pub(crate) control_text: Option<std::sync::Arc<ControlText>>,
-    /// Current sanitized position of a range widget along its track.
-    pub(crate) control_range: Option<ControlRange>,
+    /// Position and orientation of a slider, progress bar or meter.
+    pub(crate) control_track: Option<ControlTrack>,
     /// The non-replaced inline boxes containing this piece.
     pub(crate) boxes: Option<Box<InlineBoxes>>,
     /// The relative-positioning offset already applied to `x`/`y` (CSS 2
@@ -186,7 +186,8 @@ impl ReplacedBox {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ControlRange {
+pub(crate) struct ControlTrack {
+    pub gauge: Option<crate::dom::gauge::Indication>,
     pub fraction: f32,
     pub vertical: bool,
     pub reversed: bool,
@@ -786,7 +787,7 @@ impl Piece {
             paint_control_box: false,
             replaced_box: None,
             control_text: None,
-            control_range: None,
+            control_track: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -823,7 +824,7 @@ impl Piece {
             paint_control_box: false,
             replaced_box: None,
             control_text: None,
-            control_range: None,
+            control_track: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -1655,7 +1656,8 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 // and hit target). Other atomic content retains the historical
                 // content-box geometry with border/padding carried as inline
                 // edges. Margins remain outside both representations.
-                let complete_border_box = matches!(&a.kind, AtomKind::Control { .. });
+                let complete_border_box =
+                    matches!(&a.kind, AtomKind::Control { .. } | AtomKind::Gauge);
                 let edges = if complete_border_box {
                     [self.margin_px(&style, LEFT), self.margin_px(&style, RIGHT)]
                 } else {
@@ -2797,7 +2799,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             paint_control_box: false,
             replaced_box: None,
             control_text: None,
-            control_range: None,
+            control_track: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -2886,6 +2888,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 ctx,
                 can_wrap,
             ),
+            AtomKind::Gauge => self.gauge(a.node, ctx, can_wrap),
             AtomKind::Media { video } => self.media(a.node, *video, ctx, can_wrap),
             AtomKind::Control { form, field } => {
                 let Some(f) = self.forms.get(*form).and_then(|f| f.fields.get(*field)) else {
@@ -2914,7 +2917,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     ctx,
                     self.vp,
                 );
-                let range = control_range(self.dom, a.node, f);
+                let range = control_track(self.dom, a.node, f);
                 let shaped = control_shaped(&labels.visual, ctx);
                 let label = ControlLabel::new(self.dom, a.node, f, ctx);
                 let lines = (f.kind == crate::doc::FieldKind::Textarea)
@@ -2962,7 +2965,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 // `place_atom` always ends by pushing this control's piece.
                 if let Some(piece) = self.cur.last_mut() {
                     piece.control_text = lines;
-                    piece.control_range = range;
+                    piece.control_track = range;
                     if range.is_none()
                         && let Some(painted) = painted
                     {
@@ -2970,6 +2973,67 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     }
                 }
             }
+        }
+    }
+
+    fn gauge(&mut self, node: NodeId, ctx: &InlineStyle, can_wrap: bool) {
+        let Some(points) = self.dom.gauge(node) else {
+            return;
+        };
+        let inline = self.position_inline_atoms;
+        let (width, height) = self.replaced_cb.unwrap_or((self.cb_w_px, self.cb_h_px));
+        let mut geometry = gauge_geometry(
+            self.dom,
+            node,
+            self.vp,
+            (!self.measuring).then_some(width),
+            height,
+            self.measuring_min,
+        );
+        if !inline {
+            // The outer block already consumed the border and padding,
+            // including any constraints imposed by grid/flex layout.
+            self.strut = crate::text::ShapedText::default();
+            geometry.paint_width = self.cap.max(0.);
+            if let Some(height) = self.cb_h_px {
+                geometry.paint_height = height.max(0.);
+            }
+            geometry.paint_x = 0.;
+            geometry.paint_y = 0.;
+            geometry.box_width = geometry.paint_width;
+            geometry.box_height = geometry.paint_height;
+        }
+        let paint =
+            self.dom.native_gauge(node) && geometry.paint_width > 0. && geometry.paint_height > 0.;
+        let track = paint.then(|| {
+            ControlTrack::new(self.dom, node, points.fraction(), Some(points.indication()))
+        });
+        self.place_atom(
+            geometry,
+            InlineItem {
+                text: String::new(),
+                terminal_text: None,
+                kind: ItemKind::Form,
+                graphical_image: None,
+                image: None,
+                emph: Emphasis::default(),
+                style_node: node,
+                pseudo: None,
+                node,
+                link: ctx.link.clone(),
+                crop: false,
+                pixelated: false,
+                invisible: ctx.invisible,
+            },
+            None,
+            false,
+            inline,
+            ctx.vertical_align,
+            self.pending_space_advance(ctx),
+            can_wrap,
+        );
+        if let Some(piece) = self.cur.last_mut() {
+            piece.control_track = track;
         }
     }
 
@@ -3212,7 +3276,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         // height is the textarea effective height (`rows` lines), whatever
         // its outer display type.
         let textarea = f.kind == crate::doc::FieldKind::Textarea;
-        let range = control_range(self.dom, a.node, f);
+        let range = control_track(self.dom, a.node, f);
         if textarea || range.is_some() || height_contained {
             // The widget owns its height. Its synthetic content line
             // must not add a strut descent below that box.
@@ -3295,7 +3359,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         );
         if let Some(piece) = self.cur.last_mut() {
             piece.control_text = lines;
-            piece.control_range = range;
+            piece.control_track = range;
             if range.is_none()
                 && let Some(painted) = painted
             {
@@ -3689,7 +3753,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             paint_control_box,
             replaced_box,
             control_text: None,
-            control_range: None,
+            control_track: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -5259,19 +5323,105 @@ impl<'s> ControlLabel<'s> {
     }
 }
 
-fn control_range(dom: &Dom, node: NodeId, field: &crate::doc::Field) -> Option<ControlRange> {
+impl ControlTrack {
+    // HTML Rendering puts the minimum at the left/top in LTR and
+    // right/bottom in RTL, including in the sideways writing modes.
+    fn new(
+        dom: &Dom,
+        node: NodeId,
+        fraction: f32,
+        gauge: Option<crate::dom::gauge::Indication>,
+    ) -> Self {
+        Self {
+            fraction,
+            gauge,
+            vertical: dom
+                .computed_value_resolved(node, "writing-mode")
+                .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-")),
+            reversed: dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl"),
+        }
+    }
+}
+
+/// HTML Rendering #the-progress-element-2 and #the-meter-element-2.
+/// These controls have a natural size and no natural aspect ratio. CSS
+/// Sizing 3 #min-content-zero treats cyclic percentages like form controls.
+fn gauge_geometry(
+    dom: &Dom,
+    node: NodeId,
+    vp: Vp,
+    basis: Option<f32>,
+    height: Option<f32>,
+    minimum: bool,
+) -> AtomGeometry {
+    let style = BoxStyle::of(dom, node, vp);
+    let pad = style
+        .padding
+        .each_ref()
+        .map(|value| value.resolve(basis.or(Some(0.))).unwrap_or(0.).max(0.));
+    let edges: [f32; 4] = std::array::from_fn(|i| style.border[i] + pad[i]);
+    let [w, h] = super::style::natural_gauge_size(
+        dom.tag_name(node).unwrap_or("progress"),
+        style.vertical.is_some(),
+        crate::layout2::Units::of(dom, node).fs,
+    );
+    let resolve =
+        |preferred: Option<f32>, min: Option<f32>, max: Option<f32>, natural: f32, edge: f32| {
+            let size = |v: f32| {
+                if style.border_box {
+                    v.max(edge)
+                } else {
+                    v.max(0.) + edge
+                }
+            };
+            let mut result = preferred.map_or(natural + edge, size);
+            if let Some(max) = max {
+                result = result.min(size(max));
+            }
+            if let Some(min) = min {
+                result = result.max(size(min));
+            }
+            result
+        };
+    let preferred = if minimum { Some(0.) } else { basis };
+    let box_width = resolve(
+        style.width.resolve(preferred),
+        style.min_width.resolve(basis.or(Some(0.))),
+        style.max_width.resolve(preferred),
+        w,
+        edges[LEFT] + edges[RIGHT],
+    );
+    let box_height = resolve(
+        style.height.resolve(height),
+        style.min_height.resolve(height),
+        style.max_height.resolve(height),
+        h,
+        edges[TOP] + edges[BOTTOM],
+    );
+    AtomGeometry {
+        box_width,
+        box_height,
+        paint_x: edges[LEFT],
+        paint_y: edges[TOP],
+        paint_width: (box_width - edges[LEFT] - edges[RIGHT]).max(0.),
+        paint_height: (box_height - edges[TOP] - edges[BOTTOM]).max(0.),
+    }
+}
+
+pub(super) fn gauge_intrinsic_width(dom: &Dom, node: NodeId, vp: Vp, minimum: bool) -> f32 {
+    gauge_geometry(dom, node, vp, None, None, minimum).box_width
+}
+
+fn control_track(dom: &Dom, node: NodeId, field: &crate::doc::Field) -> Option<ControlTrack> {
     let crate::doc::FieldKind::Range(range) = &field.kind else {
         return None;
     };
-    // HTML #the-input-element-as-a-range-control places the minimum on the
-    // left/top in LTR and on the right/bottom in RTL.
-    Some(ControlRange {
-        fraction: range.fraction(&field.value) as f32,
-        vertical: dom
-            .computed_value_resolved(node, "writing-mode")
-            .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-")),
-        reversed: dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl"),
-    })
+    Some(ControlTrack::new(
+        dom,
+        node,
+        range.fraction(&field.value) as f32,
+        None,
+    ))
 }
 
 fn control_labels(

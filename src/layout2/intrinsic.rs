@@ -138,7 +138,7 @@ impl Flow<'_> {
         // CSS Containment 2 §3.1/§3.2: content cannot contribute to a size
         // container's inline intrinsic size, otherwise queries form a cycle.
         if let Some(width) = b.style.contained_intrinsic_width()
-            && !matches!(&b.content, Content::Atomic(atom) if matches!(atom.kind, AtomKind::Control { .. }))
+            && !matches!(&b.content, Content::Atomic(atom) if matches!(atom.kind, AtomKind::Control { .. } | AtomKind::Gauge))
         {
             // CSS Containment 2 #sizing-as-if-empty preserves the empty
             // multicolumn box's columns and gaps (CSSWG #9103). An explicit
@@ -437,7 +437,7 @@ impl Flow<'_> {
                     &b.content,
                     Content::Atomic(atom)
                         if matches!(&atom.kind, AtomKind::Img { .. })
-                            || matches!(&atom.kind, AtomKind::Control { .. })
+                            || matches!(&atom.kind, AtomKind::Control { .. } | AtomKind::Gauge)
                                 && compressible_control(self.dom, atom.node)
                 ));
         let preferred_basis = compressible_min.then_some(0.0);
@@ -564,6 +564,12 @@ impl Flow<'_> {
                     None => text_intrinsic(alt, mode, inl),
                 }
             }
+            AtomKind::Gauge => super::inline::gauge_intrinsic_width(
+                self.dom,
+                atom.node,
+                self.vp,
+                mode == IMode::Min,
+            ),
             AtomKind::Control { form, field } => {
                 let Some(f) = self.forms.get(*form).and_then(|f| f.fields.get(*field)) else {
                     return 0.0;

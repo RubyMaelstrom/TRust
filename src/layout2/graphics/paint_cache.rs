@@ -2045,6 +2045,27 @@ mod tests {
     }
 
     #[test]
+    fn gauge_updates_repaint_without_evicting_unrelated_paragraphs() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut fuzz = page(&format!(
+            "<div><progress id=p></progress><meter id=m low=.2 high=.8 value=.6></meter></div>{}",
+            "<p>sibling</p>".repeat(40)
+        ));
+        fuzz.frame();
+        for (name, attr, value) in [
+            ("p", "value", "0.4"),
+            ("p", "max", "2"),
+            ("m", "high", "0.5"),
+            ("m", "optimum", "0"),
+        ] {
+            let node = by_id(&fuzz, name);
+            fuzz.dom.set_attr(node, attr, value);
+            let stats = fuzz.frame();
+            assert!(stats.hits >= 40, "{name} {attr} {stats:?}");
+        }
+    }
+
+    #[test]
     fn a_text_change_repaints_only_what_names_it() {
         let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut fuzz = page(
