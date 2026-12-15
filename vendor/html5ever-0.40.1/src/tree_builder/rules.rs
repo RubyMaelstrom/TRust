@@ -246,7 +246,7 @@ where
                                 tag.attrs,
                                 tag.had_duplicate_attributes,
                             );
-                            if fragment {
+                            if fragment && !self.opts.fragment_run_scripts {
                                 self.sink.mark_script_already_started(&elem);
                             }
                             self.insert_appropriately(AppendNode(elem.clone()), None);

@@ -100,6 +100,10 @@ pub struct TreeBuilderOpts {
     ///   - If scriping is **not** enabled then the contents of a `<noscript>` element are parsed as a normal tree of nodes
     pub scripting_enabled: bool,
 
+    /// HTML #html-fragment-parsing-algorithm. A fragment may target the
+    /// context document for scripts independently of noscript tokenization.
+    pub fragment_run_scripts: bool,
+
     /// Have the sink check the actual element's form attribute when
     /// associating it. Sanitization and custom element construction can
     /// change the attributes between tokenization and association.
@@ -122,6 +126,7 @@ impl Default for TreeBuilderOpts {
         TreeBuilderOpts {
             exact_errors: false,
             scripting_enabled: true,
+            fragment_run_scripts: false,
             sink_checks_form_attribute: false,
             iframe_srcdoc: false,
             drop_doctype: false,
@@ -2048,7 +2053,7 @@ where
         if current_ns == ns!(svg) && tag.name == local_name!("script") {
             let closed = tag.self_closing;
             self.insert_element(PushFlag::Push, current_ns, tag.name, tag.attrs, tag.had_duplicate_attributes);
-            if self.is_fragment() {
+            if self.is_fragment() && !self.opts.fragment_run_scripts {
                 self.sink.mark_script_already_started(&self.current_node());
             }
             if closed {

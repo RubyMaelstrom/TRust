@@ -9550,7 +9550,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // and #unsafely-set-html: fragment-parse `markup` (with declarative
     // shadow roots when `declarative`), then replace all of the element's
     // (a template's contents', a shadow root's) children with the result.
-    function replaceAllWithMarkup(target, markup, declarative, sanitizer) {
+    function parseMarkupInto(id, markup, context, declarative, sanitizer, runScripts) {
+        const result = __dom_set_inner_html(id, markup, false, context, declarative, sanitizer, runScripts);
+        if (!runScripts) return result;
+        for (const id of result[1]) internalsFor(wrap(id)).trustForceAsync = true;
+        return result[0];
+    }
+    function replaceAllWithMarkup(target, markup, declarative, sanitizer, runScripts = false) {
         if (!declarative) checkFragmentMarkup(target, markup);
         rangesReplaceChildren(target);
         const id = nodeIds.get(target);
@@ -9558,7 +9564,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const removedWrapperIds = snapshotRemovedWrapperSubtrees(target, removedRoots);
         if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
         const removed = MO.length ? Array.from(target.childNodes) : null;
-        const resources = __dom_set_inner_html(id, markup, false, undefined, declarative, sanitizer);
+        const resources = parseMarkupInto(id, markup, undefined, declarative, sanitizer, runScripts);
         processSelectChanges(id);
         processDetailsChanges(id);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
@@ -9581,7 +9587,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (declarative) slotNoteNativeSignals();
         // HTML §4.8.6: innerHTML insertion still processes iframe
         // attributes and starts each newly inserted nested navigable.
-        // Script elements remain inert under the fragment parser.
+        // Legacy innerHTML and ordinary untrusted fragment scripts remain inert.
         queueFrameNavigationsIn(target);
         processTrackChanges();
     }
@@ -34340,7 +34346,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 element.namespaceURI === HTML_NS) element = null;
             const fragment = Document.prototype.createDocumentFragment.call(document);
             checkFragmentMarkup(fragment, html, element);
-            __dom_set_inner_html(nodeIds.get(fragment), html, false, element ? nodeIds.get(element) : null);
+            parseMarkupInto(nodeIds.get(fragment), html, element ? nodeIds.get(element) : null, false, undefined, true);
             return fragment;
         }
         // CSSOM View #dom-range-getclientrects.
@@ -40501,47 +40507,112 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
     })();
 
-    function setHTMLSteps(target, html, options, safe) {
-        const markup = idlDOMString(html);
-        const parsed = htmlSanitizer(options,safe);
-        if (safe) {
-            const id = elementIdentity(target);
-            const name = id === undefined ? null : __dom_element_name(id);
-            if (name && name[0] === "script" && (name[1] === HTML_NS || name[1] === SVG_NS)) return;
+    // HTML #html-parsing-methods and #html-streaming-methods. Resolve the
+    // reference only *after* conversions and Trusted Types have run author
+    // code. Template contents have a host but the template's own children
+    // are unrelated to its parser insertion point.
+    const markupInsert = Node.prototype.insertBefore;
+    function markupLocation(receiver, position, stream) {
+        const child = position === "before" || position === "after" || position === "replaceWith";
+        let target, reference = null, context;
+        function hierarchy() {
+            throw new DOMException("Invalid parent for HTML insertion", "HierarchyRequestError");
         }
-        replaceAllWithMarkup(target, markup, true, parsed.config);
+        if (child) {
+            target = nodeTreeParent(receiver);
+            if (target === null) {
+                if (stream) hierarchy();
+                return null;
+            }
+            if (htmlElementName(target) === "template") hierarchy();
+            if (nodeTypeOf(target) === 11) {
+                context = wrap(__dom_template_content(nodeIds.get(target), true));
+                if (!context) hierarchy();
+            } else if (elementIdentity(target) !== undefined) context = target;
+            else hierarchy();
+            reference = position === "before" ? receiver : traversalNext(receiver);
+        } else {
+            if (nodeTypeOf(receiver) === 11) {
+                target = receiver;
+                context = wrap(__dom_template_content(nodeIds.get(target), true));
+            } else {
+                context = receiver;
+                target = htmlElementName(receiver) === "template"
+                    ? wrap(__dom_template_content(nodeIds.get(receiver))) : receiver;
+            }
+            if (position === "prepend") reference = traversalFirstChild(target);
+        }
+        if (position !== "set" && htmlElementName(target) === "html") hierarchy();
+        const name = __dom_element_name(nodeIds.get(context));
+        const script = name && name[0] === "script" && (name[1] === HTML_NS || name[1] === SVG_NS);
+        if (script && stream) throw new DOMException("Cannot stream to a script element", "NotSupportedError");
+        return { target, reference, context, script };
     }
+    function markupReceiver(receiver, kind) {
+        const id = nodeIds.get(receiver);
+        if (id === undefined || !(kind === "Element" ? elementIdentity(receiver) !== undefined
+                : kind === "ShadowRoot" ? nodeTypeOf(receiver) === 11 && !!__dom_shadow_info(id)
+                : [3,4,7,8].includes(nodeTypeOf(receiver)))) throw new TypeError("Illegal invocation");
+    }
+    function markupArguments(html, options, safe, sink) {
+        const markup = idlDOMString(html);
+        const parsed = htmlSanitizer(options, safe);
+        return { markup, parsed };
+    }
+    function insertMarkup(receiver, position, html, options, safe, sink) {
+        const {markup, parsed} = markupArguments(html, options, safe, sink);
+        const location = markupLocation(receiver, position, false);
+        if (!location || (safe && location.script)) return;
+        const {target, reference} = location;
+        const config = parsed.config;
+        if (position === "set") {
+            replaceAllWithMarkup(target, markup, true, config, parsed.runScripts);
+            return;
+        }
+        const id = nodeIds.get(target);
+        const fragment = wrapCreatedNode(DocumentFragment, __dom_create_fragment(__dom_owner_document(id)));
+        parseMarkupInto(nodeIds.get(fragment), markup, id, true, config, parsed.runScripts);
+        // Stage the entire fragment before post-connection steps. A script
+        // can observe every sibling and can disconnect a later script.
+        const detached = ceDefined && !target.isConnected ? Array.from(fragment.childNodes) : null;
+        if (position === "replaceWith") replaceWithFragment(target, fragment, receiver);
+        else messageApply(markupInsert, target, [fragment, reference]);
+        if (detached) for (const node of detached) ceScan(node, true);
+        slotNoteNativeSignals();
+    }
+
+    // The child-node methods implement NonDocumentTypeChildNode. Each
+    // interface has its own Web IDL operation and receiver check.
+    function defineMarkupMethods(prototype, kind, positions) {
+        for (const position of positions) for (const safe of [true,false]) {
+            const name = position + "HTML" + (safe ? "" : "Unsafe");
+            const child = position === "before" || position === "after" || position === "replaceWith";
+            const sink = (child ? "Node" : kind) + " " + name;
+            const method = { [name](html) {
+                markupReceiver(this, kind);
+                if (!arguments.length) throw new TypeError(name + " requires 1 argument");
+                insertMarkup(this, position, html, arguments[1], safe, sink);
+            }}[name];
+            Object.defineProperty(prototype, name, {configurable:true, enumerable:true, writable:true, value:method});
+        }
+    }
+    const containerMarkup = ["set","append","prepend"], siblingMarkup = ["before","after","replaceWith"];
+    defineMarkupMethods(Element.prototype, "Element", containerMarkup);
+    defineMarkupMethods(ShadowRoot.prototype, "ShadowRoot", containerMarkup);
+    defineMarkupMethods(Element.prototype, "Element", siblingMarkup);
+    defineMarkupMethods(CharacterData.prototype, "CharacterData", siblingMarkup);
+
     Object.defineProperties(Element.prototype, {
         getHTML: {configurable: true, enumerable: true, writable: true, value: { getHTML(options = undefined) {
             if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
             return getHTMLSteps(this, options);
         } }.getHTML},
-        setHTML: {configurable: true, enumerable: true, writable: true, value: { setHTML(html) {
-            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-            if (arguments.length < 1) throw new TypeError("setHTML requires 1 argument");
-            setHTMLSteps(this, html, arguments[1], true);
-        } }.setHTML},
-        setHTMLUnsafe: {configurable: true, enumerable: true, writable: true, value: { setHTMLUnsafe(html) {
-            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-            if (arguments.length < 1) throw new TypeError("setHTMLUnsafe requires 1 argument");
-            setHTMLSteps(this, html, arguments[1], false);
-        } }.setHTMLUnsafe},
     });
     Object.defineProperties(ShadowRoot.prototype, {
         getHTML: {configurable: true, enumerable: true, writable: true, value: { getHTML(options = undefined) {
             if (!(this instanceof ShadowRoot) || nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
             return getHTMLSteps(this, options);
         } }.getHTML},
-        setHTML: {configurable: true, enumerable: true, writable: true, value: { setHTML(html) {
-            if (!(this instanceof ShadowRoot) || nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
-            if (arguments.length < 1) throw new TypeError("setHTML requires 1 argument");
-            setHTMLSteps(this, html, arguments[1], true);
-        } }.setHTML},
-        setHTMLUnsafe: {configurable: true, enumerable: true, writable: true, value: { setHTMLUnsafe(html) {
-            if (!(this instanceof ShadowRoot) || nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
-            if (arguments.length < 1) throw new TypeError("setHTMLUnsafe requires 1 argument");
-            setHTMLSteps(this, html, arguments[1], false);
-        } }.setHTMLUnsafe},
         // CSSOM #dom-documentorshadowroot-stylesheets: the shadow tree's
         // style sheets in tree order.
         styleSheets: {configurable: true, enumerable: true, get: Object.getOwnPropertyDescriptor({ get styleSheets() {

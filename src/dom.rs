@@ -121,6 +121,8 @@ pub type NodeId = usize;
 #[derive(Default)]
 pub(crate) struct FragmentOptions {
     pub declarative_shadow_roots: bool,
+    pub run_scripts: bool,
+    pub quirks: Option<QuirksMode>,
     pub sanitizer: Option<Arc<sanitizer::Config>>,
 }
 
@@ -4666,6 +4668,20 @@ impl Dom {
                 Some(Sink::retarget_replacements);
         }
         let mut dom = parser.one(StrTendril::from(html)).into_inner();
+        if !scripting {
+            // HTML #prepare-the-script-element sets "already started"
+            // before the disabled-scripting check. Preserve that state
+            // through adoption and cloning. An empty or non-script data
+            // block, or a script in template contents, did not reach it.
+            let scripts: Vec<_> = dom
+                .nodes
+                .ids()
+                .filter(|&node| {
+                    dom.tag_name(node) == Some("script") && dom.preparable_script(node).is_some()
+                })
+                .collect();
+            dom.started_scripts.extend(scripts);
+        }
         dom.settle_parsed_selections();
         dom
     }
@@ -14399,11 +14415,11 @@ impl Dom {
         context: Option<NodeId>,
         markup: &str,
         check_only: bool,
-        options: FragmentOptions,
+        mut options: FragmentOptions,
     ) -> Option<Vec<NodeId>> {
         let context = context.and_then(|id| match self.nodes[id].data {
             NodeData::Element { .. } => Some(id),
-            NodeData::Fragment => self.shadow_hosts.get(&id).copied(),
+            NodeData::Fragment => self.fragment_host(id),
             _ => None,
         });
         let document = self.owner_document(target).unwrap_or(target);
@@ -14422,7 +14438,13 @@ impl Dom {
         if check_only {
             return Some(Vec::new());
         }
-        let scripting = self.scripting_enabled_for(target);
+        // HTML #initialise-the-html-fragment-parser. The context supplies
+        // the mode and scripting environment even for template contents
+        // (whose node document is an inert owner document).
+        let environment = context.unwrap_or(target);
+        options.quirks =
+            Some(self.document_mode(self.owner_document(environment).unwrap_or(document)));
+        let scripting = self.scripting_enabled_for(environment);
         let nodes = self.parse_html_fragment_with(context, markup, scripting, options);
         self.settle_parsed_fragment(registry_source, document, &nodes);
         self.settle_parsed_slot_assignments(true);
@@ -14488,6 +14510,10 @@ impl Dom {
         // unless it is Disabled.
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
+        opts.tree_builder.fragment_run_scripts = options.run_scripts;
+        if let Some(mode) = options.quirks {
+            opts.tree_builder.quirks_mode = mode;
+        }
         // HTML #initialise-the-html-fragment-parser. Context attributes
         // belong to the existing element and are not sanitized. A pointer
         // outside this private arena is represented by an unstacked form.

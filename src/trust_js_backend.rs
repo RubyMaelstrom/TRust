@@ -32887,6 +32887,7 @@ fn host_set_inner_html<'s>(
             let source = context
                 .filter(|&context| {
                     matches!(dom.node(context).data, crate::dom::NodeData::Element { .. })
+                        || dom.fragment_host(context).is_some()
                 })
                 .unwrap_or_else(|| dom.owner_document(id).unwrap_or(id));
             (context, source)
@@ -32900,6 +32901,7 @@ fn host_set_inner_html<'s>(
         args.get(4).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
     );
+    let run_scripts = matches!(args.get(6).map(Value::kind), Some(ValueKind::Bool(true)));
     let Some(nodes) = dom.fragment_parse_from(
         id,
         registry_source,
@@ -32908,6 +32910,8 @@ fn host_set_inner_html<'s>(
         check_only,
         crate::dom::FragmentOptions {
             declarative_shadow_roots: declarative,
+            run_scripts,
+            quirks: None,
             sanitizer,
         },
     ) else {
@@ -32916,13 +32920,36 @@ fn host_set_inner_html<'s>(
     if check_only {
         return Ok(Value::Bool(true));
     }
+    // HTML #prepare-the-script-element. Preparation at a *complete*
+    // fragment script's end tag clears the parser association while the
+    // script is still disconnected. An incomplete script stays started
+    // (text-mode EOF), even when runScripts was requested.
+    let mut force_async = Vec::new();
+    if run_scripts {
+        for &root in &nodes {
+            dom.visit_shadow_including_subtree(root, |script| {
+                if dom.tag_name(script) == Some("script")
+                    && !dom.script_started(script)
+                    && dom.get_attribute_ns(script, None, "async").is_none()
+                {
+                    force_async.push(script);
+                }
+                true
+            });
+        }
+    }
     dom.replace_all_children(target, nodes);
     let resources = dom.connected_insertion_resources(
         dom.child_iter(target)
             .filter(|&child| !matches!(dom.node(child).data, NodeData::Document)),
     );
     drop(dom);
-    Ok(host_fragment_resource_ids(ctx, resources))
+    let resources = host_fragment_resource_ids(ctx, resources);
+    if run_scripts {
+        let scripts = host_ids_array(ctx, force_async);
+        return Ok(ctx.make_array(vec![resources, scripts]));
+    }
+    Ok(resources)
 }
 
 /// HTML #dom-element-outerhtml: fragment serializing a fictional parent
@@ -34112,8 +34139,15 @@ fn host_template_content<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
+    let node = host_arg_node(&dom, args, 0);
+    // The inverse is the HTML parser context of a hosted fragment, including
+    // an inert template contents fragment (not exposed as a shadow root).
     Ok(host_id_value(
-        host_arg_node(&dom, args, 0).map(|id| dom.content_target(id)),
+        if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true))) {
+            node.and_then(|id| dom.fragment_host(id))
+        } else {
+            node.map(|id| dom.content_target(id))
+        },
     ))
 }
 
@@ -42469,6 +42503,102 @@ mod tests {
                 })()"#,
             ),
             "37||true|true|Assigned text Raw slot|true",
+        );
+    }
+
+    #[test]
+    fn markup_insertion_uses_host_context_and_atomic_insertion_steps() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const elem = document.body.appendChild(document.createElement("section"));
+            const root = elem.attachShadow({mode:"open"});
+            const t = document.createElement("template");
+            const log = [];
+            for (const target of [elem,root,t]) {
+                const parent = target === t ? t.content : target;
+                target.appendHTML("<i>A</i><script>x()<\/script>");
+                target.prependHTMLUnsafe("<b>B</b>");
+                const marker = document.createComment("x");
+                parent.insertBefore(marker, parent.lastChild);
+                const obs = new MutationObserver(()=>{});
+                obs.observe(parent,{childList:true});
+                marker.beforeHTML("<span>C</span>");
+                marker.afterHTMLUnsafe("<em>D</em>");
+                marker.replaceWithHTML("<u>1</u><u>2</u>");
+                const r = obs.takeRecords();
+                log.push(parent.textContent,r.length,r[2].addedNodes.length,r[2].removedNodes[0]===marker);
+            }
+            const row = document.createElement("tr");
+            row.appendHTMLUnsafe("<td>in cell</td>");
+            log.push(row.firstChild.localName);
+            for (const parent of [document.createDocumentFragment(),t,document.createElement("html")]) {
+                const c = parent.appendChild(document.createTextNode(""));
+                try { c.afterHTML("x"); } catch (e) { log.push(e.name); }
+            }
+            document.createComment("disconnected").beforeHTML("x");
+            return log.join("|");
+        })()"#
+            ),
+            "BC12DA|3|2|true|BC12DA|3|2|true|BC12DA|3|2|true|td|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError"
+        );
+    }
+
+    #[test]
+    fn markup_insertion_runs_only_complete_opted_in_scripts_after_all_siblings_exist() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const target = document.body.appendChild(document.createElement("div"));
+            window.runs = [];
+            customElements.define("x-log",class extends HTMLElement {
+                constructor(){ super(); runs.push("ctor"); }
+                connectedCallback(){ runs.push("connected"); }
+            });
+            target.setHTMLUnsafe("<x-log></x-log><script>runs.push(document.getElementById('tail').textContent); document.getElementById('later').remove()</script><script id=later>runs.push('late')</script><b id=tail>end</b>",{runScripts:true});
+            target.prependHTMLUnsafe("<script>runs.push('unclosed')",{runScripts:true});
+            target.appendHTMLUnsafe("<script>runs.push('inert')</script>");
+            target.appendHTML("<script>runs.push('removed')</script>",{get runScripts(){throw 1}});
+            target.afterHTMLUnsafe("<script>runs.push('after')</script>",{runScripts:true});
+            target.replaceWithHTMLUnsafe("<script>runs.push('replace')</script>",{runScripts:true});
+            const fragment = document.createRange().createContextualFragment("<script>runs.push('range')</script>");
+            runs.push(fragment.firstChild.async);
+            document.body.append(fragment);
+            return runs.join("|");
+        })()"#
+            ),
+            "end|ctor|connected|after|replace|true|range"
+        );
+    }
+
+    #[test]
+    fn markup_parsed_document_never_reactivates_prepared_scripts_on_adoption() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            window.runs = [];
+            for (const parse of [s=>Document.parseHTMLUnsafe(s), s=>new DOMParser().parseFromString(s,"text/html")]) {
+                const doc=parse("<script>runs.push(1)</script><script></script><template><script>runs.push(3)</script></template>");
+                const [script,empty]=doc.querySelectorAll("script");
+                document.body.append(script,script.cloneNode(true),empty);
+                empty.textContent="runs.push(2)";
+                document.body.append(doc.querySelector("template").content);
+            }
+            const xml=document.implementation.createDocument(null, "root");
+            try { xml.createElement("div").attachShadow({mode:"open"}); } catch(e){runs.push(e.name);}
+            const shadow=xml.createElementNS("http://www.w3.org/1999/xhtml","div").attachShadow({mode:"open"});
+            shadow.setHTML("<p>text<br><script>x()</script>");
+            runs.push(shadow.firstChild.textContent,shadow.firstChild.lastChild.localName);
+            return runs.join("|");
+        })()"#
+            ),
+            "2|3|2|3|NotSupportedError|text|br"
         );
     }
 
