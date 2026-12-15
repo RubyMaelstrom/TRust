@@ -557,7 +557,7 @@ impl Built {
 /// heading written as a body `<title>`, as in Gecko and Blink). A scripting
 /// UA hides `noscript` with `!important`; a template's contents are not its
 /// children.
-const SKIP: &[&str] = &["math", "noscript", "template"];
+const SKIP: &[&str] = &["noscript", "template"];
 
 /// How an `embed` or `object` element renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

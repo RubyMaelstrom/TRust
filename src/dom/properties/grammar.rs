@@ -486,6 +486,7 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
         "inline-grid",
         "table",
         "inline-table",
+        "math",
         "ruby",
         "ruby-base",
         "ruby-text",
@@ -514,7 +515,9 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
     for token in tokens {
         match token {
             "block" | "inline" if outside.is_none() => outside = Some(token),
-            "flow" | "flow-root" | "flex" | "grid" | "table" | "ruby" if inside.is_none() => {
+            "flow" | "flow-root" | "flex" | "grid" | "table" | "ruby" | "math"
+                if inside.is_none() =>
+            {
                 inside = Some(token)
             }
             "list-item" if !list_item => list_item = true,
@@ -536,6 +539,8 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
         ("inline", "flex") => "inline-flex",
         ("block", "grid") => "grid",
         ("inline", "grid") => "inline-grid",
+        ("block", "math") => "block math",
+        ("inline", "math") => "inline math",
         ("block", "ruby") => "block ruby",
         ("inline", "ruby") => "ruby",
         ("block", "table") => "table",
@@ -569,6 +574,24 @@ fn keyword(p: &mut Parser, words: &[&str]) -> bool {
         p.expect_ident()
             .is_ok_and(|ident| words.iter().any(|word| ident.eq_ignore_ascii_case(word)))
     })
+}
+
+pub(in crate::dom) fn math_length(value: &str, percent: bool) -> bool {
+    all(value, |p| {
+        component(
+            p,
+            if percent {
+                Kind::LengthPercentage
+            } else {
+                Kind::Length
+            },
+            Some(0.),
+        )
+    })
+}
+
+pub(in crate::dom) fn math_color(value: &str) -> bool {
+    all(value, color)
 }
 
 /// A `<custom-ident>` other than the CSS-wide keywords, `default` and the

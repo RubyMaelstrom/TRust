@@ -65,8 +65,10 @@ impl StyleView<'_> {
         base: &dyn Fn(NodeId) -> DocumentBase,
         mut hint: impl FnMut(&'static str, String),
     ) {
-        if self.namespace_uri(id) != Some("http://www.w3.org/1999/xhtml") {
-            return;
+        match self.namespace_uri(id) {
+            Some(super::mathml::NS) => return self.math_hints(id, hint),
+            Some("http://www.w3.org/1999/xhtml") => {}
+            _ => return,
         }
         let tag = self.tag_name(id).unwrap_or("");
         // HTML Rendering #br-wbr-content. These are author-overridable

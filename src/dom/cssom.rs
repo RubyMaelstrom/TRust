@@ -1076,6 +1076,8 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
                     ["alternate", "under" | "over"] | ["under" | "over", "alternate"]
                 )
         }
+        "math-depth" => super::mathml::depth(value).is_some(),
+        "math-style" | "math-shift" => one_of("normal compact"),
         "ruby-align" => one_of("start center space-between space-around"),
         "ruby-merge" => one_of("auto separate merge"),
         "ruby-overhang" => one_of("auto spaces none"),
@@ -1183,7 +1185,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
                 "top" | "right" | "bottom" | "left" | "margin-top" | "margin-right"
                 | "margin-bottom" | "margin-left" | "column-width" => value == "auto",
                 "font-size" => one_of(
-                    "xx-small x-small small medium large x-large xx-large xxx-large smaller larger",
+                    "xx-small x-small small medium large x-large xx-large xxx-large smaller larger math",
                 ),
                 "line-height" | "letter-spacing" | "word-spacing" | "row-gap" | "column-gap" => {
                     value == "normal"

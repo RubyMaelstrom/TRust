@@ -2942,17 +2942,16 @@ pub(crate) fn first_available_metric(
 impl TextSystem {
     /// CSS Fonts 4 #first-available-font matches U+0020 against the face
     /// ranges, even if the font does not provide a glyph for that character.
-    fn first_available_font_metrics(&mut self, style: &TextStyle) -> Option<[f32; 3]> {
+    fn first_available(&mut self, style: &TextStyle) -> Option<parley::fontique::QueryFont> {
         use parley::fontique::{Attributes, GenericFamily, QueryFamily};
         use parley::{FontFamilyName, FontWidth};
-        use skrifa::{FontRef, MetadataProvider, instance::Size};
 
         self.select_fonts(style.font_set.as_ref());
         let source = font_family_source(&style.family);
         let families: Vec<_> = FontFamilyName::parse_css_list(&source)
             .map_while(Result::ok)
             .collect();
-        let selected = {
+        {
             let fonts = &mut self.fonts;
             let mut query = fonts.collection.query(&mut fonts.source_cache);
             query.set_attributes(Attributes::new(
@@ -2971,8 +2970,13 @@ impl TextSystem {
                         GenericFamily::SansSerif,
                     ))),
             );
-            query.first_available_font()?
-        };
+            query.first_available_font()
+        }
+    }
+
+    fn first_available_font_metrics(&mut self, style: &TextStyle) -> Option<[f32; 3]> {
+        use skrifa::{FontRef, MetadataProvider, instance::Size};
+        let selected = self.first_available(style)?;
         let font = FontRef::from_index(selected.blob.as_ref(), selected.index).ok()?;
         let rendering =
             crate::font_system::face_rendering(style.font_set.as_ref(), selected.blob.id());
@@ -3010,6 +3014,19 @@ impl TextSystem {
         let metrics = font.metrics(Size::new(size), &location);
         Some([metrics.ascent, -metrics.descent, metrics.leading])
     }
+}
+
+/// MathML Core uses the same first available font as normal line height,
+/// even if U+0020 has no glyph in the selected face.
+pub(crate) fn first_available_font(style: &TextStyle) -> Option<parley::FontData> {
+    if let Some(fonts) = &style.font_set {
+        fonts.request_fonts(" ", style);
+    }
+    TEXT.with_borrow_mut(|system| {
+        system
+            .first_available(style)
+            .map(|f| parley::FontData::new(f.blob, f.index))
+    })
 }
 
 /// CSS Values 4 #lh and CSS Fonts 4 #first-available-font: the normal

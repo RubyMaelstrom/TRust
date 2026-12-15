@@ -52,6 +52,7 @@ pub(crate) mod html_parser;
 mod image_map;
 mod input;
 mod invalidation;
+pub(crate) mod mathml;
 pub(crate) mod media;
 mod media_tracks;
 mod paint_journal;
@@ -7131,8 +7132,31 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             Some(WideKeyword::Revert) => self.ua_hidden_display(id),
             None => Some(v),
         }?;
+        // MathML Core #the-display-math-value: the new inner type
+        // only selects math layout in the MathML namespace.
+        if matches!(display.as_str(), "math" | "block math" | "inline math") {
+            let inline = display == "inline math";
+            return Some(
+                (if self.namespace_uri(id) != Some(mathml::NS) {
+                    if inline { "inline" } else { "block" }
+                } else {
+                    match self.tag_name(id)? {
+                        "mtable" if inline => "inline-table",
+                        "mtable" => "table",
+                        "mtr" => "table-row",
+                        "mtd" => "table-cell",
+                        _ if inline => "inline math",
+                        _ => "block math",
+                    }
+                })
+                .into(),
+            );
+        }
         if !display.trim().eq_ignore_ascii_case("contents") {
             return Some(display);
+        }
+        if self.namespace_uri(id) == Some(mathml::NS) {
+            return Some("none".into());
         }
         // CSS Position 4 #top-styling: an element rendered in the top layer
         // with display:contents computes display:block.
@@ -7201,6 +7225,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 "inline-grid" => "grid".into(),
                 "inline-table" => "table".into(),
                 "ruby" => "block ruby".into(),
+                "inline math" => "block math".into(),
                 _ => display,
             });
         }
@@ -7559,6 +7584,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if name == "display" {
             return self.effective_display(id);
         }
+        if name == "writing-mode" && self.namespace_uri(id) == Some(mathml::NS) {
+            return Some("horizontal-tb".into());
+        }
         if let Some(physical) = self.logical_property(id, None, name) {
             return self.computed_value(id, &physical);
         }
@@ -7678,6 +7706,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             None => author
                 .or_else(|| self.ua_default(id, name))
                 .or_else(|| inherited.then(parent_computed).flatten()),
+        };
+        let v = if name == "math-depth" {
+            v.map(|s| self.computed_math_depth(id, &s))
+        } else {
+            v
         };
         // CSS Position 4 #top-styling: an element rendered in the top layer
         // whose specified `position` is not `absolute` or `fixed` computes to
@@ -9169,7 +9202,17 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             let decl =
                 properties::resolve_contextual_font_units(self, id, None, "font-size", &decl)
                     .unwrap_or(decl);
-            font_size_px_at(&decl, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
+            if decl.trim().eq_ignore_ascii_case("math") {
+                self.math_scale(id, parent_px)
+            } else {
+                font_size_px_at(&decl, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
+            }
+        } else if self.namespace_uri(id) == Some(mathml::NS)
+            && self.tag_name(id) != Some("math")
+            && self.math_default(id, self.tag_name(id).unwrap_or(""), "font-size")
+                != Some("inherit")
+        {
+            self.math_scale(id, parent_px)
         } else if let Some(size) = self.ua_font_size(id) {
             font_size_px_at(size, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
         } else {
@@ -9422,6 +9465,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// accumulated by `text_decoration`; font sizing also uses `ua_font_scale`.
     fn ua_default(&self, id: NodeId, name: &str) -> Option<String> {
         let tag = self.tag_name(id)?;
+        if self.namespace_uri(id) == Some(mathml::NS)
+            && let Some(value) = self.math_default(id, tag, name)
+        {
+            return Some(value.into());
+        }
         let v = match name {
             _ if let Some(value) = self.top_layer_ua_default(id, tag, name) => value,
             // HTML Rendering #phrasing-content-3 gives focused elements an
@@ -21058,6 +21106,9 @@ const PROPS: &[PropDef] = &[
     // baselines. The first pixel-native cut implements the interoperable CSS2
     // values in layout2 and retains unknown values as baseline.
     prop("vertical-align", false, true),
+    prop("math-depth", true, true),
+    prop("math-style", true, true),
+    prop("math-shift", true, true),
     prop("ruby-position", true, true),
     prop("ruby-align", true, true),
     prop("ruby-merge", true, true),
@@ -21409,6 +21460,8 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "color-scheme" => Some("normal"),
         "text-align-last" => Some("auto"),
         "vertical-align" => Some("baseline"),
+        "math-depth" => Some("0"),
+        "math-style" | "math-shift" => Some("normal"),
         "ruby-position" => Some("alternate"),
         "ruby-align" => Some("space-around"),
         "ruby-merge" => Some("separate"),
@@ -27824,6 +27877,7 @@ pub(crate) fn blockified_display(display: &str) -> String {
         "inline-grid" | "inline grid" => "grid".to_owned(),
         "inline-table" | "inline table" => "table".to_owned(),
         "inline list-item" | "inline flow list-item" => "list-item".to_owned(),
+        "inline math" => "block math".to_owned(),
         "ruby" | "inline ruby" => "block ruby".to_owned(),
         _ => display.to_owned(),
     }
