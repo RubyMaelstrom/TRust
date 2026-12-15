@@ -33,6 +33,8 @@ mod cookie_store_host;
 mod font_loading_host;
 #[path = "geometry_host.rs"]
 mod geometry_host;
+#[path = "hyperlink_download.rs"]
+mod hyperlink_download;
 #[path = "image_bitmap_host.rs"]
 mod image_bitmap_host;
 #[path = "image_host.rs"]
@@ -563,6 +565,10 @@ enum TrustJsHostTask {
         id: usize,
         ok: bool,
         timing: Option<TrustJsResourceTiming>,
+    },
+    DownloadDone {
+        traversable: TraversableId,
+        result: Result<Box<crate::download::DownloadOffer>, String>,
     },
     NavigateDone {
         id: usize,
@@ -1437,6 +1443,7 @@ struct HostState {
     selection_report: Option<(u64, crate::js::SelectionReport)>,
     /// Pointer Events #maybe-show-context-menu results awaiting delivery.
     context_menus: Vec<bool>,
+    download: hyperlink_download::State,
     /// Fullscreen API viewport changes for the frontend: `(request, true)`
     /// enters fullscreen and is answered with `PageCmd::FullscreenResult`;
     /// `(_, false)` restores the normal viewport.
@@ -1557,6 +1564,7 @@ struct TraversableHost {
     selection_serial: u32,
     selection_report: Option<(u64, crate::js::SelectionReport)>,
     context_menus: Vec<bool>,
+    download: hyperlink_download::State,
     fullscreen_requests: Vec<(u64, bool)>,
     file_picker_requests: Vec<crate::js::FilePickerRequest>,
     clipboard_requests: Vec<(u64, crate::js::ClipboardContents)>,
@@ -1596,6 +1604,7 @@ impl TraversableHost {
             selection_serial: 0,
             selection_report: None,
             context_menus: Vec::new(),
+            download: Default::default(),
             fullscreen_requests: Vec::new(),
             file_picker_requests: Vec::new(),
             clipboard_requests: Vec::new(),
@@ -1633,6 +1642,7 @@ impl TraversableHost {
             selection_serial,
             selection_report,
             context_menus,
+            download,
             fullscreen_requests,
             file_picker_requests,
             clipboard_requests,
@@ -1764,6 +1774,7 @@ impl HostState {
             selection_serial: 0,
             selection_report: None,
             context_menus: Vec::new(),
+            download: Default::default(),
             fullscreen_requests: Vec::new(),
             file_picker_requests: Vec::new(),
             file_picker_settlers: HashMap::new(),
@@ -2390,6 +2401,7 @@ impl RetainedMemory for HostState {
             selection_serial: _,
             selection_report: _,
             context_menus: _,
+            download: _,
             fullscreen_requests: _,
             file_picker_requests,
             file_picker_settlers: _,
@@ -7991,6 +8003,7 @@ mod desktop {
                     || state.private_responses.transferring()
                     // A once listener can be the page's last native input
                     // registration. Wait for its pending clipboard reply.
+                    || state.download.busy()
                     || !state.clipboard_settlers.is_empty()
                     || state.pending_resources > 0
                     || state.parser.refresh.as_ref().is_some_and(|refresh| refresh.directive.is_some())
@@ -11214,6 +11227,19 @@ mod desktop {
                 PageEvt::FullscreenRequest { request }
             } else {
                 PageEvt::FullscreenExit { request }
+            };
+            if events.blocking_send(event).is_err() {
+                return false;
+            }
+        }
+        if let Some(result) = page
+            .engine
+            .host_mut::<HostState>()
+            .and_then(|state| state.download.take_ready())
+        {
+            let event = match result {
+                Ok(offer) => PageEvt::Download(offer),
+                Err(error) => PageEvt::Trouble(vec![format!("Download failed: {error}")]),
             };
             if events.blocking_send(event).is_err() {
                 return false;
@@ -16611,6 +16637,102 @@ mod desktop {
             }
         }
 
+        async fn hyperlink_offer(html: &str, url: &str) -> Box<crate::download::DownloadOffer> {
+            let mut env = PageEnv::bare(url);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_owned(), env);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Download(offer)) => break offer,
+                        Some(PageEvt::Navigate(url, _) | PageEvt::Replace(url, _)) => {
+                            panic!("download navigated to {url}")
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("download failed: {errors:?}"),
+                        Some(_) => {}
+                        None => panic!("page closed before the download offer"),
+                    }
+                }
+            })
+            .await
+            .expect("no download offer")
+        }
+
+        #[tokio::test]
+        async fn hyperlink_download_keeps_the_blob_snapshot_and_respects_cancellation() {
+            let html = r#"<body><map><area id="area" download="../a.txt"></map>
+                <script>
+                    const link = document.getElementById("area");
+                    link.href = "data:text/plain,wrong";
+                    link.addEventListener("click", e => e.preventDefault(), {once:true});
+                    link.click();
+                    const blob = new Blob(["complete"], {type:"text/plain"});
+                    const url = URL.createObjectURL(blob);
+                    link.href = url;
+                    link.click();
+                    URL.revokeObjectURL(url);
+                    link.download = 'wrong';
+                </script>"#;
+            let offer = hyperlink_offer(html, "https://example.org/page").await;
+            assert_eq!(offer.suggested_filename, "a.txt");
+            assert_eq!(offer.content_type, "text/plain");
+            assert_eq!(offer.body, b"complete");
+            assert!(!offer.fetch_body);
+        }
+
+        #[tokio::test]
+        async fn hyperlink_download_sandbox_lasts_for_the_active_document() {
+            let html = r#"<body><iframe sandbox="allow-scripts allow-same-origin"></iframe>
+                <script>
+                    const frame = document.querySelector("iframe");
+                    const doc = frame.contentDocument;
+                    const blocked = doc.createElement("a");
+                    blocked.download = "wrong.txt";
+                    blocked.href = "data:text/plain,wrong";
+                    doc.body.appendChild(blocked);
+                    frame.removeAttribute("sandbox");
+                    blocked.click();
+                    const good = document.createElement("a");
+                    good.download = "right.txt";
+                    good.href = "data:text/plain,right";
+                    good.click();
+                </script>"#;
+            let offer = hyperlink_offer(html, "https://example.org/page").await;
+            assert_eq!(offer.suggested_filename, "right.txt");
+            assert_eq!(offer.body, b"right");
+        }
+
+        #[tokio::test]
+        async fn hyperlink_download_fetches_once_with_the_document_request_policy() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/from", server.local_addr().unwrap());
+            let exchange = tokio::spawn(async move {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let mut buf = vec![0; 8192];
+                let mut len = 0;
+                while !buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf[len..]).await.unwrap();
+                    assert_ne!(n, 0);
+                    len += n;
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: inline; filename=from-server.txt\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody").await.unwrap();
+                String::from_utf8_lossy(&buf[..len]).to_lowercase()
+            });
+            let offer = hyperlink_offer(
+                r#"<a href=/file download=fallback.txt rel=noreferrer>File</a>
+                <script>document.querySelector("a").click()</script>"#,
+                &url,
+            )
+            .await;
+            assert_eq!(offer.suggested_filename, "from-server.txt");
+            assert_eq!(offer.body, b"body");
+            assert!(!offer.fetch_body);
+            let request = exchange.await.unwrap();
+            assert!(request.starts_with("get /file "));
+            assert!(!request.contains("referer:"));
+        }
+
         /// The first top-level navigation (or planned form submission) `html` starts.
         async fn page_navigation(html: &str, url: &str) -> PageEvt {
             let (_handle, mut events) = spawn_page(html.to_string(), PageEnv::bare(url));
@@ -19416,6 +19538,7 @@ host_functions! {
     ("__svg_geometry", 5, guarded_svg_geometry, [0]),
     ("__dom_elements_from_point", 5, guarded_elements_from_point, [0]),
     ("__dom_image_map", 5, guarded_image_map, [0]),
+    ("__dom_download_link", 2, guarded_download_link, [0]),
     ("__dom_scroll_get", 2, guarded_scroll_get, [0]),
     ("__dom_scroll_set", 3, guarded_scroll_set, [0]),
     ("__dom_load_frame", 3, guarded_load_frame, [0]),
@@ -20338,6 +20461,7 @@ node_access_guards! {
     guarded_create_fragment = host_create_fragment, [0], Throw;
     guarded_elements_from_point = host_elements_from_point, [0], Throw;
     guarded_image_map = host_image_map, [0], Throw;
+    guarded_download_link = hyperlink_download::request, [0], Throw;
     guarded_append = host_append, [0, 1], Invalidate;
     guarded_insert_before = host_insert_before, [0, 1, 2], Invalidate;
     guarded_adopt = host_adopt, [0, 1], Invalidate;
@@ -29003,6 +29127,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         // has moved to another traversable since.
         TrustJsHostTask::NavigationTransferDone { .. } => return Some(TraversableId::default()),
         TrustJsHostTask::FontUse { traversable }
+        | TrustJsHostTask::DownloadDone { traversable, .. }
         | TrustJsHostTask::FontFaceDone { traversable, .. }
         | TrustJsHostTask::FontDone { traversable, .. }
         | TrustJsHostTask::StyleImportsDone { traversable, .. }
@@ -29087,6 +29212,11 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             settle_network_task(engine, id, move |_| Value::Bool(ok))?;
         }
 
+        TrustJsHostTask::DownloadDone { result, .. } => {
+            if let Some(state) = engine.host_mut::<HostState>() {
+                state.download.complete(result);
+            }
+        }
         TrustJsHostTask::StorageChange {
             context,
             id,
@@ -48607,7 +48737,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 288, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 293, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

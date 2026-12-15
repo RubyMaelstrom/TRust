@@ -154,6 +154,39 @@ impl DownloadOffer {
         })
     }
 
+    /// HTML #downloading-resources. A download initiated by a hyperlink
+    /// produces an offer only. It never commits a Document or automatically
+    /// opens a file. The single bounded fetch has already consumed the body.
+    pub(crate) fn hyperlink_response(
+        response: http::Response,
+        origin: &url::Origin,
+        proposed: &str,
+    ) -> Result<Self, String> {
+        let trusted = response.url.origin() == *origin;
+        // HTML #getting-the-suggested-filename. Never accept a cross-origin
+        // suggested basename without an explicit attachment disposition.
+        if !trusted && content_disposition(&response).as_deref() != Some("attachment") {
+            return Err(
+                "The download response was from another origin without an attachment disposition"
+                    .into(),
+            );
+        }
+        let use_proposed = !proposed.is_empty() && disposition_filename(&response).is_none();
+        let mut offer = Self::from_response(response, None);
+        if use_proposed {
+            offer.suggested_filename = sanitize_filename(proposed, &offer.content_type);
+        }
+        offer.content_length = Some(offer.body.len() as u64);
+        offer.fetch_body = false;
+        Ok(offer)
+    }
+
+    pub(crate) fn hyperlink_bytes(url: Url, proposed: &str, mime: String, bytes: Vec<u8>) -> Self {
+        let mut offer = Self::from_bytes(url, sanitize_filename(proposed, &mime), bytes);
+        offer.content_type = mime;
+        offer
+    }
+
     pub fn from_response(mut response: http::Response, referrer: Option<Url>) -> Self {
         let content_type = computed_mime_type(&response);
         let suggested_filename = suggested_filename(&response, &content_type);
@@ -509,8 +542,8 @@ pub(crate) fn content_disposition(response: &http::Response) -> Option<String> {
     (!disposition.is_empty()).then_some(disposition)
 }
 
-fn suggested_filename(response: &http::Response, mime: &str) -> String {
-    let from_header = header(&response.headers, "content-disposition").and_then(|value| {
+fn disposition_filename(response: &http::Response) -> Option<String> {
+    header(&response.headers, "content-disposition").and_then(|value| {
         let parts = disposition_parts(value);
         let mut plain = None;
         let mut extended = None;
@@ -527,7 +560,11 @@ fn suggested_filename(response: &http::Response, mime: &str) -> String {
             }
         }
         extended.or(plain)
-    });
+    })
+}
+
+fn suggested_filename(response: &http::Response, mime: &str) -> String {
+    let from_header = disposition_filename(response);
     let candidate = from_header
         .or_else(|| {
             response
@@ -1206,6 +1243,29 @@ mod tests {
             referrer: String::new(),
             referrer_policy: None,
         }
+    }
+
+    #[test]
+    fn hyperlink_download_checks_the_final_origin_and_never_refetches_empty_content() {
+        let other = Url::parse("https://other.test/").unwrap().origin();
+        let own = Url::parse("https://example.test/").unwrap().origin();
+        let plain = || response("text/plain", b"", vec![]);
+        assert!(DownloadOffer::hyperlink_response(plain(), &other, "test.txt").is_err());
+        let offer = DownloadOffer::hyperlink_response(plain(), &own, "../path/test.txt").unwrap();
+        assert_eq!(offer.suggested_filename, "test.txt");
+        assert_eq!(offer.content_length, Some(0));
+        assert!(!offer.fetch_body);
+        let mut attached = plain();
+        attached.headers.push((
+            "content-disposition".into(),
+            "attachment; filename=known.txt".into(),
+        ));
+        assert_eq!(
+            DownloadOffer::hyperlink_response(attached, &other, "ignored.txt")
+                .unwrap()
+                .suggested_filename,
+            "known.txt"
+        );
     }
 
     #[test]

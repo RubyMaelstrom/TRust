@@ -998,6 +998,7 @@ fn event_variant_name(event: &crate::js::PageEvt) -> &'static str {
         crate::js::PageEvt::ViewportScrolled { .. } => "ViewportScrolled",
         crate::js::PageEvt::WheelDefaultSettled => "WheelDefaultSettled",
         crate::js::PageEvt::PointerLock { .. } => "PointerLock",
+        crate::js::PageEvt::Download(_) => "Download",
         crate::js::PageEvt::Trouble(_) => "Trouble",
         crate::js::PageEvt::Settled => "Settled",
         crate::js::PageEvt::Focused { .. } => "Focused",
@@ -4851,6 +4852,14 @@ impl BrowserController {
                     self.send_live(crate::js::PageCmd::FullscreenResult { request, ok: true });
                     false
                 }
+            }
+            PageEvt::Download(offer) => {
+                if self.download_offer.is_some() {
+                    return false;
+                }
+                self.status = format!("Download · {}", offer.summary());
+                self.download_offer = Some(*offer);
+                true
             }
             PageEvt::FilePicker(request) => {
                 if self.file_picker_available {

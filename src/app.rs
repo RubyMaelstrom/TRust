@@ -6952,6 +6952,11 @@ impl App {
                         });
                     }
                 }
+                Some(PageEvt::Download(offer)) => {
+                    if self.file_dialog.is_none() {
+                        self.file_dialog = Some(FileDialog { offer: *offer, selected: 0 });
+                    }
+                }
                 Some(PageEvt::FilePicker(request)) => self.open_file_picker(request),
                 Some(PageEvt::PointerLock { request, node, .. }) => {
                     if node.is_some()

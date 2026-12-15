@@ -21638,6 +21638,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const control = child && trustOf(child);
         return !!(control && control !== trust && control.unloading());
     }
+    // HTML #parse-a-sandboxing-directive. These flags are a property of the
+    // loaded Document. Removing sandbox does not change the active flags.
+    function sandboxedDownloads() {
+        if (!realmRootFrame) return false;
+        const sandbox = __dom_get_attr(nodeIds.get(realmRootFrame), "sandbox");
+        if (sandbox !== null && !/(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox)) return true;
+        const parent = cfg.parentWindow && trustOf(cfg.parentWindow);
+        return !!(parent && parent.downloadsBlocked);
+    }
+    trust.downloadsBlocked = sandboxedDownloads();
     function followHyperlink(anchor, newTab = null, suffix = "") {
         const raw = anchor.getAttribute("href");
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
@@ -21650,6 +21660,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!parsed) return null;
         if (!parsed[0]) return null;
         const url = String(parsed[0]) + suffix;
+        if (anchor.hasAttribute("download")) {
+            // HTML #downloading-resources. Retain the resource now: an
+            // immediate URL.revokeObjectURL() must not lose a started read.
+            if (!trust.downloadsBlocked && documentFullyActive(anchor.ownerDocument)
+                && (anchor.localName === "a" || anchor.isConnected))
+                __dom_download_link(nodeIds.get(anchor), url);
+            return null;
+        }
         if (/^javascript:/i.test(url)) return null;
 
         const rawTarget = elementTarget(anchor);
@@ -26454,7 +26472,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // p [ReflectPositive], f [ReflectPositiveWithFallback], S
     // [ReflectSetter] (the getter steps are defined separately below).
     // HTML #attr-iframe-sandbox: the sandboxing flags TRust enforces.
-    const IFRAME_SANDBOX_SUPPORTED = ["allow-pointer-lock", "allow-same-origin"];
+    const IFRAME_SANDBOX_SUPPORTED = ["allow-downloads", "allow-pointer-lock", "allow-same-origin"];
     const REFLECTED_ATTRIBUTES = [
         ["HTMLElement","title",0,"s"], ["HTMLElement","lang",0,"s"], ["HTMLElement","inert",0,"b"],
         ["HTMLElement","accessKey",0,"s"], ["HTMLElement","writingSuggestions",0,"s","S"],
@@ -30177,6 +30195,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         internalsFor(realmRootFrame).contentDoc = new FrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
+        trust.downloadsBlocked = sandboxedDownloads();
         trust.activeParserWasAborted = false;
         documentStreamGeneration = 0;
         documentReferrers.set(g.document, referrer);

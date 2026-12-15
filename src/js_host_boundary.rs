@@ -125,6 +125,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__svg_geometry", 5),
     ("__dom_elements_from_point", 5),
     ("__dom_image_map", 5),
+    ("__dom_download_link", 2),
     ("__dom_scroll_get", 2),
     ("__dom_scroll_set", 3),
     ("__dom_set_attr", 3),

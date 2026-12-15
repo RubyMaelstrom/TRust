@@ -1132,6 +1132,8 @@ pub enum PageEvt {
     /// HTML #show-the-picker,-if-applicable: display a file prompt and answer with
     /// `PageCmd::FilePickerResult`. A frontend without a picker answers `None` (dismissed).
     FilePicker(FilePickerRequest),
+    /// HTML #downloading-resources. A user decision independent of page navigation.
+    Download(Box<crate::download::DownloadOffer>),
     Trouble(Vec<String>),
     Settled,
     /// The top-level Document's title (HTML #document.title) changed.
@@ -2066,6 +2068,11 @@ fn clickable_set_in(
             // HTML #the-a-element: keep the original image click target and
             // derive ismap coordinates only for an uncancelled activation.
             Some("img") if dom.attr(node, "ismap").is_some() => true,
+            Some("a" | "area")
+                if dom.attr(node, "download").is_some() && dom.attr(node, "href").is_some() =>
+            {
+                true
+            }
             Some("summary") if dom.is_details_summary(node) => true,
             Some(_) => {
                 dom.attr(node, "onclick").is_some() || dom.attr(node, "role") == Some("button")
