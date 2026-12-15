@@ -3,9 +3,102 @@
 //! node document participates. Its href getter still uses the live fallback.
 
 use super::{Dom, NodeId};
+use crate::http::embedding::BasePolicy;
 use url::Url;
 
 impl Dom {
+    // HTML #attr-meta-http-equiv-content-security-policy takes a snapshot at
+    // insertion. Removing or modifying the meta element cannot relax it.
+    pub(super) fn note_base_policy_meta(&mut self, node: NodeId) {
+        if !self
+            .attr(node, "http-equiv")
+            .is_some_and(|s| s.eq_ignore_ascii_case("content-security-policy"))
+            || self.namespace_uri(node) != Some("http://www.w3.org/1999/xhtml")
+            || !self.nodes[node].parent.is_some_and(|p| {
+                self.tag_name(p) == Some("head")
+                    && self.namespace_uri(p) == Some("http://www.w3.org/1999/xhtml")
+            })
+        {
+            return;
+        }
+        let doc = self.nodes[node].owner_document;
+        if self.tree_scope(node) != doc {
+            return;
+        }
+        let Some(policy) = self
+            .attr(node, "content")
+            .and_then(|s| BasePolicy::parse(s, false))
+        else {
+            return;
+        };
+        if self
+            .properties
+            .base_policies
+            .get(&doc)
+            .is_some_and(|policies| policies.contains(&policy))
+        {
+            return;
+        }
+        // A policy takes effect prospectively. A previously frozen base is
+        // not reconsidered until the first base or its href changes.
+        if self.has_base_elements
+            && let Some(fallback) = self
+                .properties
+                .document_bases
+                .get(&doc)
+                .or(self.doc_url.as_ref())
+                .cloned()
+            && let Some(first) = self.first_base_href(doc)
+            && self.descendants(doc).find(|&n| n == first || n == node) == Some(first)
+        {
+            self.freeze_document_base(doc, &fallback);
+        }
+        self.properties
+            .base_policies
+            .entry(doc)
+            .or_default()
+            .push(policy);
+    }
+
+    pub(crate) fn add_base_policies(&mut self, document: NodeId, policies: Vec<BasePolicy>) {
+        if !policies.is_empty() {
+            self.properties
+                .base_policies
+                .entry(document)
+                .or_default()
+                .extend(policies);
+        }
+    }
+
+    pub(crate) fn inherited_base_policies(&self, frame: NodeId) -> Vec<BasePolicy> {
+        self.properties
+            .base_policies
+            .get(&self.nodes[frame].owner_document)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn read_base_url(
+        &mut self,
+        document: NodeId,
+        fallback: &Url,
+    ) -> (Option<Url>, Vec<BasePolicy>) {
+        if !self.properties.base_policies.contains_key(&document)
+            || self.properties.frozen_bases.contains_key(&document)
+        {
+            return (self.base_for_document(document, fallback), Vec::new());
+        }
+        let Some(first) = self.first_base_href(document) else {
+            return (None, Vec::new());
+        };
+        let mut reports = Vec::new();
+        let base = self.resolve_first_base(document, first, fallback, Some(&mut reports));
+        self.properties
+            .frozen_bases
+            .insert(document, (first, base.clone()));
+        (Some(base), reports)
+    }
+
     pub(crate) fn first_base_with(&self, document: NodeId, attribute: &str) -> Option<NodeId> {
         if !self.has_base_elements {
             return None;
@@ -41,10 +134,16 @@ impl Dom {
         {
             return Some(value.clone());
         }
-        Some(self.resolve_first_base(document, base, fallback))
+        Some(self.resolve_first_base(document, base, fallback, None))
     }
 
-    fn resolve_first_base(&self, document: NodeId, base: NodeId, fallback: &Url) -> Url {
+    fn resolve_first_base(
+        &self,
+        document: NodeId,
+        base: NodeId,
+        fallback: &Url,
+        mut reports: Option<&mut Vec<BasePolicy>>,
+    ) -> Url {
         let href = self
             .get_attribute_ns(base, None, "href")
             .unwrap_or_default();
@@ -56,6 +155,28 @@ impl Dom {
         )
         .ok()
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+        .filter(|url| {
+            let Some(list) = self.properties.base_policies.get(&document) else {
+                return true;
+            };
+            let origin = self
+                .properties
+                .document_bases
+                .get(&document)
+                .unwrap_or(fallback)
+                .origin();
+            for policy in list {
+                if !policy.permits(url, &origin) {
+                    if let Some(queue) = reports.as_mut() {
+                        queue.push(policy.clone());
+                    }
+                    if !policy.report_only {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
         .unwrap_or_else(|| fallback.clone())
     }
 
@@ -67,7 +188,7 @@ impl Dom {
                 .get(&document)
                 .is_none_or(|(id, _)| *id != base)
         {
-            let value = self.resolve_first_base(document, base, fallback);
+            let value = self.resolve_first_base(document, base, fallback, None);
             self.properties.frozen_bases.insert(document, (base, value));
         }
     }

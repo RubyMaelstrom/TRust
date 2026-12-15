@@ -246,6 +246,7 @@ pub struct PageEnv {
     /// the navigation response's `Referrer-Policy` header, or cloned from the
     /// initiator for a local URL (HTML #determining-navigation-params-policy-container).
     pub(crate) referrer_policy: crate::referrer_policy::ReferrerPolicy,
+    pub(crate) base_policies: Vec<crate::http::embedding::BasePolicy>,
     /// HTML #dom-document-referrer: the navigation request's final referrer, or empty.
     pub(crate) referrer: String,
     /// Fullscreen API #fullscreen-is-supported: whether the frontend can
@@ -342,6 +343,7 @@ impl PageEnv {
             document_encoding: encoding_rs::UTF_8,
             content_type: String::from("text/html"),
             referrer_policy: Default::default(),
+            base_policies: Vec::new(),
             referrer: String::new(),
             fullscreen_supported: true,
             traversable: TraversableState::SHOWN,

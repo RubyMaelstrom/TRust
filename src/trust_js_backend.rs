@@ -3735,6 +3735,7 @@ mod desktop {
             fullscreen_supported: env.fullscreen_supported,
             traversable: env.traversable,
             referrer_policy: env.referrer_policy,
+            base_policies: env.base_policies.clone(),
             referrer: env.referrer.clone(),
             #[cfg(test)]
             test_cross_origin_isolated: env.test_cross_origin_isolated,
@@ -6735,6 +6736,7 @@ mod desktop {
             dom.set_doc_url(url::Url::parse(&env.url).ok());
             let document = dom.document();
             dom.set_document_encoding(document, env.document_encoding);
+            dom.add_base_policies(document, env.base_policies.clone());
             // Graphical frontends play media inline; the terminal offers an
             // external player instead.
             dom.set_inline_media(!env.terminal_presentation);
@@ -22749,8 +22751,13 @@ fn navigation_result_value<'s>(
         }
         _ => Value::Null,
     };
+    let base_policies = crate::http::embedding::BasePolicy::headers(&details.response.headers);
     let result = trust_js_fetch_result(details.response);
     let result = host_fetch_result_value(ctx, result);
+    if !base_policies.is_empty() {
+        let policies = serde_json::to_string(&base_policies).expect("base policies serialize");
+        ctx.member_set(&result, "11", ctx.string(policies))?;
+    }
     ctx.member_set(&result, "5", ctx.string(final_url))?;
     ctx.member_set(&result, "6", ctx.string(referrer))?;
     ctx.member_set(&result, "7", timing)?;
@@ -30225,8 +30232,14 @@ fn host_document_base<'s>(
         dom.borrow_mut().freeze_document_base(document, &fallback);
         return Ok(Value::Undefined);
     }
-    let base = dom.borrow().base_for_document(document, &fallback);
-    Ok(base.map_or(Value::Null, |base| ctx.string(String::from(base))))
+    let (base, reports) = dom.borrow_mut().read_base_url(document, &fallback);
+    let value = base.map_or(Value::Null, |base| ctx.string(String::from(base)));
+    if reports.is_empty() {
+        return Ok(value);
+    }
+    let reports = serde_json::to_string(&reports).expect("base policy violations serialize");
+    let reports = ctx.string(reports);
+    Ok(ctx.make_array(vec![value, reports]))
 }
 
 /// DOM #dom-document-characterset: the name of a document's encoding.
@@ -35397,6 +35410,15 @@ fn host_load_frame<'s>(
         }
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
+            let policies = match args.get(5).map(|v| v.kind()) {
+                Some(ValueKind::Bool(true)) => dom.inherited_base_policies(frame),
+                _ => args
+                    .get(5)
+                    .and_then(Value::as_text)
+                    .and_then(|json| serde_json::from_str(json.as_ref()).ok())
+                    .unwrap_or_default(),
+            };
+            dom.add_base_policies(document, policies);
         }
         if let Some(state) = ctx.host_mut::<HostState>() {
             state
@@ -66733,6 +66755,34 @@ mod tests {
         let node_type = eval_test_value(&mut engine, "document.nodeType", "node type").unwrap();
         assert_eq!(node_type.as_num_opt(), Some(9.0));
         assert_eq!(crate::dom::DOCUMENT, 0);
+    }
+
+    #[test]
+    fn base_uri_admission_and_violation_events_are_per_document() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r##"
+            const check=(ok,label)=>{if(!ok)throw Error(label)};
+            const meta=document.createElement("meta");
+            meta.httpEquiv="Content-Security-Policy";meta.content="base-uri 'self'";
+            document.head.append(meta);meta.remove();
+            const log=[];
+            document.addEventListener("securitypolicyviolation", e=>{
+                check(e instanceof SecurityPolicyViolationEvent && e.isTrusted && e.composed && e.bubbles,"policy event");
+                log.push([e.disposition,e.blockedURI,e.effectiveDirective,e.violatedDirective].join("/"));
+            });
+            const b=document.createElement("base"); b.href="https://other.test/";
+            document.head.append(b);
+            check(!log.length && document.baseURI===document.URL && document.baseURI===document.URL,"blocked URL "+document.baseURI);
+            check(b.href==="https://other.test/","getter exposes URL");
+            for(let i=0;i<10 && __trust.hasPlatformTask();i++) __trust.runPlatformTask();
+            check(log.join()==="enforce/inline/base-uri/base-uri","event once "+log);
+            b.href="/ok/";
+            check(document.baseURI===location.origin+"/ok/","allowed URL");
+            const child=document.createElement("iframe");
+            child.srcdoc="<base href='https://other.test/private/'>";
+            document.body.append(child);__trust.hydrateFrames();
+            check(child.contentDocument.baseURI===document.baseURI,"inherited restrictions "+child.contentDocument.baseURI);
+        "##,"base-uri policy").unwrap();
     }
 
     #[test]

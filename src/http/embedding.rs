@@ -155,12 +155,117 @@ fn matches_source(source: &str, ancestor: &Origin, destination: &Origin) -> bool
     host.eq_ignore_ascii_case(domain)
 }
 
+/// The part of a CSP list used by HTML #set-the-frozen-base-url. CSP3
+/// #directive-base-uri has no default-src fallback. Each enforced policy
+/// must permit the URL, and report-only policies never block it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct BasePolicy {
+    pub(crate) text: String,
+    pub(crate) report_only: bool,
+}
+
+impl BasePolicy {
+    pub(crate) fn parse(text: &str, report_only: bool) -> Option<Self> {
+        base_sources(text)?;
+        Some(Self {
+            text: text.trim_ascii().to_owned(),
+            report_only,
+        })
+    }
+
+    pub(crate) fn headers(headers: &[(String, String)]) -> Vec<Self> {
+        let mut list = Vec::new();
+        for (name, value) in headers {
+            let report_only = name.eq_ignore_ascii_case("content-security-policy-report-only");
+            if report_only || name.eq_ignore_ascii_case("content-security-policy") {
+                list.extend(value.split(',').filter_map(|s| Self::parse(s, report_only)));
+            }
+        }
+        list
+    }
+
+    pub(crate) fn permits(&self, url: &url::Url, document: &Origin) -> bool {
+        let origin = url.origin();
+        base_sources(&self.text).is_none_or(|mut sources| {
+            sources.any(|source| {
+                if source == "*" || source.eq_ignore_ascii_case("'self'") {
+                    return matches_source(source, &origin, document);
+                }
+                if let Some(scheme) = source.strip_suffix(':') {
+                    return !scheme.contains('/') && scheme_matches(scheme, url.scheme());
+                }
+                let authority_start = source.find("://").map_or(0, |i| i + 3);
+                let path_at = source[authority_start..]
+                    .find('/')
+                    .map_or(source.len(), |i| authority_start + i);
+                let (host, path) = source.split_at(path_at);
+                !host.is_empty()
+                    && matches_source(host, &origin, document)
+                    && path_matches(path, url.path())
+            })
+        })
+    }
+}
+
+fn base_sources(text: &str) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+    text.split(';')
+        .filter(|s| s.is_ascii())
+        .find_map(|directive| {
+            let mut tokens = directive.split_ascii_whitespace();
+            tokens
+                .next()?
+                .eq_ignore_ascii_case("base-uri")
+                .then_some(tokens)
+        })
+}
+
+// CSP3 #match-paths: split before percent decoding. A final slash denotes
+// a directory, so a path prefix cannot consume a partial path component.
+fn path_matches(pattern: &str, path: &str) -> bool {
+    if pattern.is_empty() || (pattern == "/" && path.is_empty()) {
+        return true;
+    }
+    let prefix = pattern.ends_with('/');
+    let mut target = path.split('/');
+    for a in pattern.strip_suffix('/').unwrap_or(pattern).split('/') {
+        let Some(b) = target.next() else { return false };
+        if a != b
+            && crate::url_bytes::percent_decode_bytes(a)
+                != crate::url_bytes::percent_decode_bytes(b)
+        {
+            return false;
+        }
+    }
+    target.next().is_some() == prefix
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn origin(url: &str) -> Origin {
         url::Url::parse(url).unwrap().origin()
+    }
+
+    #[test]
+    fn base_uri_checks_each_policy_and_percent_decodes_path_components() {
+        let own = origin("https://example.test/");
+        let list = BasePolicy::headers(&[
+            ("Content-Security-Policy".into(), "default-src 'none'; base-uri 'self' https://*.cdn.test:00443/a%20b/; base-uri *, base-uri https:".into()),
+            ("content-security-policy-report-only".into(), "base-uri 'none'".into()),
+            ("content-security-policy".into(), "default-src 'none'".into()),
+        ]);
+        assert_eq!(list.len(), 3);
+        let allowed = |i: usize, url: &str| list[i].permits(&url::Url::parse(url).unwrap(), &own);
+        assert!(allowed(0, "https://example.test/"));
+        assert!(allowed(0, "https://x.cdn.test/a%20b/x"));
+        assert!(!allowed(0, "https://x.cdn.test/a%20b%2Fx"));
+        assert!(!allowed(0, "https://x.cdn.test/a%20b"));
+        assert!(!allowed(0, "https://cdn.test/a%20b/x"));
+        assert!(!allowed(0, "https://example.org/"));
+        assert!(allowed(1, "https://example.org/"));
+        assert!(!allowed(2, "https://example.test/"));
+        assert!(list[2].report_only);
     }
 
     #[test]

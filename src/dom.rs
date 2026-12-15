@@ -5257,6 +5257,9 @@ impl Dom {
         }
         self.nodes[parent].last_child = Some(child);
         self.child_collection_changed(parent, child, true);
+        if self.tag_name(child) == Some("meta") {
+            self.note_base_policy_meta(child);
+        }
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -14297,6 +14300,7 @@ impl Dom {
         while let Some(node) = stack.pop() {
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
+                self.note_base_policy_meta(node);
             } else if !self.properties.frozen_bases.is_empty()
                 && self.tag_name(node) == Some("base")
             {

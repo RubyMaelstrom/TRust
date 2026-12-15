@@ -8234,6 +8234,7 @@ async fn execute_js_with_presentation(
     let sheets: std::sync::Arc<[PageSheet]> = sheets.into();
     let env = crate::js::PageEnv {
         referrer_policy: response_referrer_policy(&response),
+        base_policies: crate::http::embedding::BasePolicy::headers(&response.headers),
         referrer: response.referrer.clone(),
         url: response.url.to_string(),
         navigation_timing: response.timing.clone(),

@@ -109,6 +109,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A frame's navigation response `Referrer-Policy` (HTML #creating-a-policy-
     // container-from-a-fetch-response), for the Document the response creates.
     const frameResponsePolicies = new WeakMap();
+    const frameBasePolicies = new WeakMap();
     // HTML #dom-document-lastmodified: the source's last modification time
     // (ms since the epoch) for documents loaded with one.
     const documentLastModified = new WeakMap();
@@ -4341,6 +4342,59 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     finishInterface(ErrorEvent, "ErrorEvent", ["message", "filename", "lineno", "colno", "error"]);
 
+    // CSP3 #securitypolicyviolationevent. Shared by Window and Worker.
+    class SecurityPolicyViolationEvent extends BaseEvent {
+        constructor(type, eventInitDict = undefined) {
+            requireType(arguments.length, "SecurityPolicyViolationEvent");
+            type = domString(type);
+            const init = dictionary(eventInitDict, "SecurityPolicyViolationEventInit");
+            const base = eventInit(init), fields = {};
+            let value;
+            value = init === null ? undefined : init.blockedURI;
+            fields.blockedURI = value === undefined ? "" : usvString(value);
+            value = init === null ? undefined : init.columnNumber;
+            fields.columnNumber = value === undefined ? 0 : unsignedLong(value);
+            value = init === null ? undefined : init.disposition;
+            fields.disposition = value === undefined ? "enforce" : domString(value);
+            if (fields.disposition !== "enforce" && fields.disposition !== "report")
+                throw new TypeErrorCtor("Invalid policy disposition");
+            value = init === null ? undefined : init.documentURI;
+            fields.documentURI = value === undefined ? "" : usvString(value);
+            value = init === null ? undefined : init.effectiveDirective;
+            fields.effectiveDirective = value === undefined ? "" : domString(value);
+            value = init === null ? undefined : init.lineNumber;
+            fields.lineNumber = value === undefined ? 0 : unsignedLong(value);
+            value = init === null ? undefined : init.originalPolicy;
+            fields.originalPolicy = value === undefined ? "" : domString(value);
+            value = init === null ? undefined : init.referrer;
+            fields.referrer = value === undefined ? "" : usvString(value);
+            value = init === null ? undefined : init.sample;
+            fields.sample = value === undefined ? "" : domString(value);
+            value = init === null ? undefined : init.sourceFile;
+            fields.sourceFile = value === undefined ? "" : usvString(value);
+            value = init === null ? undefined : init.statusCode;
+            fields.statusCode = value === undefined ? 0 : unsignedShort(value);
+            value = init === null ? undefined : init.violatedDirective;
+            fields.violatedDirective = value === undefined ? "" : domString(value);
+            super(type, base);
+            record(this).policyViolation = fields;
+        }
+        get blockedURI() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").blockedURI; }
+        get columnNumber() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").columnNumber; }
+        get disposition() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").disposition; }
+        get documentURI() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").documentURI; }
+        get effectiveDirective() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").effectiveDirective; }
+        get lineNumber() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").lineNumber; }
+        get originalPolicy() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").originalPolicy; }
+        get referrer() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").referrer; }
+        get sample() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").sample; }
+        get sourceFile() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").sourceFile; }
+        get statusCode() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").statusCode; }
+        get violatedDirective() { return state(this, "policyViolation", "SecurityPolicyViolationEvent").violatedDirective; }
+    }
+    finishInterface(SecurityPolicyViolationEvent, "SecurityPolicyViolationEvent",
+        ["blockedURI","columnNumber","disposition","documentURI","effectiveDirective","lineNumber","originalPolicy","referrer","sample","sourceFile","statusCode","violatedDirective"]);
+
     class CloseEvent extends BaseEvent {
         constructor(type, eventInitDict = undefined) {
             requireType(arguments.length, "CloseEvent");
@@ -4407,7 +4461,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const slots = isObject(value) ? apply(weakGet, internals, [value]) : undefined;
         return !!(slots && slots.errorEvent);
     };
-    g.__html_events_api = {MessageEvent, ErrorEvent, CloseEvent, errorInformation, isErrorEvent};
+    g.__html_events_api = {MessageEvent, ErrorEvent, CloseEvent, SecurityPolicyViolationEvent, errorInformation, isErrorEvent};
     })(globalThis);
     /*__HTML_EVENTS_END__*/
     const htmlEventsAPI = g.__html_events_api;
@@ -5517,7 +5571,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (internalsOf(frame).contentDoc) detachListenerTarget(internalsOf(frame).contentDoc);
         internalsFor(frame).contentDoc = undefined;
         internalsFor(frame).contentWin = undefined;
-        __dom_load_frame(nodeIds.get(frame), "", nodeBaseHref(frame));
+        __dom_load_frame(nodeIds.get(frame), "", nodeBaseHref(frame), false, "UTF-8", true);
         for (let i = 0; i < replacedRoots.length; i++)
             syncWrapperSubtreeRetention(nodeIds.get(replacedRoots[i]));
 
@@ -5584,7 +5638,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (const root of replacedRoots) destroyFrameNavigablesIn(root);
         }
         __dom_load_frame(nodeIds.get(frame), String(markup == null ? "" : markup), base,
-            isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding);
+            isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
+            frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl));
+        frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
             syncWrapperSubtreeRetention(nodeIds.get(replacedRoots[i]));
 
@@ -5950,6 +6006,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // record without them carries text already decoded as UTF-8 (r[2]).
         const body = r[3] instanceof ArrayBuffer || ArrayBuffer.isView(r[3]) ? r[3] : (r[2] || "");
         frameResponsePolicies.set(frame, typeof r[9] === "string" ? r[9] : "");
+        if (typeof r[11] === "string") frameBasePolicies.set(frame,r[11]);
         loadFrameResource(frame, body, r[1], finalURL, generation, r[6] || "", r[7]);
     }
     // HTML #the-object-element, #the-embed-element. These are resource
@@ -6091,6 +6148,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10]});
             else frameResponseOrigins.delete(element);
             frameResponsePolicies.set(element,typeof response[9] === "string" ? response[9] : "");
+            if (typeof response[11] === "string") frameBasePolicies.set(element,response[11]);
             embeddedChildren(element);
             if (/^about:blank(?:[?#]|$)/.test(target))
                 loadFrameMarkup(element,"",nodeBaseHref(element),target,generation);
@@ -9204,7 +9262,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const name = nodeLocalName(element);
             if (name === "script") maybeRunScript(element);
             else if (name === "link") maybeLoadStylesheet(element);
-            else baseHrefCache = null;
+            else {
+                baseHrefCache = null;
+                baseForDocument(__dom_owner_document(element));
+            }
         }
     }
     // DOM #concept-node-insert for one validated non-fragment node, before
@@ -21744,8 +21805,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function baseForDocument(document) {
         const fallback = fallbackBaseURL(document);
         const first = __dom_document_base(nodeIds.get(document), fallback, false);
+        if (first && typeof first !== "string") {
+            // CSP3 #directive-base-uri sets a violation's resource to
+            // "inline". Queue one event per policy on the owning Document.
+            const violations = initialNavigationParse(first[1]);
+            const owner = document.defaultView;
+            if (owner) trustOf(owner)?.reportBaseViolations(document, violations);
+            return first[0];
+        }
         return first ?? internalsOf(document).baseURLOverride ?? fallback;
     }
+    function reportURL(value) {
+        if (!value) return "";
+        const url = __url_parse(value, null);
+        if (!url) return "";
+        if (url[1] !== "https:" && url[1] !== "http:") return url[1].slice(0, -1);
+        return url[1] + "//" + url[2] + url[5] + url[6];
+    }
+    trust.reportBaseViolations = function (document, policies) {
+        const documentURI = reportURL(documentURLs.get(document));
+        const referrer = reportURL(documentReferrers.get(document));
+        for (const policy of policies) {
+            __queue_dom_task(() => {
+                if (g.document !== document) return;
+                const event = createTrustedEvent(htmlEventsAPI.SecurityPolicyViolationEvent,
+                    "securitypolicyviolation", {bubbles:true, composed:true, blockedURI:"inline",
+                        documentURI, referrer, effectiveDirective:"base-uri", violatedDirective:"base-uri",
+                        originalPolicy:policy.text, disposition:policy.report_only ? "report" : "enforce"});
+                dispatch(document, event, false);
+            });
+        }
+    };
     function documentBaseURL(frame) {
         if (frame === realmRootFrame && windowAttributes.document)
             return baseForDocument(windowAttributes.document);
@@ -25210,7 +25300,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             optionSelectedAttributeChanged(element, true);
         else if (lower === "checked" && localName === "input" && htmlElementName(element) === "input")
             inputCheckedAttributeChanged(element, true);
-        if (n === "href" && localName === "base") baseHrefCache = null;
+        if (n === "href" && localName === "base") {
+            baseHrefCache = null;
+            if (element.isConnected) baseForDocument(__dom_owner_document(element));
+        }
         if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, v);
         // DOM §4.2.2.4: changing a light child's `slot`, or a slot's
@@ -25267,7 +25360,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             optionSelectedAttributeChanged(element, false);
         else if (lower === "checked" && localName === "input" && htmlElementName(element) === "input")
             inputCheckedAttributeChanged(element, false);
-        if (n === "href" && localName === "base") baseHrefCache = null;
+        if (n === "href" && localName === "base") {
+            baseHrefCache = null;
+            if (element.isConnected) baseForDocument(__dom_owner_document(element));
+        }
         if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, null);
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
