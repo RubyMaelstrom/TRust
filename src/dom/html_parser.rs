@@ -136,6 +136,7 @@ impl HtmlParser {
         let sink = Sink {
             dom,
             allow_declarative_shadow_roots: true,
+            filter: None,
             live_effects: Some(LiveEffects {
                 document,
                 ..LiveEffects::default()

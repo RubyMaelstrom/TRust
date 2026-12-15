@@ -134,6 +134,10 @@ pub struct TreeBuilder<Handle, Sink> {
 
     element_creation_hook: Cell<Option<ElementCreationHook<Handle>>>,
 
+    /// HTML adoption agency: a sanitizing sink needs to retarget consecutive
+    /// replaced elements directly below a reconstructed formatting element.
+    pub after_formatting_reconstruction: Option<fn(&Sink, &Handle, &[Handle])>,
+
     /// Insertion mode.
     mode: Cell<InsertionMode>,
 
@@ -201,6 +205,7 @@ where
             opts,
             sink,
             element_creation_hook: Cell::new(None),
+            after_formatting_reconstruction: None,
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes: Default::default(),
@@ -242,6 +247,7 @@ where
             opts,
             sink,
             element_creation_hook: Cell::new(None),
+            after_formatting_reconstruction: None,
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes,
@@ -619,7 +625,10 @@ where
             },
 
             tokenizer::TagToken(x) => Token::Tag(x),
-            tokenizer::CommentToken(x) => Token::Comment(x),
+            tokenizer::CommentToken(x) => Token::Comment(CommentOrInstruction::Comment(x)),
+            tokenizer::Token::ProcessingInstruction(target, data) => {
+                Token::Comment(CommentOrInstruction::Instruction(target, data))
+            }
             tokenizer::NullCharacterToken => Token::NullCharacter,
             tokenizer::EOFToken => Token::Eof,
 
@@ -1009,6 +1018,11 @@ where
             self.open_elems
                 .borrow_mut()
                 .insert(new_furthest_block_index + 1, new_element);
+            if let Some(update) = self.after_formatting_reconstruction {
+                let stack = self.open_elems.borrow();
+                let position = new_furthest_block_index + 1;
+                update(&self.sink, &stack[position], &stack[position + 1..]);
+            }
 
             // 20.
         }
@@ -1416,22 +1430,29 @@ where
         ProcessResult::Done
     }
 
-    fn append_comment(&self, text: StrTendril) -> ProcessResult<Handle> {
-        let comment = self.sink.create_comment(text);
+    fn create_comment_or_instruction(&self, token: CommentOrInstruction) -> Handle {
+        match token {
+            CommentOrInstruction::Comment(text) => self.sink.create_comment(text),
+            CommentOrInstruction::Instruction(target, data) => self.sink.create_pi(target, data),
+        }
+    }
+
+    fn append_comment(&self, text: CommentOrInstruction) -> ProcessResult<Handle> {
+        let comment = self.create_comment_or_instruction(text);
         self.insert_appropriately(AppendNode(comment), None);
         ProcessResult::Done
     }
 
-    fn append_comment_to_doc(&self, text: StrTendril) -> ProcessResult<Handle> {
-        let comment = self.sink.create_comment(text);
+    fn append_comment_to_doc(&self, text: CommentOrInstruction) -> ProcessResult<Handle> {
+        let comment = self.create_comment_or_instruction(text);
         self.sink.append(&self.doc_handle, AppendNode(comment));
         ProcessResult::Done
     }
 
-    fn append_comment_to_html(&self, text: StrTendril) -> ProcessResult<Handle> {
+    fn append_comment_to_html(&self, text: CommentOrInstruction) -> ProcessResult<Handle> {
         let open_elems = self.open_elems.borrow();
         let target = html_elem(&open_elems);
-        let comment = self.sink.create_comment(text);
+        let comment = self.create_comment_or_instruction(text);
         self.sink.append(target, AppendNode(comment));
         ProcessResult::Done
     }

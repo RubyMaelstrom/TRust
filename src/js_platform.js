@@ -9114,20 +9114,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // and #unsafely-set-html: fragment-parse `markup` (with declarative
     // shadow roots when `declarative`), then replace all of the element's
     // (a template's contents', a shadow root's) children with the result.
-    function replaceAllWithMarkup(target, markup, declarative) {
-        checkFragmentMarkup(target, markup);
+    function replaceAllWithMarkup(target, markup, declarative, sanitizer) {
+        if (!declarative) checkFragmentMarkup(target, markup);
         rangesReplaceChildren(target);
         const id = nodeIds.get(target);
         const removedRoots = __dom_children(id);
         const removedWrapperIds = snapshotRemovedWrapperSubtrees(target, removedRoots);
         if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
         const removed = MO.length ? Array.from(target.childNodes) : null;
-        const resources = __dom_set_inner_html(id, markup, false, undefined, declarative);
+        const resources = __dom_set_inner_html(id, markup, false, undefined, declarative, sanitizer);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
         syncKnownWrapperRetention(removedWrapperIds, false);
         baseHrefCache = null;
         insertionResourceSteps(resources);
-        if (ceDefined) { for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]); ceScan(target); }
+        if (ceDefined) {
+            // The fragment parser enqueues upgrades during creation, before
+            // replace-all queues disconnections. A disconnected destination
+            // still gets the upgrades, including for customized built-ins.
+            ceScan(target, true, true);
+            for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]);
+        }
         if (__dom_slot_scope(id)) {
             slotCheckId(id, true);
             for (let i = 0; i < removedRoots.length; i++) slotCheckId(removedRoots[i]);
@@ -23111,7 +23117,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // upgrade in it, and a scoped registry records the candidate's Document.
     // The clone path upgrades disconnected candidates as well
     // (DOM #concept-node-clone creates elements with their registry).
-    function ceScan(node, upgradeDisconnected = false) {
+    function ceScan(node, upgradeDisconnected = false, descendantsOnly = false) {
         if (!node || typeof node !== "object" || nodeIds.get(node) === undefined) return;
         // Rust returns just the custom-element candidates (valid custom
         // element names and `is` values) in the inserted subtree, shadow
@@ -23121,6 +23127,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!entries.length) return;
         const document = nodeDocumentForRegistry(node);
         for (let i = 0; i < entries.length; i += 2) {
+            if (descendantsOnly && entries[i] === nodeIds.get(node)) continue;
             const el = wrap(entries[i]);
             if (!internalsOf(el).ceUpgraded) {
                 const connected = el.isConnected;
@@ -39529,20 +39536,153 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return fragmentMarkup(__dom_inner_html(nodeIds.get(node), serializable, roots));
     }
-    // HTML #unsafely-set-html: the fragment parse allows declarative shadow
-    // roots; the replace-all and its reactions are innerHTML's.
-    function setHTMLUnsafeSteps(target, html) {
-        replaceAllWithMarkup(target, idlDOMString(html), true);
+    // HTML #html-sanitization. Web IDL dictionary conversion reads members
+    // once in lexical order, base dictionaries first. Snapshot only converted
+    // primitives. Neither the user's dictionaries nor toJSON hooks can observe
+    // or mutate the private configuration during a parse.
+    const htmlSanitizer = (() => {
+        const encode = JSON.stringify, decode = JSON.parse;
+        const setPrototype = Object.setPrototypeOf;
+        const handlers = ELEMENT_DOCUMENT_HANDLER_TYPES.concat(WINDOW_EVENT_HANDLER_TYPES).join(" ");
+        const object = value => value !== null && (typeof value === "object" || typeof value === "function");
+        const check = value => {
+            if (value != null && !object(value)) throw new TypeError("Expected an options dictionary");
+            return value ?? {__proto__: null};
+        };
+        function sequence(value, convert) {
+            return value === undefined ? undefined : setPrototype(idlSequence(convert)(value), null);
+        }
+        function name(value, ns) {
+            if (value == null) throw new TypeError("A sanitizer name is required");
+            if (!object(value)) return {__proto__:null, name:idlDOMString(value), namespace:ns};
+            const local = value.name;
+            if (local === undefined) throw new TypeError("The name member is required");
+            const key = idlDOMString(local);
+            const raw = value.namespace;
+            const namespace = raw === undefined ? ns : raw === null ? null : idlDOMString(raw) || null;
+            return {__proto__:null, name:key, namespace};
+        }
+        function instruction(value) {
+            const target = object(value) ? value.target : value ?? undefined;
+            if (target === undefined) throw new TypeError("The target member is required");
+            return {__proto__:null, target:idlDOMString(target)};
+        }
+        const attr = value => name(value, null);
+        const element = value => name(value, HTML_NS);
+        function allowedElement(value) {
+            const e = element(value);
+            if (object(value)) {
+                e.attributes = sequence(value.attributes,attr);
+                e.removeAttributes = sequence(value.removeAttributes,attr);
+            }
+            if (e.attributes === undefined && e.removeAttributes === undefined)
+                e.removeAttributes = setPrototype([], null);
+            return e;
+        }
+        function convert(input, permissive) {
+            if (input != null && !object(input)) {
+                if (idlDOMString(input) !== "default") throw new TypeError("Invalid SanitizerPresets value");
+                return "default";
+            }
+            const d = check(input);
+            const config = {__proto__:null};
+            config.attributes = sequence(d.attributes,attr);
+            const comments = d.comments;
+            config.comments = comments === undefined ? permissive : !!comments;
+            const data = d.dataAttributes;
+            if (data !== undefined) config.dataAttributes = !!data;
+            else if (config.attributes !== undefined) config.dataAttributes = permissive;
+            config.elements = sequence(d.elements,allowedElement);
+            const urls = d.javascriptURLs;
+            config.javascriptURLs = urls === undefined ? permissive : !!urls;
+            config.processingInstructions = sequence(d.processingInstructions,instruction);
+            config.removeAttributes = sequence(d.removeAttributes,attr);
+            config.removeElements = sequence(d.removeElements,element);
+            config.removeProcessingInstructions = sequence(d.removeProcessingInstructions,instruction);
+            config.replaceWithChildrenElements = sequence(d.replaceWithChildrenElements,element);
+            if (!config.attributes && !config.removeAttributes) config.removeAttributes = setPrototype([],null);
+            if (!config.elements && !config.removeElements) config.removeElements = setPrototype([],null);
+            if (!config.processingInstructions && !config.removeProcessingInstructions)
+                config[permissive ? "removeProcessingInstructions" : "processingInstructions"] = setPrototype([],null);
+            return encode(config);
+        }
+        function update(config, method, arg) {
+            return __dom_sanitizer(config,method,arg,method === "removeUnsafe" ? handlers : "");
+        }
+        function get(self) {
+            const config = internalsOf(self).sanitizer;
+            if (config === undefined) throw new TypeError("Illegal Sanitizer invocation");
+            return config;
+        }
+        function modify(self, method, args, convert) {
+            get(self);
+            if (convert && !args.length) throw new TypeError("Missing sanitizer argument");
+            const arg = convert ? encode(convert(args[0])) : "";
+            // A getter on the passed argument may itself have modified this.
+            const config = get(self);
+            const next = update(config,method,arg);
+            internalsFor(self).sanitizer = next;
+            return next !== config;
+        }
+        class Sanitizer {
+            constructor(configuration = "default") {
+                internalsFor(this).sanitizer = update(convert(configuration,true),"configure","");
+            }
+            get() { return decode(get(this)); }
+            allowElement(value) { return modify(this,"allowElement",arguments,allowedElement); }
+            removeElement(value) { return modify(this,"removeElement",arguments,element); }
+            replaceElementWithChildren(value) { return modify(this,"replaceElementWithChildren",arguments,element); }
+            allowAttribute(value) { return modify(this,"allowAttribute",arguments,attr); }
+            removeAttribute(value) { return modify(this,"removeAttribute",arguments,attr); }
+            allowProcessingInstruction(value) { return modify(this,"allowProcessingInstruction",arguments,instruction); }
+            removeProcessingInstruction(value) { return modify(this,"removeProcessingInstruction",arguments,instruction); }
+            setComments(value) { return modify(this,"setComments",arguments,v=>!!v); }
+            setDataAttributes(value) { return modify(this,"setDataAttributes",arguments,v=>!!v); }
+            setJavascriptURLs(value) { return modify(this,"setJavascriptURLs",arguments,v=>!!v); }
+            removeUnsafe() { return modify(this,"removeUnsafe",arguments,null); }
+            get [Symbol.toStringTag]() { return "Sanitizer"; }
+        }
+        enumerableMembers(Sanitizer);
+        Object.defineProperty(g, "Sanitizer", {value:Sanitizer, writable:true, configurable:true});
+
+        return function parserOptions(options, safe, document = false) {
+            const dict = check(options);
+            const runScripts = !safe && !document && !!dict.runScripts;
+            const input = dict.sanitizer;
+            if (input === undefined) return { config:safe ? "default" : undefined, runScripts };
+            const stored = object(input) ? internalsOf(input).sanitizer : undefined;
+            const config = stored ?? convert(input,!safe);
+            if (config === "default" || (stored !== undefined && !safe)) return {config,runScripts};
+            // Configuration checks follow Web IDL conversion and the safe
+            // mode script-context guard in #parse-html-for-insertion.
+            return {get config(){return update(config,safe ? "removeUnsafe" : "configure","");},runScripts};
+        };
+    })();
+
+    function setHTMLSteps(target, html, options, safe) {
+        const markup = idlDOMString(html);
+        const parsed = htmlSanitizer(options,safe);
+        if (safe) {
+            const id = elementIdentity(target);
+            const name = id === undefined ? null : __dom_element_name(id);
+            if (name && name[0] === "script" && (name[1] === HTML_NS || name[1] === SVG_NS)) return;
+        }
+        replaceAllWithMarkup(target, markup, true, parsed.config);
     }
     Object.defineProperties(Element.prototype, {
         getHTML: {configurable: true, enumerable: true, writable: true, value: { getHTML(options = undefined) {
             if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
             return getHTMLSteps(this, options);
         } }.getHTML},
+        setHTML: {configurable: true, enumerable: true, writable: true, value: { setHTML(html) {
+            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+            if (arguments.length < 1) throw new TypeError("setHTML requires 1 argument");
+            setHTMLSteps(this, html, arguments[1], true);
+        } }.setHTML},
         setHTMLUnsafe: {configurable: true, enumerable: true, writable: true, value: { setHTMLUnsafe(html) {
             if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
             if (arguments.length < 1) throw new TypeError("setHTMLUnsafe requires 1 argument");
-            setHTMLUnsafeSteps(this, html);
+            setHTMLSteps(this, html, arguments[1], false);
         } }.setHTMLUnsafe},
     });
     Object.defineProperties(ShadowRoot.prototype, {
@@ -39550,10 +39690,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!(this instanceof ShadowRoot) || nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
             return getHTMLSteps(this, options);
         } }.getHTML},
+        setHTML: {configurable: true, enumerable: true, writable: true, value: { setHTML(html) {
+            if (!(this instanceof ShadowRoot) || nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
+            if (arguments.length < 1) throw new TypeError("setHTML requires 1 argument");
+            setHTMLSteps(this, html, arguments[1], true);
+        } }.setHTML},
         setHTMLUnsafe: {configurable: true, enumerable: true, writable: true, value: { setHTMLUnsafe(html) {
             if (!(this instanceof ShadowRoot) || nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
             if (arguments.length < 1) throw new TypeError("setHTMLUnsafe requires 1 argument");
-            setHTMLUnsafeSteps(this, html);
+            setHTMLSteps(this, html, arguments[1], false);
         } }.setHTMLUnsafe},
         // CSSOM #dom-documentorshadowroot-stylesheets: the shadow tree's
         // style sheets in tree order.
@@ -39565,19 +39710,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return slots.styleSheets;
         } }, "styleSheets").get},
     });
-    // HTML #dom-parsehtmlunsafe: a new HTML Document that allows
-    // declarative shadow roots, parsed with scripting disabled.
-    Object.defineProperty(Document, "parseHTMLUnsafe", {configurable: true, enumerable: true, writable: true,
-        value: { parseHTMLUnsafe(html) {
-            if (arguments.length < 1) throw new TypeError("parseHTMLUnsafe requires 1 argument");
-            const id = __dom_parse_document(idlDOMString(html), "text/html", undefined, true);
-            const document = rememberWrapper(id, new Document(id), false);
-            documentURLs.set(document, "about:blank");
-            // The parser's insertions assigned the declarative shadow trees'
-            // slots (DOM #concept-node-insert step 7.4).
-            slotNoteNativeSignals();
-            return document;
-        } }.parseHTMLUnsafe});
+    // Document.parseHTML[Unsafe] creates a document without a browsing
+    // context. Its scripting mode is disabled, and it allows declarative roots.
+    function parseDocumentMarkup(html, options, safe) {
+        const markup = idlDOMString(html);
+        const parsed = htmlSanitizer(options,safe,true);
+        const id = __dom_parse_document(markup, "text/html", undefined, true, parsed.config);
+        const document = rememberWrapper(id, new Document(id), false);
+        documentURLs.set(document, "about:blank");
+        slotNoteNativeSignals();
+        return document;
+    }
+    Object.defineProperties(Document, {
+        parseHTML: {configurable:true, enumerable:true, writable:true, value: { parseHTML(html) {
+            if (!arguments.length) throw new TypeError("parseHTML requires 1 argument");
+            return parseDocumentMarkup(html, arguments[1], true);
+        }}.parseHTML},
+        parseHTMLUnsafe: {configurable:true, enumerable:true, writable:true, value: { parseHTMLUnsafe(html) {
+            if (!arguments.length) throw new TypeError("parseHTMLUnsafe requires 1 argument");
+            return parseDocumentMarkup(html, arguments[1], false);
+        }}.parseHTMLUnsafe},
+    });
     // Bootstrap the existing legacy Navigation/Resource Timing surface. The
     // User Timing / Performance Timeline binding is installed below, after
     // the final monotonic clock and structured-clone codec are available.

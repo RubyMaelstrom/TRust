@@ -53,6 +53,12 @@ pub enum State {
     Plaintext,
     /// <https://html.spec.whatwg.org/#tag-open-state>
     TagOpen,
+    // HTML c4aab9ee, processing instruction states.
+    ProcessingInstructionOpen,
+    ProcessingInstructionTarget,
+    AfterProcessingInstructionTarget,
+    ProcessingInstructionData,
+    ProcessingInstructionQuestionable,
     /// <https://html.spec.whatwg.org/#tag-open-state>
     EndTagOpen,
     /// <https://html.spec.whatwg.org/#tag-name-state>

@@ -52,6 +52,7 @@ mod parallel_match;
 mod parallel_style;
 mod properties;
 mod query_collections;
+pub(crate) mod sanitizer;
 mod selection;
 mod style_load;
 mod style_pool;
@@ -102,6 +103,14 @@ pub(crate) use paint_journal::{JournalCursor, JournalDelta};
 pub use xml_serialize::NotWellFormed;
 
 pub type NodeId = usize;
+
+/// HTML #fragment-parser-mode. Legacy callers use the default, newer
+/// markup methods enable declarative roots even without a sanitizer.
+#[derive(Default)]
+pub(crate) struct FragmentOptions {
+    pub declarative_shadow_roots: bool,
+    pub sanitizer: Option<Arc<sanitizer::Config>>,
+}
 
 /// Whole-document walks shared until the tree changes
 /// (`Dom::flat_document_order`, `Dom::composed_document_order`), each with
@@ -4517,7 +4526,7 @@ impl Dom {
         html: &str,
         ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Self {
-        Self::parse_html_document_from(html, true, true, ids)
+        Self::parse_html_document_from(html, true, true, ids, None)
     }
 
     fn parse_html_document(html: &str, allow_declarative_shadow_roots: bool) -> Self {
@@ -4531,7 +4540,7 @@ impl Dom {
         allow_declarative_shadow_roots: bool,
         scripting: bool,
     ) -> Self {
-        Self::parse_html_document_from(html, allow_declarative_shadow_roots, scripting, None)
+        Self::parse_html_document_from(html, allow_declarative_shadow_roots, scripting, None, None)
     }
 
     fn parse_html_document_from(
@@ -4539,17 +4548,22 @@ impl Dom {
         allow_declarative_shadow_roots: bool,
         scripting: bool,
         ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        sanitizer: Option<Arc<sanitizer::Config>>,
     ) -> Self {
         let sink = Sink {
             dom: RefCell::new(Dom::with_identity_source(ids)),
+            filter: sanitizer.map(|c| sanitizer::ParserFilter::new(c, false)),
             allow_declarative_shadow_roots,
             live_effects: None,
         };
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
-        html5ever::parse_document(sink, opts)
-            .one(StrTendril::from(html))
-            .into_inner()
+        let mut parser = html5ever::parse_document(sink, opts);
+        if parser.tokenizer.sink.sink.filter.is_some() {
+            parser.tokenizer.sink.after_formatting_reconstruction =
+                Some(Sink::retarget_replacements);
+        }
+        parser.one(StrTendril::from(html)).into_inner()
     }
 
     /// HTML §7.5.5 “Loading text documents”: a no-quirks HTML document with
@@ -4561,6 +4575,7 @@ impl Dom {
         let sink = Sink {
             dom: RefCell::new(Dom::new()),
             allow_declarative_shadow_roots: false,
+            filter: None,
             live_effects: None,
         };
         let mut parser = html5ever::parse_document(sink, ParseOpts::default());
@@ -13719,7 +13734,7 @@ impl Dom {
         html: &str,
         scripting: bool,
     ) -> Vec<NodeId> {
-        self.parse_html_fragment_with(context, html, scripting, false)
+        self.parse_html_fragment_with(context, html, scripting, FragmentOptions::default())
     }
 
     fn parse_html_fragment_with(
@@ -13727,28 +13742,16 @@ impl Dom {
         context: Option<NodeId>,
         html: &str,
         scripting: bool,
-        declarative_shadow_roots: bool,
+        options: FragmentOptions,
     ) -> Vec<NodeId> {
         match context.map(|id| &self.nodes[id].data) {
             Some(NodeData::Element { name, attrs, .. }) => {
                 let (name, attrs) = (name.clone(), attrs.clone());
-                self.parse_fragment_with_roots(
-                    name,
-                    attrs,
-                    html,
-                    scripting,
-                    declarative_shadow_roots,
-                )
+                self.parse_fragment_with_roots(name, attrs, html, scripting, options)
             }
             _ => {
                 let context = QualName::new(None, ns!(html), "body".into());
-                self.parse_fragment_with_roots(
-                    context,
-                    Vec::new(),
-                    html,
-                    scripting,
-                    declarative_shadow_roots,
-                )
+                self.parse_fragment_with_roots(context, Vec::new(), html, scripting, options)
             }
         }
     }
@@ -13763,7 +13766,14 @@ impl Dom {
         markup: &str,
         check_only: bool,
     ) -> Option<Vec<NodeId>> {
-        self.fragment_parse_from(target, target, context, markup, check_only, false)
+        self.fragment_parse_from(
+            target,
+            target,
+            context,
+            markup,
+            check_only,
+            FragmentOptions::default(),
+        )
     }
 
     /// The fragment parsing algorithm steps for markup inserted beside or
@@ -13779,7 +13789,14 @@ impl Dom {
     ) -> Option<Vec<NodeId>> {
         let registry_source =
             context.unwrap_or_else(|| self.owner_document(target).unwrap_or(target));
-        self.fragment_parse_from(target, registry_source, context, markup, check_only, false)
+        self.fragment_parse_from(
+            target,
+            registry_source,
+            context,
+            markup,
+            check_only,
+            FragmentOptions::default(),
+        )
     }
 
     /// HTML #fragment-parsing-algorithm-steps for markup inserted relative to
@@ -13799,7 +13816,7 @@ impl Dom {
         context: Option<NodeId>,
         markup: &str,
         check_only: bool,
-        declarative_shadow_roots: bool,
+        options: FragmentOptions,
     ) -> Option<Vec<NodeId>> {
         let context = context.and_then(|id| match self.nodes[id].data {
             NodeData::Element { .. } => Some(id),
@@ -13807,7 +13824,9 @@ impl Dom {
             _ => None,
         });
         let document = self.owner_document(target).unwrap_or(target);
-        if self.is_xml_document(document) {
+        // Only legacy inner/outerHTML use XML fragment parsing. The new
+        // HTML methods use the HTML tokenizer even in an XML document.
+        if !options.declarative_shadow_roots && self.is_xml_document(document) {
             if check_only {
                 return self
                     .xml_fragment_well_formed(context, markup)
@@ -13821,8 +13840,7 @@ impl Dom {
             return Some(Vec::new());
         }
         let scripting = self.scripting_enabled_for(target);
-        let nodes =
-            self.parse_html_fragment_with(context, markup, scripting, declarative_shadow_roots);
+        let nodes = self.parse_html_fragment_with(context, markup, scripting, options);
         self.settle_parsed_fragment(registry_source, document, &nodes);
         self.settle_parsed_slot_assignments(true);
         Some(nodes)
@@ -13852,7 +13870,13 @@ impl Dom {
         html: &str,
         scripting: bool,
     ) -> Vec<NodeId> {
-        self.parse_fragment_with_roots(context, context_attrs, html, scripting, false)
+        self.parse_fragment_with_roots(
+            context,
+            context_attrs,
+            html,
+            scripting,
+            FragmentOptions::default(),
+        )
     }
 
     fn parse_fragment_with_roots(
@@ -13861,14 +13885,17 @@ impl Dom {
         context_attrs: Vec<Attribute>,
         html: &str,
         scripting: bool,
-        declarative_shadow_roots: bool,
+        options: FragmentOptions,
     ) -> Vec<NodeId> {
         let sink = Sink {
+            filter: options
+                .sanitizer
+                .map(|c| sanitizer::ParserFilter::new(c, true)),
             dom: RefCell::new(Dom::new()),
             // HTML #dom-element-innerhtml / fragment parsing defaults to
             // disallowing declarative roots, unlike navigation parsing;
             // setHTMLUnsafe() allows them (#unsafely-set-html).
-            allow_declarative_shadow_roots: declarative_shadow_roots,
+            allow_declarative_shadow_roots: options.declarative_shadow_roots,
             live_effects: None,
         };
         // HTML #html-fragment-parsing-algorithm steps 10–12: the scripting
@@ -13877,9 +13904,12 @@ impl Dom {
         // unless it is Disabled.
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
-        let frag: Dom = html5ever::parse_fragment(sink, opts, context, context_attrs, scripting)
-            .one(StrTendril::from(html))
-            .into_inner();
+        let mut parser = html5ever::parse_fragment(sink, opts, context, context_attrs, scripting);
+        if parser.tokenizer.sink.sink.filter.is_some() {
+            parser.tokenizer.sink.after_formatting_reconstruction =
+                Some(Sink::retarget_replacements);
+        }
+        let frag: Dom = parser.one(StrTendril::from(html)).into_inner();
         // The fragment's children land under <html> under the document.
         let html_el = frag
             .child_iter(frag.document())
@@ -13908,11 +13938,21 @@ impl Dom {
         html: &str,
         declarative_shadow_roots: bool,
     ) -> NodeId {
+        self.parse_document_filtered(html, declarative_shadow_roots, None)
+    }
+
+    pub(crate) fn parse_document_filtered(
+        &mut self,
+        html: &str,
+        declarative_shadow_roots: bool,
+        sanitizer: Option<Arc<sanitizer::Config>>,
+    ) -> NodeId {
         // DOMParser's new Document keeps allow declarative shadow roots false,
         // and has no browsing context, so its parser's scripting mode is
         // Disabled (HTML #dom-domparser-parsefromstring, #scripting-mode):
         // noscript content parses as markup.
-        let src = Dom::parse_html_document_with(html, declarative_shadow_roots, false);
+        let src =
+            Dom::parse_html_document_from(html, declarative_shadow_roots, false, None, sanitizer);
         let doc = self.new_node(NodeData::Document);
         self.nodes[doc].owner_document = doc;
         self.document_modes
@@ -13959,6 +13999,11 @@ impl Dom {
             _ => None,
         };
         let copy = self.new_node(data);
+        if !other.element_states.is_empty()
+            && let Some(is) = other.is_value(id)
+        {
+            self.set_is_value(copy, Some(is));
+        }
         if other.started_scripts.contains(&id) {
             self.started_scripts.insert(copy);
         }
@@ -28117,6 +28162,7 @@ fn json_string(s: &str) -> String {
 struct Sink<A = RefCell<Dom>> {
     dom: A,
     allow_declarative_shadow_roots: bool,
+    filter: Option<Box<sanitizer::ParserFilter>>,
     live_effects: Option<html_parser::LiveEffects>,
 }
 
@@ -28129,6 +28175,12 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         self.live_effects
             .as_ref()
             .map_or(dom.document(), |effects| effects.document)
+    }
+
+    fn retarget_replacements(&self, element: &NodeId, below: &[NodeId]) {
+        if let Some(filter) = &self.filter {
+            filter.retarget(*element, below);
+        }
     }
 
     fn observing(&self, kind: u8) -> bool {
@@ -28324,7 +28376,15 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         })
     }
 
-    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> NodeId {
+    fn create_element(
+        &self,
+        name: QualName,
+        mut attrs: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> NodeId {
+        if let Some(filter) = &self.filter {
+            filter.filter_attributes(&name, &mut attrs);
+        }
         let mut dom = self.arena().borrow_mut();
         // HTML #template-contents: the parse's Document's appropriate
         // template contents owner document owns the contents.
@@ -28335,11 +28395,24 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             dom.nodes[contents].owner_document = owner;
             contents
         });
+        // HTML #create-an-element-for-the-token: use the surviving is
+        // attribute once, before a script can change or remove it.
+        let is = (name.ns == ns!(html) && !attrs.is_empty())
+            .then(|| {
+                attrs
+                    .iter()
+                    .find(|a| a.name.ns.is_empty() && &*a.name.local == "is")
+            })
+            .flatten()
+            .map(|a| a.value.clone());
         let node = dom.new_node(NodeData::Element {
             name,
             attrs,
             template_contents: contents,
         });
+        if let Some(value) = is {
+            dom.set_is_value(node, Some(&value));
+        }
         if let Some(effects) = &self.live_effects {
             dom.nodes[node].owner_document = effects.document;
             effects.created.set(Some(node));
@@ -28356,12 +28429,18 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         node
     }
 
-    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> NodeId {
-        self.create_comment(StrTendril::new())
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> NodeId {
+        let mut dom = self.arena().borrow_mut();
+        let node = dom.create_processing_instruction(&target, &data);
+        dom.nodes[node].owner_document = self.document(&dom);
+        node
     }
 
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
         let mut dom = self.arena().borrow_mut();
+        if let Some(filter) = &self.filter {
+            return filter.insert(&mut dom, *parent, None, child);
+        }
         match child {
             NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
                 self.flush_pending_text_record();
@@ -28402,7 +28481,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         if self.arena().borrow().nodes[*element].parent.is_some() {
             self.append_before_sibling(element, child);
         } else {
-            self.append(prev_element, child);
+            // A detached table can be preceded by an open template. HTML
+            // redirects that insertion point to the template contents.
+            let parent = self.arena().borrow().content_target(*prev_element);
+            self.append(&parent, child);
         }
     }
 
@@ -28444,6 +28526,14 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         template: &NodeId,
         _attrs: &[Attribute],
     ) -> bool {
+        if let Some(filter) = &self.filter {
+            let dom = self.arena().borrow();
+            if filter.action(&dom, *template) != sanitizer::Action::Keep
+                || filter.action(&dom, *host) != sanitizer::Action::Keep
+            {
+                return false;
+            }
+        }
         self.arena()
             .borrow_mut()
             .attach_declarative_shadow(*host, *template)
@@ -28464,6 +28554,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         let Some(parent) = dom.nodes[*sibling].parent else {
             return;
         };
+        if let Some(filter) = &self.filter {
+            return filter.insert(&mut dom, parent, Some(*sibling), new_node);
+        }
         match new_node {
             NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
                 self.flush_pending_text_record();
@@ -28496,8 +28589,13 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         }
     }
 
-    fn add_attrs_if_missing(&self, target: &NodeId, new_attrs: Vec<Attribute>) {
+    fn add_attrs_if_missing(&self, target: &NodeId, mut new_attrs: Vec<Attribute>) {
         let mut dom = self.arena().borrow_mut();
+        if let Some(filter) = &self.filter
+            && let NodeData::Element { name, .. } = &dom.nodes[*target].data
+        {
+            filter.filter_attributes(name, &mut new_attrs);
+        }
         dom.observe_wheel_attributes(&new_attrs);
         for a in new_attrs {
             if let NodeData::Element { attrs, .. } = &mut dom.nodes[*target].data
@@ -28548,6 +28646,13 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
         let mut dom = self.arena().borrow_mut();
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.action(&dom, *new_parent) == sanitizer::Action::Replace)
+        {
+            return;
+        }
         while let Some(child) = dom.nodes[*node].first_child {
             if self.live_effects.is_some() {
                 self.flush_pending_text_record();

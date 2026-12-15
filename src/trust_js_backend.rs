@@ -19230,6 +19230,7 @@ host_functions! {
     ("__dom_create_text", 2, guarded_create_text, [1]),
     ("__dom_create_fragment", 1, guarded_create_fragment, [0]),
     ("__dom_parse_document", 2, host_parse_document, []),
+    ("__dom_sanitizer", 4, host_sanitizer, []),
     ("__dom_create_document", 1, host_create_document, []),
     ("__dom_document_content_type", 1, host_document_content_type, [0]),
     ("__dom_template_document", 1, host_template_document, [0]),
@@ -29599,6 +29600,36 @@ fn host_create_fragment<'s>(
     Ok(host_id_value(Some(id)))
 }
 
+fn host_sanitizer<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let config = host_arg_string(ctx, args, 0);
+    let method = host_arg_string(ctx, args, 1);
+    let arg = host_arg_string(ctx, args, 2);
+    let handlers = host_arg_string(ctx, args, 3);
+    crate::dom::sanitizer::Config::update(&config, &method, &arg, &handlers)
+        .map(|s| ctx.string(s))
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid sanitizer configuration"))
+}
+
+fn host_parser_filter<'s>(
+    ctx: &mut Ctx<'s>,
+    args: &[Value<'s>],
+    index: usize,
+) -> Result<Option<std::sync::Arc<crate::dom::sanitizer::Config>>, Value<'s>> {
+    if matches!(
+        args.get(index).map(|v| v.kind()),
+        None | Some(ValueKind::Undefined)
+    ) {
+        return Ok(None);
+    }
+    crate::dom::sanitizer::Config::from_snapshot(&host_arg_string(ctx, args, index))
+        .map(Some)
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid parser configuration"))
+}
+
 /// HTML fragment parsing and `DOMParser` use distinct algorithms. This operation deliberately uses
 /// HTML's full document parsing algorithm and transplants its `html`/`head`/`body` tree into the
 /// page arena; fragment parsing is exposed by the later inner-HTML boundary slice.
@@ -29624,8 +29655,9 @@ fn host_parse_document<'s>(
         Some(ValueKind::Bool(true))
     );
     let id = if content_type == "text/html" {
+        let sanitizer = host_parser_filter(ctx, args, 4)?;
         dom.borrow_mut()
-            .parse_document_into_with(&html, declarative)
+            .parse_document_filtered(&html, declarative, sanitizer)
     } else {
         // The XML parser reads the DOMString's scalar values: a lone
         // surrogate becomes U+FFFD (HTML #dom-domparser-parsefromstring).
@@ -31825,6 +31857,7 @@ fn host_set_inner_html<'s>(
         args.get(2).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
     );
+    let sanitizer = host_parser_filter(ctx, args, 5)?;
     let dom = host_dom(ctx);
     let mut dom = dom.borrow_mut();
     let Some(id) = host_arg_node(&dom, args, 0) else {
@@ -31855,9 +31888,17 @@ fn host_set_inner_html<'s>(
         args.get(4).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
     );
-    let Some(nodes) =
-        dom.fragment_parse_from(id, registry_source, context, &html, check_only, declarative)
-    else {
+    let Some(nodes) = dom.fragment_parse_from(
+        id,
+        registry_source,
+        context,
+        &html,
+        check_only,
+        crate::dom::FragmentOptions {
+            declarative_shadow_roots: declarative,
+            sanitizer,
+        },
+    ) else {
         return Ok(Value::Bool(false));
     };
     if check_only {
@@ -40382,8 +40423,9 @@ mod tests {
         // reentrancy checks, callbacks and observedAttributes read once (their
         // exceptions propagate), customized built-ins, the HTML element
         // constructor's NewTarget checks, attributeChangedCallback for every
-        // set, upgrades only when connected (or through upgrade()), and the
-        // is value in serialization.
+        // set, and the is value in serialization. DOM #concept-create-element
+        // enqueues a known definition's upgrade during fragment creation.
+        // Registering a definition later only reaches document descendants.
         let mut engine = platform_engine_with_body();
         assert_eq!(
             string_value(
@@ -40412,7 +40454,11 @@ mod tests {
                     document.body.append(el); out.push(log.splice(0).join(','));
                     const div = document.createElement('div'); div.innerHTML = '<x-el></x-el>';
                     out.push(div.firstChild instanceof XEl, div.firstChild.matches(':defined'), document.querySelectorAll(':not(:defined)').length);
-                    customElements.upgrade(div); out.push(div.firstChild instanceof XEl);
+                    div.innerHTML = '<x-later></x-later>';
+                    class Later extends HTMLElement {}
+                    customElements.define('x-later', Later);
+                    out.push(div.firstChild instanceof Later, div.firstChild.matches(':defined'));
+                    customElements.upgrade(div); out.push(div.firstChild instanceof Later);
                     class Fancy extends HTMLButtonElement {}
                     customElements.define('fancy-button', Fancy, {extends: 'button'});
                     const b = document.createElement('button', {is: 'fancy-button'});
@@ -40422,7 +40468,7 @@ mod tests {
                 })()"#
             ),
             "x-el|false|true|x-el|TypeError|TypeError|TypeError|TypeError|SyntaxError|NotSupportedError|RangeError|\
-             NotSupportedError||true|true|x:null:1,x:1:1,connected|false|false|0|true|true|button|\
+             NotSupportedError||true|true|x:null:1,x:1:1,connected|true|true|0|false|false|true|true|button|\
              <button is=\"fancy-button\"></button>|true|false"
         );
     }
@@ -40756,6 +40802,73 @@ mod tests {
                 })()"#,
             ),
             "37||true|true|Assigned text Raw slot|true",
+        );
+    }
+
+    #[test]
+    fn html_sanitizer_options_filter_before_insertion() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const host = document.createElement("div");
+                    document.body.append(host);
+                    const root = host.attachShadow({mode:"open"});
+                    const options = {sanitizer: {
+                        removeElements:["i"], replaceWithChildrenElements:["b"],
+                        removeAttributes:["class"], comments:false
+                    }};
+                    const html = "a<i>removed</i><b>c<!--comment-->d</b><u class=x>e</u>";
+                    host.setHTMLUnsafe(html, options);
+                    root.setHTMLUnsafe(html, options);
+                    const doc = Document.parseHTMLUnsafe(html, options);
+                    const log = [host.innerHTML, root.innerHTML, doc.body.innerHTML, root.childNodes.length];
+                    try {
+                        host.setHTMLUnsafe("lost", {sanitizer:{elements:[],removeElements:[]}});
+                    } catch (err) { log.push(err.name); }
+                    log.push(host.innerHTML);
+                    host.setHTMLUnsafe("<i>kept</i>");
+                    log.push(host.innerHTML);
+                    return log.join("|");
+                })()"#,
+            ),
+            "acd<u>e</u>|acd<u>e</u>|acd<u>e</u>|2|TypeError|acd<u>e</u>|<i>kept</i>",
+        );
+    }
+
+    #[test]
+    fn html_sanitizer_snapshots_config_and_filters_declarative_roots_and_is() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const log = [];
+                class Builtin extends HTMLDivElement {
+                    constructor() { super(); log.push("created"); }
+                }
+                customElements.define("x-example", Builtin, {extends:"div"});
+                const s = new Sanitizer({removeElements:["i"],removeAttributes:["is"]});
+                const detached = s.get();
+                detached.removeElements.length = 0;
+                const el = document.createElement("div");
+                el.setHTMLUnsafe('<div is="x-example"><template shadowrootmode=open><i>x</i><b>y</b></template>light</div>', {sanitizer:s});
+                log.push(el.innerHTML, el.firstChild.shadowRoot.innerHTML);
+                log.push(s.allowAttribute("is"), s.allowAttribute("is"));
+                el.setHTMLUnsafe('<div is="x-example"></div>', {sanitizer:s});
+                el.firstChild.removeAttribute("is");
+                log.push(el.innerHTML);
+                el.setHTML('<p onclick="x()">text</p><script>test()<\/script>', {sanitizer:s});
+                log.push(el.innerHTML, s.get().removeElements.length);
+                const script = document.createElementNS("http://www.w3.org/2000/svg","script");
+                Object.defineProperty(script,"localName",{value:"span"});
+                script.setHTML("text", {sanitizer:{elements:[],removeElements:[]}});
+                log.push(script.textContent);
+                return log.join("|");
+            })()"#
+            ),
+            r#"<div>light</div>|<b>y</b>|true|false|created|<div is="x-example"></div>|<p>text</p>|1|"#,
         );
     }
 

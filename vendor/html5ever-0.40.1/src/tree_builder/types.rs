@@ -73,10 +73,17 @@ pub(crate) enum SplitStatus {
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Token {
     Tag(Tag),
-    Comment(StrTendril),
+    // Same insertion-mode rules, distinct nodes and sanitization decisions.
+    Comment(CommentOrInstruction),
     Characters(SplitStatus, StrTendril),
     NullCharacter,
     Eof,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub(crate) enum CommentOrInstruction {
+    Comment(StrTendril),
+    Instruction(StrTendril, StrTendril),
 }
 
 pub(crate) enum ProcessResult<Handle> {

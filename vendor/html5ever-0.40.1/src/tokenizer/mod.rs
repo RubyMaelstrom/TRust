@@ -508,6 +508,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         self.process_token_and_continue(CommentToken(comment));
     }
 
+    fn emit_processing_instruction(&self) {
+        let target = mem::take(&mut *self.temp_buf.borrow_mut());
+        let data = mem::take(&mut *self.current_comment.borrow_mut());
+        self.process_token_and_continue(Token::ProcessingInstruction(target, data));
+    }
+
+    fn processing_instruction_to_comment(&self) {
+        self.bad_char_error();
+        let mut text = self.current_comment.borrow_mut();
+        text.push_char('?');
+        text.push_slice(&self.temp_buf.borrow());
+        self.clear_temp_buf();
+    }
+
     fn discard_tag(&self) {
         self.current_tag_name.borrow_mut().clear();
         self.current_tag_self_closing.set(false);
@@ -938,10 +952,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                     },
                     // ↪ U+003F QUESTION MARK (?)
                     '?' => {
-                        // Set the temporary buffer to the empty string.
-                        // Switch to the processing instruction open state.
-                        self.bad_char_error();
-                        go!(self: clear_comment; reconsume BogusComment)
+                        go!(self: clear_temp; clear_comment; to State::ProcessingInstructionOpen)
                     },
                     // ↪ Anything else
                     _ => {
@@ -1856,6 +1867,68 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             },
 
             //§ bogus-comment-state
+            // HTML source 146929–147074. Use the temporary buffer for the
+            // target and the otherwise idle comment buffer for data. Both
+            // persist across feed boundaries, including a split terminator.
+            states::ProcessingInstructionOpen => {
+                match get_char!(self, input) {
+                    c if c.is_ascii_alphabetic() || c == '_' => {
+                        go!(self: push_temp c; to State::ProcessingInstructionTarget)
+                    }
+                    _ => {
+                        self.processing_instruction_to_comment();
+                        go!(self: reconsume State::BogusComment)
+                    }
+                }
+            },
+
+            states::ProcessingInstructionTarget => loop {
+                match get_char!(self, input) {
+                    c if c.is_ascii_alphanumeric() || c == '_' || c == '-' => go!(self: push_temp c),
+                    '\t' | '\n' | '\x0c' | ' ' | '?' | '>' => {
+                        if self.temp_buf.borrow().eq_ignore_ascii_case("xml")
+                            || self.temp_buf.borrow().eq_ignore_ascii_case("xml-stylesheet")
+                        {
+                            self.processing_instruction_to_comment();
+                            go!(self: reconsume State::BogusComment)
+                        }
+                        go!(self: reconsume State::AfterProcessingInstructionTarget)
+                    }
+                    _ => {
+                        self.processing_instruction_to_comment();
+                        go!(self: reconsume State::BogusComment)
+                    }
+                }
+            },
+
+            states::AfterProcessingInstructionTarget => loop {
+                match get_char!(self, input) {
+                    '\t' | '\n' | '\x0c' | ' ' => (),
+                    _ => go!(self: reconsume State::ProcessingInstructionData),
+                }
+            },
+
+            states::ProcessingInstructionData => loop {
+                match get_char!(self, input) {
+                    '?' => go!(self: to State::ProcessingInstructionQuestionable),
+                    '>' => {
+                        self.emit_processing_instruction();
+                        go!(self: to State::Data)
+                    }
+                    c => go!(self: push_comment c),
+                }
+            },
+
+            states::ProcessingInstructionQuestionable => {
+                match get_char!(self, input) {
+                    '>' => {
+                        self.emit_processing_instruction();
+                        go!(self: to State::Data)
+                    }
+                    _ => go!(self: push_comment '?'; reconsume State::ProcessingInstructionData),
+                }
+            },
+
             states::BogusComment => loop {
                 // Consume the next input character:
                 match get_char!(self, input) {
@@ -2863,6 +2936,15 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
             },
 
             states::BogusDoctype => go!(self: emit_doctype; to State::Data),
+
+            states::ProcessingInstructionOpen
+            | states::ProcessingInstructionTarget
+            | states::AfterProcessingInstructionTarget
+            | states::ProcessingInstructionData
+            | states::ProcessingInstructionQuestionable => {
+                self.bad_eof_error();
+                go!(self: clear_temp; clear_comment; eof)
+            },
 
             states::BogusComment => go!(self: emit_comment; to State::Data),
 
