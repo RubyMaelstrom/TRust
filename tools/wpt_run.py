@@ -7,7 +7,9 @@ The runner serves a local, read-only WPT checkout with WPT's own server
 separate trust-headless process and collects testharness.js results through a
 replacement `/resources/testharnessreport.js`. That report script posts each
 completion to a small same-origin Python handler, which writes it to the output
-directory; the runner stops the browser as soon as a test's report arrives.
+directory. For tests whose CSP blocks the reporting request, --console-report
+uses the browser's existing console trace. The runner stops the browser as
+soon as a test's report arrives.
 
 All state (server configuration, report handler, results, logs and Python
 bytecode) lives in the output directory and the WPT tree is never written.
@@ -60,6 +62,7 @@ REPORT_JS = r"""// TRust WPT runner reporter (tools/wpt_run.py); replaces testha
 (function () {
   "use strict";
   var start = String(location.href);
+  var reportToConsole = %(console)s ? console.info.bind(console) : null;
   // The test can change <base href> to another origin or to a URL that
   // cannot serve reports. Keep the endpoint on the original harness origin.
   var endpoint = String(location.origin) + "/__trust_wpt__/report.py";
@@ -86,6 +89,10 @@ REPORT_JS = r"""// TRust WPT runner reporter (tools/wpt_run.py); replaces testha
     catch (e) {
       body = stringify({url: start, harness: {status: 1, message: "report failed: " + text(e)},
                         tests: []});
+    }
+    if (reportToConsole) {
+      reportToConsole("__TRUST_WPT_REPORT__" + body);
+      return;
     }
     try {
       var xhr = new XHR();
@@ -300,13 +307,15 @@ def discover(root, selectors, globals_, excludes):
     return unique
 
 
-def start_server(root, output, multiplier):
+def start_server(root, output, multiplier, console_report=False):
     support = output / "support"
     results = output / "reports"
     shutil.rmtree(results, ignore_errors=True)
     support.mkdir(parents=True, exist_ok=True)
     results.mkdir(parents=True)
-    (support / "testharnessreport.js").write_text(REPORT_JS % {"multiplier": repr(multiplier)})
+    (support / "testharnessreport.js").write_text(REPORT_JS % {
+        "multiplier": repr(multiplier), "console": json.dumps(console_report)
+    })
     (support / "report.py").write_text(REPORT_PY % {"results": str(results)})
     ports = free_ports(10)
     config = {
@@ -414,6 +423,28 @@ def missing_report_status(exit_code, log_text):
     return "NO_RESULT"
 
 
+def console_completion(reader, url):
+    """Read complete trace lines once. A child frame can run its own harness."""
+    marker = b"trust-js: console: info: __TRUST_WPT_REPORT__"
+    while True:
+        start = reader.tell()
+        line = reader.readline()
+        if not line.endswith(b"\n"):
+            reader.seek(start)
+            return None
+        if not line.startswith(marker):
+            continue
+        try:
+            report = json.loads(line[len(marker):])
+            if (isinstance(report, dict) and isinstance(report.get("url"), str)
+                    and key_for(report["url"]) == key_for(url)
+                    and isinstance(report.get("harness"), dict)
+                    and isinstance(report.get("tests"), list)):
+                return report
+        except (ValueError, UnicodeError):
+            continue
+
+
 def run_test(test, args, origin, results_dir, logs_dir):
     origin_parts = urllib.parse.urlsplit(origin)
     host = f"www.localhost:{origin_parts.port}" if "www" in test["flags"] else origin_parts.netloc
@@ -429,12 +460,17 @@ def run_test(test, args, origin, results_dir, logs_dir):
         command = ["taskset", "-c", args.cpus] + command
     log_path = logs_dir / (key_for(test["url"]) + ".log")
     started = time.monotonic()
-    with log_path.open("w") as log:
-        process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
+    env = dict(os.environ, TRUST_JS_TRACE="1") if args.console_report else None
+    with log_path.open("w") as log, log_path.open("rb") as trace:
+        process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True, env=env)
         deadline = started + limit + 5
         report = None
         while time.monotonic() < deadline:
-            if report_path.exists():
+            if args.console_report:
+                report = console_completion(trace, url)
+                if report is not None:
+                    break
+            elif report_path.exists():
                 break
             if process.poll() is not None:
                 time.sleep(0.2)  # A report can land just after the process exits.
@@ -451,8 +487,13 @@ def run_test(test, args, origin, results_dir, logs_dir):
                 except ProcessLookupError:
                     pass
                 process.wait()
+        if args.console_report and report is None:
+            report = console_completion(trace, url)
     duration = time.monotonic() - started
-    if report_path.exists():
+    if args.console_report:
+        if report is not None:
+            report_path.write_text(json.dumps(report))
+    elif report_path.exists():
         try:
             report = json.loads(report_path.read_text())
         except ValueError:
@@ -633,6 +674,8 @@ def main():
                         help="Firefox expectation metadata (default: WPT/../meta when present)")
     parser.add_argument("--binary", type=pathlib.Path, default=default_target / "release" / "trust-headless")
     parser.add_argument("--output", type=pathlib.Path, default=default_target / "wpt-results")
+    parser.add_argument("--console-report", action="store_true",
+                        help="read testharness completion from the JS console when connect-src restricts XHR")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--cpus", help="taskset CPU list for browser processes, e.g. 0-4,10-14")
     parser.add_argument("--globals", default=",".join(DEFAULT_GLOBALS),
@@ -673,7 +716,7 @@ def main():
     if args.serve:
         output = args.output.resolve()
         output.mkdir(parents=True, exist_ok=True)
-        server, origin, _results = start_server(root, output, args.timeout_multiplier)
+        server, origin, _results = start_server(root, output, args.timeout_multiplier, args.console_report)
         print(f"serving {root} at {origin} (Ctrl+C stops)", flush=True)
         try:
             server.wait()
@@ -712,7 +755,7 @@ def main():
     logs_dir = output / "logs"
     shutil.rmtree(logs_dir, ignore_errors=True)
     logs_dir.mkdir()
-    server, origin, results_dir = start_server(root, output, args.timeout_multiplier)
+    server, origin, results_dir = start_server(root, output, args.timeout_multiplier, args.console_report)
     print(f"serving {root} at {origin}; {len(selected)} tests, {args.jobs} jobs", flush=True)
     records = []
     lock = threading.Lock()

@@ -1,9 +1,27 @@
 """Regression tests for trust-headless outcome classification."""
 
+import io
+import json
 import signal
 import unittest
 
 import wpt_run
+
+
+class ConsoleReportTests(unittest.TestCase):
+    def test_console_accepts_only_complete_matching_reports(self):
+        prefix = b"trust-js: console: info: __TRUST_WPT_REPORT__"
+        report = {"url": "http://localhost:123/a?q=1", "harness": {"status": 0}, "tests": []}
+        data = json.dumps(report).encode()
+        log = io.BytesIO(b"unrelated\n" + prefix + b"invalid\n" +
+                         prefix + data.replace(b"?q=1", b"?q=2") + b"\n" + prefix + data[:12])
+        self.assertIsNone(wpt_run.console_completion(log, "/a?q=1"))
+        position = log.tell()
+        log.seek(0, 2)
+        log.write(data[12:] + b"\n")
+        log.seek(position)
+        self.assertEqual(wpt_run.console_completion(log, "/a?q=1"), report)
+        self.assertIsNone(wpt_run.console_completion(log, "/a?q=1"))
 
 
 class MissingReportTests(unittest.TestCase):
