@@ -62525,6 +62525,12 @@ mod tests {
 
             const responsive = document.getElementById("responsive");
             const frame = document.getElementById("frame");
+            // HTML #the-iframe-element. Merely reading the active Document
+            // before the navigation task cannot force srcdoc to load.
+            const initial = frame.contentDocument;
+            if (!initial || initial.URL !== "about:blank" || initial.querySelector("#inside"))
+                throw Error("expected the initial empty document");
+            __trust.hydrateFrames();
             const inside = frame.contentDocument.querySelector("#inside");
             globalThis.geometryResult = [
                 matchMedia("screen and (min-width: 600px)").matches,
@@ -62541,7 +62547,8 @@ mod tests {
                 document.getElementById("blank").complete,
                 document.getElementById("inline").complete,
                 inside.textContent,
-                inside.getAttribute("href")
+                inside.getAttribute("href"),
+                inside.href
             ].join("|");
             "##,
             "geometry and environment boundary",
@@ -62553,7 +62560,7 @@ mod tests {
         // not complete (only a src-less image is); data: URLs are not exempt.
         assert_eq!(
             string_value(&mut engine, "geometryResult"),
-            "true|false|grid|100px 140px|240|80|true|30|25||false|true|false|child|https://example.com/child"
+            "true|false|grid|100px 140px|240|80|true|30|25||false|true|false|child|child|https://example.com/child"
         );
     }
 
