@@ -1,6 +1,6 @@
 // HTML content document/window getters return the existing child navigable.
 // A javascript: navigation in a grandchild must not recreate its ancestors.
-document.appendChild(document.createElement('body'));
+document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
 const outer = document.createElement('iframe');
 outer.srcdoc = '<body><p id="sentinel">original</p><iframe id="inner"></iframe>';
 document.body.appendChild(outer);

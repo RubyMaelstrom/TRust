@@ -9,6 +9,7 @@ const MAX_RESOLUTION_DEPTH: usize = 256;
 #[derive(Default)]
 pub(in crate::dom) struct State {
     pub javascript: FxHashMap<NodeId, Registry>,
+    pub document_names: RefCell<FxHashMap<NodeId, crate::dom::document_names::Names>>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
     pub base_policies: FxHashMap<NodeId, Vec<crate::http::embedding::BasePolicy>>,
     pub frozen_bases: FxHashMap<NodeId, (NodeId, url::Url)>,
@@ -86,6 +87,7 @@ impl State {
                 }
             )+};
         }
+        self.document_names.get_mut().remove(&id);
         remove!(
             javascript,
             document_bases,
@@ -114,6 +116,7 @@ impl State {
                 }
             )+};
         }
+        self.document_names.get_mut().retain(|&doc, _| live(doc));
         retain!(
             javascript,
             document_bases,
@@ -237,6 +240,12 @@ impl State {
                 .document_bases
                 .values()
                 .map(|u| u.as_str().len())
+                .sum::<usize>();
+        let names = self.document_names.borrow();
+        bytes += names.capacity() * size_of::<(NodeId, crate::dom::document_names::Names)>()
+            + names
+                .values()
+                .map(crate::dom::document_names::Names::retained_bytes)
                 .sum::<usize>();
         for registry in self.javascript.values() {
             bytes += registry_bytes(registry);

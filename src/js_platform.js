@@ -20940,6 +20940,51 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (id === undefined || __dom_node_type(id) !== 9) throw new TypeError("Illegal invocation");
         return __dom_document_encoding(id);
     }
+    // HTML #dom-document-nameditem. The host supplies the supported
+    // names and Web IDL internal methods. A retained collection rechecks
+    // its original document even when a later lookup returns one member.
+    const NamedCollectionRef = WeakRef, namedCollectionDeref = WeakRef.prototype.deref;
+    const NamedCollectionMap = Map, namedCollectionRegister = FinalizationRegistry.prototype.register;
+    const namedCollectionRelease = new FinalizationRegistry(({cache,name,reference}) => {
+        if (messageApply(mapGet, cache, [name]) === reference)
+            messageApply(mapDelete, cache, [name]);
+    });
+    function documentNamedGetter(name) {
+        const doc = this;
+        const ids = __dom_document_named_items(nodeIds.get(doc), name);
+        if (ids.length === 1) {
+            const node = wrap(ids[0]);
+            if (htmlElementName(node) === "iframe" && __dom_frame_document(ids[0]) !== null)
+                return containerWindow(node);
+            return node;
+        }
+        if (!ids.length) return undefined;
+        // DOM #concept-collection-live. Preserve identity through reorder
+        // and temporary absence without pinning an unbounded name history.
+        const cache = internalsFor(doc).namedCollections ||= new NamedCollectionMap();
+        const known = messageApply(mapGet, cache, [name]);
+        const found = known && messageApply(namedCollectionDeref, known, []);
+        if (found) return found;
+        const collection = makeHTMLCollection(() => {
+            const current = __dom_document_named_items(nodeIds.get(doc), name);
+            const elements = [];
+            for (let i=0; i<current.length; ++i) elements[i] = wrap(current[i]);
+            return elements;
+        });
+        const reference = new NamedCollectionRef(collection);
+        messageApply(mapSet, cache, [name, reference]);
+        messageApply(namedCollectionRegister, namedCollectionRelease, [collection, {cache,name,reference}]);
+        return collection;
+    }
+    const documentAppend = Node.prototype.appendChild, documentReplace = Node.prototype.replaceChild;
+    // DOM #concept-document-element, HTML #dom-document-body and
+    // #dom-document-head. Author properties can shadow querySelector and
+    // firstElementChild. Neither is consulted by these native tree accessors.
+    function documentPart(doc, which) {
+        const id = nodeIds.get(doc);
+        if (id === undefined) throw new TypeError("Illegal Document invocation");
+        return wrap(__dom_doc_element(id, which));
+    }
     class Document extends Node {
         constructor(id) {
             super(id === undefined ? __dom_create_document("application/xml") : id);
@@ -20947,6 +20992,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 get: documentLocation, set: setDocumentLocation,
                 enumerable: true, configurable: false,
             });
+            __dom_document_named_items(nodeIds.get(this), this, documentNamedGetter);
             if (id === undefined) {
                 rememberWrapper(nodeIds.get(this), this);
                 documentURLs.set(this, "about:blank");
@@ -20970,11 +21016,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!view) return null;
             return view === g ? selectionFor(this) : view.getSelection();
         }
-        // The main document (node 0) reads its root element by direct syscall
-        // (hot path). A DETACHED document (a `DOMParser` result, `__id !== 0`)
-        // scopes to its OWN subtree instead — `__dom_doc_element` only knows the
-        // live tree's root.
-        get documentElement() { return nodeIds.get(this) === topDocumentId ? wrap(__dom_doc_element()) : this.firstElementChild; }
+        get documentElement() { return documentPart(this, 0); }
         // SVG 2 #__svg__SVGDocument__rootElement (partial interface Document):
         // the document element when it is an SVG svg element, otherwise null.
         get rootElement() {
@@ -20994,8 +21036,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // threaded scroll position. The infinite-scroll idiom
         // `window.pageYOffset || document.scrollingElement.scrollTop` resolves.
         get scrollingElement() { return this.documentElement; }
-        get body() { return this.querySelector("body"); }
-        get head() { return this.querySelector("head"); }
+        get body() { return documentPart(this, 2); }
+        set body(value) {
+            const current = documentPart(this, 2);
+            const tag = value == null ? "" : htmlElementName(value);
+            if (value != null && !tag) throw new TypeError("Expected an HTMLElement");
+            if (tag !== "body" && tag !== "frameset")
+                throw new DOMException("Expected a body or frameset", "HierarchyRequestError");
+            if (value === current) return;
+            const root = documentPart(this, 0);
+            if (!root) throw new DOMException("The document has no root element", "HierarchyRequestError");
+            if (current) messageApply(documentReplace, root, [value,current]);
+            else messageApply(documentAppend, root, [value]);
+        }
+        get head() { return documentPart(this, 1); }
         // HTML #current-document-readiness is initially "complete"; only the
         // Window's document is loaded by a navigation's parser. DOMParser,
         // createDocument and createHTMLDocument documents keep the default.
@@ -21380,23 +21434,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // document-scoped operations, while __frame retains the navigable/viewport owner.
             return rememberWrapper(nodeIds.get(this), this);
         }
-        // The content navigable's document element, found live in the arena.
-        // Initial about:blank and navigations both install a populated native Document.
-        // Lookup remains live for authored removal/replacement of its document element.
-        // DOM #document-element: the Document's element child, whatever its
-        // name (an XML document's root need not be html).
-        get documentElement() {
-            // The iframe Element belongs to the parent Realm. Calling its
-            // `childNodes` getter would therefore manufacture every nested
-            // node wrapper with the parent's interface prototypes. Resolve
-            // native ids here and wrap them in this Document's Realm instead.
-            const kids = __dom_children(nodeIds.get(this));
-            for (let i = 0; i < kids.length; i++)
-                if (__dom_node_type(kids[i]) === 1) return wrap(kids[i]);
-            return null;
-        }
-        get head() { return this.documentElement?.querySelector("head") || null; }
-        get body() { return this.documentElement?.querySelector("body, frameset") || null; }
         get defaultView() {
             if (internalsFor(this).destroyed) return null;
             return trust.__activeFrame === internalsOf(this).frame ? g : containerWindow(internalsOf(this).frame);

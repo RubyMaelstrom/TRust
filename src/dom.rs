@@ -38,6 +38,7 @@ mod content_visibility;
 mod counter_styles;
 pub(crate) mod cssom;
 pub(crate) mod custom_registry;
+mod document_names;
 mod editing;
 mod embedded;
 mod focus;
@@ -3325,6 +3326,7 @@ impl Dom {
     /// the epoch for the cached visibility cascade.
     #[track_caller]
     fn mark(&mut self) {
+        self.properties.document_names.get_mut().clear();
         self.window_names_epoch = self.window_names_epoch.wrapping_add(1);
         self.selector_epoch = self.selector_epoch.wrapping_add(1);
         self.invalidate_all_style_values();
@@ -3490,6 +3492,7 @@ impl Dom {
             self.invalidate_layout_paths(consumers);
         }
         if name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name") {
+            self.invalidate_document_name_attribute(id, name);
             self.window_names_epoch = self.window_names_epoch.wrapping_add(1);
         }
         if casc_diag_on() && matches!(self.tag_name(id), Some("html" | "body")) {
@@ -3726,6 +3729,7 @@ impl Dom {
                 .iter()
                 .any(|&node| self.subtree_has_window_name(node))
         {
+            self.invalidate_document_names_in(changed);
             self.window_names_epoch = self.window_names_epoch.wrapping_add(1);
         }
         if let Some(parent) = id {

@@ -1,6 +1,6 @@
 // DOM #concept-node-insert; HTML iframe post-connection steps. Do not read
 // contentWindow/contentDocument: a getter must not be what starts navigation.
-document.appendChild(document.createElement('body'));
+document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
 globalThis.frameConnections = [];
 globalThis.frameConnectionLoads = [];
 globalThis.frameConnectionWrappers = [];

@@ -19607,6 +19607,7 @@ host_functions! {
     ("__dom_form_owner", 1, guarded_form_owner, [0]),
     ("__dom_form_named_items", 1, guarded_form_named_items, [0]),
     ("__dom_window_named_items", 1, guarded_window_named_items, [0]),
+    ("__dom_document_named_items", 3, guarded_document_named_items, [0]),
     ("__dom_window_names_epoch", 0, host_window_names_epoch, []),
     ("__dom_frame_owner", 1, host_frame_owner, [0]),
     ("__dom_frame_document", 1, host_frame_document, [0]),
@@ -19666,7 +19667,7 @@ host_functions! {
     ("__dom_insertion_effects", 2, host_insertion_effects, [0, 1]),
     ("__dom_removal_effects", 2, host_removal_effects, [0, 1]),
     ("__dom_clone", 4, guarded_clone, [0, 2]),
-    ("__dom_doc_element", 0, guarded_doc_element, []),
+    ("__dom_doc_element", 2, guarded_doc_element, [0]),
     ("__dom_title_element", 1, guarded_title_element, [0]),
     ("__dom_document_title", 1, guarded_document_title, [0]),
     ("__dom_system_focus", 1, host_dom_system_focus, []),
@@ -20781,6 +20782,8 @@ node_access_guards! {
     guarded_form_owner = host_form_owner, [0], Invalidate;
     guarded_form_named_items = host_form_named_items, [0], Invalidate;
     guarded_window_named_items = host_window_named_items, [0], Invalidate;
+    guarded_document_named_items = host_document_named_items, [0], Invalidate;
+    guarded_doc_element = host_doc_element, [0], Invalidate;
     guarded_pi_target = host_pi_target, [0], Invalidate;
     guarded_css_sheet = host_css_sheet, [0], Invalidate;
     guarded_image_current_src = host_image_current_src, [0], Invalidate;
@@ -20937,17 +20940,6 @@ fn host_document_title<'s>(
             .map(|document| dom.document_title_of(document))
             .unwrap_or_default(),
     ))
-}
-
-fn guarded_doc_element<'s>(
-    ctx: &mut Ctx<'s>,
-    this: Value<'s>,
-    args: &[Value<'s>],
-) -> Result<Value<'s>, Value<'s>> {
-    if !top_document_accessible(ctx, "host_doc_element") {
-        return Ok(Value::Null);
-    }
-    host_doc_element(ctx, this, args)
 }
 
 /// Web IDL DOMString argument, kept as TRust JS engine text: TRust stores DOM strings (text,
@@ -30905,6 +30897,65 @@ fn host_form_named_items<'s>(
     Ok(ctx.make_array(items))
 }
 
+// HTML #dom-document-nameditem and Web IDL #dfn-named-property-visibility.
+// The host's membership callbacks run without any author or wrapper calls.
+// The getter alone materializes the winning element or live collection.
+fn live_document_names<'s>(ctx: &Ctx<'s>, root: &Value<'s>) -> Vec<String> {
+    let Some(state) = ctx.host::<HostState>() else {
+        return Vec::new();
+    };
+    let Some(id) = root.as_num_opt().map(|n| n as usize) else {
+        return Vec::new();
+    };
+    let arena = arena_holding(state, id);
+    let dom = arena.borrow();
+    if !dom.is_valid(id) {
+        return Vec::new();
+    }
+    dom.document_names(id)
+}
+
+fn live_document_supports_name<'s>(ctx: &Ctx<'s>, root: &Value<'s>, name: &str) -> bool {
+    // The Document's unforgeable location attribute is never visible
+    // as a named property, including during [[DefineOwnProperty]].
+    if name == "location" || name.is_empty() {
+        return false;
+    }
+    let Some(state) = ctx.host::<HostState>() else {
+        return false;
+    };
+    let Some(id) = root.as_num_opt().map(|n| n as usize) else {
+        return false;
+    };
+    let arena = arena_holding(state, id);
+    let dom = arena.borrow();
+    dom.is_valid(id) && dom.document_supports_name(id, name)
+}
+
+fn host_document_named_items<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let Some(document) = host_arg_node(&dom.borrow(), args, 0) else {
+        return Ok(Value::Undefined);
+    };
+    if let [root, target, getter, ..] = args {
+        ctx.install_overriding_named_properties(
+            target,
+            *root,
+            live_document_names,
+            live_document_supports_name,
+            *getter,
+        )?;
+        return Ok(Value::Undefined);
+    }
+    let name = host_arg_string(ctx, args, 1);
+    let members = dom.borrow().document_named_items(document, &name);
+    Ok(host_ids_array(ctx, members))
+}
+
 fn host_window_named_items<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -33059,18 +33110,39 @@ fn adopt_copy_into<'s>(ctx: &mut Ctx<'s>, document: &Value<'s>, copy: usize) {
     }
 }
 
+/// DOM #concept-document-element, HTML #dom-document-head and
+/// #dom-document-body. Look only at direct children in this document. In
+/// particular, a frameset can precede a body and an XML root need not be html.
 fn host_doc_element<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
-    _args: &[Value<'s>],
+    args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
-    Ok(host_id_value(
-        dom.children(dom.document())
-            .into_iter()
-            .find(|&child| dom.tag_name(child) == Some("html")),
-    ))
+    let Some(document) =
+        host_arg_node(&dom, args, 0).filter(|&id| matches!(dom.node(id).data, NodeData::Document))
+    else {
+        return Err(ctx.make_error("TypeError", "Expected a Document"));
+    };
+    let root = dom
+        .child_iter(document)
+        .find(|&child| dom.tag_name(child).is_some());
+    let part = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.) as u8;
+    const HTML: &str = "http://www.w3.org/1999/xhtml";
+    Ok(host_id_value(if part == 0 {
+        root
+    } else {
+        root.filter(|&id| dom.tag_name(id) == Some("html") && dom.namespace_uri(id) == Some(HTML))
+            .and_then(|id| {
+                dom.child_iter(id).find(|&child| {
+                    matches!(
+                        (part, dom.tag_name(child)),
+                        (1, Some("head")) | (2, Some("body" | "frameset"))
+                    ) && dom.namespace_uri(child) == Some(HTML)
+                })
+            })
+    }))
 }
 
 /// ECMA-262 Annex B.3.6 requires the host-defined `document.all` exotic to participate in
@@ -45487,7 +45559,7 @@ mod tests {
                     string_value(
                         &mut engine,
                         r#"(() => {
-                document.appendChild(document.createElement('body'));
+                document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
                 globalThis.moveFrameLog = [];
                 globalThis.moveScriptRuns = 0;
                 const left = document.createElement('section'), right = document.createElement('section');
@@ -49108,7 +49180,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 295, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 296, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -49697,6 +49769,23 @@ mod tests {
             ),
             "|123|anchor|anchor|attribute-only|renamed|123"
         );
+    }
+
+    #[test]
+    fn document_named_properties_follow_tree_and_legacy_visibility() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    include_str!("fixtures/document_named_properties.mjs")
+                ),
+                "document-names-ok",
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]
@@ -51368,7 +51457,7 @@ mod tests {
             engine.set_tier(tier);
             engine.set_tier_threshold(0);
             eval(&mut engine, r#"
-                document.appendChild(document.createElement('body'));
+                document.appendChild(document.createElement('html')).appendChild(document.createElement('body'));
                 document.body.innerHTML = '<section id="player" style="width:320px;height:180px"><video id="video"></video></section>';
                 const video = document.getElementById('video');
                 video.onerror = () => { document.getElementById('player').textContent = 'Cannot play inline'; };
@@ -73076,7 +73165,7 @@ mod tests {
             engine.set_tier_threshold(0);
             eval(
                 &mut engine,
-                "document.appendChild(document.createElement('body'))",
+                "document.appendChild(document.createElement('html')).appendChild(document.createElement('body'))",
                 "original body",
             )
             .unwrap();
