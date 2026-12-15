@@ -231,6 +231,7 @@ impl Dom {
                 state.checked_dirty = dirty;
             }
         });
+        self.radio_state_changed(id);
         if before != checked {
             self.touch_attr(id, "checked");
         }
@@ -244,6 +245,7 @@ impl Dom {
             state.checked = None;
             state.checked_dirty = false;
         });
+        self.radio_state_changed(id);
         let changed = before != self.checkedness(id);
         if changed {
             self.touch_attr(id, "checked");
@@ -406,16 +408,12 @@ impl Dom {
             self.set_option_selectedness(option, Some(false), None);
         }
     }
-    /// Whether the subtree holds an HTML option or radio button input, whose
-    /// insertion or removal changes select or radio button group state.
+    /// Option insertion/removal updates nearest-select state in the realm.
+    /// Radio group maintenance runs in the arena itself.
     pub fn subtree_has_form_state_controls(&self, root: NodeId) -> bool {
         std::iter::once(root)
             .chain(self.descendants(root))
-            .any(|node| match self.tag_name(node) {
-                Some("option") => self.is_html_element(node),
-                Some("input") => self.is_html_element(node) && self.input_type(node) == "radio",
-                _ => false,
-            })
+            .any(|node| self.tag_name(node) == Some("option") && self.is_html_element(node))
     }
     pub fn is_html_element(&self, id: NodeId) -> bool {
         self.style_view().nodes.namespace_uri(id) == Some(HTML_NAMESPACE)
@@ -920,55 +918,7 @@ impl<'a> StyleView<'a> {
         if let Some(checked) = self.presented_bool(id, "data-trust-checked") {
             return checked;
         }
-        if self.attr(id, "checked").is_none() {
-            return false;
-        }
-        // HTML #radio-button-group: inserting a checked radio button unchecks
-        // the others of its group, so of several parser-inserted checked
-        // buttons the last one in tree order stays checked.
-        !(self.input_type(id) == "radio" && self.later_checked_radio(id))
-    }
-    fn later_checked_radio(&self, id: NodeId) -> bool {
-        let Some(name) = self.attr(id, "name").filter(|name| !name.is_empty()) else {
-            return false;
-        };
-        let form = self.radio_form(id);
-        let mut root = id;
-        while let Some(parent) = self.nodes.parent_of(root) {
-            root = parent;
-        }
-        let mut seen = false;
-        for node in self.descendants(root) {
-            if node == id {
-                seen = true;
-                continue;
-            }
-            if seen
-                && self.tag_name(node) == Some("input")
-                && self.input_type(node) == "radio"
-                && self.attr(node, "name") == Some(name)
-                && self.attr(node, "checked").is_some()
-                && !self
-                    .state
-                    .element_states
-                    .get(&node)
-                    .is_some_and(|s| s.checked.is_some())
-                && self.radio_form(node) == form
-            {
-                return true;
-            }
-        }
-        false
-    }
-    fn radio_form(&self, id: NodeId) -> Option<NodeId> {
-        let mut current = self.nodes.parent_of(id);
-        while let Some(ancestor) = current {
-            if self.tag_name(ancestor) == Some("form") {
-                return Some(ancestor);
-            }
-            current = self.nodes.parent_of(ancestor);
-        }
-        None
+        self.attr(id, "checked").is_some()
     }
     /// Selectors 4 / HTML #selector-defined: an element whose custom element
     /// state is "uncustomized" or "custom".

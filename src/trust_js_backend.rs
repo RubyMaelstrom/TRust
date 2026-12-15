@@ -31891,34 +31891,22 @@ fn host_input<'s>(
             .map_or(Value::Undefined, host_id_value));
     }
     let mut dom = dom.borrow_mut();
-    // The options (with their nearest ancestor select, or -1) and checked
-    // radio buttons of a subtree, as flattened [kind, id, select] triples:
-    // kind 0 is an option, kind 1 a checked radio button.
+    // Options in tree order, each followed by its nearest ancestor select.
     if op == "subtree-controls" {
         let Some(root) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Null);
         };
         let mut values = Vec::new();
         for node in std::iter::once(root).chain(dom.descendants(root)) {
-            match dom.tag_name(node) {
-                Some("option") if dom.is_html_element(node) => {
-                    values.push(Value::Num(0.0));
-                    values.push(Value::Num(node as f64));
-                    values.push(Value::Num(
-                        dom.option_nearest_select(node).map_or(-1.0, |s| s as f64),
-                    ));
-                }
-                Some("input")
-                    if dom.is_html_element(node)
-                        && dom.input_type(node) == "radio"
-                        && dom.checkedness(node) =>
-                {
-                    values.push(Value::Num(1.0));
-                    values.push(Value::Num(node as f64));
-                    values.push(Value::Num(0.0));
-                }
-                _ => {}
+            if dom.tag_name(node) == Some("option") && dom.is_html_element(node) {
+                values.push(Value::Num(node as f64));
+                values.push(Value::Num(
+                    dom.option_nearest_select(node).map_or(-1.0, |s| s as f64),
+                ));
             }
+        }
+        if values.is_empty() {
+            return Ok(Value::Null);
         }
         drop(dom);
         return Ok(ctx.make_array(values));
@@ -32946,7 +32934,7 @@ fn host_insertion_effects<'s>(
     if dom.may_affect_slot_assignment(parent) {
         effects |= 4;
     }
-    // HTML option insertion steps and radio button group insertion.
+    // HTML option insertion steps.
     if dom.subtree_has_form_state_controls(node) {
         effects |= 64;
     }

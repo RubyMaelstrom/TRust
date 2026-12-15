@@ -59,6 +59,7 @@ mod parallel_match;
 mod parallel_style;
 mod properties;
 mod query_collections;
+mod radio;
 pub(crate) mod sanitizer;
 mod script;
 pub(crate) use script::ScriptKind;
@@ -809,6 +810,7 @@ pub struct Dom {
     /// HTML #sourcing-out-of-band-text-tracks: track element parent changes
     /// awaiting the platform (see `media_tracks`).
     details: details::State,
+    radios: radio::State,
     media_tracks: media_tracks::State,
     /// HTML #the-autofocus-attribute: autofocus elements inserted into a
     /// document, awaiting the platform (see `autofocus`).
@@ -1430,6 +1432,7 @@ impl Dom {
             slot_signals: _,
             ce_registries,
             details,
+            radios,
             media_tracks,
             autofocus,
             style_load,
@@ -1703,6 +1706,7 @@ impl Dom {
         bytes = bytes.saturating_add(self.slotting_retained_bytes());
         bytes = bytes.saturating_add(ce_registries.retained_bytes());
         bytes = bytes.saturating_add(details.retained_bytes());
+        bytes = bytes.saturating_add(radios.retained_bytes());
         bytes = bytes.saturating_add(media_tracks.retained_bytes());
         bytes = bytes.saturating_add(autofocus.retained_bytes());
         bytes = bytes.saturating_add(style_load.retained_bytes());
@@ -2134,6 +2138,7 @@ impl Dom {
             slot_signals: slotting::SlotSignals::default(),
             ce_registries: custom_registry::State::default(),
             details: details::State::default(),
+            radios: radio::State::default(),
             media_tracks: media_tracks::State::default(),
             autofocus: autofocus::State::default(),
             style_load: style_load::State::default(),
@@ -4761,6 +4766,7 @@ impl Dom {
             self.form_reference_inputs.insert(id);
         }
         self.details_created(id);
+        self.radio_created(id);
         if self.gc_allocation_leases {
             self.pending_allocations.insert(id);
         }
@@ -5167,6 +5173,7 @@ impl Dom {
         n.next_sibling = None;
         if let Some(parent) = parent {
             self.reset_separated_forms(id);
+            self.radio_tree_changed(id);
             self.child_collection_changed(parent, id, false);
             self.note_picture_child_change(parent, id);
             self.note_track_parent_change(parent, id, false);
@@ -5256,6 +5263,7 @@ impl Dom {
         node.next_sibling = None;
         if let Some(parent) = parent {
             self.reset_separated_forms(id);
+            self.radio_tree_changed(id);
             self.child_collection_changed(parent, id, false);
             self.note_track_parent_change(parent, id, false);
         }
@@ -5284,6 +5292,7 @@ impl Dom {
             self.note_base_policy_meta(child);
         }
         self.details_subtree_entered_tree(child);
+        self.radio_tree_changed(child);
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -5315,6 +5324,7 @@ impl Dom {
         }
         self.child_collection_changed(parent, child, true);
         self.details_subtree_entered_tree(child);
+        self.radio_tree_changed(child);
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -5432,6 +5442,7 @@ impl Dom {
         // content. Keep its identity, focus, and ownership through the edit.
         let mut document = None;
         let mut old = self.nodes[parent].first_child;
+        let mut detached_controls = Vec::new();
         while let Some(child) = old {
             old = self.nodes[child].next_sibling;
             if matches!(self.nodes[child].data, NodeData::Document) {
@@ -5441,6 +5452,9 @@ impl Dom {
                 continue;
             }
             self.before_base_removal(child);
+            if !self.radios.is_empty() || !self.parser_form_owners.is_empty() {
+                detached_controls.push(child);
+            }
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
             self.reset_auto_content_subtree_observations(child);
@@ -5451,6 +5465,10 @@ impl Dom {
         }
         self.nodes[parent].first_child = document;
         self.nodes[parent].last_child = document;
+        for child in detached_controls {
+            self.reset_separated_forms(child);
+            self.radio_tree_changed(child);
+        }
         self.clear_top_layer_disconnected();
 
         let owner_document = self.nodes[parent].owner_document;
@@ -5473,6 +5491,7 @@ impl Dom {
             self.note_track_parent_change(parent, child, true);
             self.note_autofocus_insertion(child);
             self.details_subtree_entered_tree(child);
+            self.radio_tree_changed(child);
             previous = Some(child);
         }
         self.nodes[parent].last_child = previous;
@@ -6102,6 +6121,7 @@ impl Dom {
                 custom_data_value_only,
             );
             self.input_attribute_changed(id, invalidated_attribute, old_input_type);
+            self.radio_attribute_changed(id, invalidated_attribute);
             if let Some(open) = prior_details {
                 self.details_changed(id, open);
             }
@@ -6208,6 +6228,7 @@ impl Dom {
                 }
                 self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
                 self.input_attribute_changed(id, name, old_input_type);
+                self.radio_attribute_changed(id, name);
                 if let Some(open) = prior_details {
                     self.details_changed(id, open);
                 }
@@ -13829,6 +13850,7 @@ impl Dom {
             .and_then(input::ElementState::for_clone)
         {
             self.element_states.insert(copy, state);
+            self.radio_state_changed(copy);
         }
         // HTML #script-processing-model cloning steps: copy "already started".
         if self.started_scripts.contains(&id) {
@@ -14189,6 +14211,7 @@ impl Dom {
             for (control, form) in &other.parser_form_owners {
                 if let (Some(&c), Some(&f)) = (ids.get(control), ids.get(form)) {
                     self.parser_form_owners.insert(c, f);
+                    self.radio_state_changed(c);
                 }
             }
         }
@@ -14391,6 +14414,7 @@ impl Dom {
 
     /// HTML insertion steps for tree-sensitive metadata and disclosures.
     fn note_inserted_elements(&mut self, child: NodeId) {
+        self.radio_tree_changed(child);
         let mut stack = vec![child];
         while let Some(node) = stack.pop() {
             self.details_entered_tree(node);

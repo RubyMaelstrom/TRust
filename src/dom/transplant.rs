@@ -110,6 +110,7 @@ impl Dom {
                 into.shadow_data.insert(id, data);
             }
             self.details.move_node(id, &mut into.details);
+            self.radios.move_node(id, &mut into.radios);
             if let Some(sources) = self.properties.adopted_sources.remove(&id) {
                 into.properties.adopted_sources.insert(id, sources);
             }

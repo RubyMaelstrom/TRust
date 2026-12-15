@@ -9264,7 +9264,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             rangesInsert(parent, node);
         }
         if (effects & INSERT_LISTENERS) syncWrapperSubtreeRetention(id);
-        if (effects & INSERT_FORM_STATE) formStateSubtreeChanged(node, true);
+        if (effects & INSERT_FORM_STATE) formStateSubtreeChanged(node);
         if (effects & INSERT_SLOTS) slotQueueCheck(parent, true);
         if (effects & INSERT_DETAILS) processDetailsChanges(id);
         if (!silent) moChildInsert(parent, node);
@@ -9365,7 +9365,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (effects & REMOVE_LISTENERS) syncWrapperSubtreeRetention(id);
             if (effects & REMOVE_SLOTS) { slotQueueCheck(parent, true); slotCheckId(id); }
         }
-        if (effects & REMOVE_FORM_STATE) formStateSubtreeChanged(c, false);
+        if (effects & REMOVE_FORM_STATE) formStateSubtreeChanged(c);
         if (effects & REMOVE_TRACK) processTrackChanges();
         if (effects & REMOVE_MEDIA) mediaSubtreeRemoved(c);
         // HTML #cereactions: disconnectedCallback runs once the removal is
@@ -9411,14 +9411,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const recording = MO.length && moHasChildList;
         const oldPrevious = recording ? wrap(__dom_prev(nodeId)) : null;
         const oldNext = recording ? wrap(__dom_next(nodeId)) : null;
-        // HTML #the-input-element: a checked radio button whose form owner
-        // changes unchecks the other buttons of its radio button group.
-        const controls = __dom_input(nodeId, "subtree-controls", null);
-        let radios = null;
-        if (controls) {
-            for (let i = 0; i + 2 < controls.length; i += 3)
-                if (controls[i] === 1) (radios || (radios = [])).push([controls[i + 1], __dom_form_owner(controls[i + 1])]);
-        }
         preInsertResult(__dom_move_before(parentId, nodeId, referenceId, false, false), false);
         rangesRemove(node, oldParent, oldIndex);
         rangesInsert(parent, node);
@@ -9429,10 +9421,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         slotQueueCheck(parent, true);
         // Step 21: the HTML moving steps. An option updates its nearest
         // ancestor select; a moved base element changes the base URL.
-        if (controls) {
-            formStateSubtreeChanged(node, false);
-            if (radios) for (const [id, owner] of radios) if (__dom_form_owner(id) !== owner) uncheckRadioGroup(wrap(id));
-        }
+        formStateSubtreeChanged(node);
         baseHrefCache = null;
         // Steps 22–23.
         if (recording) {
@@ -18527,21 +18516,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setOptionSelectedness(select, option, present, null);
     }
     // HTML #update-an-option's-nearest-ancestor-select for the options of an
-    // inserted, removed or moved subtree, and #radio-button-group insertion:
-    // an inserted checked radio button unchecks the rest of its group.
-    function formStateSubtreeChanged(node, inserted) {
+    // inserted, removed or moved subtree.
+    function formStateSubtreeChanged(node) {
         const states = __dom_input(nodeIds.get(node), "subtree-controls", null);
         if (!states) return;
         const selects = new Set();
-        for (let i = 0; i + 2 < states.length; i += 3) {
-            const element = wrap(states[i + 1]);
-            if (states[i] === 1) {
-                if (inserted) uncheckRadioGroup(element);
-                continue;
-            }
+        for (let i = 0; i + 1 < states.length; i += 2) {
+            const element = wrap(states[i]);
             const slots = internalsFor(element);
             const oldSelect = slots.cachedNearestSelect || null;
-            const newSelect = states[i + 2] >= 0 ? wrap(states[i + 2]) : null;
+            const newSelect = states[i + 1] >= 0 ? wrap(states[i + 1]) : null;
             if (oldSelect !== newSelect) {
                 if (oldSelect) selects.add(oldSelect);
                 if (newSelect) selects.add(newSelect);
@@ -18835,22 +18819,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #common-input-element-apis: live values and numeric constraints
     // are arena-owned, shared with rendering and native editing.
     const inputElementBrand = new WeakSet();
-    // HTML #radio-button-group: an input becoming checked unchecks the other
-    // buttons of its group (their checkedness, not their dirtiness).
-    function uncheckRadioGroup(input) {
-        if (htmlElementName(input) !== "input" || String(input.type).toLowerCase() !== "radio") return;
-        if (__dom_input(elementIdentity(input), "checked-get", null) !== true) return;
-        for (const other of radioGroupFor(input))
-            if (other !== input) __dom_input(elementIdentity(other), "checked-set", [false, null]);
-    }
-    // HTML #the-input-element: the checked content attribute's addition or
-    // removal sets the checkedness while the dirty checkedness flag is false.
-    function inputCheckedAttributeChanged(input, present) {
-        const id = elementIdentity(input);
-        if (__dom_input(id, "checked-dirty", null) === true) return;
-        __dom_input(id, "checked-set", [present, null]);
-        if (present) uncheckRadioGroup(input);
-    }
     class HTMLInputElement extends HTMLElement {
         constructor(id) { super(id); inputElementBrand.add(this); }
         // HTML #dom-input-accept / #reflect: this is an unmodified reflected
@@ -18950,7 +18918,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set checked(v) {
             requireHTMLInterface(this,["input"]);
             __dom_input(elementIdentity(this), "checked-set", [!!v, true]);
-            if (v) uncheckRadioGroup(this);
         }
         // HTML #dom-input-indeterminate: an IDL-only flag (:indeterminate).
         get indeterminate() { requireHTMLInterface(this,["input"]); return __dom_input(elementIdentity(this), "indeterminate-get", null) === true; }
@@ -25401,8 +25368,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
         if (lower === "selected" && localName === "option" && htmlElementName(element) === "option")
             optionSelectedAttributeChanged(element, true);
-        else if (lower === "checked" && localName === "input" && htmlElementName(element) === "input")
-            inputCheckedAttributeChanged(element, true);
         if (n === "href" && localName === "base") {
             baseHrefCache = null;
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
@@ -25463,8 +25428,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
         if (lower === "selected" && localName === "option" && htmlElementName(element) === "option")
             optionSelectedAttributeChanged(element, false);
-        else if (lower === "checked" && localName === "input" && htmlElementName(element) === "input")
-            inputCheckedAttributeChanged(element, false);
         if (n === "href" && localName === "base") {
             baseHrefCache = null;
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
