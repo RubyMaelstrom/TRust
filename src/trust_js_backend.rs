@@ -42222,6 +42222,35 @@ mod tests {
     }
 
     #[test]
+    fn script_policy_meta_in_fragment_replacement_persists_and_ignores_foreign_elements() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const probe = () => {
+                const script=document.createElement("script");
+                script.text="window.n++";
+                document.body.append(script);
+            };
+            window.n=0;
+            const foreign=document.createElementNS("urn:foreign","meta");
+            foreign.setAttribute("http-equiv","Content-Security-Policy");
+            foreign.setAttribute("content","script-src 'none'");
+            document.head.append(foreign);
+            probe();
+            document.head.innerHTML=`<meta http-equiv="Content-Security-Policy" content="script-src 'none'">`;
+            probe();
+            document.head.innerHTML="";
+            probe();
+            String(window.n)
+        "#
+            ),
+            "1"
+        );
+    }
+
+    #[test]
     fn script_policy_meta_is_prospective_and_does_not_hide_nonces() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

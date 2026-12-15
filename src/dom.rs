@@ -5532,9 +5532,11 @@ impl Dom {
             self.invalidate_style_subtree(child, true);
             self.note_track_parent_change(parent, child, true);
             self.note_autofocus_insertion(child);
-            self.details_subtree_entered_tree(child);
-            self.radio_tree_changed(child);
-            self.select_tree_changed(child, select::Change::Insert);
+            // DOM #concept-node-replace-all suppresses observer records, but
+            // still runs the insertion steps (including HTML metadata).
+            if !text_only {
+                self.note_inserted_elements(child);
+            }
             previous = Some(child);
         }
         self.nodes[parent].last_child = previous;
@@ -14786,6 +14788,7 @@ impl Dom {
     /// legacy keywords included), record that policy for its node document.
     fn note_referrer_meta(&mut self, id: NodeId) {
         if self.tag_name(id) != Some("meta")
+            || self.namespace_uri(id) != Some("http://www.w3.org/1999/xhtml")
             || !self
                 .attr(id, "name")
                 .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
@@ -14801,22 +14804,22 @@ impl Dom {
         };
         // "If element is not in a document tree, then return": its root is a
         // Document, not a shadow root or a detached subtree.
-        let mut root = id;
-        while let Some(parent) = self.nodes[root].parent {
-            root = parent;
+        // A nested Document has a private arena edge to its container.
+        // Stop at the node Document, or a child meta would change the
+        // top-level policy while leaving the child's URLs exposed.
+        let root = self.tree_scope(id);
+        if matches!(self.nodes[root].data, NodeData::Document) {
+            self.referrer_meta_updates.push((root, policy));
         }
-        if !matches!(self.nodes[root].data, NodeData::Document) {
-            return;
-        }
-        self.referrer_meta_updates.push((root, policy));
     }
 
     /// HTML insertion steps for tree-sensitive metadata and disclosures.
     fn note_inserted_elements(&mut self, child: NodeId) {
         self.radio_tree_changed(child);
         self.select_tree_changed(child, select::Change::Insert);
-        let mut stack = vec![child];
-        while let Some(node) = stack.pop() {
+        let mut stack = Vec::new();
+        let mut node = child;
+        loop {
             self.details_entered_tree(node);
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
@@ -14831,6 +14834,8 @@ impl Dom {
                 stack.push(kid);
                 next = self.nodes[kid].prev_sibling;
             }
+            let Some(next) = stack.pop() else { break };
+            node = next;
         }
     }
 
@@ -14852,6 +14857,8 @@ impl Dom {
         self.descendants(document)
             .filter(|&node| {
                 self.tag_name(node) == Some("meta")
+                    && self.namespace_uri(node) == Some("http://www.w3.org/1999/xhtml")
+                    && self.tree_scope(node) == document
                     && self
                         .attr(node, "name")
                         .is_some_and(|name| name.eq_ignore_ascii_case("referrer"))
