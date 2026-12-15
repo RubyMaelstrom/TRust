@@ -1232,10 +1232,10 @@ pub(super) fn resolve_collapsed_borders(
                 candidates.extend(group_left.map(|g| (g, RIGHT, EdgeOrigin::ColumnGroup)));
                 candidates.extend(group_right.map(|g| (g, LEFT, EdgeOrigin::ColumnGroup)));
             }
-            if let Some(side) = outer {
-                if !anonymous {
-                    candidates.push((table, side, EdgeOrigin::Table));
-                }
+            if let Some(side) = outer
+                && !anonymous
+            {
+                candidates.push((table, side, EdgeOrigin::Table));
             }
             vertical.push(resolve(&candidates));
         }

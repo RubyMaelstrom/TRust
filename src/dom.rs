@@ -21505,6 +21505,18 @@ const PROPS: &[PropDef] = &[
     prop("overflow", false, true),
     prop("overflow-x", false, true),
     prop("overflow-y", false, true),
+    // CSS Scroll Anchoring #propdef-overflow-anchor. Descendant scroll
+    // containers establish their own anchor selection scope.
+    prop("overflow-anchor", false, true),
+    // CSS Scroll Snap 1 #scroll-padding and #scroll-margin.
+    prop("scroll-padding-top", false, true),
+    prop("scroll-padding-right", false, true),
+    prop("scroll-padding-bottom", false, true),
+    prop("scroll-padding-left", false, true),
+    prop("scroll-margin-top", false, true),
+    prop("scroll-margin-right", false, true),
+    prop("scroll-margin-bottom", false, true),
+    prop("scroll-margin-left", false, true),
     prop("overscroll-behavior-x", false, true),
     prop("overscroll-behavior-y", false, true),
     // Pointer Events #the-touch-action-css-property: non-inherited input
@@ -21702,7 +21714,15 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         // CSS UI 4 #pointer-events-control / SVG 2 #PointerEventsProp:
         // inherited, initial auto (also for SVG's extended value grammar).
         "pointer-events" => Some("auto"),
-        "overscroll-behavior-x" | "overscroll-behavior-y" => Some("auto"),
+        "scroll-padding-top"
+        | "scroll-padding-right"
+        | "scroll-padding-bottom"
+        | "scroll-padding-left" => Some("auto"),
+        "scroll-margin-top"
+        | "scroll-margin-right"
+        | "scroll-margin-bottom"
+        | "scroll-margin-left" => Some("0px"),
+        "overflow-anchor" | "overscroll-behavior-x" | "overscroll-behavior-y" => Some("auto"),
         // CSS Transforms 1 #transform-property: non-inherited, initial none.
         "transform" | "translate" | "rotate" | "scale" => Some("none"),
         "transform-origin" => Some("50% 50%"),
@@ -22109,6 +22129,14 @@ fn parse_alpha(v: &str) -> Option<f32> {
 /// recognition. Cascade mapping uses the element's computed axes.
 fn logical_to_physical(prop: &str) -> Option<&'static str> {
     Some(match prop {
+        "scroll-padding-inline-start" => "scroll-padding-left",
+        "scroll-padding-inline-end" => "scroll-padding-right",
+        "scroll-padding-block-start" => "scroll-padding-top",
+        "scroll-padding-block-end" => "scroll-padding-bottom",
+        "scroll-margin-inline-start" => "scroll-margin-left",
+        "scroll-margin-inline-end" => "scroll-margin-right",
+        "scroll-margin-block-start" => "scroll-margin-top",
+        "scroll-margin-block-end" => "scroll-margin-bottom",
         "margin-inline-start" => "margin-left",
         "margin-inline-end" => "margin-right",
         "margin-block-start" => "margin-top",
@@ -22148,6 +22176,14 @@ fn logical_to_physical(prop: &str) -> Option<&'static str> {
 fn logical_mapping_group(property: &str) -> Option<(&'static str, bool)> {
     let mapped = logical_to_physical(property);
     let group = match mapped.unwrap_or(property) {
+        "scroll-padding-top"
+        | "scroll-padding-right"
+        | "scroll-padding-bottom"
+        | "scroll-padding-left" => "scroll-padding",
+        "scroll-margin-top"
+        | "scroll-margin-right"
+        | "scroll-margin-bottom"
+        | "scroll-margin-left" => "scroll-margin",
         "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => "margin",
         "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => "padding",
         "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
@@ -22216,6 +22252,10 @@ impl FlowRelativeSides {
 /// their logical start/end longhand pair.
 fn logical_pair(prop: &str) -> Option<(&'static str, &'static str)> {
     Some(match prop {
+        "scroll-padding-inline" => ("scroll-padding-inline-start", "scroll-padding-inline-end"),
+        "scroll-padding-block" => ("scroll-padding-block-start", "scroll-padding-block-end"),
+        "scroll-margin-inline" => ("scroll-margin-inline-start", "scroll-margin-inline-end"),
+        "scroll-margin-block" => ("scroll-margin-block-start", "scroll-margin-block-end"),
         "margin-inline" => ("margin-inline-start", "margin-inline-end"),
         "margin-block" => ("margin-block-start", "margin-block-end"),
         "padding-inline" => ("padding-inline-start", "padding-inline-end"),
@@ -22661,7 +22701,10 @@ fn expand_box_shorthand(prop: &str, value: &str) -> Vec<(String, String)> {
             Some(color.unwrap_or("currentcolor")),
         );
     }
-    if prop == "margin" || prop == "padding" {
+    if matches!(
+        prop,
+        "margin" | "padding" | "scroll-margin" | "scroll-padding"
+    ) {
         let Some([t, r, b, l]) = four_sides(value) else {
             return Vec::new();
         };
@@ -26538,6 +26581,11 @@ fn valid_font_size(value: &str) -> bool {
 /// for top-level lengths. Keep the corresponding CSSStyleDeclaration guard in
 /// `js_platform.js` aligned with this list.
 fn property_rejects_unitless_nonzero_length(property: &str) -> bool {
+    if let Some(bare) = property.strip_prefix("scroll-")
+        && (bare.starts_with("padding") || bare.starts_with("margin"))
+    {
+        return property_rejects_unitless_nonzero_length(bare);
+    }
     matches!(
         property,
         "width"

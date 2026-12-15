@@ -73,6 +73,8 @@ mod range_text;
 pub(crate) mod rendered_text;
 mod replaced;
 mod ruby;
+mod scroll_anchor;
+pub(crate) use scroll_anchor::{Anchoring, ScrollAdjustment};
 mod session;
 mod spatial;
 mod sticky;

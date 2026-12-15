@@ -10396,7 +10396,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     function cssLogicalGroup(name) {
-        const edge = /^(margin|padding|border)-(top|right|bottom|left|inline-start|inline-end|block-start|block-end)(-width|-style|-color)?$/.exec(name);
+        const edge = /^(margin|padding|scroll-margin|scroll-padding|border)-(top|right|bottom|left|inline-start|inline-end|block-start|block-end)(-width|-style|-color)?$/.exec(name);
         if (edge) return [edge[1] + (edge[3] || ""), /inline|block/.test(edge[2])];
         const size = /^(min-|max-)?(width|height|inline-size|block-size)$/.exec(name);
         if (size) return [(size[1] || "") + "size", /inline|block/.test(size[2])];
@@ -11447,6 +11447,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.collectRenderingDocuments(records, () => true);
             return runDocumentScrollSteps(records);
         }
+        flushViewportAnchor();
         const entries = Array.from(PENDING_ELEMENT_SCROLLS.values());
         PENDING_ELEMENT_SCROLLS.clear();
         for (const pending of entries) {
@@ -11613,13 +11614,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return best;
     }
+    function viewportScrollTarget(element) {
+        const tag = element.localName;
+        return tag === "html" || tag === "body" ? __dom_scroll_get(nodeIds.get(element), 11) : 0;
+    }
     function elementScrollToOptions(options, direction) {
         checkedScrollBehavior(options);
         let left = options.left === undefined ? this.scrollLeft : normalizedScrollNumber(options.left);
         let top = options.top === undefined ? this.scrollTop : normalizedScrollNumber(options.top);
-        if (this.localName === "html") {
-            return g.scrollTo(left, top);
-        }
+        const target = viewportScrollTarget(this);
+        if (target) return target < 0 ? resolvedPromise(undefined) : g.scrollTo(left, top);
         // CSSOM View clamps against the native scrolling area, including
         // negative RTL/vertical ranges and non-scrollable overflow:clip.
         left = elementSnapInlinePosition.call(this, left, direction || 0);
@@ -12276,10 +12280,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // element's offset within it is its rect minus the container's
                 // (both measured at scroll 0 in the inline flow), so that offset
                 // IS the scrollTop that brings it to the container's top.
-                if (a.scrollHeight > a.clientHeight + 1) {
-                    const ar = elementDocumentRect.call(a), ch = a.clientHeight;
-                    const offTop = top - ar.top, offBottom = bottom - ar.top;
-                    if (block === "end") a.scrollTop = offBottom - ch;
+                const viewport = a === this.ownerDocument.documentElement;
+                const ch = viewport ? windowViewportDimension("height") : a.clientHeight;
+                if (a.scrollHeight > ch && (viewport || viewportScrollTarget(a) === 0)) {
+                    const edge = viewport ? 0 : elementDocumentRect.call(a).top;
+                    const offTop = top - edge, offBottom = bottom - edge;
+                    if (viewport) {
+                        const y = block === "end" ? offBottom - ch :
+                            block === "center" ? (offTop + offBottom - ch) / 2 : offTop;
+                        windowScroll(windowAttributes.scrollX, y, false, 2);
+                    } else if (block === "end") a.scrollTop = offBottom - ch;
                     else if (block === "center") a.scrollTop = (offTop + offBottom) / 2 - ch / 2;
                     else a.scrollTop = offTop; // "start"/"nearest" default
                 }
@@ -12339,21 +12349,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // (`__dom_scroll_set` → the app re-windows the region). The root's setter
         // routes to the window scroll and its frontend presentation request.
         get scrollTop() {
-            if (this.localName === "html") return windowAttributes.scrollY;
+            const target = viewportScrollTarget(this);
+            if (target) return target < 0 ? 0 : viewportY();
             return __dom_scroll_get(nodeIds.get(this), 0) || 0;
         }
         set scrollTop(v) {
             v = normalizedScrollNumber(v);
-            if (this.localName === "html") { g.scrollTo(windowAttributes.scrollX, v); return; }
+            const target = viewportScrollTarget(this);
+            if (target) { if (target > 0) g.scrollTo(windowAttributes.scrollX, v); return; }
             if (__dom_scroll_set(nodeIds.get(this), v, this.scrollLeft)) queueElementScroll(this);
         }
         get scrollLeft() {
-            if (this.localName === "html") return windowAttributes.scrollX;
+            const target = viewportScrollTarget(this);
+            if (target) return target < 0 ? 0 : viewportX();
             return __dom_scroll_get(nodeIds.get(this), 1) || 0;
         }
         set scrollLeft(v) {
             v = normalizedScrollNumber(v);
-            if (this.localName === "html") { g.scrollTo(v, windowAttributes.scrollY); return; }
+            const target = viewportScrollTarget(this);
+            if (target) { if (target > 0) g.scrollTo(v, windowAttributes.scrollY); return; }
             const direction = v > this.scrollLeft ? 1 : (v < this.scrollLeft ? -1 : 0);
             v = elementSnapInlinePosition.call(this, v, direction);
             if (__dom_scroll_set(nodeIds.get(this), this.scrollTop, v)) queueElementScroll(this);
@@ -21348,12 +21362,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (__dom_node_type(children[i]) === 10) return wrap(children[i]);
             return null;
         }
-        // The element that scrolls the viewport (CSSOM View). Standards mode ⇒
-        // the document element; its scrollTop/scrollHeight/clientHeight mirror
-        // the page scroll, so `document.scrollingElement.scrollTop` reads the
-        // threaded scroll position. The infinite-scroll idiom
-        // `window.pageYOffset || document.scrollingElement.scrollTop` resolves.
-        get scrollingElement() { return this.documentElement; }
+        // CSSOM View #dom-document-scrollingelement depends on the
+        // first HTML body and both computed overflow axes in quirks mode.
+        get scrollingElement() { return documentPart(this, 3); }
         get body() { return documentPart(this, 2); }
         set body(value) {
             const current = documentPart(this, 2);
@@ -33391,10 +33402,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     windowAttributes.devicePixelRatio = cfg.devicePixelRatio;
     windowAttributes.scrollX = 0; windowAttributes.scrollY = 0;
     defineWindowAttribute("devicePixelRatio", "replaceable", () => windowAttributes.devicePixelRatio);
-    defineWindowAttribute("scrollX", "replaceable", () => windowAttributes.scrollX);
-    defineWindowAttribute("pageXOffset", "replaceable", () => windowAttributes.scrollX);
-    defineWindowAttribute("scrollY", "replaceable", () => windowAttributes.scrollY);
-    defineWindowAttribute("pageYOffset", "replaceable", () => windowAttributes.scrollY);
+    function flushViewportAnchor() {
+        if (windowAttributes.scrollY || windowAttributes.scrollX)
+            __dom_scroll_get(realmRootFrame ? nodeIds.get(g.document) : topDocumentId, 10);
+    }
+    function viewportX() { flushViewportAnchor(); return windowAttributes.scrollX; }
+    function viewportY() { flushViewportAnchor(); return windowAttributes.scrollY; }
+    defineWindowAttribute("scrollX", "replaceable", viewportX);
+    defineWindowAttribute("pageXOffset", "replaceable", viewportX);
+    defineWindowAttribute("scrollY", "replaceable", viewportY);
+    defineWindowAttribute("pageYOffset", "replaceable", viewportY);
     // The host's device pixel ratio changed (a window moved between screens).
     trust.setDevicePixelRatio = function (ratio) { windowAttributes.devicePixelRatio = ratio; };
     // WHATWG HTML §7.2.5 "The History interface", shared history
@@ -34007,6 +34024,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Scroll events are coalesced at the rendering update, before rAF.
     let viewportScrollRequest = null;
     trust.takeViewportScroll = function () {
+        flushViewportAnchor();
         const request = viewportScrollRequest;
         viewportScrollRequest = null;
         return request;
@@ -34018,6 +34036,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             viewportScrollRequest = [windowAttributes.scrollX, windowAttributes.scrollY];
     };
     function windowScroll(x, y, relative, count) {
+        flushViewportAnchor();
         const options = count < 2 ? (x == null ? {} : x) : {left:x, top:y};
         if (typeof options !== "object" && typeof options !== "function")
             throw new TypeError("ScrollToOptions must be a dictionary");
@@ -36613,10 +36632,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         trust.setUsedViewportScroll(x, y);
     };
+    // CSS Scroll Anchoring #scroll-adjustment is a scroll, but it is
+    // not an explicit request to override a navigation's scroll target.
+    trust.setAnchoredViewportScroll = function (x, y) {
+        const doc = g.document, id = nodeIds.get(doc);
+        const pending = PENDING_ELEMENT_SCROLLS.get(id);
+        if (!pending) {
+            queueElementScroll(doc);
+            PENDING_ELEMENT_SCROLLS.get(id).adjustment = [windowAttributes.scrollX,
+                windowAttributes.scrollY, viewportScrollRequest];
+        }
+        windowAttributes.scrollX = x;
+        windowAttributes.scrollY = y;
+        // A temporary layout change and its reversal can both be measured
+        // before the next scroll steps. Do not perpetuate a handler loop
+        // when the net movement is zero, or lose an explicit scroll.
+        if (pending && pending.adjustment && !pending.resolvers.length &&
+            pending.adjustment[0] === x && pending.adjustment[1] === y) {
+            PENDING_ELEMENT_SCROLLS.delete(id);
+            viewportScrollRequest = pending.adjustment[2];
+        } else viewportScrollRequest = [x, y];
+    };
     let viewportScrollGeneration=0;
     trust.setUsedViewportScroll = function (x, y) {
         if (x === windowAttributes.scrollX && y === windowAttributes.scrollY) return;
+        if (!realmRootFrame && !trust.__activeFrame)
+            __dom_scroll_set(nodeIds.get(g.document), y, x);
         ++viewportScrollGeneration;
+        const pending = PENDING_ELEMENT_SCROLLS.get(nodeIds.get(g.document));
+        if (pending) pending.adjustment = null;
         windowAttributes.scrollX = x; windowAttributes.scrollY = y;
         queueElementScroll(g.document);
         trust.updateIntersections();

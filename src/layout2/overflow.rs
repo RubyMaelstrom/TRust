@@ -328,7 +328,13 @@ impl ScrollAreas {
             let edge = self.walk(dom, child, viewport_source, false, &mut pending);
             area.union(edge);
             if !child.paint.position.out_of_flow() && (edge.0 != 0. || edge.1 != 0.) {
-                flow_end.union(Edge::point(child.x + child.w, child.y + child.h));
+                // CSSOM View #scrolling-area includes the bottom margin
+                // edge. CSS Overflow 3 #scrollable-overflow-calculation
+                // permits its inclusion for in-flow blocks as well.
+                flow_end.union(Edge::point(
+                    child.x + child.w,
+                    child.y + child.h + child.flow.margin_bottom.max(0.),
+                ));
             }
         }
         // Preserve end padding after in-flow content at the final scroll

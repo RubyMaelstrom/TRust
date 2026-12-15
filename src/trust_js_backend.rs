@@ -229,6 +229,7 @@ impl TaskError {
 }
 
 struct TrustJsGeomCache {
+    anchoring: crate::layout2::Anchoring,
     epoch: u64,
     presentation_epoch: u64,
     svg_sprite_revision: u64,
@@ -262,6 +263,7 @@ struct TrustJsGeomCache {
 impl TrustJsGeomCache {
     fn empty() -> Self {
         Self {
+            anchoring: crate::layout2::Anchoring::default(),
             epoch: u64::MAX,
             presentation_epoch: u64::MAX,
             svg_sprite_revision: u64::MAX,
@@ -2657,6 +2659,7 @@ impl RetainedMemory for HostState {
                 // Retained shaping/link payloads have opaque shared storage.
                 visitor.opaque_storage();
             }
+            bytes = bytes.saturating_add(cache.anchoring.retained_bytes());
             report_rc_payload(visitor, "trust.geometry-cache", geom_cache, bytes);
         } else {
             visitor.unavailable();
@@ -9985,6 +9988,9 @@ mod desktop {
                 if page.dom.borrow().revealable_find_text(node)
                     && page.dom.borrow().is_connected(node)
                 {
+                    if let Some(state) = page.engine.host_mut::<HostState>() {
+                        state.geom_cache.borrow_mut().anchoring.set_find(node);
+                    }
                     let _ = call_trust(
                         page,
                         "revealFindMatch",
@@ -10417,7 +10423,10 @@ mod desktop {
                         .zip(used)
                         .is_none_or(|(old, used)| old != used);
                 if moved {
-                    page.engine.scope(|ctx| queue_element_scroll(ctx, node));
+                    page.engine.scope(|ctx| {
+                        remember_scroll_anchor(ctx, node, [left, top]);
+                        queue_element_scroll(ctx, node);
+                    });
                     checkpoint(page, "element scroll");
                 }
                 finish_internal_task(page, events)
@@ -34171,6 +34180,8 @@ fn host_doc_element<'s>(
     const HTML: &str = "http://www.w3.org/1999/xhtml";
     Ok(host_id_value(if part == 0 {
         root
+    } else if part == 3 {
+        dom.viewport_scroll_element(document, true)
     } else {
         root.filter(|&id| dom.tag_name(id) == Some("html") && dom.namespace_uri(id) == Some(HTML))
             .and_then(|id| {
@@ -35281,9 +35292,27 @@ fn ensure_host_geometry_for<'s>(
     // and #dom-element-scrolltop use the current scrollport and area.
     // Rendering and geometry share this reconciliation before consuming the
     // placement, even if no script explicitly sets scrollTop again.
-    let clamped: Vec<_> = if rebuilt && let Some(fragments) = &cached.fragments {
+    // CSS Scroll Anchoring #suppression-window. Sample the new fragments
+    // before clamping stale offsets, then deliver a single scroll per box.
+    let TrustJsGeomCache {
+        anchoring,
+        fragments,
+        ..
+    } = &mut *cached;
+    let adjustments = if rebuilt {
+        anchoring.reconcile(&dom, fragments.as_deref())
+    } else {
+        if let Some(layout) = fragments {
+            anchoring.focus(&dom, layout);
+        }
+        Vec::new()
+    };
+    let mut clamped: Vec<_> = if rebuilt && let Some(fragments) = &cached.fragments {
         dom.scrolled_elements()
             .filter_map(|(node, top, left)| {
+                if adjustments.iter().any(|change| change.node == node) {
+                    return None;
+                }
                 let (new_top, new_left) = fragments.clamp_element_scroll(&dom, node, top, left)?;
                 ((top, left) != (new_top, new_left)).then_some((node, new_top, new_left))
             })
@@ -35291,12 +35320,33 @@ fn ensure_host_geometry_for<'s>(
     } else {
         Vec::new()
     };
+    let mut viewport_adjustment = None;
+    for crate::layout2::ScrollAdjustment {
+        node,
+        position: [left, top],
+    } in adjustments
+    {
+        if node == dom.document() {
+            viewport_adjustment = Some((left, top));
+        } else {
+            clamped.push((node, top, left));
+        }
+    }
     drop(cached);
     drop(dom);
     if rebuilt {
         // The full measure incorporated every mutation through `epoch`; begin the next
         // document-scope classification window from an empty invalidation log.
         let _ = dom_handle.borrow_mut().take_geometry_dirty_targets();
+    }
+    if let Some((left, top)) = viewport_adjustment {
+        let context = ctx.host::<HostState>().expect("host state").top_context;
+        let _ = call_trust_in_context(
+            ctx,
+            context,
+            "setAnchoredViewportScroll",
+            &[Value::Num(left), Value::Num(top)],
+        );
     }
     if !clamped.is_empty() {
         let layout_changed = {
@@ -36212,6 +36262,38 @@ fn host_scroll_get<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let which = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.0) as u8;
+    // A viewport offset read ends a suppression window. An unchanged
+    // layout needs no projection, style update, or allocation here.
+    if which == 10 {
+        let dirty = ctx.host::<HostState>().is_some_and(|state| {
+            let dom = state.dom.borrow();
+            let cache = state.geom_cache.borrow();
+            cache.epoch != dom.epoch()
+                || cache.presentation_epoch != dom.layout_presentation_epoch()
+        });
+        if dirty {
+            ensure_host_geometry(ctx, "scroll-anchor", None);
+        }
+        return Ok(Value::Undefined);
+    }
+    // CSSOM View #dom-element-scrolltop / #dom-element-scrollleft.
+    // -1 ignores writes to the quirks root, 1 routes to the viewport.
+    if which == 11 {
+        let handle = host_dom(ctx);
+        let dom = handle.borrow();
+        let Some(id) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Num(-1.));
+        };
+        let doc = dom.node(id).owner_document;
+        let target = if dom.viewport_scroll_element(doc, false) == Some(id) {
+            1.
+        } else if dom.node(id).parent == Some(doc) {
+            -1.
+        } else {
+            0.
+        };
+        return Ok(Value::Num(target));
+    }
     if which <= 1 {
         let dom_handle = host_dom(ctx);
         let scrolled = {
@@ -36382,6 +36464,25 @@ fn queue_element_scroll(ctx: &mut Ctx<'_>, node: crate::dom::NodeId) {
     }
 }
 
+fn remember_scroll_anchor(ctx: &Ctx<'_>, id: usize, position: [f64; 2]) {
+    let Some(state) = ctx.host::<HostState>() else {
+        return;
+    };
+    let dom = state.dom.borrow();
+    if !dom.is_valid(id) || dom.tag_name(id) == Some("textarea") {
+        return;
+    }
+    let mut cache = state.geom_cache.borrow_mut();
+    let TrustJsGeomCache {
+        anchoring,
+        fragments,
+        ..
+    } = &mut *cache;
+    if let Some(layout) = fragments {
+        anchoring.scroll(&dom, layout, id, position);
+    }
+}
+
 fn host_scroll_set<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -36395,6 +36496,13 @@ fn host_scroll_set<'s>(
         let Some(id) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Bool(false));
         };
+        // Window scrolls already resolved their range against this
+        // layout. Unlike an element they live on the viewport in JS.
+        if id == dom.document() {
+            drop(dom);
+            remember_scroll_anchor(ctx, id, [left, top]);
+            return Ok(Value::Bool(true));
+        }
         (
             id,
             !matches!(dom.tag_name(id), Some("textarea" | "iframe" | "frame")),
@@ -36402,11 +36510,19 @@ fn host_scroll_set<'s>(
     };
     let cache = ensure_host_geometry(ctx, "scroll-position", ordinary.then_some(id));
     let dom = dom_handle.borrow();
-    if ordinary && let Some(fragments) = &cache.borrow().fragments {
-        let clamped = fragments.clamp_element_scroll(&dom, id, top, left);
+    if ordinary && cache.borrow().fragments.is_some() {
+        let clamped = cache
+            .borrow()
+            .fragments
+            .as_ref()
+            .and_then(|fragments| fragments.clamp_element_scroll(&dom, id, top, left));
         drop(dom);
         return Ok(Value::Bool(clamped.is_some_and(|(top, left)| {
-            dom_handle.borrow_mut().set_scroll_pos(id, top, left, true)
+            let changed = dom_handle.borrow_mut().set_scroll_pos(id, top, left, true);
+            if changed {
+                remember_scroll_anchor(ctx, id, [left, top]);
+            }
+            changed
         })));
     }
     project_scrolling_areas(&cache, &dom);
@@ -36437,9 +36553,11 @@ fn host_scroll_set<'s>(
     let (top, left) = (clamp(1, top), clamp(0, left));
     drop(cached);
     drop(dom);
-    Ok(Value::Bool(
-        dom_handle.borrow_mut().set_scroll_pos(id, top, left, true),
-    ))
+    let changed = dom_handle.borrow_mut().set_scroll_pos(id, top, left, true);
+    if changed {
+        remember_scroll_anchor(ctx, id, [left, top]);
+    }
+    Ok(Value::Bool(changed))
 }
 
 /// Materialize the JavaScript side of an already-loaded native Document.
@@ -39897,6 +40015,102 @@ mod tests {
                 })()"#,
             ),
             "400|100|40|true|true|true|true|true",
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_quirks_body_and_padding_changes_keep_the_viewport_offset() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<style>body {height:3000px;margin:0}</style><body><div style='height:200px'></div>
+             <div id=target style='height:100px'>target</div>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const root = document.documentElement, body = document.body;
+                    location.hash = "target";
+                    const values = [document.scrollingElement === body, body.scrollTop, root.scrollTop];
+                    root.style.scrollPaddingTop = "10%";
+                    values.push(scrollY, getComputedStyle(root).scrollPaddingTop);
+                    root.style.overflow = "hidden";
+                    body.style.overflow = "auto";
+                    values.push(document.scrollingElement === null);
+                    return values.join("|");
+                })()"#,
+            ),
+            "true|200|0|200|10%|true",
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_moves_the_viewport_and_coalesces_adjustment_events() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><body style='margin:0;height:4000px'>
+             <div id=lead style='height:100px'></div>
+             <div id=text style='height:200px'>Read here</div></body>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const lead = document.getElementById("lead"), text = document.getElementById("text");
+                    scrollTo(0, 150);
+                    __trust.runRenderingFrame(performance.now());
+                    const seen = [];
+                    document.addEventListener("scroll", e => seen.push(e.isTrusted && e.bubbles));
+                    const before = text.getBoundingClientRect().top;
+                    lead.style.height = "210px";
+                    const mid = scrollY;
+                    lead.style.height = "250px";
+                    const after = text.getBoundingClientRect().top;
+                    const result = [mid, pageYOffset, document.scrollingElement.scrollTop,
+                        before === after, JSON.stringify(__trust.takeViewportScroll()), seen.length];
+                    __trust.runRenderingFrame(performance.now());
+                    lead.style.height = "300px";
+                    text.style.marginTop = "5px";
+                    result.push(seen.join(), scrollY);
+                    scrollTo(0,0);
+                    lead.style.height = "350px";
+                    result.push(scrollY);
+                    return result.join("|");
+                })()"#,
+            ),
+            "260|300|300|true|[0,300]|0|true|300|0",
+        );
+    }
+
+    #[test]
+    fn scroll_anchor_is_local_to_each_box_and_respects_opt_out() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><style>body{overflow-anchor:none}section{height:100px;overflow:auto}
+             div{height:100px}article{height:500px}</style><body>
+             <section id=first><div></div><article>here</article></section>
+             <section id=second style='overflow-anchor:none'><div></div><article>here</article></section>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const [a,b] = document.querySelectorAll("section");
+                    a.scrollTop = b.scrollTop = 125;
+                    a.firstChild.style.height = b.firstChild.style.height = "150px";
+                    const result = [getComputedStyle(a).overflowAnchor, getComputedStyle(b).overflowAnchor,
+                        CSS.supports("overflow-anchor","bogus"), a.scrollTop, b.scrollTop];
+                    a.firstChild.remove();
+                    result.push(a.scrollTop);
+                    a.lastChild.style.height = "90px";
+                    result.push(a.scrollTop);
+                    return result.join("|");
+                })()"#,
+            ),
+            "auto|none|false|175|125|25|0",
         );
     }
 

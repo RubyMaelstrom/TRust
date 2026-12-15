@@ -62,6 +62,39 @@ impl Dom {
         }
     }
 
+    /// CSSOM View #potentially-scrollable and #dom-document-scrollingelement.
+    /// The root's overflow:clip exception applies only to scrollingElement.
+    pub(crate) fn viewport_scroll_element(&self, document: NodeId, getter: bool) -> Option<NodeId> {
+        let root = self
+            .child_iter(document)
+            .find(|&id| self.tag_name(id).is_some())?;
+        if self.document_mode(document) != QuirksMode::Quirks {
+            return Some(root);
+        }
+        const HTML: &str = "http://www.w3.org/1999/xhtml";
+        if self.tag_name(root) != Some("html") || self.namespace_uri(root) != Some(HTML) {
+            return None;
+        }
+        let body = self.child_iter(root).find(|&id| {
+            self.tag_name(id) == Some("body") && self.namespace_uri(id) == Some(HTML)
+        })?;
+        if matches!(
+            self.effective_display(body).as_deref(),
+            Some("none" | "contents")
+        ) || self.effective_display(root).as_deref() == Some("none")
+        {
+            return Some(body);
+        }
+        let parent = self.overflow_axes(root);
+        let child = self.overflow_axes(body);
+        let potential = (0..2).any(|axis| {
+            child[axis].scrollable()
+                && (parent[axis].scrollable()
+                    || (getter && parent[axis] == crate::layout2::Overflow::Clip))
+        });
+        (!potential).then_some(body)
+    }
+
     /// CSSOM View §7 reads computed positioning state, not an author-visible
     /// `getComputedStyle()` call. Keep this small native query allocation-light:
     /// offset walks can inspect the same ancestors thousands of times in a task.
@@ -707,10 +740,70 @@ fn expanded_in(property: &str, value: &str, quirks: bool) -> Vec<(String, String
     expanded
         .into_iter()
         .map(|(name, value)| {
-            let value = declared_colors(&name, &value).unwrap_or(value);
+            // CSSOM #serialize-a-css-component-value. A unitless zero in
+            // the scroll-padding/margin length arm is a zero-pixel length.
+            let value = if (name.starts_with("scroll-padding-")
+                || name.starts_with("scroll-margin-"))
+                && value.parse::<f64>() == Ok(0.)
+            {
+                "0px".into()
+            } else if value.starts_with("calc(") && length_percentage_minimum(&name).is_some() {
+                sorted_length_sum(&value).unwrap_or(value)
+            } else {
+                declared_colors(&name, &value).unwrap_or(value)
+            };
             (name, value, false)
         })
         .collect()
+}
+
+/// CSS Values 4 #calc-serialize. In a declared sum of lengths and
+/// percentages the units are still relative. Sort literal terms without
+/// resolving them against an element or changing the input precision.
+/// Leave nested expressions, substitutions and products to their grammars.
+fn sorted_length_sum(value: &str) -> Option<String> {
+    use cssparser::{Parser, Token};
+    let mut parser = Parser::new(value.strip_prefix("calc(")?.strip_suffix(')')?);
+    let mut subtract = false;
+    let mut terms = Vec::new();
+    loop {
+        parser.skip_whitespace();
+        let from = parser.position();
+        let unit = match parser.next().ok()? {
+            Token::Percentage { .. } => String::new(),
+            Token::Dimension { unit, .. } => unit.to_ascii_lowercase(),
+            _ => return None,
+        };
+        let token = parser.slice_from(from);
+        terms.push((
+            unit,
+            subtract ^ token.starts_with('-'),
+            token.trim_start_matches(['+', '-']),
+        ));
+        if parser.is_exhausted() {
+            break;
+        }
+        subtract = match parser.next().ok()? {
+            Token::Delim('+') => false,
+            Token::Delim('-') => true,
+            _ => return None,
+        };
+    }
+    if terms.is_sorted_by(|a, b| a.0 <= b.0) {
+        return None;
+    }
+    terms.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut result = String::from("calc(");
+    for (i, (_, negative, term)) in terms.into_iter().enumerate() {
+        if i > 0 {
+            result.push_str(if negative { " - " } else { " + " });
+        } else if negative {
+            result.push('-');
+        }
+        result.push_str(term);
+    }
+    result.push(')');
+    Some(result)
 }
 
 /// The longhands whose whole value is one `<color>`.
@@ -1043,6 +1136,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
                 })
         }
         "overflow-x" | "overflow-y" => one_of("visible hidden clip scroll auto overlay"),
+        "overflow-anchor" => one_of("auto none"),
         "overscroll-behavior-x" | "overscroll-behavior-y" => one_of("auto contain none chain"),
         "touch-action" => crate::touch::TouchAction::parse(value).is_some(),
         "overflow-wrap" => one_of("normal break-word anywhere"),
@@ -1174,7 +1268,22 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
                     | "translate"
             ) =>
         {
+            // CSS Scroll Snap 1 #scroll-padding and #scroll-margin.
+            if p.starts_with("scroll-margin-") && value.contains('%') {
+                return false;
+            }
+            if p.starts_with("scroll-padding-")
+                && value.starts_with('-')
+                && value[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                && value
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+                    .parse::<f32>()
+                    .is_ok_and(|n| n < 0.)
+            {
+                return false;
+            }
             let allowed_keyword = match p {
+                p if p.starts_with("scroll-padding-") => value == "auto",
                 "width" | "height" | "min-width" | "min-height" | "flex-basis" => {
                     one_of("auto min-content max-content fit-content stretch")
                         || p == "flex-basis" && value == "content"
@@ -1362,9 +1471,8 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
             ["wrap", style] => (*style).into(),
             _ => v.join(" "),
         },
-        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => {
-            compress_four(&v)
-        }
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" | "inset" | "border-width"
+        | "border-style" | "border-color" => compress_four(&v),
         // CSS Backgrounds 3 #propdef-border sets all four sides alike and
         // resets border-image; CSSOM #serialize-a-css-value returns the empty
         // string when the shorthand cannot exactly represent the longhands.
@@ -1404,6 +1512,10 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
         | "place-content"
         | "overflow"
         | "contain-intrinsic-size"
+        | "scroll-padding-block"
+        | "scroll-padding-inline"
+        | "scroll-margin-block"
+        | "scroll-margin-inline"
             if v.len() == 2 && v[0] == v[1] =>
         {
             v[0].into()
@@ -1568,6 +1680,8 @@ const SERIALIZED_SHORTHANDS: &[&str] = &[
     "border-radius",
     "margin",
     "padding",
+    "scroll-margin",
+    "scroll-padding",
     "inset",
     "font",
     "font-variant",
@@ -1884,7 +1998,9 @@ fn resolved_shorthand_of(name: &str, longhand: &dyn Fn(&str) -> Option<String>) 
             "contain-intrinsic-width",
             "contain-intrinsic-height",
         ])),
-        "margin" | "padding" => four(sides(&|side| format!("{name}-{side}"))),
+        "margin" | "padding" | "scroll-margin" | "scroll-padding" => {
+            four(sides(&|side| format!("{name}-{side}")))
+        }
         "inset" => four(sides(&|side| side.to_string())),
         "border-width" | "border-style" | "border-color" => {
             let kind = &name["border-".len()..];
@@ -1954,6 +2070,10 @@ fn resolved_shorthand_of(name: &str, longhand: &dyn Fn(&str) -> Option<String>) 
         | "padding-block"
         | "padding-inline"
         | "inset-block"
+        | "scroll-margin-block"
+        | "scroll-margin-inline"
+        | "scroll-padding-block"
+        | "scroll-padding-inline"
         | "inset-inline"
         | "border-block-width"
         | "border-inline-width"
@@ -2607,6 +2727,18 @@ mod tests {
                 "#{id} {property}",
             );
         }
+    }
+
+    #[test]
+    fn declared_scroll_lengths_sort_by_unit_without_losing_relative_units_or_signs() {
+        let block = parse(
+            "scroll-padding: calc(50px + 10%) 20px;              scroll-margin-inline: calc(3ex - 2em); scroll-padding-bottom: calc(5em - -3%);",
+        );
+        assert_eq!(get("scroll-padding-top", &block), "calc(10% + 50px)");
+        assert_eq!(get("scroll-margin-inline", &block), "calc(-2em + 3ex)");
+        assert_eq!(get("scroll-padding-bottom", &block), "calc(3% + 5em)");
+        assert_eq!(sorted_length_sum("calc(2em * 3 + 5%)"), None);
+        assert_eq!(sorted_length_sum("calc(2em + var(--a))"), None);
     }
 
     #[test]
