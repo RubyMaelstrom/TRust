@@ -6965,6 +6965,9 @@ impl App {
                 Some(PageEvt::HistoryUpdate { url, replace }) => {
                     history_updates.push(crate::history::Change::Update { url, replace });
                 }
+                Some(PageEvt::HistoryMove {delta}) => {
+                    history_updates.push(crate::history::Change::Move {delta});
+                }
                 Some(PageEvt::HistoryPrune(prune)) => {
                     history_updates.push(crate::history::Change::Prune { prune });
                 }
@@ -7086,6 +7089,7 @@ impl App {
                 crate::history::Change::Update { url, replace } => {
                     self.apply_same_document_history_update(&url, replace)
                 }
+                crate::history::Change::Move { delta } => self.move_history(delta, true),
                 crate::history::Change::Prune { prune } => {
                     if let Some(g) = self.browser.as_mut() {
                         let generation = Some(self.document_generation);
@@ -10495,6 +10499,22 @@ impl App {
     }
 
     fn browser_travel_delta(&mut self, delta: i32) {
+        self.move_history(delta, false);
+    }
+
+    fn move_history(&mut self, delta: i32, applied_in_page: bool) {
+        if applied_in_page
+            && (self.live_page.is_none()
+                || self
+                    .browser
+                    .as_ref()
+                    .and_then(|g| crate::history::entry(&g.history, &g.forward, delta))
+                    .is_none_or(|entry| {
+                        entry.same_document_generation != Some(self.document_generation)
+                    }))
+        {
+            return;
+        }
         let forward = delta > 0;
         if self
             .browser
@@ -10541,10 +10561,15 @@ impl App {
                 crate::history::traverse(&mut g.history, &mut g.forward, Some(parked), delta)
                     .expect("validated traversal");
             g.doc.url = entry.url;
-            g.scroll = entry.scroll;
+            if !applied_in_page {
+                g.scroll = entry.scroll;
+            }
             g.selected = entry.pos.selected;
             g.sel_item = entry.pos.sel_item;
             g.sel_fixed = None;
+            if applied_in_page {
+                return;
+            }
             if let Some(page) = &self.live_page {
                 let _ = page.try_send_user(crate::js::PageCmd::TraverseHistory {
                     url: g.doc.url.to_string(),
@@ -15312,6 +15337,16 @@ mod tests {
             app.browser.as_ref().unwrap().doc.url.to_string(),
             "https://example.com/3"
         );
+        while rx.try_recv().is_ok() {}
+        app.on_page_evt_inner(crate::js::PageEvt::HistoryMove { delta: -2 });
+        assert_eq!(
+            app.browser.as_ref().unwrap().doc.url.to_string(),
+            "https://example.com/1"
+        );
+        assert!(!matches!(
+            rx.try_recv(),
+            Ok(crate::js::PageCmd::TraverseHistory { .. })
+        ));
     }
 
     #[test]

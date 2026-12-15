@@ -995,6 +995,7 @@ fn event_variant_name(event: &crate::js::PageEvt) -> &'static str {
         crate::js::PageEvt::Reload(_) => "Reload",
         crate::js::PageEvt::HistoryUpdate { .. } => "HistoryUpdate",
         crate::js::PageEvt::HistoryPrune(_) => "HistoryPrune",
+        crate::js::PageEvt::HistoryMove { .. } => "HistoryMove",
         crate::js::PageEvt::ScrollToFragment(_) => "ScrollToFragment",
         crate::js::PageEvt::ViewportScrolled { .. } => "ViewportScrolled",
         crate::js::PageEvt::WheelDefaultSettled => "WheelDefaultSettled",
@@ -3020,6 +3021,17 @@ impl BrowserController {
     }
 
     fn begin_history_delta(&mut self, delta: i32) -> bool {
+        self.move_history(delta, false)
+    }
+
+    fn move_history(&mut self, delta: i32, applied_in_page: bool) -> bool {
+        if applied_in_page
+            && crate::history::entry(&self.back, &self.forward, delta).is_none_or(|entry| {
+                entry.same_document_generation != Some(self.document_generation)
+            })
+        {
+            return false;
+        }
         let forward = delta > 0;
         let entry = crate::history::entry(&self.back, &self.forward, delta);
         self.prompt = None;
@@ -3038,6 +3050,10 @@ impl BrowserController {
             let address = entry.target.to_string();
             self.apply_same_document_history_update(&address, true);
             self.pending_fragment = None;
+            // The actor handles automatic, deferred and manual restoration.
+            if applied_in_page {
+                return true;
+            }
             self.interaction.scroll = entry.scroll;
             self.send_user(crate::js::PageCmd::TraverseHistory {
                 url: address,
@@ -4801,6 +4817,11 @@ impl BrowserController {
                 } else {
                     false
                 }
+            }
+            PageEvt::HistoryMove { delta } => {
+                self.history_updates_applied += 1;
+                self.session_history_unsent = true;
+                self.move_history(delta, true)
             }
             PageEvt::HistoryPrune(offsets) => {
                 self.history_updates_applied += 1;
@@ -9876,6 +9897,14 @@ mod tests {
         browser.handle_page_event(crate::js::PageEvt::HistoryTraverse { delta: 2 });
         assert_eq!(browser.snapshot().address, "https://example.test/3");
         assert_eq!((browser.back.len(), browser.forward.len()), (3, 0));
+        while rx.try_recv().is_ok() {}
+        browser.handle_page_event(crate::js::PageEvt::HistoryMove { delta: -2 });
+        assert_eq!(browser.snapshot().address, "https://example.test/1");
+        assert_eq!((browser.back.len(), browser.forward.len()), (1, 2));
+        assert!(
+            rx.try_recv().is_err(),
+            "a committed move must not echo to the actor"
+        );
     }
 
     #[test]

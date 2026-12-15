@@ -1112,6 +1112,10 @@ pub enum PageEvt {
         replace: bool,
     },
     HistoryPrune(Vec<i32>),
+    /// Move the frontend cursor to match an already applied joint step.
+    HistoryMove {
+        delta: i32,
+    },
     HistoryTraverse {
         delta: i32,
     },

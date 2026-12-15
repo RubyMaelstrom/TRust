@@ -577,6 +577,7 @@ enum TrustJsHostTask {
         details: Option<Box<crate::http::FetchResponseDetails>>,
         node: Option<usize>,
         target: String,
+        allows_download: bool,
         destination: &'static str,
     },
     ResourceDone {
@@ -11879,6 +11880,7 @@ mod desktop {
                     PageEvt::HistoryUpdate { url, replace }
                 }
                 crate::history::Change::Prune { prune } => PageEvt::HistoryPrune(prune),
+                crate::history::Change::Move { delta } => PageEvt::HistoryMove { delta },
             };
             if events.blocking_send(event).is_err() {
                 return false;
@@ -12128,57 +12130,15 @@ mod desktop {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
             return Ok(None);
         };
-        let latin1 = |text: &str| -> Vec<u8> {
-            text.chars()
-                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
-                .collect()
-        };
         let Some(method) = value.get("method").and_then(|v| v.as_str()) else {
             return Ok(None);
         };
         let method = method.to_string();
-        // A POST body arrives as a byte string (one code unit per byte), or for
-        // multipart/form-data with selected files as segments in which each
-        // `[id, start, end]` names a byte range of a user-selected file, read
-        // now against its snapshot (File API #snapshot-state). A GET query is
-        // ASCII text.
-        let body = match value.get("body") {
-            Some(serde_json::Value::String(body)) if method == "post" => latin1(body),
-            Some(serde_json::Value::String(body)) => body.as_bytes().to_vec(),
-            Some(serde_json::Value::Array(parts)) if method == "post" => {
-                let mut segments = Vec::with_capacity(parts.len());
-                for part in parts {
-                    segments.push(match part {
-                        serde_json::Value::String(text) => {
-                            crate::file_select::BodySegment::Bytes(latin1(text))
-                        }
-                        serde_json::Value::Array(range) => {
-                            let number = |index: usize| {
-                                range.get(index).and_then(|n| n.as_f64()).unwrap_or(0.0)
-                            };
-                            crate::file_select::BodySegment::File {
-                                id: number(0).max(0.0) as u64,
-                                start: number(1).max(0.0) as u64,
-                                end: number(2).max(0.0) as u64,
-                            }
-                        }
-                        _ => return Ok(None),
-                    });
-                }
-                let assembled = page.engine.host_mut::<HostState>().map(|state| {
-                    state
-                        .user_files
-                        .assemble(&segments, crate::file_select::MAX_READ_BYTES)
-                });
-                match assembled {
-                    Some(Ok(body)) => body,
-                    Some(Err(error)) => {
-                        return Err(format!("form submission failed: {}", error.message()));
-                    }
-                    None => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
+        let Some(state) = page.engine.host_mut::<HostState>() else {
+            return Ok(None);
+        };
+        let Some(body) = submission_bytes(&value, &method, &state.user_files)? else {
+            return Ok(None);
         };
         let Some(action) = value.get("action").and_then(|v| v.as_str()) else {
             return Ok(None);
@@ -19182,6 +19142,88 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn navigation_api_frame_post_delivers_the_actual_form_body_after_the_event() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 2048];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let header_end = request
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n")
+                    .unwrap()
+                    + 4;
+                let head = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                assert!(head.starts_with("post /answer http/1.1"), "{head}");
+                assert!(
+                    head.contains("content-type: application/x-www-form-urlencoded"),
+                    "{head}"
+                );
+                let len = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                while request.len() < header_end + len {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                assert_eq!(&request[header_end..], b"choice=red+fox&choice=owl");
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: 14\r\n\r\n<body>accepted").await.unwrap();
+            });
+            let html = r#"<!doctype html><body><output></output>
+                <form action="/answer" target="recipient" method="post">
+                <input name="choice" value="red fox"><input name="choice" value="owl"></form>
+                <iframe name="recipient" srcdoc="<body>ready"></iframe><script>
+                const frame=document.querySelector("iframe"), out=document.querySelector("output");
+                const form=document.forms[0];
+                frame.addEventListener("load",()=>{
+                    if (frame.contentWindow.location.pathname==="/answer") {
+                        out.textContent+="|"+frame.contentDocument.body.textContent;
+                        return;
+                    }
+                    frame.contentWindow.navigation.onnavigate=e=>{
+                        out.textContent=e.formData.getAll("choice").join(",")+"|"+(e.sourceElement===form);
+                        e.formData.set("choice","changed after serialization");
+                    };
+                    form.requestSubmit();
+                });
+                </script>"#;
+            let mut env = PageEnv::bare(&origin);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_string(), env);
+            let mut last = String::new();
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            last = html;
+                            if last.contains(">red fox,owl|true|accepted</output>") {
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("actor ended before frame POST"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("POST did not load: {last}"));
+            server.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn iframe_parser_wait_yields_to_messages_and_load_waits_for_async_script() {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             // HTML #scriptTagParserResumes / #the-end: a blocked child parser
@@ -20329,6 +20371,11 @@ fn host_history_binding<'s>(
         .expect("History requires HostState");
     if op == "slots" {
         return Ok(shared_slot(ctx, |state| &mut state.history_slots, value));
+    }
+    if op == "policy" {
+        let context = value.as_num_opt().unwrap_or(0.) as u64;
+        let policy = environment_referrer_policy(state, context);
+        return Ok(ctx.string(policy.as_str().to_owned()));
     }
     if op == "pushed" {
         // HTML #traverse-the-history-by-a-delta selects its target before
@@ -22523,12 +22570,62 @@ struct NavigationFetch {
     policy: crate::referrer_policy::ReferrerPolicy,
     node: Option<usize>,
     target: String,
+    allows_download: bool,
     destination: &'static str,
     prefetched: Option<Option<crate::http::FetchResponseDetails>>,
 }
 
+/// HTML #post-resource-request-body. Frame and top-level navigation
+/// materialize the same immutable form entry list, including file segments.
+fn submission_bytes(
+    value: &serde_json::Value,
+    method: &str,
+    files: &crate::file_select::UserFiles,
+) -> Result<Option<Vec<u8>>, String> {
+    let latin1 = |text: &str| -> Vec<u8> {
+        text.chars()
+            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+            .collect()
+    };
+    // A POST body arrives as a byte string (one code unit per byte), or for
+    // multipart/form-data with selected files as segments in which each
+    // `[id, start, end]` names a byte range of a user-selected file, read
+    // now against its snapshot (File API #snapshot-state). A GET query is
+    // ASCII text.
+    let body = match value.get("body") {
+        Some(serde_json::Value::String(body)) if method == "post" => latin1(body),
+        Some(serde_json::Value::String(body)) => body.as_bytes().to_vec(),
+        Some(serde_json::Value::Array(parts)) if method == "post" => {
+            let mut segments = Vec::with_capacity(parts.len());
+            for part in parts {
+                segments.push(match part {
+                    serde_json::Value::String(text) => {
+                        crate::file_select::BodySegment::Bytes(latin1(text))
+                    }
+                    serde_json::Value::Array(range) => {
+                        let number =
+                            |index: usize| range.get(index).and_then(|n| n.as_f64()).unwrap_or(0.0);
+                        crate::file_select::BodySegment::File {
+                            id: number(0).max(0.0) as u64,
+                            start: number(1).max(0.0) as u64,
+                            end: number(2).max(0.0) as u64,
+                        }
+                    }
+                    _ => return Ok(None),
+                });
+            }
+            files
+                .assemble(&segments, crate::file_select::MAX_READ_BYTES)
+                .map_err(|e| format!("form submission failed: {}", e.message()))?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(body))
+}
+
 fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option<NavigationFetch> {
     use crate::referrer_policy::ReferrerPolicy;
+    let allows_download = args.get(7).is_some_and(|value| ctx.to_boolean(value));
     let target = host_arg_usv(ctx, args, 0);
     // An attribute navigation supplies the container's reflected policy;
     // Location supplies its own override. Empty uses the source Document's
@@ -22576,25 +22673,49 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
         }
     };
     let state = ctx.host_mut::<HostState>()?;
+    let body = if let Some(wire) = args.get(5).and_then(Value::as_text) {
+        let value: serde_json::Value = serde_json::from_str(&wire).ok()?;
+        if !matches!(destination, "iframe" | "frame") || value.get("method")?.as_str()? != "post" {
+            return None;
+        }
+        let mime = value.get("enctype")?.as_str()?;
+        if !matches!(mime, "text/plain" | "application/x-www-form-urlencoded")
+            && !mime.starts_with("multipart/form-data; boundary=")
+        {
+            return None;
+        }
+        let body = submission_bytes(&value, "post", &state.user_files).ok()??;
+        Some((mime.to_owned(), body))
+    } else {
+        None
+    };
+    let method = if body.is_some() { "POST" } else { "GET" };
     let (handle, cache, mut request) = prepare_client_request(
         state,
         context,
         &client,
         &target,
-        "GET".into(),
-        None,
+        method.into(),
+        body,
         Vec::new(),
         None,
     )?;
     let origin = request_origin_for_context(state, context, &client);
     crate::http::set_fetch_metadata(&mut request, &origin, destination, "navigate");
-    let prefetched = node.and_then(|node| {
-        let dom = state.dom.borrow();
-        state
-            .service_workers
-            .prefetched_frames
-            .navigation(&dom, node, &target)
-    });
+    let mode = args.get(6).and_then(Value::as_text);
+    request.web.reload_navigation = mode.as_deref() == Some("reload");
+    request.web.history_navigation = mode.as_deref() == Some("traverse");
+    let prefetched = node
+        .filter(|_| {
+            method == "GET" && !request.web.reload_navigation && !request.web.history_navigation
+        })
+        .and_then(|node| {
+            let dom = state.dom.borrow();
+            state
+                .service_workers
+                .prefetched_frames
+                .navigation(&dom, node, &target)
+        });
     request.web.replaces_client_id = node
         .and_then(|node| {
             state
@@ -22640,6 +22761,7 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
         policy,
         node,
         target,
+        allows_download,
         destination,
         prefetched,
     })
@@ -22662,12 +22784,15 @@ fn host_http_navigate<'s>(
         policy,
         node,
         target,
+        allows_download,
         destination,
         prefetched,
     } = navigation;
     if let Some(prefetched) = prefetched {
         return match prefetched {
-            Some(details) => navigation_result_value(ctx, details, node, &target, destination),
+            Some(details) => {
+                navigation_result_value(ctx, details, node, &target, destination, allows_download)
+            }
             None => Ok(Value::Null),
         };
     }
@@ -22682,7 +22807,7 @@ fn host_http_navigate<'s>(
     let Some(details) = receiver.recv().ok().flatten() else {
         return Ok(Value::Null);
     };
-    navigation_result_value(ctx, details, node, &target, destination)
+    navigation_result_value(ctx, details, node, &target, destination, allows_download)
 }
 
 /// HTML #navigate: the fetch runs in parallel and its response is processed
@@ -22728,6 +22853,7 @@ fn host_http_navigate_async<'s>(
         policy,
         node,
         target,
+        allows_download,
         destination,
         prefetched,
     } = navigation;
@@ -22744,6 +22870,7 @@ fn host_http_navigate_async<'s>(
             details,
             node,
             target,
+            allows_download,
             destination,
         });
     };
@@ -22766,6 +22893,7 @@ fn navigation_result_value<'s>(
     node: Option<usize>,
     target: &str,
     destination: &str,
+    allows_download: bool,
 ) -> Result<Value<'s>, Value<'s>> {
     // HTML #process-a-navigate-response. Apply restrictions to navigable
     // documents before exposing the response to the child realm. A raster
@@ -22826,6 +22954,28 @@ fn navigation_result_value<'s>(
             }
         }
     }
+    // HTML #process-a-navigate-response. An attachment leaves the
+    // navigable's active Document intact. A fresh offer uses these bytes,
+    // never a second GET or a replay of a form. Gate on both sandbox
+    // snapshots and leave the user's existing save prompt undisturbed.
+    if matches!(destination, "iframe" | "frame")
+        && crate::download::response_is_attachment(&details.response)
+    {
+        crate::http::settle_aborted_navigation(&mut details.response, None);
+        if allows_download
+            && let Some(state) = ctx.host_mut::<HostState>()
+            && !state.download.busy()
+            && node.is_some_and(|node| state.dom.borrow().is_connected(node))
+        {
+            let mut offer = crate::download::DownloadOffer::from_response(details.response, None);
+            offer.content_length = Some(offer.body.len() as u64);
+            offer.fetch_body = false;
+            state.download.complete(Ok(Box::new(offer)));
+        }
+        let result = ctx.new_object_with_proto(&Value::Null);
+        ctx.member_set(&result, "attachment", Value::Bool(true))?;
+        return Ok(result);
+    }
     let current = ctx.host::<HostState>().and_then(|state| {
         let context = match node {
             Some(node) => state
@@ -22880,8 +23030,14 @@ fn navigation_result_value<'s>(
     };
     let content_policies =
         crate::http::embedding::ContentPolicy::headers(&details.response.headers);
+    let crossed_origin = details.url_list.len() > 1
+        && details
+            .url_list
+            .iter()
+            .any(|url| url.origin() != details.response.url.origin());
     let result = trust_js_fetch_result(details.response);
     let result = host_fetch_result_value(ctx, result);
+    ctx.member_set(&result, "12", Value::Bool(crossed_origin))?;
     if !content_policies.is_empty() {
         let policies = serde_json::to_string(&content_policies).expect("base policies serialize");
         ctx.member_set(&result, "11", ctx.string(policies))?;
@@ -30265,10 +30421,18 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             node,
             target,
             destination,
+            allows_download,
         } => {
             settle_network_task(engine, id, move |ctx| match details {
-                Some(details) => navigation_result_value(ctx, *details, node, &target, destination)
-                    .unwrap_or(Value::Null),
+                Some(details) => navigation_result_value(
+                    ctx,
+                    *details,
+                    node,
+                    &target,
+                    destination,
+                    allows_download,
+                )
+                .unwrap_or(Value::Null),
                 None => Value::Null,
             })?;
         }
@@ -42830,6 +42994,197 @@ mod tests {
     }
 
     #[test]
+    fn navigation_api_frame_policy_changes_belong_to_the_child_document() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const f=document.body.appendChild(document.createElement("iframe"));
+            f.srcdoc="<html><head></head><body></body></html>";
+            __trust.hydrateFrames();
+            document.head.innerHTML='<meta name="referrer" content="origin">';
+            f.contentDocument.head.innerHTML='<meta name="referrer" content="no-referrer">';
+        "#,
+            "child referrer metadata",
+        )
+        .unwrap();
+        let state = engine.host_mut::<HostState>().unwrap();
+        let child = *state.frame_contexts.values().next().expect("child context");
+        assert_eq!(
+            environment_referrer_policy(state, child).as_str(),
+            "no-referrer"
+        );
+        assert_eq!(
+            environment_referrer_policy(state, state.top_context).as_str(),
+            "origin"
+        );
+    }
+
+    #[test]
+    fn navigation_api_joint_traversal_can_be_canceled_then_retried_without_echo() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r##"
+            const f=document.createElement("iframe"),log=[];
+            f.srcdoc="<body></body>";document.body.append(f);__trust.hydrateFrames();
+            __trust.setSessionHistory(0,1,0);
+            const nav=f.contentWindow.navigation;
+            nav.navigate("about:srcdoc#child");
+            navigation.navigate("#top");
+        "##,
+            "two endpoints",
+        )
+        .unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        eval(
+            &mut engine,
+            r#"
+            __trust.takeHistoryUpdates();__trust.setSessionHistory(2,3,2);
+            navigation.onnavigate=e=>{log.push(e.cancelable);e.preventDefault();};
+            nav.onnavigate=e=>log.push("child",e.cancelable);
+            nav.back().finished.catch(error=>log.push(error.name));
+        "#,
+            "cancel joint traversal",
+        )
+        .unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[log.join(),navigation.currentEntry.index,nav.currentEntry.index,__trust.takeHistoryUpdates()].join('|')"
+            ),
+            "true,AbortError|1|1|[]"
+        );
+        eval(
+            &mut engine,
+            r#"
+            navigation.onnavigate=e=>log.push("top");
+            nav.back().finished.then(entry=>log.push(entry.index));
+        "#,
+            "retry joint traversal",
+        )
+        .unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[log.join(),navigation.currentEntry.index,nav.currentEntry.index,__trust.takeHistoryUpdates()].join('|')"
+            ),
+            r#"true,AbortError,top,child,false,0|0|0|[{"delta":-2}]"#
+        );
+    }
+
+    #[test]
+    fn navigation_api_loading_location_replace_and_post_load_push() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(()=>{
+            const log=[];
+            navigation.onnavigate=e=>log.push(e.navigationType);
+            location.hash="loading";
+            __trust.completeDocumentLoad();
+            location.hash="ready";
+            location.assign("/next");
+            log.push(location.hash,history.length,navigation.currentEntry.index,__trust.navigation);
+            return log.join("|");
+        })()"##
+            ),
+            "replace|push|push|#ready|2|1|https://example.com/next"
+        );
+    }
+
+    #[test]
+    fn navigation_api_reveal_precedes_animation_and_cross_origin_swap_is_redacted() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const log=[];
+            onpagereveal=e=>log.push(e instanceof PageRevealEvent,e.viewTransition);
+            requestAnimationFrame(()=>log.push("frame"));
+            __trust.runRenderingFrame(32);
+            __trust.runRenderingFrame(64);
+            onpageswap=e=>log.push(e.isTrusted,e.activation?.navigationType,e.activation?.entry.url,
+                e.activation?.from===navigation.currentEntry);
+            __trust.swapPage("https://example.com/new","https://example.com",{mode:"navigate"});
+            __trust.swapPage("https://other.test/secret","https://other.test",{mode:"navigate"});
+            log.join("|");
+        "#
+            ),
+            "true||frame|true|push|https://example.com/new|true|true|||false"
+        );
+    }
+
+    #[test]
+    fn navigation_api_interception_redirect_orders_promises_and_clones_state() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r##"
+            const log=[], initial=navigation.currentEntry, info={}, state={n:1};
+            navigation.onnavigate=e=>{
+                log.push(e.isTrusted,e.canIntercept,e.destination.getState().n,e.info===info);
+                e.intercept({precommitHandler(controller){
+                    log.push(navigation.transition.from===initial,location.hash);
+                    controller.redirect("#second",{state:{n:2}});
+                    controller.addHandler(()=>log.push("handler",location.hash));
+                }});
+            };
+            navigation.oncurrententrychange=e=>log.push(e.from===initial,e.navigationType);
+            navigation.onnavigatesuccess=()=>log.push("done");
+            const result=navigation.navigate("#first",{info,state});
+            state.n=3;
+            result.committed.then(entry=>{log.push(entry.index);entry.getState().n=9;});
+            result.finished.then(entry=>log.push(entry.getState().n,navigation.transition===null));
+        "##,
+            "intercept navigation",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "true|true|1|true|true||true|push|handler|#second|1|done|2|true"
+        );
+    }
+
+    #[test]
+    fn navigation_api_prevent_default_supersession_and_entry_disposal() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r##"
+            const log=[];
+            navigation.onnavigate=e=>{
+                if (e.destination.url.endsWith('#cancel')) e.preventDefault();
+                else e.intercept({handler:()=>new Promise(()=>{})});
+                e.signal.onabort=()=>log.push("abort");
+            };
+            const a=navigation.navigate('#cancel');
+            a.committed.catch(ex=>log.push(ex.name));
+            const b=navigation.navigate('#live');
+            const old=navigation.currentEntry;
+            old.ondispose=()=>log.push("dispose",old.index);
+            b.finished.catch(ex=>log.push(ex.name));
+            navigation.onnavigate=null;
+            history.replaceState({x:1},"","#new");
+            log.push(navigation.currentEntry.key===old.key,navigation.currentEntry.id!==old.id,
+                navigation.entries().length,location.hash,history.state.x);
+        "##,
+            "cancel navigation",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "abort|abort|dispose|-1|true|true|2|#new|1|AbortError|AbortError"
+        );
+    }
+
+    #[test]
     fn selector_html_attribute_case_is_scoped_to_sheets_and_null_namespace() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
@@ -45375,6 +45730,8 @@ mod tests {
                 out.push(history.length);
                 __trust.setSessionHistory(3, 4, 2);
                 out.push(history.length);
+                // HTML #location-object-navigate replaces while loading.
+                __trust.completeDocumentLoad();
                 location.hash = 'c';
                 out.push(history.length);
                 const frame = document.createElement('iframe');
@@ -69208,8 +69565,11 @@ mod tests {
             check(document.location === original && original === window.location, 'Location identity');
             (function() { 'use strict'; document.location = {toString() { return 'strict'; }}; })();
             check(__trust.navigation === 'https://example.com/gallery/strict', 'strict assignment and string conversion');
+            // #dom-location-href reads the active Document's URL until
+            // the other document actually becomes active.
+            check(document.location.href==='https://example.com/', 'pending request is not committed');
             document.location += '?reload=1';
-            check(__trust.navigation === 'https://example.com/gallery/strict?reload=1', 'compound assignment');
+            check(__trust.navigation === 'https://example.com/?reload=1', 'compound assignment');
             let invalid = false;
             try { document.location = 'https://['; } catch (error) { invalid = error.name === 'SyntaxError'; }
             check(invalid, 'invalid URL throws');
@@ -71476,6 +71836,7 @@ mod tests {
         // cross-document navigation; only hash's setter suppresses repeats.
         let mut engine = platform_engine();
         eval(&mut engine, r#"
+            __trust.completeDocumentLoad();
             globalThis.navigationCases = [];
             function record(fn) {
                 __trust.navigation = null; __trust.navigationReplace = false;

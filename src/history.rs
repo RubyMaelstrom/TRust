@@ -36,8 +36,18 @@ pub(crate) fn traverse<T>(
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
-    Update { url: String, replace: bool },
-    Prune { prune: Vec<i32> },
+    Update {
+        url: String,
+        replace: bool,
+    },
+    Prune {
+        prune: Vec<i32>,
+    },
+    /// A traversal already committed by the page's navigation algorithm.
+    /// Sending it back as a command would fire the events a second time.
+    Move {
+        delta: i32,
+    },
 }
 
 /// HTML #destroy-a-child-navigable and #get-all-used-history-steps. An

@@ -2076,6 +2076,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // document.write() ignore requests from beforeunload, pagehide and
     // unload handlers.
     let pageShowing = !!cfg.resumedDocument;
+    let documentUnloaded = false;
     let unloadCounter = 0;
     let documentStreamGeneration = 0;
     trust.unloading = function () { return unloadCounter > 0; };
@@ -2147,7 +2148,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // storage events. Storage #broadcast can wake an otherwise idle page
     // from another tab. The existence of the map alone requires no VM.
     trust.hasLifecycleListeners = function () {
-        if (hasWindowListener("beforeunload") || hasWindowListener("pagehide")
+        if (hasWindowListener("beforeunload") || hasWindowListener("pageswap") || hasWindowListener("pagehide")
             || hasWindowListener("storage")
             || hasWindowListener("unload") || lsFor(g.document, "visibilitychange").length > 0
             || lsFor(g.document, "freeze").length > 0) return true;
@@ -2159,6 +2160,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Documents first, then this Realm's. TRust keeps no Document alive in
     // session history (no back/forward cache), so none stays salvageable.
     trust.unloadTree = function () {
+        if (documentUnloaded || unloadCounter > 0) return;
+        documentUnloaded = true;
         for (const child of renderingChildren()) {
             try { child.unloadTree(); } catch (e) {}
         }
@@ -2350,6 +2353,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function setFocusedArea(el) {
         if (spaceDisclosure !== el) spaceDisclosure = null;
+        if (focusedArea!==el && historyOwner.navigationAPI) historyOwner.navigationAPI.focusChanged();
         focusedArea = el;
         // CSS :focus / :focus-within observe the same focused area as
         // activeElement, including inside synchronous blur/focus listeners.
@@ -2945,6 +2949,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameNavigationURLs.delete(frame);
         const owner = internalsOf(frame).historyOwner;
         if (owner) {
+            if (owner.navigationAPI) owner.navigationAPI.destroyed();
+            owner.navigationAPI=null;
             historyTop.removeHistoryOwner(owner);
             owner.activate = owner.load = owner.point = owner.document = null;
             internalsFor(frame).historyOwner = undefined;
@@ -4227,6 +4233,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const TypeErrorCtor = TypeError, toWellFormed = String.prototype.toWellFormed;
     const isPrototypeOf = Object.prototype.isPrototypeOf, errorPrototype = Error.prototype;
+    const builtinErrorStack = getOwn(errorPrototype,"stack")?.get;
     const stringSplit = String.prototype.split, regexpExec = RegExp.prototype.exec;
     const iteratorSymbol = Symbol.iterator;
     const baseInitEvent = BaseEvent.prototype.initEvent;
@@ -4480,6 +4487,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const label = typeof name === "string" && name ? name : "Error";
             info.message = "Uncaught " + (typeof message === "string" && message ? label + ": " + message : label);
             stack = dataProperty(exception, "stack");
+            // TRust JS stores the location in the error's internal slot.
+            // Use the original accessor directly, never an author getter.
+            if (typeof stack !== "string" && builtinErrorStack) {
+                try { stack=apply(builtinErrorStack,exception,[]); } catch (_) {}
+            }
         } else {
             let text;
             try { text = typeof exception === "symbol" ? "Symbol()" : isObject(exception) ? "[object]" : `${exception}`; }
@@ -4490,7 +4502,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const lines = apply(stringSplit, stack, ["\n"]);
             for (let i = 0; i < lines.length; i++) {
                 const frame = apply(regexpExec, FRAME, [lines[i]]);
-                if (frame === null) continue;
+                if (frame === null || !/^(?:[a-zA-Z][a-zA-Z0-9+.\-]*:|\/)/.test(frame[1])) continue;
                 info.filename = frame[1];
                 info.lineno = unsignedLong(frame[2]);
                 info.colno = unsignedLong(frame[3]);
@@ -5567,9 +5579,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         snapshotFullscreenContainerPolicy(frame, frameUrl);
         const windowState = windowStateForFrame(frame);
         const owner = internalsFor(frame).historyOwner ||= {};
-        owner.load = entry => queueFrameNavigation(frame, [entry.url, "traverse",
+        owner.parent=historyOwner;
+        owner.load = (entry,commit) => queueFrameNavigation(frame, [entry.url, "traverse",
             nodeIds.get(frame), entry.base || nodeBaseHref(frame), frame.ownerDocument.URL,
-            "", topWindowState.hostSettingsContext, entry]);
+            "", topWindowState.hostSettingsContext, entry,
+            {__proto__:null,beforeUnload:true,commit,post:entry.post}]);
         let childWindow;
         try {
             childWindow = __dom_create_window_realm(
@@ -5688,6 +5702,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             navigationTiming['legacy:domLoading'] = navigationFloorTime(loading);
         }
+        const pendingCommit=internalsOf(frame).historyNavigation?.data?.commit;
+        if (pendingCommit && !pendingCommit()) return;
         if (frameBlobOrigins.get(frame)?.url !== frameUrl) frameBlobOrigins.delete(frame);
         if (frameResponseOrigins.get(frame)?.url !== frameUrl) frameResponseOrigins.delete(frame);
         frameReferrers.set(frame, referrer);
@@ -5705,6 +5721,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const checked = initialNavigationParse(initialNavigationNative("initialNavigation", initial.settingsContext, initialNavigationStringify(input)));
             reuseInitialWindow = !initialNavigationApply(initialNavigationHasOwn, checked, ["error"]) &&
                 !!(checked.value && checked.value.allowed);
+        }
+        // HTML #fire-the-pageswap-event and #unload-a-document. Only a
+        // replacement runs these steps. Removing the container instead runs
+        // #destroy-a-child-navigable. The old Window must still be active
+        // throughout the callbacks, which can themselves remove the frame.
+        const previousWindow=internalsOf(frame).contentRealmWindow;
+        if (!resuming && previousWindow && !initialWindow) {
+            const old=trustOf(previousWindow), request=internalsOf(frame).historyNavigation;
+            const current=()=>frame.isConnected && generation===internalsOf(frame).trustLoadGeneration &&
+                previousWindow===internalsOf(frame).contentRealmWindow;
+            if (old && current()) {
+                if (!request?.data?.beforeUnload && old.hasBeforeUnloadListeners()) old.fireBeforeUnloadTree();
+                if (!current()) return;
+                const origin=frameResponseOrigins.get(frame)?.origin ??
+                    (frameSameOrigin(frameUrl,frame) ? windowMessageState(g).originKey : __url_parse(frameUrl,null)?.[8]);
+                old.swapPage(frameUrl,origin,request);
+                if (!current()) return;
+                old.unloadTree();
+                if (!current()) return;
+            }
+        }
+        if (navigationTiming) {
+            const mode=internalsOf(frame).historyNavigation?.mode;
+            if (mode==="traverse" || mode==="reload")
+                navigationTiming.type=mode==="traverse" ? "back_forward" : "reload";
         }
         if (initialWindow) framesWithNonInitialDocuments.add(frame);
         if (!reuseInitialWindow) resetFrameWindowState(frame);
@@ -5921,6 +5962,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (ln !== "iframe" && ln !== "frame" && !(embeddedTag(frame) && frameNavigationURLs.get(frame)?.location)) return;
         const navigationURL = frameNavigationURLs.get(frame);
         frameNavigationURLs.delete(frame);
+        if (navigationURL?.canceled) return;
         const locationNavigation = !!navigationURL?.location;
         const changed = !!internalsOf(frame).frameAttributeChanged;
         internalsFor(frame).frameAttributeChanged = false;
@@ -5937,7 +5979,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const srcdoc = locationNavigation ? restored?.srcdoc ?? null : frame.getAttribute("srcdoc");
         if (srcdoc !== null) {
             if (!locationNavigation && !changed && slot.loadedSrcdoc === srcdoc) return;
-            slot.historyNavigation = {mode};
+            slot.historyNavigation = {mode, data:navigationURL?.navigationData};
             slot.trustNavigationToken = null;
             if (!locationNavigation) slot.loadedSrcdoc = srcdoc;
             internalsFor(frame).loadedSrc = undefined;
@@ -5963,7 +6005,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!parsed) return;
         const url = parsed[0];
         if (!changed && !locationNavigation && slot.loadedSrc === url) return;
-        slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode};
+        slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode, data:navigationURL?.navigationData};
         slot.trustNavigationToken = null;
         // HTML §7.4.2.3.2: a javascript: URL navigates by running its decoded
         // classic-script source in the target navigable. A normal completion
@@ -6047,12 +6089,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const sourceURL = locationNavigation ? navigationURL.sourceURL : frame.ownerDocument.URL;
         const sourceContext = locationNavigation ? navigationURL.sourceContext : undefined;
         const sourcePolicy = locationNavigation ? navigationURL.sourcePolicy : frame.referrerPolicy || "";
+        const sandbox=frame.getAttribute("sandbox");
+        const allowsDownload=!trust.downloadsBlocked && !navigationURL?.navigationData?.downloadsBlocked &&
+            (sandbox===null || /(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox));
         if (parallel && navigateDocumentAsync) {
             // A later navigation of this frame supersedes the response.
             const token = {};
             internalsFor(frame).trustNavigationToken = token;
             let pending;
-            try { pending = navigateDocumentAsync(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext); }
+            try { pending = navigateDocumentAsync(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext, navigationURL?.navigationData?.post ?? restored?.post,mode,allowsDownload); }
             catch (e) { pending = resolvedPromise(null); }
             return messageApply(platformPromiseThen, pending, [function (r) {
                 if (internalsFor(frame).trustNavigationToken !== token || !frame.isConnected) return;
@@ -6061,7 +6106,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }]);
         }
         let r;
-        try { r = navigateDocument(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext); } catch (e) { r = null; }
+        try { r = navigateDocument(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext, navigationURL?.navigationData?.post ?? restored?.post,mode,allowsDownload); } catch (e) { r = null; }
         internalsFor(frame).trustNavigationToken = null;
         processFrameNavigationResponse(frame, url, r, timingStart);
     }
@@ -6072,17 +6117,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Document or firing its load events; a network error is handled below.
         // Do not begin a new load generation for an aborted navigation, so the
         // existing Document can finish loading and the queued reservation retires.
-        if (r && (r[0] === 204 || r[0] === 205)) {
+        if (r && (r[0] === 204 || r[0] === 205 || r.attachment===true)) {
+            internalsFor(frame).historyNavigation=undefined;
             if (r[8]) trust.recordResourceTiming(r[8]);
             return;
         }
         const generation = beginFrameLoad(frame, url, timingStart);
-        if (!r) { fireFrameLoad(frame, generation); return; }
+        if (!r) {
+            internalsFor(frame).historyNavigation=undefined;
+            fireFrameLoad(frame, generation);
+            return;
+        }
         if (r[8]) {
             frameResourceTimings.delete(frame);
             trust.recordResourceTiming(r[8]);
         }
         const finalURL = r[5] || url;
+        const request=internalsOf(frame).historyNavigation;
+        if (request && r[12]) request.crossOriginRedirect=true;
         if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10]});
         else frameResponseOrigins.delete(frame);
         // The response bytes (r[3]) are decoded per the document's rules; a
@@ -6304,6 +6356,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.hasInitialFramesPending = function () {
         return trust.pendingFrameNavigationTasks > 0;
     };
+    trust.cancelLocationNavigation = function(frame) {
+        const info=frameNavigationURLs.get(frame);
+        if (info?.location) frameNavigationURLs.set(frame,{canceled:true});
+    };
     function queueFrameNavigation(frame, locationRequest = null, changedName = null) {
         if (!frame || !frame.isConnected) return false;
         // HTML #the-iframe-element. An explicit attribute set (even to
@@ -6329,6 +6385,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 frameNavigationURLs.set(frame, { source, parsed, location:!!locationRequest,
                     mode:locationRequest ? locationRequest[1] : null,
                     entry:locationRequest ? locationRequest[7] : null,
+                    navigationData:locationRequest?.[8],
                     base:locationRequest ? locationRequest[3] : null,
                     sourceURL:locationRequest ? locationRequest[4] : null,
                     sourcePolicy:locationRequest ? locationRequest[5] : "",
@@ -6478,7 +6535,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         while (current) {
             if (current.nodeType === 1
                 && (current.localName === "a" || current.localName === "area")
-                && current.hasAttribute("href")) {
+                && (current.namespaceURI===SVG_NS ? svgLinkURL(current)!==null : current.hasAttribute("href"))) {
                 return current;
             }
             current = clickEventParent(current);
@@ -6497,8 +6554,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (htmlElementName(wrap(id)) === "summary") return false;
         return true;
     }
+    function svgLinkURL(node) {
+        if (node.localName!=="a" || node.namespaceURI!==SVG_NS) return null;
+        for (let p=nodeTreeParent(node);p;p=nodeTreeParent(p))
+            if (p.localName==="a" && (p.namespaceURI===HTML_NS || p.namespaceURI===SVG_NS)) return null;
+        return messageApply(elementGetAttributeNS,node,[null,"href"]) ??
+            messageApply(elementGetAttributeNS,node,["http://www.w3.org/1999/xlink","href"]);
+    }
     function hasClickActivation(node) {
-        if (!node || node.nodeType !== 1 || node.namespaceURI !== HTML_NS) return false;
+        if (!node || node.nodeType !== 1) return false;
+        if (node.namespaceURI !== HTML_NS) return svgLinkURL(node)!==null;
         const tag = node.localName;
         if (tag === "input" || tag === "button") return true;
         if (tag === "label") return true;
@@ -6831,10 +6896,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const suffix = imageMapSuffix(t, originalTarget, event);
             if (context && context.record) pendingClickHyperlink = { anchor: t, suffix };
             else {
-                const url = followHyperlink(t, null, suffix);
+                const url = followHyperlink(t, null, suffix, trusted);
                 const followed = trust.hyperlinkNavigation;
                 trust.hyperlinkNavigation = null;
-                if (url) navigateLoc(url, false, false, g, g, followed ? followed[0] : "");
+                if (url) navigateLoc(url, false, false, g, g, followed ? followed[0] : "",{source:t,user:trusted});
             }
             return false;
         }
@@ -6910,7 +6975,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     internalsFor(btn).selectedCoordinate = coordinate;
                 }
                 const record = (context && context.record) || trust.keyDispatch;
-                const result = submitForm(form, btn, false, !record);
+                const result = submitForm(form, btn, false, !record, trusted);
                 if (record) trust.lastClickSubmit = { form: nodeIds.get(form), submitter: nodeIds.get(btn), prevented: !result.planned };
                 return !!result.prevented;
             }
@@ -8331,7 +8396,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #concept-form-submit. Returns true when the submission was taken
     // over by the page (prevented, invalid, a dialog, or planned here).
-    function submitForm(form, submitter, fromSubmitMethod, plan = true) {
+    function submitForm(form, submitter, fromSubmitMethod, plan = true, user = false) {
         const slots = internalsFor(form);
         if (formCannotNavigate(form) || slots.constructingEntryList) return {handled: true};
         if (!fromSubmitMethod) {
@@ -8424,8 +8489,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     submitter && submitter !== form ? nodeIds.get(submitter) : -1, namedTraversable.record.id]);
                 return {handled: true};
             }
-            if (plan) trust.queueFormSubmit(nodeIds.get(form), submitter && submitter !== form ? nodeIds.get(submitter) : null);
-            return {handled: true, planned: true};
+            const frame=named ? frameNamed(form.ownerDocument,target) : null;
+            const control=frame ? trustOf(internalsOf(frame).contentRealmWindow)
+                : keyword==="_top" ? topTrust()
+                : keyword==="_parent" && cfg.parentWindow ? trustOf(cfg.parentWindow) : trust;
+            if (!control) return {handled:true};
+            const isPost=method==="post";
+            const hash=parsed[0].indexOf("#");
+            const fragment=hash<0 ? "" : parsed[0].slice(hash);
+            const destination=isPost ? parsed[0] : withoutHash(parsed[0]).split("?")[0]+"?"+record.body+fragment;
+            const submitterId=submitter && submitter!==form ? nodeIds.get(submitter) : null;
+            const replace=control===trust && !pageShowing;
+            const top=control===topTrust();
+            const nativeRecord=top && control===trust;
+            const canObserve=control.navigationInterested();
+            if (nativeRecord && !canObserve) {
+                if (plan) trust.queueFormSubmit(nodeIds.get(form),submitterId);
+                return {handled:true,planned:true};
+            }
+            const entrySnapshot=isPost ? entries.map(entry=>[entry.name,entry.value]) : null;
+            const post=isPost ? JSON.stringify(record) : undefined;
+            const policy=hyperlinkReferrerPolicy(form);
+            __queue_dom_task(()=>{
+                if (slots.preparedSubmission!==record || formCannotNavigate(form)) return;
+                const accept=top ? ()=>topTrust().queueFormSubmit(nodeIds.get(form),submitterId) : null;
+                control.navigateFromElement(destination,g,policy,{__proto__:null,source:submitter || form,
+                    entries:entrySnapshot,user,post,accept,replace});
+            });
+            return {handled:true};
         }
         // Other schemes (HTML #form-submission-algorithm's table): data: GET
         // mutates the action URL; mailto: GET mails with the pairs as
@@ -22140,7 +22231,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         pendingClickNewTab = null;
         if (!anchor) anchor = hyperlinkActivationTarget(wrap(nodeId));
         if (!anchor) return null;
-        return followHyperlink(anchor, newTab, activation ? activation.suffix : imageMapSuffix(anchor, wrap(nodeId), null));
+        return followHyperlink(anchor, newTab, activation ? activation.suffix : imageMapSuffix(anchor, wrap(nodeId), null),true,true);
     };
     // HTML #hyperlink-referrer-policy: "no-referrer" for a noreferrer link,
     // else the state of its referrerpolicy attribute (#referrer-policy-attributes).
@@ -22249,8 +22340,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return !!(parent && parent.downloadsBlocked);
     }
     trust.downloadsBlocked = sandboxedDownloads();
-    function followHyperlink(anchor, newTab = null, suffix = "") {
-        const raw = anchor.getAttribute("href");
+    function followHyperlink(anchor, newTab = null, suffix = "",user=false,returnURL=false) {
+        const raw = anchor.namespaceURI===SVG_NS ? svgLinkURL(anchor) : anchor.getAttribute("href");
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
         // resolves to the document's current base URL.
         if (raw === null) return null;
@@ -22266,7 +22357,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // immediate URL.revokeObjectURL() must not lose a started read.
             if (!trust.downloadsBlocked && documentFullyActive(anchor.ownerDocument)
                 && (anchor.localName === "a" || anchor.isConnected))
-                __dom_download_link(nodeIds.get(anchor), url);
+                navigationController.start({__proto__:null,parts:__url_parse(url,null),type:"push",source:anchor,
+                    user,download:anchor.getAttribute("download"),state:null},()=>{
+                        navigationController.interrupt();
+                        __dom_download_link(nodeIds.get(anchor),url);
+                    });
             return null;
         }
         if (/^javascript:/i.test(url)) return null;
@@ -22343,26 +22438,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             destination.traversable.trust.navigateTopLevel(url, false, g, hyperlinkReferrerPolicy(anchor));
             return null;
         }
-        if (!destination) {
-            if (!realmRootFrame && url.includes("#") && withoutHash(url) === withoutHash(locState.href)) {
-                navigateLoc(url, false, false);
-                return null;
+        const policy=hyperlinkReferrerPolicy(anchor);
+        const control=destination ? trustOf(internalsOf(destination).contentRealmWindow) : topTrust();
+        if (control) {
+            let accepted=false;
+            const accept = returnURL && !destination ? ()=>{accepted=true;} : null;
+            control.navigateFromElement(url,g,policy,{__proto__:null,source:anchor,user,accept});
+            if (accepted) {
+                trust.hyperlinkNavigation=[policy,trust.resourceClientContext(nodeIds.get(anchor))];
+                if (parsed[1]==="blob:" && blobURLAPI) blobURLAPI.hold(url);
+                return url;
             }
-            // The top-level navigation's source Document and referrerPolicy,
-            // for the host (see takeHyperlinkNavigation).
-            trust.hyperlinkNavigation = [hyperlinkReferrerPolicy(anchor),
-                trust.resourceClientContext(nodeIds.get(anchor))];
-            if (parsed[1] === "blob:" && blobURLAPI) blobURLAPI.hold(url);
-            return url;
+        } else if (destination) {
+            queueFrameNavigation(destination,[url,"navigate",nodeIds.get(destination),nodeBaseHref(anchor),
+                anchor.ownerDocument.URL,policy,trust.resourceClientContext(nodeIds.get(anchor))]);
         }
-        try {
-            destination.removeAttribute("srcdoc");
-            destination.setAttribute("src", url);
-            return null;
-        } catch (e) {
-            trust.errors.push("hyperlink navigation: " + ((e && e.message) || e));
-            return null;
-        }
+        return null;
     }
 
     function makeFrameLocation(frame, parentLocation) {
@@ -30894,13 +30985,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const ev = createTrustedEvent(HashChangeEvent, "hashchange", {oldURL: String(oldURL), newURL: String(newURL)});
         dispatch(g, ev, false);
     };
-    const navigateLoc = (u, hashOnly, replace, source = g, incumbent = source, referrerPolicy = "") => {
+    const navigateLoc = (u, hashOnly, replace, source = g, incumbent = source, referrerPolicy = "", details = null) => {
         // HTML #dom-location-href / #dom-location-assign / #dom-location-replace:
         // encoding-parse relative to the ENTRY settings object's API base URL,
         // even when the Location belongs to another Window or about:blank.
         const settings = windowMessageSlots && windowMessageState(source);
-        const p = settings ? __url_parse(domString(u), settings.apiBaseURL(), settings.documentEncoding())
-            : encodingParseURL(domString(u), baseHref(), g.document);
+        const p = details?.parsed || (settings ? __url_parse(domString(u), settings.apiBaseURL(), settings.documentEncoding())
+            : encodingParseURL(domString(u), baseHref(), g.document));
         if (!p) throw new DOMException("Invalid navigation URL.", "SyntaxError");
         // HTML #navigate: while the navigable's Document is unloading (its
         // beforeunload, pagehide or unload handlers run), nothing navigates.
@@ -30909,69 +31000,120 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Only the hash setter suppresses an unchanged fragment (HTML
         // §7.2.4, location.hash). href/assign/replace must still navigate.
         if (hashOnly && p[7] === locState.hash) return;
-        setLocParts(p, false);
-        // HTML navigate-fragid-step requires a NON-NULL target fragment.
-        // Equal fragmentless URLs are cross-document navigations, not no-ops:
-        // routers can deliberately suspend the old page until this completes.
-        // The serializer preserves a bare '#' even though Location.hash is ''.
-        if (p[0].includes("#") && withoutHash(old) === withoutHash(p[0])) {
-            if (old !== p[0]) {
+        const same = !details?.formData && p[0].includes("#") && withoutHash(old)===withoutHash(p[0]);
+        // #location-object-navigate. Hyperlinks and navigation.navigate()
+        // have their own history handling, including before load.
+        const loading = !pageShowing && !hasTransientActivation(topWindowState);
+        replace = !!replace || (!details?.forcePush && old===p[0]) || isInitialDocument() ||
+            (!details && loading);
+        const normal = op => {
+            if (same) {
                 const record = historyRecord(historyObject);
-                record.commit(p, !!replace || isInitialDocument(), null);
+                record.commit(p,replace,null,false,op);
                 fireHistoryEvents(old, p[0], null);
+                // HTML #navigate-fragid performs the scroll and ancestor
+                // revealing synchronously, before rendering callbacks. Keep the
+                // frontend signal independent of the already-applied DOM steps.
+                if (locState.href !== p[0]) return;
+                const fragment = locState.hash ? locState.hash.slice(1) : "";
+                const applied = applyFragmentTarget(fragment);
+                if (locState.href === p[0] && !realmRootFrame && nodeIds.get(g.document) === topDocumentId) {
+                    trust.scrollFragment = fragment;
+                    trust.fragmentApplied = applied;
+                }
+            } else if (!hashOnly) {
+                if (details?.accept) { details.accept(); return; }
+                trust.navigation = p[0];
+                trust.navigationData = navigationController.leaving(op?.dest.state,details?.post);
+                const initiator = windowMessageSlots && windowMessageState(incumbent);
+                trust.navigationSourceBase = initiator ? initiator.apiBaseURL() : baseHref();
+                trust.navigationSourceURL = initiator ? initiator.documentURL() : g.document.URL;
+                // HTML #navigate: the source Document (its settings context) and
+                // referrerPolicy reach the host's navigation request. Parsing a
+                // blob: URL resolved its entry (URL #concept-url-blob-entry).
+                trust.navigationSourceContext = initiator ? initiator.settingsContext : topWindowState.hostSettingsContext;
+                trust.navigationReferrerPolicy = referrerPolicy;
+                if (p[1] === "blob:" && blobURLAPI) blobURLAPI.hold(p[0]);
+                trust.navigationReload = false;
+                trust.navigationReplace = replace;
             }
-            // HTML #navigate-fragid performs the scroll and ancestor
-            // revealing synchronously, before rendering callbacks. Keep the
-            // frontend signal independent of the already-applied DOM steps.
-            if (locState.href !== p[0]) return;
-            const fragment = locState.hash ? locState.hash.slice(1) : "";
-            const applied = applyFragmentTarget(fragment);
-            if (locState.href === p[0] && !realmRootFrame && nodeIds.get(g.document) === topDocumentId) {
-                trust.scrollFragment = fragment;
-                trust.fragmentApplied = applied;
-            }
-        } else if (!hashOnly) {
-            trust.navigation = p[0];
-            const initiator = windowMessageSlots && windowMessageState(incumbent);
-            trust.navigationSourceBase = initiator ? initiator.apiBaseURL() : baseHref();
-            trust.navigationSourceURL = initiator ? initiator.documentURL() : g.document.URL;
-            // HTML #navigate: the source Document (its settings context) and
-            // referrerPolicy reach the host's navigation request. Parsing a
-            // blob: URL resolved its entry (URL #concept-url-blob-entry).
-            trust.navigationSourceContext = initiator ? initiator.settingsContext : topWindowState.hostSettingsContext;
-            trust.navigationReferrerPolicy = referrerPolicy;
-            if (p[1] === "blob:" && blobURLAPI) blobURLAPI.hold(p[0]);
-            trust.navigationReload = false;
-            // navigate-convert-to-replace: same-origin, equal-URL navigation
-            // with automatic history handling replaces the current entry, as
-            // does any navigation away from an initial about:blank Document
-            // (HTML #navigate).
-            trust.navigationReplace = !!replace || old === p[0] || isInitialDocument();
+        };
+        const allowed = same || ((p[1]==="http:" || p[1]==="https:" || p[1]==="data:" ||
+            p[1]==="blob:" || p[1]==="file:" || p[1]==="about:") &&
+            (!settings || settings.originKey===messageWindowState.originKey));
+        if (!allowed) {
+            navigationController.interrupt();
+            normal(null);
+            return;
         }
+        // A fragment can be navigated cross-origin. An element from
+        // the initiator must never cross that boundary with the event.
+        const exposeSource=settings && settings.originKey===messageWindowState.originKey;
+        navigationController.start({__proto__:null,parts:p,type:replace ? "replace":"push",same,
+            source:exposeSource ? details?.source : null,user:details?.user,tracker:details?.tracker,
+            formData:exposeSource ? details?.formData : null,
+            state:details?.tracker ? details.state : same ? historyOwner.point.entry.navState : undefined},normal);
     };
     const updateLoc = (u) => {
         if (u === undefined || u === null) return;
         const p = __url_parse(String(u), locState.href);
         if (p) setLocParts(p);
     };
-    trust.navigateFragment = function (url, replace) { navigateLoc(url, false, replace); };
+    trust.navigateFragment = function (url, replace) { navigateLoc(url, false, replace,g,g,"",{}); };
+    trust.navigateFromElement = function(url,source,policy,details) {
+        if (details.entries) details.formData=fetchAPI.createFormData(details.entries);
+        navigateLoc(url,false,details.replace,source,source,policy,details);
+    };
     // HTML #get-all-used-history-steps. A step changes just one navigable.
     // Store the two endpoints of that change, not a snapshot of every frame
     // at every push. Endpoints are shared: replaceState edits the current
     // endpoint even if a different navigable made the most recent push.
     const sessionSteps = [];
     let sessionPosition = 0;
+    let sessionRevision = 0;
     let historyTraversalQueued = false;
     trust.noteHistoryTraversal = function () { historyTraversalQueued = true; };
     trust.sessionLength = function () {
         const reported = jointSessionHistory();
         return reported ? reported.length : sessionSteps.length + 1;
     };
+    // A navigable's entries are its own endpoints, in joint step
+    // order. No entry is added for a change in a sibling navigable.
+    trust.navigationPoints = function(owner) {
+        const points=[];
+        for (let i=0;i<sessionSteps.length;++i) {
+            const step=sessionSteps[i];
+            if (step.owner!==owner) continue;
+            if (!points.length) listAppend(points,step.before.entry);
+            listAppend(points,step.after.entry);
+        }
+        if (!points.length && owner.point) listAppend(points,owner.point.entry);
+        return points;
+    };
+    trust.navigationDelta = function(owner,key) {
+        // The same NavigationHistoryEntry may occur in several consecutive
+        // joint steps. Stop at its nearest boundary in the traversal direction
+        // to avoid navigating an unrelated sibling past that endpoint.
+        for (let i=sessionPosition-1;i>=0;--i) {
+            const step=sessionSteps[i];
+            if (step.owner===owner && step.before.entry.key===key) return i-sessionPosition;
+        }
+        for (let i=sessionPosition;i<sessionSteps.length;++i) {
+            const step=sessionSteps[i];
+            if (step.owner===owner && step.after.entry.key===key) return i+1-sessionPosition;
+        }
+        return 0;
+    };
     trust.historyChange = function (owner, entry, replace) {
+        ++sessionRevision;
         if (replace) {
             owner.point.entry = entry;
         } else {
             if (historyTraversalQueued) historyBinding("pushed");
+            for (let i=sessionPosition;i<sessionSteps.length;++i) {
+                const other=sessionSteps[i].owner;
+                if (other!==owner && other.navigationAPI) other.navigationAPI.prune();
+            }
             sessionSteps.length = sessionPosition;
             const before = owner.point, after = {entry};
             owner.point = after;
@@ -30995,43 +31137,133 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (!prune.length) return;
         sessionSteps.length = write;
+        ++sessionRevision;
         sessionPosition -= back;
         trust.historyUpdates.push({prune});
     };
-    trust.traverseHistory = function (url, delta, index, length, applied) {
-        // The frontend's interaction channel can overtake the ordinary
-        // session-history report. Install its destination before any script.
+    function traversalAllowed(source,target) {
+        // HTML #allowed-to-navigate: check every changing navigable before
+        // firing even the first navigate event in a joint traversal.
+        if (!source || source.owner===target || !source.flags.navigation) return true;
+        for (let parent=target.parent;parent;parent=parent.parent)
+            if (parent===source.owner) return true;
+        for (let parent=source.owner.parent;parent;parent=parent.parent)
+            if (parent===target) return !!parent.parent || !(source.activated ?
+                source.flags.topLevelNavigationWithUserActivation :
+                source.flags.topLevelNavigationWithoutUserActivation);
+        return false;
+    }
+    trust.queueHistoryDelta=function(delta,source) {
+        const destination=sessionPosition+delta;
+        if (destination<0 || destination>sessionSteps.length) return false;
+        // Classic traversal that may be observed or canceled by the
+        // Navigation API uses the same task queue as a keyed traversal.
+        if (!historyOwner.observed && !source.owner.observed && !source.flags.navigation) return false;
+        __queue_dom_task(()=>trust.traverseHistory(null,delta,undefined,undefined,undefined,source));
+        return true;
+    };
+    trust.traverseHistory = function (url, delta, index, length, applied, source=null) {
         if (index !== undefined) trust.setSessionHistory(index, length, applied);
         const destination = sessionPosition + delta;
-        if (destination < 0 || destination > sessionSteps.length) {
+        if (destination < 0 || destination > sessionSteps.length || !delta) {
+            if (source) {source.reject("InvalidStateError");return;}
             // A preexisting frontend entry predates this actor's ledger.
             historyOwner.point.entry = {...historyOwner.point.entry, url, serialized:null};
             historyOwner.activate(historyOwner.point.entry);
             return;
         }
-        const changed = new Set();
-        while (sessionPosition !== destination) {
-            const step = delta < 0 ? sessionSteps[--sessionPosition] : sessionSteps[sessionPosition++];
-            step.owner.point = delta < 0 ? step.before : step.after;
-            changed.add(step.owner);
+        const revision=sessionRevision;
+        const owners=[],targets=new Map();
+        for (let i=sessionPosition;i!==destination;) {
+            const step=delta<0 ? sessionSteps[--i] : sessionSteps[i++];
+            if (!traversalAllowed(source,step.owner)) {source.reject("SecurityError");return;}
+            if (!messageApply(mapGet,targets,[step.owner])) listAppend(owners,step.owner);
+            messageApply(mapSet,targets,[step.owner,delta<0 ? step.before : step.after]);
         }
-        // A multi-step delta may span several nested histories. Only the final
-        // destination in each navigable is activated, once.
-        for (const owner of changed) {
-            if (!owner.activate) continue;
-            const entry = owner.point.entry;
-            if (entry.document === owner.document) owner.activate(entry);
-            else if (owner.load) owner.load(entry);
+        // HTML #apply-the-history-step. A cancelable top-level navigate
+        // precedes every child. Do not mutate any endpoint until it commits,
+        // including while an intercept precommit handler is pending.
+        const top=messageApply(mapGet,targets,[historyOwner]);
+        let committed=false,reported=source===null;
+        function canceled() {
+            if (!committed && source) source.reject("AbortError");
+        }
+        function apply(topOperation) {
+            if (sessionRevision!==revision) {
+                if (topOperation) navigationController.interrupt();
+                canceled();
+                return;
+            }
+            // A child cross-document traversal may get a no-content or
+            // attachment response. Keep the previous endpoint and cursor
+            // until a new Document actually commits in that navigable.
+            const only=owners[0];
+            if (owners.length===1 && !top && only.load) {
+                const target=messageApply(mapGet,targets,[only]);
+                if (target.entry.document!==only.document) {
+                    const load=()=>only.load(target.entry,()=>{
+                        if (sessionRevision!==revision || !only.activate) return false;
+                        only.previousEntry=only.point.entry;
+                        only.point=target;
+                        ++sessionRevision;
+                        sessionPosition=destination;
+                        if (!reported) listAppend(trust.historyUpdates,{delta});
+                        committed=true;
+                        return true;
+                    });
+                    if (only.navigationAPI) only.navigationAPI.restore(target.entry,load,canceled);
+                    else load();
+                    return;
+                }
+            }
+            committed=true;
+            for (let i=0;i<owners.length;++i) {
+                const owner=owners[i];
+                if (owner.navigationAPI) owner.navigationAPI.remember();
+                const target=messageApply(mapGet,targets,[owner]);
+                if (target.entry.document!==owner.document) owner.previousEntry=owner.point.entry;
+                owner.point=target;
+            }
+            ++sessionRevision;
+            sessionPosition=destination;
+            if (!reported) listAppend(trust.historyUpdates,{delta});
+            if (top) historyOwner.activate(top.entry,topOperation);
+            for (let i=0;i<owners.length;++i) {
+                const owner=owners[i];
+                if (owner===historyOwner || !owner.activate) continue;
+                const entry=messageApply(mapGet,targets,[owner]).entry;
+                const activate=op=>{
+                    if (entry.document===owner.document) owner.activate(entry,op);
+                    else if (owner.load) owner.load(entry);
+                };
+                if (owner.navigationAPI) owner.navigationAPI.restore(entry,activate);
+                else activate(null);
+            }
+        }
+        const updateIndex=trust.historyUpdates.length;
+        if (top && historyOwner.navigationAPI)
+            historyOwner.navigationAPI.restore(top.entry,apply,canceled);
+        else apply(null);
+        // The UI has already advanced for a browser Back/Forward command.
+        // If canceled or deferred, restore its cursor *before* any new pushes
+        // from the handler. A later successful commit sends a fresh move.
+        if (!committed && reported) {
+            reported=false;
+            trust.historyUpdates.splice(updateIndex,0,{delta:-delta});
         }
     };
-    function restoreHistoryEntry(entry) {
+    function restoreHistoryEntry(entry,op=null) {
         const record = historyRecord(historyObject), old = record.location.href;
         record.state = record.deserialize(entry.serialized);
         updateLoc(entry.url);
         if (realmRootFrame) internalsFor(realmRootFrame).frameUrl = entry.url;
         historyBinding("url", record.context, entry.url);
         __dom_fragment_target(entry.url.includes('#') ? locState.hash.slice(1) : null, nodeIds.get(g.document));
-        fireHistoryEvents(old, entry.url, record.state);
+        navigationController.committed(entry,"traverse",op);
+        if (op && op.phase==="none" && entry.mode!=="manual" && entry.x!==undefined &&
+            op.scrollGeneration===viewportScrollGeneration)
+            windowScroll(entry.x,entry.y,false,2);
+        fireHistoryEvents(old,entry.url,record.state);
     }
     function fireHistoryEvents(old, url, state) {
         // HTML #update-document-for-history-step-application: popstate is
@@ -31178,8 +31410,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get ancestorOrigins() { locationOwner(this); return locationAncestorOrigins(); },
     };
     const locationOperations = {
-        reload() { locationOwner(this); trust.navigation = locState.href; trust.navigationReplace = true; trust.navigationReload = true;
-            trust.navigationSourceBase = baseHref(); trust.navigationSourceURL = g.document.URL; },
+        reload() { locationOwner(this); navigationController.reloadDocument(); },
         toString() { locationOwner(this); return locState.href; },
     };
     function locationNavigationAPI(replace, setter, forwarded = false) {
@@ -31285,7 +31516,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const result = [trust.navigation, trust.navigationReload ? 'reload' :
             trust.navigationReplace ? 'replace' : 'navigate', realmRootFrame ? nodeIds.get(realmRootFrame) : 0,
             trust.navigationSourceBase || baseHref(), trust.navigationSourceURL || g.document.URL,
-            trust.navigationReferrerPolicy || "", trust.navigationSourceContext ?? topWindowState.hostSettingsContext];
+            trust.navigationReferrerPolicy || "", trust.navigationSourceContext ?? topWindowState.hostSettingsContext,
+            null,trust.navigationData];
+        trust.navigationData=null;
         trust.navigation = null; trust.navigationReplace = false; trust.navigationReload = false;
         trust.navigationReferrerPolicy = ""; trust.navigationSourceContext = null;
         return result;
@@ -31301,7 +31534,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         historyTraversalQueued = false;
         trust.historyUpdates = [];
         for (const update of updates) {
-            unappliedHistoryUpdates.push(update.prune || update.replace);
+            unappliedHistoryUpdates.push(update.prune || update.delta || update.replace);
             // A frontend that never reports leaves at most this many.
             if (unappliedHistoryUpdates.length > 1024) {
                 unappliedHistoryUpdates.shift();
@@ -31333,14 +31566,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!reportedSessionHistory) return null;
         let {index, length} = reportedSessionHistory;
         function replay(change) {
-            if (!change) { index++; length = index + 1; }
+            if (typeof change==="number") index+=change;
+            else if (!change) { index++; length = index + 1; }
             else if (change !== true) {
                 for (const offset of change) if (offset <= 0) index--;
                 length -= change.length;
             }
         }
         for (const change of unappliedHistoryUpdates) replay(change);
-        for (const update of trust.historyUpdates) replay(update.prune || update.replace);
+        for (const update of trust.historyUpdates) replay(update.prune || update.delta || update.replace);
         return {index:Math.max(0, index), length:Math.max(1, length)};
     }
     trust.jointSessionHistory = jointSessionHistory;
@@ -33081,13 +33315,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (!parsed) throw new DOMException("Invalid history state URL.", "SecurityError");
         if (!historyAllowed(record.owner)) return;
-        record.commit(parsed, replace || record.initial(), serialized);
+        record.change(parsed,replace || record.initial(),serialized);
     }
     function deltaTraverse(receiver, delta) {
         const record = activeHistoryRecord(receiver).current();
         if (!historyAllowed(record.owner)) return;
         if (delta === 0) record.reload();
         else {
+            const source=record.owner.navigationAPI.snapshot();
+            if (record.top.queueHistoryDelta(delta,source)) return;
+            if (source.flags.navigation && (source.activated ? source.flags.topLevelNavigationWithUserActivation
+                : source.flags.topLevelNavigationWithoutUserActivation)) return;
             record.top.noteHistoryTraversal();
             historyBinding("traverse", delta, record.context);
         }
@@ -33134,13 +33372,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             reload:loc.reload.bind(loc),
             serialize(value) { return messageSerialize(value, true); },
             deserialize(value) { return value === null ? null : messageDeserialize(value); },
-            commit(parsed, replace, serialized, preserve = false) {
-                const entry = {__proto__:null, ...historyOwner.point.entry, url:parsed[0], serialized};
+            change(parsed,replace,serialized) {
+                navigationController.start({__proto__:null,parts:parsed,type:replace ? "replace":"push",
+                    same:true,classic:serialized},op=>record.commit(parsed,replace,serialized,false,op));
+            },
+            commit(parsed, replace, serialized, preserve = false, op = null) {
+                navigationController.remember();
+                const entry = {__proto__:null, ...historyOwner.point.entry, url:parsed[0], serialized,
+                    key:undefined,id:undefined,
+                    // HTML #navigate-fragid carries the previous entry's API
+                    // state. A non-API intercept uses the URL update steps.
+                    navState:op && (op.tracker || op.phase==="none") ? op.dest.state : undefined};
                 if (!preserve) record.state = record.deserialize(serialized);
                 setLocParts(parsed);
                 if (realmRootFrame) internalsFor(realmRootFrame).frameUrl = parsed[0];
                 historyBinding("url", record.context, parsed[0]);
                 historyTop.historyChange(historyOwner, entry, !!replace);
+                navigationController.committed(entry,replace ? "replace":"push",op);
             },
         };
         historySet(object, record);
@@ -33160,19 +33408,30 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const request = slot.historyNavigation;
         slot.historyNavigation = undefined;
         const active = owner.point.entry;
+        const previous=owner.previousEntry;
+        owner.previousEntry=null;
         const mode = request?.mode;
         const restoring = mode === "traverse" || mode === "reload";
         if (restoring && active.url === locState.href && active.origin === windowMessageState(g).originKey) {
             owner.document = active.document;
+            if (mode==="reload" && request?.data) active.navState=request.data.navState;
             historyRecord(historyObject).state = historyRecord(historyObject).deserialize(active.serialized);
+            navigationController.activate(previous || null,mode);
             return;
         }
         const document = initialNavigationCreate(null);
         const entry = {__proto__:null, document, url:locState.href, mode:"auto", serialized:null,
-            origin:windowMessageState(g).originKey,
+            origin:windowMessageState(g).originKey,navState:request?.data?.navState,post:request?.data?.post,
             srcdoc:locState.href === "about:srcdoc" ? slot.loadedSrcdoc : undefined, base:cfg.aboutBaseURL};
         owner.document = document;
-        historyTop.historyChange(owner, entry, mode !== "navigate" || active.url === locState.href);
+        const replace=mode!=="navigate";
+        if (request?.identity && request.identity.origin===entry.origin) {
+            entry.key=request.identity.key;
+            entry.id=request.identity.id;
+        }
+        if (replace && active.origin===entry.origin) entry.key=active.key;
+        historyTop.historyChange(owner,entry,replace);
+        navigationController.activate(request?.crossOriginRedirect ? null : active,replace ? "replace":"push");
     }
     g.History = History;
     defineWindowAttribute("history", "readonly", () => historyObject);
@@ -33374,6 +33633,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         navigation: false, topLevelNavigationWithUserActivation: false,
         topLevelNavigationWithoutUserActivation: false,
     });
+    // HTML #parse-a-sandboxing-directive. The inherited set and the
+    // container's tokens are sampled at Document creation, never at traversal.
+    trust.navigationSandbox=(()=>{
+        if (!realmRootFrame) return topLevelSandboxingFlags;
+        const parent=trustOf(cfg.parentWindow).navigationSandbox;
+        const value=__dom_get_attr(nodeIds.get(realmRootFrame),"sandbox");
+        if (value===null) return parent;
+        const tokens=asciiLower(value).split(/[\t\n\f\r ]+/);
+        const top=tokens.includes("allow-top-navigation");
+        return {__proto__:null,navigation:true,
+            topLevelNavigationWithUserActivation:parent.topLevelNavigationWithUserActivation ||
+                (!top && !tokens.includes("allow-top-navigation-by-user-activation")),
+            topLevelNavigationWithoutUserActivation:parent.topLevelNavigationWithoutUserActivation || !top};
+    })();
     function windowCloseSteps(incumbent) {
         // 1-2. thisTraversable is this's navigable; a child navigable (or
         // none, once destroyed) is not a top-level traversable.
@@ -33488,6 +33761,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // aborted (#abort-a-document-and-its-descendants).
     g.stop = { stop() {
         if (navigableRecord.closed) return;
+        navigationController.interrupt();
         __stop_loading();
     } }.stop;
     // HTML #dom-window-moveto and siblings: each first returns unless the
@@ -33766,7 +34040,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // about:blank Document is replaced (HTML #navigate step 13).
     trust.navigateTopLevel = function (url, replace, source, referrerPolicy) {
         if (cfg.parentWindow || navigableRecord.closed) return;
-        navigateLoc(url, false, !!replace, source, source, referrerPolicy || "");
+        navigateLoc(url, false, !!replace, source, source, referrerPolicy || "",{});
     };
     // HTML #creating-a-new-auxiliary-browsing-context for this Window's
     // browsing context: a new top-level traversable of this browsing context
@@ -33943,7 +34217,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (urlRecord[1] === "blob:" && blobURLAPI) blobURLAPI.hold(url);
         switch (chosen.kind) {
             case "self":
-                navigateLoc(url, false, false, g, g, referrerPolicy);
+                navigateLoc(url, false, false, g, g, referrerPolicy,{});
                 return;
             case "parent":
             case "top": {
@@ -33969,7 +34243,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the group (`source`).
     trust.navigateFromDocument = function (url, source, referrerPolicy) {
         if (navigableRecord.closed) return;
-        navigateLoc(url, false, false, source, source, referrerPolicy || "");
+        navigateLoc(url, false, false, source, source, referrerPolicy || "",{});
     };
     // HTML #dom-open: the window open steps. TRust's frontends without
     // tabs choose the current navigable for a new top-level traversable.
@@ -36153,8 +36427,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         trust.setUsedViewportScroll(x, y);
     };
+    let viewportScrollGeneration=0;
     trust.setUsedViewportScroll = function (x, y) {
         if (x === windowAttributes.scrollX && y === windowAttributes.scrollY) return;
+        ++viewportScrollGeneration;
         windowAttributes.scrollX = x; windowAttributes.scrollY = y;
         queueElementScroll(g.document);
         trust.updateIntersections();
@@ -41806,6 +42082,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // after its timer-lane offset was sampled; that offset is not the
             // Window's eventual clock origin.
             const frameTime = __epoch0 + absMs - agentTimeOffset;
+            // HTML #update-the-rendering: reveal each Document once before
+            // any Document flushes autofocus, scroll or animation callbacks.
+            for (const [documentTrust,active] of records)
+                if (active()) documentTrust.revealPage();
             // HTML #update-the-rendering: flush autofocus candidates for the
             // top-level Document, before the resize and scroll steps.
             trust.flushAutofocusCandidates(records);
@@ -42741,6 +43021,693 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__ABORT_END__*/
     // Listener signals (DOM #add-an-event-listener) use the shared AbortSignal.
     const abortAPI = g.__abort_api;
+    // WHATWG HTML c4aab9ee #navigation-api. A Window owns one controller.
+    // The underlying session entries belong to the navigable. A Window's
+    // wrappers and event listeners are never stored in a serialized entry.
+    const navigationController = (() => {
+        const create = Object.create, define = Object.defineProperty, arraySlice = Array.prototype.slice;
+        const get = (object,kind) => {
+            const slot = internalsOf(object).navigationSlot;
+            if (!slot || slot.kind !== kind) throw new TypeError("Illegal invocation");
+            return slot;
+        };
+        function make(C, kind, record) {
+            const object = create(C.prototype);
+            record.kind = kind;
+            internalsFor(object).navigationSlot = record;
+            return object;
+        }
+        const brand = kind => idlImplements(kind,value => internalsOf(value).navigationSlot?.kind === kind);
+        const navError = name => new DOMException("The navigation could not be completed",name);
+        function requireArgs(actual,count) {
+            if (actual < count) throw new TypeError("Missing required argument");
+        }
+        function dict(value) {
+            if (value == null) return create(null);
+            if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Expected options");
+            return value;
+        }
+        function enumValue(value,allowed) {
+            const name = idlDOMString(value);
+            for (let i = 0; i < allowed.length; ++i) if (name === allowed[i]) return name;
+            throw new TypeError("Invalid enumeration value");
+        }
+        function navType(value) {return enumValue(value,["push","replace","traverse","reload"]);}
+        function navOptions(value, operation) {
+            const opts = dict(value);
+            const info = opts.info;
+            let history = "auto", state;
+            if (operation === "navigate") {
+                const mode = opts.history;
+                if (mode !== undefined) history = enumValue(mode,["auto","push","replace"]);
+            }
+            if (operation === "navigate" || operation === "reload") state = opts.state;
+            return {__proto__:null, info, history, state};
+        }
+        function callable(value) {
+            if (typeof value !== "function") throw new TypeError("Expected a navigation callback");
+            return value;
+        }
+        function optional(value, converter) { return value === undefined ? undefined : converter(value); }
+        const behavior = value => enumValue(value,["after-transition","manual"]);
+        const n = object => get(object,"Navigation").controller;
+        const h = object => get(object,"NavigationHistoryEntry");
+        const d = object => get(object,"NavigationDestination");
+        const t = object => get(object,"NavigationTransition");
+        const a = object => get(object,"NavigationActivation");
+        const c = object => get(object,"NavigationPrecommitController");
+        const read = value => value === undefined || value === null ? value : messageDeserialize(value);
+        const write = value => messageSerialize(value,true);
+        class Navigation extends EventTarget {
+            constructor() {throw new TypeError("Illegal constructor");}
+            entries() {const api = n(this); return messageApply(arraySlice,api.list(),[]);}
+            get currentEntry() {return n(this).current();}
+            get activation() {return n(this).activation();}
+            get transition() {return n(this).transition();}
+            get canGoBack() {return n(this).can(-1);}
+            get canGoForward() {return n(this).can(1);}
+            updateCurrentEntry(options) {
+                const api = n(this);
+                const state = dict(options).state;
+                if (state === undefined) throw new TypeError("NavigationUpdateCurrentEntryOptions.state is required");
+                api.update(state);
+            }
+            navigate(url,options=undefined) {
+                const api = n(this);
+                requireArgs(arguments.length,1);
+                return api.navigate(idlUSVString(url),navOptions(options,"navigate"));
+            }
+            reload(options=undefined) {
+                return n(this).reload(navOptions(options,"reload"));
+            }
+            back(options=undefined) {return n(this).traverse(-1,null,navOptions(options));}
+            forward(options=undefined) {return n(this).traverse(1,null,navOptions(options));}
+            traverseTo(key,options=undefined) {
+                const api = n(this);
+                requireArgs(arguments.length,1);
+                return api.traverse(0,idlDOMString(key),navOptions(options));
+            }
+        }
+        class NavigationHistoryEntry extends EventTarget {
+            constructor() {throw new TypeError("Illegal constructor");}
+            get url() {
+                const r=h(this);
+                if (!r.controller.active()) return "";
+                const entry=r.raw;
+                return !r.controller.same(entry) && (entry.document.referrerPolicy === "no-referrer" ||
+                    entry.document.referrerPolicy === "origin") ? null : entry.url;
+            }
+            get key() {const r=h(this);return r.controller.active() ? r.raw.key : "";}
+            get id() {const r=h(this);return r.controller.active() ? r.raw.id : "";}
+            get index() {const r=h(this);return r.controller.active() ? r.index : -1;}
+            get sameDocument() {const r=h(this);return r.controller.active() && r.controller.same(r.raw);}
+            getState() {const r=h(this);return r.controller.active() ? r.deserialize(r.raw.navState) : undefined;}
+        }
+        class NavigationDestination {
+            constructor() {throw new TypeError("Illegal constructor");}
+            get url() {return d(this).parts[0];}
+            get key() {const r=d(this);return r.entry && h(r.entry).controller.active() ? h(r.entry).raw.key : "";}
+            get id() {const r=d(this);return r.entry && h(r.entry).controller.active() ? h(r.entry).raw.id : "";}
+            get index() {const r=d(this);return r.entry && h(r.entry).controller.active() ? h(r.entry).index : -1;}
+            get sameDocument() {return d(this).same;}
+            getState() {const r=d(this);return r.deserialize(r.state);}
+        }
+        class NavigationTransition {
+            constructor() {throw new TypeError("Illegal constructor");}
+            get navigationType() {return t(this).type;}
+            get from() {return t(this).from;}
+            get to() {return t(this).to;}
+            get committed() {return t(this).committed.promise;}
+            get finished() {return t(this).finished.promise;}
+        }
+        class NavigationActivation {
+            constructor() {throw new TypeError("Illegal constructor");}
+            get navigationType() {return a(this).type;}
+            get from() {return a(this).from;}
+            get entry() {return a(this).entry;}
+        }
+        class NavigationPrecommitController {
+            constructor() {throw new TypeError("Illegal constructor");}
+            redirect(url,options=undefined) {
+                const op = c(this).op;
+                requireArgs(arguments.length,1);
+                op.controller.redirect(op,idlUSVString(url),navOptions(options,"navigate"));
+            }
+            addHandler(handler) {
+                const op=c(this).op;
+                callable(handler);
+                op.controller.precommitCheck(op);
+                listAppend(op.handlers,handler);
+            }
+        }
+        // Web IDL dictionaries and readonly members use the ordinary Event
+        // machinery. Synthetic events never acquire a controller or signal
+        // belonging to an in-flight navigation.
+        const NavigateEvent = simpleEvent("NavigateEvent",Event,[
+            ["navigationType",navType,"push"],["destination",brand("NavigationDestination"),REQUIRED],
+            ["canIntercept",idlBoolean,false],["userInitiated",idlBoolean,false],
+            ["hashChange",idlBoolean,false],["signal",idlImplements("AbortSignal",v=>abortAPI.isSignal(v)),REQUIRED],
+            ["formData",idlNullable(idlImplements("FormData",value=>fetchAPI.isFormData(value))),null],
+            ["downloadRequest",idlNullable(idlDOMString),null],["info",idlAny,undefined],
+            ["hasUAVisualTransition",idlBoolean,false],["sourceElement",idlNullable(idlElement),null],
+        ]);
+        const NavigationCurrentEntryChangeEvent = simpleEvent("NavigationCurrentEntryChangeEvent",Event,[
+            ["navigationType",idlNullable(navType),null],["from",brand("NavigationHistoryEntry"),REQUIRED],
+        ]);
+        const transitionValue=idlNullable(idlImplements("ViewTransition",value=>!!internalsOf(value).viewTransition));
+        const PageSwapEvent = simpleEvent("PageSwapEvent",Event,[
+            ["activation",idlNullable(brand("NavigationActivation")),null],["viewTransition",transitionValue,null]]);
+        const PageRevealEvent = simpleEvent("PageRevealEvent",Event,[["viewTransition",transitionValue,null]]);
+        function eventOp(event) {
+            const slot=eventRecord(event);
+            if (slot.navigationEvent) return slot.navigationEvent;
+            if (!slot.eventChain.some(C=>C === NavigateEvent)) throw new TypeError("Illegal invocation");
+            return null;
+        }
+        function check(op) {
+            if (!op) {
+                if (!active()) throw navError("InvalidStateError");
+                throw navError("SecurityError");
+            }
+            if (!op.controller.active() || eventRecord(op.event).eventCanceled) throw navError("InvalidStateError");
+        }
+        const operations = {
+            intercept(options=undefined) {
+                const op=eventOp(this);
+                options=dict(options);
+                const focus=optional(options.focusReset,behavior);
+                const handler=optional(options.handler,callable);
+                const before=optional(options.precommitHandler,callable);
+                const scroll=optional(options.scroll,behavior);
+                check(op);
+                if (!op.fields.canIntercept) throw navError("SecurityError");
+                const slots=eventRecord(this);
+                if (!slots.eventDispatching) throw navError("InvalidStateError");
+                if (before) {
+                    if (!slots.eventCancelable) throw navError("InvalidStateError");
+                    listAppend(op.before,before);
+                }
+                op.phase="intercepted";
+                if (handler) listAppend(op.handlers,handler);
+                if (focus) op.focus=focus;
+                if (scroll) op.scroll=scroll;
+            },
+            scroll() {
+                const op=eventOp(this);
+                check(op);
+                if (op.phase!=="committed") throw navError("InvalidStateError");
+                op.controller.scroll(op);
+            }
+        };
+        for (const key of ["intercept","scroll"])
+            define(NavigateEvent.prototype,key,{value:operations[key],enumerable:true,writable:true,configurable:true});
+        for (const type of ["navigate","navigatesuccess","navigateerror","currententrychange"])
+            defineHandlerAttribute(Navigation.prototype,type,object=>get(object,"Navigation").handlers);
+        defineHandlerAttribute(NavigationHistoryEntry.prototype,"dispose",object=>h(object).handlers);
+        for (const C of [Navigation,NavigationHistoryEntry,NavigationDestination,NavigationActivation,
+            NavigationTransition,NavigationPrecommitController,NavigateEvent,NavigationCurrentEntryChangeEvent,
+            PageSwapEvent,PageRevealEvent]) {
+            enumerableMembers(C);
+            define(g,C.name,{value:C,writable:true,configurable:true});
+        }
+        const upcoming = new Map(), wrappers = new WeakMap();
+        const disabledEntries = [];
+        let currentIndex=-1, entryList=[], currentActivation=null;
+        let currentTransition=null, ongoing=null, initialized=false, revealed=false;
+        const context=Number(cfg.hostSettingsContext)||0;
+        function active() {
+            return !navigableRecord.closed && !internalsOf(g.document).destroyed &&
+                historyBinding("active",context) && documentFullyActive(g.document);
+        }
+        function enabled() {
+            return active() && !isInitialDocument() && typeof messageWindowState.originKey !== "symbol";
+        }
+        function same(entry) {return entry.document === historyOwner.document;}
+        function rawIdentity(entry, replacing) {
+            if (entry.origin === undefined) entry.origin = messageWindowState.originKey;
+            if (entry.key === undefined) entry.key = replacing && replacing.origin === entry.origin
+                ? replacing.key : cryptoRandomUUID();
+            if (entry.id === undefined) entry.id = cryptoRandomUUID();
+            return entry;
+        }
+        function wrapHistory(raw,index = -1) {
+            let entry = messageApply(messageWeakGet,wrappers,[raw]);
+            if (!entry) {
+                rawIdentity(raw);
+                entry = make(NavigationHistoryEntry,"NavigationHistoryEntry",{__proto__:null, raw, controller,
+                    index, handlers:create(null), deserialize:read});
+                messageApply(messageWeakSet,wrappers,[raw,entry]);
+            } else if (index>=0) h(entry).index=index;
+            return entry;
+        }
+        function activationObject(type,from,entry) {
+            return make(NavigationActivation,"NavigationActivation",{__proto__:null,type,from,entry});
+        }
+        function initialize(previous = null, type = "push") {
+            if (initialized || !enabled()) return;
+            const raw = historyOwner.point.entry;
+            rawIdentity(raw);
+            const points = historyTop.navigationPoints(historyOwner);
+            let at = 0;
+            for (let i=0;i<points.length;++i) if (points[i]===raw) {at=i;break;}
+            let first=at, last=at;
+            while (first>0 && points[first-1].origin===raw.origin) --first;
+            while (last+1<points.length && points[last+1].origin===raw.origin) ++last;
+            entryList=[];
+            for (let i=first;i<=last;++i) listAppend(entryList,wrapHistory(points[i],i-first));
+            currentIndex=at-first;
+            let from=null;
+            if (type==="reload") from=entryList[currentIndex];
+            else if (previous && previous.origin===raw.origin && !previous.initial) {
+                const known=messageApply(messageWeakGet,wrappers,[previous]);
+                if (known || type==="replace") from=known || wrapHistory(previous);
+            }
+            currentActivation=activationObject(type,from,entryList[currentIndex]);
+            initialized=true;
+        }
+        function list() {
+            if (!enabled()) return disabledEntries;
+            initialize();
+            return entryList;
+        }
+        function current() {return list()[currentIndex] || null;}
+        function can(delta) {return !!(list().length && entryList[currentIndex+delta]);}
+        function changed(type,from) {
+            dispatch(navigation,createTrustedEvent(NavigationCurrentEntryChangeEvent,"currententrychange",
+                {navigationType:type,from}),false);
+        }
+        function update(value) {
+            const entry=current();
+            if (!entry) throw navError("InvalidStateError");
+            h(entry).raw.navState=write(value);
+            changed(null,entry);
+        }
+        function retire(first,count) {
+            const old=[];
+            for (let i=first;i<first+count;++i) {
+                h(entryList[i]).index=-1;
+                listAppend(old,entryList[i]);
+            }
+            return old;
+        }
+        function dispose(old) {
+            for (let i=0;i<old.length;++i) dispatch(old[i], createTrustedEvent(Event,"dispose"),false);
+        }
+        function prune() {
+            if (!initialized || currentIndex+1>=entryList.length) return;
+            const retired=retire(currentIndex+1,entryList.length-currentIndex-1);
+            entryList.length=currentIndex+1;
+            __queue_dom_task(()=>dispose(retired));
+        }
+        // HTML #update-the-navigation-api-entries-for-a-same-document-navigation.
+        // Settle committed and capture the operation before event dispatch,
+        // since a listener can synchronously supersede this navigation.
+        function committed(raw,type,op) {
+            if (!enabled()) return;
+            if (!initialized) { initialize(); return; }
+            const from=entryList[currentIndex];
+            let retired=[];
+            if (type==="traverse") {
+                const entry=messageApply(messageWeakGet,wrappers,[raw]);
+                if (!entry || h(entry).index<0) return;
+                currentIndex=h(entry).index;
+            } else if (type!=="reload") {
+                if (type==="push") {
+                    ++currentIndex;
+                    retired=retire(currentIndex,entryList.length-currentIndex);
+                    entryList.length=currentIndex;
+                } else retired=retire(currentIndex,1);
+                rawIdentity(raw,type==="replace" ? h(from).raw : null);
+                entryList[currentIndex]=wrapHistory(raw,currentIndex);
+            }
+            const entry=entryList[currentIndex];
+            if (op) {
+                op.committed=entry;
+                if (op.tracker) {
+                    if (type!=="traverse") raw.navState=op.dest.state;
+                    op.tracker.committed.resolve(entry);
+                }
+            }
+            changed(type,from);
+            dispose(retired);
+            if (op) afterCommit(op);
+        }
+        function deferred(handled=false) {
+            let resolve,reject;
+            const promise=new PlatformPromise((yes,no)=>{resolve=yes;reject=no;});
+            if (handled) messageApply(platformPromiseThen,promise,[undefined,()=>{}]);
+            return {__proto__:null,promise,resolve,reject};
+        }
+        const result = tracker => ({committed:tracker.committed.promise,finished:tracker.finished.promise});
+        const pair = (committed,finished) => ({committed,finished});
+        function errorResult(error) {return pair(rejectedPromise(error),rejectedPromise(error));}
+        function track(info,key=null) {
+            return {__proto__:null,info,key,committed:deferred(),finished:deferred(true),pending:false};
+        }
+        function failTracker(tracker,reason) {
+            if (!tracker) return;
+            tracker.committed.reject(reason);
+            tracker.finished.reject(reason);
+        }
+        function checkNavigation() {return active() && unloadCounter === 0;}
+        function navigate(url,opts) {
+            const p=__url_parse(url,baseHref());
+            if (!p) return errorResult(navError("SyntaxError"));
+            if (p[1]==="javascript:" || (isInitialDocument() && opts.history==="push"))
+                return errorResult(navError("NotSupportedError"));
+            let serialized;
+            try {serialized=write(opts.state);} catch (error) {return errorResult(error);}
+            if (!checkNavigation()) return errorResult(navError("InvalidStateError"));
+            const tracker=track(opts.info);
+            tracker.pending=enabled();
+            const replace=opts.history==="replace" || (opts.history==="auto" && p[0]===locState.href) || isInitialDocument();
+            navigateLoc(p[0],false,replace,g,g,"",{__proto__:null, tracker, state:serialized,
+                forcePush:opts.history==="push", parsed:p});
+            if (tracker.pending) failTracker(tracker,navError("AbortError"));
+            return result(tracker);
+        }
+        function reload(opts) {
+            let serialized;
+            try {serialized=opts.state === undefined ? historyOwner.point?.entry.navState : write(opts.state);}
+            catch (error) {return errorResult(error);}
+            if (!checkNavigation()) return errorResult(navError("InvalidStateError"));
+            const tracker=track(opts.info);
+            reloadDocument(tracker,serialized);
+            return result(tracker);
+        }
+        // The traversal queue chooses a joint history step, even though the
+        // public list excludes transitions made by other navigables.
+        function traverse(delta,key,opts) {
+            if (!checkNavigation() || !list().length) return errorResult(navError("InvalidStateError"));
+            let entry=null;
+            if (delta) entry=entryList[currentIndex+delta];
+            else for (let i=0;i<entryList.length;++i) {
+                if (h(entryList[i]).raw.key===key) { entry=entryList[i];break; }
+            }
+            if (!entry) return errorResult(navError("InvalidStateError"));
+            if (entry===entryList[currentIndex]) return pair(resolvedPromise(entry),resolvedPromise(entry));
+            key=h(entry).raw.key;
+            const prior=messageApply(mapGet,upcoming,[key]);
+            if (prior) return result(prior);
+            const tracker=track(opts.info,key);
+            messageApply(mapSet,upcoming,[key,tracker]);
+            const source=snapshot(tracker);
+            __queue_dom_task(()=> {
+                if (messageApply(mapGet,upcoming,[key])!==tracker) return;
+                const destination=historyTop.navigationDelta(historyOwner,key);
+                if (!destination || !active() || !current() || h(current()).raw.key===key) {
+                    source.reject("InvalidStateError");
+                    return;
+                }
+                historyTop.traverseHistory(null,destination,undefined,undefined,undefined,source);
+            });
+            return result(tracker);
+        }
+        // Web IDL #wait-for-all. React once per callback promise. An
+        // additional Promise.all() continuation would delay event delivery.
+        function waitFor(handlers,argument,success,failure) {
+            const promises=[];
+            for (let i=0;i<handlers.length;++i) {
+                try {
+                    const value=messageApply(handlers[i],undefined,argument===null ? [] : [argument]);
+                    listAppend(promises,resolvedPromise(value));
+                } catch (error) {listAppend(promises,rejectedPromise(error));}
+            }
+            if (!promises.length) listAppend(promises,resolvedPromise(undefined));
+            let left=promises.length, failed=false;
+            function done(){if (--left===0 && !failed) success();}
+            function error(reason){if (!failed) {failed=true;failure(reason);}}
+            for (let i=0;i<promises.length;++i) messageApply(platformPromiseThen,promises[i],[done,error]);
+        }
+        function abort(op,reason,generated=false) {
+            if (!op || ongoing!==op) return;
+            const transition=op.transition;
+            ongoing=null;
+            if (eventRecord(op.event).eventDispatching) eventRecord(op.event).eventCanceled=true;
+            op.aborted=true;
+            if (!op.dest.same && !op.committed && op.phase==="none") {
+                trust.navigation=null;
+                if (realmRootFrame) {
+                    const frame=internalsFor(realmRootFrame);
+                    frame.trustNavigationToken=null;
+                    frame.historyNavigation=undefined;
+                    trustOf(cfg.parentWindow)?.cancelLocationNavigation(realmRootFrame);
+                }
+            }
+            abortAPI.signalAbort(op.fields.signal,reason);
+            failTracker(op.tracker,reason);
+            if (op.request.canceled && !op.committed) op.request.canceled();
+            const info=htmlEventsAPI.errorInformation(reason);
+            if (!info.filename) {
+                const callSite=htmlEventsAPI.errorInformation(new Error());
+                info.filename=callSite.filename || locState.href;
+                info.lineno=callSite.lineno;
+                info.colno=callSite.colno;
+            }
+            if (generated && info.filename===cfg.url && withoutHash(locState.href)===withoutHash(cfg.url))
+                info.filename=locState.href;
+            dispatch(navigation,createTrustedEvent(ErrorEvent,"navigateerror",info),false);
+            if (transition) {
+                const promises=t(transition);
+                promises.committed.reject(reason);
+                promises.finished.reject(reason);
+                if (currentTransition===transition) currentTransition=null;
+            }
+        }
+        function interrupt() {
+            while (ongoing) abort(ongoing,navError("AbortError"),true);
+        }
+        function destroyed() {
+            interrupt();
+            for (const tracker of messageApply(mapValues,upcoming,[])) {
+                messageApply(mapDelete,upcoming,[tracker.key]);
+                failTracker(tracker,navError("AbortError"));
+            }
+        }
+        function precommitCheck(op) {
+            check(op);
+            if (op.phase!=="intercepted") throw navError("InvalidStateError");
+        }
+        function redirect(op,url,options) {
+            precommitCheck(op);
+            const fields=op.fields;
+            if (fields.navigationType!=="push" && fields.navigationType!=="replace") throw navError("InvalidStateError");
+            const parts=__url_parse(url,baseHref());
+            if (!parts) throw navError("SyntaxError");
+            if (!canRewriteHistoryURL(__url_parse(documentURLs.get(g.document),null),parts)) throw navError("SecurityError");
+            if (options.history!=="auto") fields.navigationType=options.history;
+            if (options.state!==undefined) {
+                op.dest.state=write(options.state);
+                op.hasState=true;
+            }
+            op.dest.parts=parts;
+            if (options.info!==undefined) fields.info=options.info;
+        }
+        function scroll(op) {
+            op.phase="scrolled";
+            if (op.fields.navigationType==="traverse") {
+                const raw=h(op.committed).raw;
+                if (raw.mode!=="manual" && op.scrollGeneration===viewportScrollGeneration)
+                    windowScroll(raw.x||0,raw.y||0,false,2);
+                return;
+            }
+            const parts=op.dest.parts;
+            if (!parts[0].includes("#")) {
+                __dom_fragment_target(null,nodeIds.get(g.document));
+                windowScroll(0,0,false,2);
+            } else if (!applyFragmentTarget(parts[7].slice(1))) windowScroll(0,0,false,2);
+        }
+        function finish(op,success) {
+            if (op.phase==="none" || op.phase==="intercepted") return;
+            if (!op.focusChanged && op.focus!=="manual") {
+                const focus=autofocusDelegate(g.document,"other") || g.document.body || g.document.documentElement;
+                if (focus && elementCanFocus(focus)) focusElement(focus,{preventScroll:true});
+                else if (focusedArea) blurElement(focusedArea);
+            }
+            if (success && op.phase==="committed" && op.scroll!=="manual") scroll(op);
+            op.phase="finished";
+        }
+        function failure(op,reason) {
+            if (op.aborted || !active() || ongoing!==op) return;
+            finish(op,false);
+            abort(op,reason);
+        }
+        function afterCommit(op) {
+            waitFor(op.handlers,null,()=>{
+                if (op.aborted || !active() || ongoing!==op) return;
+                ongoing=null;
+                finish(op,true);
+                if (op.tracker) op.tracker.finished.resolve(op.committed);
+                dispatch(navigation,createTrustedEvent(Event,"navigatesuccess"),false);
+                if (op.transition) {
+                    t(op.transition).finished.resolve(undefined);
+                    if (currentTransition===op.transition) currentTransition=null;
+                }
+            },reason=>failure(op,reason));
+        }
+        function commit(op) {
+            if (!active() || op.aborted || ongoing!==op) return;
+            op.phase="committed";
+            const type=op.fields.navigationType;
+            if (type==="reload") committed(historyOwner.point.entry,type,op);
+            else if (type==="traverse") op.normal(op);
+            else {
+                const record=historyRecord(historyObject);
+                const classic=op.request.classic;
+                record.commit(op.dest.parts,type==="replace",
+                    classic===undefined ? historyOwner.point.entry.serialized : classic,classic===undefined,op);
+            }
+            if (op.transition && !op.aborted) t(op.transition).committed.resolve(undefined);
+        }
+        function start(request,normal) {
+            interrupt();
+            let tracker=request.tracker || null;
+            if (!enabled()) {
+                if (tracker) tracker.pending=false;
+                if (active()) normal(null);
+                return;
+            }
+            initialize();
+            const type=request.type;
+            const traverse=type==="traverse", entry=request.entry || null;
+            if (entry) {
+                const key=h(entry).raw.key;
+                tracker=messageApply(mapGet,upcoming,[key]) || null;
+                messageApply(mapDelete,upcoming,[key]);
+            }
+            if (tracker) tracker.pending=false;
+            const dest={__proto__:null,parts:request.parts,entry,same:!!request.same,
+                state:request.state,deserialize:read};
+            const destination=make(NavigationDestination,"NavigationDestination",dest);
+            const currentURL=documentURLs.get(g.document) || locState.href;
+            const cancelable=!traverse || (!realmRootFrame && dest.same && (!request.browser || request.activated));
+            const canIntercept=canRewriteHistoryURL(__url_parse(currentURL,null),dest.parts) && (!traverse || dest.same);
+            const hashChange=request.classic===undefined && dest.same && dest.parts[0]!==currentURL &&
+                withoutHash(dest.parts[0])===withoutHash(currentURL);
+            const event=createTrustedEvent(NavigateEvent,"navigate",{__proto__:null,
+                navigationType:type, destination, canIntercept, cancelable, hashChange,
+                userInitiated:!!request.user, sourceElement:request.source || null,
+                signal:abortAPI.newSignal(), info:tracker?.info, formData:request.formData || null,
+                downloadRequest:request.download ?? null});
+            const op={__proto__:null,event,dest,controller,request,normal,tracker,
+                fields:eventMembers(event,NavigateEvent),aborted:false,phase:"none",focusChanged:false,scrollGeneration:viewportScrollGeneration,
+                before:[],handlers:[],committed:null,transition:null};
+            eventRecord(event).navigationEvent=op;
+            ongoing=op;
+            if (!dispatch(navigation,event,false)) {
+                if (!op.aborted) abort(op,navError("AbortError"),true);
+                return;
+            }
+            if (op.aborted || ongoing!==op) return;
+            if (op.phase==="none") {
+                normal(op);
+                // HTML #commit-a-navigate-event cleans up the API method
+                // tracker for cross-document loads. Its promises stay
+                // pending, even if another navigation aborts the signal.
+                if (!dest.same) op.tracker=null;
+                return;
+            }
+            const data={__proto__:null,type,from:current(),to:destination,
+                committed:deferred(true),finished:deferred(true)};
+            op.transition=currentTransition=make(NavigationTransition,"NavigationTransition",data);
+            if (!op.before.length) commit(op);
+            else {
+                const pre=make(NavigationPrecommitController,"NavigationPrecommitController",{__proto__:null,op});
+                waitFor(op.before,pre,()=>commit(op),reason=>failure(op,reason));
+            }
+        }
+        // For nested navigations the parent and child share an event loop.
+        // Run the unloading check once, before starting the parallel fetch.
+        // Top-level traversables use the frontend's prompt path.
+        function leaving(navState,post) {
+            const data={__proto__:null,navState,post,beforeUnload:!!realmRootFrame,downloadsBlocked:trust.downloadsBlocked};
+            if (realmRootFrame && trust.hasBeforeUnloadListeners()) trust.fireBeforeUnloadTree();
+            return data;
+        }
+        function reloadDocument(tracker=null,state=historyOwner.point?.entry.navState) {
+            const parts=__url_parse(documentURLs.get(g.document) || locState.href,null);
+            start({__proto__:null,type:"reload",parts,tracker,state},()=>{
+                trust.navigationData=leaving(state);
+                trust.navigation=parts[0];trust.navigationReplace=true;trust.navigationReload=true;
+                trust.navigationSourceBase=baseHref();trust.navigationSourceURL=parts[0];
+            });
+        }
+        function snapshot(tracker=null) {
+            return {__proto__:null,owner:historyOwner,flags:trust.navigationSandbox,
+                activated:hasTransientActivation(topWindowState),
+                reject(name){
+                    if (!tracker || messageApply(mapGet,upcoming,[tracker.key])!==tracker) return;
+                    messageApply(mapDelete,upcoming,[tracker.key]);
+                    failTracker(tracker,navError(name));
+                }};
+        }
+        function restore(raw,normal,canceled=null) {
+            if (!same(raw) && trust.hasBeforeUnloadListeners()) trust.fireBeforeUnloadTree();
+            const entry=messageApply(messageWeakGet,wrappers,[raw]);
+            if (!entry || !enabled()) {normal(null);return;}
+            start({__proto__:null,type:"traverse",parts:__url_parse(raw.url,null),same:same(raw),
+                entry,state:raw.navState,canceled},normal);
+        }
+        function remember() {
+            if (!historyOwner.point) return;
+            const raw=historyOwner.point.entry;
+            raw.x=windowAttributes.scrollX;
+            raw.y=windowAttributes.scrollY;
+        }
+        function activate(previous,type) {
+            initialized=false;revealed=false;currentIndex=-1;currentActivation=null;
+            initialize(previous,type);
+        }
+        // HTML #fire-the-pageswap-event. Do not expose redirected URLs,
+        // or an entry for an opaque or differently-originated Document.
+        trust.swapPage=function(url,origin,request) {
+            if (!active() || documentUnloaded) return;
+            const mode=request?.mode;
+            const type=mode==="navigate" ? "push" : mode || "replace";
+            const from=current();
+            const previous=from && h(from).raw;
+            if (previous) {
+                const policy=historyBinding("policy",context);
+                previous.document.referrerPolicy=policy;
+                remember();
+            }
+            let activation=null;
+            if (from && origin===messageWindowState.originKey && !request?.crossOriginRedirect) {
+                let to=null;
+                if (type==="reload") to=from;
+                else if (type==="traverse") to=messageApply(messageWeakGet,wrappers,[historyOwner.point.entry]);
+                else {
+                    const raw=rawIdentity({__proto__:null,document:create(null),url,origin,
+                        navState:request?.data?.navState},type==="replace" ? previous : null);
+                    if (request) request.identity=raw;
+                    to=wrapHistory(raw);
+                }
+                if (to) activation=activationObject(type,from,to);
+            }
+            dispatch(g,createTrustedEvent(PageSwapEvent,"pageswap",{activation}),false);
+        };
+        trust.revealPage=function() {controller.reveal();};
+        const controller={__proto__:null,active,enabled,same,list,current,can,update,navigate,reload,traverse,
+            activation(){initialize();return currentActivation;},transition(){return currentTransition;},
+            precommitCheck,redirect,scroll,initialize,activate,start,committed,remember,restore,
+            reloadDocument,prune,interrupt,destroyed,leaving,snapshot,
+            focusChanged(){if (ongoing) ongoing.focusChanged=true;},
+            reveal(){
+                if (revealed || !active()) return;
+                revealed=true;
+                dispatch(g,createTrustedEvent(PageRevealEvent,"pagereveal"),false);
+            }
+        };
+        const navigation=make(Navigation,"Navigation",{__proto__:null,controller,handlers:create(null)});
+        trust.navigationInterested = () => !!ongoing || !!lsFor(navigation,"navigate").length;
+        historyOwner.navigationAPI=controller;
+        defineWindowAttribute("navigation","readonly",()=>{
+            historyOwner.observed=true;
+            return navigation;
+        });
+        return controller;
+    })();
+
     /*__STREAMS_BEGIN__*/
     // WHATWG Streams Standard (local whatwg/streams@b9ba9f4), shared verbatim
     // by Window and Worker realms: ReadableStream with default and byte
@@ -53848,7 +54815,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (platformSlots && (ownSlot(platformSlots, "rectListItems") || ownSlot(platformSlots, "domStringList") ||
                     ownSlot(platformSlots, "timeRanges") || ownSlot(platformSlots, "mediaQueryList") ||
-                    ownSlot(platformSlots, "mediaQueryListEvent") || ownSlot(platformSlots, "locationObject")))
+                    ownSlot(platformSlots, "mediaQueryListEvent") || ownSlot(platformSlots, "locationObject") ||
+                    ownSlot(platformSlots, "navigationSlot")))
                 throw dce("A platform object");
             // Of the WebAssembly interfaces only Module is [Serializable]
             // (Web API #serialization); Instance, Memory, Table, Global, Tag
