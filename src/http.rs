@@ -939,6 +939,8 @@ pub struct RenderedPage {
     /// Keep targets without a CSS box: a hidden literal ID still takes
     /// precedence over a visible ID matching only after percent-decoding.
     pub fragment_y: std::collections::HashMap<String, Option<f32>>,
+    /// Skipped text that browser Find can reveal in the resident document.
+    pub find_content: crate::layout2::FindContent,
     pub semantics: crate::accessibility::SemanticTree,
     pub focus_order: Vec<crate::dom::NodeId>,
     /// Layout node ids are the resident actor's canonical arena ids. Static
@@ -962,6 +964,7 @@ impl Clone for RenderedPage {
             deferred_images: self.deferred_images.clone(),
             image_sources: self.image_sources.clone(),
             parents: self.parents.clone(),
+            find_content: self.find_content.clone(),
             fragment_y: self.fragment_y.clone(),
             semantics: self.semantics.clone(),
             focus_order: self.focus_order.clone(),
@@ -987,6 +990,7 @@ impl RenderedPage {
             && self.lazy_image_handles == other.lazy_image_handles
             && self.deferred_images == other.deferred_images
             && self.parents == other.parents
+            && self.find_content == other.find_content
             && self.fragment_y == other.fragment_y
             && self.semantics.content_eq(&other.semantics)
             && self.focus_order == other.focus_order
@@ -1154,6 +1158,11 @@ pub(crate) fn render_arena_with_layout(
     let focus_order = dom
         .sequential_focus_order_with_subwidgets(&layout.boxes, &layout.paint.browser_media_nodes());
     RenderedPage {
+        find_content: if dom.render_live() {
+            crate::layout2::FindContent::capture(dom, &layout)
+        } else {
+            Default::default()
+        },
         layout: std::sync::Arc::new(layout),
         viewport,
         device_pixel_ratio,
@@ -1353,6 +1362,7 @@ pub fn adapt_rendered_terminal(
         scroll_clips: output.scroll_clips,
         boundaries: output.boundaries,
         hover_ids,
+        find_content: rendered.find_content,
         anchor_rows: output.anchor_rows,
         composites: output.composites,
     }
@@ -11299,6 +11309,7 @@ pub fn parse_seeded(
         boundaries,
         hover_ids,
         anchor_rows,
+        find_content: Default::default(),
         composites,
     }
 }
@@ -17500,6 +17511,91 @@ mod tests {
             "deep frame was truncated: {body}"
         );
         assert!(!body.contains("<iframe"), "iframe element survived: {body}");
+    }
+
+    #[tokio::test]
+    async fn find_in_page_reveals_only_the_active_match_in_both_presentations() {
+        let url = parse_url("https://example.test/find").unwrap();
+        for terminal in [true, false] {
+            for html in [
+                r#"<!doctype html><div hidden=until-found>Selected</div>
+                    <div hidden=until-found>Other</div>"#,
+                r#"<!doctype html><details><summary>Caption</summary>
+                    <div hidden=until-found onbeforematch="this.querySelector('span').textContent=event.isTrusted?'Trusted':'Invalid'">Selected<span></span></div>
+                    </details><details><summary>Caption2</summary>Other</details>"#,
+            ] {
+                let response = html_response(&url, Vec::new(), html);
+                let mut response = execute_js_with_presentation(
+                    response,
+                    (80, 24),
+                    (8, 16),
+                    1.,
+                    (0, 0),
+                    Default::default(),
+                    terminal,
+                    true,
+                    crate::js::TraversableState::SHOWN,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                let mut live = response
+                    .live
+                    .take()
+                    .expect("Find retains a scriptless actor");
+                let page = response.rendered.as_ref().unwrap();
+                let targets = |page: &RenderedPage, q: &str| {
+                    let mut ids = Vec::new();
+                    page.find_content.merge(q, &mut ids, |&id| id, |id| id);
+                    ids
+                };
+                let shows = |p: &RenderedPage, q: &str| {
+                    p.layout.paint.primitives.iter().any(|cmd| {
+                        matches!(cmd,
+                    crate::render::DisplayCommand::GlyphRun{shaped,..} if shaped.text.contains(q))
+                    })
+                };
+                let selected = targets(page, "selected");
+                assert_eq!(
+                    selected.len(),
+                    1,
+                    "terminal={terminal} {:?}",
+                    page.find_content
+                );
+                assert!(!shows(page, "Selected"));
+                let other = targets(page, "Other");
+                assert_eq!(other.len(), 1);
+                live.handle
+                    .try_send_user(crate::js::PageCmd::RevealFindMatch(selected[0]))
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match live.events.recv().await {
+                            Some(crate::js::PageEvt::Updated { outcome, .. }) => {
+                                assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                                if let Some(page) = outcome.rendered.as_deref()
+                                    && shows(page, "Selected")
+                                {
+                                    assert!(targets(page, "Selected").is_empty());
+                                    assert_eq!(targets(page, "Other"), other);
+                                    assert!(!shows(page, "Other"));
+                                    if html.contains("onbeforematch") {
+                                        assert!(shows(page, "Trusted"));
+                                    }
+                                    break;
+                                }
+                            }
+                            Some(crate::js::PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                            None => panic!("Find actor retired"),
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("selected result did not become visible");
+            }
+        }
     }
 
     #[tokio::test]

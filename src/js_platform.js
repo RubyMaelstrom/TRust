@@ -31044,6 +31044,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
     }
+    trust.revealFindMatch = function (id) {
+        const frame = nativeInputChildFrame(id);
+        if (frame) {
+            revealAncestors(frame);
+            const child = internalsOf(frame).contentRealmWindow;
+            if (child) trustOf(child).revealFindMatch(id);
+            return;
+        }
+        const target = wrap(id);
+        if (!target || !__dom_is_connected(id)) return;
+        revealAncestors(target);
+        if (!__dom_is_connected(id) || __dom_in_skipped_contents(id, false)) return;
+        const parent = flatTreeParent(target);
+        if (parent && elementIdentity(parent) !== undefined)
+            messageApply(fragmentScrollIntoView, parent, [{behavior:"auto",block:"center",inline:"nearest"}]);
+    };
     function applyFragmentTarget(fragment) {
         // HTML #scroll-to-the-fragment-identifier: update :target, reveal
         // enclosing details/hidden-until-found sections, then focus the target.

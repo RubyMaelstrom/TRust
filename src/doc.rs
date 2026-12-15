@@ -1160,6 +1160,8 @@ pub struct Doc {
     /// `#fragment` link / URL / live hash-change targets that anchor — HTML's
     /// "scroll to the fragment". Empty for line-model docs (gopher/gemini/text).
     pub anchor_rows: std::collections::HashMap<String, usize>,
+    /// HTML content revealable by in-page Find. Empty on non-HTML pages.
+    pub find_content: crate::layout2::FindContent,
     /// Alpha-composited image overlap groups (layout2 architecture P8): a
     /// synthetic `x-trust-composite:` image URL → the ordered layers the app's
     /// encode pass alpha-composites into that box's single protocol. A composite
@@ -1294,6 +1296,7 @@ impl Doc {
             scroll_clips: Vec::new(),
             boundaries: Vec::new(),
             hover_ids: std::collections::HashMap::new(),
+            find_content: Default::default(),
             anchor_rows: std::collections::HashMap::new(),
             composites: std::collections::HashMap::new(),
         }

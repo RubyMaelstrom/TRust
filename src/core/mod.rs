@@ -4324,6 +4324,12 @@ impl BrowserController {
         }
     }
 
+    /// Reveal the selected Find result through the page's user interaction
+    /// queue. The user's query remains local to the frontend.
+    pub fn reveal_find_match(&mut self, node: usize) -> bool {
+        self.send_user(crate::js::PageCmd::RevealFindMatch(node))
+    }
+
     fn send_navigation_click(&mut self, node: usize) -> bool {
         self.send_user(crate::js::PageCmd::Click(node))
     }

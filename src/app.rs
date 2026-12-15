@@ -169,6 +169,9 @@ pub struct FindState {
 /// Where a find match lives — every text surface the browser draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FindLoc {
+    /// The selected node is laid out but hidden by a closed disclosure or
+    /// hidden=until-found ancestor. Its position is remeasured after reveal.
+    Reveal(usize),
     /// A doc line (gopher/gemini/oneshot line model).
     Line(usize),
     /// A laid-out doc row's item (HTTP 2D layout model).
@@ -208,7 +211,7 @@ impl FindMatch {
             FindLoc::Line(l) => l,
             FindLoc::Item { row, .. } => row,
             FindLoc::Region { region, .. } => regions.get(region).map_or(0, |rg| rg.start_row),
-            FindLoc::Fixed { .. } => usize::MAX,
+            FindLoc::Fixed { .. } | FindLoc::Reveal(_) => usize::MAX,
         }
     }
 }
@@ -2594,6 +2597,34 @@ impl App {
                 }
             }
         }
+        if self.live_page.is_some()
+            && let Some(g) = self.browser.as_ref()
+        {
+            let doc = &g.doc;
+            doc.find_content.merge(
+                &query,
+                &mut matches,
+                |m| match m.loc {
+                    FindLoc::Reveal(node) => node,
+                    FindLoc::Item { row, item } => doc.rows[row].items[item].node,
+                    FindLoc::Region {
+                        region,
+                        brow,
+                        bitem,
+                    } => doc.regions[region].buffer[brow].items[bitem].node,
+                    FindLoc::Fixed { layer, row, item } => {
+                        doc.fixed[layer].rows[row].items[item].node
+                    }
+                    FindLoc::Line(_) => usize::MAX,
+                },
+                |node| FindMatch {
+                    loc: FindLoc::Reveal(node),
+                    start: 0,
+                    end: 0,
+                },
+            );
+        }
+        let revealing = changed && active.is_some_and(|m| matches!(m.loc, FindLoc::Reveal(_)));
         // Jump to the first match at or after the current scroll, else the top.
         let scroll = self.browser.as_ref().map_or(0, |g| g.scroll);
         let regions = self
@@ -2601,9 +2632,19 @@ impl App {
             .as_ref()
             .map(|g| g.doc.regions.as_slice())
             .unwrap_or(&[]);
-        let current = active
-            .filter(|_| changed)
-            .and_then(|old| matches.iter().position(|m| *m == old))
+        // The result's location changes from Reveal to a concrete row.
+        // Preserve its ordinal across that transition, including groups
+        // where choosing one match closes a different section.
+        let current = self
+            .find
+            .as_ref()
+            .and_then(|f| f.current)
+            .filter(|&i| revealing && i < matches.len())
+            .or_else(|| {
+                active
+                    .filter(|_| changed)
+                    .and_then(|old| matches.iter().position(|m| *m == old))
+            })
             .or_else(|| {
                 (!matches.is_empty()).then(|| {
                     matches
@@ -2617,7 +2658,12 @@ impl App {
             f.matches = matches;
             f.current = current;
         }
-        if !changed {
+        if !changed
+            || (revealing
+                && current
+                    .and_then(|index| self.find.as_ref()?.matches.get(index))
+                    .is_some_and(|m| !matches!(m.loc, FindLoc::Reveal(_))))
+        {
             self.scroll_to_current_match();
         }
         self.update_find_status();
@@ -2665,6 +2711,12 @@ impl App {
         };
         let mut writeback = None;
         let line = match matched.loc {
+            FindLoc::Reveal(node) => {
+                if let Some(handle) = &self.live_page {
+                    let _ = handle.try_send_user(crate::js::PageCmd::RevealFindMatch(node));
+                }
+                return;
+            }
             FindLoc::Line(l) => l,
             FindLoc::Item { row, .. } => row,
             FindLoc::Region { region, brow, .. } => {
@@ -7462,6 +7514,9 @@ impl App {
                 self.status = String::from("Select closed — the page updated that control.");
                 self.notice = true;
             }
+        }
+        if self.mode == Mode::Find {
+            self.recompute_find_for_document(true);
         }
         self.start_image_loads(url, eager_image_urls);
         self.start_visible_lazy_image_loads();
@@ -14871,6 +14926,50 @@ mod tests {
                 .all(|m| matches!(m.loc, super::FindLoc::Item { .. }))
         );
         assert_eq!(f.current, Some(0));
+    }
+
+    #[tokio::test]
+    async fn find_in_page_terminal_selects_skipped_text_once_and_reanchors_on_repaint() {
+        use super::FindLoc;
+        use crate::js::{PageCmd, PageHandle};
+        let mut app = app_browsing("text/html", "<body></body>");
+        app.last_inner = (80, 24);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        app.live_page = Some(PageHandle::from_test_sender(tx));
+        let mut dom = crate::dom::Dom::parse_document(
+            "<p>Target</p><div id=h hidden=until-found>Target</div><p>Target</p>",
+        );
+        dom.set_render_clickables(Default::default(), true);
+        let url = url::Url::parse("https://example.com/").unwrap();
+        let render = |dom: &crate::dom::Dom| {
+            crate::http::render_arena(
+                dom,
+                &url,
+                crate::layout2::Viewport::new(640., 384.),
+                1.,
+                None,
+                &Default::default(),
+            )
+        };
+        app.replace_live_rendered(render(&dom));
+        app.open_find();
+        app.input = "target".into();
+        app.recompute_find();
+        let f = app.find.as_ref().unwrap();
+        assert_eq!(f.matches.len(), 3);
+        let FindLoc::Reveal(node) = f.matches[1].loc else {
+            panic!("second match needs reveal")
+        };
+        assert!(rx.try_recv().is_err());
+        app.find_next();
+        assert!(matches!(rx.try_recv(),Ok(PageCmd::RevealFindMatch(n)) if n==node));
+        app.recompute_find_for_document(true);
+        assert!(rx.try_recv().is_err(), "no reveal loop on paint");
+        dom.remove_attr(dom.get_by_id("h").unwrap(), "hidden");
+        app.replace_live_rendered(render(&dom));
+        let f = app.find.as_ref().unwrap();
+        assert_eq!(f.current, Some(1));
+        assert!(matches!(f.matches[1].loc, FindLoc::Item { .. }));
     }
 
     #[test]

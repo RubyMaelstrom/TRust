@@ -47,6 +47,8 @@ mod diagnostics;
 #[cfg(test)]
 mod engine_bench;
 pub(crate) mod filter;
+mod find;
+pub use find::FindContent;
 mod first_letter;
 mod flex;
 mod float;

@@ -471,6 +471,8 @@ pub struct ClipboardContents {
 
 #[derive(Debug)]
 pub enum PageCmd {
+    /// HTML #find-in-page. Only the selected node crosses the actor boundary.
+    RevealFindMatch(usize),
     Click(usize),
     /// HTML same-document navigation keeps the resident Document and realm.
     NavigateFragment {
@@ -713,6 +715,7 @@ impl PageCmd {
         matches!(
             self,
             Self::Click(_)
+                | Self::RevealFindMatch(_)
                 | Self::NavigateFragment { .. }
                 | Self::TraverseHistory { .. }
                 | Self::PointerLockResult { .. }

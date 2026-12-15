@@ -67,7 +67,8 @@ pub(super) struct Tab {
     pub(super) text_selection: text_selection::TextSelectionState,
     /// The bookmark store's last answer about an address: its bookmarks.
     pub(super) page_bookmark: Option<(String, Vec<u64>)>,
-    pub(super) find_matches: Vec<TextSelection>,
+    pub(super) find_matches: Vec<FindTarget>,
+    pub(super) find_query: String,
     pub(super) find_index: usize,
     pub(super) terminal: Option<TerminalSession>,
     pub(super) bookmark_terminal: Option<TerminalSession>,
@@ -132,6 +133,7 @@ impl Tab {
             text_selection: Default::default(),
             page_bookmark: None,
             find_matches: Vec::new(),
+            find_query: String::new(),
             find_index: 0,
             terminal: None,
             bookmark_terminal: None,
@@ -426,6 +428,7 @@ fn release_presentation(tab: &mut Tab) {
     tab.page_layout = None;
     tab.protocol_page = None;
     tab.find_matches.clear();
+    tab.find_query.clear();
     tab.image_schedule_key = None;
     tab.image_loads.suspend();
     for (_, task) in tab.image_tasks.drain() {

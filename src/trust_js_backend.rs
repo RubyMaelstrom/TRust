@@ -9866,6 +9866,21 @@ mod desktop {
                 checkpoint(page, "locked pointer button");
                 finish_task_with_ack(page, events, false)
             }
+            PageCmd::RevealFindMatch(node) => {
+                prepare_interaction(page, interrupt);
+                if page.dom.borrow().revealable_find_text(node)
+                    && page.dom.borrow().is_connected(node)
+                {
+                    let _ = call_trust(
+                        page,
+                        "revealFindMatch",
+                        &[TrustValue::Num(node as f64)],
+                        "find in page",
+                    );
+                    checkpoint(page, "find in page");
+                }
+                finish_task_with_ack(page, events, false)
+            }
             PageCmd::NavigateFragment { url, replace } => {
                 prepare_interaction(page, interrupt);
                 let url = TrustValue::from_text(url);

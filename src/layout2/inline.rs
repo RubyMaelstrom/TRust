@@ -1905,9 +1905,13 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         }
         self.shaping_cursor = self.shaping.cursor(t);
         let t = self.transformed_text(t, origin, ctx);
-        // Painted layouts keep where each placed segment came from.
-        self.source = (!origin.is_none() && !self.measuring && self.cells.is_none())
-            .then(|| SourceCursor::new(origin, &t));
+        // Graphical selection and Find need the first DOM text node of
+        // a match. A terminal normally needs only cell positions. Preserve
+        // source spans for skipped lines so it can also reveal those nodes.
+        self.source = (!origin.is_none()
+            && !self.measuring
+            && (self.cells.is_none() || self.dom.inside_hidden_contents(origin.node)))
+        .then(|| SourceCursor::new(origin, &t));
         self.place_text(&t.text, ctx, following);
         self.source = None;
         self.shaping_cursor = None;

@@ -586,6 +586,51 @@ impl Dom {
         flags
     }
 
+    /// HTML #find-in-page temporarily makes two kinds of skipped text
+    /// searchable. Other content-visibility:hidden ancestors and inert
+    /// subtrees remain inaccessible (CSS Containment 2 #accessibility).
+    pub(crate) fn revealable_find_text(&self, id: NodeId) -> bool {
+        if !self.is_valid(id)
+            || !matches!(self.node(id).data, NodeData::Text(_))
+            || !self.inside_hidden_contents(id)
+            || self.is_inert(id)
+        {
+            return false;
+        }
+        let Some(parent) = self.parent_flat(id) else {
+            return false;
+        };
+        if self.visibility_hidden(parent) {
+            return false;
+        }
+        let mut node = id;
+        let mut reveal = false;
+        while let Some(ancestor) = self.parent_flat(node) {
+            if self.is_hidden(ancestor) {
+                return false;
+            }
+            if self.in_hidden_details_slot(node) {
+                if self.attr(ancestor, "open").is_some()
+                    || self
+                        .pseudo_layout_value(ancestor, PseudoEl::DetailsContent, "display")
+                        .as_deref()
+                        == Some("none")
+                {
+                    return false;
+                }
+                reveal = true;
+            }
+            if self.hides_contents(ancestor) {
+                if !self.hidden_until_found(ancestor) {
+                    return false;
+                }
+                reveal = true;
+            }
+            node = ancestor;
+        }
+        reveal
+    }
+
     pub(crate) fn inside_hidden_contents(&self, id: NodeId) -> bool {
         self.skipped_ancestor_flags(id, false) & HIDDEN != 0
     }

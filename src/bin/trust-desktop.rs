@@ -1098,6 +1098,49 @@ fn remap_form_index(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FindTarget {
+    Text(TextSelection),
+    Reveal(usize),
+}
+
+fn desktop_find_targets(
+    scene: &Scene,
+    query: &str,
+    content: Option<&trust::layout2::FindContent>,
+) -> Vec<FindTarget> {
+    let mut matches: Vec<_> = scene
+        .find_text(query)
+        .into_iter()
+        .map(FindTarget::Text)
+        .collect();
+    if let Some(content) = content {
+        content.merge(
+            query,
+            &mut matches,
+            |hit| match hit {
+                FindTarget::Reveal(node) => *node,
+                FindTarget::Text(range) => match &scene.primitives[range.anchor.command] {
+                    DisplayCommand::GlyphRun {
+                        node, selection, ..
+                    } => selection
+                        .sources
+                        .as_deref()
+                        .and_then(|sources| {
+                            sources
+                                .iter()
+                                .find(|span| (span.end as usize) > range.anchor.byte)
+                        })
+                        .map_or(*node, |span| span.node),
+                    _ => usize::MAX,
+                },
+            },
+            FindTarget::Reveal,
+        );
+    }
+    matches
+}
+
 struct PageLayoutCache {
     generation: u64,
     revision: u64,
@@ -4374,10 +4417,31 @@ impl DesktopWindow {
         }
 
         let query = self.tab.find.text();
-        self.tab.find_matches = scene.find_text(&query);
+        let changed = self.tab.find_query != query;
+        if changed {
+            self.tab.find_query.clone_from(&query);
+            self.tab.find_index = 0;
+        }
+        let skipped = self
+            .tab
+            .browser
+            .current_page()
+            .and_then(|p| p.rendered_page())
+            .map(|p| &p.find_content);
+        self.tab.find_matches = desktop_find_targets(&scene, &query, skipped);
         if !self.tab.find_matches.is_empty() {
             self.tab.find_index = self.tab.find_index.min(self.tab.find_matches.len() - 1);
+            // Schedule a reveal once per user selection. A beforematch
+            // listener can cancel it by changing state. Repainting must
+            // never start a fresh reveal in response.
+            if changed && let FindTarget::Reveal(node) = self.tab.find_matches[self.tab.find_index]
+            {
+                self.tab.browser.reveal_find_match(node);
+            }
             for (index, found) in self.tab.find_matches.iter().copied().enumerate() {
+                let FindTarget::Text(found) = found else {
+                    continue;
+                };
                 let color = if index == self.tab.find_index {
                     PaintColor::Rgba(255, 166, 32, 125)
                 } else {
@@ -5121,10 +5185,12 @@ impl DesktopWindow {
         } else {
             (self.tab.find_index + self.tab.find_matches.len() - 1) % self.tab.find_matches.len()
         };
-        if let Some(scene) = &self.scene
-            && let Some(rect) = scene
-                .selection_rects(self.tab.find_matches[self.tab.find_index])
-                .first()
+        let target = self.tab.find_matches[self.tab.find_index];
+        if let FindTarget::Reveal(node) = target {
+            self.tab.browser.reveal_find_match(node);
+        } else if let FindTarget::Text(found) = target
+            && let Some(scene) = &self.scene
+            && let Some(rect) = scene.selection_rects(found).first()
         {
             let y = (self.tab.browser.interaction().scroll.y + rect.y
                 - scene.content_viewport.y
@@ -11935,6 +12001,48 @@ mod tests {
                 Some(Some(1))
             );
         }
+    }
+
+    #[test]
+    fn find_in_page_desktop_interleaves_reveal_targets_with_painted_highlights() {
+        let mut dom = trust::dom::Dom::parse_document(
+            "<p>Target</p><details><summary>Caption</summary>Target</details><p>Target</p>",
+        );
+        dom.set_render_clickables(Default::default(), true);
+        let url = url::Url::parse("https://example.test/").unwrap();
+        let page = trust::http::render_arena(
+            &dom,
+            &url,
+            trust::layout2::Viewport::new(640., 480.),
+            1.,
+            None,
+            &Default::default(),
+        );
+        let scene = Scene {
+            viewport: ViewportMetrics::from_physical(
+                PhysicalSize::new(640, 480),
+                ScaleFactor::default(),
+            ),
+            primitives: page.layout.paint.primitives.clone(),
+            controls: vec![],
+            content_viewport: CssRect::new(0., 0., 640., 480.),
+            image_store: ImageStore::default(),
+            canvas_images: Default::default(),
+            page_scroll_containers: vec![],
+            page_size: CssSize::new(640., 480.),
+        };
+        let targets = desktop_find_targets(&scene, "Target", Some(&page.find_content));
+        let [
+            FindTarget::Text(first),
+            FindTarget::Reveal(node),
+            FindTarget::Text(last),
+        ] = targets.as_slice()
+        else {
+            panic!("{targets:?}")
+        };
+        assert_eq!(dom.text_content(*node), "Target");
+        assert!(!scene.selection_rects(*first).is_empty());
+        assert!(!scene.selection_rects(*last).is_empty());
     }
 
     #[test]
