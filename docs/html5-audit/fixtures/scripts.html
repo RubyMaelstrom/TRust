@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Script preparation and disclosure events</title>
+<details id="panel"><summary>Panel</summary>Contents</details>
+<pre id="out"></pre>
+<script>
+const statusLog = {
+  classic: false, module: false, mixedCase: false, paddedModule: false,
+  importMap: "waiting", paddedMap: "waiting", rulesError: false, toggles: []
+};
+const show = () => {
+  document.getElementById("out").textContent = JSON.stringify(statusLog, null, 2);
+};
+const panel = document.getElementById("panel");
+panel.addEventListener("toggle", e => {
+  statusLog.toggles.push([e.oldState,e.newState]);
+  show();
+});
+panel.open = true;
+panel.open = false;
+panel.open = true;
+</script>
+<script type=" text/javascript ">statusLog.classic = true</script>
+<script type="importmap">{"imports":{"normal":"data:text/javascript,export default 1"}}</script>
+<script type=" importmap ">{"imports":{"padded":"data:text/javascript,export default 1"}}</script>
+<script type="module">statusLog.module = true
+statusLog.resolver = typeof import.meta.resolve</script>
+<script type="MoDuLe">statusLog.mixedCase = true</script>
+<script type=" module ">statusLog.paddedModule = true</script>
+<script type="speculationrules" src="data:application/json,%7B%7D" onerror="statusLog.rulesError = true"></script>
+<script>
+import("normal").then(() => statusLog.importMap="loaded", () => statusLog.importMap="rejected").then(show);
+import("padded").then(() => statusLog.paddedMap="loaded", () => statusLog.paddedMap="rejected").then(show);
+window.addEventListener("load", () => setTimeout(show, 100));
+show();
+</script>

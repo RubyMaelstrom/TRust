@@ -1,0 +1,330 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTML behavior checks</title>
+<body>
+<pre id="report"></pre>
+<div id="sandbox"></div>
+<script>
+"use strict";
+const report = document.getElementById("report");
+const box = document.getElementById("sandbox");
+const create = tag => document.createElement(tag);
+const input = type => Object.assign(create("input"), {type});
+const rows = [];
+function check(name, expected, fn) {
+  let actual;
+  try {
+    actual = String(fn());
+  } catch (error) {
+    actual = "threw " + error.name;
+  }
+  rows.push(name + (actual === String(expected) ? " OK" :
+      " expected " + expected + " got " + actual));
+  box.replaceChildren();
+}
+function markup(html) {
+  box.innerHTML = html;
+  return box.firstElementChild;
+}
+check("parser.table", "tbody", () =>
+    markup("<table><tr><td>A</table>").firstElementChild.localName);
+check("parser.formatting", "<b><i>x</i></b><i>y</i>", () => {
+  markup("<b><i>x</b>y</i>");
+  return box.innerHTML;
+});
+check("parser.entities", "∳🙂", () => markup("<p>&CounterClockwiseContourIntegral;&#x1F642;").textContent);
+check("parser.highScalars", "1112064,1114110,1114111", () =>
+    Array.from(markup("<p>&#x10F800;&#x10FFFE;&#x10FFFF;").textContent, c => c.codePointAt(0)));
+check("parser.xhtml", "160", () => {
+  const xml = '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "about:blank">' +
+      '<html xmlns="http://www.w3.org/1999/xhtml"><p>&nbsp;</p></html>';
+  const doc = new DOMParser().parseFromString(xml,"application/xhtml+xml");
+  return doc.querySelector("p")?.textContent.codePointAt(0) ?? doc.documentElement.localName;
+});
+check("parser.svg", "foreignObject", () => markup("<svg><foreignobject/></svg>").firstElementChild.localName);
+check("parser.xml", "Case", () =>
+    new DOMParser().parseFromString("<Case/>", "application/xml").documentElement.localName);
+check("parser.template", "0,1", () => {
+  const t = markup("<template><div></div></template>");
+  return [t.childNodes.length,t.content.childNodes.length];
+});
+check("parser.formOwner", "true,true,true", () => {
+  const source = "<div><form></div><input name=entry value=yes></form>";
+  const doc = new DOMParser().parseFromString(source,"text/html");
+  const form = doc.querySelector("form"), control = doc.querySelector("input");
+  markup(source);
+  return [control.form === form, new FormData(form).get("entry") === "yes",
+      box.querySelector("input").form === null];
+});
+check("parser.nestedForm", 0, () => {
+  const t = create("template");
+  t.innerHTML = "<form><div></div></form>";
+  const d = t.content.querySelector("div");
+  d.innerHTML = "<form></form>";
+  return d.querySelectorAll("form").length;
+});
+check("parser.filter", "<b>kept</b>", () => {
+  box.setHTMLUnsafe("<i>removed</i><b>kept</b>", {sanitizer:{removeElements:["i"]}});
+  return box.innerHTML;
+});
+check("parser.documentFilter", "<b>kept</b>", () =>
+    Document.parseHTMLUnsafe("<i>removed</i><b>kept</b>",
+        {sanitizer:{removeElements:["i"]}}).body.innerHTML);
+check("doc.name", "true,true", () => {
+  const a = markup("<form id='orderForm' name='orderForm'></form>");
+  return [window.orderForm === a, document.orderForm === a];
+});
+check("doc.live", "1,0", () => {
+  const f = markup("<form></form>"), list = document.forms, before = list.length;
+  f.remove();
+  return [before, list.length];
+});
+check("doc.receiver", "threw TypeError", () => Document.prototype.referrer);
+check("global.signedZero", true, () => Object.is(markup('<span tabindex="-0">').tabIndex,0));
+check("global.data", "7", () => {
+  box.dataset.itemId = 7;
+  return box.getAttribute("data-item-id");
+});
+check("global.hidden", "until-found", () => markup("<div hidden=until-found>").hidden);
+check("global.hiddenSetter", "until-found", () => {
+  const e = create("p");
+  e.hidden = "Until-Found";
+  return e.getAttribute("hidden");
+});
+check("selector.defaultCase", "true,false,true", () => {
+  const e = markup('<a hreflang="HEY">Test</a>');
+  return [e.matches("[hreflang^=hey]"), e.matches("[hreflang^=hey s]"), e.matches("[hreflang^=hey i]")];
+});
+check("global.dir", "rtl", () => getComputedStyle(markup("<p dir=auto>שלום")).direction);
+check("global.heading", "8", () => markup("<h1 headingoffset=12>").headingOffset);
+check("global.edit", true, () => markup("<div contenteditable><i></i>").firstChild.isContentEditable);
+check("text.spaces", "A__B", () => markup("<div>A <input> B</div>").innerText.replaceAll(" ","_"));
+check("text.replaced", "", () => markup("<div><textarea>example</textarea></div>").innerText);
+check("links.rel", true, () => create("a").relList.supports("noopener"));
+check("links.url", "https:,example.org,8443,/b,?v=1,#end", () => {
+  const a = create("a");
+  a.href = "https://EXAMPLE.ORG:8443/a/../b?v=1#end";
+  return [a.protocol,a.hostname,a.port,a.pathname,a.search,a.hash];
+});
+check("lists.reversed", true, () => markup("<ol reversed><li>A</ol>").reversed);
+check("table.live", "1,0", () => {
+  const t = create("table"), rows = t.rows;
+  t.insertRow().insertCell();
+  const n = rows.length;
+  t.deleteRow(-1);
+  return [n,rows.length];
+});
+for (const type of "hidden text search tel url email password date month week time datetime-local number range color checkbox radio file submit image reset button".split(" ")) {
+  check("input." + type, type, () => input(type).type);
+}
+check("input.unknown", "text", () => input("unknown").type);
+check("input.invalidDate", "", () => Object.assign(input("date"), {value:"2025-02-29"}).value);
+check("input.monthNumber", 1, () => Object.assign(input("month"), {value:"1970-02"}).valueAsNumber);
+check("input.weekNumber", -259200000, () => Object.assign(input("week"), {value:"1970-W01"}).valueAsNumber);
+check("input.timeNumber", 61000, () => Object.assign(input("time"), {value:"00:01:01"}).valueAsNumber);
+check("input.datetime", "2024-02-29T10:01", () =>
+    Object.assign(input("datetime-local"), {value:"2024-02-29 10:01:00"}).value);
+check("input.step", "0.3", () => {
+  const e = Object.assign(input("number"), {step:"0.1",value:"0.2"});
+  e.stepUp();
+  return e.value;
+});
+check("input.stepMismatch", true, () =>
+    Object.assign(input("number"),{step:"3e-15",value:"17"}).validity.stepMismatch);
+check("input.rangeMiddle", "50", () => input("range").value);
+check("input.color", "#ff0000", () => Object.assign(input("color"), {value:"red"}).value);
+check("input.typeMismatch", true, () => Object.assign(input("email"), {value:"invalid"}).validity.typeMismatch);
+check("input.pattern", true, () => markup('<input pattern="[a-z]+" value="1">').validity.patternMismatch);
+check("input.switch", false, () => {
+  const i = markup("<input type=checkbox switch>");
+  i.indeterminate = true;
+  return i.matches(":indeterminate");
+});
+check("input.radioGroup", "false,true", () => {
+  const form = markup("<form><input type=radio name=x checked><input type=radio name=x checked></form>");
+  return [form[0].checked,form[1].checked];
+});
+check("form.reset", "default", () => {
+  const f = markup("<form><input value=default></form>");
+  f.elements[0].value = "changed";
+  f.reset();
+  return f.elements[0].value;
+});
+check("form.resetEvent", "true", () => {
+  const f = markup("<form></form>"), calls = [];
+  f.onreset = e => {
+    calls.push(e.isTrusted);
+    if (calls.length === 1) f.reset();
+  };
+  f.reset();
+  return calls;
+});
+check("form.owner", "x,1", () => {
+  const f = markup("<form id=x></form><input name=extra form=x>");
+  return [f.elements[0].form.id,f.length];
+});
+check("form.legend", "included", () => {
+  const f = markup("<form><fieldset disabled><legend><input name=k value=included></legend><input name=k value=excluded></fieldset></form>");
+  return new FormData(f).getAll("k");
+});
+check("form.submitter", "go", () => {
+  const f = markup("<form><button name=s value=go></button></form>");
+  return new FormData(f,f.elements[0]).get("s");
+});
+check("form.invalid", "invalid", () => {
+  const f = markup("<form><input required><button></button></form>");
+  let event;
+  f.onsubmit = e => { e.preventDefault(); event = "submitted"; };
+  f.elements[0].oninvalid = e => { e.preventDefault(); event = "invalid"; };
+  f.requestSubmit();
+  return event;
+});
+check("form.output", "orig", () => {
+  const f = markup("<form><output>orig</output></form>");
+  const o = f.firstElementChild;
+  o.value = "new";
+  f.reset();
+  return o.value;
+});
+check("form.datalist", "two", () =>
+    markup("<input list=opts><datalist id=opts><option value=one><option value=two></datalist>").list.options[1].value);
+check("form.selectedcontent", "A,B", () => {
+  const s = markup("<select><button><selectedcontent></selectedcontent></button><option>A</option><option>B</option></select>");
+  const c = s.querySelector("selectedcontent"), before = c?.textContent;
+  s.selectedIndex = 1;
+  return [before,c?.textContent];
+});
+check("form.textarea", "a\nb", () => Object.assign(create("textarea"), {value:"a\r\nb"}).value);
+check("form.progress", "-1,0.5", () => {
+  const p = create("progress"), v = p.position;
+  p.max = 4;
+  p.value = 2;
+  return [v,p.position];
+});
+check("form.meter", "5,7,7", () => {
+  const m = markup("<meter min=5 max=7 value=3 low=9 high=6>");
+  return [m.value,m.low,m.high];
+});
+check("focus.inert", false, () => {
+  const b = markup("<section inert><button>Test</button></section>").firstChild;
+  b.focus();
+  return document.activeElement === b;
+});
+check("details.exclusive", "false,true", () => {
+  const d = markup("<details name=x open></details><details name=x></details>");
+  d.nextSibling.open = true;
+  return [d.open,d.nextSibling.open];
+});
+// HTML source 90468-90476 and 86361. Run without preceding user activation.
+check("dialog.noActivation", "false,false,ok", () => {
+  const d = markup("<dialog></dialog>");
+  d.showModal();
+  let cancelable;
+  d.oncancel = e => { cancelable = e.cancelable; e.preventDefault(); };
+  d.requestClose("ok");
+  return [cancelable,d.open,d.returnValue];
+});
+check("popover.auto", "false,true", () => {
+  const a = markup("<div popover></div><div popover></div>"), b=a.nextSibling;
+  a.showPopover();
+  b.showPopover();
+  return [a.matches(":popover-open"),b.matches(":popover-open")];
+});
+check("shadow.slot", "child", () => {
+  const host = markup("<div><span>child</span></div>");
+  const root = host.attachShadow({mode:"open"});
+  root.innerHTML = "<slot></slot>";
+  return root.firstChild.assignedNodes()[0].textContent;
+});
+check("shadow.declarative", "inner", () => {
+  box.setHTMLUnsafe('<div><template shadowrootmode="open">inner</template></div>');
+  return box.firstChild.shadowRoot.textContent;
+});
+check("custom.formValue", "saved", () => {
+  class Control extends HTMLElement {
+    static formAssociated = true;
+    constructor() {
+      super();
+      this.attachInternals().setFormValue("saved");
+    }
+  }
+  customElements.define("audit-field",Control);
+  return new FormData(markup("<form><audit-field name=field></audit-field></form>")).get("field");
+});
+check("custom.registry", true, () => {
+  const registry = new CustomElementRegistry();
+  return markup("<div>").attachShadow({mode:"open", customElementRegistry:registry}).customElementRegistry === registry;
+});
+check("custom.adoption", "true,true,true", () => {
+  const t = create("template"), calls = [];
+  class Entry extends HTMLElement {
+    adoptedCallback(oldDoc,newDoc) {
+      calls.push(oldDoc === document,newDoc === t.content.ownerDocument);
+    }
+  }
+  customElements.define("audit-entry",Entry);
+  t.content.appendChild(create("audit-entry"));
+  return [t.content.ownerDocument !== document,...calls];
+});
+check("media.track", "1,subtitles", () => {
+  const v = create("video"), t = v.addTextTrack("subtitles","Caption","en");
+  return [v.textTracks.length,t.kind];
+});
+check("media.ranges", "0,0", () => {
+  const v = create("audio");
+  return [v.played.length,v.buffered.length];
+});
+check("canvas.pixel", "255,0,0,255", () => {
+  const ctx = create("canvas").getContext("2d");
+  ctx.fillStyle = "red";
+  ctx.fillRect(0,0,1,1);
+  return ctx.getImageData(0,0,1,1).data;
+});
+check("canvas.reset", 1, () => {
+  const c = create("canvas"), ctx = c.getContext("2d");
+  ctx.globalAlpha = 0.2;
+  c.width = c.width;
+  return ctx.globalAlpha;
+});
+check("canvas.offscreen", 3, () => new OffscreenCanvas(3,5).width);
+check("canvas.p3", "display-p3", () => {
+  const ctx = create("canvas").getContext("2d",{colorSpace:"display-p3"});
+  return ctx && ctx.getContextAttributes().colorSpace;
+});
+check("canvas.float", "float16", () => {
+  const ctx = new OffscreenCanvas(2,2).getContext("2d",{colorType:"float16"});
+  return ctx && ctx.getContextAttributes().colorType;
+});
+check("canvas.toneMapping", "standard", () =>
+    create("canvas").getContext("2d").getContextAttributes().toneMapping?.mode);
+check("drag.data", "text/plain,test", () => {
+  const d = new DataTransfer();
+  d.setData("Text","test");
+  return [d.types[0],d.getData("text/plain")];
+});
+check("clone.cycle", true, () => {
+  const source = {};
+  source.self = source;
+  const copy = structuredClone(source);
+  return copy !== source && copy.self === copy;
+});
+check("clone.transfer", "0,4", () => {
+  const b = new ArrayBuffer(4);
+  const c = structuredClone(b,{transfer:[b]});
+  return [b.byteLength,c.byteLength];
+});
+check("message.ports", true, () => {
+  const c = new MessageChannel();
+  c.port1.close();
+  c.port2.close();
+  return c.port1 instanceof MessagePort && c.port2 instanceof MessagePort;
+});
+check("history.copy", "1", () => {
+  const s = {n:1};
+  history.replaceState(s,"");
+  s.n = 2;
+  return history.state.n;
+});
+check("base64.binary", true, () => atob(btoa("\x00\xff")) === "\x00\xff");
+report.textContent = rows.join("\n");
+</script>

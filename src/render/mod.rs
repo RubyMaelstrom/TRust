@@ -1411,6 +1411,8 @@ pub struct TextShadowPaint {
 pub struct HitRegion {
     pub rect: CssRect,
     pub node: usize,
+    /// Inclusive nearest scrollport in the hit box's containing-block chain.
+    pub scroll_target: Option<usize>,
     /// Live page-actor identity serialized into the presentation DOM. Layout
     /// node ids are deliberately not sent to JavaScript.
     pub actor: Option<usize>,
@@ -1419,6 +1421,18 @@ pub struct HitRegion {
     /// resolution and image fallback remain frontend-neutral until the native
     /// cursor backend selects the first decoded source.
     pub cursor: Option<String>,
+}
+
+impl HitRegion {
+    fn page_hit(&self, transform: Affine2d) -> PageHit {
+        PageHit {
+            rect: transformed_bounds(self.rect, transform),
+            node: self.node,
+            actor: self.actor,
+            link: self.link.clone(),
+            cursor: self.cursor.clone(),
+        }
+    }
 }
 
 /// A range control's geometry in the current, composed page scene.
@@ -1493,10 +1507,6 @@ pub struct TouchScope {
     pub action: crate::touch::TouchAction,
     pub scroll_container: bool,
     pub document_root: bool,
-    /// A known containing-block space may deliberately have no enclosing
-    /// scrollport (e.g. an absolutely positioned child outside an overflow).
-    pub scroll_space: bool,
-    pub scroll_target: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1514,6 +1524,9 @@ pub struct ScrollContainer {
     pub reverse: [bool; 2],
     pub horizontal: bool,
     pub vertical: bool,
+    /// The main content scrollport eligible for the browser's vertical heart
+    /// when CSS Overflow 3 #overflow-propagation locks viewport scrolling.
+    pub principal: bool,
     /// Attached to the viewport's pinned layer rather than document scroll.
     pub fixed: bool,
     /// Nearest-first scrollports in the containing-block chain.
@@ -1553,28 +1566,26 @@ impl ScrollContainer {
         })
     }
 
-    pub fn clamp_offset(&self, offset: CssPoint) -> CssPoint {
-        let axis = |value: f32, extent: f32, reverse: bool| {
+    /// CSSOM View #scroll-an-element clamps offsets to the physical axis
+    /// limits, including negative coordinates for leftward or upward overflow.
+    pub fn scroll_limits(&self) -> [(f32, f32); 2] {
+        let axis = |extent: f32, reverse: bool| {
             let extent = extent.max(0.);
-            let value = if value.is_finite() { value } else { 0. };
-            if reverse {
-                value.clamp(-extent, 0.)
-            } else {
-                value.clamp(0., extent)
-            }
+            if reverse { (-extent, 0.) } else { (0., extent) }
         };
         let content = self.content_size();
+        [
+            axis(content.width - self.viewport.width, self.reverse[0]),
+            axis(content.height - self.viewport.height, self.reverse[1]),
+        ]
+    }
+
+    pub fn clamp_offset(&self, offset: CssPoint) -> CssPoint {
+        let [(min_x, max_x), (min_y, max_y)] = self.scroll_limits();
+        let finite = |value: f32| if value.is_finite() { value } else { 0. };
         CssPoint::new(
-            axis(
-                offset.x,
-                content.width - self.viewport.width,
-                self.reverse[0],
-            ),
-            axis(
-                offset.y,
-                content.height - self.viewport.height,
-                self.reverse[1],
-            ),
+            finite(offset.x).clamp(min_x, max_x),
+            finite(offset.y).clamp(min_y, max_y),
         )
     }
 }
@@ -3481,6 +3492,26 @@ impl Scene {
     /// respecting the transform and clip stacks that were active when each
     /// region was emitted (Pointer Events §4.1.3.2 target determination).
     pub fn page_hit_at(&self, point: CssPoint) -> Option<PageHit> {
+        let (region, transform) = self.topmost_region_at(point, |region| {
+            region.link.is_some() || region.actor.is_some() || region.cursor.is_some()
+        })?;
+        Some(region.page_hit(transform))
+    }
+
+    fn element_region_at(&self, point: CssPoint) -> Option<(&HitRegion, Affine2d)> {
+        if !self.content_viewport.contains(point) {
+            return None;
+        }
+        // CSS UI 4 #pointer-events-control and Pointer Events #events-wheelevents:
+        // the topmost eligible box owns the gesture, even without a listener.
+        self.topmost_region_at(point, |region| region.node != crate::layout2::NO_NODE)
+    }
+
+    fn topmost_region_at(
+        &self,
+        point: CssPoint,
+        eligible: impl Fn(&HitRegion) -> bool,
+    ) -> Option<(&HitRegion, Affine2d)> {
         // CSSOM View target determination uses the last eligible painted box.
         // A point query needs only stack-depth scratch, not a clone of every
         // polygon/clip stack for every region in an offscreen gallery.
@@ -3505,20 +3536,12 @@ impl Scene {
                 }
                 DisplayCommand::HitRegion(region)
                     if *clips.last().unwrap()
-                        && (region.link.is_some()
-                            || region.actor.is_some()
-                            || region.cursor.is_some())
+                        && eligible(region)
                         && transform.inverse().is_some_and(|inverse| {
                             region.rect.contains(inverse.map_point(point))
                         }) =>
                 {
-                    hit = Some(PageHit {
-                        rect: transformed_bounds(region.rect, transform),
-                        node: region.node,
-                        actor: region.actor,
-                        link: region.link.clone(),
-                        cursor: region.cursor.clone(),
-                    });
+                    hit = Some((region, transform));
                 }
                 _ => {}
             }
@@ -3565,13 +3588,7 @@ impl Scene {
                     .filter(|local| region.rect.contains(*local));
                 hit.map(|_| {
                     seen.insert(region.node);
-                    PageHit {
-                        rect: transformed_bounds(region.rect, state.transform),
-                        node: region.node,
-                        actor: region.actor,
-                        link: region.link.clone(),
-                        cursor: region.cursor.clone(),
-                    }
+                    region.page_hit(state.transform)
                 })
             })
             .collect()
@@ -3590,13 +3607,8 @@ impl Scene {
                 let DisplayCommand::HitRegion(region) = primitive else {
                     return None;
                 };
-                (region.link.is_some() || region.actor.is_some()).then(|| PageHit {
-                    rect: transformed_bounds(region.rect, states[index].transform),
-                    node: region.node,
-                    actor: region.actor,
-                    link: region.link.clone(),
-                    cursor: region.cursor.clone(),
-                })
+                (region.link.is_some() || region.actor.is_some())
+                    .then(|| region.page_hit(states[index].transform))
             })
             .collect()
     }
@@ -3608,13 +3620,8 @@ impl Scene {
         let mut hits = std::collections::HashMap::new();
         for (index, primitive) in self.primitives.iter().enumerate() {
             if let DisplayCommand::HitRegion(region) = primitive {
-                hits.entry(region.node).or_insert_with(|| PageHit {
-                    rect: transformed_bounds(region.rect, states[index].transform),
-                    node: region.node,
-                    actor: region.actor,
-                    link: region.link.clone(),
-                    cursor: region.cursor.clone(),
-                });
+                hits.entry(region.node)
+                    .or_insert_with(|| region.page_hit(states[index].transform));
             }
         }
         order.iter().filter_map(|node| hits.remove(node)).collect()
@@ -3790,47 +3797,52 @@ impl Scene {
     }
 
     pub fn scroll_container_at(&self, point: CssPoint) -> Option<&ScrollContainer> {
-        if !self.content_viewport.contains(point) {
-            return None;
-        }
-        // A replaced control receives wheel input through its painted box,
-        // using the same transforms, stacking and clips as pointer hit tests.
-        if self
-            .page_scroll_containers
-            .iter()
-            .any(|container| container.textarea.is_some())
-            && let Some(hit) = self.page_hit_at(point)
-            && let Some(textarea) = self
-                .page_scroll_containers
-                .iter()
-                .find(|container| container.textarea.is_some() && container.node == hit.node)
-        {
-            return Some(textarea);
-        }
-        self.page_scroll_containers.iter().rev().find(|container| {
-            container.textarea.is_none()
-                && container.viewport.contains(point)
-                && container.ancestors.iter().all(|node| {
-                    self.page_scroll_containers
-                        .iter()
-                        .find(|ancestor| ancestor.node == *node)
-                        .is_none_or(|ancestor| ancestor.viewport.contains(point))
-                })
-        })
+        let (hit, _) = self.element_region_at(point)?;
+        self.scrollport_for_hit(hit)
+    }
+
+    fn scrollport_for_hit(&self, hit: &HitRegion) -> Option<&ScrollContainer> {
+        let node = hit.scroll_target?;
+        self.page_scroll_containers.iter().find(|c| c.node == node)
     }
 
     pub fn scroll_chain_at(&self, point: CssPoint) -> Vec<ScrollContainer> {
-        let Some(first) = self.scroll_container_at(point) else {
-            return Vec::new();
+        self.wheel_target_at(point).1
+    }
+
+    /// The wheel event and its default scroll action start at the same hit.
+    pub fn wheel_target_at(&self, point: CssPoint) -> (Option<usize>, Vec<ScrollContainer>) {
+        let Some((hit, _)) = self.element_region_at(point) else {
+            return (None, Vec::new());
         };
-        std::iter::once(first.clone())
-            .chain(first.ancestors.iter().filter_map(|node| {
-                self.page_scroll_containers
-                    .iter()
-                    .find(|c| c.node == *node)
-                    .cloned()
-            }))
-            .collect()
+        let chain = self.scrollport_for_hit(hit).map_or_else(Vec::new, |first| {
+            std::iter::once(first)
+                .chain(first.ancestors.iter().filter_map(|node| {
+                    self.page_scroll_containers.iter().find(|c| c.node == *node)
+                }))
+                .cloned()
+                .collect()
+        });
+        (hit.actor, chain)
+    }
+
+    /// The page's main content scrollport when its viewport is locked.
+    pub fn principal_scrollport(&self) -> Option<&ScrollContainer> {
+        self.page_scroll_containers
+            .iter()
+            .find(|container| container.principal)
+    }
+
+    pub fn vertical_heart_fraction(&self, viewport_offset: f32) -> Option<f32> {
+        if let Some(container) = self.principal_scrollport() {
+            let [_, (min, max)] = container.scroll_limits();
+            return Some(((container.offset.y - min) / (max - min)).clamp(0.0, 1.0));
+        }
+        scrollbar_fraction(
+            viewport_offset,
+            self.page_size.height,
+            self.content_viewport.height,
+        )
     }
 
     /// Overlay canonical page paint into the chrome's content viewport.
@@ -4893,9 +4905,9 @@ pub fn desktop_chrome(
 }
 
 /// Paint the lightweight TRust-owned overlay after the page display list. The
-/// hearts intentionally derive their range from the same `page_size`, viewport,
-/// and CSS-pixel scroll used by [`Scene::append_page`]. CSSOM View §4 clamps
-/// viewport scrolling to scrolling-area size minus viewport size.
+/// hearts use the scrolling ranges retained by [`Scene::append_page`]. The
+/// vertical heart can control the main content's scrollport on a page with a
+/// locked viewport. CSSOM View #scrolling applies to each scrolling box.
 pub fn paint_desktop_overlay(scene: &mut Scene, browser: &BrowserSnapshot, model: &ChromeModel) {
     if let Some(command) = &model.command {
         // The command surface occludes page scrollbars as well as page paint.
@@ -5139,8 +5151,7 @@ fn paint_browse_hints(scene: &mut Scene, model: &ChromeModel) {
 
 fn paint_heart_scrollbars(scene: &mut Scene, heart: HeartVisual) {
     let viewport = scene.content_viewport;
-    let vertical_range =
-        scrollbar_fraction(0.0, scene.page_size.height, scene.content_viewport.height);
+    let vertical_range = scene.vertical_heart_fraction(0.0);
     let horizontal_range =
         scrollbar_fraction(0.0, scene.page_size.width, scene.content_viewport.width);
     if heart.vertical_visible || vertical_range.is_some() {
@@ -6337,6 +6348,50 @@ impl RendererKind {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wheel_uses_the_painted_targets_scroll_chain_through_a_transparent_overlay() {
+        let size = CssSize::new(400.0, 300.0);
+        for live in [false, true] {
+            let mut dom = crate::dom::Dom::parse_document(
+                "<!doctype html><style>html,body{height:100%;margin:0;overflow:hidden}
+                 main{position:relative;overflow:auto;height:240px}
+                 article{height:800px}aside{position:fixed;inset:0;overflow:hidden;pointer-events:none}
+                 button{position:absolute;top:50px;left:50px;width:80px;height:40px;pointer-events:auto}
+                 </style><main id=sc><article id=article><span>Readable text</span></article></main>
+                 <aside id=overlay><button id=button></button></aside>",
+            );
+            dom.set_render_clickables(Default::default(), live);
+            let layout = crate::layout2::lay_out_graphical(
+                &dom,
+                &url::Url::parse("https://example.test/").unwrap(),
+                crate::layout2::Viewport::new(size.width, size.height),
+                &[],
+                &Default::default(),
+                &Default::default(),
+            );
+            let scene = chromeless_scene(&layout.paint, size, CssPoint::default());
+            let sc = dom.get_by_id("sc").unwrap();
+            let article = dom.get_by_id("article").unwrap();
+            let (actor, chain) = scene.wheel_target_at(CssPoint::new(220., 160.));
+            assert_eq!(actor, live.then_some(article));
+            assert_eq!(chain[0].node, sc);
+            assert!(chain[0].content.height > chain[0].viewport.height);
+            assert_eq!(
+                scene
+                    .scroll_container_at(CssPoint::new(5., 8.))
+                    .unwrap()
+                    .node,
+                sc
+            );
+            // A descendant can opt back into hit testing. Wheel input on it
+            // belongs to the overlay's chain, which cannot scroll the article.
+            let (actor, chain) = scene.wheel_target_at(CssPoint::new(70., 70.));
+            assert_eq!(actor, live.then(|| dom.get_by_id("button").unwrap()));
+            assert_eq!(chain[0].node, dom.get_by_id("overlay").unwrap());
+            assert!(chain.iter().all(|c| !c.vertical));
+        }
+    }
+
     /// UAX #9 reorders a line's pieces visually, but they stay in logical
     /// paint order, so hit testing finds the piece under the pointer and a
     /// selection between two points is logical text (CSS Writing Modes 4
@@ -6464,6 +6519,7 @@ mod tests {
         paint.primitives.push(DisplayCommand::HitRegion(HitRegion {
             rect: CssRect::default(),
             node: 1,
+            scroll_target: None,
             actor: Some(1),
             link: Some(Link::JsClick {
                 node: 1,
@@ -6635,6 +6691,7 @@ mod tests {
             DisplayCommand::HitRegion(HitRegion {
                 rect: CssRect::new(20., 80., 30., 20.),
                 node: 9,
+                scroll_target: None,
                 actor: Some(9),
                 link: None,
                 cursor: None,
@@ -8575,6 +8632,47 @@ mod tests {
     }
 
     #[test]
+    fn vertical_heart_reflects_the_principal_scrollports_signed_offset() {
+        let viewport =
+            ViewportMetrics::from_physical(PhysicalSize::new(800, 600), ScaleFactor::default());
+        let mut scene = desktop_shell(viewport, &snapshot());
+        let page = PagePaint {
+            width: 800.0,
+            height: 1_200.0,
+            user_scroll_size: Some(CssSize::new(800.0, 600.0)),
+            scroll_containers: vec![ScrollContainer {
+                node: 7,
+                actor: Some(77),
+                viewport: CssRect::new(0.0, 40.0, 800.0, 560.0),
+                content: CssSize::new(800.0, 1_560.0),
+                reverse: [false, true],
+                vertical: true,
+                principal: true,
+                ..ScrollContainer::default()
+            }],
+            ..PagePaint::default()
+        };
+        scene.append_page_with_scroll_offsets(
+            &page,
+            CssPoint::new(0.0, 40.0),
+            0.0,
+            &HashMap::from([(77, CssPoint::new(0.0, -750.0))]),
+        );
+        assert_eq!(scene.page_size.height, 600.0);
+        assert_eq!(scene.vertical_heart_fraction(40.0), Some(0.25));
+        paint_desktop_overlay(&mut scene, &snapshot(), &ChromeModel::default());
+        let (start, end) = vertical_heart_track(scene.content_viewport, false);
+        assert_eq!(
+            scene.control_at(CssPoint::new(783.0, start + (end - start) / 4.0)),
+            Some(ControlId::VerticalHeart)
+        );
+        assert_eq!(
+            scene.control_at(CssPoint::new(783.0, (start + end) / 2.0)),
+            Some(ControlId::VerticalRail)
+        );
+    }
+
+    #[test]
     fn polygon_clip_hit_testing_uses_winding_instead_of_bounding_rectangles() {
         let points = [
             (0., 0.),
@@ -8645,6 +8743,7 @@ mod tests {
         page.primitives.push(DisplayCommand::HitRegion(HitRegion {
             rect: CssRect::new(0.0, 0.0, 100.0, 20.0),
             node: 7,
+            scroll_target: None,
             actor: Some(42),
             link: None,
             cursor: None,
@@ -8675,6 +8774,7 @@ mod tests {
             page.primitives.push(DisplayCommand::HitRegion(HitRegion {
                 rect: CssRect::new(10.0, y, 40.0, 30.0),
                 node,
+                scroll_target: None,
                 actor: None,
                 link: None,
                 cursor: None,
@@ -8699,6 +8799,7 @@ mod tests {
         page.primitives.push(DisplayCommand::HitRegion(HitRegion {
             rect,
             node: 7,
+            scroll_target: None,
             actor: Some(42),
             link: None,
             cursor: None,
@@ -8708,6 +8809,7 @@ mod tests {
         page.primitives.push(DisplayCommand::HitRegion(HitRegion {
             rect,
             node: crate::layout2::NO_NODE,
+            scroll_target: None,
             actor: None,
             link: None,
             cursor: None,

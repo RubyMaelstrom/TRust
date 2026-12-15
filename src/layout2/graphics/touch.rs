@@ -53,13 +53,7 @@ pub(super) fn record(builder: &mut Builder<'_>, node: NodeId, replaced: bool) {
     };
     let scroll_container = builder.scroll_tree.axes(node).into_iter().any(|axis| axis);
     let document_root = builder.dom.is_document_element(node);
-    let scroll_space = builder.scroll_tree.has_space(node);
-    let scroll_target = builder
-        .scroll_tree
-        .chain(node, true)
-        .find(|link| builder.scroll_indices.contains_key(&link.node))
-        .map(|link| link.node);
-    if action != crate::touch::TouchAction::Auto || scroll_space || document_root {
+    if action != crate::touch::TouchAction::Auto || scroll_container || document_root {
         builder
             .commands
             .push(DisplayCommand::TouchScope(crate::render::TouchScope {
@@ -67,8 +61,6 @@ pub(super) fn record(builder: &mut Builder<'_>, node: NodeId, replaced: bool) {
                 action,
                 scroll_container,
                 document_root,
-                scroll_space,
-                scroll_target,
             }));
     }
 }

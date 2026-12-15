@@ -3433,6 +3433,19 @@ async fn fetch_redirecting_inner(
     let mut timing_allowed = client.is_some();
     let mut cross_origin_response = false;
     for redirect_count in 0..=MAX_REDIRECTS {
+        // Fetch #potentially-override-response-for-a-request applies to the
+        // current URL, including after HTTP-redirect fetch. Reject a blocked
+        // subresource before service workers, the HTTP cache or CORS preflight.
+        if request
+            .fetch_metadata
+            .is_some_and(|m| m.destination != "document")
+            && is_ad_or_tracker_url(&request.url)
+        {
+            return Err(TimedFetchError::network(
+                "Subresource blocked by ad filter".into(),
+                navigation_start,
+            ));
+        }
         if let Some(policy) = &request.fetch_policy
             && policy.mode == RequestMode::SameOrigin
             && !same_origin(&policy.origin, &request.url)
@@ -10522,17 +10535,13 @@ fn data_frame_document(url: &Url) -> Option<String> {
     Some(decode_nested_document_body(url, content_type, &bytes, None).text)
 }
 
-/// Known ad / tracker network domains we neither fetch nor run. A terminal
-/// browser can't render ads and shouldn't pretend they loaded: running an ad
-/// SDK wastes the wire, leaks privacy, and triggers behaviours a single-view
-/// client can't satisfy — erome's age gate only takes its broken pop-under
-/// branch (content to a 2nd tab, ad to the main frame) when its ad SDK defines
-/// `window.NativeAd`; blocked, it takes the clean no-ad path and the page
-/// loads. This is the recognised ad-blocker category — host-based and GENERAL
-/// (every site benefits), NOT per-site special-casing. Matched by exact host
-/// or subdomain (`cdn.tsyndicate.com` matches `tsyndicate.com`).
+/// Ad and tracker hosts blocked for subresource requests. A rule covers the
+/// host and its subdomains. Blocking the VAST ad tag lets the player handle
+/// an unavailable ad before it selects or downloads the pre-roll media.
 const AD_TRACKER_HOSTS: &[&str] = &[
     "tsyndicate.com",
+    "rokavitynagejy.com",
+    "ad.twinrdengine.com",
     "magsrv.com",
     "pemsrv.com",
     "exoclick.com",
@@ -10559,12 +10568,16 @@ const AD_TRACKER_HOSTS: &[&str] = &[
     "adsterra.com",
 ];
 
-/// Whether `host` is, or is a subdomain of, a known ad/tracker network.
-pub(crate) fn is_ad_or_tracker_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    AD_TRACKER_HOSTS
-        .iter()
-        .any(|&d| h == d || h.ends_with(&format!(".{d}")))
+fn is_ad_or_tracker_url(url: &Url) -> bool {
+    let Some(Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    // HTTP(S) URL parsing already lowercases the domain.
+    let host = host.trim_end_matches('.');
+    AD_TRACKER_HOSTS.iter().any(|&rule| {
+        host.strip_suffix(rule)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    })
 }
 
 /// A public page must not pivot us into fetching subresources (scripts,
@@ -10589,9 +10602,7 @@ pub(crate) fn subresource_allowed(page: &Url, script: &Url) -> bool {
     if script.scheme() == "file" {
         return crate::file::allowed_from(page, script);
     }
-    if let Some(url::Host::Domain(d)) = script.host()
-        && is_ad_or_tracker_host(d)
-    {
+    if is_ad_or_tracker_url(script) {
         return false;
     }
     if page.host() == script.host() {
@@ -14026,6 +14037,7 @@ mod tests {
                         "/empty" => Some("/end#".into()),
                         "/clear-body" => Some("/body-done".into()),
                         "/credentials" => Some(format!("http://user@localhost:{port}/forbidden")),
+                        "/ad-tag" => Some("https://ad.twinrdengine.com/adraw".into()),
                         _ => None,
                     }
                 };
@@ -14109,6 +14121,19 @@ mod tests {
                     .contains("includes credentials")
             );
         }
+        let mut tag = request("/ad-tag");
+        let page = Url::parse(&base).unwrap();
+        set_fetch_metadata(&mut tag, &page, "empty", "same-origin");
+        // Same-origin mode also keeps a regression from contacting the live host.
+        tag.fetch_policy = Some(FetchPolicy {
+            origin: page,
+            mode: RequestMode::SameOrigin,
+            credentials: CredentialsMode::SameOrigin,
+        });
+        assert_eq!(
+            fetch_script(&tag).await.unwrap_err(),
+            "Subresource blocked by ad filter"
+        );
         assert!(
             !heads
                 .lock()
@@ -22676,27 +22701,53 @@ customElements.define('lit-counter', LitCounter);
 
     #[test]
     fn ad_and_tracker_networks_are_blocked() {
-        // Exact host and subdomains of a known ad/tracker network are blocked;
-        // unrelated hosts (even a lookalike that merely contains the name) are
-        // not. A terminal browser can't render ads — running their SDKs only
-        // breaks pages (erome's pop-under gate). General, host-based, no
-        // per-site sniffing.
-        assert!(is_ad_or_tracker_host("tsyndicate.com"));
-        assert!(is_ad_or_tracker_host("cdn.tsyndicate.com"));
-        assert!(is_ad_or_tracker_host("a.magsrv.com"));
-        assert!(is_ad_or_tracker_host("www.googletagmanager.com"));
-        assert!(!is_ad_or_tracker_host("example.com"));
-        assert!(!is_ad_or_tracker_host("nottsyndicate.com"));
-        assert!(!is_ad_or_tracker_host("tsyndicate.com.evil.example"));
-        let page = Url::parse("https://www.erome.com/").unwrap();
-        assert!(!subresource_allowed(
-            &page,
-            &Url::parse("https://cdn.tsyndicate.com/sdk/v1/n.js").unwrap()
-        ));
-        assert!(subresource_allowed(
-            &page,
-            &Url::parse("https://www.erome.com/js/main.js").unwrap()
-        ));
+        let page = Url::parse("https://publisher.example/album").unwrap();
+        for url in [
+            "https://tsyndicate.com/",
+            "https://cdn.tsyndicate.com/sdk/v1/n.js",
+            "https://a.magsrv.com/ad-provider.js",
+            "https://www.googletagmanager.com/gtag/js",
+            "https://rokavitynagejy.com/do2/zone/vast?categories=video",
+            "https://AD.TWINRDENGINE.COM./adraw?zone=video",
+        ] {
+            assert!(
+                !subresource_allowed(&page, &Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://nottsyndicate.com/",
+            "https://tsyndicate.com.evil.example/",
+            "https://publisher.example/player.js?host=ad.twinrdengine.com",
+            "https://v104.erome.com/album/video.mp4",
+        ] {
+            assert!(
+                subresource_allowed(&page, &Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ad_filter_applies_to_embeds_and_allows_top_level_navigation() {
+        let page = Url::parse("https://publisher.example/").unwrap();
+        let url = Url::parse("https://ad.twinrdengine.com/adraw").unwrap();
+        // Cache-only makes even the allowed navigation independent of the network.
+        for dest in ["empty", "video", "iframe"] {
+            let mut request = Request::subresource(url.clone(), &page, dest, None);
+            request.web.cache = "only-if-cached";
+            assert_eq!(
+                fetch(&request).await.unwrap_err(),
+                "Subresource blocked by ad filter"
+            );
+        }
+        let mut navigation = Request::get(url);
+        set_navigation_metadata(&mut navigation, Some(&page));
+        navigation.web.cache = "only-if-cached";
+        assert_eq!(
+            fetch(&navigation).await.unwrap_err(),
+            "HTTP cache miss for only-if-cached request"
+        );
     }
 
     #[tokio::test]

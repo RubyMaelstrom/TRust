@@ -21,6 +21,7 @@ fn fixture() -> (Scene, RichEditorPresentation, EditorVisual) {
         Primitive::HitRegion(HitRegion {
             rect: region,
             node: 11,
+            scroll_target: None,
             actor: Some(11),
             link: None,
             cursor: None,

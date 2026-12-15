@@ -681,6 +681,14 @@ const ADOPTED_ORDER_STRIDE: usize = 1 << 24;
 /// absolute URL) pairs, and every URL ever requested.
 type ImportRequests = (Vec<(NodeId, String)>, FxHashSet<String>);
 
+/// A scrollport containing the HTML main landmark takes precedence over
+/// a landmarkless app shell when placing the browser's page scrollbar.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PrincipalScroller {
+    Main,
+    AppShell,
+}
+
 pub struct Dom {
     nodes: arena::DenseIdMap<Node>,
     /// This arena's Document: the first node it allocated. A page's arena
@@ -4401,78 +4409,55 @@ impl Dom {
         self.overflow_axes(id)[0].user_scrollable()
     }
 
-    /// Whether this element clips its overflow on the BLOCK (vertical) axis —
-    /// `overflow-y: hidden|clip` (longhand, else the `overflow` shorthand's y
-    /// component, which defaults to x). On `html`/`body` this is the signal
-    /// that the VIEWPORT can't scroll the document (CSS Overflow L3 §3.1). Read
-    /// on the block axis only: the ubiquitous `overflow-x:hidden` "no sideways
-    /// scrollbar" trick must NOT read as a locked viewport.
-    fn clips_block_axis(&self, id: NodeId) -> bool {
-        matches!(
-            self.overflow_axes(id)[1],
-            crate::layout2::Overflow::Hidden | crate::layout2::Overflow::Clip
-        )
+    /// Whether a locked viewport has a main content scrollport at `id` for
+    /// browser-level scrolling controls. CSS Overflow 3 #overflow-propagation
+    /// determines whether the viewport itself accepts direct user scrolling.
+    pub fn is_principal_scroller(&self, id: NodeId) -> bool {
+        self.is_scroll_container(id)
+            && crate::layout2::viewport_overflow_disabled(self)[1]
+            && self.principal_scroller(id, true).is_some()
     }
 
-    /// Whether `id` is the page's PRINCIPAL scroll container — the one a LOCKED
-    /// viewport delegates document scrolling to (the SPA app-shell pattern where
-    /// `html`/`body` are `overflow:hidden` and one inner `overflow:auto` box
-    /// carries the main flow, e.g. Twitch's `root-scrollable` inside `<main>`).
-    /// It stays a genuine scroll `Region`, but the terminal presents it as "the
-    /// page": the main scrollbar reflects its position, the page-level scroll
-    /// gestures (wheel off a nested region, PgUp/PgDn, Home/End) drive it, and
-    /// its offset is user-locked across live re-renders (the page's own scroll
-    /// signal never resets it). Read purely from the page's declarations: CSS
-    /// Overflow §3.1 (the root element's overflow propagates to the viewport; if
-    /// the root is `visible` but `<body>` is not, the body's propagates) + HTML
-    /// sectioning landmarks (`<main>` is the dominant content, `<nav>`/`<aside>`
-    /// are complementary) — never the host.
-    ///
-    /// An upward walk from `id` to the root: a scroll-container ancestor ⇒ `id`
-    /// is NESTED ⇒ not principal (a real inner region); the nearest sectioning
-    /// landmark above `id` decides main-flow (`<main>`) vs a complementary
-    /// sidebar (`<nav>`/`<aside>`, stays a plain region); and the viewport must
-    /// be block-axis LOCKED. The outermost scroller carrying `<main>`, or the
-    /// sole content spine of a landmark-less shell, is the page scroller.
-    pub fn is_principal_scroller(&self, id: NodeId) -> bool {
-        if !self.is_scroll_container(id) {
-            return false;
+    /// Classify an element for the browser's scrolling controls when the
+    /// viewport is locked. HTML #the-main-element identifies dominant content.
+    /// An app shell without a landmark can use its sole content spine. The
+    /// terminal also allows siblings alongside the page's root content branch.
+    pub(crate) fn principal_scroller(
+        &self,
+        id: NodeId,
+        allow_root_siblings: bool,
+    ) -> Option<PrincipalScroller> {
+        if !self.is_scroll_container(id) || self.owner_document(id) != Some(self.document()) {
+            return None;
         }
-        let mut viewport_locked = false;
-        let mut in_main = false;
-        let mut landmark_seen = false;
+        let landmark_at = |node| match self.tag_name(node) {
+            tag @ Some("main" | "nav" | "aside") => tag,
+            _ => None,
+        };
+        let mut landmark = landmark_at(id);
         let mut cur = self.parent_composed(id);
         while let Some(p) = cur {
-            // A scroll-container ancestor ⇒ a nested inner region, never the page.
             if self.is_scroll_container(p) {
-                return false;
+                return None;
             }
-            match self.tag_name(p) {
-                Some("main") if !landmark_seen => {
-                    in_main = true;
-                    landmark_seen = true;
-                }
-                Some("nav" | "aside") if !landmark_seen => landmark_seen = true,
-                Some("html" | "body") if self.clips_block_axis(p) => viewport_locked = true,
-                _ => {}
-            }
+            landmark = landmark.or_else(|| landmark_at(p));
             cur = self.parent_composed(p);
         }
-        // Inside `<main>` the landmark is the signal. Landmark-LESS, the scroller
-        // is the page only when it is the SOLE content spine of the app shell
-        // (`<body><div>…<div overflow:auto>`) — otherwise two panels of a flex
-        // row would BOTH read as principal (the humantooth over-match).
-        // HTML #the-main-element allows presentation wrappers around main.
-        // The wrapper owning its scrollport carries the dominant content too;
-        // a header beside that wrapper must not disable page scrolling.
-        viewport_locked
-            && (in_main
-                || (!landmark_seen
-                    && (self.tag_name(id) == Some("main")
-                        || self.descendants(id).into_iter().any(|node| {
-                            self.tag_name(node) == Some("main") && !self.is_hidden(node)
-                        })
-                        || self.is_sole_spine_to_body(id))))
+        match landmark {
+            Some("main") => Some(PrincipalScroller::Main),
+            Some(_) => None,
+            None if self
+                .descendants(id)
+                .into_iter()
+                .any(|node| self.tag_name(node) == Some("main") && !self.is_hidden(node)) =>
+            {
+                Some(PrincipalScroller::Main)
+            }
+            None if self.is_sole_spine_to_body(id, allow_root_siblings) => {
+                Some(PrincipalScroller::AppShell)
+            }
+            None => None,
+        }
     }
 
     /// Whether every ancestor between `id` and `<body>`/`<html>` has `id`'s
@@ -4480,12 +4465,12 @@ impl Dom {
     /// content spine of the app shell, not one column among siblings. A
     /// landmark-less locked-viewport page promotes its scroller to the principal
     /// (page) scroller only when it is this sole spine.
-    fn is_sole_spine_to_body(&self, id: NodeId) -> bool {
+    fn is_sole_spine_to_body(&self, id: NodeId, allow_root_siblings: bool) -> bool {
         let mut child = id;
         let mut cur = self.parent_composed(id);
         while let Some(p) = cur {
-            // Reaching the document root ends the spine (body/html carry the page).
-            if matches!(self.tag_name(p), Some("body" | "html")) {
+            let root = matches!(self.tag_name(p), Some("body" | "html"));
+            if root && allow_root_siblings {
                 return true;
             }
             // `p` must have no rendered box child other than the one we came from.
@@ -4495,6 +4480,9 @@ impl Dom {
                 .any(|c| c != child && self.renders_as_box(c))
             {
                 return false;
+            }
+            if root {
+                return true;
             }
             child = p;
             cur = self.parent_composed(p);

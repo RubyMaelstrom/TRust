@@ -122,6 +122,7 @@ pub(super) fn paint(
         builder.commands.push(DisplayCommand::HitRegion(HitRegion {
             rect: content,
             node,
+            scroll_target: builder.hit_scroll_target(node),
             actor: interaction_actor(dom, node),
             link: link.clone(),
             cursor: cursor_value(dom, node),
@@ -290,6 +291,7 @@ fn paint_part(
         builder.commands.push(DisplayCommand::HitRegion(HitRegion {
             rect,
             node,
+            scroll_target: builder.hit_scroll_target(node),
             actor: interaction_actor(dom, node),
             link: link.clone(),
             cursor: style.value(dom, "cursor"),

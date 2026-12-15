@@ -1218,6 +1218,56 @@ struct ImageScheduleKey {
 struct HeartDrag {
     axis: ScrollbarAxis,
     pointer_offset: f32,
+    scrollport: Option<usize>,
+    generation: u64,
+}
+
+impl HeartDrag {
+    fn begin(
+        scene: &Scene,
+        control: ControlId,
+        point: CssPoint,
+        generation: u64,
+    ) -> Option<(Self, bool)> {
+        let (axis, thumb, scrollport) = match control {
+            ControlId::VerticalHeart | ControlId::VerticalRail => {
+                scene.vertical_heart_fraction(0.0)?;
+                (
+                    ScrollbarAxis::Vertical,
+                    ControlId::VerticalHeart,
+                    scene.principal_scrollport().map(|container| container.node),
+                )
+            }
+            ControlId::HorizontalHeart | ControlId::HorizontalRail => {
+                scrollbar_fraction(0.0, scene.page_size.width, scene.content_viewport.width)?;
+                (ScrollbarAxis::Horizontal, ControlId::HorizontalHeart, None)
+            }
+            _ => return None,
+        };
+        let on_rail = control != thumb;
+        let pointer_offset = if on_rail {
+            0.0
+        } else {
+            let rect = scene
+                .controls
+                .iter()
+                .find(|region| region.id == thumb)?
+                .rect;
+            match axis {
+                ScrollbarAxis::Vertical => point.y - (rect.y + rect.height / 2.0),
+                ScrollbarAxis::Horizontal => point.x - (rect.x + rect.width / 2.0),
+            }
+        };
+        Some((
+            Self {
+                axis,
+                pointer_offset,
+                scrollport,
+                generation,
+            },
+            on_rail,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2920,12 +2970,9 @@ impl DesktopWindow {
             .tab
             .loading_started
             .map_or(0.0, |started| heartbeat_energy(now.duration_since(started)));
-        let actual_vertical = scrollbar_fraction(
-            self.tab.browser.interaction().scroll.y,
-            scene.page_size.height,
-            scene.content_viewport.height,
-        )
-        .or_else(|| (scene.page_size.height > 0.0 || loading).then_some(0.0));
+        let actual_vertical = scene
+            .vertical_heart_fraction(self.tab.browser.interaction().scroll.y)
+            .or_else(|| (scene.page_size.height > 0.0 || loading).then_some(0.0));
         let actual_horizontal = scrollbar_fraction(
             self.tab.browser.interaction().scroll.x,
             scene.page_size.width,
@@ -9154,8 +9201,8 @@ impl DesktopWindow {
             self.dispatch(UserAction::PointerMove(point));
         }
         let mut visual_changed = false;
-        if self.tab.heart_drag.is_some() {
-            self.seek_heart_drag(point);
+        if let Some(drag) = self.tab.heart_drag {
+            self.seek_heart_drag(drag, point);
             self.apply_cursor_icon(CursorIcon::Grabbing);
             return;
         }
@@ -9622,65 +9669,21 @@ impl DesktopWindow {
             return;
         }
         let scrollbar_press = self.scene.as_ref().and_then(|scene| {
-            let control = scene.control_at(self.pointer)?;
-            let (axis, heart_control, on_heart) = match control {
-                ControlId::VerticalHeart => {
-                    (ScrollbarAxis::Vertical, ControlId::VerticalHeart, true)
-                }
-                ControlId::VerticalRail => {
-                    (ScrollbarAxis::Vertical, ControlId::VerticalHeart, false)
-                }
-                ControlId::HorizontalHeart => {
-                    (ScrollbarAxis::Horizontal, ControlId::HorizontalHeart, true)
-                }
-                ControlId::HorizontalRail => {
-                    (ScrollbarAxis::Horizontal, ControlId::HorizontalHeart, false)
-                }
-                _ => return None,
-            };
-            let scrollable = match axis {
-                ScrollbarAxis::Vertical => {
-                    scene.page_size.height > scene.content_viewport.height + f32::EPSILON
-                }
-                ScrollbarAxis::Horizontal => {
-                    scene.page_size.width > scene.content_viewport.width + f32::EPSILON
-                }
-            };
-            if !scrollable {
-                return None;
-            }
-            let center = scene
-                .controls
-                .iter()
-                .find(|region| region.id == heart_control)
-                .map(|region| {
-                    CssPoint::new(
-                        region.rect.x + region.rect.width / 2.0,
-                        region.rect.y + region.rect.height / 2.0,
-                    )
-                })
-                .unwrap_or(self.pointer);
-            let pointer_offset = if on_heart {
-                match axis {
-                    ScrollbarAxis::Vertical => self.pointer.y - center.y,
-                    ScrollbarAxis::Horizontal => self.pointer.x - center.x,
-                }
-            } else {
-                0.0
-            };
-            Some((axis, pointer_offset, on_heart))
+            HeartDrag::begin(
+                scene,
+                scene.control_at(self.pointer)?,
+                self.pointer,
+                self.tab.browser.document_generation(),
+            )
         });
-        if let Some((axis, pointer_offset, on_heart)) = scrollbar_press {
+        if let Some((drag, on_rail)) = scrollbar_press {
             self.cancel_heart_glide();
-            self.tab.heart_drag = Some(HeartDrag {
-                axis,
-                pointer_offset,
-            });
-            if !on_heart {
+            self.tab.heart_drag = Some(drag);
+            if on_rail {
                 // A rail press is an instant user scroll to that track
                 // fraction. Keeping the drag capture makes press-and-scrub a
                 // natural extension of the same CSSOM View scroll operation.
-                self.seek_heart_drag(self.pointer);
+                self.seek_heart_drag(drag, self.pointer);
             }
             self.apply_cursor_icon(CursorIcon::Grabbing);
             self.request_redraw();
@@ -9771,10 +9774,11 @@ impl DesktopWindow {
             return;
         }
         let mut remaining = page_wheel_delta(delta, self.metrics.scale_factor);
-        let chain = self
+        let (target_hint, chain) = self
             .scene
             .as_ref()
-            .map_or_else(Vec::new, |scene| scene.scroll_chain_at(self.pointer));
+            .map(|scene| scene.wheel_target_at(self.pointer))
+            .unwrap_or_default();
         if self.tab.browser.page_is_live() {
             let Some(scene) = &self.scene else { return };
             if !scene.content_viewport.contains(self.pointer) {
@@ -9782,7 +9786,7 @@ impl DesktopWindow {
             }
             let actor_default = self.tab.browser.wheel_needs_actor_default();
             let input = trust::js::WheelInput {
-                target_hint: scene.page_hit_at(self.pointer).and_then(|hit| hit.actor),
+                target_hint,
                 position: CssPoint::new(
                     self.pointer.x - scene.content_viewport.x,
                     self.pointer.y - scene.content_viewport.y,
@@ -9828,20 +9832,8 @@ impl DesktopWindow {
                 container.offset = *offset;
             }
             let (next, residual) = scroll_container_delta(&container, remaining);
-            let changed = next != container.offset;
-            if changed {
-                if let Some(cache) = &mut self.tab.page_layout {
-                    cache.scroll_offsets.insert(key, next);
-                }
-                self.tab.image_schedule_key = None;
-                self.dispatch(UserAction::SetNestedScroll {
-                    actor: container.actor,
-                    top: next.y,
-                    left: next.x,
-                });
-                // Retained content updates immediately through composition.
-                // A textarea's visible lines update with the actor's paint.
-                self.request_redraw();
+            if next != container.offset {
+                self.set_nested_scroll_offset(container.node, container.actor, next);
             }
             // CSS Overflow 3 §2.3 and CSSOM View's scrolling model allow a
             // user scroll to continue to the ancestor scrollport when the
@@ -9863,10 +9855,10 @@ impl DesktopWindow {
         )));
     }
 
-    fn seek_heart_drag(&mut self, point: CssPoint) {
-        let Some(drag) = self.tab.heart_drag else {
+    fn seek_heart_drag(&mut self, drag: HeartDrag, point: CssPoint) {
+        if drag.generation != self.tab.browser.document_generation() {
             return;
-        };
+        }
         let Some(scene) = &self.scene else { return };
         let content = scene.content_viewport;
         let current = self.tab.browser.interaction().scroll;
@@ -9876,6 +9868,26 @@ impl DesktopWindow {
                     scene.page_size.width > scene.content_viewport.width + f32::EPSILON;
                 let (start, end) = vertical_heart_track(content, reserve_corner);
                 let fraction = scrollbar_track_fraction(point.y - drag.pointer_offset, start, end);
+                let principal = scene.principal_scrollport();
+                if principal.map(|container| container.node) != drag.scrollport {
+                    return;
+                }
+                if let Some(container) = principal {
+                    let [_, (min, max)] = container.scroll_limits();
+                    let actor = container.actor;
+                    let node = container.node;
+                    let key = actor.unwrap_or(node);
+                    let offset = actor
+                        .and_then(|actor| self.tab.browser.interaction().nested_scroll.get(&actor))
+                        .or_else(|| self.tab.page_layout.as_ref()?.scroll_offsets.get(&key))
+                        .copied()
+                        .unwrap_or(container.offset);
+                    let next = CssPoint::new(offset.x, min + fraction * (max - min));
+                    if next != offset {
+                        self.set_nested_scroll_offset(node, actor, next);
+                    }
+                    return;
+                }
                 CssPoint::new(
                     current.x,
                     scrollbar_position(fraction, scene.page_size.height, content.height),
@@ -9892,6 +9904,18 @@ impl DesktopWindow {
             }
         };
         self.dispatch(UserAction::SetViewportScroll(target));
+    }
+
+    fn set_nested_scroll_offset(&mut self, node: usize, actor: Option<usize>, offset: CssPoint) {
+        if let Some(cache) = &mut self.tab.page_layout {
+            cache.scroll_offsets.insert(actor.unwrap_or(node), offset);
+        }
+        self.tab.image_schedule_key = None;
+        self.dispatch(UserAction::SetNestedScroll {
+            actor,
+            top: offset.y,
+            left: offset.x,
+        });
     }
 
     fn scroll_to_fragment(&mut self) {
@@ -13209,6 +13233,67 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no run {text:?}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Wayland for the native event-loop proxy; creates no window"]
+    async fn native_vertical_heart_drags_the_principal_scrollport() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        builder.with_any_thread(true).with_wayland();
+        let event_loop = builder.build().unwrap();
+        let mut app = static_page_app(
+            &event_loop,
+            r#"<!doctype html><style>
+               html{overflow:hidden} body{margin:0}
+               #reading{height:200px;overflow:auto}
+               </style><header style='height:40px'>Header</header>
+               <main><div id=reading><div style='height:800px'>Reading</div></div></main>"#,
+        );
+        let mut scene = app.scene.take().unwrap();
+        let node = scene.principal_scrollport().unwrap().node;
+        let [_, (_, bottom)] = scene.principal_scrollport().unwrap().scroll_limits();
+        let snapshot = app.tab.browser.snapshot();
+        let chrome = ChromeModel {
+            heart: app.heart_visual(&scene, &snapshot),
+            ..ChromeModel::default()
+        };
+        paint_desktop_overlay(&mut scene, &snapshot, &chrome);
+        let thumb = scene
+            .controls
+            .iter()
+            .find(|control| control.id == ControlId::VerticalHeart)
+            .unwrap()
+            .rect;
+        let x = thumb.x + thumb.width / 2.0;
+        let (start, end) = vertical_heart_track(scene.content_viewport, false);
+        app.scene = Some(scene);
+        let offset =
+            |app: &DesktopWindow| app.tab.page_layout.as_ref().unwrap().scroll_offsets[&node];
+
+        app.pointer = CssPoint::new(x, start + 5.0);
+        app.handle_pointer_button(ElementState::Pressed, MouseButton::Left);
+        app.pointer_moved(None, CssPoint::new(x, end + 5.0));
+        app.handle_pointer_button(ElementState::Released, MouseButton::Left);
+        assert_eq!(offset(&app), CssPoint::new(0.0, bottom));
+        assert_eq!(app.tab.browser.interaction().scroll, CssPoint::default());
+
+        let touch = |app: &mut DesktopWindow, phase, y| {
+            app.handle_touch(winit::event::Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location: winit::dpi::PhysicalPosition::new(f64::from(x), f64::from(y)),
+                force: None,
+                id: 123,
+            });
+        };
+        touch(&mut app, TouchPhase::Started, (start + end) / 2.0);
+        assert_eq!(offset(&app), CssPoint::new(0.0, bottom / 2.0));
+        touch(&mut app, TouchPhase::Moved, start);
+        touch(&mut app, TouchPhase::Ended, start);
+        assert_eq!(offset(&app), CssPoint::default());
+        assert_eq!(app.tab.browser.interaction().scroll, CssPoint::default());
     }
 
     #[cfg(target_os = "linux")]

@@ -25,12 +25,10 @@ impl Scene {
         point: CssPoint,
         parents: &HashMap<usize, usize>,
     ) -> Option<TouchTarget> {
-        if !self.content_viewport.contains(point) {
-            return None;
-        }
         // Include ordinary elements; native activation hit testing deliberately
         // skips those, but touch-action is independent of clickability.
-        let hit = self.page_element_hits_at(point).into_iter().next()?;
+        let (region, transform) = self.element_region_at(point)?;
+        let hit = region.page_hit(transform);
         let mut path = Vec::new();
         let mut ancestors = HashSet::new();
         let mut current = Some(hit.node);
@@ -75,21 +73,8 @@ impl Scene {
             .filter(|(_, entries)| entries.len() == 1)
             .map(|(&node, entries)| (node, entries[0].1))
             .collect();
-        let scroll_target = path
-            .iter()
-            .find_map(|node| {
-                scopes
-                    .get(node)?
-                    .iter()
-                    .find_map(|(scope, _)| scope.scroll_space.then_some(scope.scroll_target))
-            })
-            .flatten();
-        let scroll_chain = scroll_target
-            .and_then(|node| {
-                self.page_scroll_containers
-                    .iter()
-                    .find(|container| container.node == node)
-            })
+        let scroll_chain = self
+            .scrollport_for_hit(region)
             .map_or_else(Vec::new, |container| {
                 std::iter::once(container.node)
                     .chain(container.ancestors.iter().copied())

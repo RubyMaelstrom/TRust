@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Document replacement and embedded HTML</title>
+<pre id="out">Waiting for child</pre>
+<object id="external" data="child.html" type="text/html" width="180" height="70">Object fallback</object>
+<script>
+const f = document.createElement("iframe");
+const obj = document.getElementById("external");
+let before, oldDoc, beforeURL, inheritedBase;
+f.onload = () => {
+  if (!f.contentDocument?.getElementById("marker")) return;
+  setTimeout(() => {
+    const now = f.contentWindow;
+    document.getElementById("out").textContent = JSON.stringify({
+      inheritedBase, beforeURL, afterURL: f.contentDocument.URL,
+      changedDoc: oldDoc !== f.contentDocument,
+      changedHistory: before !== now.history,
+      svgGetter: typeof f.getSVGDocument,
+      objectDocument: String(obj.contentDocument?.getElementById("marker")?.textContent),
+      objectWindow: typeof obj.contentWindow
+    },null,2);
+  }, 400);
+};
+document.body.appendChild(f);
+before = f.contentWindow.history;
+oldDoc = f.contentDocument;
+beforeURL = oldDoc.URL;
+const base = oldDoc.createElement("base");
+base.setAttribute("href", "relative");
+inheritedBase = base.href === new URL("relative", document.URL).href;
+f.src = "child.html";
+</script>

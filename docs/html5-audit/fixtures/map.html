@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Image map hit test</title>
+<style>body{margin:0} img{display:block;width:160px;height:80px}</style>
+<img id="picture" alt="Two destinations" usemap="#places" width="160" height="80"
+  src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='80'%3E%3Crect width='160' height='80' fill='teal'/%3E%3C/svg%3E">
+<map name="places">
+  <area shape="rect" coords="0,0,79,79" alt="West" href="#west" id="west">
+  <area shape="default" alt="East" href="#east" id="east">
+  <p id="legend">Visible legend</p>
+</map>
+<p id="result">Click each half</p>
+<script>
+const log = [];
+function record(e) {
+  e.preventDefault();
+  log.push(e.target.id);
+  const img = document.getElementById("picture");
+  document.getElementById("result").textContent = JSON.stringify({
+    pixels: img.naturalWidth, areas: document.querySelector("map").areas.length, log
+  });
+}
+for (const target of document.querySelectorAll("img,area")) target.onclick = record;
+</script>

@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Parser insertion point</title>
+<script>
+document.write("<i id='written'>Inserted</i>");
+const during = [
+  document.body?.firstElementChild?.localName,
+  document.getElementById("written")?.textContent,
+  Boolean(document.getElementById("later"))
+];
+</script>
+<pre id="later"></pre>
+<script>
+document.getElementById("later").textContent = JSON.stringify({
+  during, after: document.body.firstElementChild?.localName
+});
+</script>

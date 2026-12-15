@@ -347,6 +347,7 @@ fn append_media_controls(
     commands.push(Primitive::HitRegion(HitRegion {
         rect: layout.bar,
         node: hit.node,
+        scroll_target: hit.scroll_target,
         actor: hit.actor,
         link: None,
         cursor: Some("default".into()),
@@ -873,6 +874,7 @@ mod tests {
                 Primitive::HitRegion(HitRegion {
                     rect: CssRect::new(100., 0., 100., 100.),
                     node: 7,
+                    scroll_target: None,
                     actor: None,
                     cursor: None,
                     link: None,

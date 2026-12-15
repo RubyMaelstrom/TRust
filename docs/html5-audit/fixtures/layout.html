@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Element rendering</title>
+<style>
+  .word { width: 6ch; font: 16px/20px monospace }
+  .box { font: 16px/20px sans-serif }
+</style>
+<div id="plain" class="word">aaaaabbbbb</div>
+<div id="split" class="word">aaaaa<wbr>bbbbb</div>
+<div class="box">
+  <progress id="bar" value="1" max="2"></progress>
+  <meter id="gauge" value="0.5"></meter>
+  <ruby id="ruby"><span id="base">A</span><rp>(</rp><rt id="note">B</rt><rp>)</rp></ruby>
+  <ruby>C<rt>D</rt></ruby>
+  <math id="formula"><mi>x</mi><mo>+</mo><mn>2</mn></math>
+  <svg id="vector" width="50" height="20"><rect width="50" height="20" fill="teal"/></svg>
+</div>
+<input id="secret" type="hidden" style="display:grid">
+<dialog id="closed">Closed dialog</dialog>
+<div id="find" hidden="until-found" style="height:24px">Searchable text</div>
+<object id="image" type="image/png" data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">Object fallback</object>
+<img id="control" alt="PNG control" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">
+<pre id="result"></pre>
+<script>
+const byId = id => document.getElementById(id);
+window.onload = () => {
+  const report = [];
+  for (const id of ["plain","split","bar","gauge","base","note","formula","vector"]) {
+    const r = byId(id).getBoundingClientRect();
+    report.push(id+" "+[r.width,r.height,r.top].map(Math.round).join(" "));
+  }
+  report.push("values "+[byId("bar").position, byId("gauge").value, byId("control").naturalWidth]);
+  for (const id of ["secret","closed","find"]) {
+    const el = byId(id), style = getComputedStyle(el);
+    report.push(id+" "+[style.display, style.contentVisibility, el.getClientRects().length].join(" "));
+  }
+  byId("result").textContent = report.join("\n");
+};
+</script>

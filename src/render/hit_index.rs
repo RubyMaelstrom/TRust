@@ -474,16 +474,7 @@ impl PageHitIndex {
             let entry = &self.entries[entry];
             let region = &entry.region;
             seen.insert(region.node);
-            hits.push(PageHit {
-                rect: transformed_bounds(
-                    region.rect,
-                    self.world[entry.space.dynamic].then(entry.space.local),
-                ),
-                node: region.node,
-                actor: region.actor,
-                link: region.link.clone(),
-                cursor: region.cursor.clone(),
-            });
+            hits.push(region.page_hit(self.world[entry.space.dynamic].then(entry.space.local)));
         }
         hits
     }
@@ -583,6 +574,7 @@ mod tests {
         Primitive::HitRegion(HitRegion {
             rect,
             node,
+            scroll_target: None,
             actor: Some(node),
             link: None,
             cursor: None,

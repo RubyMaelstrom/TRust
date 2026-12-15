@@ -140,7 +140,7 @@ impl DesktopWindow {
                     .then(|| self.touch_scrollbar_start(target, point))
                     .flatten()
                 {
-                    self.touch_scrollbar_move(drag, point);
+                    self.seek_heart_drag(drag, point);
                     Route::Scrollbar(drag)
                 } else {
                     Route::Browser {
@@ -325,7 +325,7 @@ impl DesktopWindow {
                     self.touch_browser_tap(*target, point);
                 }
             }
-            Route::Scrollbar(drag) => self.touch_scrollbar_move(*drag, point),
+            Route::Scrollbar(drag) => self.seek_heart_drag(*drag, point),
             Route::Terminal(gesture) => {
                 if let PanUpdate::Scroll { delta, .. } = gesture.update(point) {
                     if let Some(terminal) = &mut self.tab.terminal {
@@ -408,40 +408,14 @@ impl DesktopWindow {
         let BrowserTarget::Control(control) = target else {
             return None;
         };
-        let (axis, heart) = match control {
-            ControlId::VerticalHeart | ControlId::VerticalRail => {
-                (ScrollbarAxis::Vertical, ControlId::VerticalHeart)
-            }
-            ControlId::HorizontalHeart | ControlId::HorizontalRail => {
-                (ScrollbarAxis::Horizontal, ControlId::HorizontalHeart)
-            }
-            _ => return None,
-        };
-        let scene = self.scene.as_ref()?;
-        let offset = if control == heart {
-            let rect = scene
-                .controls
-                .iter()
-                .find(|region| region.id == heart)?
-                .rect;
-            match axis {
-                ScrollbarAxis::Vertical => point.y - (rect.y + rect.height / 2.0),
-                ScrollbarAxis::Horizontal => point.x - (rect.x + rect.width / 2.0),
-            }
-        } else {
-            0.0
-        };
+        let (drag, _) = HeartDrag::begin(
+            self.scene.as_ref()?,
+            control,
+            point,
+            self.tab.browser.document_generation(),
+        )?;
         self.cancel_heart_glide();
-        Some(HeartDrag {
-            axis,
-            pointer_offset: offset,
-        })
-    }
-
-    fn touch_scrollbar_move(&mut self, drag: HeartDrag, point: CssPoint) {
-        let mouse_drag = self.tab.heart_drag.replace(drag);
-        self.seek_heart_drag(point);
-        self.tab.heart_drag = mouse_drag;
+        Some(drag)
     }
 
     fn scroll_touch(
@@ -482,16 +456,7 @@ impl DesktopWindow {
             }
             let (next, residual) = scroll_container_delta(&container, vector(inverse, remaining));
             if next != container.offset {
-                if let Some(page) = &mut self.tab.page_layout {
-                    page.scroll_offsets.insert(key, next);
-                }
-                self.tab.image_schedule_key = None;
-                self.dispatch(UserAction::SetNestedScroll {
-                    actor: container.actor,
-                    top: next.y,
-                    left: next.x,
-                });
-                self.request_redraw();
+                self.set_nested_scroll_offset(container.node, container.actor, next);
             }
             remaining = vector(basis, residual);
             if remaining.x.abs() <= f32::EPSILON && remaining.y.abs() <= f32::EPSILON {

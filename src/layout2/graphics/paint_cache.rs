@@ -23,7 +23,7 @@
 //! 3. Lookups into the builder's per-document tables, recorded while the
 //!    chunk was built and re-evaluated on reuse ([`Read`]): the scroll/clip
 //!    chain (including legacy `clip:rect()`) of each node it asked about,
-//!    the replaced-element border boxes,
+//!    each hit region's nearest scrollport, the replaced-element border boxes,
 //!    the clip extent, and image sizes and SVG ratios.
 //! 4. The Dom state of the nodes the fragment names. The paint journal
 //!    (`dom::paint_journal`) lists the nodes whose state may have changed;
@@ -154,6 +154,7 @@ pub(super) enum Read {
     /// only leaves that read the changed clip, rather than dropping every
     /// cached leaf when a clipped label moves with a progress indicator.
     LegacyClip(NodeId, Option<CssRect>),
+    ScrollTarget(NodeId, Option<NodeId>),
     ReplacedBorder(NodeId, Option<CssRect>),
     /// The finite extent used for an unbounded clip edge.
     ClipExtent(CssRect),
@@ -211,7 +212,8 @@ impl Recording {
                     ..
                 },
             ) => a == b && x == y,
-            (Read::LegacyClip(a, _), Read::LegacyClip(b, _)) => a == b,
+            (Read::LegacyClip(a, _), Read::LegacyClip(b, _))
+            | (Read::ScrollTarget(a, _), Read::ScrollTarget(b, _)) => a == b,
             (Read::ReplacedBorder(a, _), Read::ReplacedBorder(b, _)) => a == b,
             (Read::ClipExtent(_), Read::ClipExtent(_)) => true,
             (Read::ImageSize(a, _), Read::ImageSize(b, _)) => a == b,
@@ -1070,6 +1072,7 @@ fn reads_valid(reads: &[Read], builder: &Builder<'_>) -> bool {
             links,
         } => builder.scroll_chain_links(*node, *include_node) == *links,
         Read::LegacyClip(node, value) => builder.legacy_clip(*node) == *value,
+        Read::ScrollTarget(node, target) => builder.input_scroll_target(*node) == *target,
         Read::ReplacedBorder(node, rect) => {
             builder.replaced_border_boxes.get(node).copied() == *rect
         }

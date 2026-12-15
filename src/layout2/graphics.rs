@@ -924,6 +924,30 @@ impl<'a> Builder<'a> {
         });
     }
 
+    fn hit_scroll_target(&self, node: NodeId) -> Option<NodeId> {
+        let target = self.input_scroll_target(node);
+        if let Some(recording) = self.recording.borrow_mut().as_mut() {
+            recording.read(paint_cache::Read::ScrollTarget(node, target));
+        }
+        target
+    }
+
+    fn input_scroll_target(&self, node: NodeId) -> Option<NodeId> {
+        if self.scroll_indices.is_empty() {
+            return None;
+        }
+        // CSS Overscroll Behavior #scroll-chain follows containing blocks.
+        // Inline hits without a box of their own use their flat parent's space.
+        let mut owner = node;
+        while owner != NO_NODE && !self.scroll_tree.has_space(owner) {
+            owner = self.dom.parent_flat(owner)?;
+        }
+        self.scroll_tree
+            .chain(owner, true)
+            .find(|link| self.scroll_indices.contains_key(&link.node))
+            .map(|link| link.node)
+    }
+
     fn scroll_actor(&self, node: NodeId) -> Option<NodeId> {
         if self.dom.render_live() {
             Some(node)
@@ -936,6 +960,12 @@ impl<'a> Builder<'a> {
 
     fn add_scroll_container(&mut self, mut container: ScrollContainer) {
         let node = container.node;
+        // CSS Overflow 3 #scroll-visibility also applies to a wheel over a
+        // visible descendant. Keep the scrollport for programmatic scrolling.
+        if self.dom.visibility_hidden(node) {
+            container.horizontal = false;
+            container.vertical = false;
+        }
         container.reverse = super::overflow::scroll_reverse(self.dom, node);
         container.contain_overscroll =
             ["overscroll-behavior-x", "overscroll-behavior-y"].map(|property| {
@@ -1330,6 +1360,25 @@ fn paint_once(
     let width = width.max(viewport_w).max(0.);
     let height = height.max(flow_bottom).max(viewport_h).max(0.);
     let locked = viewport_overflow_disabled(dom);
+    if locked[1]
+        && let Some((_, principal)) = builder
+            .scroll_containers
+            .iter_mut()
+            .filter(|container| {
+                container.vertical
+                    && container.textarea.is_none()
+                    && container.viewport.width > 0.0
+                    && container.viewport.height > 0.0
+                    && container.content.height - container.viewport.height > f32::EPSILON
+            })
+            .filter_map(|container| {
+                dom.principal_scroller(container.node, false)
+                    .map(|kind| (kind, container))
+            })
+            .min_by_key(|(kind, _)| *kind)
+    {
+        principal.principal = true;
+    }
     let mut paint = PagePaint {
         width,
         height,
@@ -2224,7 +2273,7 @@ fn paint_fragment_in_scope(
     let skips_contents = fragment.paint.skips_contents
         || (matches!(style, Some(PaintStyle::Element(_)))
             && builder.content_skipped(style_node, true));
-    // For clipping, the backdrop is a root sibling (CSS Position 4 #backdrop).
+    // The backdrop is a root sibling for both clipping and scrolling (CSS Position 4 #backdrop).
     let clip_node = if matches!(style, Some(PaintStyle::Pseudo(_, PseudoEl::Backdrop))) {
         NO_NODE
     } else {
@@ -2401,6 +2450,7 @@ fn paint_fragment_in_scope(
             builder.commands.push(DisplayCommand::HitRegion(HitRegion {
                 rect,
                 node,
+                scroll_target: builder.hit_scroll_target(clip_node),
                 actor: interaction_actor(builder.dom, node),
                 link,
                 cursor: style.value(builder.dom, "cursor"),
@@ -3101,6 +3151,7 @@ fn paint_fragment_in_scope(
                         DisplayCommand::HitRegion(HitRegion {
                             rect,
                             node,
+                            scroll_target: builder.hit_scroll_target(node),
                             actor: interaction_actor(builder.dom, node),
                             link: piece.item.link.clone(),
                             cursor: cursor_value(builder.dom, style_node),
@@ -3245,6 +3296,7 @@ fn paint_atomic_box(
         builder.commands.push(DisplayCommand::HitRegion(HitRegion {
             rect,
             node,
+            scroll_target: builder.hit_scroll_target(node),
             actor: interaction_actor(builder.dom, node),
             link,
             cursor: cursor_value(builder.dom, node),
@@ -6828,6 +6880,7 @@ fn push_label_hit_region(
             DisplayCommand::HitRegion(HitRegion {
                 rect,
                 node,
+                scroll_target: builder.hit_scroll_target(node),
                 actor: interaction_actor(builder.dom, node),
                 link: piece.item.link.clone(),
                 cursor: cursor_value(builder.dom, style_node),
@@ -13042,6 +13095,68 @@ mod tests {
                 assert_eq!(layout.paint.height, 1200.);
             }
         }
+    }
+
+    #[test]
+    fn locked_viewport_identifies_the_visible_main_content_scrollport() {
+        for (overflow, visibility, principal) in [
+            ("hidden", "visible", true),
+            ("hidden", "hidden", false),
+            ("auto", "visible", false),
+        ] {
+            let (dom, layout) = render_fixture(&format!(
+                r#"<!doctype html><style>
+                   html{{overflow:{overflow}}} body{{margin:0}}
+                   #sidebar,.panel{{height:80px;overflow:auto}}
+                   #reading{{height:400px;overflow:auto;visibility:{visibility}}}
+                   #nested{{height:100px;overflow:auto;visibility:visible}}
+                   </style>
+                   <aside id=sidebar><div style='height:300px'></div></aside>
+                   <div id=first class=panel><div style='height:300px'></div></div>
+                   <div id=second class=panel><div style='height:300px'></div></div>
+                   <main><div id=reading>
+                     <div id=nested><div style='height:300px'></div></div>
+                     <div style='height:900px'></div>
+                   </div></main>
+                   <div style='height:900px'></div>"#
+            ));
+            let get = |id| {
+                let node = dom.get_by_id(id).unwrap();
+                layout
+                    .paint
+                    .scroll_containers
+                    .iter()
+                    .find(|container| container.node == node)
+                    .unwrap()
+            };
+            assert_eq!(
+                get("reading").principal,
+                principal,
+                "{overflow}; {visibility}"
+            );
+            assert!(!get("sidebar").principal);
+            assert!(!get("nested").principal);
+            assert!(!get("first").principal);
+            assert!(!get("second").principal);
+            if overflow == "hidden" {
+                assert_eq!(layout.paint.user_scroll_size.unwrap().height, 600.0);
+                assert!(layout.paint.height > 600.0);
+            }
+        }
+        let (dom, layout) = render_fixture(
+            r#"<!doctype html><style>body{overflow:hidden}</style>
+               <div><div id=reading style='height:400px;overflow:auto'>
+                 <div style='height:900px'></div>
+               </div></div>"#,
+        );
+        let reading = dom.get_by_id("reading").unwrap();
+        assert!(
+            layout
+                .paint
+                .scroll_containers
+                .iter()
+                .any(|container| { container.node == reading && container.principal })
+        );
     }
 
     #[test]

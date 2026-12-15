@@ -1,0 +1,382 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTML interface census</title>
+<style>body{max-width:78em;margin:2em auto;font:16px/1.45 sans-serif}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<h1>HTML interface census</h1>
+<p>Run over loopback HTTP for both realms. This compares exposed names with the HTML source snapshot c4aab9ee4477. The input lists use @ for instance properties, + for statics and () for calls. Ordinary names are tested through the prototype chain.</p>
+<pre id="output">Waiting for results</pre>
+<script>
+"use strict";
+const tags = {
+  "a": "HTMLAnchorElement",
+  "abbr": "HTMLElement",
+  "address": "HTMLElement",
+  "area": "HTMLAreaElement",
+  "article": "HTMLElement",
+  "aside": "HTMLElement",
+  "audio": "HTMLAudioElement",
+  "b": "HTMLElement",
+  "base": "HTMLBaseElement",
+  "bdi": "HTMLElement",
+  "bdo": "HTMLElement",
+  "blockquote": "HTMLQuoteElement",
+  "body": "HTMLBodyElement",
+  "br": "HTMLBRElement",
+  "button": "HTMLButtonElement",
+  "canvas": "HTMLCanvasElement",
+  "caption": "HTMLTableCaptionElement",
+  "cite": "HTMLElement",
+  "code": "HTMLElement",
+  "col": "HTMLTableColElement",
+  "colgroup": "HTMLTableColElement",
+  "data": "HTMLDataElement",
+  "datalist": "HTMLDataListElement",
+  "dd": "HTMLElement",
+  "del": "HTMLModElement",
+  "details": "HTMLDetailsElement",
+  "dfn": "HTMLElement",
+  "dialog": "HTMLDialogElement",
+  "div": "HTMLDivElement",
+  "dl": "HTMLDListElement",
+  "dt": "HTMLElement",
+  "em": "HTMLElement",
+  "embed": "HTMLEmbedElement",
+  "fieldset": "HTMLFieldSetElement",
+  "figcaption": "HTMLElement",
+  "figure": "HTMLElement",
+  "footer": "HTMLElement",
+  "form": "HTMLFormElement",
+  "h1": "HTMLHeadingElement",
+  "h2": "HTMLHeadingElement",
+  "h3": "HTMLHeadingElement",
+  "h4": "HTMLHeadingElement",
+  "h5": "HTMLHeadingElement",
+  "h6": "HTMLHeadingElement",
+  "head": "HTMLHeadElement",
+  "header": "HTMLElement",
+  "hgroup": "HTMLElement",
+  "hr": "HTMLHRElement",
+  "html": "HTMLHtmlElement",
+  "i": "HTMLElement",
+  "iframe": "HTMLIFrameElement",
+  "img": "HTMLImageElement",
+  "input": "HTMLInputElement",
+  "ins": "HTMLModElement",
+  "kbd": "HTMLElement",
+  "label": "HTMLLabelElement",
+  "legend": "HTMLLegendElement",
+  "li": "HTMLLIElement",
+  "link": "HTMLLinkElement",
+  "main": "HTMLElement",
+  "map": "HTMLMapElement",
+  "mark": "HTMLElement",
+  "menu": "HTMLMenuElement",
+  "meta": "HTMLMetaElement",
+  "meter": "HTMLMeterElement",
+  "nav": "HTMLElement",
+  "noscript": "HTMLElement",
+  "object": "HTMLObjectElement",
+  "ol": "HTMLOListElement",
+  "optgroup": "HTMLOptGroupElement",
+  "option": "HTMLOptionElement",
+  "output": "HTMLOutputElement",
+  "p": "HTMLParagraphElement",
+  "picture": "HTMLPictureElement",
+  "pre": "HTMLPreElement",
+  "progress": "HTMLProgressElement",
+  "q": "HTMLQuoteElement",
+  "rp": "HTMLElement",
+  "rt": "HTMLElement",
+  "ruby": "HTMLElement",
+  "s": "HTMLElement",
+  "samp": "HTMLElement",
+  "search": "HTMLElement",
+  "script": "HTMLScriptElement",
+  "section": "HTMLElement",
+  "select": "HTMLSelectElement",
+  "selectedcontent": "HTMLSelectedContentElement",
+  "slot": "HTMLSlotElement",
+  "small": "HTMLElement",
+  "source": "HTMLSourceElement",
+  "span": "HTMLSpanElement",
+  "strong": "HTMLElement",
+  "style": "HTMLStyleElement",
+  "sub": "HTMLElement",
+  "summary": "HTMLElement",
+  "sup": "HTMLElement",
+  "table": "HTMLTableElement",
+  "tbody": "HTMLTableSectionElement",
+  "td": "HTMLTableCellElement",
+  "template": "HTMLTemplateElement",
+  "textarea": "HTMLTextAreaElement",
+  "tfoot": "HTMLTableSectionElement",
+  "th": "HTMLTableCellElement",
+  "thead": "HTMLTableSectionElement",
+  "time": "HTMLTimeElement",
+  "title": "HTMLTitleElement",
+  "tr": "HTMLTableRowElement",
+  "track": "HTMLTrackElement",
+  "u": "HTMLElement",
+  "ul": "HTMLUListElement",
+  "var": "HTMLElement",
+  "video": "HTMLVideoElement",
+  "wbr": "HTMLElement"
+};
+const windowMap = {
+  AudioTrack: "id kind label language enabled",
+  AudioTrackList: "length getTrackById() onchange onaddtrack onremovetrack",
+  BarProp: "visible",
+  BeforeUnloadEvent: "returnValue",
+  BroadcastChannel: "name postMessage() close() onmessage onmessageerror",
+  CanvasGradient: "addColorStop()",
+  CanvasPattern: "setTransform()",
+  CanvasRenderingContext2D: "canvas getContextAttributes() save() restore() reset() isContextLost() scale() rotate() translate() transform() getTransform() setTransform() resetTransform() globalAlpha globalCompositeOperation imageSmoothingEnabled imageSmoothingQuality strokeStyle fillStyle createLinearGradient() createRadialGradient() createConicGradient() createPattern() shadowOffsetX shadowOffsetY shadowBlur shadowColor filter clearRect() fillRect() strokeRect() beginPath() fill() stroke() clip() isPointInPath() isPointInStroke() drawFocusIfNeeded() fillText() strokeText() measureText() drawImage() createImageData() getImageData() putImageData() lineWidth lineCap lineJoin miterLimit setLineDash() getLineDash() lineDashOffset lang font textAlign textBaseline direction letterSpacing fontKerning fontStretch fontVariantCaps textRendering wordSpacing closePath() moveTo() lineTo() quadraticCurveTo() bezierCurveTo() arcTo() rect() roundRect() arc() ellipse()",
+  CharacterData: "beforeHTML() afterHTML() replaceWithHTML() streamBeforeHTML() streamAfterHTML() streamReplaceWithHTML() beforeHTMLUnsafe() afterHTMLUnsafe() replaceWithHTMLUnsafe() streamBeforeHTMLUnsafe() streamAfterHTMLUnsafe() streamReplaceWithHTMLUnsafe()",
+  CloseWatcher: "requestClose() close() destroy() oncancel onclose",
+  CommandEvent: "source command",
+  CustomElementRegistry: "define() get() getName() whenDefined() upgrade() initialize()",
+  CustomStateSet: "",
+  DOMParser: "parseFromString()",
+  DOMStringList: "length item() contains()",
+  DOMStringMap: "",
+  DataTransfer: "dropEffect effectAllowed items setDragImage() types getData() setData() clearData() files",
+  DataTransferItem: "kind type getAsString() getAsFile()",
+  DataTransferItemList: "length add() remove() clear()",
+  Document: "+parseHTMLUnsafe() +parseHTML() @location domain referrer cookie lastModified readyState title dir body head images embeds plugins links forms scripts getElementsByName() currentScript open() close() write() writeln() defaultView hasFocus() designMode execCommand() queryCommandEnabled() queryCommandIndeterm() queryCommandState() queryCommandSupported() queryCommandValue() hidden visibilityState onreadystatechange onvisibilitychange fgColor linkColor vlinkColor alinkColor bgColor anchors applets clear() captureEvents() releaseEvents() all activeElement onabort onauxclick onbeforeinput onbeforematch onbeforetoggle onblur oncancel oncanplay oncanplaythrough onchange onclick onclose oncommand oncontextlost oncontextmenu oncontextrestored oncopy oncuechange oncut ondblclick ondrag ondragend ondragenter ondragleave ondragover ondragstart ondrop ondurationchange onemptied onended onerror onfocus onformdata oninput oninvalid onkeydown onkeypress onkeyup onload onloadeddata onloadedmetadata onloadstart onmousedown onmouseenter onmouseleave onmousemove onmouseout onmouseover onmouseup onpaste onpause onplay onplaying onprogress onratechange onreset onresize onscroll onscrollend onsecuritypolicyviolation onseeked onseeking onselect onslotchange onstalled onsubmit onsuspend ontimeupdate ontoggle onvolumechange onwaiting onwebkitanimationend onwebkitanimationiteration onwebkitanimationstart onwebkittransitionend onwheel",
+  DragEvent: "dataTransfer",
+  Element: "setHTML() appendHTML() prependHTML() streamHTML() streamAppendHTML() streamPrependHTML() setHTMLUnsafe() appendHTMLUnsafe() prependHTMLUnsafe() streamHTMLUnsafe() streamAppendHTMLUnsafe() streamPrependHTMLUnsafe() getHTML() innerHTML outerHTML insertAdjacentHTML() beforeHTML() afterHTML() replaceWithHTML() streamBeforeHTML() streamAfterHTML() streamReplaceWithHTML() beforeHTMLUnsafe() afterHTMLUnsafe() replaceWithHTMLUnsafe() streamBeforeHTMLUnsafe() streamAfterHTMLUnsafe() streamReplaceWithHTMLUnsafe()",
+  ElementInternals: "shadowRoot setFormValue() form setValidity() willValidate validity validationMessage checkValidity() reportValidity() labels states",
+  ErrorEvent: "message filename lineno colno error",
+  EventSource: "url withCredentials CONNECTING OPEN CLOSED readyState onopen onmessage onerror close()",
+  External: "AddSearchProvider() IsSearchProviderInstalled()",
+  FormDataEvent: "formData",
+  HTMLAllCollection: "length namedItem() item()",
+  HTMLAnchorElement: "download ping rel relList text referrerPolicy coords charset name rev shape origin protocol username password host hostname port pathname search hash hreflang type href target",
+  HTMLAreaElement: "alt coords shape download ping rel relList referrerPolicy noHref origin protocol username password host hostname port pathname search hash hreflang type href target",
+  HTMLAudioElement: "",
+  HTMLBRElement: "clear",
+  HTMLBaseElement: "href target",
+  HTMLBodyElement: "text link vLink aLink bgColor background onafterprint onbeforeprint onbeforeunload onhashchange onlanguagechange onmessage onmessageerror onoffline ononline onpagehide onpagereveal onpageshow onpageswap onpopstate onrejectionhandled onstorage onunhandledrejection onunload",
+  HTMLButtonElement: "command commandForElement disabled form formAction formEnctype formMethod formNoValidate formTarget name type value willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity() labels popoverTargetElement popoverTargetAction",
+  HTMLCanvasElement: "width height getContext() toDataURL() toBlob() transferControlToOffscreen()",
+  HTMLDListElement: "compact",
+  HTMLDataElement: "value",
+  HTMLDataListElement: "options",
+  HTMLDetailsElement: "name open",
+  HTMLDialogElement: "open returnValue closedBy show() showModal() close() requestClose()",
+  HTMLDirectoryElement: "compact",
+  HTMLDivElement: "align",
+  HTMLElement: "title lang translate dir hidden inert click() accessKey accessKeyLabel draggable spellcheck writingSuggestions autocapitalize autocorrect innerText outerText attachInternals() showPopover() hidePopover() togglePopover() popover headingOffset headingReset onabort onauxclick onbeforeinput onbeforematch onbeforetoggle onblur oncancel oncanplay oncanplaythrough onchange onclick onclose oncommand oncontextlost oncontextmenu oncontextrestored oncopy oncuechange oncut ondblclick ondrag ondragend ondragenter ondragleave ondragover ondragstart ondrop ondurationchange onemptied onended onerror onfocus onformdata oninput oninvalid onkeydown onkeypress onkeyup onload onloadeddata onloadedmetadata onloadstart onmousedown onmouseenter onmouseleave onmousemove onmouseout onmouseover onmouseup onpaste onpause onplay onplaying onprogress onratechange onreset onresize onscroll onscrollend onsecuritypolicyviolation onseeked onseeking onselect onslotchange onstalled onsubmit onsuspend ontimeupdate ontoggle onvolumechange onwaiting onwebkitanimationend onwebkitanimationiteration onwebkitanimationstart onwebkittransitionend onwheel contentEditable enterKeyHint isContentEditable inputMode dataset nonce autofocus tabIndex focus() blur()",
+  HTMLEmbedElement: "src type width height getSVGDocument() align name hspace vspace",
+  HTMLFieldSetElement: "disabled form name type elements willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity()",
+  HTMLFontElement: "color face size",
+  HTMLFormControlsCollection: "namedItem()",
+  HTMLFormElement: "acceptCharset action autocomplete enctype encoding method name noValidate target rel relList elements length submit() requestSubmit() reset() checkValidity() reportValidity()",
+  HTMLFrameElement: "name scrolling src frameBorder longDesc noResize contentDocument contentWindow marginHeight marginWidth",
+  HTMLFrameSetElement: "cols rows onafterprint onbeforeprint onbeforeunload onhashchange onlanguagechange onmessage onmessageerror onoffline ononline onpagehide onpagereveal onpageshow onpageswap onpopstate onrejectionhandled onstorage onunhandledrejection onunload",
+  HTMLHRElement: "align color noShade size width",
+  HTMLHeadElement: "",
+  HTMLHeadingElement: "align",
+  HTMLHtmlElement: "version",
+  HTMLIFrameElement: "src srcdoc name sandbox allow allowFullscreen width height referrerPolicy loading contentDocument contentWindow getSVGDocument() align scrolling frameBorder longDesc marginHeight marginWidth",
+  HTMLImageElement: "alt src srcset sizes crossOrigin useMap isMap controls width height naturalWidth naturalHeight complete currentSrc referrerPolicy decoding loading fetchPriority decode() name lowsrc align hspace vspace longDesc border",
+  HTMLInputElement: "accept alpha alt autocomplete defaultChecked checked colorSpace dirName disabled form files formAction formEnctype formMethod formNoValidate formTarget height indeterminate list max maxLength min minLength multiple name pattern placeholder readOnly required size src step switch type defaultValue value valueAsDate valueAsNumber width stepUp() stepDown() willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity() labels select() selectionStart selectionEnd selectionDirection setRangeText() setSelectionRange() showPicker() align useMap hspace vspace popoverTargetElement popoverTargetAction",
+  HTMLLIElement: "value type",
+  HTMLLabelElement: "form htmlFor control",
+  HTMLLegendElement: "form align",
+  HTMLLinkElement: "href crossOrigin rel as relList media integrity hreflang type sizes imageSrcset imageSizes referrerPolicy blocking disabled fetchPriority charset rev target",
+  HTMLMapElement: "name areas",
+  HTMLMarqueeElement: "behavior bgColor direction height hspace loop scrollAmount scrollDelay trueSpeed vspace width start() stop()",
+  HTMLMediaElement: "error src srcObject currentSrc crossOrigin NETWORK_EMPTY NETWORK_IDLE NETWORK_LOADING NETWORK_NO_SOURCE networkState preload buffered load() canPlayType() HAVE_NOTHING HAVE_METADATA HAVE_CURRENT_DATA HAVE_FUTURE_DATA HAVE_ENOUGH_DATA readyState seeking currentTime fastSeek() duration getStartDate() paused defaultPlaybackRate playbackRate preservesPitch played seekable ended autoplay loop play() pause() controls volume muted defaultMuted loading audioTracks videoTracks textTracks addTextTrack()",
+  HTMLMenuElement: "compact",
+  HTMLMetaElement: "name httpEquiv content media scheme",
+  HTMLMeterElement: "value min max low high optimum labels",
+  HTMLModElement: "cite dateTime",
+  HTMLOListElement: "reversed start type compact",
+  HTMLObjectElement: "data type name form width height contentDocument contentWindow getSVGDocument() willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity() align archive code declare hspace standby vspace codeBase codeType useMap border",
+  HTMLOptGroupElement: "disabled label",
+  HTMLOptionElement: "disabled form label defaultSelected selected value text index",
+  HTMLOptionsCollection: "length add() remove() selectedIndex",
+  HTMLOutputElement: "htmlFor form name type defaultValue value willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity() labels",
+  HTMLParagraphElement: "align",
+  HTMLParamElement: "name value type valueType",
+  HTMLPictureElement: "",
+  HTMLPreElement: "width",
+  HTMLProgressElement: "value max position labels",
+  HTMLQuoteElement: "cite",
+  HTMLScriptElement: "type src noModule async defer blocking crossOrigin referrerPolicy integrity fetchPriority innerText textContent text +supports() charset event htmlFor",
+  HTMLSelectElement: "autocomplete disabled form multiple name required size type options length item() namedItem() add() remove() selectedOptions selectedIndex value willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity() showPicker() labels",
+  HTMLSelectedContentElement: "",
+  HTMLSlotElement: "name assignedNodes() assignedElements() assign()",
+  HTMLSourceElement: "src type srcset sizes media width height",
+  HTMLSpanElement: "",
+  HTMLStyleElement: "disabled media blocking type",
+  HTMLTableCaptionElement: "align",
+  HTMLTableCellElement: "colSpan rowSpan headers cellIndex scope abbr align axis height width ch chOff noWrap vAlign bgColor",
+  HTMLTableColElement: "span align ch chOff vAlign width",
+  HTMLTableElement: "caption createCaption() deleteCaption() tHead createTHead() deleteTHead() tFoot createTFoot() deleteTFoot() tBodies createTBody() rows insertRow() deleteRow() align border frame rules summary width bgColor cellPadding cellSpacing",
+  HTMLTableRowElement: "rowIndex sectionRowIndex cells insertCell() deleteCell() align ch chOff vAlign bgColor",
+  HTMLTableSectionElement: "rows insertRow() deleteRow() align ch chOff vAlign",
+  HTMLTemplateElement: "content htmlFor shadowRootMode shadowRootDelegatesFocus shadowRootSerializable shadowRootSlotAssignment shadowRootClonable shadowRootCustomElementRegistry",
+  HTMLTextAreaElement: "autocomplete cols dirName disabled form maxLength minLength name placeholder readOnly required rows wrap type defaultValue value textLength willValidate validity validationMessage checkValidity() reportValidity() setCustomValidity() labels select() selectionStart selectionEnd selectionDirection setRangeText() setSelectionRange()",
+  HTMLTimeElement: "dateTime",
+  HTMLTitleElement: "text",
+  HTMLTrackElement: "kind src srclang label default NONE LOADING LOADED ERROR readyState track",
+  HTMLUListElement: "compact type",
+  HTMLUnknownElement: "",
+  HTMLVideoElement: "width height videoWidth videoHeight poster playsInline",
+  HashChangeEvent: "oldURL newURL",
+  History: "length scrollRestoration state go() back() forward() pushState() replaceState()",
+  ImageBitmap: "width height close()",
+  ImageBitmapRenderingContext: "canvas transferFromImageBitmap()",
+  ImageData: "width height data pixelFormat colorSpace",
+  Location: "@href @origin @protocol @host @hostname @port @pathname @search @hash @assign() @replace() @reload() @ancestorOrigins",
+  MediaError: "MEDIA_ERR_ABORTED MEDIA_ERR_NETWORK MEDIA_ERR_DECODE MEDIA_ERR_SRC_NOT_SUPPORTED code message",
+  MessageChannel: "port1 port2",
+  MessageEvent: "data origin lastEventId source ports initMessageEvent()",
+  MessagePort: "postMessage() start() close() onmessage onmessageerror",
+  MimeType: "type description suffixes enabledPlugin",
+  MimeTypeArray: "length item() namedItem()",
+  NavigateEvent: "navigationType destination canIntercept userInitiated hashChange signal formData downloadRequest info hasUAVisualTransition sourceElement intercept() scroll()",
+  Navigation: "entries() currentEntry updateCurrentEntry() transition activation canGoBack canGoForward navigate() reload() traverseTo() back() forward() onnavigate onnavigatesuccess onnavigateerror oncurrententrychange",
+  NavigationActivation: "from entry navigationType",
+  NavigationCurrentEntryChangeEvent: "navigationType from",
+  NavigationDestination: "url key id index sameDocument getState()",
+  NavigationHistoryEntry: "url key id index sameDocument getState() ondispose",
+  NavigationPrecommitController: "redirect() addHandler()",
+  NavigationTransition: "navigationType from to committed finished",
+  Navigator: "userActivation appCodeName appName appVersion platform product productSub userAgent vendor vendorSub taintEnabled() oscpu language languages onLine registerProtocolHandler() unregisterProtocolHandler() cookieEnabled plugins mimeTypes javaEnabled() pdfViewerEnabled hardwareConcurrency",
+  NotRestoredReasonDetails: "reason toJSON()",
+  NotRestoredReasons: "src id name url reasons children toJSON()",
+  OffscreenCanvas: "width height getContext() transferToImageBitmap() convertToBlob() oncontextlost oncontextrestored",
+  OffscreenCanvasRenderingContext2D: "canvas getContextAttributes() save() restore() reset() isContextLost() scale() rotate() translate() transform() getTransform() setTransform() resetTransform() globalAlpha globalCompositeOperation imageSmoothingEnabled imageSmoothingQuality strokeStyle fillStyle createLinearGradient() createRadialGradient() createConicGradient() createPattern() shadowOffsetX shadowOffsetY shadowBlur shadowColor filter clearRect() fillRect() strokeRect() beginPath() fill() stroke() clip() isPointInPath() isPointInStroke() fillText() strokeText() measureText() drawImage() createImageData() getImageData() putImageData() lineWidth lineCap lineJoin miterLimit setLineDash() getLineDash() lineDashOffset lang font textAlign textBaseline direction letterSpacing fontKerning fontStretch fontVariantCaps textRendering wordSpacing closePath() moveTo() lineTo() quadraticCurveTo() bezierCurveTo() arcTo() rect() roundRect() arc() ellipse()",
+  Origin: "+from() opaque isSameOrigin() isSameSite()",
+  PageRevealEvent: "viewTransition",
+  PageSwapEvent: "activation viewTransition",
+  PageTransitionEvent: "persisted",
+  Path2D: "addPath() closePath() moveTo() lineTo() quadraticCurveTo() bezierCurveTo() arcTo() rect() roundRect() arc() ellipse()",
+  Plugin: "name description filename length item() namedItem()",
+  PluginArray: "refresh() length item() namedItem()",
+  PopStateEvent: "state hasUAVisualTransition",
+  PromiseRejectionEvent: "promise reason",
+  RadioNodeList: "value",
+  Range: "createContextualFragment()",
+  Sanitizer: "get() allowElement() removeElement() replaceElementWithChildren() allowProcessingInstruction() removeProcessingInstruction() allowAttribute() removeAttribute() setComments() setDataAttributes() setJavascriptURLs() removeUnsafe()",
+  ShadowRoot: "setHTML() appendHTML() prependHTML() streamHTML() streamAppendHTML() streamPrependHTML() setHTMLUnsafe() appendHTMLUnsafe() prependHTMLUnsafe() streamHTMLUnsafe() streamAppendHTMLUnsafe() streamPrependHTMLUnsafe() getHTML() innerHTML activeElement",
+  SharedWorker: "port onerror",
+  Storage: "length key() getItem() setItem() removeItem() clear()",
+  StorageEvent: "key oldValue newValue url storageArea initStorageEvent()",
+  SubmitEvent: "submitter",
+  TextMetrics: "width actualBoundingBoxLeft actualBoundingBoxRight fontBoundingBoxAscent fontBoundingBoxDescent actualBoundingBoxAscent actualBoundingBoxDescent emHeightAscent emHeightDescent hangingBaseline alphabeticBaseline ideographicBaseline",
+  TextTrack: "kind label language id inBandMetadataTrackDispatchType mode cues activeCues addCue() removeCue() oncuechange",
+  TextTrackCue: "track id startTime endTime pauseOnExit onenter onexit",
+  TextTrackCueList: "length getCueById()",
+  TextTrackList: "length getTrackById() onchange onaddtrack onremovetrack",
+  TimeRanges: "length start() end()",
+  ToggleEvent: "oldState newState source",
+  TrackEvent: "track",
+  UserActivation: "hasBeenActive isActive",
+  ValidityState: "valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError valid",
+  VideoTrack: "id kind label language selected",
+  VideoTrackList: "length getTrackById() selectedIndex onchange onaddtrack onremovetrack",
+  VisibilityStateEntry: "name entryType startTime duration",
+  Window: "@window @self @document @name @location @history @navigation @customElements @locationbar @menubar @personalbar @scrollbars @statusbar @toolbar @status @close() @closed @stop() @focus() @blur() @frames @length @top @opener @parent @frameElement @open() @navigator @clientInformation @originAgentCluster @alert() @confirm() @prompt() @print() @postMessage() @captureEvents() @releaseEvents() @external @onabort @onauxclick @onbeforeinput @onbeforematch @onbeforetoggle @onblur @oncancel @oncanplay @oncanplaythrough @onchange @onclick @onclose @oncommand @oncontextlost @oncontextmenu @oncontextrestored @oncopy @oncuechange @oncut @ondblclick @ondrag @ondragend @ondragenter @ondragleave @ondragover @ondragstart @ondrop @ondurationchange @onemptied @onended @onerror @onfocus @onformdata @oninput @oninvalid @onkeydown @onkeypress @onkeyup @onload @onloadeddata @onloadedmetadata @onloadstart @onmousedown @onmouseenter @onmouseleave @onmousemove @onmouseout @onmouseover @onmouseup @onpaste @onpause @onplay @onplaying @onprogress @onratechange @onreset @onresize @onscroll @onscrollend @onsecuritypolicyviolation @onseeked @onseeking @onselect @onslotchange @onstalled @onsubmit @onsuspend @ontimeupdate @ontoggle @onvolumechange @onwaiting @onwebkitanimationend @onwebkitanimationiteration @onwebkitanimationstart @onwebkittransitionend @onwheel @onafterprint @onbeforeprint @onbeforeunload @onhashchange @onlanguagechange @onmessage @onmessageerror @onoffline @ononline @onpagehide @onpagereveal @onpageshow @onpageswap @onpopstate @onrejectionhandled @onstorage @onunhandledrejection @onunload @origin @isSecureContext @crossOriginIsolated @reportError() @btoa() @atob() @setTimeout() @clearTimeout() @setInterval() @clearInterval() @queueMicrotask() @createImageBitmap() @structuredClone() @requestAnimationFrame() @cancelAnimationFrame() @sessionStorage @localStorage",
+  Worker: "terminate() postMessage() onerror onmessage onmessageerror",
+  Worklet: "addModule()",
+  XMLSerializer: "serializeToString()"
+};
+const workerMap = {
+  BroadcastChannel: "name postMessage() close() onmessage onmessageerror",
+  CanvasGradient: "addColorStop()",
+  CanvasPattern: "setTransform()",
+  DOMStringList: "length item() contains()",
+  DedicatedWorkerGlobalScope: "@name @postMessage() @close() @requestAnimationFrame() @cancelAnimationFrame() @onmessage @onmessageerror",
+  ErrorEvent: "message filename lineno colno error",
+  EventSource: "url withCredentials CONNECTING OPEN CLOSED readyState onopen onmessage onerror close()",
+  ImageBitmap: "width height close()",
+  ImageBitmapRenderingContext: "canvas transferFromImageBitmap()",
+  ImageData: "width height data pixelFormat colorSpace",
+  MessageChannel: "port1 port2",
+  MessageEvent: "data origin lastEventId source ports initMessageEvent()",
+  MessagePort: "postMessage() start() close() onmessage onmessageerror",
+  OffscreenCanvas: "width height getContext() transferToImageBitmap() convertToBlob() oncontextlost oncontextrestored",
+  OffscreenCanvasRenderingContext2D: "canvas getContextAttributes() save() restore() reset() isContextLost() scale() rotate() translate() transform() getTransform() setTransform() resetTransform() globalAlpha globalCompositeOperation imageSmoothingEnabled imageSmoothingQuality strokeStyle fillStyle createLinearGradient() createRadialGradient() createConicGradient() createPattern() shadowOffsetX shadowOffsetY shadowBlur shadowColor filter clearRect() fillRect() strokeRect() beginPath() fill() stroke() clip() isPointInPath() isPointInStroke() fillText() strokeText() measureText() drawImage() createImageData() getImageData() putImageData() lineWidth lineCap lineJoin miterLimit setLineDash() getLineDash() lineDashOffset lang font textAlign textBaseline direction letterSpacing fontKerning fontStretch fontVariantCaps textRendering wordSpacing closePath() moveTo() lineTo() quadraticCurveTo() bezierCurveTo() arcTo() rect() roundRect() arc() ellipse()",
+  Origin: "+from() opaque isSameOrigin() isSameSite()",
+  Path2D: "addPath() closePath() moveTo() lineTo() quadraticCurveTo() bezierCurveTo() arcTo() rect() roundRect() arc() ellipse()",
+  PromiseRejectionEvent: "promise reason",
+  TextMetrics: "width actualBoundingBoxLeft actualBoundingBoxRight fontBoundingBoxAscent fontBoundingBoxDescent actualBoundingBoxAscent actualBoundingBoxDescent emHeightAscent emHeightDescent hangingBaseline alphabeticBaseline ideographicBaseline",
+  Worker: "terminate() postMessage() onerror onmessage onmessageerror",
+  WorkerGlobalScope: "@self @location @navigator @importScripts() @onerror @onlanguagechange @onoffline @ononline @onrejectionhandled @onunhandledrejection @origin @isSecureContext @crossOriginIsolated @reportError() @btoa() @atob() @setTimeout() @clearTimeout() @setInterval() @clearInterval() @queueMicrotask() @createImageBitmap() @structuredClone()",
+  WorkerLocation: "href origin protocol host hostname port pathname search hash",
+  WorkerNavigator: "appCodeName appName appVersion platform product userAgent language languages onLine hardwareConcurrency"
+};
+
+function survey(map,tags){
+const objects={MessageChannel:new MessageChannel()},taglist={},out={};
+const worker=typeof document==='undefined';
+if(worker)Object.assign(objects,{WorkerGlobalScope:self,DedicatedWorkerGlobalScope:self,WorkerLocation:location,WorkerNavigator:navigator});
+else {
+ Object.assign(objects,{HTMLInputElement:document.createElement('input'),Window:self,Document:document,Location:location,History:history,Navigator:navigator,Element:document.body,CharacterData:document.createTextNode(''),Range:document.createRange(),ShadowRoot:document.createElement('div').attachShadow({mode:'open'}),HTMLElement:document.body,CustomElementRegistry:customElements,HTMLMediaElement:document.createElement('audio'),CanvasRenderingContext2D:document.createElement('canvas').getContext('2d')});
+ for(const t in tags){
+  let n=tags[t],e=document.createElement(t); objects[n]=e;
+  taglist[t]=[e.constructor.name,Object.getPrototypeOf(e)===self[n]?.prototype,e.localName===t,e.namespaceURI==='http://www.w3.org/1999/xhtml'];
+ }
+}
+for(const n in map){
+ const C=self[n],obj=objects[n];
+ let absent=[],unexpected=[],wrong=[];
+ for(const token of map[n].split(" ").filter(Boolean)){
+   const key=token.replace(/^[@+]/,"").replace(/\(\)$/,"");
+   const where=token.startsWith("@")?"instance":token.startsWith("+")?"class":"prototype";
+   const kind=token.endsWith("()")?"operation":"other";
+   const o=where==='class'?C:where==='instance'?obj:C?.prototype;
+   const instance=where==='class'?null:obj;
+   if(!o||!(key in o)){
+     if(instance&&key in instance)unexpected.push(key);
+     else absent.push(key);
+   }else if(kind==='operation'&&typeof o[key]!=='function')wrong.push(key);
+ }
+ out[n]=[typeof C,absent,unexpected,wrong];
+}
+return {ctx:worker?'worker':'window',secure:isSecureContext,taglist,out};
+}
+
+function format(data) {
+  const mappings = data.ctx === "window" ? windowMap : workerMap;
+  const lines = [];
+  let checked = 0, absent = 0, missing = 0;
+  for (const name in data.out) {
+    const [kind, names, instanceOnly, wrong] = data.out[name];
+    checked += mappings[name].split(" ").filter(Boolean).length;
+    absent += names.length;
+    if (kind === "undefined") {
+      missing++;
+      lines.push(name+" interface absent");
+    } else if (names.length) lines.push(name+" lacks "+names.join(", "));
+    if (instanceOnly.length) lines.push(name+" only on instance "+instanceOnly.join(", "));
+    if (wrong.length) lines.push(name+" non-callable "+wrong.join(", "));
+  }
+  const tested = Object.keys(data.taglist);
+  const bad = tested.filter(t => {
+    const [name,proto,local,ns] = data.taglist[t];
+    return name !== tags[t] || !proto || !local || !ns;
+  });
+  if (tested.length) lines.unshift("Elements checked "+tested.length+" · mismatches "+bad.length+" "+bad.join(" "));
+  lines.unshift(data.ctx+" · secure context "+data.secure+" · interfaces checked "+
+    Object.keys(data.out).length+" · absent "+missing+" · named slots checked "+checked+" · absent "+absent);
+  return lines.join("\n");
+}
+const output = document.getElementById("output");
+output.textContent = format(survey(windowMap,tags));
+try {
+  const code = survey.toString()+"\npostMessage(survey("+JSON.stringify(workerMap)+",{}))";
+  const url = URL.createObjectURL(new Blob([code],{type:"text/javascript"}));
+  const worker = new Worker(url);
+  worker.onmessage = event => {
+    output.textContent += "\n\n"+format(event.data);
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  };
+  worker.onerror = () => { output.textContent += "\nWorker could not run"; };
+} catch (error) { output.textContent += "\n"+error; }
+</script>

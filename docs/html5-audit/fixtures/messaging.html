@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Structured cloning and Base64 in two realms</title>
+<pre id="report"></pre>
+<script>
+function probe() {
+  let base64;
+  try { base64 = btoa("\u0100"); } catch (error) { base64 = error.name; }
+  return base64;
+}
+function boxed(values) {
+  return [values[0] instanceof Boolean, values[1] instanceof Number, values[2] instanceof String];
+}
+const values = [new Boolean(false),new Number(0.5),new String("text")];
+const result = {window:probe(),direct:boxed(structuredClone(values))};
+const show = () => { document.getElementById("report").textContent = JSON.stringify(result,null,2); };
+const chan = new MessageChannel();
+chan.port1.onmessage = event => {
+  result.port = boxed(event.data);
+  show();
+  chan.port1.close();
+  chan.port2.close();
+};
+chan.port2.postMessage(values);
+const src = probe.toString()+"\n"+boxed.toString()+
+    "\nonmessage = event => postMessage([probe(),boxed(event.data)]);";
+const url = URL.createObjectURL(new Blob([src],{type:"text/javascript"}));
+const w = new Worker(url);
+w.onmessage = event => {
+  [result.worker,result.received] = event.data;
+  show();
+  w.terminate();
+  URL.revokeObjectURL(url);
+};
+w.postMessage(values);
+show();
+</script>

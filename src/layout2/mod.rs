@@ -15609,7 +15609,8 @@ b</xmp></body>"#;
         assert!(
             backdrop.iter().any(|command| matches!(command,
                 DisplayCommand::HitRegion(region)
-                    if region.actor == Some(7) && region.rect.width >= 800.0 && region.rect.height >= 600.0)),
+                    if region.actor == Some(7) && region.scroll_target.is_none()
+                    && region.rect.width >= 800.0 && region.rect.height >= 600.0)),
             "the ::backdrop covers the viewport and targets its dialog"
         );
         assert!(hits(&layout.paint.top_layer[1].primitives, 8));

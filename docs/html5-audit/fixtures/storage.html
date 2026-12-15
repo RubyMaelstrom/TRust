@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Storage events between same-origin documents</title>
+<pre id="result">Waiting for the child</pre>
+<script>
+const key = "html-audit-" + Math.random();
+const seen = [], writes = [];
+const frame = document.createElement("iframe");
+frame.srcdoc = '<!doctype html><title>Recipient</title>';
+frame.onload = () => {
+  const child = frame.contentWindow;
+  const local = child.localStorage, session = child.sessionStorage;
+  window.onstorage = e => { if (e.key === key) writes.push(e.newValue); };
+  child.onstorage = e => {
+    if (e.key === key) seen.push([e.storageArea === local ? "local" :
+        e.storageArea === session ? "session" : "other", e.oldValue, e.newValue]);
+  };
+  localStorage.setItem(key, "L");
+  localStorage.setItem(key, "L");
+  sessionStorage.setItem(key, "S");
+  const values = [local.getItem(key), session.getItem(key)];
+  localStorage.removeItem(key);
+  sessionStorage.removeItem(key);
+  setTimeout(() => {
+    document.getElementById("result").textContent =
+        JSON.stringify({values, recipient: seen, writer: writes});
+  }, 400);
+};
+document.body.append(frame);
+</script>
