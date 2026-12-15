@@ -451,6 +451,7 @@ where
 
 #[derive(Clone, Debug)]
 struct HistoryEntry {
+    navigation: crate::history::Slot,
     same_document_generation: Option<u64>,
     target: Link,
     fallback_http: bool,
@@ -464,7 +465,7 @@ struct HistoryEntry {
 }
 
 impl HistoryEntry {
-    fn from_page(page: BrowserPage, scroll: CssPoint) -> Self {
+    fn from_page(page: BrowserPage, scroll: CssPoint, navigation: crate::history::Slot) -> Self {
         let dict_view = match &page.document {
             FetchedDocument::Dict(dict) => Some(dict.saved_view()),
             _ => None,
@@ -476,6 +477,7 @@ impl HistoryEntry {
             _ => (None, None, None),
         };
         Self {
+            navigation,
             same_document_generation: None,
             target: page.target,
             fallback_http: page.fallback_http,
@@ -508,6 +510,7 @@ impl SessionHistory {
         Self {
             back: Vec::new(),
             current: Some(HistoryEntry {
+                navigation: None,
                 same_document_generation: None,
                 target,
                 fallback_http,
@@ -664,8 +667,8 @@ const UNLOAD_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 const UNLOAD_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How a live page ends.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PageEnd {
+    Swap(Option<String>),
     /// Its Documents unload (navigation, closing).
     Unload,
     /// Page Lifecycle: freeze, then discard to save memory.
@@ -879,6 +882,7 @@ pub struct BrowserController {
     /// attaches and when its history changes.
     session_history_unsent: bool,
     /// The live page's `PageEvt::HistoryUpdate`s applied so far.
+    navigation: crate::history::Cursor,
     history_updates_applied: u64,
     pending: Option<PendingNavigation>,
     task: Option<JoinHandle<()>>,
@@ -995,6 +999,7 @@ fn event_variant_name(event: &crate::js::PageEvt) -> &'static str {
         crate::js::PageEvt::Reload(_) => "Reload",
         crate::js::PageEvt::HistoryUpdate { .. } => "HistoryUpdate",
         crate::js::PageEvt::HistoryPrune(_) => "HistoryPrune",
+        crate::js::PageEvt::HistoryMetadata(_) => "HistoryMetadata",
         crate::js::PageEvt::HistoryMove { .. } => "HistoryMove",
         crate::js::PageEvt::ScrollToFragment(_) => "ScrollToFragment",
         crate::js::PageEvt::ViewportScrolled { .. } => "ViewportScrolled",
@@ -1057,6 +1062,7 @@ impl BrowserController {
             back: Vec::new(),
             forward: Vec::new(),
             session_history_unsent: false,
+            navigation: Default::default(),
             history_updates_applied: 0,
             pending: None,
             task: None,
@@ -1794,6 +1800,11 @@ impl BrowserController {
     pub fn session_history(&self) -> SessionHistory {
         let current = match (&self.pending, &self.current) {
             (Some(pending), _) => Some(HistoryEntry {
+                navigation: self
+                    .navigation
+                    .pending
+                    .as_deref()
+                    .and_then(|v| v.selected()),
                 same_document_generation: None,
                 target: pending.target.clone(),
                 fallback_http: pending.fallback_http,
@@ -1804,6 +1815,7 @@ impl BrowserController {
                 scroll: CssPoint::default(),
             }),
             (None, Some(page)) => Some(HistoryEntry {
+                navigation: self.navigation.current.clone(),
                 same_document_generation: None,
                 target: page.target.clone(),
                 fallback_http: page.fallback_http,
@@ -1841,6 +1853,7 @@ impl BrowserController {
             return;
         };
         self.restore_discarded = discarded;
+        self.navigation.current = entry.navigation;
         if let Some(source) = entry.internal_source {
             self.begin_internal_gemtext(entry.target, source, NavigationIntent::Replace);
         } else {
@@ -2087,8 +2100,11 @@ impl BrowserController {
         self.drop_live_page();
         self.pending = None;
         if let Some(old) = self.current.take() {
-            self.back
-                .push(HistoryEntry::from_page(old, self.interaction.scroll));
+            self.back.push(HistoryEntry::from_page(
+                old,
+                self.interaction.scroll,
+                self.navigation.current.take(),
+            ));
             self.forward.clear();
         }
         self.trim_gopher_history();
@@ -3046,6 +3062,7 @@ impl BrowserController {
         if entry.same_document_generation == Some(self.document_generation) {
             let previous = self.same_document_history_entry();
             crate::history::traverse(&mut self.back, &mut self.forward, previous, delta);
+            self.navigation.current = entry.navigation;
             self.session_history_unsent = true;
             let address = entry.target.to_string();
             self.apply_same_document_history_update(&address, true);
@@ -3227,7 +3244,26 @@ impl BrowserController {
             .filter(|page| page.link().shared())
             .map(|page| page.link().clone())
             .or_else(|| self.group_link.clone());
+        let mode = match intent {
+            NavigationIntent::New => crate::history::Mode::Push,
+            NavigationIntent::Replace
+                if self.current.is_none() && self.navigation.current.is_some() =>
+            {
+                crate::history::Mode::Restore
+            }
+            NavigationIntent::Replace => crate::history::Mode::Replace,
+            NavigationIntent::Reload => crate::history::Mode::Reload,
+            NavigationIntent::Traverse(delta) => crate::history::Mode::Traverse(delta),
+        };
+        let history = self.navigation.prepare(
+            mode,
+            crate::history::http_url(&target),
+            &self.back,
+            &self.forward,
+            |entry| &entry.navigation,
+        );
         let stream_new_document = self.current.is_none()
+            && self.navigation.current.is_none() && self.back.is_empty()
             && intent == NavigationIntent::New
             // Admit the first network Document on a new traversable. The
             // response still decides MIME, encoding, and complete-body eligibility.
@@ -3282,6 +3318,7 @@ impl BrowserController {
                                     traversable,
                                     None,
                                     Some(window_environment),
+                                    None,
                                 )
                                 .await;
                                 CoreEvent::GeminiImage {
@@ -3403,6 +3440,7 @@ impl BrowserController {
                 group,
                 &replaces_client_id,
                 stream_new_document,
+                history,
             )
             .await;
             let event = interactive_fetch_event(generation, result);
@@ -4038,7 +4076,21 @@ impl BrowserController {
                     ),
                     _ => (None, false),
                 };
-                self.drop_live_page();
+                let url = crate::history::http_url(&pending.target);
+                let crossed = matches!(&document,FetchedDocument::Http(response)
+                    if response.timing.as_ref().is_some_and(|t| t.navigation_cross_origin_redirect)
+                        || response.service_client.as_ref().is_some_and(|client|client.client().origin()!=response.url.origin()));
+                let destination = self
+                    .navigation
+                    .pending
+                    .as_deref()
+                    .and_then(|snapshot| url.and_then(|url| snapshot.swap(url, crossed)));
+                let previous_navigation = self.navigation.complete(url, crossed);
+                self.end_live_page(if url.is_some() && previous_navigation.is_some() {
+                    PageEnd::Swap(destination)
+                } else {
+                    PageEnd::Unload
+                });
                 self.awaiting_dom_content_loaded = live.is_some() && before_dom_content_loaded;
                 let page = BrowserPage {
                     status: fetched_status(&pending.target, &document),
@@ -4060,15 +4112,23 @@ impl BrowserController {
                 match pending.intent {
                     NavigationIntent::New => {
                         if let Some(old) = old {
-                            self.back
-                                .push(HistoryEntry::from_page(old, self.interaction.scroll));
+                            self.back.push(HistoryEntry::from_page(
+                                old,
+                                self.interaction.scroll,
+                                previous_navigation,
+                            ));
                         }
                         self.forward.clear();
                     }
                     NavigationIntent::Replace | NavigationIntent::Reload => {}
                     NavigationIntent::Traverse(delta) => {
-                        let previous =
-                            old.map(|old| HistoryEntry::from_page(old, self.interaction.scroll));
+                        let previous = old.map(|old| {
+                            HistoryEntry::from_page(
+                                old,
+                                self.interaction.scroll,
+                                previous_navigation,
+                            )
+                        });
                         crate::history::traverse(
                             &mut self.back,
                             &mut self.forward,
@@ -4078,6 +4138,31 @@ impl BrowserController {
                     }
                 }
                 self.trim_gopher_history();
+                // Reload populates a shared Document state. Entries for
+                // this Document are local to the new actor again.
+                if self.navigation.current.is_some()
+                    && matches!(
+                        pending.intent,
+                        NavigationIntent::Reload
+                            | NavigationIntent::Traverse(_)
+                            | NavigationIntent::Replace
+                    )
+                {
+                    for entry in self
+                        .back
+                        .iter_mut()
+                        .rev()
+                        .chain(self.forward.iter_mut().rev())
+                    {
+                        if entry
+                            .navigation
+                            .as_ref()
+                            .is_some_and(|e| e.belongs_to(&self.navigation.current))
+                        {
+                            entry.same_document_generation = Some(self.document_generation);
+                        }
+                    }
+                }
                 self.interaction.scroll = CssPoint::default();
                 self.interaction.nested_scroll.clear();
                 let restore_scroll = self
@@ -4497,6 +4582,11 @@ impl BrowserController {
         let mut event_forwarder = self.live_task.take();
         if let Some(page) = self.live_page.take() {
             match end {
+                PageEnd::Swap(destination) => page.end_with(
+                    crate::js::PageCmd::SwapAndUnload(destination),
+                    &self.runtime,
+                    event_forwarder.take().map(PageEventForwarder::drain),
+                ),
                 PageEnd::Unload => page.end_with(
                     crate::js::PageCmd::Unload,
                     &self.runtime,
@@ -4817,6 +4907,15 @@ impl BrowserController {
                 } else {
                     false
                 }
+            }
+            PageEvt::HistoryMetadata(metadata) => {
+                self.navigation.observe(
+                    *metadata,
+                    self.current
+                        .as_ref()
+                        .and_then(|p| crate::history::http_url(&p.target)),
+                );
+                false
             }
             PageEvt::HistoryMove { delta } => {
                 self.history_updates_applied += 1;
@@ -5303,6 +5402,7 @@ impl BrowserController {
     fn same_document_history_entry(&self) -> Option<HistoryEntry> {
         let page = self.current.as_ref()?;
         Some(HistoryEntry {
+            navigation: self.navigation.current.clone(),
             same_document_generation: Some(self.document_generation),
             target: page.target.clone(),
             fallback_http: page.fallback_http,
@@ -5481,6 +5581,13 @@ impl BrowserController {
             .filter(|page| page.link().shared())
             .map(|page| page.link().clone())
             .or_else(|| self.group_link.clone());
+        let history = self.navigation.prepare(
+            crate::history::Mode::Push,
+            crate::history::http_url(&target),
+            &self.back,
+            &self.forward,
+            |entry| &entry.navigation,
+        );
         let replaces_client_id = self.current_service_client_id();
         self.task = Some(self.runtime.spawn(async move {
             let result = fetch_protocol_interactive(
@@ -5494,6 +5601,7 @@ impl BrowserController {
                 group,
                 &replaces_client_id,
                 false,
+                history,
             )
             .await;
             let event = interactive_fetch_event(generation, result);
@@ -5594,6 +5702,7 @@ async fn fetch_protocol_interactive(
     group: Option<crate::js::TraversableLink>,
     replaces_client_id: &str,
     stream_new_document: bool,
+    history: crate::history::Load,
 ) -> Result<InteractiveFetch, String> {
     if let Link::Gopher(url) = target
         && (url.is_image() || url.is_html() || url.is_binary_file())
@@ -5643,6 +5752,7 @@ async fn fetch_protocol_interactive(
             traversable,
             group.clone(),
             Some(window_environment),
+            None,
         )
         .await;
         return Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
@@ -5774,6 +5884,7 @@ async fn fetch_protocol_interactive(
             traversable,
             group.clone(),
             Some(window_environment),
+            history,
         )
         .await;
         Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
@@ -6194,6 +6305,7 @@ mod tests {
             None,
             "",
             false,
+            None,
         )
         .await
         .unwrap();
@@ -6260,6 +6372,7 @@ mod tests {
                 None,
                 "",
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -6629,6 +6742,99 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("expected {expected}, got {}", browser.status))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn navigation_api_cross_document_round_trip_restores_identity_and_serialized_state() {
+        let server=crate::http::referer_server::Server::start(|path|{
+            let body=match path {
+                "/first"=>r##"<!doctype html><iframe src="/same" name="visible"></iframe>
+                    <iframe sandbox src="/opaque" id="hidden"></iframe>
+                    <script>
+                    const check=(ok,m)=>{if(!ok)throw Error(m)};
+                    const send=s=>fetch('/observed/'+s,{keepalive:true});
+                    onload=()=>setTimeout(async()=>{
+                        try {
+                            const nav=navigation,entry=nav.currentEntry;
+                            if(!location.hash){
+                                history.replaceState({n:12},'','/first');
+                                nav.updateCurrentEntry({state:'initial'});
+                                history.pushState({n:21},'','#fragment');
+                                history.state.n=999;
+                                nav.updateCurrentEntry({state:'fragment'});
+                                sessionStorage.firstKey=nav.currentEntry.key;
+                                sessionStorage.firstId=nav.currentEntry.id;
+                                onpageswap=e=>{
+                                    const a=e.activation;
+                                    send(a && e.isTrusted && a.navigationType==='push' &&
+                                        a.from===nav.currentEntry && a.entry.getState()==='second' ?
+                                        'swap':'error-swap');
+                                };
+                                nav.navigate('/second',{state:'second'});
+                                return;
+                            }
+                            check(history.state.n===21 && entry.getState()==='fragment','fragment-state');
+                            check(entry.key===sessionStorage.firstKey && entry.id===sessionStorage.firstId,'fragment-identity');
+                            check(nav.entries().length===3 && nav.activation.navigationType==='traverse','activation');
+                            check(nav.activation.from===nav.entries()[2],'from');
+                            const timing=performance.getEntriesByType('navigation')[0];
+                            const reasons=timing.notRestoredReasons;
+                            check(timing.type==='back_forward' && reasons instanceof NotRestoredReasons,'timing');
+                            check(reasons.children.length===2 && Object.isFrozen(reasons.children) &&
+                                reasons.reasons[0] instanceof NotRestoredReasonDetails &&
+                                reasons.reasons[0].reason==='masked','details');
+                            check(reasons.children[0].name==='visible' && reasons.children[0].url.endsWith('/same'),'child');
+                            const redacted=reasons.children[1].toJSON();
+                            check(redacted.id==='hidden' && redacted.url===null && redacted.reasons===null &&
+                                redacted.children===null,'redaction');
+                            const initial=await nav.back().finished;
+                            check(initial.index===0 && initial.getState()==='initial' && history.state.n===12,'same-document-back');
+                            check((await nav.forward().finished)===entry && history.state.n===21,'same-document-forward');
+                            await send('pass');
+                        } catch(e){await send('error-'+encodeURIComponent(e.message));}
+                    },0);
+                    </script>"##,
+                "/second"=>r#"<!doctype html><script>
+                    const nav=navigation,entry=nav.currentEntry,from=nav.activation.from;
+                    const reloading=nav.activation.navigationType==='reload';
+                    onload=()=>setTimeout(()=>{
+                        try{
+                            if(entry.index!==2||history.length!==3||!nav.canGoBack)throw Error('length');
+                            if(!reloading){
+                                if(entry.getState()!=='second'||from!==nav.entries()[1]||from.sameDocument||
+                                    from.getState()!=='fragment')throw Error('push');
+                                sessionStorage.secondKey=entry.key;
+                                sessionStorage.secondId=entry.id;
+                                nav.reload({state:'reloaded'});
+                            }else{
+                                if(entry.getState()!=='reloaded'||entry!==from||entry.key!==sessionStorage.secondKey||
+                                    entry.id!==sessionStorage.secondId)throw Error('reload');
+                                nav.back();
+                            }
+                        }catch(e){fetch('/observed/error-'+encodeURIComponent(e.message));}
+                    },0);</script>"#,
+                _=>"<!doctype html><body></body>",
+            };
+            ("text/html".into(),String::new(),body.as_bytes().to_vec())
+        }).await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+        browser.handle_action(UserAction::Navigate(format!("{}/first", server.base)));
+        let result = observe_browser(&mut browser, "navigation API round trip", |_| {
+            let log = server.log.lock().unwrap();
+            let seen = |name: &str| log.iter().any(|(s, _)| s == name);
+            if let Some((error, _)) = log.iter().find(|(s, _)| s.starts_with("/observed/error-")) {
+                return Some(error.clone());
+            }
+            (seen("/observed/swap") && seen("/observed/pass")).then(|| String::from("ok"))
+        })
+        .await;
+        assert_eq!(result, "ok", "{:?}", server.log.lock().unwrap());
+        assert_eq!(
+            browser.snapshot().address,
+            format!("{}/first#fragment", server.base)
+        );
+        assert_eq!((browser.back.len(), browser.forward.len()), (1, 1));
     }
 
     #[tokio::test]
@@ -10434,6 +10640,7 @@ mod whois_tests {
             None,
             "",
             false,
+            None,
         )
         .await
         .unwrap();

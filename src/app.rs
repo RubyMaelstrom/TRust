@@ -118,6 +118,7 @@ pub struct BrowserView {
 /// double-submits), so its doc stays; its images still drop (`doc_image_keep`)
 /// and are refetched on restore.
 struct HistEntry {
+    navigation: crate::history::Slot,
     same_document_generation: Option<u64>,
     /// Where the page came from — the refetch target once `doc` is evicted.
     url: Link,
@@ -257,6 +258,7 @@ async fn prepare_http_payload(
     cell_px: (u16, u16),
     storage: crate::js::WebStorage,
     js_on: bool,
+    history: crate::history::Load,
 ) -> Payload {
     // HTML #navigation-as-a-download precedes the no-content status gate.
     if crate::download::response_is_attachment(&response) {
@@ -283,7 +285,7 @@ async fn prepare_http_payload(
     // JS on: full transform. JS off: still bake the page's CSS so it lays out
     // per its own stylesheets.
     Payload::Http(Box::new(if js_on {
-        http::execute_js(response, viewport, cell_px, storage).await
+        http::execute_js_with_history(response, viewport, cell_px, 1.0, storage, history).await
     } else {
         http::css_only(response, viewport, cell_px).await
     }))
@@ -673,6 +675,7 @@ pub struct App {
     /// (reset with the live page).
     session_history_sent: Option<(usize, usize, u64)>,
     /// The live page's `PageEvt::HistoryUpdate`s applied so far.
+    navigation: crate::history::Cursor,
     page_history_updates: u64,
     /// The hover target last SENT to the live page (`PageCmd::Hover`): the
     /// actor node under the terminal's pointer, or `None` after a clear (or
@@ -1064,6 +1067,7 @@ impl App {
             image_sizes_sent: None,
             viewport_sent: None,
             session_history_sent: None,
+            navigation: Default::default(),
             page_history_updates: 0,
             hover_sent: None,
             hover_want: None,
@@ -3947,6 +3951,36 @@ impl App {
         initiator: Option<http::NavigationInitiator>,
         navigation_type: http::NavigationType,
     ) {
+        let mode = match navigation_type {
+            http::NavigationType::Reload => crate::history::Mode::Reload,
+            http::NavigationType::BackForward => crate::history::Mode::Restore,
+            http::NavigationType::Navigate if self.replace_nav => crate::history::Mode::Replace,
+            _ => crate::history::Mode::Push,
+        };
+        self.fetch_history_entry(target, fallback_http, initiator, navigation_type, mode);
+    }
+
+    fn prepare_navigation(
+        &mut self,
+        mode: crate::history::Mode,
+        url: Option<&url::Url>,
+    ) -> crate::history::Load {
+        let (back, forward) = self
+            .browser
+            .as_ref()
+            .map_or((&[][..], &[][..]), |g| (&g.history[..], &g.forward[..]));
+        self.navigation
+            .prepare(mode, url, back, forward, |entry| &entry.navigation)
+    }
+
+    fn fetch_history_entry(
+        &mut self,
+        target: Link,
+        fallback_http: bool,
+        initiator: Option<http::NavigationInitiator>,
+        navigation_type: http::NavigationType,
+        mode: crate::history::Mode,
+    ) {
         // URL #concept-url-blob-entry: a blob: target resolves in the current
         // page's store before that page is retired.
         let initiator = match &target {
@@ -4074,6 +4108,7 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
+        let history = self.prepare_navigation(mode, crate::history::http_url(&target));
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {
@@ -4114,7 +4149,8 @@ impl App {
                                 notice: None,
                             })
                         } else {
-                            prepare_http_payload(*response, viewport, cell_px, storage, js_on).await
+                            prepare_http_payload(*response, viewport, cell_px, storage, js_on, None)
+                                .await
                         })
                     }
                     Err(error) => Err(error),
@@ -4242,10 +4278,10 @@ impl App {
                         if let Some(timing) = response.timing.as_mut() {
                             timing.navigation_type = navigation_type;
                         }
-                        Ok(
-                            prepare_http_payload(*response, viewport, cell_px, storage, js_on)
-                                .await,
+                        Ok(prepare_http_payload(
+                            *response, viewport, cell_px, storage, js_on, history,
                         )
+                        .await)
                     }
                     Ok(crate::core::FetchedDocument::Internal(_)) => Err(String::from(
                         "internal document cannot come from the network",
@@ -4302,6 +4338,7 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
+        let history = self.prepare_navigation(crate::history::Mode::Push, Some(&url));
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {
@@ -4323,9 +4360,10 @@ impl App {
                 )
                 .await
             } {
-                Ok(response) => {
-                    Ok(prepare_http_payload(response, viewport, cell_px, storage, js_on).await)
-                }
+                Ok(response) => Ok(prepare_http_payload(
+                    response, viewport, cell_px, storage, js_on, history,
+                )
+                .await),
                 Err(err) => Err(err),
             };
             let _ = tx
@@ -5808,7 +5846,15 @@ impl App {
             doc.url = Link::Gopher(url);
         }
         self.nav_from_post = response.from_post;
-        self.navigate_to(doc);
+        let crossed = response
+            .timing
+            .as_ref()
+            .is_some_and(|t| t.navigation_cross_origin_redirect)
+            || doc
+                .service_client
+                .as_ref()
+                .is_some_and(|client| client.client().origin() != response.url.origin());
+        self.commit_document(doc, crossed);
         self.page_images = response.images.take();
         // navigate_to dropped the previous living page; install this one.
         if let Some(live) = live {
@@ -5861,6 +5907,9 @@ impl App {
     }
 
     fn end_live_page(&mut self, unload: bool) {
+        self.end_live_page_with_swap(unload, None);
+    }
+    fn end_live_page_with_swap(&mut self, unload: bool, swap: Option<Option<String>>) {
         self.range_adjustment = None;
         let events = self.page_rx.take();
         if let Some(page) = self.live_page.take() {
@@ -5869,7 +5918,14 @@ impl App {
                     let drain = events.map(|mut events| {
                         runtime.spawn(async move { while events.recv().await.is_some() {} })
                     });
-                    page.end_with(crate::js::PageCmd::Unload, &runtime, drain);
+                    page.end_with(
+                        swap.map_or(
+                            crate::js::PageCmd::Unload,
+                            crate::js::PageCmd::SwapAndUnload,
+                        ),
+                        &runtime,
+                        drain,
+                    );
                 }
                 _ => page.retire(),
             }
@@ -6965,6 +7021,9 @@ impl App {
                 Some(PageEvt::HistoryUpdate { url, replace }) => {
                     history_updates.push(crate::history::Change::Update { url, replace });
                 }
+                Some(PageEvt::HistoryMetadata(metadata))=>{
+                    history_updates.push(crate::history::Change::Metadata{metadata});
+                }
                 Some(PageEvt::HistoryMove {delta}) => {
                     history_updates.push(crate::history::Change::Move {delta});
                 }
@@ -7084,11 +7143,21 @@ impl App {
             }
         }
         for change in history_updates {
+            if let crate::history::Change::Metadata { metadata } = change {
+                self.navigation.observe(
+                    *metadata,
+                    self.browser
+                        .as_ref()
+                        .and_then(|g| crate::history::http_url(&g.doc.url)),
+                );
+                continue;
+            }
             self.page_history_updates += 1;
             match change {
                 crate::history::Change::Update { url, replace } => {
                     self.apply_same_document_history_update(&url, replace)
                 }
+                crate::history::Change::Metadata { .. } => unreachable!(),
                 crate::history::Change::Move { delta } => self.move_history(delta, true),
                 crate::history::Change::Prune { prune } => {
                     if let Some(g) = self.browser.as_mut() {
@@ -7279,6 +7348,7 @@ impl App {
         if let Some(g) = &mut self.browser {
             if !replace {
                 g.history.push(HistEntry {
+                    navigation: self.navigation.current.clone(),
                     same_document_generation: Some(self.document_generation),
                     url: g.doc.url.clone(),
                     pos: ViewPos {
@@ -8043,6 +8113,9 @@ impl App {
     /// back/forward (`pending_travel`) completes its trail shuffle here
     /// instead; a pending reload (`replace_nav`) swaps in place.
     fn navigate_to(&mut self, doc: Doc) {
+        self.commit_document(doc, false);
+    }
+    fn commit_document(&mut self, doc: Doc, crossed: bool) {
         self.document_generation = self.document_generation.wrapping_add(1);
         // This history retains rendered snapshots, not the unloaded Window
         // environment. SW #on-client-unload-algorithm must run even after
@@ -8068,7 +8141,14 @@ impl App {
         // Capture before dropping: a doc going into history that had a
         // living engine should be revived (not restored static) on back.
         let was_live = self.live_page.is_some();
-        self.drop_live_page();
+        let url = crate::history::http_url(&doc.url);
+        let destination = self
+            .navigation
+            .pending
+            .as_deref()
+            .and_then(|snapshot| url.and_then(|url| snapshot.swap(url, crossed)));
+        let old_navigation = self.navigation.complete(url, crossed);
+        self.end_live_page_with_swap(true, url.is_some().then_some(destination));
         let travel = std::mem::take(&mut self.pending_travel);
         let replace = std::mem::take(&mut self.replace_nav);
         let from_post = std::mem::take(&mut self.nav_from_post);
@@ -8087,6 +8167,7 @@ impl App {
                 let delta = travel.expect("validated traversal");
                 let old = std::mem::replace(&mut g.doc, doc);
                 let parked = HistEntry {
+                    navigation: old_navigation,
                     same_document_generation: None,
                     url: old.url.clone(),
                     pos: ViewPos {
@@ -8124,6 +8205,7 @@ impl App {
             Some(g) => {
                 let old = std::mem::replace(&mut g.doc, doc);
                 let entry = HistEntry {
+                    navigation: old_navigation,
                     same_document_generation: None,
                     url: old.url.clone(),
                     pos: ViewPos {
@@ -8176,6 +8258,19 @@ impl App {
                 g.sel_item = Self::http_first_visible_item(g, height);
             } else {
                 g.selected = Self::browser_visible_links(g, height).first().copied();
+            }
+        }
+        if (replace || travel.is_some())
+            && let Some(g) = self.browser.as_mut()
+        {
+            for entry in g.history.iter_mut().chain(g.forward.iter_mut()) {
+                if entry
+                    .navigation
+                    .as_ref()
+                    .is_some_and(|e| e.belongs_to(&self.navigation.current))
+                {
+                    entry.same_document_generation = Some(self.document_generation);
+                }
             }
         }
         // A navigation resets the scroll intent to the new page's position
@@ -10546,6 +10641,7 @@ impl App {
         };
         if top.same_document_generation == Some(self.document_generation) && was_live {
             let parked = HistEntry {
+                navigation: self.navigation.current.clone(),
                 same_document_generation: Some(self.document_generation),
                 url: g.doc.url.clone(),
                 pos: ViewPos {
@@ -10560,6 +10656,7 @@ impl App {
             let entry =
                 crate::history::traverse(&mut g.history, &mut g.forward, Some(parked), delta)
                     .expect("validated traversal");
+            self.navigation.current = entry.navigation;
             g.doc.url = entry.url;
             if !applied_in_page {
                 g.scroll = entry.scroll;
@@ -10586,7 +10683,13 @@ impl App {
             // Deep travel: the doc was evicted (strict memory, depth-1
             // retention). Refetch it; the response completes the shuffle.
             let url = top.url.clone();
-            self.start_fetch_with_timing(url, false, None, http::NavigationType::BackForward);
+            self.fetch_history_entry(
+                url,
+                false,
+                None,
+                http::NavigationType::BackForward,
+                crate::history::Mode::Traverse(delta),
+            );
             self.pending_travel = Some(delta);
             return;
         }
@@ -10603,6 +10706,7 @@ impl App {
         drop(g.doc.service_client.take());
         let old = std::mem::replace(&mut g.doc, target.doc.take().expect("just checked"));
         let parked = HistEntry {
+            navigation: self.navigation.current.clone(),
             same_document_generation: None,
             url: old.url.clone(),
             pos: ViewPos {
@@ -10616,6 +10720,7 @@ impl App {
         };
         let entry = crate::history::traverse(&mut g.history, &mut g.forward, Some(parked), delta)
             .expect("validated traversal");
+        self.navigation.current = entry.navigation;
         self.document_generation = self.document_generation.wrapping_add(1);
         // A document restored from RAM is a new top-level navigation too: its
         // re-laid inline SVG must not draw images the page we left loaded.
@@ -10659,7 +10764,12 @@ impl App {
         self.sweep_image_caches();
         if revive && let Link::Http(u) = &url {
             self.replace_nav = true;
-            self.start_fetch(Link::Http(u.clone()));
+            self.start_fetch_with_timing(
+                Link::Http(u.clone()),
+                false,
+                None,
+                http::NavigationType::BackForward,
+            );
             // After start_fetch (which sets its own "Fetching"
             // status) so the user sees why we're reloading.
             self.status = String::from("Reviving page scripts …");
@@ -11609,9 +11719,15 @@ mod tests {
             referrer: String::new(),
             referrer_policy: None,
         };
-        let payload =
-            super::prepare_http_payload(response, (80, 24), (8, 16), Default::default(), true)
-                .await;
+        let payload = super::prepare_http_payload(
+            response,
+            (80, 24),
+            (8, 16),
+            Default::default(),
+            true,
+            None,
+        )
+        .await;
         assert!(matches!(payload, super::Payload::Download(_)));
     }
 
@@ -14745,6 +14861,7 @@ mod tests {
     /// with an empty saved selection.
     fn entry(doc: crate::doc::Doc, was_live: bool, scroll: usize) -> super::HistEntry {
         super::HistEntry {
+            navigation: None,
             same_document_generation: None,
             url: doc.url.clone(),
             pos: super::ViewPos {
@@ -19798,7 +19915,7 @@ mod whois_tests {
         );
         let raw = response.body.clone();
         let payload =
-            prepare_http_payload(response, (80, 24), (8, 16), Default::default(), true).await;
+            prepare_http_payload(response, (80, 24), (8, 16), Default::default(), true, None).await;
         let Payload::Rdap(page) = payload else {
             panic!("RDAP must not enter HTML/JS layout")
         };

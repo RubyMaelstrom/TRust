@@ -7501,6 +7501,25 @@ pub async fn execute_js_for_device(
     device_pixel_ratio: f32,
     storage: crate::js::WebStorage,
 ) -> Response {
+    execute_js_with_history(
+        response,
+        viewport,
+        cell_px,
+        device_pixel_ratio,
+        storage,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn execute_js_with_history(
+    response: Response,
+    viewport: (u16, u16),
+    cell_px: (u16, u16),
+    device_pixel_ratio: f32,
+    storage: crate::js::WebStorage,
+    history: crate::history::Load,
+) -> Response {
     execute_js_with_presentation(
         response,
         viewport,
@@ -7515,6 +7534,7 @@ pub async fn execute_js_for_device(
         None,
         None,
         None,
+        history,
     )
     .await
 }
@@ -7695,6 +7715,7 @@ pub(crate) async fn execute_js_for_window(
     traversable: crate::js::TraversableState,
     group: Option<crate::js::TraversableLink>,
     initial_window: Option<tokio::sync::watch::Receiver<crate::core::WindowEnvironment>>,
+    history: crate::history::Load,
 ) -> Response {
     execute_js_with_presentation(
         response,
@@ -7709,6 +7730,7 @@ pub(crate) async fn execute_js_for_window(
         group,
         initial_window,
         None,
+        history,
     )
     .await
 }
@@ -7861,6 +7883,7 @@ impl CompleteNavigationPlan {
             None,
             Some(initial_window),
             Some(self),
+            None,
         )
         .await
     }
@@ -7880,6 +7903,7 @@ async fn execute_js_with_presentation(
     group: Option<crate::js::TraversableLink>,
     initial_window: Option<tokio::sync::watch::Receiver<crate::core::WindowEnvironment>>,
     complete_plan: Option<CompleteNavigationPlan>,
+    history: crate::history::Load,
 ) -> Response {
     // HTML #populating-a-session-history-entry: these responses never create
     // a Document, even when they advertise an HTML media type. The frontend
@@ -8294,6 +8318,7 @@ async fn execute_js_with_presentation(
         referrer: response.referrer.clone(),
         url: response.url.to_string(),
         navigation_timing: response.timing.clone(),
+        navigation_history: history,
         document_creation_time,
         resource_timings,
         viewport,
@@ -12959,6 +12984,7 @@ mod tests {
             crate::js::TraversableState::SHOWN,
             Some(closed_group),
             None,
+            None,
         )
         .await;
         assert!(response.live.is_none());
@@ -17257,6 +17283,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await;
             assert_eq!(response.live.is_some(), live, "{inner}");
@@ -17319,6 +17346,7 @@ mod tests {
                 false,
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
                 None,
                 None,
@@ -17406,6 +17434,7 @@ mod tests {
             false,
             true,
             crate::js::TraversableState::SHOWN,
+            None,
             None,
             None,
             None,
@@ -17527,6 +17556,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
                 let mut live = response
@@ -17627,6 +17657,7 @@ mod tests {
                 terminal,
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
                 None,
                 None,
@@ -20674,6 +20705,7 @@ mod tests {
                 Default::default(),
                 true,
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
                 None,
             )

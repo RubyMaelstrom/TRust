@@ -1,6 +1,10 @@
 //! Frontend session-history stack movement. HTML #traverse-the-history-by-a-delta
 //! chooses the destination before mutating history and ignores out-of-range deltas.
 
+mod navigation;
+pub use navigation::Metadata;
+pub(crate) use navigation::{Cursor, Load, Mode, Slot, http_url};
+
 pub(crate) fn entry<'a, T>(back: &'a [T], forward: &'a [T], delta: i32) -> Option<&'a T> {
     let source = if delta > 0 { forward } else { back };
     let steps = delta.unsigned_abs() as usize;
@@ -36,6 +40,9 @@ pub(crate) fn traverse<T>(
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
+    Metadata {
+        metadata: Box<Metadata>,
+    },
     Update {
         url: String,
         replace: bool,

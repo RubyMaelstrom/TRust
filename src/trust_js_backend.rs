@@ -3779,6 +3779,7 @@ mod desktop {
         let env = PageEnv {
             url: env.url.clone(),
             navigation_timing: env.navigation_timing.clone(),
+            navigation_history: env.navigation_history.clone(),
             document_creation_time: env.document_creation_time,
             resource_timings: env.resource_timings.clone(),
             viewport: env.viewport,
@@ -4706,6 +4707,17 @@ mod desktop {
         let id = page.traversables[index].id;
         select_traversable(page, index);
         if page.traversables[index].channels.take().is_some() {
+            if let Some(snapshot) = env.navigation_history.as_ref() {
+                let destination = url::Url::parse(&env.url).ok().and_then(|url| {
+                    snapshot.swap(
+                        &url,
+                        env.navigation_timing
+                            .as_ref()
+                            .is_some_and(|t| t.navigation_cross_origin_redirect),
+                    )
+                });
+                page_swap(page, destination);
+            }
             let _ = call_trust(page, "unloadTree", &[], "unload");
             checkpoint(page, "unload");
         }
@@ -4816,6 +4828,7 @@ mod desktop {
                 MainWindowTraces::from_environment(),
                 env.traversable,
                 env.service_client.as_ref(),
+                env.navigation_bootstrap(&response_url),
             ),
             agent_time(page),
             id.0,
@@ -6597,6 +6610,7 @@ mod desktop {
             MainWindowTraces::from_environment(),
             env.traversable,
             env.service_client.as_ref(),
+            env.navigation_bootstrap(&response_url),
         );
         if env.resume_static {
             config.push_str("globalThis.__trust_cfg.resumedDocument = true;\n");
@@ -9787,8 +9801,12 @@ mod desktop {
                     .is_ok()
                     && finish_internal_task(page, events)
             }
-            PageCmd::Unload => {
+            cmd @ (PageCmd::Unload | PageCmd::SwapAndUnload(_)) => {
                 // The last task: the Documents unload, then the page ends.
+                if let PageCmd::SwapAndUnload(destination) = cmd {
+                    prepare_unbounded_task(interrupt);
+                    page_swap(page, destination);
+                }
                 prepare_unbounded_task(interrupt);
                 let _ = call_trust(page, "unloadTree", &[], "unload");
                 checkpoint(page, "unload");
@@ -11870,6 +11888,12 @@ mod desktop {
         }))
     }
 
+    fn page_swap(page: &mut TrustJsPage, destination: Option<String>) {
+        let destination = destination.map_or(TrustValue::Null, TrustValue::from_text);
+        let _ = call_trust(page, "swapTopPage", &[destination], "pageswap");
+        checkpoint(page, "pageswap");
+    }
+
     fn send_history_updates(
         page: &mut TrustJsPage,
         events: &tokio::sync::mpsc::Sender<PageEvt>,
@@ -11879,6 +11903,7 @@ mod desktop {
                 crate::history::Change::Update { url, replace } => {
                     PageEvt::HistoryUpdate { url, replace }
                 }
+                crate::history::Change::Metadata { metadata } => PageEvt::HistoryMetadata(metadata),
                 crate::history::Change::Prune { prune } => PageEvt::HistoryPrune(prune),
                 crate::history::Change::Move { delta } => PageEvt::HistoryMove { delta },
             };
@@ -11913,7 +11938,12 @@ mod desktop {
     }
 
     fn take_history_updates(page: &mut TrustJsPage) -> Vec<crate::history::Change> {
-        let Some(value) = call_trust(page, "takeHistoryUpdates", &[], "history update") else {
+        let Some(value) = call_trust(
+            page,
+            "takeHistoryUpdates",
+            &[TrustValue::Bool(true)],
+            "history update",
+        ) else {
             return Vec::new();
         };
         let Some(json) = value_to_string(page, &value) else {
@@ -11932,6 +11962,17 @@ mod desktop {
             Leave::Canceled => return finish_task_with_ack(page, events, true),
             Leave::Closed => return false,
             Leave::Proceed => {}
+        }
+        // An activation can start a navigation before the ordinary
+        // end-of-task flush. Commit earlier pushes and state changes first.
+        let _ = call_trust(
+            page,
+            "captureNavigation",
+            &[TrustValue::from_text(url.clone())],
+            "capture outgoing navigation",
+        );
+        if !send_history_updates(page, events) {
+            return false;
         }
         if let Some(initiator) = &mut action.initiator {
             initiator.document_aborted = true;
@@ -24200,11 +24241,12 @@ fn main_window_config(
     traces: MainWindowTraces,
     traversable: crate::js::TraversableState,
     service_client: Option<&crate::service_worker::DocumentClient>,
+    navigation_history: Option<String>,
 ) -> String {
     let origin =
         service_client.map_or_else(|| response_url.origin(), |client| client.client().origin());
     format!(
-        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
+        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, navigationHistory: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
         json_string(response_url.as_str()),
         json_string(&origin.ascii_serialization()),
         json_string(referrer),
@@ -24228,6 +24270,9 @@ fn main_window_config(
         traces.frames,
         traces.challenge_messages,
         navigation_timing,
+        navigation_history
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), json_string),
         last_modified.map_or_else(|| String::from("null"), |time| time.to_string()),
         fullscreen_supported,
         inline_media,
@@ -47394,6 +47439,7 @@ mod tests {
                 true,
                 MainWindowTraces::default(),
                 crate::js::TraversableState::SHOWN,
+                None,
                 None,
             )
             .contains("fullscreenSupported: false")

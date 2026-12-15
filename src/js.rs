@@ -200,6 +200,7 @@ pub(crate) fn headers_to_blob(headers: &[(String, String)]) -> String {
 pub struct PageEnv {
     pub url: String,
     pub navigation_timing: Option<Box<crate::http::FetchTiming>>,
+    pub(crate) navigation_history: crate::history::Load,
     /// The original Document's loading transition, retained through inert
     /// presentation and later Realm materialization (Navigation Timing 2).
     pub(crate) document_creation_time: Option<f64>,
@@ -303,6 +304,21 @@ impl TraversableState {
 }
 
 impl PageEnv {
+    pub(crate) fn navigation_bootstrap(&self, url: &url::Url) -> Option<String> {
+        let snapshot = self.navigation_history.as_ref()?;
+        let origin = self
+            .service_client
+            .as_ref()
+            .map_or_else(|| url.origin(), |client| client.client().origin());
+        snapshot.bootstrap(
+            url,
+            &origin,
+            self.navigation_timing
+                .as_ref()
+                .is_some_and(|t| t.navigation_cross_origin_redirect),
+        )
+    }
+
     pub(crate) fn page_geometry(&self) -> (crate::layout2::Viewport, f32) {
         if let Some(window) = &self.initial_window {
             return window.borrow().page_geometry();
@@ -321,6 +337,7 @@ impl PageEnv {
         Self {
             url: url.to_string(),
             navigation_timing: None,
+            navigation_history: None,
             document_creation_time: None,
             resource_timings: Vec::new(),
             viewport: (80, 24),
@@ -545,6 +562,8 @@ pub enum PageCmd {
     /// (`PageHandle::unload`): pagehide, visibilitychange and unload, after
     /// which the actor ends with its Documents.
     Unload,
+    /// Fire pageswap before unloading. Omit activation on an origin change.
+    SwapAndUnload(Option<String>),
     /// Page Lifecycle #discarding to free memory (`PageHandle::discard`):
     /// the actor runs the freeze steps for its Documents, then ends without
     /// unloading them.
@@ -1112,6 +1131,8 @@ pub enum PageEvt {
         replace: bool,
     },
     HistoryPrune(Vec<i32>),
+    /// A serialized top-level entry. This does not change history.length.
+    HistoryMetadata(Box<crate::history::Metadata>),
     /// Move the frontend cursor to match an already applied joint step.
     HistoryMove {
         delta: i32,

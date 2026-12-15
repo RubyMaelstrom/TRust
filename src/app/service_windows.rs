@@ -706,9 +706,15 @@ mod tests {
                     "attachment; filename=sample.html".into(),
                 ));
             }
-            let payload =
-                prepare_http_payload(response, (80, 24), (8, 16), app.web_storage.clone(), true)
-                    .await;
+            let payload = prepare_http_payload(
+                response,
+                (80, 24),
+                (8, 16),
+                app.web_storage.clone(),
+                true,
+                None,
+            )
+            .await;
             assert_eq!(matches!(payload, Payload::Http(_)), status != 200);
             app.replace_nav = true;
             app.nav_from_post = true;

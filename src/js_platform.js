@@ -31194,6 +31194,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 canceled();
                 return;
             }
+            if (top && top.entry.document!==historyOwner.document) {
+                // The frontend owns the fetch and the cross-document
+                // commit. Keep the old cursor while the request is pending.
+                trust.captureNavigation();
+                trust.noteHistoryTraversal();
+                historyBinding("traverse",delta,historyRecord(historyObject).context);
+                return;
+            }
             // A child cross-document traversal may get a no-content or
             // attachment response. Keep the previous endpoint and cursor
             // until a new Document actually commits in that navigable.
@@ -31529,11 +31537,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // last URL would collapse distinct session-history entries created by one
     // script task.
     trust.historyUpdates = [];
-    trust.takeHistoryUpdates = function () {
+    trust.takeHistoryUpdates = function (includeMetadata=false) {
         const updates = trust.historyUpdates;
+        if (!updates.length) {historyTraversalQueued=false;return "[]";}
         historyTraversalQueued = false;
         trust.historyUpdates = [];
-        for (const update of updates) {
+        let write=0;
+        for (let i=0;i<updates.length;++i) {
+            const update=updates[i];
+            if (update.metadata && !includeMetadata) continue;
+            updates[write++]=update;
+            if (update.metadata) continue;
             unappliedHistoryUpdates.push(update.prune || update.delta || update.replace);
             // A frontend that never reports leaves at most this many.
             if (unappliedHistoryUpdates.length > 1024) {
@@ -31541,7 +31555,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 unappliedHistoryUpdatesFrom++;
             }
         }
-        return JSON.stringify(updates);
+        updates.length=write;
+        eventDefine(updates,"toJSON",{value:null});
+        return initialNavigationStringify(updates);
     };
     // HTML #concept-history-index and #concept-history-length: the session
     // history of the top-level traversable lives in the frontend, which
@@ -31574,7 +31590,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         for (const change of unappliedHistoryUpdates) replay(change);
-        for (const update of trust.historyUpdates) replay(update.prune || update.delta || update.replace);
+        for (const update of trust.historyUpdates) if (!update.metadata)
+            replay(update.prune || update.delta || update.replace);
         return {index:Math.max(0, index), length:Math.max(1, length)};
     }
     trust.jointSessionHistory = jointSessionHistory;
@@ -33344,7 +33361,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Web IDL #dfn-create-attribute-setter: invalid enum values are
             // ignored by attribute setters.
             if (value !== "auto" && value !== "manual") return;
-            activeHistoryRecord(this).owner.point.entry.mode = value;
+            const owner=activeHistoryRecord(this).owner;
+            owner.point.entry.mode=value;
+            owner.navigationAPI.publish(owner.point.entry);
         }
         pushState(s, unused, u) { updateHistoryState(this, s, unused, u, false, arguments.length); }
         replaceState(s, unused, u) { updateHistoryState(this, s, unused, u, true, arguments.length); }
@@ -43078,6 +43097,73 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const c = object => get(object,"NavigationPrecommitController");
         const read = value => value === undefined || value === null ? value : messageDeserialize(value);
         const write = value => messageSerialize(value,true);
+        // HTML #the-notrestoredreasons-interface. Expose frozen child lists
+        // and reason details only for Documents of the top-level origin.
+        const reasons=value=>get(value,"NotRestoredReasons");
+        class NotRestoredReasonDetails {
+            constructor() {throw new TypeError("Illegal constructor");}
+            get reason() {return get(this,"NotRestoredReasonDetails").reason;}
+            toJSON() {return {reason:get(this,"NotRestoredReasonDetails").reason};}
+        }
+        class NotRestoredReasons {
+            constructor() {throw new TypeError("Illegal constructor");}
+            get src() {return reasons(this).src;}
+            get id() {return reasons(this).id;}
+            get name() {return reasons(this).name;}
+            get url() {return reasons(this).url;}
+            get reasons() {return reasons(this).reasons;}
+            get children() {return reasons(this).children;}
+            toJSON() {
+                const {src,id,name,url,reasons:list,children}=reasons(this);
+                return {src,id,name,url,reasons:list,children};
+            }
+        }
+        const freeze=Object.freeze;
+        function frozenArray(items,convert) {
+            if (!items) return null;
+            const list=[];
+            for (let i=0;i<items.length;++i) listAppend(list,convert(items[i]));
+            return freeze(list);
+        }
+        function reasonTree(data) {
+            const {src,id,name,url}=data;
+            return make(NotRestoredReasons,"NotRestoredReasons",{__proto__:null,src,id,name,url,
+                reasons:frozenArray(data.reasons,reason=>make(NotRestoredReasonDetails,
+                    "NotRestoredReasonDetails",{__proto__:null,reason})),
+                children:frozenArray(data.children,reasonTree)});
+        }
+        function notRestoredReasons() {
+            if (typeof restoredReasons==="string") restoredReasons=reasonTree(initialNavigationParse(restoredReasons));
+            return restoredReasons;
+        }
+        // HTML #build-not-restored-reasons-for-a-top-level-traversable-and-its-descendants.
+        // A history traversal in TRust reloads instead of retaining a Window.
+        // Record "masked" for that UA-specific decision. Never expose the
+        // navigated URL or descendants of a cross-origin child.
+        trust.restorationDetails=function(topOrigin) {
+            const frame=realmRootFrame;
+            const data={__proto__:null,src:null,id:null,name:null,url:null,reasons:null,children:null};
+            if (frame && htmlElementName(frame)==="iframe") {
+                const node=nodeIds.get(frame);
+                const src=__dom_get_attr(node,"src");
+                data.src=src===null ? "" : encodingParseForNode(src,frame)?.[0] ?? src;
+                data.name=__dom_get_attr(node,"name") || "";
+                data.id=__dom_get_attr(node,"id") || "";
+            }
+            if (messageWindowState.originKey!==topOrigin) return data;
+            data.url=locState.href;
+            data.reasons=["masked"];
+            data.children=[];
+            // Neither Array.prototype.toJSON nor expandos on DOM nodes may
+            // observe the internal history report.
+            define(data.reasons,"toJSON",{value:null});
+            define(data.children,"toJSON",{value:null});
+            if (hasWindowListener("unload")) listAppend(data.reasons,"unload-listener");
+            const children=renderingChildren();
+            for (let i=0;i<children.length;++i)
+                listAppend(data.children,children[i].restorationDetails(topOrigin));
+            return data;
+        };
         class Navigation extends EventTarget {
             constructor() {throw new TypeError("Illegal constructor");}
             entries() {const api = n(this); return messageApply(arraySlice,api.list(),[]);}
@@ -43226,10 +43312,117 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         defineHandlerAttribute(NavigationHistoryEntry.prototype,"dispose",object=>h(object).handlers);
         for (const C of [Navigation,NavigationHistoryEntry,NavigationDestination,NavigationActivation,
             NavigationTransition,NavigationPrecommitController,NavigateEvent,NavigationCurrentEntryChangeEvent,
-            PageSwapEvent,PageRevealEvent]) {
+            PageSwapEvent,PageRevealEvent,NotRestoredReasonDetails,NotRestoredReasons]) {
             enumerableMembers(C);
+            if (!Object.hasOwn(C.prototype,Symbol.toStringTag))
+                define(C.prototype,Symbol.toStringTag,{value:C.name,configurable:true});
             define(g,C.name,{value:C,writable:true,configurable:true});
         }
+        // HTML #get-the-session-history-entries-for-the-navigation-api.
+        // The host has already excluded non-contiguous or foreign entries.
+        // Use one opaque document identity for all its same-document entries.
+        // Null slots are extra joint steps contributed by a child navigable.
+        function restoreWindow() {
+            if (realmRootFrame || !cfg.navigationHistory) return;
+            const data=initialNavigationParse(cfg.navigationHistory);
+            cfg.navigationHistory=null;
+            const documents=new Map(), entries=new Map();
+            function revive(item) {
+                if (item.origin!==messageWindowState.originKey) return null;
+                const known=messageApply(mapGet,entries,[item.id]);
+                if (known) return known;
+                let doc=messageApply(mapGet,documents,[item.document]);
+                if (!doc) {
+                    doc={__proto__:null,uid:item.document,referrerPolicy:item.policy};
+                    messageApply(mapSet,documents,[item.document,doc]);
+                }
+                const entry={__proto__:null,document:doc,key:item.key,id:item.id,
+                    url:item.url,origin:item.origin,mode:item.mode,serialized:item.serialized,
+                    navState:item.navState ?? undefined};
+                messageApply(mapSet,entries,[item.id,entry]);
+                return entry;
+            }
+            let current=null,point=null,reasons=null;
+            for (let i=0;i<data.entries.length;++i) {
+                const item=data.entries[i];
+                if (!item) {
+                    const empty={__proto__:null,entry:{__proto__:null}};
+                    listAppend(sessionSteps,{__proto__:null,owner:{__proto__:null,point:empty},before:empty,after:empty});
+                } else {
+                    const raw=revive(item);
+                    if (!raw) {sessionSteps.length=0;return;}
+                    const next={__proto__:null,entry:raw};
+                    if (point) listAppend(sessionSteps,{__proto__:null,owner:historyOwner,before:point,after:next});
+                    point=next;
+                    reasons=item.reasons;
+                }
+                if (i===data.at) {
+                    current=point;
+                    if (data.kind==="traverse") restoredReasons=reasons ??
+                        initialNavigationStringify({src:null,id:null,name:null,url:point.entry.url,
+                            reasons:["masked"],children:[]});
+                }
+            }
+            if (!current || current.entry.url!==locState.href) {sessionSteps.length=0;return;}
+            sessionPosition=data.at;
+            historyOwner.point=current;
+            historyOwner.document=current.entry.document;
+            const record=historyRecord(historyObject);
+            record.state=record.deserialize(current.entry.serialized);
+            trust.setSessionHistory(data.index,data.length,0);
+            seeded=true;
+            activate(data.from ? revive(data.from):null,data.kind);
+        }
+        // Only primitives cross the actor boundary. The storage wire format
+        // preserves cycles and shared references without invoking getters a
+        // second time or keeping an object from a retired Window alive.
+        function publish(raw,destination,navState,reasons) {
+            if (realmRootFrame || !raw || typeof raw.origin!=="string" || raw.origin==="null") return;
+            const doc=raw.document;
+            if (!doc.uid) doc.uid=cryptoRandomUUID();
+            const entry={__proto__:null,document:doc.uid,url:raw.url,origin:raw.origin,key:raw.key,id:raw.id,
+                mode:raw.mode,serialized:raw.serialized,navState:raw.navState,
+                policy:doc.referrerPolicy || "",reasons};
+            const metadata={__proto__:null,entry,destination,state:navState};
+            const changes=trust.historyUpdates;
+            const previous=changes[changes.length-1];
+            // updateCurrentEntry can run repeatedly in one task. Only the
+            // latest state preceding the next stack operation is needed.
+            if (previous && previous.metadata) previous.metadata=metadata;
+            else listAppend(changes,{__proto__:null,metadata});
+        }
+        let seeded=false, restoredReasons=null;
+        trust.captureNavigation=function(destination) {
+            if (realmRootFrame || !enabled()) return;
+            initialize();
+            const raw=historyOwner.point.entry;
+            raw.document.referrerPolicy=historyBinding("policy",context);
+            const navState=ongoing?.dest.parts[0]===destination ? ongoing?.dest.state : undefined;
+            publish(raw,destination,navState,
+                initialNavigationStringify(trust.restorationDetails(messageWindowState.originKey)));
+        };
+        trust.swapTopPage=function(serialized) {
+            if (realmRootFrame || !active() || documentUnloaded) return;
+            let activation=null;
+            if (serialized && enabled()) {
+                const tuple=initialNavigationParse(serialized);
+                const type=tuple[0], target=tuple[1],from=current();
+                let to=null;
+                if (target.origin===messageWindowState.originKey) {
+                    if (type==="reload") to=from;
+                    else if (type==="traverse") {
+                        for (let i=0;i<entryList.length;++i) {
+                            if (h(entryList[i]).raw.id===target.id) {to=entryList[i];break;}
+                        }
+                    } else {
+                        to=wrapHistory({__proto__:null,document:create(null),url:target.url,
+                            key:target.key,id:target.id,origin:target.origin,navState:target.navState ?? undefined});
+                    }
+                }
+                if (to) activation=activationObject(type,from,to);
+            }
+            dispatch(g,createTrustedEvent(PageSwapEvent,"pageswap",{activation}),false);
+        };
         const upcoming = new Map(), wrappers = new WeakMap();
         const disabledEntries = [];
         let currentIndex=-1, entryList=[], currentActivation=null;
@@ -43284,6 +43477,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             currentActivation=activationObject(type,from,entryList[currentIndex]);
             initialized=true;
+            if (!seeded) publish(raw);
         }
         function list() {
             if (!enabled()) return disabledEntries;
@@ -43299,7 +43493,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function update(value) {
             const entry=current();
             if (!entry) throw navError("InvalidStateError");
-            h(entry).raw.navState=write(value);
+            // The serialization steps may navigate or detach this Window.
+            const serialized=write(value);
+            const raw=h(entry).raw;
+            raw.navState=serialized;
+            if (active() && current()===entry) publish(raw);
             changed(null,entry);
         }
         function retire(first,count) {
@@ -43348,6 +43546,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     op.tracker.committed.resolve(entry);
                 }
             }
+            if (type!=="traverse") publish(raw);
             changed(type,from);
             dispose(retired);
             if (op) afterCommit(op);
@@ -43690,7 +43889,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const controller={__proto__:null,active,enabled,same,list,current,can,update,navigate,reload,traverse,
             activation(){initialize();return currentActivation;},transition(){return currentTransition;},
             precommitCheck,redirect,scroll,initialize,activate,start,committed,remember,restore,
-            reloadDocument,prune,interrupt,destroyed,leaving,snapshot,
+            reloadDocument,prune,interrupt,destroyed,leaving,snapshot,restoreWindow,publish,notRestoredReasons,
             focusChanged(){if (ongoing) ongoing.focusChanged=true;},
             reveal(){
                 if (revealed || !active()) return;
@@ -55282,6 +55481,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__crypto_key_api;
     messageSerialize = g.__sc_serialize;
     messageDeserialize = g.__sc_deserialize;
+    navigationController.restoreWindow();
     portAPI.setCodec(messageSerialize, messageDeserialize);
     portAPI.setStreams(g.__streams_api);
     // The structured-clone wire codec, for native diagnostics and tests only.
@@ -58665,6 +58865,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const paintTimingConnected = __dom_is_connected, paintTimingNodeType = __dom_node_type;
     g.__performance_adapter = {
         config: cfg, add: addL, remove: removeL,
+        notRestoredReasons:navigationController.notRestoredReasons,
         bufferFull(target) { dispatch(target,createTrustedEvent(Event,'resourcetimingbufferfull'),false); },
         paintElement(id, documentId) {
             // Paint Timing #exposed-for-paint-timing: connected, in this
@@ -58977,7 +59178,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class PerformanceNavigationTiming extends PerformanceResourceTiming {
         constructor() { throw new TypeErrorCtor('Illegal constructor'); }
         get type() { return requireKind(this,'navigation').type; }
-        get notRestoredReasons() { requireKind(this,'navigation'); return null; }
+        get notRestoredReasons() { return requireKind(this,'navigation').notRestoredReasons; }
         toJSON() {
             const state = requireKind(this,'navigation'), result = resourceJSON(this);
             for (let i=0;i<navigationNumbers.length;i++) {
@@ -58985,7 +59186,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const name = navigationNumbers[i];
                 define(result,name,{value:state[name],writable:true,enumerable:true,configurable:true});
             }
-            define(result,'notRestoredReasons',{value:null,writable:true,enumerable:true,configurable:true});
+            define(result,'notRestoredReasons',{value:state.notRestoredReasons,writable:true,enumerable:true,configurable:true});
             return result;
         }
     }
@@ -59350,7 +59551,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (typeof data.name !== 'string') return;
         const entry = create(PerformanceNavigationTiming.prototype);
-        const state = {kind:'navigation',name:data.name,startTime:0,duration:0,type:data.type || 'navigate'};
+        const state = {kind:'navigation',name:data.name,startTime:0,duration:0,type:data.type || 'navigate',
+            notRestoredReasons:data.type==='back_forward' && adapter.notRestoredReasons
+                ? adapter.notRestoredReasons() : null};
         for (const name of resourceNumbers) state[name] = data[name] || 0;
         for (const name of resourceStrings) state[name] = data[name] || '';
         for (const name of navigationNumbers) state[name] = data[name] || 0;
