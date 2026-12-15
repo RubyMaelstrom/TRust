@@ -6453,26 +6453,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return null;
     }
-    // HTML §4.10.23: fire the cancelable reset event, then restore each
-    // resettable element's value/checkedness/selectedness from markup.
-    function resetForm(form) {
-        const event = new Event("reset", { bubbles: true, cancelable: true });
-        dispatch(form, event, false);
-        if (event.defaultPrevented) return false;
-        const controls = listedFormControls(form);
+    // HTML #concept-form-reset (c4aab9ee). Count resettable elements
+    // after dispatch: a listener can move controls or change their owner.
+    // The elements collection has different membership (e.g. type=image).
+    function resetForm(form, reactions = null) {
+        if (!dispatch(form, createTrustedEvent(Event, "reset", {bubbles:true, cancelable:true}), false)) return;
+        const controls = formTreeElements(form, "input,output,select,textarea" + faceSelector());
         for (let i = 0; i < controls.length; i++) {
             const control = controls[i];
+            if (formOwner(control) !== form) continue;
+            if (isFormAssociatedCustomElement(control)) {
+                // #face-reset-algorithm: the callback runs after every
+                // control has reset and after reset() releases its lock.
+                if (reactions) reactions.push(control);
+                else messageApply(microtaskThen, microtaskPromise,
+                    [() => ceInvoke(control, "formResetCallback", [])]);
+                continue;
+            }
+            const kind = htmlElementName(control);
+            if (kind !== "input" && kind !== "output" && kind !== "select" && kind !== "textarea") continue;
             userEditedText.delete(control);
             userEditedRanges.delete(control);
             valueLastChangedByUser.delete(control);
-            // HTML #concept-form-reset-control: input, select and textarea
-            // reset their user validity.
-            setUserValidity(control, false);
+            if (kind !== "output") setUserValidity(control, false);
             resetControl(control);
             if (isTextControl(control)) textEditBaselines.set(control,textControlValue(control));
             beginRangeFocus(control);
         }
-        return true;
     }
     // HTML #concept-form-reset-control: the element's reset algorithm.
     function resetControl(control) {
@@ -6482,22 +6489,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // HTML #the-select-element reset algorithm.
             const options = selectOptionList(control);
             for (const option of options)
-                __dom_input(elementIdentity(option), "selected-set", [option.hasAttribute("selected"), false]);
+                __dom_input(elementIdentity(option), "selected-set", [readAttributeByName(option,"selected") !== null, false]);
             selectednessSettingAlgorithm(control);
         } else if (name === "textarea") {
             __dom_input(id, "raw-set", null);
         } else if (name === "input") {
             const type = __dom_input(id, "type", null);
-            if (type === "checkbox" || type === "radio") __dom_input(id, "checked-reset", null);
-            if (!["button", "submit", "reset", "image", "file"].includes(type)) __dom_input(id, "reset", null);
+            __dom_input(id, "checked-reset", null);
+            __dom_input(id, "reset", null);
             // HTML #the-input-element reset algorithm: empty the list of
             // selected files.
             if (type === "file") setInputSelectedFiles(control, []);
         } else if (name === "output") {
             outputReset(control);
-        } else if (isFormAssociatedCustomElement(control)) {
-            // HTML #face-reset-algorithm: enqueue formResetCallback.
-            ceInvoke(control, "formResetCallback", []);
         }
     }
     // HTML #attr-button-command: the command attribute's state, as its
@@ -6806,7 +6810,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const reset = resetControlFor(t);
         if (reset) {
             const form = formOwner(reset);
-            if (form) resetForm(form);
+            if (form && !isActuallyDisabled(reset) && documentFullyActive(__dom_owner_document(reset)))
+                resetForm(form);
             return true;
         }
         // HTML #concept-form-submit fires a trusted SubmitEvent even when the
@@ -19209,7 +19214,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     class HTMLFormElement extends HTMLElement {
         constructor(...args) { super(...args); return formElementProxy(this); }
-        reset() { requireHTMLInterface(this,["form"]); resetForm(this); }
+        // HTML #dom-form-reset. The lock belongs to the receiver, including
+        // disconnected forms. A canceled or throwing listener cannot strand it.
+        reset() {
+            requireHTMLInterface(this, ["form"]);
+            const slots = internalsFor(this);
+            if (slots.lockedForReset) return;
+            const reactions = [];
+            slots.lockedForReset = true;
+            try { resetForm(this, reactions); }
+            finally {
+                slots.lockedForReset = false;
+                for (let i=0; i<reactions.length; ++i) ceInvoke(reactions[i], "formResetCallback", []);
+            }
+        }
         get elements() {
             return internalsFor(this).trustElements
                 || (internalsFor(this).trustElements = new HTMLFormControlsCollection(this));

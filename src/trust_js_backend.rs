@@ -41248,6 +41248,88 @@ mod tests {
     }
 
     #[test]
+    fn form_reset_uses_a_per_form_lock_trusted_events_and_the_post_dispatch_owners() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r##"(() => {
+                const check=(ok,message)=>{if(!ok)throw Error(message)};
+                document.body.innerHTML='<form id=a><input value=before><input type=checkbox checked><button type=reset>reset</button><input name=reset></form><form id=b></form><input form=b value=other>';
+                const [a,b]=document.forms;
+                const [input,box,button]=a.children,external=document.body.lastChild;
+                input.value="new";box.checked=false;external.value="changed";
+                const events=[];
+                let cancel=true;
+                const reset=HTMLFormElement.prototype.reset;
+                const listener=e=>{
+                    check(e.bubbles && e.cancelable && e.isTrusted && !e.composed && e instanceof Event, "event flags");
+                    events.push(e.target.id);
+                    if(e.target===a) {
+                        if(events.length>6) throw Error("reset loop");
+                        reset.call(a);
+                        if(cancel){b.reset();e.preventDefault();}
+                        else external.setAttribute("form","a");
+                    }else reset.call(a);
+                };
+                document.body.addEventListener("reset",listener);
+                document.body.oninput=document.body.onchange=()=>events.push("edited");
+                check(reset.call(a)===undefined,"undefined return");
+                check(events.join("")==="ab"&&input.value==="new"&&!box.checked&&external.value==="other","cancel and independent locks "+events);
+                cancel=false;external.value="second";
+                reset.call(a);
+                check(events.join("")==="aba"&&input.value==="before"&&box.checked&&external.value==="other","restored current owners "+events);
+                document.body.removeEventListener("reset",listener);
+                a.onreset=e=>events.push(e.isTrusted?"T":"F");
+                button.click();
+                a.dispatchEvent(new Event("reset"));
+                check(events.join("")==="abaTF","activation and explicit dispatch "+events);
+                const detached=document.implementation.createHTMLDocument();
+                detached.body.innerHTML="<form><input type=reset></form>";
+                detached.forms[0].onreset=()=>events.push("D");
+                detached.querySelector("input").click();
+                check(events.join("")==="abaTF","no activation in inactive document");
+                return "ok";
+            })()"##
+                ),
+                "ok",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn form_reset_reactions_see_all_defaults_after_the_method_unlocks() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            const events=[];
+            customElements.define("test-reset", class extends HTMLElement {
+                static formAssociated=true;
+                formResetCallback(){
+                    events.push("ce:"+document.querySelector("textarea").value);
+                    if(events.length===2) this.parentNode.reset();
+                }
+            });
+            document.body.innerHTML="<form><test-reset></test-reset><textarea>initial</textarea></form>";
+            const form=document.forms[0];
+            form.lastElementChild.value="dirty";
+            form.onreset=()=>events.push("event");
+            form.reset();
+            events.push("returned");
+            return events.join();
+        })()"##
+            ),
+            "event,ce:initial,event,ce:initial,returned"
+        );
+    }
+
+    #[test]
     fn parser_form_owner_survives_recovery_and_resets_on_tree_split_or_attribute() {
         // HTML #create-an-element-for-the-token and #reset-the-form-owner.
         let mut engine = platform_engine_with_body();
