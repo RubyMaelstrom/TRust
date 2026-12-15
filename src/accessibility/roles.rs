@@ -109,7 +109,7 @@ impl Role {
         )
     }
 
-    pub(super) fn from_content(self) -> bool {
+    pub(super) fn allows_name_from_content(self) -> bool {
         use Role::*;
         matches!(
             self,

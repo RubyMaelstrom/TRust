@@ -455,7 +455,7 @@ impl SemanticTree {
             next.index = nodes.len();
             next.flatten_structure = false;
             next.presentational = role.presentational_children();
-            next.text = !role.from_content()
+            next.text = !role.allows_name_from_content()
                 && !matches!(
                     tag,
                     "select" | "textarea" | "script" | "style" | "title" | "noscript" | "template"
@@ -463,7 +463,7 @@ impl SemanticTree {
                 && (!parent.presentational || focusable)
                 && (role != Role::Generic
                     || parent.text
-                    || !nodes[parent.index].role.from_content());
+                    || !nodes[parent.index].role.allows_name_from_content());
             let image = node.bounds;
             nodes.push(node);
             if let Some(areas) = mapped {

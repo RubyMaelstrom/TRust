@@ -307,7 +307,7 @@ impl Walk<'_, '_> {
             }
             _ => {}
         }
-        if role.from_content() && !matches!(tag, "input" | "textarea" | "select") {
+        if role.allows_name_from_content() && !matches!(tag, "input" | "textarea" | "select") {
             let text = self.contents(node, false, false);
             if !text.is_empty() {
                 return (text, Source::Contents);

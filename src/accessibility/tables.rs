@@ -145,8 +145,7 @@ impl Grid {
     ) {
         let mut spans = BTreeMap::<usize, (usize, usize)>::new();
         let mut growing = Vec::new();
-        let mut row = self.rows;
-        for node in rows {
+        for (row, node) in (self.rows..).zip(rows) {
             result
                 .locations
                 .insert(node, Box::new(TableLocation::Row(row)));
@@ -222,7 +221,6 @@ impl Grid {
                 x += width;
             }
             self.columns = self.columns.max(x);
-            row += 1;
         }
         for idx in growing {
             self.cells[idx].height = self.rows - self.cells[idx].y;
@@ -365,7 +363,8 @@ fn scan(cells: &[Cell], rows: bool, assigned: &mut [Vec<usize>]) {
             }
         }
         let mut candidates = BTreeSet::new();
-        let mut blocks: HashMap<(usize, usize), (usize, Vec<(usize, usize)>)> = HashMap::new();
+        type HeaderBlock = (usize, Vec<(usize, usize)>);
+        let mut blocks: HashMap<_, HeaderBlock> = HashMap::new();
         let mut generation = 0;
         let mut in_header = false;
         for &(offset, index) in &line {
