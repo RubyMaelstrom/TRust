@@ -42824,6 +42824,34 @@ mod tests {
     }
 
     #[test]
+    fn streamed_html_patches_keep_markers_until_end_tag_and_follow_a_moved_end() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const root = document.body.appendChild(document.createElement("div"));
+            root.innerHTML = '<p><?start name="r">old<?end>tail</p>';
+            const p = root.firstChild, end = p.childNodes[2], log = [];
+            const stream = root.streamAppendHTMLUnsafe().getWriter();
+            stream.write('<template for="r">A').then(()=>{
+                log.push(p.textContent,p.firstChild.target,end.target);
+                root.append(end);
+                return stream.write('B</template>');
+            }).then(()=>stream.close()).then(()=>{
+                log.push(p.textContent,p.firstChild.nodeType,end.parentNode===null);
+            });
+        "#,
+            "patch live nodes",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "log.join('|')"),
+            "Atail|start|end|AtailB|3|true"
+        );
+    }
+
+    #[test]
     fn streamed_html_retains_open_elements_across_gc_but_releases_abandoned_parsers() {
         let mut engine = platform_engine_with_body();
         eval(&mut engine, r#"

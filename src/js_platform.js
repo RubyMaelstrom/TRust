@@ -23587,6 +23587,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             resetControl(element);
         return id;
     };
+    // HTML #prepare-content-patching. A removal can run author code
+    // (e.g. pagehide). Re-read each node's current parent at its turn.
+    trust.parserPatchRemove = function (ids) {
+        for (let i = 0; i < ids.length; ++i) {
+            const node = wrap(ids[i]);
+            const parent = node && nodeTreeParent(node);
+            if (parent) removeChildSteps(parent,node);
+        }
+    };
     trust.parserTemplateUpgrade = function(id) {
         const template = wrap(id);
         promiseJob(() => ceScan(template,true));

@@ -304,6 +304,13 @@ where
                             self.unexpected(&tag);
                         } else {
                             self.generate_implied_end_tags(thorough_implied_end);
+                            if let Some(close) = self.before_template_close {
+                                let stack = self.open_elems.borrow();
+                                if let Some(template) = stack.iter().rev()
+                                    .find(|elem| self.html_elem_named(elem, local_name!("template"))) {
+                                    close(&self.sink, template);
+                                }
+                            }
                             self.expect_to_close(local_name!("template"));
                             self.clear_active_formatting_to_marker();
                             self.template_modes.borrow_mut().pop();

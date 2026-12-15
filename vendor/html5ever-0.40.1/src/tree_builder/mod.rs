@@ -154,6 +154,10 @@ pub struct TreeBuilder<Handle, Sink> {
     /// replaced elements directly below a reconstructed formatting element.
     pub after_formatting_reconstruction: Option<fn(&Sink, &Handle, &[Handle])>,
 
+    /// HTML #parsing-main-inhead: close a patch on an explicit template
+    /// end tag, not on an implicit pop such as abort or EOF.
+    pub before_template_close: Option<fn(&Sink, &Handle)>,
+
     /// Insertion mode.
     mode: Cell<InsertionMode>,
 
@@ -222,6 +226,7 @@ where
             sink,
             element_creation_hook: Cell::new(None),
             after_formatting_reconstruction: None,
+            before_template_close: None,
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes: Default::default(),
@@ -264,6 +269,7 @@ where
             sink,
             element_creation_hook: Cell::new(None),
             after_formatting_reconstruction: None,
+            before_template_close: None,
             mode: Cell::new(InsertionMode::Initial),
             orig_mode: Cell::new(None),
             template_modes,

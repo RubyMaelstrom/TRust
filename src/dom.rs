@@ -72,6 +72,7 @@ mod style_pool;
 mod style_records;
 mod style_sharing;
 mod style_view;
+mod template_patch;
 pub(crate) use properties::custom_ident as is_css_custom_ident;
 pub(crate) use query_collections::CollectionQuery;
 pub(crate) use style_load::{CriticalSubresources, ImportState};
@@ -4655,6 +4656,7 @@ impl Dom {
         sanitizer: Option<Arc<sanitizer::Config>>,
     ) -> Self {
         let sink = Sink {
+            patches: Default::default(),
             dom: RefCell::new(Dom::with_identity_source(ids)),
             filter: sanitizer.map(|c| sanitizer::ParserFilter::new(c, false)),
             allow_declarative_shadow_roots,
@@ -4664,6 +4666,7 @@ impl Dom {
         opts.tree_builder.scripting_enabled = scripting;
         opts.tree_builder.sink_checks_form_attribute = true;
         let mut parser = html5ever::parse_document(sink, opts);
+        parser.tokenizer.sink.before_template_close = Some(Sink::finish_patch);
         if parser.tokenizer.sink.sink.filter.is_some() {
             parser.tokenizer.sink.after_formatting_reconstruction =
                 Some(Sink::retarget_replacements);
@@ -4694,6 +4697,7 @@ impl Dom {
     /// markup, character references, or script in the resource.
     fn parse_text_document(text: &str) -> Self {
         let sink = Sink {
+            patches: Default::default(),
             dom: RefCell::new(Dom::new()),
             allow_declarative_shadow_roots: false,
             filter: None,
@@ -14500,6 +14504,7 @@ impl Dom {
         in_form: bool,
     ) -> Vec<NodeId> {
         let mut sink = Sink {
+            patches: Default::default(),
             filter: None,
             dom: RefCell::new(Dom::new()),
             // HTML #dom-element-innerhtml / fragment parsing defaults to
@@ -14534,6 +14539,7 @@ impl Dom {
             parser.tokenizer.sink.after_formatting_reconstruction =
                 Some(Sink::retarget_replacements);
         }
+        parser.tokenizer.sink.before_template_close = Some(Sink::finish_patch);
         let frag: Dom = parser.one(StrTendril::from(html)).into_inner();
         // The fragment's children land under <html> under the document.
         let html_el = frag
@@ -28971,6 +28977,7 @@ fn json_string(s: &str) -> String {
 
 struct Sink<A = RefCell<Dom>> {
     dom: A,
+    patches: RefCell<Vec<template_patch::Patch>>,
     allow_declarative_shadow_roots: bool,
     filter: Option<Box<sanitizer::ParserFilter>>,
     live_effects: Option<html_parser::LiveEffects>,
@@ -29028,7 +29035,33 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         reference: Option<NodeId>,
         child: NodeOrText<NodeId>,
     ) {
+        let (parent, reference) = if matches!(dom.nodes[parent].data, NodeData::Fragment) {
+            self.patch_location(dom, parent)
+                .unwrap_or((parent, reference))
+        } else {
+            (parent, reference)
+        };
         let Some(fragment) = self.fragment() else {
+            if let NodeOrText::AppendNode(template) = child
+                && dom.tag_name(template) == Some("template")
+                && self
+                    .filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.action(dom, template) == sanitizer::Action::Keep)
+            {
+                let location = self
+                    .filter
+                    .as_ref()
+                    .map_or(Some((parent, reference)), |filter| {
+                        filter.adjusted(parent, reference)
+                    });
+                if let Some((scope, before)) = location
+                    && before.is_none_or(|id| dom.nodes[id].parent == Some(scope))
+                    && self.prepare_patch(dom, template, scope)
+                {
+                    return;
+                }
+            }
             if let Some(filter) = &self.filter {
                 return filter.insert(dom, parent, reference, child);
             }
@@ -29098,6 +29131,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                         return;
                     }
                     sanitizer::Action::Replace => {
+                        if dom.tag_name(id) == Some("template") && dom.is_html_element(id) {
+                            return;
+                        }
                         filter.redirect(id, parent, reference);
                         while let Some(c) = dom.nodes[id].first_child {
                             dom.parser_detach(c);
@@ -29112,6 +29148,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                     }
                     sanitizer::Action::Keep => {}
                 }
+            }
+            if self.prepare_patch(dom, id, parent) {
+                return;
             }
             if dom.tag_name(id) == Some("script") {
                 fragment.script.set(Some(id));

@@ -297,6 +297,7 @@ impl BufferedParser {
                     prev_element,
                 } => dom.node(element).parent.unwrap_or(prev_element),
             };
+            let parent = self.tree.insertion_parent(&dom, parent);
             let owner = dom.owner_document(parent)?;
             if owner != self.document {
                 return None;
@@ -468,6 +469,7 @@ impl BufferedParser {
                     | Effect::CustomInserted(node) => {
                         nodes.insert(*node);
                     }
+                    Effect::PatchRemove(ids) => nodes.extend(ids.iter().copied()),
                     Effect::SelectParsed(select, pairs) => {
                         nodes.insert(*select);
                         nodes.extend(pairs.iter().copied());
@@ -504,6 +506,10 @@ impl BufferedParser {
             }
             match effect {
                 Effect::Mutation(mutation) => deliver_mutation(ctx, mutation),
+                Effect::PatchRemove(ids) => {
+                    let removed = host_ids_array(ctx, ids);
+                    let _ = host_call_trust(ctx, "parserPatchRemove", &[removed]);
+                }
                 Effect::FragmentTemplate(node) => {
                     let _ =
                         host_call_trust(ctx, "parserTemplateUpgrade", &[Value::Num(node as f64)]);

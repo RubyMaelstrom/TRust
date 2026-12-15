@@ -28,6 +28,7 @@ pub(crate) enum Effect {
     CustomInserted(NodeId),
     FragmentReaction(NodeId, bool),
     FragmentTemplate(NodeId),
+    PatchRemove(Vec<NodeId>),
 }
 
 pub(crate) struct Mutation {
@@ -157,6 +158,7 @@ impl HtmlParser {
         let mut options = ParseOpts::default();
         options.tree_builder.sink_checks_form_attribute = true;
         let sink = Sink {
+            patches: Default::default(),
             dom,
             allow_declarative_shadow_roots: true,
             filter: None,
@@ -165,7 +167,8 @@ impl HtmlParser {
                 ..LiveEffects::default()
             }),
         };
-        let tree = TreeBuilder::new(sink, options.tree_builder);
+        let mut tree = TreeBuilder::new(sink, options.tree_builder);
+        tree.before_template_close = Some(Sink::finish_patch);
         Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer))
     }
 
@@ -204,6 +207,7 @@ impl HtmlParser {
             )
         };
         let sink = Sink {
+            patches: Default::default(),
             dom,
             allow_declarative_shadow_roots: true,
             filter: filter.map(|c| sanitizer::ParserFilter::new(c, true)),
@@ -222,12 +226,28 @@ impl HtmlParser {
             }),
         };
         let mut tree = TreeBuilder::new_for_fragment(sink, context, form, options.tree_builder);
+        tree.before_template_close = Some(Sink::finish_patch);
         if tree.sink.filter.is_some() {
             tree.after_formatting_reconstruction = Some(Sink::retarget_replacements);
         }
         options.tokenizer.initial_state =
             Some(tree.tokenizer_state_for_context_elem(options.tree_builder.scripting_enabled));
         Some(Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer)))
+    }
+
+    /// A template content fragment normally supplies its own inert
+    /// registry. While patching, the actual parent supplies the registry.
+    pub(crate) fn insertion_parent(&self, dom: &Dom, parent: NodeId) -> NodeId {
+        if matches!(dom.node(parent).data, NodeData::Fragment) {
+            self.0
+                .sink
+                .0
+                .sink
+                .patch_location(dom, parent)
+                .map_or(parent, |(id, _)| id)
+        } else {
+            parent
+        }
     }
 
     pub(crate) fn fragment_invalid(&self) -> bool {
@@ -350,6 +370,9 @@ impl HtmlParser {
             if let Some(id) = f.script.get() {
                 trace(id);
             }
+        }
+        for patch in sink.patches.borrow().iter() {
+            patch.trace(trace);
         }
         if let Some(filter) = &sink.filter {
             filter.trace(trace);
