@@ -1368,7 +1368,11 @@ fn initial_navigation<'s>(
         .as_ref()
         .map(|document| document.client().origin())
         .unwrap_or_else(|| inherited_origin.unwrap_or_else(|| url.origin()));
-    let allowed = !sandboxed && origin == next_origin;
+    // HTML #initialise-the-document-object tests same origin-domain.
+    // about:blank and srcdoc share the creator's mutable origin, whereas
+    // a network response starts with a null domain, even on the same host.
+    let allowed =
+        !sandboxed && origin == next_origin && (inherited || !state.domains.relaxed(context));
     if input["check"].as_bool().unwrap_or(false) {
         return Ok(json!({"allowed":allowed}));
     }
@@ -1401,6 +1405,7 @@ fn initial_navigation<'s>(
             .client
             .as_ref()
             .is_none_or(|parent| !crate::site_storage::same_site(parent, &origin_client));
+    document_domain::attach(state, context, parent, Some(node), inherited);
     state.window_request_urls.insert(context, creation.clone());
     state
         .window_cookie_contexts

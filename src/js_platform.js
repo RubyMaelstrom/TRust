@@ -31,6 +31,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__storage_key;
     const __storage_len = g.__storage_len;
     delete g.__storage_len;
+    const setDocumentDomain = g.__dom_document_domain;
+    delete g.__dom_document_domain;
+    // HTML #concept-origin-domain. about:blank and srcdoc share this
+    // component by reference. Fetch, postMessage, storage, etc. continue to
+    // compare the immutable origin (including port and opaque identity).
+    let activeDomain = {__proto__:null, override:null};
+    function sameOriginDomain(a, b) {
+        if (!a || !b) return false;
+        if (a.domain === b.domain) return true;
+        const left = a.domain.override, right = b.domain.override;
+        return left === null && right === null ? a.originKey === b.originKey :
+            left !== null && right !== null && left === right && a.domain.scheme === b.domain.scheme;
+    }
+    function domainParts(domain) {
+        if (domain.host === undefined) {
+            const parsed = domain.origin !== "null" && __url_parse(domain.origin, null);
+            domain.host = parsed ? parsed[3] : "";
+            domain.scheme = parsed ? parsed[1] : "";
+        }
+        return domain;
+    }
     const cookieDocuments = new WeakMap();
 
     const cfg = g.__trust_cfg || { url: "about:blank", ua: "TRust/0.1", language: "en-US", languages: ["en-US", "en"], width: 640, height: 384 };
@@ -81,7 +102,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (value === undefined || value === null || value === g) return g;
             const state = windowMessageState(value);
             if (state) {
-                if (state.originKey !== windowMessageState(g).originKey)
+                if (!sameOriginDomain(state, windowMessageState(g)))
                     throw new DOMException("Cross-origin Window access", "SecurityError");
                 return state.window;
             }
@@ -288,7 +309,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const direct = messageApply(messageWeakGet, platformControls, [window]);
         if (direct || !windowMessageSlots) return direct;
         const record = windowMessageState(window);
-        if (record && record.window !== window && sameOriginWindow(record.window))
+        if (record && record.window !== window && sameOriginDomain(record, messageWindowState))
             return messageApply(messageWeakGet, platformControls, [record.window]);
     }
     const childWindowTrusts = new Set();
@@ -2873,7 +2894,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return state;
     }
-    function retireWindowState(frame, state) {
+    function retireWindowState(frame, state, response = null, next = null) {
         if (!state) return;
         linkedStylesheetWaits.delete(internalsOf(frame).contentDoc);
         const listeners = getListenerMap(state.listenerTarget);
@@ -2925,13 +2946,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!RO.length) roInitialUpdatePending = false;
         if (!intersectionTasks.length) ioTaskQueued = false;
         windowSettingsFrames.delete(state.hostSettingsContext);
-        __dom_release_job_context(state.hostSettingsContext);
+        // A javascript: navigation can have its own Window as initiator.
+        // Move the response origin before dropping the source settings.
+        if (response) __dom_release_job_context(state.hostSettingsContext, next.hostSettingsContext, response.settingsContext);
+        else __dom_release_job_context(state.hostSettingsContext);
     }
     trust.frameDocumentBecameNonInitial = function (frameId) {
         const frame = wrap(frameId);
         if (frame) framesWithNonInitialDocuments.add(frame);
     };
-    function resetFrameWindowState(frame) {
+    function resetFrameWindowState(frame, response = null) {
         if (!framesWithNonInitialDocuments.has(frame)) {
             framesWithNonInitialDocuments.add(frame);
             windowStateForFrame(frame);
@@ -2941,9 +2965,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // by that Document before the old subtree is unlinked.
         if (internalsOf(frame).contentDoc) destroyFrameNavigablesIn(internalsOf(frame).contentDoc);
         if (internalsOf(frame).contentDoc) detachListenerTarget(internalsOf(frame).contentDoc);
-        const old = frameWindowStates.get(frame);
-        retireWindowState(frame, old);
-        installFrameWindowState(frame, createWindowState(frame));
+        const old = frameWindowStates.get(frame), next = createWindowState(frame);
+        retireWindowState(frame, old, response, next);
+        installFrameWindowState(frame, next);
         trust.detachChildWindow(internalsOf(frame).contentRealmWindow);
         internalsFor(frame).contentRealmWindow = undefined;
         internalsFor(frame).trustInitialAboutBlank = false;
@@ -5632,6 +5656,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (child) {
                 child.origin = blobOrigin.origin;
                 child.originKey = blobOrigin.originKey;
+                child.domain.origin = blobOrigin.origin;
+                child.domain.host = undefined;
                 // Author script has not run in the child yet: re-derive its
                 // same-origin access to its ancestors from the Blob's origin.
                 trustOf(childWindow).refreshAncestorWindows();
@@ -5706,7 +5732,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return childWindow;
     }
-    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null) {
+    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null, scriptSource = null) {
         if (!resuming) {
             const loading = __clockNow();
             if (!navigationTiming) {
@@ -5767,7 +5793,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 navigationTiming.type=mode==="traverse" ? "back_forward" : "reload";
         }
         if (initialWindow) framesWithNonInitialDocuments.add(frame);
-        if (!reuseInitialWindow) resetFrameWindowState(frame);
+        if (!reuseInitialWindow) resetFrameWindowState(frame, scriptSource);
         internalsFor(frame).trustInitialAboutBlank = false;
         internalsFor(frame).frameUrl = frameUrl;
         if (/^about:(?:blank|srcdoc)(?:[?#]|$)/.test(frameUrl)) frameAboutBaseURLs.set(frame, base);
@@ -5811,6 +5837,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // fallback below.
         const childWindow = createFrameWindowRealm(frame, frameUrl, contentType, navigationTiming);
         if (childWindow) {
+            if (scriptSource) trustOf(childWindow).adoptResponseOrigin(scriptSource);
             trustOf(childWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument);
             return;
         }
@@ -20795,7 +20822,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function frameContentSameOrigin(frame) {
         const child = internalsOf(frame).contentRealmWindow;
         const state = child && windowMessageState(child), own = windowMessageState(g);
-        if (state && own) return state.originKey === own.originKey;
+        if (state && own) return sameOriginDomain(state, own);
         const url = internalsOf(frame).frameUrl;
         return !url || frameSameOrigin(url, frame);
     }
@@ -21212,6 +21239,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return nodeIds.get(this) === topDocumentId ? g.location : null;
     }
+    const getDocumentLocation = makeCallbackAPI((caller, self) => {
+        const location = messageApply(documentLocation, self, []);
+        if (!location || !caller || caller === g || location !== loc) return location;
+        const owner = trustOf(caller);
+        return owner ? owner.locationForRealm(g) : location;
+    }, "get location", 0);
     function setDocumentLocation(value) {
         if (!(this instanceof Document)) throw new TypeError("Expected a Document");
         const target = this.location;
@@ -21272,8 +21305,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class Document extends Node {
         constructor(id) {
             super(id === undefined ? __dom_create_document("application/xml") : id);
+            internalsFor(this).originDomain = activeDomain;
             Object.defineProperty(this, "location", {
-                get: documentLocation, set: setDocumentLocation,
+                get: getDocumentLocation, set: setDocumentLocation,
                 enumerable: true, configurable: false,
             });
             __dom_document_named_items(nodeIds.get(this), this, documentNamedGetter);
@@ -21374,14 +21408,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (slot[2]) throw new DOMException("Cookie access requires a non-opaque origin.", "SecurityError");
             __cookie_set(slot[0], slot[1], slot[3], String(v));
         }
-        // The document's origin domain. Spec returns the origin's effective
-        // domain (the host); a terminal browser has no frames, so the host IS
-        // the domain. The setter is the legacy same-origin relaxation — store
-        // it so a `document.domain = document.domain` round-trips, but it has
-        // no cross-origin effect here. Missing this throws on sites that read
-        // it (GitHub's behaviors bundle: "Unable to get document domain").
-        get domain() { return internalsFor(this).domain !== undefined ? internalsFor(this).domain : g.location.hostname; }
-        set domain(v) { internalsFor(this).domain = String(v); }
+        // HTML #dom-document-domain, DOM #dom-document-document.
+        get domain() {
+            const record = internalsOf(this).originDomain;
+            if (!record) throw new TypeError("Illegal Document invocation");
+            return record.override ?? domainParts(record).host;
+        }
+        set domain(value) {
+            const slot = internalsOf(this), record = slot.originDomain;
+            if (!record) throw new TypeError("Illegal Document invocation");
+            const input = idlUSVString(value);
+            const parsed = slot.destroyed ? null :
+                setDocumentDomain(nodeIds.get(this), input, crossOriginIsolatedCapability);
+            if (parsed === null)
+                throw new DOMException("Invalid document domain or browsing context", "SecurityError");
+            if (!crossOriginIsolatedCapability) domainParts(record).override = parsed;
+        }
         get defaultView() { return nodeIds.get(this) === topDocumentId ? g : null; }
         // DOM #dom-documentorshadowroot-customelementregistry.
         get customElementRegistry() {
@@ -25525,7 +25567,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // not same origin-domain with the current settings object.
         get() {
             if (frameElementState && frameElementState === realmRootFrame && cfg.parentWindow &&
-                !sameOriginWindow(cfg.parentWindow)) return null;
+                !sameOriginDomain(messageWindowState, windowMessageState(cfg.parentWindow))) return null;
             return frameElementState;
         },
     });
@@ -31002,8 +31044,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Document after the default policy and after author script.
     let scriptNavigation=null;
     trust.scriptRequest=function(url) {
-        const document=g.document,origin=messageWindowState.originKey;
-        return {__proto__:null,origin,check(){
+        const document=g.document;
+        return {__proto__:null,source:messageWindowState,check(){
             if (document!==g.document || !documentFullyActive(document)) return null;
             const parsed=trustedInputs.navigation(url,__url_parse);
             if (!parsed || !__dom_script_policy(nodeIds.get(document),false,parsed,true)) return null;
@@ -31011,7 +31053,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }};
     };
     trust.runScriptNavigation=function(client) {
-        if (!client || client.origin!==messageWindowState.originKey || !navigationController.active() ||
+        if (!client || !sameOriginDomain(client.source, messageWindowState) || !navigationController.active() ||
             internalsOf(g.document).scriptsSandboxed || unloadCounter) return null;
         const document=g.document;
         const request=scriptNavigation={};
@@ -31021,7 +31063,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (url===null || !current()) return null;
             const value=__classic_script_run(url.slice(11),baseHref(),true);
             if (!current() || typeof value!=="string") return null;
-            return {__proto__:null,html:idlUSVString(value),url:documentURLs.get(document)||locState.href,
+            return {__proto__:null,source:client.source,html:idlUSVString(value),url:documentURLs.get(document)||locState.href,
                 referrer:documentReferrers.get(document)||"",base:fallbackBaseURL(document),
                 policy:historyBinding("policy",topWindowState.hostSettingsContext)};
         } catch (error) {
@@ -31041,11 +31083,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameBasePolicies.set(frame,"previous");
         frameResponsePolicies.set(frame,result.policy);
         const generation=beginFrameLoad(frame);
-        loadFrameMarkup(frame,result.html,result.base,result.url,generation,result.referrer);
+        // HTML #evaluate-a-javascript:-url retains the target URL but
+        // creates the response with the initiator's origin.
+        frameResponseOrigins.set(frame,{url:result.url,origin:result.source.origin});
+        loadFrameMarkup(frame,result.html,result.base,result.url,generation,result.referrer,
+            "text/html",null,"UTF-8",false,null,result.source);
     };
     function queueScriptNavigation(url,incumbent) {
         navigationController.interrupt();
-        if (!sameOriginWindow(incumbent)) return;
+        if (!sameOriginDomain(messageWindowState, windowMessageState(incumbent))) return;
         const client=trustOf(incumbent)?.scriptRequest(url);
         if (!client) return;
         const queued=scriptNavigation={};
@@ -31386,6 +31432,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         cfg.url = String(url);
         cfg.aboutBaseURL = aboutBaseURL;
+        // A network response creates a new tuple, even if the initial
+        // Window can be reused. A local inherited URL keeps the shared one.
+        const parts = __url_parse(url, null);
+        if (!parts || parts[1] !== "about:" || (parts[5] !== "blank" && parts[5] !== "srcdoc")) {
+            activeDomain = {__proto__:null, origin:messageWindowState.origin, override:null};
+            messageWindowState.domain = activeDomain;
+            trust.refreshAncestorWindows();
+        }
         internalsFor(realmRootFrame).contentDoc = new FrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
         trust.downloadsBlocked = sandboxedDownloads();
@@ -32087,7 +32141,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if(state) {
                     // HTML #integration-with-idl: check the actual Window's
                     // origin BEFORE retrieving its associated Navigator.
-                    if(!own || state.originKey!==own.originKey)
+                    if(!own || !sameOriginDomain(state,own))
                         throw new DOMException('Cross-origin Window access','SecurityError');
                     const target=read(state.window);
                     if(target && target.globalNavigator)return target.globalNavigator;
@@ -33122,7 +33176,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const state = read(receiver);
             if (!state || state.screen !== true) {
                 const window = windowMessageState(receiver);
-                if (window && window.originKey !== windowMessageState(g).originKey)
+                if (window && !sameOriginDomain(window, windowMessageState(g)))
                     throw new DOMException("Cross-origin Window access", "SecurityError");
                 throw new TypeErrorCtor("Illegal Screen invocation");
             }
@@ -33149,7 +33203,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!state) throw new TypeErrorCtor("Illegal Window invocation");
             // HTML #integration-with-idl: borrowed Window accessors must
             // check the receiver's origin before exposing any of its state.
-            if (state.originKey !== windowMessageState(g).originKey)
+            if (!sameOriginDomain(state, windowMessageState(g)))
                 throw new DOMException("Cross-origin Window access", "SecurityError");
             const record = read(state.window);
             if (!record || !record.dimension) throw new TypeErrorCtor("Illegal Window invocation");
@@ -33311,7 +33365,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (value === undefined || value === null) value = g;
             const state = windowMessageState(value);
             if (!state) throw new TypeErrorCtor("Illegal Window invocation");
-            if (state.originKey !== windowMessageState(g).originKey)
+            if (!sameOriginDomain(state, windowMessageState(g)))
                 throw new DOMException("Cross-origin Window access", "SecurityError");
             return value;
         }
@@ -33596,7 +33650,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (receiver !== g) {
                 const state = windowMessageState(receiver), own = windowMessageState(g);
                 if (!state) throw new computedStyleTypeError('Illegal Window invocation');
-                if (!own || state.originKey !== own.originKey)
+                if (!own || !sameOriginDomain(state, own))
                     throw new DOMException('Cross-origin Window access','SecurityError');
             }
             // Missing el is undefined and fails the same interface conversion.
@@ -33909,11 +33963,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             Object.defineProperty(g, "opener", {value, writable: true, enumerable: true, configurable: true});
         } }.opener});
-    // HTML #dom-originagentcluster: TRust keys agent clusters by site and
-    // honours no Origin-Agent-Cluster request, so this Window's agent
-    // cluster is not origin-keyed.
+    // HTML #dom-originagentcluster. TRust keys ordinary agents by site.
     Object.defineProperty(g, "originAgentCluster", {configurable: true, enumerable: true,
-        get() { return false; }});
+        get() { return crossOriginIsolatedCapability; }});
     // HTML #barprop: visible is the negation of the top-level browsing
     // context's "is popup" (true for a browsing context gone).
     class BarProp {
@@ -34002,7 +34054,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function childWindowProxy(record) {
         if (record.window === g) return g;
         if (record.parent !== g) {
-            if (!sameOriginWindow(record.parent)) return traversableWindowProxy(record);
+            if (windowMessageState(record.parent).domain !== activeDomain) return traversableWindowProxy(record);
             return trustOf(record.parent).childWindowProxy(record);
         }
         return record.view ||= traversableWindowProxy(record);
@@ -34039,6 +34091,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const target = current();
                 const value = proxyGet(target, key);
                 if (value === target) return proxy;
+                if (key === "location" && target === record.window && value === windowMessageState(target).location)
+                    return locationForRealm(target);
                 // A Window it hands out (self, opener, top, …) is this
                 // Realm's WindowProxy of that Window.
                 const state = value !== null && typeof value === "object" ? windowMessageState(value) : null;
@@ -34086,7 +34140,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!record) return windowForRealm(window);
         const top = topTrust();
         const own = top && typeof top.traversableRecord === "function" ? top.traversableRecord() : null;
-        return record === own ? windowForRealm(window) : traversableWindowProxy(record);
+        return record === own && state?.domain === activeDomain ? windowForRealm(window) :
+            traversableWindowProxy(record);
     }
     trust.traversableRecord = function () { return traversableRecord; };
     trust.nestedRecord = () => {
@@ -38300,8 +38355,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const creatorWindow = cfg.parentWindow || (cfg.initialAboutBlank ? cfg.openerWindow : null);
     const inheritedMessageState = (/^about:blank(?:[?#]|$)/.test(cfg.url) || cfg.url === "about:srcdoc")
         && creatorWindow ? windowMessageState(creatorWindow) : null;
+    if (inheritedMessageState && !cfg.cookieOpaque) activeDomain = inheritedMessageState.domain;
+    else activeDomain.origin = cfg.cookieOpaque ? "null" : messageOrigin;
+    internalsFor(g.document).originDomain = activeDomain;
     const messageWindowState = {
         window: g,
+        domain: activeDomain,
+        location: loc,
         captureEvent,
         frameRect(id) { return frameContentClientRect(wrap(id)); },
         pointerOrigin() {
@@ -38449,7 +38509,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (value === undefined || value === null) value = g;
             const state = windowMessageState(value);
             if (!state) throw new TypeErrorCtor("Illegal Window invocation");
-            if (state.originKey !== messageWindowState.originKey)
+            if (!sameOriginDomain(state, messageWindowState))
                 throw new DOMException("Cross-origin Window access", "SecurityError");
             return value;
         }
@@ -38498,7 +38558,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Another Realm's facade stands for its child's Window; resolve it, so
         // this Realm never holds a forwarder into a Window of another origin.
         const real = state.window;
-        return sameOriginWindow(real) ? real : crossOriginWindowView(real);
+        return sameOriginDomain(state, messageWindowState) ? real : crossOriginWindowView(real);
     }
     function crossOriginFallback(key) {
         if (key === "then" || key === Symbol.toStringTag || key === Symbol.hasInstance ||
@@ -38512,44 +38572,72 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // including when its value is undefined.
         return {value:undefined, writable:false, enumerable:false, configurable:true};
     }
-    function crossOriginLocationView(target) {
+    // HTML #location-internal-methods. A Location is tied to a Window
+    // (not to its navigable). Every operation, including on a previously
+    // obtained reference, observes the two *current* domain components.
+    const locationViews = new WeakMap();
+    function locationForRealm(target) {
+        if (target === g) return loc;
+        let view = messageApply(messageWeakGet, locationViews, [target]);
+        if (view) return view;
+        const state = windowMessageState(target);
+        const allowed = () => sameOriginDomain(state, messageWindowState);
+        const real = state.location;
         const methods = {
-            replace(url) { windowMessageState(target).window.location.replace(`${url}`); },
+            replace(url) { real.replace(`${url}`); },
         };
         // HTML #CrossOriginGetOwnPropertyHelper memoizes operation functions
         // and accessors for this (current settings, object settings) pair.
         const hrefDescriptor = {get:undefined,
-            set(value) { windowMessageState(target).window.location.href = `${value}`; },
+            set(value) { real.href = `${value}`; },
             enumerable:false, configurable:true};
-        return new ProxyConstructor(createObject(null), {
-            get(_, key) {
+        view = new ProxyConstructor(createObject(null), {
+            get(_, key, receiver) {
+                if (allowed()) return proxyGet(real, key, receiver);
                 if (key === "replace") return methods.replace;
                 return crossOriginFallback(key);
             },
-            set(_, key, value) {
+            set(_, key, value, receiver) {
+                if (allowed()) return setForwardedAttribute(real, key, value, receiver);
                 if (key !== "href") throw crossOriginSecurityError();
                 hrefDescriptor.set(value);
                 return true;
             },
             has(_, key) {
+                if (allowed()) return proxyHas(real, key);
                 if (key === "href" || key === "replace") return true;
                 crossOriginFallback(key);
                 return true;
             },
             getOwnPropertyDescriptor(_, key) {
+                if (allowed()) {
+                    const descriptor = proxyDescriptor(real, key);
+                    if (descriptor) descriptor.configurable = true;
+                    return descriptor;
+                }
                 if (key === "replace") return {value:methods.replace, writable:false, enumerable:false, configurable:true};
                 if (key === "href") return hrefDescriptor;
                 return crossOriginFallbackDescriptor(key);
             },
-            defineProperty() { throw crossOriginSecurityError(); },
-            deleteProperty() { throw crossOriginSecurityError(); },
-            ownKeys() { return ["href", "replace", ...crossOriginFallbackKeys]; },
-            getPrototypeOf() { return null; },
-            setPrototypeOf(_, prototype) { return prototype === null; },
+            defineProperty(_, key, descriptor) {
+                if (!allowed()) throw crossOriginSecurityError();
+                return descriptor.configurable !== false && proxyDefine(real, key, descriptor);
+            },
+            deleteProperty(_, key) {
+                if (!allowed()) throw crossOriginSecurityError();
+                return proxyDelete(real, key);
+            },
+            ownKeys() { return allowed() ? proxyKeys(real) : ["href", "replace", ...crossOriginFallbackKeys]; },
+            getPrototypeOf() { return allowed() ? proxyPrototype(real) : null; },
+            setPrototypeOf(_, prototype) { return prototype === (allowed() ? proxyPrototype(real) : null); },
             isExtensible() { return true; },
             preventExtensions() { return false; },
         });
+        internalsFor(view).locationObject = true;
+        messageApply(messageWeakSet, locationViews, [target, view]);
+        return view;
     }
+    trust.locationForRealm = locationForRealm;
     function crossOriginWindowView(target) {
         let view = messageApply(messageWeakGet, crossOriginViews, [target]);
         if (view) return view;
@@ -38592,8 +38680,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (child) return windowProxyFor(child);
             }
             switch (key) {
-                case "window": case "self": case "frames": return view;
-                case "location": return location || (location = crossOriginLocationView(target));
+                case "window": case "self": case "frames": return windowProxyFor(target);
+                case "location": return location || (location = locationForRealm(target));
                 case "closed": {
                     const control = trustOf(target);
                     return !!(control && typeof control.navigableClosed === "function" && control.navigableClosed());
@@ -38602,12 +38690,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 case "length": return state().childCount();
                 case "parent": {
                     const parent = state().parent();
-                    return parent ? windowForRealm(parent.window) : view;
+                    return windowProxyFor(parent ? parent.window : target);
                 }
                 case "top": {
                     let current = state();
                     for (let next = current.parent(); next; next = next.parent()) current = next;
-                    return windowForRealm(current.window);
+                    return windowProxyFor(current.window);
                 }
                 case "close": case "focus": case "blur": case "postMessage": return methods[key];
             }
@@ -38662,9 +38750,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         messageApply(weakSetAdd, crossOriginViewBrands, [view]);
         return view;
     }
+    trust.adoptResponseOrigin = function (source) {
+        if (cfg.cookieOpaque || messageWindowState.origin !== source.origin) return;
+        activeDomain = messageWindowState.domain = source.domain;
+        messageWindowState.originKey = source.originKey;
+        internalsFor(g.document).originDomain = activeDomain;
+        trust.refreshAncestorWindows();
+    };
     trust.refreshAncestorWindows = function () {
-        if (cfg.parentWindow) windowAttributes.parent = windowForRealm(cfg.parentWindow);
-        if (cfg.topWindow) windowAttributes.top = windowForRealm(cfg.topWindow);
+        if (cfg.parentWindow) windowAttributes.parent = windowProxyFor(cfg.parentWindow);
+        if (cfg.topWindow) windowAttributes.top = windowProxyFor(cfg.topWindow);
     };
     trust.refreshAncestorWindows();
     // `on<event>` IDL attributes (window.onload = fn). Standard semantics:

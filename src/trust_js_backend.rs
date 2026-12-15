@@ -29,6 +29,7 @@ mod audio_worklet_host;
 mod content_visibility_host;
 #[path = "cookie_store_host.rs"]
 mod cookie_store_host;
+mod document_domain;
 #[path = "embedded_host.rs"]
 mod embedded_host;
 #[path = "font_loading_host.rs"]
@@ -1430,6 +1431,7 @@ struct HostState {
     /// HTML #concept-settings-object-origin of each Window Realm, by host settings context.
     /// Opaque origins are created once, so identity (not serialization) decides equality.
     realm_origins: HashMap<u64, url::Origin>,
+    domains: document_domain::Domains,
     /// HTML active sandboxed-origin flags, snapshotted at Window creation.
     /// Unlike an opaque data: origin, this flag propagates to descendants.
     sandboxed_origins: std::collections::HashSet<u64>,
@@ -1789,6 +1791,7 @@ impl HostState {
             window_request_urls: HashMap::new(),
             window_cookie_contexts: HashMap::new(),
             realm_origins: HashMap::new(),
+            domains: document_domain::Domains::default(),
             sandboxed_origins: Default::default(),
             referrer_policies: HashMap::new(),
             navigation_blob: None,
@@ -2080,6 +2083,7 @@ impl HostState {
 
     fn forget_realm_origin(&mut self, context: u64) {
         self.realm_origins.remove(&context);
+        self.domains.forget(context);
         self.sandboxed_origins.remove(&context);
         self.referrer_policies.remove(&context);
         self.frame_contexts.retain(|_, owner| *owner != context);
@@ -2423,6 +2427,7 @@ impl RetainedMemory for HostState {
             window_request_urls,
             window_cookie_contexts,
             realm_origins,
+            domains,
             sandboxed_origins,
             referrer_policies: _,
             navigation_blob: _,
@@ -2973,6 +2978,7 @@ impl RetainedMemory for HostState {
             || !frame_contexts.is_empty()
             || !window_parents.is_empty()
             || !sandboxed_origins.is_empty()
+            || domains.storage() != 0
         {
             visitor.opaque_storage(); // url::Origin hosts own unreported heap strings.
             visitor.allocation(RetainedManagedAllocation::new(
@@ -2981,6 +2987,7 @@ impl RetainedMemory for HostState {
                 realm_origins.capacity() * std::mem::size_of::<(u64, url::Origin)>()
                     + frame_contexts.capacity() * std::mem::size_of::<(usize, u64)>()
                     + window_parents.capacity() * std::mem::size_of::<(u64, u64)>()
+                    + domains.storage()
                     + sandboxed_origins.capacity() * std::mem::size_of::<u64>(),
             ));
         }
@@ -19806,6 +19813,7 @@ host_functions! {
     ("__dom_document_quirks", 1, host_document_quirks, [0]),
     ("__dom_document_encoding", 1, host_document_encoding, [0]),
     ("__dom_document_base", 3, host_document_base, [0]),
+    ("__dom_document_domain", 2, guarded_document_domain, [0]),
     ("__document_decode", 4, host_document_decode, []),
     ("__xhr_decode", 3, host_xhr_decode, []),
     ("__html_char_ref", 2, host_html_char_ref, []),
@@ -20853,8 +20861,7 @@ fn window_document(state: &HostState, dom: &Dom, context: u64) -> Option<usize> 
 /// Defense in depth for DOM host operations (HTML #same-origin-domain, applied as
 /// IsPlatformObjectSameOrigin would to the node's relevant settings object): the calling
 /// Window Realm may act on a node only when the node's Document is same origin-domain with it.
-/// `document.domain` has no effect in TRust, so every origin's domain is null and this is the
-/// same-origin check. A Realm may also administer its own navigable container element.
+/// A Realm may also administer its own navigable container element.
 fn node_accessible(state: &mut HostState, dom: &Dom, caller: u64, node: usize) -> bool {
     let Some(target) = node_window_context(state, dom, node) else {
         return true;
@@ -20869,7 +20876,7 @@ fn node_accessible(state: &mut HostState, dom: &Dom, caller: u64, node: usize) -
     }
     realm_origin_ref(state, target);
     realm_origin_ref(state, caller);
-    state.realm_origins.get(&caller) == state.realm_origins.get(&target)
+    state.domains.same(&state.realm_origins, caller, target)
 }
 
 /// Bit `i` is set when the node id at `indices[i]` names a node the calling Realm may not
@@ -20970,6 +20977,7 @@ node_access_guards! {
     guarded_create_processing_instruction = host_create_processing_instruction, [2], Throw;
     guarded_create_doctype = host_create_doctype, [3], Throw;
     guarded_doctype = host_doctype, [0], Invalidate;
+    guarded_document_domain = document_domain::set, [0], Invalidate;
     guarded_create_fragment = host_create_fragment, [0], Throw;
     guarded_elements_from_point = host_elements_from_point, [0], Throw;
     guarded_image_map = host_image_map, [0], Throw;
@@ -24681,7 +24689,16 @@ fn host_create_window_realm<'s>(
                     .map(|document| document.client().origin())
             })
             .flatten();
-        let origin = if let Some(origin) = restored_origin {
+        // A javascript: response retains the target URL while the
+        // initiating origin was transferred before the old Realm retired.
+        let scripted = state
+            .realm_origins
+            .remove(&context)
+            .filter(|_| !cookie_opaque);
+        let scripted_origin = scripted.is_some();
+        let origin = if let Some(origin) = scripted {
+            origin
+        } else if let Some(origin) = restored_origin {
             // This is the already-committed Document acquiring its Realm,
             // not a new navigation. Preserve even an opaque origin's token.
             origin
@@ -24703,6 +24720,15 @@ fn host_create_window_realm<'s>(
         state.realm_origins.insert(context, origin);
         if cookie_opaque {
             state.sandboxed_origins.insert(context);
+        }
+        if !scripted_origin {
+            document_domain::attach(
+                state,
+                context,
+                creator_context,
+                Some(frame_id),
+                inherits_origin && !cookie_opaque,
+            );
         }
         state.frame_contexts.insert(frame_id, context);
         state.window_parents.insert(context, creator_context);
@@ -25034,6 +25060,7 @@ fn host_create_auxiliary_traversable<'s>(
         .insert(context, creator_url.clone());
     state.realm_origins.insert(context, origin);
     state.referrer_policies.insert(context, policy);
+    document_domain::attach(state, context, creator_context, None, true);
     // HTML #copy-session-storage: Storage's legacy-clone of the opener
     // traversable's storage shed.
     let storage_shed = crate::js::new_storage_shed();
@@ -25204,6 +25231,12 @@ fn host_release_job_context<'s>(
         return Ok(Value::Bool(false));
     }
     if let Some(state) = ctx.host_mut::<HostState>() {
+        if let (Some(next), Some(source)) = (
+            args.get(1).and_then(Value::as_num_opt),
+            args.get(2).and_then(Value::as_num_opt),
+        ) {
+            document_domain::prepare_script_origin(state, context, next as u64, source as u64);
+        }
         state.release_window_settings(context);
     }
     Ok(Value::Bool(ctx.release_host_job_context(context)))
@@ -51359,7 +51392,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 303, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 304, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -51520,6 +51553,122 @@ mod tests {
         engine.host_mut::<HostState>().unwrap().test_hooks.internals = false;
         eval_platform_prelude(&mut engine).unwrap();
         engine
+    }
+
+    #[test]
+    fn document_domain_shares_inherited_origins_and_snapshots_sandbox_flags() {
+        let mut engine = configured_engine(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::new())),
+                Rc::new(RealmClock::new()),
+            ),
+            "https://one.group.example.org:4500/",
+        );
+        eval(
+            &mut engine,
+            r#"
+            const check = (ok, message) => { if (!ok) throw new Error(message); };
+            const deny = (doc, host) => {
+                try { doc.domain = host; }
+                catch (e) { if (e.name === "SecurityError") return; throw e; }
+                throw new Error("domain accepted " + host);
+            };
+            const html = document.appendChild(document.createElement("html"));
+            const body = html.appendChild(document.createElement("body"));
+            const frame = body.appendChild(document.createElement("iframe"));
+            const detached = new Document();
+            check(detached.domain === "one.group.example.org", "detached getter");
+            deny(detached, detached.domain);
+            deny(document, "org");
+            deny(document, "other.example.org");
+            const initial = frame.contentDocument;
+            initial.domain = "GROUP.EXAMPLE.ORG";
+            check(document.domain === "group.example.org" && detached.domain === document.domain,
+                "shared initial origin");
+            deny(document, "one.group.example.org");
+            frame.srcdoc = "<body>inherited";
+            __trust.hydrateFrames();
+            check(frame.contentDocument.domain === "group.example.org", "srcdoc origin");
+            frame.contentDocument.domain = "example.org";
+            check(document.domain === "example.org", "inherited change");
+            check(origin === "https://one.group.example.org:4500", "origin serialization");
+            deny(initial, "example.org");
+            const sandboxed = document.createElement("iframe");
+            sandboxed.sandbox = "allow-same-origin allow-scripts";
+            sandboxed.srcdoc = "<body>sandbox";
+            body.appendChild(sandboxed);
+            __trust.hydrateFrames();
+            const doc = sandboxed.contentDocument;
+            check(doc.domain === "example.org", "sandboxed effective domain");
+            sandboxed.removeAttribute("sandbox");
+            deny(doc, "example.org");
+            frame.remove();
+            deny(initial, "example.org");
+            "#,
+            "domain inheritance",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn document_domain_rechecks_cached_proxies_in_both_directions() {
+        let mut engine = configured_engine_before_prelude(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::new())),
+                Rc::new(RealmClock::new()),
+            ),
+            "https://one.group.example.org:4500/",
+        );
+        eval(
+            &mut engine,
+            r#"
+            globalThis.__http_navigate = url => [200, "text/html", "<body>network", "", "", url, ""];
+            globalThis.__http_navigate_async = undefined;
+            "#,
+            "network Document fixture",
+        )
+        .unwrap();
+        eval_platform_prelude(&mut engine).unwrap();
+        eval(
+            &mut engine,
+            r#"
+            const check = (ok, message) => { if (!ok) throw new Error(message); };
+            const html = document.appendChild(document.createElement("html"));
+            const body = html.appendChild(document.createElement("body"));
+            const frame = body.appendChild(document.createElement("iframe"));
+            const view = frame.contentWindow;
+            frame.src = "/child";
+            __trust.hydrateFrames();
+            check(view.document.body.textContent === "network", "network response");
+            const change = view.eval("(d) => { document.domain = d; }");
+            const oldLocation = view.location;
+            oldLocation.test = "readable";
+            check(oldLocation === view.document.location, "location identity");
+            const parentReadable = view.eval(`() => {
+                try { return parent.document.body.localName; } catch (e) { return e.name; }
+            }`);
+            check(parentReadable() === "body", "parent accessible");
+            document.domain = document.domain;
+            check(parentReadable() === "SecurityError", "parent revoked");
+            check(oldLocation === view.location, "same restricted Location");
+            try { void oldLocation.test; throw new Error("cached location stayed readable"); }
+            catch (e) { if (e.name !== "SecurityError") throw e; }
+            check(frame.contentDocument === null && Object.getPrototypeOf(view) === null, "one side");
+            change("one.group.example.org");
+            check(frame.contentDocument === view.document && parentReadable() === "body", "both sides");
+            change("group.example.org");
+            check(frame.contentDocument === null && parentReadable() === "SecurityError", "revoked again");
+            document.domain = "group.example.org";
+            check(view.document.body.textContent === "network", "re-established");
+            check(oldLocation === view.location && oldLocation.test === "readable", "restored Location");
+            frame.src = "https://two.group.example.org:4400/remote";
+            __trust.hydrateFrames();
+            check(frame.contentDocument === null && view === frame.contentWindow, "new host");
+            check(oldLocation !== view.location, "new Window, new Location");
+            "#,
+            "independent origins",
+        )
+        .unwrap();
     }
 
     #[test]

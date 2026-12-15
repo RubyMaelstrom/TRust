@@ -257,7 +257,10 @@ impl ContentPolicy {
 // Each directive is independent of default-src. A first, empty
 // trusted-types directive blocks every name.
 impl ContentPolicy {
-    fn directive_tokens(&self, directive: &str) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+    pub(crate) fn directive_tokens(
+        &self,
+        directive: &str,
+    ) -> Option<std::str::SplitAsciiWhitespace<'_>> {
         self.text
             .split(';')
             .filter(|d| d.is_ascii())
