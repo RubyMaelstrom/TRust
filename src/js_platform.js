@@ -1614,7 +1614,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             w = t === 9 ? (__dom_document_content_type(id) === "text/html" ? new Document(id) : new XMLDocument(id, XML_DOCUMENT_TOKEN))
                 : t === 3 ? newNodeWrapper(Text, id)
                 : t === 4 ? newNodeWrapper(CDATASection, id)
-                : t === 7 ? new ProcessingInstruction(id)
+                : t === 7 ? newNodeWrapper(ProcessingInstruction,id)
                 : t === 8 ? newNodeWrapper(Comment, id)
                 : t === 10 ? new DocumentType(id, DOCUMENT_TYPE_TOKEN)
                 : new Node(id);
@@ -20903,6 +20903,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const c = Math.min(count >>> 0, d.length - o);
             s = String(s);
             __dom_set_text(nodeIds.get(this), d.slice(0, o) + s + d.slice(o + c));
+            if (internalsOf(this).piAttributes !== undefined) internalsFor(this).piAttributes = undefined;
             rangesReplaceData(this, o, c, s.length);
             moCharData(this, d);
             scriptChildrenChanged(rangeParent(this));
@@ -21435,12 +21436,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // contain "?>".
         createProcessingInstruction(target, data) {
             if (arguments.length < 2) throw new TypeError("createProcessingInstruction requires 2 arguments");
-            target = domString(target); data = domString(data);
-            if (!XML_NAME.test(target))
-                throw new DOMException("The target is not a valid XML name.", "InvalidCharacterError");
-            if (data.includes("?>"))
-                throw new DOMException("The data must not contain '?>'.", "InvalidCharacterError");
-            return wrap(__dom_create_processing_instruction(target, data, nodeIds.get(this)));
+            return wrap(processingInstructionId(nodeIds.get(this),target,data));
         }
         // DOM #dom-document-createattribute: a detached Attr of this document.
         createAttribute(localName) {
@@ -25425,8 +25421,93 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class CDATASection extends Text {
         get [Symbol.toStringTag]() { return "CDATASection"; }
     }
+    // DOM #interface-processinginstruction. Populate the private ordered
+    // attribute list lazily. CharacterData edits invalidate it, whereas
+    // #update-data-from-attributes keeps the exact list that produced data.
+    function processingInstructionId(document,target,data) {
+        target = idlDOMString(target);
+        data = idlDOMString(data);
+        if (!XML_NAME.test(target) || data.includes("?>"))
+            throw new DOMException("Invalid processing instruction","InvalidCharacterError");
+        return __dom_create_processing_instruction(target,data,document);
+    }
+    function piId(node) {
+        if (nodeTypeOf(node) !== 7) throw new TypeError("Illegal invocation");
+        return nodeIds.get(node);
+    }
+    function piList(node) {
+        const id = piId(node);
+        const record = internalsFor(node);
+        return record.piAttributes ?? (record.piAttributes = __dom_pi_target(id,true));
+    }
+    function piNames(list) {
+        const names = [];
+        for (let i = 0; i < list.length; i += 2) names[names.length] = list[i];
+        return names;
+    }
+    function piIndex(list, name) {
+        for (let i = 0; i < list.length; i += 2) if (list[i] === name) return i;
+        return -1;
+    }
+    function piName(node,args,arity=1) {
+        piId(node);
+        if (args.length < arity) throw new TypeError("Missing required argument");
+        return idlDOMString(args[0]);
+    }
+    function changePI(node, name, value, toggle) {
+        if (value !== null && !validAttributeLocalName(name))
+            throw new DOMException("Invalid attribute name","InvalidCharacterError");
+        const list = piList(node), index = piIndex(list,name);
+        if (toggle !== undefined && toggle === (index >= 0)) return toggle;
+        const remove = value === null || (value === undefined && index >= 0);
+        if (remove) {
+            if (index < 0) return false;
+            for (let i = index + 2; i < list.length; ++i) list[i-2] = list[i];
+            list.length -= 2;
+        } else if (index >= 0) list[index+1] = value;
+        else {
+            list[list.length] = name;
+            list[list.length] = value ?? "";
+        }
+        let data = "";
+        for (let i = 0; i < list.length; i += 2) {
+            if (i) data += " ";
+            data += list[i] + '="' + list[i+1].replace(/&/g,"&amp;")
+                .replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;") + '"';
+        }
+        const id = nodeIds.get(node), old = __dom_text(id);
+        __dom_set_text(id,data);
+        rangesReplaceData(node,0,old.length,data.length);
+        moCharData(node,old);
+        scriptChildrenChanged(rangeParent(node));
+        return !remove;
+    }
     class ProcessingInstruction extends CharacterData {
-        get target() { return __dom_pi_target(nodeIds.get(this)); }
+        constructor(target, data = "") {
+            if (!arguments.length) throw new TypeError("Missing processing instruction target");
+            const id = processingInstructionId(nodeIds.get(g.document),target,data);
+            super(id);
+            rememberWrapper(id,this);
+        }
+        get target() { return __dom_pi_target(piId(this)); }
+        hasAttributes() { return piList(this).length !== 0; }
+        getAttributeNames() { return piNames(piList(this)); }
+        getAttribute(name) {
+            name = piName(this,arguments);
+            const list = piList(this), index = piIndex(list,name);
+            return index < 0 ? null : list[index+1];
+        }
+        hasAttribute(name) {
+            name = piName(this,arguments);
+            return piIndex(piList(this),name) >= 0;
+        }
+        setAttribute(name,value) {
+            changePI(this,piName(this,arguments,2),idlDOMString(value));
+        }
+        removeAttribute(name) { changePI(this,piName(this,arguments),null); }
+        toggleAttribute(name,force=undefined) {
+            return changePI(this,piName(this,arguments),undefined,force === undefined ? undefined : !!force);
+        }
         get [Symbol.toStringTag]() { return "ProcessingInstruction"; }
     }
     // DOM #interface-documenttype: a doctype's name, public ID and system ID

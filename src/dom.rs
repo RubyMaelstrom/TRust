@@ -58,6 +58,7 @@ mod media_tracks;
 mod paint_journal;
 mod parallel_match;
 mod parallel_style;
+pub(crate) mod processing_instruction;
 mod properties;
 mod query_collections;
 mod radio;

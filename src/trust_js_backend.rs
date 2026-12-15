@@ -31032,6 +31032,19 @@ fn host_pi_target<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
+    if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true))) {
+        let Some(NodeData::ProcessingInstruction { data, .. }) =
+            host_arg_node(&dom, args, 0).map(|id| &dom.node(id).data)
+        else {
+            return Ok(Value::Null);
+        };
+        let mut items = Vec::new();
+        for (name, value) in crate::dom::processing_instruction::attributes(data) {
+            items.push(ctx.string_from_engine_text(dom_text_out(name).as_ref()));
+            items.push(ctx.string_from_engine_text(dom_text_out(&value).as_ref()));
+        }
+        return Ok(ctx.make_array(items));
+    }
     let target = match host_arg_node(&dom, args, 0).map(|id| &dom.node(id).data) {
         Some(NodeData::ProcessingInstruction { target, .. }) => target.as_str(),
         _ => "",
@@ -42784,6 +42797,29 @@ mod tests {
                 })()"#,
             ),
             "37||true|true|Assigned text Raw slot|true",
+        );
+    }
+
+    #[test]
+    fn processing_instruction_attributes_track_data_clones_and_observers() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const n = new ProcessingInstruction("marker","name='old'");
+                const log=[n.target,n.getAttribute("name")];
+                const obs = new MutationObserver(()=>{});
+                obs.observe(n,{characterData:true,characterDataOldValue:true});
+                n.setAttribute("name","<&>");
+                log.push(n.data,obs.takeRecords()[0].oldValue,n.cloneNode().getAttribute("name"));
+                n.appendData(" name='dupe'");
+                log.push(n.hasAttributes(),n.toggleAttribute("α"),n.getAttributeNames(),n.data);
+                try {n.setAttribute("x y","z")}catch(e){log.push(e.name)}
+                return log.join("|");
+            })()"#
+            ),
+            r#"marker|old|name="&lt;&amp;&gt;"|name='old'|<&>|false|true|α|α=""|InvalidCharacterError"#
         );
     }
 
