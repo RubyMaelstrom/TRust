@@ -91,7 +91,7 @@ fn non_negative_attribute(value: Option<&str>) -> Option<usize> {
 }
 
 impl StyleView<'_> {
-    fn is_html_element(&self, id: NodeId) -> bool {
+    pub(super) fn is_html_element(&self, id: NodeId) -> bool {
         self.nodes.is_element(id) && self.nodes.namespace_uri(id) == Some(HTML_NAMESPACE)
     }
 
@@ -148,7 +148,7 @@ impl StyleView<'_> {
     }
 
     /// DOM #connected: the shadow-including root is a Document.
-    fn is_connected(&self, id: NodeId) -> bool {
+    pub(super) fn is_connected(&self, id: NodeId) -> bool {
         let mut current = id;
         loop {
             if self.nodes.is_document(current) {
@@ -159,37 +159,6 @@ impl StyleView<'_> {
                 None => return false,
             }
         }
-    }
-
-    /// HTML #form-owner (#reset-the-form-owner): the form named by the
-    /// `form` attribute of a connected element, else the nearest ancestor
-    /// form.
-    pub(super) fn form_owner(&self, id: NodeId) -> Option<NodeId> {
-        let is_form = |node| self.tag_name(node) == Some("form") && self.is_html_element(node);
-        if self.tag_name(id) != Some("img")
-            && let Some(name) = self.attr(id, "form")
-            && self.is_connected(id)
-        {
-            if name.is_empty() {
-                return None;
-            }
-            let scope = self.tree_scope(id);
-            return self
-                .descendants(self.tree_root(id))
-                .find(|&node| self.attr(node, "id") == Some(name) && self.tree_scope(node) == scope)
-                .filter(|&node| is_form(node));
-        }
-        let mut parent = self.nodes.parent_of(id);
-        while let Some(node) = parent {
-            if self.nodes.is_document(node) {
-                break;
-            }
-            if is_form(node) {
-                return Some(node);
-            }
-            parent = self.nodes.parent_of(node);
-        }
-        None
     }
 
     /// HTML #concept-submit-button.
@@ -302,9 +271,9 @@ impl StyleView<'_> {
                 let owner = self.form_owner(id);
                 let tree = self.tree_root(id);
                 let references = self.state.form_reference_inputs;
-                // HTML #reset-the-form-owner: only a connected form with an
-                // ID can own controls beyond its subtree. The directory is a
-                // superset of those explicit inputs, maintained by Dom.
+                // HTML #reset-the-form-owner: explicit form references
+                // require a connected form with an ID. Parser association
+                // through misnested elements is independent of an ID.
                 let external = owner.filter(|&form| {
                     !references.is_empty()
                         && self.attr(form, "id").is_some_and(|id| !id.is_empty())
@@ -330,10 +299,16 @@ impl StyleView<'_> {
                             && !self.is_inclusive_ancestor(form, node)
                     })
                 });
+                let parsed = self
+                    .state
+                    .parser_form_owners
+                    .iter()
+                    .filter_map(move |(&control, &form)| (owner == Some(form)).then_some(control));
                 let root = owner.unwrap_or(tree);
                 std::iter::once(root)
                     .chain(self.descendants(root))
                     .chain(explicit)
+                    .chain(parsed)
                     .filter(move |&node| {
                         node != id
                             && self.tag_name(node) == Some("input")

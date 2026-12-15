@@ -178,6 +178,7 @@ impl Dom {
                 script_fonts,
                 input_values,
                 form_reference_inputs,
+                parser_form_owners,
                 element_states,
                 control_selections,
                 shadow_roots,
@@ -429,6 +430,8 @@ impl Dom {
             fullscreen_flags,
             started_scripts
         );
+        self.parser_form_owners
+            .retain(|id, form| valid(*id) && valid(*form));
         self.top_layer.retain(|&id| valid(id));
         self.top_layer_removed.retain(|&id| valid(id));
         slotting::retain(&mut self.manual_slots, &mut self.slot_signals, &valid);

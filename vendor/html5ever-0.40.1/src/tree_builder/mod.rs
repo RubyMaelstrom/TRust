@@ -100,6 +100,11 @@ pub struct TreeBuilderOpts {
     ///   - If scriping is **not** enabled then the contents of a `<noscript>` element are parsed as a normal tree of nodes
     pub scripting_enabled: bool,
 
+    /// Have the sink check the actual element's form attribute when
+    /// associating it. Sanitization and custom element construction can
+    /// change the attributes between tokenization and association.
+    pub sink_checks_form_attribute: bool,
+
     /// Is this document being parsed from the `srcdoc` attribute of an `<iframe>` element?
     ///
     /// This affects heuristics that infer `QuirksMode` from `<!DOCTYPE>`.
@@ -117,6 +122,7 @@ impl Default for TreeBuilderOpts {
         TreeBuilderOpts {
             exact_errors: false,
             scripting_enabled: true,
+            sink_checks_form_attribute: false,
             iframe_srcdoc: false,
             drop_doctype: false,
             quirks_mode: NoQuirks,
@@ -511,6 +517,13 @@ where
     /// Are we parsing a HTML fragment?
     pub fn is_fragment(&self) -> bool {
         self.context_elem.borrow().is_some()
+    }
+
+    /// HTML #parsing-template-contents. Each open template contributes
+    /// one insertion mode, as does a template fragment context even though
+    /// that element is not itself on the stack of open elements.
+    fn parsing_template_contents(&self) -> bool {
+        !self.template_modes.borrow().is_empty()
     }
 
     /// https://html.spec.whatwg.org/multipage/#appropriate-place-for-inserting-a-node
@@ -1500,8 +1513,10 @@ where
         let qname = QualName::new(None, ns, name);
         let form_is_associatable = form_associatable(qname.expanded())
             && self.form_elem.borrow().is_some()
-            && !self.in_html_elem_named(local_name!("template"))
-            && !(listed(qname.expanded())
+            && !self.is_fragment()
+            && !self.parsing_template_contents()
+            && !(!self.opts.sink_checks_form_attribute
+                && listed(qname.expanded())
                 && attrs
                     .iter()
                     .any(|a| a.name.expanded() == expanded_name!("", "form")));

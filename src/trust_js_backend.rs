@@ -40474,6 +40474,51 @@ mod tests {
     }
 
     #[test]
+    fn parser_form_owner_survives_recovery_and_resets_on_tree_split_or_attribute() {
+        // HTML #create-an-element-for-the-token and #reset-the-form-owner.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const out = [];
+            const markup = '<div><form id="f"></div><input name="entry" value="yes" required><img name=pic></form>';
+            const doc = new DOMParser().parseFromString('<main>'+markup+'</main>', 'text/html');
+            const root = doc.querySelector("main"), f = doc.querySelector("form"), c = doc.querySelector("input");
+            out.push(c.closest("form"), c.form === f, f.elements.entry === c, f.pic === doc.querySelector("img"));
+            out.push(new FormData(f).get("entry"));
+            c.value = "";
+            out.push(f.matches(":invalid"), f.checkValidity());
+            f.reset(); out.push(c.value);
+            root.remove();
+            out.push(c.form === f);
+            document.body.append(root);
+            out.push(c.form === f, f.entry === c);
+            // Changing id or unrelated attributes does not reset a parser association.
+            f.id = 'changed'; c.id = 'x'; c.setAttributeNS("urn:form","a:form","unknown");
+            out.push(c.form === f);
+            c.setAttribute("form","unknown"); out.push(c.form);
+            c.setAttribute("form","changed"); out.push(c.form === f);
+            c.removeAttribute("form"); out.push(c.form);
+            const fragment = document.createElement("div");
+            fragment.innerHTML = markup;
+            out.push(fragment.querySelector("input").form);
+            const other = Document.parseHTMLUnsafe(markup);
+            const remote = other.querySelector("input");
+            other.querySelector("form").remove(); out.push(remote.form);
+            const template = document.createElement("template");
+            template.innerHTML = "<form><div></div></form>";
+            const child = template.content.querySelector("div");
+            child.innerHTML = "<form><input></form>";
+            out.push(child.querySelector("form"), child.firstChild.form === child.parentNode);
+            return out.map(x=>String(x)).join("|");
+        })()"#
+            ),
+            "null|true|true|true|yes|true|false|yes|true|true|true|true|null|true|null|null|null|null|true"
+        );
+    }
+
+    #[test]
     fn form_associated_custom_elements_use_element_internals() {
         // HTML #custom-elements-face and #the-elementinternals-interface:
         // attachInternals() rules, form owner and disabled callbacks, form

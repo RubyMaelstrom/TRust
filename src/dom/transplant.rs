@@ -91,6 +91,7 @@ impl Dom {
             }
             carry!(
                 input_values,
+                parser_form_owners,
                 element_states,
                 inactive_handler_attributes,
                 control_selections,
@@ -288,6 +289,7 @@ mod tests {
         }
         keys!(
             input_values,
+            parser_form_owners,
             element_states,
             control_selections,
             shadow_roots,

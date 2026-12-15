@@ -132,7 +132,8 @@ impl HtmlParser {
             dom.borrow().node(document).data,
             super::NodeData::Document
         ));
-        let options = ParseOpts::default();
+        let mut options = ParseOpts::default();
+        options.tree_builder.sink_checks_form_attribute = true;
         let sink = Sink {
             dom,
             allow_declarative_shadow_roots: true,

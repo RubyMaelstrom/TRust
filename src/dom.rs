@@ -39,6 +39,7 @@ pub(crate) mod cssom;
 pub(crate) mod custom_registry;
 mod editing;
 mod focus;
+mod form_owner;
 mod gc;
 mod generated;
 mod html_hints;
@@ -748,6 +749,9 @@ pub struct Dom {
     /// Inputs with a possible explicit form owner. Membership follows element
     /// data, so it also covers a later type change or adoption into a tree.
     form_reference_inputs: FxHashSet<NodeId>,
+    /// HTML #form-owner. Sparse exceptions to ordinary ID and ancestor
+    /// resolution created by parser recovery. See dom/form_owner.rs.
+    parser_form_owners: FxHashMap<NodeId, NodeId>,
     /// Element state that is not a content attribute: form control
     /// checkedness, option selectedness and textarea raw values, and custom
     /// element definedness and states sets (`input::ElementState`).
@@ -1384,6 +1388,7 @@ impl Dom {
             svg_resource_requests,
             input_values,
             form_reference_inputs,
+            parser_form_owners,
             element_states,
             media_fallbacks,
             control_selections,
@@ -1622,6 +1627,7 @@ impl Dom {
         }
         fixed_map!(input_values, (NodeId, input::InputValue));
         fixed_map!(form_reference_inputs, NodeId);
+        fixed_map!(parser_form_owners, (NodeId, NodeId));
         fixed_map!(element_states, (NodeId, input::ElementState));
         for state in element_states.values() {
             bytes = bytes.saturating_add(state.retained_bytes());
@@ -2078,6 +2084,7 @@ impl Dom {
             svg_resource_requests: RefCell::default(),
             input_values: FxHashMap::default(),
             form_reference_inputs: FxHashSet::default(),
+            parser_form_owners: FxHashMap::default(),
             element_states: FxHashMap::default(),
             media_fallbacks: RefCell::new(media::MediaFallbacks::default()),
             control_selections: FxHashMap::default(),
@@ -4558,6 +4565,7 @@ impl Dom {
         };
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
+        opts.tree_builder.sink_checks_form_attribute = true;
         let mut parser = html5ever::parse_document(sink, opts);
         if parser.tokenizer.sink.sink.filter.is_some() {
             parser.tokenizer.sink.after_formatting_reconstruction =
@@ -5073,6 +5081,7 @@ impl Dom {
         n.prev_sibling = None;
         n.next_sibling = None;
         if let Some(parent) = parent {
+            self.reset_separated_forms(id);
             self.child_collection_changed(parent, id, false);
             self.note_picture_child_change(parent, id);
             self.note_track_parent_change(parent, id, false);
@@ -5161,6 +5170,7 @@ impl Dom {
         node.prev_sibling = None;
         node.next_sibling = None;
         if let Some(parent) = parent {
+            self.reset_separated_forms(id);
             self.child_collection_changed(parent, id, false);
             self.note_track_parent_change(parent, id, false);
         }
@@ -5952,13 +5962,13 @@ impl Dom {
                     a.value = StrTendril::from(value);
                     (
                         identity,
-                        str::eq_ignore_ascii_case(&a.name.local, "form"),
+                        a.name.ns.is_empty() && &*a.name.local == "form",
                         custom_data_value_only,
                     )
                 } else {
                     let name = target.new_name();
                     let identity = different_identity(&name);
-                    let form_attribute = str::eq_ignore_ascii_case(&name.local, "form");
+                    let form_attribute = name.ns.is_empty() && &*name.local == "form";
                     attrs.push(Attribute {
                         name,
                         value: StrTendril::from(value),
@@ -5966,6 +5976,7 @@ impl Dom {
                     (identity, form_attribute, false)
                 };
             if form_attribute {
+                self.reset_form_attribute(id);
                 self.refresh_input_form_reference(id);
             }
             if sheet_el {
@@ -6070,7 +6081,8 @@ impl Dom {
                 if is_inline_style_attribute(&removed.name) {
                     self.cssom_inline.remove(&id);
                 }
-                if str::eq_ignore_ascii_case(&removed.name.local, "form") {
+                if removed.name.ns.is_empty() && &*removed.name.local == "form" {
+                    self.reset_form_attribute(id);
                     self.refresh_input_form_reference(id);
                 }
                 if sheet_el {
@@ -11055,42 +11067,6 @@ impl Dom {
         self.style_view().tree_scope(id)
     }
 
-    /// HTML #reset-the-form-owner: resolve association in the element's own
-    /// tree, without invoking author-overridable DOM properties along the walk.
-    /// The legacy image lookup used by #dom-form-nameditem uses ancestors only.
-    pub(crate) fn form_owner(&self, id: NodeId) -> Option<NodeId> {
-        let is_form = |node| {
-            self.tag_name(node) == Some("form")
-                && self.namespace_uri(node) == Some("http://www.w3.org/1999/xhtml")
-        };
-        let scope = self.tree_scope(id);
-        if self.tag_name(id) != Some("img")
-            && let Some(name) = self.attr(id, "form")
-            && self.is_dom_connected(id)
-        {
-            if name.is_empty() {
-                return None;
-            }
-            return self
-                .descendants(scope)
-                .find(|&node| self.attr(node, "id") == Some(name) && self.tree_scope(node) == scope)
-                .filter(|&node| is_form(node));
-        }
-        let mut parent = self.nodes[id].parent;
-        while let Some(node) = parent {
-            // The child Document is the DOM root even though its presentation arena parent is
-            // an iframe. Detached form roots still count as ordinary ancestors.
-            if matches!(self.nodes[node].data, NodeData::Document) {
-                break;
-            }
-            if is_form(node) {
-                return Some(node);
-            }
-            parent = self.nodes[node].parent;
-        }
-        None
-    }
-
     /// HTML #dom-form-elements / #dom-form-nameditem candidate snapshot.
     /// The JS legacy platform object retains liveness and its past-names map;
     /// this walk reads native names/ownership without invoking author getters.
@@ -13747,11 +13723,14 @@ impl Dom {
         match context.map(|id| &self.nodes[id].data) {
             Some(NodeData::Element { name, attrs, .. }) => {
                 let (name, attrs) = (name.clone(), attrs.clone());
-                self.parse_fragment_with_roots(name, attrs, html, scripting, options)
+                let in_form = context
+                    .and_then(|id| self.inclusive_form_ancestor(id))
+                    .is_some();
+                self.parse_fragment_with_roots(name, attrs, html, scripting, options, in_form)
             }
             _ => {
                 let context = QualName::new(None, ns!(html), "body".into());
-                self.parse_fragment_with_roots(context, Vec::new(), html, scripting, options)
+                self.parse_fragment_with_roots(context, Vec::new(), html, scripting, options, false)
             }
         }
     }
@@ -13870,12 +13849,14 @@ impl Dom {
         html: &str,
         scripting: bool,
     ) -> Vec<NodeId> {
+        let in_form = context.ns == ns!(html) && &*context.local == "form";
         self.parse_fragment_with_roots(
             context,
             context_attrs,
             html,
             scripting,
             FragmentOptions::default(),
+            in_form,
         )
     }
 
@@ -13886,11 +13867,10 @@ impl Dom {
         html: &str,
         scripting: bool,
         options: FragmentOptions,
+        in_form: bool,
     ) -> Vec<NodeId> {
-        let sink = Sink {
-            filter: options
-                .sanitizer
-                .map(|c| sanitizer::ParserFilter::new(c, true)),
+        let mut sink = Sink {
+            filter: None,
             dom: RefCell::new(Dom::new()),
             // HTML #dom-element-innerhtml / fragment parsing defaults to
             // disallowing declarative roots, unlike navigation parsing;
@@ -13904,7 +13884,18 @@ impl Dom {
         // unless it is Disabled.
         let mut opts = ParseOpts::default();
         opts.tree_builder.scripting_enabled = scripting;
-        let mut parser = html5ever::parse_fragment(sink, opts, context, context_attrs, scripting);
+        // HTML #initialise-the-html-fragment-parser. Context attributes
+        // belong to the existing element and are not sanitized. A pointer
+        // outside this private arena is represented by an unstacked form.
+        // It suppresses nested forms until an end tag clears the pointer,
+        // but a fragment parser never assigns owners through the pointer.
+        let context = html5ever::tree_builder::create_element(&sink, context, context_attrs);
+        let form = in_form.then(|| sink.dom.borrow_mut().create_element("form"));
+        sink.filter = options
+            .sanitizer
+            .map(|c| sanitizer::ParserFilter::new(c, true));
+        let mut parser =
+            html5ever::driver::parse_fragment_for_element(sink, opts, context, scripting, form);
         if parser.tokenizer.sink.sink.filter.is_some() {
             parser.tokenizer.sink.after_formatting_reconstruction =
                 Some(Sink::retarget_replacements);
@@ -13970,11 +13961,29 @@ impl Dom {
     /// Deep-copy a subtree from another arena into this one. Template
     /// content rides along (html5ever parks template children there).
     fn transplant(&mut self, other: &Dom, id: NodeId) -> NodeId {
-        self.transplant_with(other, id, false)
+        // A foster-parented control can precede its form in tree order.
+        // Remap endpoints in a second pass, with no table allocations for
+        // the normal case where every association is derivable.
+        let mut ids = FxHashMap::default();
+        let copy = self.transplant_with(other, id, false, &mut ids);
+        if !ids.is_empty() {
+            for (control, form) in &other.parser_form_owners {
+                if let (Some(&c), Some(&f)) = (ids.get(control), ids.get(form)) {
+                    self.parser_form_owners.insert(c, f);
+                }
+            }
+        }
+        copy
     }
 
     /// `inert`: the copy lands in template contents (see `clone_subtree_with`).
-    fn transplant_with(&mut self, other: &Dom, id: NodeId, inert: bool) -> NodeId {
+    fn transplant_with(
+        &mut self,
+        other: &Dom,
+        id: NodeId,
+        inert: bool,
+        ids: &mut FxHashMap<NodeId, NodeId>,
+    ) -> NodeId {
         let data = match &other.nodes[id].data {
             NodeData::Document | NodeData::Fragment => NodeData::Fragment,
             NodeData::Doctype(info) => NodeData::Doctype(info.clone()),
@@ -13999,6 +14008,11 @@ impl Dom {
             _ => None,
         };
         let copy = self.new_node(data);
+        if !other.parser_form_owners.is_empty()
+            && (other.tag_name(id) == Some("form") || other.parser_form_owners.contains_key(&id))
+        {
+            ids.insert(id, copy);
+        }
         if !other.element_states.is_empty()
             && let Some(is) = other.is_value(id)
         {
@@ -14024,12 +14038,12 @@ impl Dom {
                 *template_contents = Some(frag);
             }
             for c in other.child_iter(sc) {
-                let cc = self.transplant_with(other, c, true);
+                let cc = self.transplant_with(other, c, true, ids);
                 self.append_fresh(frag, cc);
             }
         }
         for c in other.child_iter(id) {
-            let cc = self.transplant_with(other, c, inert);
+            let cc = self.transplant_with(other, c, inert, ids);
             self.append_fresh(copy, cc);
         }
         // This is an arena transfer (e.g. an iframe navigation), not cloneNode:
@@ -14041,7 +14055,7 @@ impl Dom {
             self.note_copied_shadow_data(&data);
             self.note_parsed_shadow_root(copy_root);
             for child in other.child_iter(root) {
-                let cc = self.transplant_with(other, child, inert);
+                let cc = self.transplant_with(other, child, inert, ids);
                 self.append_fresh(copy_root, cc);
             }
         }
@@ -28627,10 +28641,28 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
 
     fn associate_with_form(
         &self,
-        _target: &NodeId,
-        _form: &NodeId,
-        _nodes: (&NodeId, Option<&NodeId>),
+        target: &NodeId,
+        form: &NodeId,
+        nodes: (&NodeId, Option<&NodeId>),
     ) {
+        let mut dom = self.arena().borrow_mut();
+        // HTML #appropriate-place-for-inserting-a-node: for a foster
+        // parent use the table's actual parent, or the preceding element
+        // on the stack when script has removed the table.
+        let parent = match nodes {
+            (&table, Some(&previous)) => dom.nodes[table]
+                .parent
+                .unwrap_or_else(|| dom.content_target(previous)),
+            (&parent, None) => parent,
+        };
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.action(&dom, *form) != sanitizer::Action::Keep)
+        {
+            return;
+        }
+        dom.associate_parser_control(*target, *form, parent);
     }
 
     fn remove_from_parent(&self, target: &NodeId) {

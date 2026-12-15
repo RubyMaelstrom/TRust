@@ -166,6 +166,7 @@ impl Dom {
         self.note_moved_style(new_parent, node);
         self.invalidate_style_subtree(node, true);
         self.touch_content(Some(new_parent), &[node]);
+        self.reset_separated_forms(node);
         self.child_collection_changed(new_parent, node, true);
         self.note_picture_child_change(new_parent, node);
         self.note_track_parent_change(new_parent, node, true);

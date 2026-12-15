@@ -11922,7 +11922,7 @@ pub fn extract_forms_arena(
     // often formless (search-as-you-type, filters, settings), so without
     // this they'd render as inert stubs the user can't edit. Created lazily
     // (only if such a control exists), appended like any other form.
-    let mut implicit = None;
+    let mut indices = FormIndices::default();
     walk_forms_arena(
         dom,
         dom.document(),
@@ -11930,7 +11930,7 @@ pub fn extract_forms_arena(
         base,
         &mut forms,
         &mut map,
-        &mut implicit,
+        &mut indices,
     );
 
     // Seed values typed into a previous parse of this page (resize/edit
@@ -11976,6 +11976,53 @@ pub fn extract_forms_arena(
     (forms, map)
 }
 
+/// A form or any of its controls may come first in tree order.
+#[derive(Default)]
+struct FormIndices {
+    by_node: std::collections::HashMap<usize, usize>,
+    implicit: Option<usize>,
+}
+impl FormIndices {
+    fn for_owner(
+        &mut self,
+        dom: &crate::dom::Dom,
+        child: usize,
+        base: &Url,
+        forms: &mut Vec<Form>,
+    ) -> usize {
+        *self.by_node.entry(child).or_insert_with(|| {
+            let method = FormMethod::from_attribute(dom.attr(child, "method"));
+            // HTML #form-submission-algorithm: an empty action is the
+            // form document's URL; otherwise encoding-parse it relative
+            // to the node document (its base URL), and submit in the
+            // encoding #picking-an-encoding-for-the-form selects.
+            let document_encoding = dom.node_document_encoding(child);
+            let (action, action_failed) =
+                match form_action_url(dom, child, dom.attr(child, "action"), base) {
+                    Some(action) => (action, false),
+                    None => (base.clone(), true),
+                };
+            forms.push(Form {
+                method,
+                action,
+                action_failed,
+                enctype: crate::doc::form_enctype(dom.attr(child, "enctype")),
+                target: element_target(dom, child),
+                no_validate: dom.attr(child, "novalidate").is_some(),
+                dialog: nearest_ancestor_dialog(dom, child),
+                dialog_closed: false,
+                fields: Vec::new(),
+                live_node: live_node(dom, child),
+                encoding: crate::form_encoding::form_submission_encoding(
+                    dom.attr(child, "accept-charset"),
+                    document_encoding,
+                ),
+            });
+            forms.len() - 1
+        })
+    }
+}
+
 fn walk_forms_arena(
     dom: &crate::dom::Dom,
     id: usize,
@@ -11983,50 +12030,32 @@ fn walk_forms_arena(
     base: &Url,
     forms: &mut Vec<Form>,
     map: &mut std::collections::HashMap<usize, (usize, usize)>,
-    implicit: &mut Option<usize>,
+    indices: &mut FormIndices,
 ) {
     for child in dom.flat_children(id) {
         match dom.tag_name(child) {
-            Some("form") => {
-                let method = FormMethod::from_attribute(dom.attr(child, "method"));
-                // HTML #form-submission-algorithm: an empty action is the
-                // form document's URL; otherwise encoding-parse it relative
-                // to the node document (its base URL), and submit in the
-                // encoding #picking-an-encoding-for-the-form selects.
-                let document_encoding = dom.node_document_encoding(child);
-                let (action, action_failed) =
-                    match form_action_url(dom, child, dom.attr(child, "action"), base) {
-                        Some(action) => (action, false),
-                        None => (base.clone(), true),
-                    };
-                forms.push(Form {
-                    method,
-                    action,
-                    action_failed,
-                    enctype: crate::doc::form_enctype(dom.attr(child, "enctype")),
-                    target: element_target(dom, child),
-                    no_validate: dom.attr(child, "novalidate").is_some(),
-                    dialog: nearest_ancestor_dialog(dom, child),
-                    dialog_closed: false,
-                    fields: Vec::new(),
-                    live_node: live_node(dom, child),
-                    encoding: crate::form_encoding::form_submission_encoding(
-                        dom.attr(child, "accept-charset"),
-                        document_encoding,
-                    ),
-                });
-                let form = forms.len() - 1;
-                walk_forms_arena(dom, child, Some(form), base, forms, map, implicit);
+            Some("form") if dom.is_html_element(child) => {
+                let form = indices.for_owner(dom, child, base, forms);
+
+                walk_forms_arena(dom, child, Some(form), base, forms, map, indices);
                 // WHATWG HTML §4.10.22.2 defines implicit submission as an
                 // Enter-key algorithm.  It does not create a submit control in
                 // the DOM or rendering tree.  Keeping only authored controls
                 // here prevents a button-less search form from acquiring a
                 // visible `[ Submit ]` flex item.
             }
-            Some(tag @ ("input" | "button" | "select" | "textarea")) => {
+            Some(tag @ ("input" | "button" | "select" | "textarea"))
+                if dom.is_html_element(child) =>
+            {
                 let Some(mut field) = field_from_arena(dom, child, tag, base) else {
                     continue;
                 };
+                // The form owner can lie outside the control's subtree
+                // (including a forward ID reference). Share DOM ownership
+                // with form.elements, validation and entry-list construction.
+                let current = dom
+                    .form_owner(child)
+                    .map(|form| indices.for_owner(dom, form, base, forms));
                 // WHATWG HTML §4.10.6 says that a <button> is labeled by
                 // its CONTENTS, and Rendering §15.5.3 makes those child boxes
                 // the anonymous button content box. A button with no form
@@ -12046,14 +12075,14 @@ fn walk_forms_arena(
                 if current.is_none() && field.kind == FieldKind::Submit {
                     field.kind = FieldKind::Button;
                 }
-                // Bind to the enclosing <form>, or to the lazily-created
+                // Bind to the form owner, or to the lazily-created
                 // implicit form for an editable control with no form owner: a
                 // text field stays editable, a checkbox toggleable — the live
                 // page sees the input/change/click events. It gets no synthetic
                 // submit (nowhere to submit to).
                 let form = match current {
                     Some(f) => f,
-                    None => *implicit.get_or_insert_with(|| {
+                    None => *indices.implicit.get_or_insert_with(|| {
                         forms.push(Form {
                             method: FormMethod::Get,
                             action: base.clone(),
@@ -12087,7 +12116,7 @@ fn walk_forms_arena(
                 // don't recurse into it (the host is one widget).
                 let form = match current {
                     Some(f) => f,
-                    None => *implicit.get_or_insert_with(|| {
+                    None => *indices.implicit.get_or_insert_with(|| {
                         forms.push(Form {
                             method: FormMethod::Get,
                             action: base.clone(),
@@ -12131,7 +12160,7 @@ fn walk_forms_arena(
                 });
                 map.insert(child, (form, forms[form].fields.len() - 1));
             }
-            _ => walk_forms_arena(dom, child, current, base, forms, map, implicit),
+            _ => walk_forms_arena(dom, child, current, base, forms, map, indices),
         }
     }
 }
@@ -25165,6 +25194,29 @@ customElements.define('lit-counter', LitCounter);
           <button type="submit">Send</button>
         </form>
         </body></html>"#;
+
+    #[test]
+    fn parser_form_owner_widgets_include_recovered_and_forward_referenced_controls() {
+        let base = Url::parse("https://example.com/page").unwrap();
+        let dom = crate::dom::Dom::parse_document(
+            "<input form=f name=first><div><form id=f action=/send></div>\
+             <input name=entry value=yes><button name=go>Submit</button></form>\
+             <input name=extra form=f><input name=other form=unknown>",
+        );
+        let (forms, _) = extract_forms_arena(&dom, &base, None);
+        assert_eq!(forms.len(), 2);
+        let owner = forms.iter().find(|f| f.action.path() == "/send").unwrap();
+        assert_eq!(
+            owner
+                .fields
+                .iter()
+                .map(|field| &*field.name)
+                .collect::<Vec<_>>(),
+            ["first", "entry", "go", "extra"]
+        );
+        assert_eq!(owner.fields[1].value, "yes");
+        assert_eq!(owner.fields[2].kind, FieldKind::Submit);
+    }
 
     #[test]
     fn parses_forms_into_widgets() {
