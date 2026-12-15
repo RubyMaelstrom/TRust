@@ -17,7 +17,12 @@ bytecode) lives in the output directory and the WPT tree is never written.
 The server is configured for `localhost`: subdomains such as
 `www.localhost` reach it through the system resolver's `*.localhost` mapping
 (nss-myhostname), and `localhost.localdomain` stands in for WPT's alternate
-host. HTTPS servers use WPT's own test certificate, which TRust's WebPKI roots
+host. For document.domain and same-site tests, --registrable-host puts the
+suite at web-platform.localhost so the parent host differs from its public
+suffix and its children can opt into the same domain. The system must also
+resolve nested *.localhost names to loopback.
+
+HTTPS servers use WPT's own test certificate, which TRust's WebPKI roots
 do not trust, so tests are always loaded over HTTP; `http://localhost` is a
 secure context, but HTTPS origins and their cross-origin subresources fail.
 
@@ -307,7 +312,7 @@ def discover(root, selectors, globals_, excludes):
     return unique
 
 
-def start_server(root, output, multiplier, console_report=False):
+def start_server(root, output, multiplier, console_report=False, registrable_host=False):
     support = output / "support"
     results = output / "reports"
     shutil.rmtree(results, ignore_errors=True)
@@ -319,7 +324,7 @@ def start_server(root, output, multiplier, console_report=False):
     (support / "report.py").write_text(REPORT_PY % {"results": str(results)})
     ports = free_ports(10)
     config = {
-        "browser_host": "localhost",
+        "browser_host": "web-platform.localhost" if registrable_host else "localhost",
         "alternate_hosts": {"alt": "localhost.localdomain"},
         "server_host": "127.0.0.1",
         "doc_root": str(root),
@@ -344,7 +349,7 @@ def start_server(root, output, multiplier, console_report=False):
     process = subprocess.Popen([sys.executable, "-c", SERVE_BOOTSTRAP, str(root), str(config_path)],
                                stdout=log, stderr=subprocess.STDOUT, env=env,
                                start_new_session=True)
-    origin = f"http://localhost:{ports[0]}"
+    origin = f"http://{config['browser_host']}:{ports[0]}"
     deadline = time.monotonic() + 60
     try:
         while True:
@@ -445,10 +450,15 @@ def console_completion(reader, url):
             continue
 
 
+def harness_url(test, origin):
+    if "www" in test["flags"]:
+        parts = urllib.parse.urlsplit(origin)
+        origin = parts._replace(netloc="www." + parts.netloc).geturl()
+    return origin + test["url"]
+
+
 def run_test(test, args, origin, results_dir, logs_dir):
-    origin_parts = urllib.parse.urlsplit(origin)
-    host = f"www.localhost:{origin_parts.port}" if "www" in test["flags"] else origin_parts.netloc
-    url = f"http://{host}{test['url']}"
+    url = harness_url(test, origin)
     harness_timeout = (60 if test["timeout"] == "long" else 10) * args.timeout_multiplier
     limit = harness_timeout + args.grace
     report_path = results_dir / (key_for(test["url"]) + ".json")
@@ -674,6 +684,8 @@ def main():
                         help="Firefox expectation metadata (default: WPT/../meta when present)")
     parser.add_argument("--binary", type=pathlib.Path, default=default_target / "release" / "trust-headless")
     parser.add_argument("--output", type=pathlib.Path, default=default_target / "wpt-results")
+    parser.add_argument("--registrable-host", action="store_true",
+                        help="use web-platform.localhost so subdomains share a registrable domain")
     parser.add_argument("--console-report", action="store_true",
                         help="read testharness completion from the JS console when connect-src restricts XHR")
     parser.add_argument("--jobs", type=int, default=4)
@@ -716,7 +728,8 @@ def main():
     if args.serve:
         output = args.output.resolve()
         output.mkdir(parents=True, exist_ok=True)
-        server, origin, _results = start_server(root, output, args.timeout_multiplier, args.console_report)
+        server, origin, _results = start_server(
+            root, output, args.timeout_multiplier, args.console_report, args.registrable_host)
         print(f"serving {root} at {origin} (Ctrl+C stops)", flush=True)
         try:
             server.wait()
@@ -755,7 +768,8 @@ def main():
     logs_dir = output / "logs"
     shutil.rmtree(logs_dir, ignore_errors=True)
     logs_dir.mkdir()
-    server, origin, results_dir = start_server(root, output, args.timeout_multiplier, args.console_report)
+    server, origin, results_dir = start_server(
+        root, output, args.timeout_multiplier, args.console_report, args.registrable_host)
     print(f"serving {root} at {origin}; {len(selected)} tests, {args.jobs} jobs", flush=True)
     records = []
     lock = threading.Lock()

@@ -8,6 +8,16 @@ import unittest
 import wpt_run
 
 
+class HarnessUrlTests(unittest.TestCase):
+    def test_registrable_host_includes_subdomains_and_keeps_variants(self):
+        for host in ("localhost", "web-platform.localhost"):
+            for prefix, flags in [("", []), ("www.", ["www"])]:
+                test = {"url": "/a?one=2#part", "flags": flags}
+                with self.subTest(host=host, flags=flags):
+                    self.assertEqual(wpt_run.harness_url(test, f"http://{host}:8000"),
+                                     f"http://{prefix}{host}:8000/a?one=2#part")
+
+
 class ConsoleReportTests(unittest.TestCase):
     def test_console_accepts_only_complete_matching_reports(self):
         prefix = b"trust-js: console: info: __TRUST_WPT_REPORT__"
