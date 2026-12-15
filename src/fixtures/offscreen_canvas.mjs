@@ -38,11 +38,34 @@ globalThis.offscreenResult = "pending";
     throws(() => canvas.getContext(), "TypeError");
     check(canvas.getContext("webgl2") === null && canvas.getContext("webgpu") === null, "unprovided contexts");
     throws(() => canvas.getContext("2d", {colorType: "bogus"}), "TypeError");
+    throws(() => canvas.getContext("2d", {toneMapping: {mode: "bogus"}}), "TypeError");
+    throws(() => canvas.getContext("2d", {toneMapping: 1}), "TypeError");
+    const optionsRead = [];
+    const options = new Proxy({desynchronized:true, toneMapping: {
+        get mode() { optionsRead.push("mode"); return "extended"; }
+    }}, {get(target, key) { optionsRead.push(key); return target[key]; }});
+    const configured = new OffscreenCanvas(1, 1).getContext("2d", options);
+    check(optionsRead.join(",") === "alpha,colorSpace,colorType,desynchronized,toneMapping,mode,willReadFrequently",
+        "one ordered dictionary conversion");
+    const attrs = configured.getContextAttributes();
+    check(attrs.desynchronized && attrs.toneMapping.mode === "extended", "tone mapping and latency hint");
+    attrs.toneMapping.mode = "standard";
+    check(configured.getContextAttributes().toneMapping.mode === "extended", "fresh settings");
+    const sample = configured.createImageData(1, 1);
+    for (const bad of [NaN, Infinity, -Infinity, 2 ** 31, -(2 ** 31) - 1]) {
+        throws(() => configured.createImageData(bad, 1), "TypeError");
+        throws(() => configured.getImageData(0, bad, 1, 1), "TypeError");
+        throws(() => configured.putImageData(sample, 0, 0, 0, 0, bad, 1), "TypeError");
+    }
+    throws(() => configured.putImageData(sample, 0, 0, 0), "TypeError");
+    throws(() => configured.createImageData(8192, 4097, {pixelFormat:"rgba-float16"}), "RangeError");
+    check(configured.createImageData(-1.9, 1).width === 1, "signed truncation");
     const ctx = canvas.getContext("2d", {willReadFrequently: true});
     check(ctx instanceof OffscreenCanvasRenderingContext2D && ctx.canvas === canvas, "2d context");
     check(canvas.getContext("2d") === ctx && canvas.getContext("bitmaprenderer") === null
         && canvas.getContext("webgl") === null, "context mode");
     check(ctx.getContextAttributes().willReadFrequently === true && ctx.getContextAttributes().alpha === true, "settings");
+    check(ctx.getContextAttributes().toneMapping.mode === "standard", "default tone mapping");
     check(!("drawFocusIfNeeded" in ctx) && !("scrollPathIntoView" in ctx), "no user interface features");
     check(Object.prototype.toString.call(ctx) === "[object OffscreenCanvasRenderingContext2D]", "context brand");
     if (!worker) throws(() => CanvasRenderingContext2D.prototype.fillRect.call(ctx, 0, 0, 1, 1), "TypeError");

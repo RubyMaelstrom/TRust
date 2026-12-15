@@ -17483,7 +17483,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const matrix2D = g.__dom_matrix_2d;
     delete g.__dom_matrix_2d;
     const workerBitmaps = g.__bitmap_api, fileAPI = g.__file_api;
-    let imageDataConstructor = g.ImageData, imageDataGetters;
+    let imageDataConstructor = g.ImageData;
     function rawBitmap(n, data) { return __image_bitmap_binding("raw", n, data); }
     function makeBlob(bytes, type) { return fileAPI ? fileAPI.createBlob(bytes, type) : adapter.blob(bytes, type); }
     const internalMap = __platform_slots("internals", new WeakMap());
@@ -17732,15 +17732,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     installPath(Path2D.prototype, "path");
     brand(Path2D, "Path2D");
 
+    // Web IDL #abstract-opdef-converttoint, [EnforceRange] long.
+    // Truncate before checking bounds. Bitwise coercion would wrap a
+    // coordinate and could paint into an unrelated part of the bitmap.
+    function pixelCoordinate(value) {
+        const number = mathTrunc(+value);
+        if (!isFinite(number) || number < -2147483648 || number > 2147483647)
+            throw new TypeError("Pixel coordinate outside the signed long range");
+        return number || 0;
+    }
     function imageDataState(image) {
-        if (!imageDataGetters) {
-            imageDataGetters = {};
-            for (const key of ["width", "height", "data", "colorSpace", "pixelFormat"])
-                imageDataGetters[key] = describe(imageDataConstructor.prototype, key).get;
-        }
-        const state = {};
-        for (const key of ["width", "height", "data", "colorSpace", "pixelFormat"])
-            state[key] = apply(imageDataGetters[key], image, []);
+        const state = bitmaps().imageState(image);
+        if (!state) throw new TypeError("Expected ImageData");
         return state;
     }
     function imageDataFormat(state) {
@@ -17758,8 +17761,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         attribute(proto, "canvas", function () { return ctx(this).owner; });
         operation(proto, "getContextAttributes", 0, function () {
             const settings = ctx(this).settings;
-            return {alpha: settings.alpha, colorSpace: "srgb", colorType: "unorm8",
-                desynchronized: false, willReadFrequently: settings.willReadFrequently};
+            // HTML #dom-context-2d-getcontextattributes. Each call
+            // creates fresh dictionaries, including the nested mode.
+            return {alpha: settings.alpha, colorSpace: settings.colorSpace, colorType: settings.colorType,
+                desynchronized: settings.desynchronized, toneMapping: {mode: settings.mode},
+                willReadFrequently: settings.willReadFrequently};
         });
         // HTML #concept-canvas-context-lost.
         operation(proto, "isContextLost", 0, function () { return ctx(this).call("lost"); });
@@ -17847,24 +17853,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             });
         }
         operation(proto, "createImageData", 1, function (args) {
-            ctx(this);
+            const record = ctx(this);
             if (args.length === 1) {
                 const state = imageDataState(args[0]);
                 return new imageDataConstructor(state.width, state.height, {colorSpace: state.colorSpace, pixelFormat: state.pixelFormat});
             }
             if (args.length < 2) throw new TypeError("Not enough arguments");
-            const sw = args[0] >> 0, sh = args[1] >> 0;
-            return new imageDataConstructor(mathAbs(sw), mathAbs(sh), args[2]);
+            const sw = pixelCoordinate(args[0]), sh = pixelCoordinate(args[1]);
+            const settings = bitmaps().imageSettings(args[2], record.settings.colorSpace);
+            return new imageDataConstructor(mathAbs(sw), mathAbs(sh), settings);
         });
         operation(proto, "getImageData", 4, function (args) {
             const record = ctx(this);
             if (args.length < 4) throw new TypeError("Not enough arguments");
-            let sx = args[0] >> 0, sy = args[1] >> 0;
-            const sw = args[2] >> 0, sh = args[3] >> 0;
-            const converted = imageDataState(new imageDataConstructor(1, 1, args[4]));
+            let sx = pixelCoordinate(args[0]), sy = pixelCoordinate(args[1]);
+            const sw = pixelCoordinate(args[2]), sh = pixelCoordinate(args[3]);
+            const converted = bitmaps().imageSettings(args[4], record.settings.colorSpace);
             if (sw === 0 || sh === 0) throw error("IndexSizeError", "Empty image rectangle");
             if (!record.call("clean")) throw error("SecurityError", "Canvas is not origin-clean");
-            const image = new imageDataConstructor(mathAbs(sw), mathAbs(sh), {colorSpace: converted.colorSpace, pixelFormat: converted.pixelFormat});
+            const image = new imageDataConstructor(mathAbs(sw), mathAbs(sh), converted);
             if (sw < 0) sx += sw; if (sh < 0) sy += sh;
             const state = imageDataState(image), format = imageDataFormat(state);
             record.call("get", [sx, sy, state.width, state.height, format[0], format[1]], state.data);
@@ -17872,11 +17879,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         operation(proto, "putImageData", 3, function (args) {
             const record = ctx(this);
-            if (args.length < 3) throw new TypeError("Not enough arguments");
+            if (args.length !== 3 && args.length < 7) throw new TypeError("Expected 3 or 7 arguments");
             const state = imageDataState(args[0]);
-            const dx = args[1] >> 0, dy = args[2] >> 0;
-            let dirty = [0, 0, state.width, state.height];
-            if (args.length >= 7) dirty = [args[3] >> 0, args[4] >> 0, args[5] >> 0, args[6] >> 0];
+            const dx = pixelCoordinate(args[1]), dy = pixelCoordinate(args[2]);
+            const dirty = args.length === 3 ? [0, 0, state.width, state.height] :
+                [pixelCoordinate(args[3]), pixelCoordinate(args[4]), pixelCoordinate(args[5]), pixelCoordinate(args[6])];
             if (apply(typedBytes, state.data, []) === 0) throw error("InvalidStateError", "Detached ImageData");
             const format = imageDataFormat(state);
             record.call("put", [state.width, state.height, dx, dy, dirty[0], dirty[1], dirty[2], dirty[3], format[0], format[1]], state.data);
@@ -18023,16 +18030,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #canvasrenderingcontext2dsettings conversion (lexicographic order).
     function settings2D(options) {
         if (options != null && typeof options !== "object" && typeof options !== "function") throw new TypeError("Expected context settings");
-        options = options || {};
+        options = options ?? create(null);
         const alphaValue = options.alpha, alpha = alphaValue === undefined ? true : !!alphaValue;
         const colorValue = options.colorSpace, colorSpace = colorValue === undefined ? "srgb" : `${colorValue}`;
         if (colorSpace !== "srgb" && colorSpace !== "srgb-linear" && colorSpace !== "display-p3" && colorSpace !== "display-p3-linear")
             throw new TypeError("Invalid colorSpace");
         const typeValue = options.colorType, colorType = typeValue === undefined ? "unorm8" : `${typeValue}`;
         if (colorType !== "unorm8" && colorType !== "float16") throw new TypeError("Invalid colorType");
-        void options.desynchronized;
+        const desynchronized = !!options.desynchronized;
+        const toneMapping = options.toneMapping;
+        if (toneMapping != null && typeof toneMapping !== "object" && typeof toneMapping !== "function")
+            throw new TypeError("Invalid toneMapping dictionary");
+        const modeValue = toneMapping == null ? undefined : toneMapping.mode;
+        const mode = modeValue === undefined ? "standard" : `${modeValue}`;
+        if (mode !== "standard" && mode !== "extended") throw new TypeError("Invalid toneMapping.mode");
         const willReadFrequently = !!options.willReadFrequently;
-        return {alpha, colorSpace, colorType, willReadFrequently};
+        return {alpha, colorSpace, colorType, desynchronized, mode, willReadFrequently};
     }
     function newContext2D(proto, kind, owner, call, settings) {
         const context = create(proto);
@@ -18398,7 +18411,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         install2D, newContext2D, settings2D, newBitmapContext, bitmapSettings, contextLostSteps,
         offscreenContextLost, offscreenCodec, makeOffscreen, offscreenKey, textureSource, imageSource,
         webgl: webglAPI, Path2D, OffscreenCanvas,
-        setImageData(C) { imageDataConstructor = C; imageDataGetters = undefined; },
+        setImageData(C) { imageDataConstructor = C; },
         offscreenId(value) { const state = slot(value, "offscreenCanvas"); return state && state.id; },
         isBitmapContext(value) { return slot(value, "bitmapRenderer") !== undefined; },
         bitmapSource: offscreenBitmapSource,
@@ -52858,6 +52871,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const rectangleState = rectangleCodec[0], cloneMutableRect = rectangleCodec[1];
         const cloneReadonlyRect = rectangleCodec[2], geometryCodec = rectangleCodec[3];
         G.__sc_bitmap_codec = api => { bitmapCodec = api; };
+        // Bootstrap-only access to the shared ImageData slots. Avoid an
+        // extra bitmap allocation and five public getters on each read.
+        G.__sc_bitmap_codec.imageSettings = imageSettings;
+        G.__sc_bitmap_codec.imageState = imageState;
         // HTML #the-offscreencanvas-interface: transferable, not serializable.
         let canvasCodec;
         G.__sc_canvas_codec = api => { canvasCodec = api; };
@@ -52878,10 +52895,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!state) throw new TypeError("Illegal ImageData invocation");
             return state[key];
         }
-        function imageSettings(value) {
+        function imageSettings(value, defaultColorSpace = "srgb") {
             if (value != null && typeof value !== "object" && typeof value !== "function")
                 throw new TypeError("ImageData settings must be a dictionary");
-            let colorSpace = "srgb", pixelFormat = "rgba-unorm8";
+            let colorSpace = defaultColorSpace, pixelFormat = "rgba-unorm8";
             if (value != null) {
                 // IDL dictionary members are converted in lexicographic order, once each.
                 const color = value.colorSpace;
@@ -52938,6 +52955,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     options = imageSettings(heightOrSettings);
                     if (!width || !height)
                         throw new PlatformException("ImageData dimensions must be nonzero", "IndexSizeError");
+                    // Match the native 256 MiB per-bitmap allocation
+                    // bound, accounting for all four half-float channels.
+                    const bytes = options.pixelFormat === "rgba-unorm8" ? 4 : 8;
+                    if (width * height > (256 * 1024 * 1024) / bytes)
+                        throw new RangeError("ImageData allocation exceeds the bitmap limit");
                     data = options.pixelFormat === "rgba-unorm8"
                         ? new BytePixels(width * height * 4) : new HalfPixels(width * height * 4);
                 }
@@ -53459,6 +53481,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         g.createImageBitmap = createBitmap;
         g.__bitmap_api = {
             state, make,
+            imageSettings: g.__sc_bitmap_codec.imageSettings,
+            imageState: g.__sc_bitmap_codec.imageState,
             check(slot) { if (slot.detached || !slot.record[3]) throw cloneError(); },
             transfer(value) {
                 const slot = requireState(value);
