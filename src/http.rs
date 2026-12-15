@@ -6652,15 +6652,25 @@ async fn exchange_head(
 
 /// One CRLF-terminated line, sans terminator. Err on EOF-before-line.
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(io: &mut R) -> Result<String, String> {
-    read_line_bytes(io)
-        .await
-        .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+    let (buf, ending) = read_line_bytes(io).await?;
+    if ending != LineEnding::CrLf {
+        return Err(String::from("line is not CRLF terminated"));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// [`read_line`] without decoding: the line's octets, sans terminator.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LineEnding {
+    CrLf,
+    Lf,
+}
+
+/// RFC 9112 §2.2 allows a recipient to recognize a single LF in a
+/// start-line or header section. Retain the exact terminator so the
+/// response head can require consistent use and §7.1 stays strict.
 async fn read_line_bytes<R: tokio::io::AsyncBufRead + Unpin>(
     io: &mut R,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, LineEnding), String> {
     const MAX_LINE: usize = 64 * 1024;
     let mut buf = Vec::new();
     loop {
@@ -6683,14 +6693,17 @@ async fn read_line_bytes<R: tokio::io::AsyncBufRead + Unpin>(
         buf.extend_from_slice(&available[..take]);
         io.consume(take);
         if terminated {
-            if !buf.ends_with(b"\r\n") {
-                return Err(String::from("line is not CRLF terminated"));
-            }
-            if buf[..buf.len() - 2].contains(&b'\r') {
+            buf.pop();
+            let ending = if buf.last() == Some(&b'\r') {
+                buf.pop();
+                LineEnding::CrLf
+            } else {
+                LineEnding::Lf
+            };
+            if buf.contains(&b'\r') {
                 return Err(String::from("bare carriage return in line"));
             }
-            buf.truncate(buf.len() - 2);
-            return Ok(buf);
+            return Ok((buf, ending));
         }
     }
 }
@@ -6775,13 +6788,16 @@ async fn read_response_head<R: AsyncRead + Unpin>(
     // field per hop) is not refused for its count alone.
     const MAX_HEADER_LINE: usize = 64 * 1024;
     const MAX_HEADER_BYTES: usize = 256 * 1024;
-    let mut interim_framing_violation = false;
+    let mut retire_connection = false;
     let (status, headers, set_cookies, http11) = loop {
         // Wait for the first available response bytes before sampling. A
         // timestamp taken before this await would measure request completion.
         let _ = io.fill_buf().await.map_err(|e| e.to_string())?;
         let response_start = crate::performance::now_ms();
-        let status_line = read_line_bytes(io).await?;
+        let (status_line, ending) = read_line_bytes(io).await?;
+        // Keep noncanonical responses and their interim heads out of
+        // persistent connection reuse (RFC 9112 §9.3).
+        retire_connection |= ending == LineEnding::Lf;
         let Some((version, status_code, reason)) = parse_status_line(&status_line) else {
             return Err(format!(
                 "malformed status line: {:?}",
@@ -6812,7 +6828,10 @@ async fn read_response_head<R: AsyncRead + Unpin>(
         loop {
             // RFC 9112 §5: field-line = field-name ":" OWS field-value OWS.
             // The value stays a byte sequence (Fetch #header-value).
-            let line = read_line_bytes(io).await?;
+            let (line, field_ending) = read_line_bytes(io).await?;
+            if field_ending != ending {
+                return Err(String::from("inconsistent line endings in response head"));
+            }
             header_bytes = header_bytes.saturating_add(line.len().saturating_add(2));
             if line.len() > MAX_HEADER_LINE || header_bytes > MAX_HEADER_BYTES {
                 return Err(String::from("response headers exceed size limit"));
@@ -6852,7 +6871,7 @@ async fn read_response_head<R: AsyncRead + Unpin>(
             {
                 timing.first_interim_response_start = response_start;
             }
-            interim_framing_violation |=
+            retire_connection |=
                 headers.contains_key("transfer-encoding") || headers.contains_key("content-length");
             continue;
         }
@@ -6864,7 +6883,7 @@ async fn read_response_head<R: AsyncRead + Unpin>(
     };
 
     let mut reusable = http11
-        && !interim_framing_violation
+        && !retire_connection
         && !headers
             .get("connection")
             .is_some_and(|c| c.to_ascii_lowercase().contains("close"));
@@ -24877,6 +24896,36 @@ customElements.define('lit-counter', LitCounter);
                     .await
                     .is_err(),
                 "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn response_head_accepts_consistent_lf_only_and_retires_the_connection() {
+        for data in [
+            b"HTTP/1.1 200 OK\nContent-Length: 2\n\nok".as_slice(),
+            b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n2\r\nok\r\n0\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\n\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        ] {
+            let (status, _, body, reusable, _) =
+                read_response(&mut BufReader::with_capacity(1, data), false)
+                    .await
+                    .unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body, b"ok");
+            assert!(!reusable);
+        }
+        for data in [
+            b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n",
+            b"HTTP/1.1 200 OK\nX-Test: a\rb\n\n",
+            b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n2\nok\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n0\r\n\n",
+        ] {
+            assert!(
+                read_response(&mut BufReader::new(data), false)
+                    .await
+                    .is_err()
             );
         }
     }
