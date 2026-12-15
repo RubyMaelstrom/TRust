@@ -7650,6 +7650,17 @@ pub(crate) async fn execute_js_for_window(
     .await
 }
 
+// A conservative, allocation-free fast path. False positives (comments,
+// raw text, longer names) only select the full parser. No bytes are lowercased
+// or converted back to a string, including when a tag abuts non-ASCII text.
+fn contains_start_tag_prefix(html: &str, tag: &[u8]) -> bool {
+    html.split('<').skip(1).any(|rest| {
+        rest.as_bytes()
+            .get(..tag.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
+    })
+}
+
 pub(crate) struct CompleteNavigationPlan {
     decoded: crate::document_encoding::DecodedDocument,
     resources: Vec<crate::js::ExternalResource>,
@@ -7673,12 +7684,7 @@ impl CompleteNavigationPlan {
         }
         let decoded = decode_document_body(&response.url, &response.content_type, body);
         // Keep the actor's ordinary single parse for obvious script-bearing input.
-        if decoded
-            .text
-            .as_bytes()
-            .windows(7)
-            .any(|tag| tag.eq_ignore_ascii_case(b"<script"))
-        {
+        if contains_start_tag_prefix(&decoded.text, b"script") {
             return None;
         }
         let (viewport, device_pixel_ratio) = window.page_geometry();
@@ -7839,15 +7845,6 @@ async fn execute_js_with_presentation(
     if !(media == "text/html" || media == "application/xhtml+xml") {
         return response;
     }
-    // Private A/B of the buffered HTML parser on the ordinary navigation
-    // path. Scope this to new network traversables until the grouped and
-    // child Document paths can share the same driver.
-    let buffered_parser = complete_plan.is_none()
-        && media == "text/html"
-        && group.is_none()
-        && matches!(response.url.scheme(), "http" | "https")
-        && std::env::var_os("TRUST_DIAG_BUFFERED_HTML_PARSER").as_deref() == Some("1".as_ref())
-        && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
     // A Document owns its environment independently of the optional JS actor.
     // Retain an initiating blob store (blob navigations), or the group's store.
     let blobs = response.blobs.clone().unwrap_or_else(|| {
@@ -7877,6 +7874,17 @@ async fn execute_js_with_presentation(
         ),
     };
     let (html, document_encoding) = (decoded.text, decoded.encoding);
+    // HTML #parsing-main-incdata, #insertion-point and #document-write-steps.
+    // Resolving a response's encoding before parsing (including file URLs
+    // and cached responses) does not expose the tokens following a script.
+    // Give the same incremental parser the entire decoded input in one go.
+    // Scriptless pages still use the CSS-only fast path. A separately owned
+    // traversable has its own actor and document driver.
+    let has_script = contains_start_tag_prefix(&html, b"script");
+    let buffered_parser = media == "text/html"
+        && group.is_none()
+        && has_script
+        && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
     let parser_refresh = if buffered_parser {
         Some(ParserRefresh::take_from_response(&mut response))
     } else {
@@ -7901,19 +7909,12 @@ async fn execute_js_with_presentation(
     // A frame's own scripts or rendering work can need a resident realm.
     // The inert prefetch retains distinct navigation records, which can be
     // handed to the actor if a fetched child turns out to contain scripts.
-    let lower_html = if buffered_parser {
-        String::new()
-    } else {
-        html.to_ascii_lowercase()
-    };
-    let mut frames_need_live_dom = lower_html.contains("<iframe") || lower_html.contains("<frame");
+    let mut frames_need_live_dom = !buffered_parser
+        && (contains_start_tag_prefix(&html, b"iframe")
+            || contains_start_tag_prefix(&html, b"frame"));
     // A group's traversables keep their Windows for each other: none of its
     // Documents is presented without a page actor.
-    if !buffered_parser
-        && group.is_none()
-        && !lower_html.contains("<script")
-        && !service_worker.as_ref().is_some_and(|c| c.controlled())
-    {
+    if group.is_none() && !has_script && !service_worker.as_ref().is_some_and(|c| c.controlled()) {
         let sheets = fetch_page_sheets_for_client_recording_failures(
             &html,
             &response.url,
@@ -16457,6 +16458,35 @@ mod tests {
         );
         // An ordinary response is not a wall.
         assert_eq!(detect_challenge(&Headers::new()), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_html_navigation_prepares_scripts_at_the_insertion_point() {
+        // The script moves an open ancestor. Only controls parsed *after*
+        // the move retain the parser's non-ancestor form association.
+        let source = r##"<!doctype html><meta charset=utf-8><form id=f><div id=d>
+        <ScRiPt>
+            const part = document.querySelector("#d");
+            document.body.appendChild(part);
+            document.write("<b id=written>written</b>");
+            const order = !!document.querySelector("#written") + "-" + !!document.querySelector("#later");
+        </ScRiPt><input name=entry></div></form><p id=later></p>
+        <script>document.querySelector("#later").textContent = "parser-result-" + order + "-" +
+          (document.querySelector("input").form === document.querySelector("#f"));</script>"##;
+        for (url, mime) in [
+            ("file:///fixture.html", "text/html"),
+            ("https://example.test/page", "text/html"),
+            ("https://example.test/encoded", "text/html; charset=UTF-8"),
+        ] {
+            let mut response = html_response(&Url::parse(url).unwrap(), vec![], source);
+            response.content_type = mime.to_owned();
+            let result = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+            let body = String::from_utf8_lossy(&result.body);
+            assert!(
+                body.contains("parser-result-true-false-true"),
+                "{url}: {body}"
+            );
+        }
     }
 
     #[tokio::test]
