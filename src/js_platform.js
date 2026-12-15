@@ -1733,24 +1733,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         for (const reaction of taken.reactions) reaction();
     }
-    function maybeRunScript(node) {
+    function scriptKind(node, written = false) {
+        if (!node || SCRIPTS_STARTED.has(node)) return undefined;
+        return __dom_script_kind(nodeIds.get(node), written);
+    }
+    function maybeRunScript(node, written = false) {
         if (deferredScriptRuns !== null) {
             if (node) deferredScriptRuns.push(node);
             return;
         }
-        if (!node || node.localName !== "script" || SCRIPTS_STARTED.has(node)) return;
-        const ty = (node.getAttribute("type") || "").trim().toLowerCase();
-        if (ty && ty !== "text/javascript" && ty !== "application/javascript" && ty !== "text/ecmascript" && ty !== "module" && ty !== "importmap") return;
-        // A classic script carrying `nomodule` is skipped: it exists only for
-        // user agents WITHOUT module support, and we run module scripts (HTML
-        // §"prepare the script element"). Letting it run loads the legacy
-        // polyfill bundle a real browser never executes.
-        if (ty!=="module"&&ty!=="importmap"&&node.hasAttribute("nomodule")) return;
-        // Only a connected script runs (one inside a shadow tree too); one in
-        // a detached subtree runs when that subtree's root is inserted.
-        if (!node.isConnected) return;
+        // #prepare-the-script-element. Empty scripts and unsupported data
+        // blocks can be prepared later. Classic-only suppression applies
+        // *after* marking the element started. The classifier also gates
+        // connectivity and reads native attributes without author getters.
+        const kind = scriptKind(node,written);
+        if (kind === undefined) return;
         markScriptStarted(node);
-        __dom_run_injected_script(nodeIds.get(node));
+        if (kind !== "suppressed") __dom_run_injected_script(nodeIds.get(node));
+    }
+    function scriptChildrenChanged(parent) {
+        // #the-script-element. Run after an atomic child change, before
+        // the post-connection steps of any nested script elements.
+        if (parent && internalsOf(parent).trustLN === "script" && !SCRIPTS_STARTED.has(parent)) {
+            if (deferredScriptRuns !== null && deferredScriptRuns.includes(parent)) return;
+            maybeRunScript(parent);
+        }
     }
     // A `<link rel=stylesheet href>` inserted into the live document is fetched
     // and fires `load`/`error` (HTML "obtain a resource" for a stylesheet link).
@@ -6719,7 +6726,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     trust.prepareParserScript = function (id) {
         const node = wrap(id);
-        if (!node || !node.isConnected || SCRIPTS_STARTED.has(node)) return false;
+        if (!node || !__dom_is_connected(id) || SCRIPTS_STARTED.has(node)) return false;
         markScriptStarted(node);
         return true;
     };
@@ -6730,9 +6737,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.scriptEvent = function (id, type, stylesheet) {
         const t = wrap(id);
         if (!t) return;
-        internalsFor(t).trustResourceSettled = String(type);
-        const ev = new Event(type);
-        dispatch(t, ev, false);
+        const slots = internalsFor(t);
+        slots.trustResourceSettled = type || "complete";
+        const finish = slots.frameResourceSettled;
+        slots.frameResourceSettled = null;
+        // A successful inline module unblocks its document without
+        // dispatching load (#execute-the-script-element).
+        if (type) dispatch(t, createTrustedEvent(Event, type), false);
+        if (finish) finish();
         if (stylesheet) {
             trust.fontStylesheetSettled();
             checkLinkedStylesheetWaits();
@@ -8895,6 +8907,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #reset-the-form-owner: inserting an element with an ID can
         // change a form attribute's target.
         if (faceElements.size) faceIdTreeChanged();
+        if (oldParent && oldParent !== parent) scriptChildrenChanged(oldParent);
+        scriptChildrenChanged(parent);
         // HTML's script, link and base post-connection steps, for each such
         // element the insertion connected (the node or its descendants).
         if (effects & (INSERT_SCRIPT | INSERT_LINK | INSERT_BASE))
@@ -8986,6 +9000,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             else ceDisconnect(c);
         }
         if (faceElements.size) faceIdTreeChanged();
+        scriptChildrenChanged(parent);
         return c;
     }
     // DOM #dom-parentnode-movebefore and #concept-node-move. A move is not a
@@ -9126,6 +9141,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
         syncKnownWrapperRetention(removedWrapperIds, false);
         baseHrefCache = null;
+        scriptChildrenChanged(target);
         insertionResourceSteps(resources);
         if (ceDefined) {
             // The fragment parser enqueues upgrades during creation, before
@@ -9245,6 +9261,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // DOM #string-replace-all removes each child (#concept-node-remove).
                 if (ceDefined) for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]);
                 if (removedRoots.length) processTrackChanges();
+                scriptChildrenChanged(this);
                 return;
             }
             if (t === 3 || t === 4 || t === 7 || t === 8) { const old = __dom_text(nodeIds.get(this)); __dom_set_text(nodeIds.get(this), v); moCharData(this, old); return; }
@@ -9263,6 +9280,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (ceDefined) for (let i = 0; i < removed.length; i++) ceDisconnect(removed[i]);
             if (removed.length) processTrackChanges();
+            scriptChildrenChanged(this);
         }
         get nodeValue() {
             const t = nodeTypeOf(this);
@@ -18772,8 +18790,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return raw === "high" || raw === "low" ? raw : "auto";
         }
         set fetchPriority(v) { this.setAttribute("fetchpriority", String(v)); }
-        get text() { return this.textContent; }
-        set text(v) { this.textContent = String(v); }
+        get text() {
+            requireHTMLInterface(this, ["script"]);
+            return __dom_text(nodeIds.get(this), true);
+        }
+        set text(v) {
+            requireHTMLInterface(this, ["script"]);
+            this.textContent = idlDOMString(v);
+        }
         // Obsolete but required IDL members (HTML §obsolete features).
         get charset() { return this.getAttribute("charset") || ""; }
         set charset(v) { this.setAttribute("charset", String(v)); }
@@ -18782,7 +18806,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get htmlFor() { return this.getAttribute("for") || ""; }
         set htmlFor(v) { this.setAttribute("for", String(v)); }
         static supports(type) {
-            type = String(type);
+            if (!arguments.length) throw new TypeError("supports requires 1 argument");
+            type = idlDOMString(type);
             return type === "classic" || type === "module" || type === "importmap" || type === "speculationrules";
         }
     }
@@ -20318,6 +20343,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_set_text(nodeIds.get(this), d.slice(0, o) + s + d.slice(o + c));
             rangesReplaceData(this, o, c, s.length);
             moCharData(this, d);
+            scriptChildrenChanged(rangeParent(this));
         }
     }
     class Text extends CharacterData {
@@ -21227,7 +21253,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     function prepareWrittenScripts(first, last, writer) {
         // async/defer have no effect on an inline classic writer.
-        const ty = (writer.getAttribute("type") || "").trim().toLowerCase();
+        const ty = __dom_script_kind(nodeIds.get(writer), true);
         if (ty === "module" || (writer.hasAttribute("src")
             && (writer.hasAttribute("async") || writer.hasAttribute("defer")))) return;
         const scripts = [];
@@ -21242,7 +21268,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         for (const node of scripts) {
             if (writtenScripts.length || node.hasAttribute("src")) writtenScripts.push(node);
-            else maybeRunScript(node);
+            else maybeRunScript(node, true);
         }
     }
     // HTML #document-write-steps, #dom-document-open and #dom-document-close:
@@ -22030,21 +22056,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
 
     function waitForFrameResource(node, start, done) {
-        if (internalsFor(node).trustResourceSettled) { done(); return; }
-        let finished = false;
-        function finish() {
-            if (finished) return;
-            finished = true;
-            removeL(node, "load", finish, false);
-            removeL(node, "error", finish, false);
-            done();
-        }
-        addL(node, "load", finish, { once: true });
-        addL(node, "error", finish, { once: true });
+        // An author-dispatched event cannot finish a parser wait. The
+        // resource task calls back directly, including synchronous failure.
+        const slots = internalsFor(node);
+        if (slots.trustResourceSettled) { done(); return; }
+        slots.frameResourceSettled = done;
         start();
-        // Host failures can dispatch synchronously when no resource task can
-        // be queued. Do not strand the document lifecycle in that case.
-        if (internalsFor(node).trustResourceSettled) finish();
     }
     const linkedStylesheetWaits = new Map();
     trust.discardLinkedStylesheetWaits = function () {
@@ -22147,7 +22164,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 try {
                     // ScriptEvaluation retains the Realm's global lexical
                     // environment across sibling classic script elements.
-                    __dom_run_classic_script(nodeIds.get(script), script.textContent || "", g.location.href);
+                    __dom_run_classic_script(nodeIds.get(script), __dom_text(nodeIds.get(script),true), g.location.href);
                 } catch (e) {
                     trust.errors.push("frame script: " + ((e && e.message) || e));
                 }
@@ -22163,12 +22180,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const script = scripts[index];
                     if (frameOwnerForNode(script) !== frame || SCRIPTS_STARTED.has(script)) continue;
                     parserImages(nodeIds.get(script));
-                    const type = (script.getAttribute("type") || "").trim().toLowerCase();
-                    if (type === "importmap") {maybeRunScript(script);continue;}
+                    const type = scriptKind(script);
+                    if (type === undefined) continue;
+                    if (type === "suppressed") { markScriptStarted(script); continue; }
+                    if (type === "importmap" || type === "speculationrules") {
+                        markScriptStarted(script);
+                        __dom_run_injected_script(nodeIds.get(script));
+                        continue;
+                    }
                     const module = type === "module";
-                    if (!module && type && type !== "text/javascript" && type !== "application/javascript" &&
-                        type !== "text/ecmascript") continue;
-                    if (!module && script.hasAttribute("nomodule")) continue;
                     const external = script.hasAttribute("src");
                     if ((module || external) && script.hasAttribute("async")) {
                         startResource(script, function () {});
@@ -22197,39 +22217,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
                 startOrdered(0);
             }
-            // Empty/text documents and inline-only fragments never suspend
-            // their parser. Keep their completion on this stack, without the
-            // continuation chain needed around an external resource wait.
-            let needsResourceTasks = false;
-            for (const script of scripts) {
-                if (script.hasAttribute('src') ||
-                    (script.getAttribute('type') || '').trim().toLowerCase() === 'module') {
-                    needsResourceTasks = true;
-                    break;
-                }
-            }
-            if (!needsResourceTasks) {
-                for (const script of scripts) {
-                    if (frameOwnerForNode(script) !== frame || SCRIPTS_STARTED.has(script) ||
-                        (script.hasAttribute('nomodule')&&(script.getAttribute('type')||'').trim().toLowerCase()!=='importmap')) continue;
-                    parserImages(nodeIds.get(script));
-                    const type = (script.getAttribute('type') || '').trim().toLowerCase();
-                    if(type==='importmap') {maybeRunScript(script);continue;}
-                    if (type && type !== 'text/javascript' && type !== 'application/javascript' &&
-                        type !== 'text/ecmascript') continue;
-                    runInline(script);
-                    if (!active()) return;
-                }
-                parserImages(Infinity);
-                if (frame === realmRootFrame) trust.setDocumentReadiness('interactive');
-                else {
-                    internalsFor(frame).trustReadyState = "interactive";
-                    internalsFor(frameDocument(frame)).documentReadiness = "interactive";
-                }
-                parserDone();
-                allDone();
-                return;
-            }
+            // Inline-only documents also complete synchronously in
+            // parseNext. Classify each element at preparation time so a
+            // preceding script can change a later one's type or source.
             parseNext(0);
         });
     }
@@ -24902,6 +24892,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM #handle-attribute-changes queues this record before reactions.
         // A custom element callback can mutate again or synchronously take it.
         moAttr(element, n, old);
+        if (localName === "script" && n === "src") maybeRunScript(element);
         if (topLayerOld !== undefined) topLayerAttributeChanged(element, lower, topLayerOld, v);
         if (handlerOld !== undefined) eventHandlerAttributeChanged(element, lower, handlerOld, v);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);

@@ -54,6 +54,8 @@ mod parallel_style;
 mod properties;
 mod query_collections;
 pub(crate) mod sanitizer;
+mod script;
+pub(crate) use script::ScriptKind;
 mod selection;
 mod style_load;
 mod style_pool;
@@ -5591,15 +5593,7 @@ impl Dom {
         let Some(element) = element else {
             return String::new();
         };
-        // DOM #concept-child-text-content: the data of the Text (and
-        // CDATASection) children only.
-        let text: String = self
-            .child_iter(element)
-            .filter_map(|child| match &self.nodes[child].data {
-                NodeData::Text(text) | NodeData::CData(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let text = self.child_text_content(element);
         text.split(['\t', '\n', '\x0c', '\r', ' '])
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>()
@@ -16092,24 +16086,31 @@ impl Dom {
     /// The node id lets the runner expose `document.currentScript` while a
     /// classic script executes.
     pub fn scripts(&self) -> Vec<(Option<String>, String, Option<String>, NodeId)> {
+        self.script_nodes()
+            .into_iter()
+            .map(|node| {
+                (
+                    self.get_attribute_ns(node, None, "src").map(str::to_owned),
+                    self.child_text_content(node),
+                    self.get_attribute_ns(node, None, "type").map(str::to_owned),
+                    node,
+                )
+            })
+            .collect()
+    }
+
+    /// Keep speculative scans and parser queues free of source text. A
+    /// previous script may change a later one's text before preparation.
+    pub(crate) fn script_nodes(&self) -> Vec<NodeId> {
         let mut scripts: Vec<_> = self
             .shadow_including_subtree(self.document())
             .into_iter()
-            .filter(|&d| self.tag_name(d) == Some("script"))
-            .map(|d| {
-                (
-                    self.attr(d, "src").map(str::to_string),
-                    self.text_content(d),
-                    self.attr(d, "type").map(str::to_string),
-                    d,
-                )
-            })
+            .filter(|&node| self.tag_name(node) == Some("script"))
             .collect();
-        // HTML #parsing-main-inhead / #parsing-main-incdata: parser scripts
-        // execute in token order. Shadow-including order visits a shadow root
-        // before all light children, including scripts preceding its template.
-        // Arena IDs are allocated monotonically by the tree builder.
-        scripts.sort_unstable_by_key(|script| script.3);
+        // HTML #parsing-main-inhead / #parsing-main-incdata. Shadow-including
+        // order visits a shadow root before preceding light children. The
+        // tree builder allocates node IDs monotonically, in token order.
+        scripts.sort_unstable();
         scripts
     }
 

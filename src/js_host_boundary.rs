@@ -195,6 +195,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_buffered_parser_write", 2),
     ("__dom_buffered_parser_close", 1),
     ("__dom_run_injected_script", 1),
+    ("__dom_script_kind", 1),
     ("__dom_script_started", 1),
     ("__dom_insertion_resources", 1),
     ("__dom_run_classic_script", 3),

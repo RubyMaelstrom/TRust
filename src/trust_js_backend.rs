@@ -5,7 +5,7 @@
 //! function lengths cannot drift.
 
 use crate::dom::custom_registry::CeRegistry as CustomElementRegistryRef;
-use crate::dom::{AdoptError, Dom, NodeData, SelectorList};
+use crate::dom::{AdoptError, Dom, NodeData, ScriptKind, SelectorList};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -4384,6 +4384,7 @@ mod desktop {
                 &events,
                 navigation_input,
                 refresh,
+                &env,
             )
         } else {
             run_document_parser(
@@ -6719,12 +6720,7 @@ mod desktop {
             dom.note_fetched_imports();
         }
         let parser_watermark = dom.borrow().live_ids().max().map_or(0, |id| id + 1);
-        let scripts: Vec<_> = dom
-            .borrow()
-            .scripts()
-            .into_iter()
-            .map(|(_, _, _, node)| node)
-            .collect();
+        let scripts = dom.borrow().script_nodes();
         let response_url = url::Url::parse(&env.url)
             .unwrap_or_else(|_| url::Url::parse(DEFAULT_URL).expect("default URL parses"));
         let base = {
@@ -6910,25 +6906,16 @@ mod desktop {
             }
             // Earlier scripts may change a later element before the parser
             // prepares it. The speculative scanner is never authoritative.
-            let (src, inline, ty) = {
+            let (kind, src, inline) = {
                 let dom = page.dom.borrow();
-                (
-                    dom.attr(node, "src").map(str::to_string),
-                    // Script source is text for TRust JS's source entry points.
-                    dom_text_out(&dom.text_content(node)).into_owned(),
-                    dom.attr(node, "type").map(str::to_string),
-                )
+                let Some(kind) = dom.preparable_script(node) else {
+                    continue;
+                };
+                let src = dom.get_attribute_ns(node, None, "src").map(str::to_owned);
+                let inline = (kind == ScriptKind::Classic && src.is_none())
+                    .then(|| dom_text_out(&dom.child_text_content(node)).into_owned());
+                (kind, src, inline)
             };
-            let module = ty.as_deref().is_some_and(|ty| ty.trim() == "module");
-            let classic = is_classic(&ty);
-            let import_map = ty
-                .as_deref()
-                .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("importmap"));
-            if (!classic && !module && !import_map)
-                || (classic && page.dom.borrow().attr(node, "nomodule").is_some())
-            {
-                continue;
-            }
             let prepared = call_trust(
                 page,
                 "prepareParserScript",
@@ -6936,17 +6923,19 @@ mod desktop {
                 "prepare script",
             )
             .is_some_and(|value| matches!(value, TrustValue::Bool(true)));
-            if !prepared {
+            if !prepared || kind == ScriptKind::Suppressed {
                 continue;
             }
-            if import_map {
+            let classic = kind == ScriptKind::Classic;
+            let module = kind == ScriptKind::Module;
+            if kind.is_metadata() {
                 page.engine.scope(|cx| {
                     let _ =
                         host_run_injected_script(cx, Value::Undefined, &[Value::Num(node as f64)]);
                 });
                 continue;
             }
-            if classic && src.is_none() {
+            if let Some(inline) = inline {
                 // async/defer have no effect on an inline classic script.
                 let document_url = page
                     .engine
@@ -7259,16 +7248,6 @@ mod desktop {
         }
     }
 
-    fn is_classic(type_attr: &Option<String>) -> bool {
-        match type_attr {
-            None => true,
-            Some(value) => matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "" | "text/javascript" | "application/javascript" | "text/ecmascript"
-            ),
-        }
-    }
-
     /// One proven navigation input turn. Finish earlier queued native work
     /// first. The transport queues NavigationTransferDone before publishing
     /// EOF, so readiness observers still see the completed timing entry.
@@ -7353,6 +7332,8 @@ mod desktop {
         render_after: Option<Instant>,
         render_coalesce_until: Option<Instant>,
         canonical_parser: Option<Rc<BufferedParser>>,
+        // Resample while a sheet or script fetch blocks the first script.
+        initial_environment: Option<&'a PageEnv>,
         html_document: bool,
         runtime: Option<tokio::runtime::Runtime>,
         wall_origin: Instant,
@@ -7380,6 +7361,7 @@ mod desktop {
                 render_after: None,
                 render_coalesce_until: None,
                 canonical_parser: None,
+                initial_environment: None,
                 html_document,
                 runtime: None,
                 wall_origin: Instant::now(),
@@ -7495,10 +7477,24 @@ mod desktop {
                 || self.publish_render(page)
         }
 
+        // CSSOM View #dom-window-innerwidth, #dom-window-devicepixelratio
+        // and #resizing-viewports. A pending parser stylesheet can leave
+        // the controller waiting for the first presentation while the
+        // native viewport changes. Incorporate it once, before the first
+        // script or rendering opportunity. Later resizes are ordered tasks.
+        fn sample_initial_geometry(&mut self, page: &mut TrustJsPage) {
+            if let Some(env) = self.initial_environment.take()
+                && let Some(revision) = refresh_initial_window_geometry(&mut page.engine, env)
+            {
+                page.traversables[page.selected].initial_viewport_revision = Some(revision);
+            }
+        }
+
         fn publish_render(&mut self, page: &mut TrustJsPage) -> bool {
             let Some(events) = self.events else {
                 return true;
             };
+            self.sample_initial_geometry(page);
             self.render_coalesce_until = None;
             if page.before_dom_content_loaded {
                 self.render_after = Some(Instant::now() + RENDER_INTERVAL);
@@ -7548,6 +7544,7 @@ mod desktop {
                 && *traversable == selected_id(page)
                 && *context == page.engine.host_job_context()
             {
+                self.sample_initial_geometry(page);
                 self.render_blocking_scripts.remove(node_id);
             }
             Self::dispatch(page, task);
@@ -16789,8 +16786,13 @@ mod desktop {
                     (async () => {
                         const module = document.createElement("script");
                         module.type = "module";
-                        module.textContent = `import {v} from "${lib}"; window.staticResult = v;`;
-                        const ran = settle(module);
+                        // A successful inline module signals completion
+                        // through its body. Only external modules fire load.
+                        const ran = new Promise((resolve, reject) => {
+                            window.staticFinished = resolve;
+                            module.onerror = reject;
+                        });
+                        module.textContent = `import {v} from "${lib}"; window.staticResult = v; window.staticFinished();`;
                         document.body.append(module);
                         await ran;
                         log.push("static:" + window.staticResult);
@@ -19352,6 +19354,7 @@ host_functions! {
     ("__dom_buffered_parser_write", 2, desktop::host_buffered_parser_write, [0]),
     ("__dom_buffered_parser_close", 1, desktop::host_buffered_parser_close, [0]),
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
+    ("__dom_script_kind", 1, guarded_script_kind, [0]),
     ("__dom_script_started", 1, guarded_script_started, [0]),
     ("__dom_insertion_resources", 1, guarded_insertion_resources, [0]),
     ("__dom_run_classic_script", 3, guarded_run_classic_script, [0]),
@@ -20391,6 +20394,7 @@ node_access_guards! {
     guarded_parsed_style_resources = host_parsed_style_resources, [0], Invalidate;
     guarded_create_window_realm = host_create_window_realm, [1], Invalidate;
     guarded_run_injected_script = host_run_injected_script, [0], Invalidate;
+    guarded_script_kind = host_script_kind, [0], Invalidate;
     guarded_script_started = host_script_started, [0], Invalidate;
     guarded_insertion_resources = host_insertion_resources, [0], Invalidate;
     guarded_run_classic_script = host_run_classic_script, [0], Invalidate;
@@ -25532,6 +25536,28 @@ fn host_run_classic_script<'s>(
     Ok(Value::Undefined)
 }
 
+/// The same preparation gates for dynamic, frame and parser-created
+/// scripts. The legacy document.write fragment path explicitly reconsiders
+/// an otherwise inert parser-created script.
+fn host_script_kind<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let dom = dom.borrow();
+    let Some(id) = host_arg_node(&dom, args, 0) else {
+        return Ok(Value::Undefined);
+    };
+    let written = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
+    if !written && dom.script_started(id) {
+        return Ok(Value::Undefined);
+    }
+    Ok(dom
+        .preparable_script(id)
+        .map_or(Value::Undefined, |kind| ctx.str(kind.keyword())))
+}
+
 /// `__dom_script_started(script)`: set the element's "already started" flag
 /// (HTML #already-started) when the prelude prepares it to run.
 fn host_script_started<'s>(
@@ -25571,35 +25597,44 @@ fn host_run_injected_script<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let (node_id, src, text, module) = {
+    let (node_id, src, text, kind) = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
         let Some(node_id) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Undefined);
         };
-        (
-            node_id,
-            dom.attr(node_id, "src").map(str::to_string),
-            // Script source is text for TRust JS's source entry points (see `dom_text_out`).
-            dom_text_out(&dom.text_content(node_id)).into_owned(),
-            dom.attr(node_id, "type")
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("module")),
-        )
-    };
-    if host_dom(ctx)
-        .borrow()
-        .attr(node_id, "type")
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap"))
-    {
-        if src.is_some() {
-            queue_resource_error(
-                ctx,
-                node_id,
-                TrustJsResourceKind::ClassicScript,
-                String::new(),
-            );
+        let Some(kind) = dom.script_kind(node_id) else {
+            return Ok(Value::Undefined);
+        };
+        if kind == ScriptKind::Suppressed {
             return Ok(Value::Undefined);
         }
+        let src = dom
+            .get_attribute_ns(node_id, None, "src")
+            .map(str::to_owned);
+        let text = if src.is_none() {
+            dom_text_out(&dom.child_text_content(node_id)).into_owned()
+        } else {
+            String::new()
+        };
+        (node_id, src, text, kind)
+    };
+    let module = kind == ScriptKind::Module;
+    if kind.is_metadata() && src.is_some() {
+        // #prepare-the-script-element: external import maps and speculation
+        // rules queue an error task. Never enter the classic fetch path.
+        queue_resource_error(
+            ctx,
+            node_id,
+            TrustJsResourceKind::ClassicScript,
+            String::new(),
+        );
+        return Ok(Value::Undefined);
+    }
+    if kind == ScriptKind::SpeculationRules {
+        return Ok(Value::Undefined);
+    }
+    if kind == ScriptKind::ImportMap {
         let context = host_call_trust(ctx, "resourceClientContext", &[Value::Num(node_id as f64)])
             .ok()
             .and_then(|v| v.as_num_opt())
@@ -28308,15 +28343,33 @@ fn fire_engine_script_event(engine: &mut trust_js::Engine, node_id: usize, event
     engine.scope(|cx| host_fire_script_event(cx, node_id, event_type));
 }
 
+/// HTML #execute-the-script-element: only an external script fires load.
+/// The parser of a frame also awaits completion of inline modules. Notify
+/// that internal waiter without dispatching an element event in that case.
+/// Use the preparation-time flag even if script subsequently changed src.
+fn host_finish_module<'s>(ctx: &mut Ctx<'s>, node_id: usize, external: bool) {
+    host_fire_script_event(ctx, node_id, if external { "load" } else { "" });
+}
+
 /// HTML's run-a-module-script completion steps wait for the module's evaluation promise, including
 /// top-level await. Retaining this as a pending resource also keeps the document load event behind
 /// parser-inserted module evaluation. Each reaction runs during the owning realm's microtask
 /// checkpoint and performs the element's success/failure steps exactly once.
-fn track_module_evaluation(engine: &mut trust_js::Engine, node_id: usize, name: &str) -> bool {
-    engine.scope(|ctx| track_module_evaluation_in(ctx, node_id, name))
+fn track_module_evaluation(
+    engine: &mut trust_js::Engine,
+    node_id: usize,
+    name: &str,
+    external: bool,
+) -> bool {
+    engine.scope(|ctx| track_module_evaluation_in(ctx, node_id, name, external))
 }
 
-fn track_module_evaluation_in<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str) -> bool {
+fn track_module_evaluation_in<'s>(
+    ctx: &mut Ctx<'s>,
+    node_id: usize,
+    name: &str,
+    external: bool,
+) -> bool {
     let Some(promise) = ctx.module_evaluation_promise(name) else {
         return false;
     };
@@ -28346,7 +28399,7 @@ fn track_module_evaluation_in<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str)
                 state.pending_module_evaluations =
                     state.pending_module_evaluations.saturating_sub(1);
             }
-            host_fire_script_event(ctx, node_id, "load");
+            host_finish_module(ctx, node_id, external);
             Ok(Value::Undefined)
         },
         trust_js::embed::NativeCaptures::None,
@@ -28378,10 +28431,7 @@ fn track_module_evaluation_in<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str)
                     .unwrap_or_else(|_| String::from("module evaluation failed"));
                 host_push_injected_error(ctx, format!("module {failed_name}: {reason}"));
             }
-            let external = host_dom(ctx).borrow().attr(node_id, "src").is_some();
-            if external {
-                host_fire_script_event(ctx, node_id, "load");
-            }
+            host_finish_module(ctx, node_id, external);
             Ok(Value::Undefined)
         },
         trust_js::embed::NativeCaptures::None,
@@ -28483,6 +28533,7 @@ fn run_injected_module_task(
     name: &str,
     source: &str,
     response_url: Option<&str>,
+    external: bool,
 ) -> Result<(), String> {
     let context = engine
         .scope(|cx| {
@@ -28550,8 +28601,8 @@ fn run_injected_module_task(
         });
         match evaluated {
             Ok(Ok(trust_js::ExecutionOutcome::Value(_))) => {
-                if !track_module_evaluation(engine, node_id, name) {
-                    fire_engine_script_event(engine, node_id, "load");
+                if !track_module_evaluation(engine, node_id, name, external) {
+                    engine.scope(|ctx| host_finish_module(ctx, node_id, external));
                 }
                 engine.run_microtasks_interruptible().map_err(|reason| {
                     format!("module {name} microtasks interrupted: {}", reason.message())
@@ -28722,7 +28773,7 @@ fn run_resource_task(
                 if let Some(base) = response_url {
                     engine.prepare_module_source(&name, base, &source);
                 }
-                run_injected_module_task(engine, node_id, &name, &source, response_url)?;
+                run_injected_module_task(engine, node_id, &name, &source, response_url, external)?;
             }
             _ => {
                 if let Some(state) = engine.host_mut::<HostState>() {
@@ -31730,6 +31781,12 @@ fn host_text<'s>(
     let dom = dom.borrow();
     let text = host_arg_node(&dom, args, 0)
         .map(|id| {
+            if matches!(
+                args.get(1).map(|value| value.kind()),
+                Some(ValueKind::Bool(true))
+            ) {
+                return dom.child_text_content(id);
+            }
             dom.comment_text(id)
                 .map(str::to_owned)
                 .unwrap_or_else(|| dom.text_content(id))
@@ -40470,6 +40527,41 @@ mod tests {
             "x-el|false|true|x-el|TypeError|TypeError|TypeError|TypeError|SyntaxError|NotSupportedError|RangeError|\
              NotSupportedError||true|true|x:null:1,x:1:1,connected|true|true|0|false|false|true|true|button|\
              <button is=\"fancy-button\"></button>|true|false"
+        );
+    }
+
+    #[test]
+    fn script_kinds_dynamic_activation_reads_child_text_and_respects_started() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            window.log = [];
+            const add = (type, content = "", suppress = false) => {
+                const node = document.createElement("script");
+                node.type = type; node.noModule = suppress; node.text = content;
+                document.body.append(node); return node;
+            };
+            const blank = add(" ", "log.push('space')");
+            blank.type = "text/javascript1.2"; blank.text = "log.push('changed')";
+            blank.text = "log.push('twice')";
+            const skipped = add("text/javascript", "log.push('nomodule')", true);
+            skipped.remove(); skipped.noModule = false; document.body.append(skipped);
+            const empty = add(" text/javascript ");
+            empty.textContent = "log.push('later')";
+            const outer = add("");
+            const child = document.createElement("script");
+            child.text = "log.push('child')";
+            outer.append("log.push('before');",child,"log.push('after');");
+            log.push(outer.text.includes('child'));
+            const d = document.createElement("div");
+            d.innerHTML = '<script>log.push("inert")<\/script>';
+            document.body.append(d); d.firstChild.text = "log.push('inert2')";
+            return log.join("|");
+        })()"#
+            ),
+            "changed|later|before|after|child|false"
         );
     }
 
@@ -59245,6 +59337,10 @@ mod tests {
                 emptyModule.onload = function () { resourceOrder.push('inline-module-load'); };
                 emptyModule.onerror = function () { resourceOrder.push('inline-module-error'); };
                 document.body.appendChild(emptyModule);
+                // An empty script remains preparable. Once given a body
+                // this module executes, but unlike its external sibling
+                // below, it must not fire an element load event.
+                emptyModule.text = "resourceOrder.push('inline-module-executed')";
 
                 const link = document.createElement('link');
                 link.rel = 'stylesheet'; link.href = '/chunk.css';
@@ -59308,13 +59404,18 @@ mod tests {
         assert!(order.contains("classic-micro"), "{order}");
         assert!(order.contains("classic-import:17"), "{order}");
         assert!(order.contains("classic-load"), "{order}");
-        assert!(order.contains("inline-module-load"), "{order}");
+        assert!(order.contains("inline-module-executed"), "{order}");
         assert!(order.contains("module-exec"), "{order}");
         assert!(order.contains("module-load:42"), "{order}");
         assert!(!order.contains("-error"), "{order}");
         assert_eq!(order.matches("style-load:grid").count(), 1, "{order}");
         assert_eq!(order.matches("classic-load").count(), 1, "{order}");
-        assert_eq!(order.matches("inline-module-load").count(), 1, "{order}");
+        assert_eq!(
+            order.matches("inline-module-executed").count(),
+            1,
+            "{order}"
+        );
+        assert!(!order.contains("inline-module-load"), "{order}");
         assert_eq!(order.matches("module-load:42").count(), 1, "{order}");
         assert!(
             order.find("classic-exec") < order.find("classic-micro")
@@ -59652,6 +59753,7 @@ mod tests {
             DEFAULT_URL,
             "await import('./dep.js'); globalThis.awaitedEntryBody = 'done';",
             None,
+            true,
         )
         .unwrap();
         assert_eq!(string_value(&mut engine, "awaitedModuleEvent"), "pending");

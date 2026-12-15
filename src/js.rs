@@ -3,7 +3,7 @@
 //! The browser-facing contract delegates JavaScript execution to the sibling
 //! TRust JS engine in every build configuration.
 
-use crate::dom::Dom;
+use crate::dom::{Dom, ScriptKind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TrySendError;
@@ -2369,24 +2369,12 @@ pub(crate) fn render_canonical(html: &str) -> String {
     String::from_utf8(output).unwrap_or_else(|_| html.to_string())
 }
 
-fn is_classic(type_attr: &Option<String>) -> bool {
-    match type_attr {
-        None => true,
-        Some(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "text/javascript" | "application/javascript" | "text/ecmascript"
-        ),
-    }
-}
-
 pub fn external_scripts(html: &str) -> Vec<String> {
     let dom = Dom::parse_document(html);
-    dom.scripts()
+    dom.script_nodes()
         .into_iter()
-        .filter(|(_, _, script_type, node)| {
-            is_classic(script_type) && dom.attr(*node, "nomodule").is_none()
-        })
-        .filter_map(|(source, _, _, _)| source)
+        .filter(|&node| dom.script_kind(node) == Some(ScriptKind::Classic))
+        .filter_map(|node| dom.get_attribute_ns(node, None, "src").map(str::to_owned))
         .collect()
 }
 
@@ -2527,14 +2515,13 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
     let mut seen_sheets = std::collections::HashSet::new();
     let mut seen_modules = std::collections::HashSet::new();
     let mut seen_sprites = std::collections::HashSet::new();
-    for (source, _, script_type, node) in dom.scripts() {
-        if let Some(source) = source
-            && is_classic(&script_type)
-            && dom.attr(node, "nomodule").is_none()
+    for node in dom.script_nodes() {
+        if let Some(source) = dom.get_attribute_ns(node, None, "src")
+            && dom.script_kind(node) == Some(ScriptKind::Classic)
         {
             scripts.push(ExternalResource {
                 kind: ExternalResourceKind::Script,
-                source,
+                source: source.to_owned(),
                 cross_origin: dom.attr(node, "crossorigin").map(str::to_string),
                 initiator: "script",
                 render_blocking: blocks(node, false),
@@ -2593,12 +2580,8 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
             (modulepreload_destination(dom.attr(node, "as").unwrap_or_default()) == Some("script"))
                 .then(|| dom.attr(node, "href"))
                 .flatten()
-        } else if tag == Some("script")
-            && dom
-                .attr(node, "type")
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("module"))
-        {
-            dom.attr(node, "src")
+        } else if tag == Some("script") && dom.script_kind(node) == Some(ScriptKind::Module) {
+            dom.get_attribute_ns(node, None, "src")
         } else {
             None
         };
@@ -2675,12 +2658,8 @@ pub fn module_preloads(html: &str) -> Vec<String> {
             {
                 dom.attr(node, "href")
             }
-            Some("script")
-                if dom
-                    .attr(node, "type")
-                    .is_some_and(|script_type| script_type.trim() == "module") =>
-            {
-                dom.attr(node, "src")
+            Some("script") if dom.script_kind(node) == Some(ScriptKind::Module) => {
+                dom.get_attribute_ns(node, None, "src")
             }
             _ => None,
         };

@@ -576,35 +576,34 @@ impl BufferedParser {
 
     fn prepare_script(&self, ctx: &mut Ctx<'_>, node: usize) {
         let dom = host_dom(ctx);
-        let (module, classic, import_map, asynchronous, defer, inline) = {
+        let (kind, asynchronous, defer, inline) = {
             let dom = dom.borrow();
-            if dom.owner_document(node) != Some(self.document) || !dom.is_dom_connected(node) {
+            if dom.owner_document(node) != Some(self.document) {
                 return;
             }
-            let ty = dom.attr(node, "type").map(str::to_owned);
-            let module = ty
-                .as_deref()
-                .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("module"));
-            let classic = is_classic(&ty) && dom.attr(node, "nomodule").is_none();
-            let src = dom.attr(node, "src").is_some();
-            let asynchronous = (src || module) && dom.attr(node, "async").is_some();
+            let Some(kind) = dom.preparable_script(node) else {
+                return;
+            };
+            let module = kind == ScriptKind::Module;
+            let src = dom.get_attribute_ns(node, None, "src").is_some();
+            let asynchronous =
+                (src || module) && dom.get_attribute_ns(node, None, "async").is_some();
             (
-                module,
-                classic,
-                ty.as_deref()
-                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("importmap")),
+                kind,
                 asynchronous,
-                !asynchronous && (module || (src && dom.attr(node, "defer").is_some())),
-                (classic && !src).then(|| dom_text_out(&dom.text_content(node)).into_owned()),
+                !asynchronous
+                    && (module || (src && dom.get_attribute_ns(node, None, "defer").is_some())),
+                (kind == ScriptKind::Classic && !src)
+                    .then(|| dom_text_out(&dom.child_text_content(node)).into_owned()),
             )
         };
-        if !classic && !module && !import_map {
-            return;
-        }
         if !matches!(
             host_call_trust(ctx, "prepareParserScript", &[Value::Num(node as f64)]),
             Ok(value) if matches!(value.kind(), ValueKind::Bool(true))
         ) {
+            return;
+        }
+        if kind == ScriptKind::Suppressed {
             return;
         }
         if inline.is_none() {
@@ -615,10 +614,13 @@ impl BufferedParser {
                 host_push_injected_error(ctx, message);
                 return;
             }
+            if kind.is_metadata() {
+                return;
+            }
             if defer {
                 self.deferred.borrow_mut().push_back(node);
             }
-            if defer || asynchronous || import_map {
+            if defer || asynchronous {
                 return;
             }
         }
@@ -994,6 +996,7 @@ pub(super) fn run(
         tokio::task::AbortHandle,
     )>,
     refresh: crate::http::ParserRefresh,
+    env: &PageEnv,
 ) -> bool {
     let (mut input, source_abort) =
         input.map_or((None, None), |(input, abort)| (Some(input), Some(abort)));
@@ -1014,7 +1017,7 @@ pub(super) fn run(
         };
     }
     let result = loop {
-        let result = drive(page, &parser, receiver, events, input.as_mut());
+        let result = drive(page, &parser, receiver, events, input.as_mut(), env);
         let Some(next) = page
             .engine
             .host::<HostState>()
@@ -1444,8 +1447,12 @@ fn drive(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<TrustJsHostTask>,
     events: &tokio::sync::mpsc::Sender<PageEvt>,
     mut input: Option<&mut tokio::sync::mpsc::Receiver<NavigationInput>>,
+    env: &PageEnv,
 ) -> bool {
     let mut tasks = ParserTasks::new(receiver, Some(events), page, true);
+    if !parser.script_created {
+        tasks.initial_environment = Some(env);
+    }
     tasks.canonical_parser = Some(parser.clone());
     if input.is_some() || parser.script_created {
         tasks.render_after = Some(page.started + RENDER_INTERVAL);
@@ -1472,6 +1479,7 @@ fn drive(
             }
             match script.source {
                 BlockedSource::Inline(source) => {
+                    tasks.sample_initial_geometry(page);
                     execute_inline_parser_script(
                         page,
                         parser,
