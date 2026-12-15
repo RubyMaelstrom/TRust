@@ -1868,6 +1868,16 @@ pub(crate) fn worker_prelude() -> &'static str {
                     1,
                 )
                 .replacen(
+                    "/*__HANDLER_NAMES_SHARED__*/",
+                    platform_block("/*__HANDLER_NAMES_BEGIN__*/", "/*__HANDLER_NAMES_END__*/"),
+                    1,
+                )
+                .replacen(
+                    "/*__TRUSTED_TYPES_SHARED__*/",
+                    platform_block("/*__TRUSTED_TYPES_BEGIN__*/", "/*__TRUSTED_TYPES_END__*/"),
+                    1,
+                )
+                .replacen(
                     "/*__HTML_EVENTS_SHARED__*/",
                     platform_block("/*__HTML_EVENTS_BEGIN__*/", "/*__HTML_EVENTS_END__*/"),
                     1,

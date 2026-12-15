@@ -58,6 +58,9 @@ pub(crate) struct Script {
     _reservation: Reservation,
 }
 impl Script {
+    pub(crate) fn content_policies(&self) -> Vec<crate::http::embedding::ContentPolicy> {
+        crate::http::embedding::ContentPolicy::headers(&self.headers)
+    }
     pub(crate) fn referrer_policy(&self) -> Option<ReferrerPolicy> {
         ReferrerPolicy::from_headers(&self.headers)
     }

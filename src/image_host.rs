@@ -421,6 +421,7 @@ pub(super) fn call<'s>(
     network.pending_fetches.insert(
         request_id,
         TrustJsPendingFetch {
+            connection: None,
             context: calling,
             resolve,
             native_lease,

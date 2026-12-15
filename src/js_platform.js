@@ -1717,9 +1717,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return messageApply(elementGetAttributeNS, node, [null,"src"]);
     }
-    function scriptPolicyAllows(node, parser) {
+    function scriptPolicyAllows(node, parser, source) {
         const id = nodeIds.get(node);
-        if (__dom_script_policy(id, parser) === true) return true;
+        if (__dom_script_policy(id, parser,undefined,false,source) === true) return true;
         if (nodeLocalName(node) === "link" || scriptSource(node) !== null)
             __queue_dom_task(() => trust.scriptEvent(nodeIds.get(node), "error", false));
         return false;
@@ -1780,8 +1780,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // connectivity and reads native attributes without author getters.
         const kind = scriptKind(node,written);
         if (kind === undefined) return;
+        let source;
+        if (!written && kind !== "suppressed") {
+            const api = trustedForNode(node);
+            if (api.required()) {
+                const text = __dom_text(nodeIds.get(node),true);
+                const record = internalsFor(node);
+                if (text !== (record.ttScriptText ?? "")) {
+                    if (record.preparingScript) return;
+                    record.preparingScript = true;
+                    try {
+                        const sink = record.trustNS === SVG_NS ? "SVGScriptElement text" : "HTMLScriptElement text";
+                        source = api.string(text,"TrustedScript",sink,true);
+                        record.ttScriptText = source;
+                    } catch (_) {return;}
+                    finally {record.preparingScript = false;}
+                    if (scriptKind(node,written) === undefined || (!source && scriptSource(node) === null)) return;
+                }
+            }
+        }
         markScriptStarted(node);
-        if (kind !== "suppressed" && scriptPolicyAllows(node, written)) __dom_run_injected_script(nodeIds.get(node), written);
+        if (kind !== "suppressed" && scriptPolicyAllows(node, written, source)) __dom_run_injected_script(nodeIds.get(node), written,source);
     }
     function scriptChildrenChanged(parent) {
         // #the-script-element. Run after an atomic child change, before
@@ -4595,6 +4614,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // same feature probes. The second list contains partial-interface event
     // handlers defined by UI Events, Pointer Events, Touch Events, and CSS
     // Animations/Transitions, plus the long-shipped loadend handler.
+    /*__HANDLER_NAMES_BEGIN__*/
     const GLOBAL_EVENT_HANDLER_TYPES = [
         "abort", "auxclick", "beforeinput", "beforematch", "beforetoggle", "blur",
         "cancel", "canplay", "canplaythrough", "change", "click", "close", "command",
@@ -4632,6 +4652,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "pageshow", "pageswap", "popstate", "rejectionhandled", "storage",
         "unhandledrejection", "unload",
     ];
+    /*__HANDLER_NAMES_END__*/
     // The handler names that are also event handler content attributes of
     // HTML, SVG and MathML elements.
     const EVENT_HANDLER_CONTENT_TYPES = new Set(ELEMENT_DOCUMENT_HANDLER_TYPES);
@@ -9553,7 +9574,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function parseMarkupInto(id, markup, context, declarative, sanitizer, runScripts) {
         const result = __dom_set_inner_html(id, markup, false, context, declarative, sanitizer, runScripts);
         if (!runScripts) return result;
-        for (const id of result[1]) internalsFor(wrap(id)).trustForceAsync = true;
+        for (const id of result[1]) {
+            const record = internalsFor(wrap(id));
+            record.trustForceAsync = __dom_get_attr(id,"async") === null;
+            record.ttScriptText = __dom_text(id,true);
+        }
         return result[0];
     }
     function replaceAllWithMarkup(target, markup, declarative, sanitizer, runScripts = false) {
@@ -11588,10 +11613,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return (c[n] = __dom_get_attr(nodeIds.get(this), n));
         }
         setAttribute(n, v) {
-            n = String(n); v = String(v);
+            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+            if (arguments.length < 2) throw new TypeError("setAttribute requires two arguments");
+            n = idlDOMString(n); v = attributeArgument(v);
             // DOM #dom-element-setattribute step 1.
             if (!validAttributeLocalName(n))
                 throw new DOMException("The name is not a valid attribute local name.", "InvalidCharacterError");
+            v = verifiedAttribute(this,n,null,v,true);
             setAttributeSteps(this, n, v, readAttributeByName, writeAttributeByName);
         }
         // DOM #dom-element-setattributens: validate and extract, then set an
@@ -11599,22 +11627,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // attribute runs the same attribute change steps as setAttribute; HTML
         // assigns no meaning to attributes in other namespaces.
         setAttributeNS(namespace, qualifiedName, value) {
+            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
             if (arguments.length < 3) throw new TypeError("3 arguments required");
-            const [ns, prefix, localName] = validateAndExtractElementName(
-                namespace == null ? null : domString(namespace), domString(qualifiedName), "attribute");
-            value = String(value);
-            const id = nodeIds.get(this);
-            const read = () => __dom_attr_ns(id, "get", ns, localName, null, null);
-            const write = () => {
-                __dom_attr_ns(id, "set", ns, localName, prefix, value);
-                return value;
-            };
-            if (ns === null) return setAttributeSteps(this, localName, value, read, write);
-            const old = read();
-            write();
-            attributesChanged(this);
-            moAttr(this, localName, old, ns);
-            ceAttrChanged(this, localName, old, value, ns);
+            namespace = namespace == null ? null : domString(namespace);
+            qualifiedName = domString(qualifiedName);
+            value = attributeArgument(value);
+            const [ns, prefix, localName] = validateAndExtractElementName(namespace, qualifiedName,"attribute");
+            value = verifiedAttribute(this,localName,ns,value,false);
+            writeNamespacedAttribute(this,ns,prefix,localName,value);
         }
         removeAttribute(n) {
             n = String(n);
@@ -11722,8 +11742,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // owning interfaces (HTMLInputElement, HTMLAnchorElement, …) below.
         get innerHTML() { return fragmentMarkup(__dom_inner_html(nodeIds.get(this))); }
         set innerHTML(v) {
-            v = v === null ? "" : String(v); // [LegacyNullToEmptyString]
-            replaceAllWithMarkup(this, v, false);
+            legacyInnerHTML(this,v,"Element");
         }
         // `content` (<template>/<meta>) and `contentDocument`/`contentWindow`
         // (<iframe>/<frame>) moved to their owning interfaces below. A generic
@@ -11815,11 +11834,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // parent's context and replace this element with the result. As with
         // innerHTML, the fragment parser leaves its script elements inert.
         set outerHTML(v) {
-            v = v === null ? "" : String(v);
-            const parent = this.parentNode;
+            markupReceiver(this,"Element");
+            const {markup,parsed} = legacyMarkup(this, v === null ? "" : v, "Element outerHTML");
+            v = markup;
+            const parent = nodeTreeParent(this);
             if (!parent) return;
             if (parent.nodeType === 9)
                 throw new DOMException("Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document'.", "NoModificationAllowedError");
+            if (parsed.config !== undefined || parsed.runScripts) {
+                replaceWithFragment(parent,policyFragment(parent,v,parsed),this);
+                return;
+            }
             if (__dom_insert_adjacent(nodeIds.get(this), "beforebegin", v, true) === false) throw notWellFormedMarkup();
             if (liveNodeIterators.size) nodeIteratorsPreRemove(this);
             const prev = this.previousSibling, next = this.nextSibling;
@@ -11856,7 +11881,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get innerText() { return this.textContent; }
         set innerText(v) { this.textContent = v; }
         insertAdjacentHTML(p, h) {
-            p = String(p).toLowerCase();
+            markupReceiver(this,"Element");
+            if (arguments.length < 2) throw new TypeError("insertAdjacentHTML requires two arguments");
+            p = idlDOMString(p).toLowerCase();
+            const {markup,parsed} = legacyMarkup(this, h, "Element insertAdjacentHTML");
             // DOM §insert adjacent: an unrecognized position is a SyntaxError
             // (the Rust fallback used to silently treat it as beforeend).
             if (p !== "beforebegin" && p !== "afterbegin" && p !== "beforeend" && p !== "afterend")
@@ -11866,7 +11894,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // without a parent, or beside a Document's document element.
             if (!container || container.nodeType === 9)
                 throw new DOMException("Failed to execute 'insertAdjacentHTML': The element has no parent element.", "NoModificationAllowedError");
-            h = String(h);
+            h = markup;
+            if (parsed.config !== undefined || parsed.runScripts) {
+                const ref = p === "beforebegin" ? this : p === "afterend" ? traversalNext(this)
+                    : p === "afterbegin" ? traversalFirstChild(this) : null;
+                messageApply(markupInsert,container,[policyFragment(container,h,parsed),ref]);
+                return;
+            }
             if (__dom_insert_adjacent(nodeIds.get(this), p, h, true) === false) throw notWellFormedMarkup();
             if (!MO.length || !container) {
                 const resources = __dom_insert_adjacent(nodeIds.get(this), p, h);
@@ -19219,8 +19253,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class HTMLScriptElement extends HTMLElement {
         get type() { return this.getAttribute("type") || ""; }
         set type(v) { this.setAttribute("type", String(v)); }
-        get src() { return reflectedURL(this, this.getAttribute("src")); }
-        set src(v) { this.setAttribute("src", String(v)); }
+        get src() {
+            requireHTMLInterface(this, ["script"]);
+            return reflectedURL(this,reflectedValue(this,"src"));
+        }
+        set src(value) {
+            requireHTMLInterface(this, ["script"]);
+            const url = trustedInputs.string(trustedInputs.urlValue(value),"TrustedScriptURL","HTMLScriptElement src");
+            writeNamespacedAttribute(this,null,null,"src",url);
+        }
         get noModule() { return this.hasAttribute("nomodule"); }
         set noModule(v) { if (v) this.setAttribute("nomodule", ""); else this.removeAttribute("nomodule"); }
         get async() { return internalsFor(this).trustForceAsync === true || this.hasAttribute("async"); }
@@ -19261,7 +19302,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         set text(v) {
             requireHTMLInterface(this, ["script"]);
-            this.textContent = idlDOMString(v);
+            setTrustedScriptText(this,v,"text");
         }
         // Obsolete but required IDL members (HTML §obsolete features).
         get charset() { return this.getAttribute("charset") || ""; }
@@ -19899,7 +19940,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } }.srcdoc,
         set: { srcdoc(value) {
             if (htmlElementName(this) !== "iframe") throw new TypeError("Illegal invocation");
-            this.setAttribute("srcdoc", idlDOMString(value));
+            const text = trustedInputs.string(value,"TrustedHTML","HTMLIFrameElement srcdoc");
+            writeNamespacedAttribute(this,null,null,"srcdoc",text);
         } }.srcdoc});
     class HTMLFrameElement extends HTMLElement {}
     // <template>.content is the inert fragment its markup parses into (read-only).
@@ -21929,13 +21971,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return true;
     }
     function documentWrite(doc, values, lineFeed, entry = g) {
+        let markup = "", check = false;
+        for (let i=0; i<values.length; ++i) {
+            const data = trustedInputs.data(values[i],"TrustedHTML");
+            if (data === undefined) { check = true; markup += idlDOMString(values[i]); }
+            else markup += data;
+        }
+        if (check) markup = trustedInputs.string(markup,"TrustedHTML",lineFeed ? "Document writeln" : "Document write");
+        if (lineFeed) markup += "\n";
         rejectXMLDocumentWrite(doc);
         // HTML #document-write-steps: nothing is written once the document's
         // active parser was aborted (window.stop() while it was parsing).
         if (doc === g.document && trust.activeParserWasAborted) return;
-        let markup = "";
-        for (const value of values) markup += String(value);
-        if (lineFeed) markup += "\n";
+
         if (doc === g.document) {
             const id = nodeIds.get(doc);
             if (__dom_buffered_parser_write(id, markup)) return;
@@ -23160,12 +23208,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const global = internalsOf(this).domParserGlobal;
             if (!global) throw new TypeError("Illegal invocation");
             if (arguments.length < 2) throw new TypeError("parseFromString requires two arguments");
-            const s = domString(str), t = domString(type);
+            const input = trustedInputs.inputValue(str), t = domString(type);
             if (!["text/html", "text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"].includes(t))
                 throw new TypeError("Unsupported DOMParser MIME type");
             // HTML #dom-domparser-parsefromstring: "a new Document", not an
             // XMLDocument, whichever parser the type selects, whose URL is
             // that of this's relevant global object's associated Document.
+            const s = trustedInputs.string(input,"TrustedHTML","DOMParser parseFromString");
             const id = __dom_parse_document(s, t);
             const doc = rememberWrapper(id, new Document(id), false);
             documentURLs.set(doc, global.document.URL);
@@ -23221,8 +23270,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get activeElement() { return activeElementFor(this); }
         get innerHTML() { return fragmentMarkup(__dom_inner_html(nodeIds.get(this))); }
         set innerHTML(v) {
-            v = v === null ? "" : String(v); // [LegacyNullToEmptyString]
-            replaceAllWithMarkup(this, v, false);
+            legacyInnerHTML(this,v,"ShadowRoot");
         }
         get adoptedStyleSheets() { return adoptedArray(this); }
         set adoptedStyleSheets(v) { setAdoptedArray(this, v); }
@@ -25396,7 +25444,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     for (const name of ["namespaceURI", "prefix", "localName", "name", "value", "ownerElement", "specified"])
         Object.defineProperty(Attr.prototype, name, {enumerable: true});
-    const elementSetAttributeNS = Element.prototype.setAttributeNS;
     const elementRemoveAttributeNS = Element.prototype.removeAttributeNS;
     function attrState(attr) {
         const state = internalsOf(attr).attrNode;
@@ -25425,10 +25472,57 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return state.value;
     }
+    // DOM #dom-element-setattribute and #concept-element-attributes-set.
+    // Policy selection follows the node document across adoption, including
+    // when the caller kept a reference to the old realm's prototype.
+    function trustedForNode(element) {
+        const owner = __dom_owner_document(element);
+        const doc = typeof owner === "number" ? wrap(owner) : owner;
+        return doc && internalsOf(doc).ttInputs || trustedInputs;
+    }
+    function attributeArgument(value) {
+        if (typeof value === "string") return value;
+        const slot = internalsOf(value).ttValue;
+        return slot && slot.type !== "TrustedHTMLParserOptions" ? value : idlDOMString(value);
+    }
+    function verifiedAttribute(element, name, ns, value, fold) {
+        const raw = typeof value === "string" ? value : internalsOf(value).ttValue.value;
+        // Most attributes cannot be sinks. Avoid a host trip for these.
+        if (name.length < 3 || (name[0]!=="o" && name[0]!=="s" && name[0]!=="h" &&
+            name[0]!=="O" && name[0]!=="S" && name[0]!=="H")) return raw;
+        const record = internalsOf(element);
+        if (fold && record.trustNS === HTML_NS && /[A-Z]/.test(name)
+            && !isXmlMime(__dom_document_content_type(__dom_owner_document(nodeIds.get(element)))))
+            name = name.replace(/[A-Z]/g, c=>c.toLowerCase());
+        const type = trustedInputs.attribute(record.trustLN,name,record.trustNS,ns);
+        if (!type) return raw;
+        const sink = type === "TrustedScript" ? "Element " + name
+            : type === "TrustedHTML" ? "HTMLIFrameElement srcdoc"
+            : record.trustNS === SVG_NS ? "SVGScriptElement href" : "HTMLScriptElement src";
+        // Web IDL #create-simple-exception: throw in the method's realm,
+        // even when policy selection took us to a different global.
+        return trustedForNode(element).string(value,type,sink,undefined,trustedInputs.typeError);
+    }
+    function writeNamespacedAttribute(element,ns,prefix,localName,value) {
+        const id = nodeIds.get(element);
+        const read = () => __dom_attr_ns(id,"get",ns,localName,null,null);
+        const write = () => {
+            __dom_attr_ns(id,"set",ns,localName,prefix,value);
+            return value;
+        };
+        if (ns === null) return setAttributeSteps(element,localName,value,read,write);
+        const old = read();
+        write();
+        attributesChanged(element);
+        moAttr(element,localName,old,ns);
+        ceAttrChanged(element,localName,old,value,ns);
+    }
     function setAttrValue(state, value) {
         // DOM #set-an-existing-attribute-value: change the element's
         // attribute, or set a detached Attr's own value.
         attrValue(state);
+        if (state.element) value = verifiedAttribute(state.element,state.localName,state.namespace,value,false);
+        // The default policy callback can remove the attribute while vetting it.
         if (state.element) writeAttrNode(state, value);
         else state.value = value;
     }
@@ -25446,7 +25540,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // local name: setAttributeNode keeps an Attr's case on HTML elements too
     // (DOM #concept-element-attributes-set).
     function writeAttrNode(state, value) {
-        Reflect.apply(elementSetAttributeNS, state.element, [state.namespace, state.qualifiedName, value]);
+        writeNamespacedAttribute(state.element,state.namespace,state.prefix,state.localName,value);
     }
     // The element's Attr for its attribute with this namespace and local name.
     function elementAttrNode(element, namespace, prefix, localName) {
@@ -25758,11 +25852,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #concept-element-attributes-set.
     function setAttributeNode(element, attr) {
         const state = attrState(attr);
-        attrValue(state);
+        const verified = verifiedAttribute(element,state.localName,state.namespace,attrValue(state),false);
         if (state.element && state.element !== element)
             throw new DOMException("The attribute is in use by another element.", "InUseAttributeError");
         const old = attributeNodeByNamespace(element, state.namespace, state.localName);
         if (old === attr) return attr;
+        state.value = verified;
         if (old) detachAttrNode(element, state.namespace, state.localName);
         const record = internalsFor(element);
         const cache = record.attrNodes || (record.attrNodes = new Map());
@@ -31436,9 +31531,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     headerWire = "Content-Type\n" + extracted.type;
                 }
             }
+            if (connectBlocked(parsed[0])) {
+                if (bytes !== null) fetchAPI.releaseKeepalive(length);
+                return true;
+            }
             // Argument 11: a keepalive fetch, which stopping the document leaves running.
             const sent = __http_fetch_async(parsed[0], "POST", bytes, contentType, headerWire, corsMode, "include",
-                "beacon", false, undefined, false, true);
+                "beacon", false, undefined, false, true, undefined,undefined,undefined,undefined,undefined,true);
             messageApply(platformPromiseThen, sent, [() => { if (bytes !== null) fetchAPI.releaseKeepalive(length); },
                 () => { if (bytes !== null) fetchAPI.releaseKeepalive(length); }]);
             return true;
@@ -34337,8 +34436,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         createContextualFragment(html) {
             liveRangeState(this);
             if (arguments.length < 1) throw new TypeError("Failed to execute 'createContextualFragment' on 'Range': 1 argument required.");
-            html = domString(html);
             const node = rangeState(this).startNode;
+            const {markup,parsed} = legacyMarkup(node,html,"Range createContextualFragment",true);
+            html = markup;
             const document = node.nodeType === 9 ? node : node.ownerDocument;
             const type = node.nodeType;
             let element = type === 1 ? node : type === 3 || type === 4 || type === 8 ? parentElementOf(node) : null;
@@ -34346,7 +34446,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 element.namespaceURI === HTML_NS) element = null;
             const fragment = Document.prototype.createDocumentFragment.call(document);
             checkFragmentMarkup(fragment, html, element);
-            parseMarkupInto(nodeIds.get(fragment), html, element ? nodeIds.get(element) : null, false, undefined, true);
+            parseMarkupInto(nodeIds.get(fragment), html, element ? nodeIds.get(element) : null, false, parsed.config, parsed.runScripts);
             return fragment;
         }
         // CSSOM View #dom-range-getclientrects.
@@ -40205,6 +40305,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (previous && previous.nodeType === 3) mergeWithNextText(previous);
             } }, "outerText").set},
     });
+    // HTML #dom-script-text, #dom-script-textcontent and #dom-script-innertext.
+    // Preserve script trustedness separately from the mutable child nodes.
+    function setTrustedScriptText(element,value,which) {
+        requireHTMLInterface(element,["script"]);
+        if (which === "textContent" && value == null) value = "";
+        const str = trustedInputs.string(value,"TrustedScript","HTMLScriptElement "+which);
+        internalsFor(element).ttScriptText = str;
+        if (which === "innerText") {
+            messageApply(parentReplaceChildren,element,[renderedTextFragment(str,element.ownerDocument)]);
+        } else messageApply(nodeTextContent.set,element,[str]);
+    }
+    for (const name of ["textContent","innerText"]) {
+        const desc = Object.getOwnPropertyDescriptor({
+            get [name]() {
+                requireHTMLInterface(this,["script"]);
+                return name === "textContent" ? messageApply(nodeTextContent.get,this,[]) : innerTextOf(this);
+            },
+            set [name](value) {setTrustedScriptText(this,value,name);}
+        },name);
+        Object.defineProperty(HTMLScriptElement.prototype,name,desc);
+    }
     // HTML #dom-title-text: the child text content; setting replaces all.
     Object.defineProperty(g.HTMLTitleElement.prototype, "text", {configurable: true, enumerable: true,
         get: Object.getOwnPropertyDescriptor({ get text() {
@@ -40427,7 +40548,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 e.removeAttributes = setPrototype([], null);
             return e;
         }
-        function convert(input, permissive) {
+        function convert(input, permissive, flags) {
             if (input != null && !object(input)) {
                 if (idlDOMString(input) !== "default") throw new TypeError("Invalid SanitizerPresets value");
                 return "default";
@@ -40448,6 +40569,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             config.removeElements = sequence(d.removeElements,element);
             config.removeProcessingInstructions = sequence(d.removeProcessingInstructions,instruction);
             config.replaceWithChildrenElements = sequence(d.replaceWithChildrenElements,element);
+            // Emptiness is tested on the IDL dictionary before filling in
+            // any sanitizer defaults. Unknown members do not participate.
+            if (flags) flags.nonempty = comments !== undefined || urls !== undefined ||
+                data !== undefined || config.attributes !== undefined || config.elements !== undefined ||
+                config.processingInstructions !== undefined || config.removeAttributes !== undefined ||
+                config.removeElements !== undefined || config.removeProcessingInstructions !== undefined ||
+                config.replaceWithChildrenElements !== undefined;
             if (!config.attributes && !config.removeAttributes) config.removeAttributes = setPrototype([],null);
             if (!config.elements && !config.removeElements) config.removeElements = setPrototype([],null);
             if (!config.processingInstructions && !config.removeProcessingInstructions)
@@ -40493,20 +40621,312 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         enumerableMembers(Sanitizer);
         Object.defineProperty(g, "Sanitizer", {value:Sanitizer, writable:true, configurable:true});
 
-        return function parserOptions(options, safe, document = false) {
+        function parserOptions(options, safe, document = false) {
             const dict = check(options);
             const runScripts = !safe && !document && !!dict.runScripts;
             const input = dict.sanitizer;
-            if (input === undefined) return { config:safe ? "default" : undefined, runScripts };
+            if (input === undefined) return {__proto__:null,config:safe ? "default" : undefined,runScripts,needsVetting:false};
             const stored = object(input) ? internalsOf(input).sanitizer : undefined;
-            const config = stored ?? convert(input,!safe);
-            if (config === "default" || (stored !== undefined && !safe)) return {config,runScripts};
+            const flags = {__proto__:null};
+            const config = stored ?? convert(input,!safe,flags);
+            if (config === "default" || (stored !== undefined && !safe))
+                return {__proto__:null,config,runScripts,needsVetting:true};
             // Configuration checks follow Web IDL conversion and the safe
             // mode script-context guard in #parse-html-for-insertion.
-            return {get config(){return update(config,safe ? "removeUnsafe" : "configure","");},runScripts};
+            return {__proto__:null,get config(){return update(config,safe ? "removeUnsafe" : "configure","");},
+                runScripts,needsVetting:!!flags.nonempty};
+        }
+        const create = Object.create, define = Object.defineProperty;
+        parserOptions.argument = options => {
+            const arg = {runScripts:!!options.runScripts};
+            const config = options.config;
+            if (config !== undefined) {
+                const copy = create(Sanitizer.prototype);
+                internalsFor(copy).sanitizer = config === "default" ? update(config,"configure","") : config;
+                define(arg,"sanitizer",{__proto__:null, value:copy,enumerable:true,writable:true,configurable:true});
+            }
+            return arg;
         };
+        return parserOptions;
     })();
 
+    const ttAdapter = {
+        slot: internalsOf,
+        parserOptions: (input, document=false) => htmlSanitizer(input, false, document),
+        parserArgument: htmlSanitizer.argument,
+        required: () => __trusted_type_policy(nodeIds.get(g.document)),
+        check(name, duplicate, sink, source) {
+            return reportPolicy(__trusted_type_policy(nodeIds.get(g.document),name,duplicate),name,sink,source);
+        }
+    };
+    trust.reportConnection = (policies,url) => reportPolicy(policies,undefined,"",url);
+    function connectBlocked(url) {
+        return reportPolicy(__connect_policy(nodeIds.get(g.document),url),undefined,"",url);
+    }
+    function reportPolicy(encoded,name,sink,source) {
+            const doc = g.document;
+            if (!encoded) return false;
+            const policies = parsePolicyList(encoded);
+            let blocked = false;
+            const documentURI = reportURL(documentURLs.get(doc));
+            const referrer = reportURL(documentReferrers.get(doc));
+            const directive = name === false ? "script-src" : name === undefined ? "connect-src" : name === null ? "require-trusted-types-for" : "trusted-types";
+            const excerpt = name === undefined ? "" : name === null ? sink + "|" + source.slice(0,40)
+                : name === false ? source.slice(0,40) : name.slice(0,40);
+            for (let i=0; i<policies.length; ++i) {
+                const policy = name === false ? policies[i][0] : policies[i];
+                const sample = name === false && !policies[i][1] ? "" : excerpt;
+                if (!policy.report_only) blocked = true;
+                __queue_dom_task(() => {
+                    if (g.document !== doc) return;
+                    dispatch(doc,createTrustedEvent(htmlEventsAPI.SecurityPolicyViolationEvent,
+                        "securitypolicyviolation",{bubbles:true, composed:true, documentURI, referrer,
+                        blockedURI:name === false ? "eval" : name === undefined ? reportURL(source) : name === null ? "trusted-types-sink" : "trusted-types-policy",
+                        effectiveDirective:directive, violatedDirective:directive, sample,
+                        originalPolicy:policy.text, disposition:policy.report_only ? "report" : "enforce"}),false);
+                });
+            }
+            return blocked;
+    }
+    /*__TRUSTED_TYPES_BEGIN__*/
+    // Trusted Types (W3C afcdd463), §§2.2–2.3 and 3. The private record
+    // follows a wrapper between same-agent realms. Neither the prototype nor
+    // the public stringifier is a test of the object's type or contents.
+    const trustedInputs = (() => {
+        const apply = Reflect.apply, create = Object.create, define = Object.defineProperty;
+        const descriptors = Object.getOwnPropertyDescriptors, keys = Object.keys;
+        const typeError = TypeError, wf = String.prototype.toWellFormed;
+        const setHas = Set.prototype.has, setAdd = Set.prototype.add;
+        const lower = String.prototype.toLowerCase;
+        const html = "http://www.w3.org/1999/xhtml", svg = "http://www.w3.org/2000/svg";
+        const math = "http://www.w3.org/1998/Math/MathML", xlink = "http://www.w3.org/1999/xlink";
+        const handlerNames = new Set(["onencrypted","onwaitingforkey"]);
+        for (const name of ELEMENT_DOCUMENT_HANDLER_TYPES) handlerNames.add("on"+name.toLowerCase());
+        for (const name of WINDOW_EVENT_HANDLER_TYPES) handlerNames.add("on"+name.toLowerCase());
+        const H = "TrustedHTML", S = "TrustedScript", U = "TrustedScriptURL", O = "TrustedHTMLParserOptions";
+        const slot = ttAdapter.slot;
+        const toString = input => {
+            if (typeof input === "symbol") throw new typeError("Cannot convert a Symbol to string");
+            return `${input}`;
+        };
+        const text = (input, type) => type === U ? apply(wf,toString(input),[]) : toString(input);
+        const ascii = s => s.replace(/[A-Z]/g, c => apply(lower,c,[]));
+        const nullable = s => s == null ? "" : toString(s);
+        function need(n, args) {
+            if (args.length < n) throw new typeError("Missing required argument");
+        }
+        function illegal() { throw new typeError("Illegal invocation"); }
+        function expose(C, name) {
+            const proto = C.prototype;
+            const members = descriptors(proto);
+            for (const key of keys(members)) if (key !== "constructor")
+                define(proto,key,{__proto__:null, enumerable:true});
+            define(proto, Symbol.toStringTag, {value:name, configurable:true});
+            define(g,name,{value:C,writable:true,configurable:true});
+        }
+        function data(object, type) {
+            const t = slot(object)?.ttValue;
+            return t && t.type === type ? t.value : undefined;
+        }
+        function unwrap(object,type) {
+            const value = data(object,type);
+            if (value === undefined) illegal();
+            return value;
+        }
+        function stringType(name) {
+            const C = { [name]:class {
+                constructor(){ illegal(); }
+                toString(){ return unwrap(this,name); }
+                toJSON(){ return unwrap(this,name); }
+            }}[name];
+            expose(C,name);
+            return C.prototype;
+        }
+        const types = {__proto__:null, [H]:stringType(H), [S]:stringType(S), [U]:stringType(U)};
+        const methods = {__proto__:null, [H]:"createHTML",[S]:"createScript",[U]:"createScriptURL",[O]:"createParserOptions"};
+        function make(type,value) {
+            const result = create(types[type]);
+            internalsFor(result).ttValue = {__proto__:null,type,value};
+            return result;
+        }
+        function policyState(self) { return slot(self)?.ttPolicy || illegal(); }
+        function factoryState(self) { return slot(self)?.ttFactory || illegal(); }
+        function issue(policy, type, input, args, explicit) {
+            const callback = policy.callbacks[methods[type]];
+            if (!callback) {
+                if (explicit) throw new typeError("Policy has no " + methods[type] + " callback");
+                return null;
+            }
+            if (type === O) input = ttAdapter.parserArgument(input);
+            const result = apply(callback,undefined,[input,...args]);
+            if (result == null && !explicit) return null;
+            if (type === O) {
+                if (result == null) throw new typeError("Policy returned no parser options");
+                const options = ttAdapter.parserOptions(result);
+                return make(O,{__proto__:null, runScripts:options.runScripts, config:options.config});
+            }
+            return make(type,result == null ? "" : text(result,type));
+        }
+        function createString(self,type,args,rest) {
+            const p = policyState(self);
+            need(1,args);
+            return p.issue(p,type,toString(args[0]),rest,true);
+        }
+        class TrustedTypePolicy {
+            constructor(){illegal();}
+            get name(){return policyState(this).name;}
+            createHTML(input,...args){return createString(this,H,arguments,args);}
+            createScript(input,...args){return createString(this,S,arguments,args);}
+            createScriptURL(input,...args){return createString(this,U,arguments,args);}
+        }
+        if (ttAdapter.parserOptions) {
+            class TrustedHTMLParserOptions {constructor(){illegal();}}
+            expose(TrustedHTMLParserOptions,O);
+            types[O] = TrustedHTMLParserOptions.prototype;
+            define(TrustedTypePolicy.prototype,"createParserOptions",{writable:true,configurable:true,value:{
+                createParserOptions(input = undefined,...args) {
+                    const policy = policyState(this);
+                    return policy.issue(policy,O,ttAdapter.parserOptions(input),args,true);
+                }
+            }.createParserOptions});
+        }
+        expose(TrustedTypePolicy,"TrustedTypePolicy");
+
+        function policy(name, options, state) {
+            if (options != null && typeof options !== "object" && typeof options !== "function")
+                throw new typeError("Expected TrustedTypePolicyOptions");
+            const callbacks = create(null);
+            if (options != null) for (const key of ["createHTML","createParserOptions","createScript","createScriptURL"]) {
+                if (key === "createParserOptions" && !ttAdapter.parserOptions) continue;
+                const callback = options[key];
+                if (callback === undefined) continue;
+                if (typeof callback !== "function") throw new typeError("Expected a policy callback");
+                callbacks[key] = callback;
+            }
+            const duplicate = apply(setHas,state.names,[name]);
+            if (state.check(name,duplicate,"","") || name === "default" && state.defaultPolicy)
+                throw new typeError("Disallowed Trusted Types policy name");
+            const result = create(state.policyPrototype);
+            internalsFor(result).ttPolicy = {__proto__:null, name,callbacks,issue:state.issue};
+            if (name === "default") state.defaultPolicy = result;
+            apply(setAdd,state.names,[name]);
+            return result;
+        }
+        function attribute(tag, name, ns, attrNs) {
+            if (!attrNs && (ns===html || ns===svg || ns===math) && apply(setHas,handlerNames,[name])) return S;
+            if (ns===html && !attrNs) {
+                if (tag==="iframe" && name==="srcdoc") return H;
+                if (tag==="script" && name==="src") return U;
+            }
+            if (ns===svg && tag==="script" && name==="href" && (!attrNs || attrNs===xlink)) return U;
+            return null;
+        }
+        function is(self,args,type) {
+            factoryState(self); need(1,args);
+            return data(args[0],type) !== undefined;
+        }
+        class TrustedTypePolicyFactory {
+            constructor(){illegal();}
+            createPolicy(name, options = undefined){
+                const state = factoryState(this); need(1,arguments);
+                return policy(toString(name),options,state);
+            }
+            isHTML(value){return is(this,arguments,H);}
+            isScript(value){return is(this,arguments,S);}
+            isScriptURL(value){return is(this,arguments,U);}
+            get emptyHTML(){return factoryState(this).emptyHTML;}
+            get emptyScript(){return factoryState(this).emptyScript;}
+            get defaultPolicy(){return factoryState(this).defaultPolicy;}
+            getPropertyType(tagName, property, elementNs = "") {
+                factoryState(this); need(2,arguments);
+                const tag = ascii(toString(tagName)), p = toString(property), ns = nullable(elementNs)||html;
+                if (p==="innerHTML" || p==="outerHTML") return H;
+                if (ns===html) {
+                    if (tag==="iframe" && p==="srcdoc") return H;
+                    if (tag==="script") {
+                        if (p==="src") return U;
+                        if (p==="text" || p==="textContent" || p==="innerText") return S;
+                    }
+                }
+                return null;
+            }
+            getAttributeType(tagName, name, elementNs = "", attrNs = "") {
+                factoryState(this); need(2,arguments);
+                return attribute(ascii(toString(tagName)),ascii(toString(name)),nullable(elementNs)||html,nullable(attrNs));
+            }
+        }
+        expose(TrustedTypePolicyFactory,"TrustedTypePolicyFactory");
+        const factory = create(TrustedTypePolicyFactory.prototype);
+        const state = {__proto__:null, names:new Set(), defaultPolicy:null, emptyHTML:make(H,""), emptyScript:make(S,""),
+            policyPrototype:TrustedTypePolicy.prototype, check:ttAdapter.check,issue};
+        internalsFor(factory).ttFactory = state;
+        define(g,"trustedTypes",{enumerable:true,configurable:true,get:descriptors({
+            get trustedTypes(){if (this != null && this !== g) illegal(); return factory;}
+        }).trustedTypes.get});
+
+        // #get-trusted-type-compliant-input-algorithm. Options are vetted
+        // first. A trusted options object directly authorizes an HTML parse.
+        // XML fragment parsing always needs a compliant string instead.
+        function string(input,type,sink,required=undefined,exception=typeError) {
+            const payload = data(input,type);
+            if (payload !== undefined) return payload;
+            const value = toString(input);
+            if (!(required ?? ttAdapter.required())) return value;
+            if (state.defaultPolicy) {
+                const result = issue(policyState(state.defaultPolicy),type,value,[type,sink],false);
+                if (result !== null) return data(result,type);
+            }
+            if (state.check(null,false,sink,value)) throw new exception("This assignment requires " + type);
+            return value;
+        }
+        function urlValue(value) {return data(value,U) === undefined ? text(value,U) : value;}
+        function inputValue(value) {return data(value,H) === undefined ? toString(value) : value;}
+        function parser(input, options, sink, streaming=false, document=false, legacy=false, xml=false) {
+            const value = streaming ? null : inputValue(input);
+            const vetted = data(options,O);
+            if (!xml && vetted !== undefined) return {markup:data(value,H) ?? value,parsed:vetted};
+            const parsed = legacy ? options : ttAdapter.parserOptions(options,document);
+            const required = ttAdapter.required();
+            if (!xml && required) {
+                const policy = state.defaultPolicy && policyState(state.defaultPolicy);
+                const provided = policy && policy.callbacks.createParserOptions;
+                if (provided) {
+                    const approved = issue(policy,O,parsed,[O,sink],false);
+                    if (approved !== null) return {markup:data(value,H) ?? value,parsed:data(approved,O)};
+                }
+                if ((provided || streaming || (!legacy && (parsed.runScripts || parsed.needsVetting)))
+                    && state.check(null,false,sink,"")) throw new typeError("This parse requires trusted parser options");
+            }
+            const markup = streaming ? null : string(value,H,sink,required);
+            return {markup,parsed};
+        }
+        return {__proto__:null, string, parser, data, inputValue, urlValue, attribute, typeError, required:ttAdapter.required};
+    })();
+    /*__TRUSTED_TYPES_END__*/
+    internalsFor(g.document).ttInputs = trustedInputs;
+
+
+    function legacyMarkup(target, value, sink, runScripts=false) {
+        const id = nodeIds.get(target);
+        const document = nodeTypeOf(target) === 9 ? id : __dom_owner_document(id);
+        return trustedInputs.parser(value, {__proto__:null,runScripts},sink,false,false,true,
+            isXmlMime(__dom_document_content_type(document)));
+    }
+    function legacyInnerHTML(target,value,kind) {
+        markupReceiver(target,kind);
+        const {markup,parsed} = legacyMarkup(target, value === null ? "" : value, kind + " innerHTML");
+        const parent = htmlElementName(target) === "template" ? wrap(__dom_template_content(nodeIds.get(target))) : target;
+        replaceAllWithMarkup(parent,markup,false,parsed.config,parsed.runScripts);
+    }
+    function policyFragment(context, markup, parsed) {
+        const id = nodeIds.get(context);
+        const fragment = wrapCreatedNode(DocumentFragment, __dom_create_fragment(__dom_owner_document(id)));
+        const owner = elementIdentity(context);
+        const fallback = owner === undefined || (htmlElementName(context) === "html"
+            && !isXmlMime(__dom_document_content_type(__dom_owner_document(id))));
+        parseMarkupInto(nodeIds.get(fragment),markup,fallback ? null : owner,false,parsed.config,parsed.runScripts);
+        return fragment;
+    }
     // HTML #html-parsing-methods and #html-streaming-methods. Resolve the
     // reference only *after* conversions and Trusted Types have run author
     // code. Template contents have a host but the template's own children
@@ -40555,6 +40975,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 : [3,4,7,8].includes(nodeTypeOf(receiver)))) throw new TypeError("Illegal invocation");
     }
     function markupArguments(html, options, safe, sink) {
+        if (!safe) return trustedInputs.parser(html, options, sink);
         const markup = idlDOMString(html);
         const parsed = htmlSanitizer(options, safe);
         return { markup, parsed };
@@ -40626,8 +41047,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Document.parseHTML[Unsafe] creates a document without a browsing
     // context. Its scripting mode is disabled, and it allows declarative roots.
     function parseDocumentMarkup(html, options, safe) {
-        const markup = idlDOMString(html);
-        const parsed = htmlSanitizer(options,safe,true);
+        const {markup,parsed} = safe ? {markup:idlDOMString(html),parsed:htmlSanitizer(options,true,true)}
+            : trustedInputs.parser(html,options,"Document parseHTMLUnsafe",false,true);
         const id = __dom_parse_document(markup, "text/html", undefined, true, parsed.config);
         const document = rememberWrapper(id, new Document(id), false);
         documentURLs.set(document, "about:blank");
@@ -40839,13 +41260,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // form remains normative and powers old-web cursor trails such as
     // `setTimeout("tick()", 40)`. Preserve ToString's Symbol exception rather
     // than using String(Symbol), whose special constructor behavior differs.
-    function prepareTimerHandler(handler) {
-        if (typeof handler === "function") return handler;
-        if (typeof handler === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
-        const source = String(handler);
+    // HTML #timer-initialisation-steps. The default Trusted Types
+    // policy can rewrite a string before the separate CSP check. The
+    // resulting callback is retained for every subsequent interval tick.
+    function prepareTimerHandler(handler,repeat) {
+        const sink = "Window " + (repeat ? "setInterval" : "setTimeout");
+        const source = trustedInputs.string(handler,"TrustedScript",sink);
+        if (reportPolicy(__trusted_type_policy(nodeIds.get(g.document),false), false, "", source)) return null;
         return function () { __classic_script_run(source, baseHref()); };
     }
-    // Web IDL `long` conversion followed by HTML's negative-timeout clamp.
+    function timerArgument(handler) {
+        if (typeof handler === "function" || trustedInputs.data(handler,"TrustedScript") !== undefined) return handler;
+        return `${handler}`;
+    }
     function timerTimeout(value) {
         let number = Number(value);
         if (!Number.isFinite(number) || number === 0) return 0;
@@ -40892,10 +41319,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // them when their prepared classic script runs, as the standard requires.
     g.setTimeout = makeCallbackAPI(function (source, receiver, argumentList) {
         let fn = argumentList[0], d = argumentList[1];
-        if (typeof fn !== "function") source = undefined;
-        fn = prepareTimerHandler(fn);
+        if (!argumentList.length) throw new TypeError("Missing timer handler");
+        fn = timerArgument(fn);
+        const timeout = timerTimeout(d);
+        if (typeof fn !== "function") {
+            source = undefined;
+            fn = prepareTimerHandler(fn,false);
+            if (fn === null) return 0;
+        }
         const args = Array.prototype.slice.call(argumentList, 2);
-        return addTimer(fn, timerTimeout(d), args, false, undefined, timers.activeNesting,
+        return addTimer(fn, timeout, args, false, undefined, timers.activeNesting,
             undefined, undefined, source);
     }, "setTimeout", 1);
     // Fetch/XHR response processing and HTML web messaging use runnable task
@@ -40941,10 +41374,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     g.setInterval = makeCallbackAPI(function (source, receiver, argumentList) {
         let fn = argumentList[0], d = argumentList[1];
-        if (typeof fn !== "function") source = undefined;
-        fn = prepareTimerHandler(fn);
+        if (!argumentList.length) throw new TypeError("Missing timer handler");
+        fn = timerArgument(fn);
+        const timeout = timerTimeout(d);
+        if (typeof fn !== "function") {
+            source = undefined;
+            fn = prepareTimerHandler(fn,true);
+            if (fn === null) return 0;
+        }
         const args = Array.prototype.slice.call(argumentList, 2);
-        return addTimer(fn, timerTimeout(d), args, true, undefined, timers.activeNesting,
+        return addTimer(fn, timeout, args, true, undefined, timers.activeNesting,
             undefined, undefined, source);
     }, "setInterval", 1);
     // HTML #dom-cleartimeout and #dom-clearinterval: distinct operations that
@@ -45934,6 +46373,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
     };
     g.__fetch_adapter = {
+        connectBlocked,
         // HTML #api-base-url: the current base URL of the Window's associated
         // Document (of the active frame while a same-Realm frame runs script).
         baseURL() { return windowAPIBaseURL(); },
@@ -48803,7 +49243,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (sync) {
             return hostResponse(request, httpFetchSync(request.url, request.method, bodyBytes, contentType, headerWire,
                 request.mode, request.credentials, initiator, undefined, undefined, useCORSPreflight, false,
-                referrer, referrerPolicy, request.redirect,request.integrity,request.priority));
+                referrer, referrerPolicy, request.redirect,request.integrity,request.priority,!request.destination));
         }
         let resolveFetch = null, settled = false;
         const promise = new PromiseCtor(function (resolve) { resolveFetch = resolve; });
@@ -48820,7 +49260,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // stopping the document cancels.
         react(httpFetchAsync(request.url, request.method, bodyBytes, contentType, headerWire,
             request.mode, request.credentials, initiator, !!stream, request.cache, useCORSPreflight,
-            !!request.keepalive, referrer, referrerPolicy, request.redirect,request.integrity,request.priority), function (result) {
+            !!request.keepalive, referrer, referrerPolicy, request.redirect,request.integrity,request.priority,!request.destination), function (result) {
             if (settled) {
                 // Aborted meanwhile: release a transfer that already began.
                 if (result && typeof result[8] === "number") httpFetchCancel(result[8]);
@@ -48842,6 +49282,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // The host's fetch result as a response record.
     function hostResponse(request, result) {
+        if (result === false) { const failure = networkError(); failure.futile = true; return failure; }
         if (!result) return networkError();
         const status = result[0];
         const headerList = [];
@@ -48910,7 +49351,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return response;
         };
         let local = null;
-        if (!httpScheme) {
+        if (!request.destination && adapter.connectBlocked(request.url)) local = networkError();
+        else if (!httpScheme) {
             // Same-origin and data: URLs are basic; other local schemes fail in "cors" mode.
             local = sameOrigin(request.url, adapter.origin()) || scheme === "data:" ? schemeFetch(request) : null;
             if (local === null) local = networkError();
@@ -48950,7 +49392,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
         const parsed = parseURL(url, null);
         const scheme = parsed === null ? "" : parsed.protocol;
-        if (scheme === "http:" || scheme === "https:" || scheme === "file:") {
+        // HTML #dom-eventsource. Retrying a blocked URL is futile.
+        if (adapter.connectBlocked(url)) queue(() => processResponse(abortedNetworkError()));
+        else if (scheme === "http:" || scheme === "https:" || scheme === "file:") {
             react(httpFetch(request, null, false, true), processResponse,
                 function () { processResponse(networkError()); });
         } else {
@@ -49103,7 +49547,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         else if (request.mode === "same-origin") tainting = null;
         else if (request.mode === "no-cors") tainting = request.redirect === "follow" ? "opaque" : null;
         else tainting = httpScheme ? "cors" : null;
-        if (tainting === null) {
+        if (adapter.connectBlocked(request.url) || tainting === null) {
             adapter.queue(function () { processResponse(networkError()); });
             return promise;
         }
@@ -52257,7 +52701,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         remove(target, type, fn) { removeL(target, type, fn, false); },
         fire(target, C, type, init) { dispatch(target, createTrustedEvent(C || Event, type, init), false); },
         baseURL() { return windowAPIBaseURL(); },
-        open(url, protocols) { return __ws_open(url, protocols); },
+        open(url, protocols) { return connectBlocked(url) ? -1 : __ws_open(url, protocols); },
         send(id, data, binary) { return __ws_send(id, data, binary); },
         close(id, code, reason) { __ws_close(id, code, reason); },
         taskQueue() {
@@ -52677,7 +53121,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The processResponse steps of #dom-eventsource.
     function processResponse(target, source, generation, response) {
         if (response.type === "error") {
-            if (response.aborted) failConnection(target, source);
+            if (response.aborted || response.futile) failConnection(target, source);
             else reestablishConnection(target, source);
             return;
         }
@@ -54881,6 +55325,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // any other platform event of this Window; an error event the Worker
     // object leaves unhandled is reported for this Window with omitError.
     g.__worker_adapter = {
+        trustedInputs,
         control: trust, EventTarget, Event, MessageEvent, ErrorEvent,
         fire(target, C, type, init) { return dispatch(target, createTrustedEvent(C, type, init), false); },
         handlers(proto, types) { installHandlerProps(proto, types); },
@@ -54947,9 +55392,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         class Worker extends adapter.EventTarget {
             constructor(scriptURL, options = undefined) {
                 if (arguments.length < 1) throw new TypeError("Worker requires a script URL");
-                // (TrustedScriptURL or USVString): without Trusted Types
-                // enforcement the compliant string is the USVString.
-                scriptURL = apply(wellFormed, `${scriptURL}`, []);
+                scriptURL = adapter.trustedInputs.urlValue(scriptURL);
                 // WorkerOptions members in lexicographic order (Web IDL #es-dictionary).
                 if (options !== undefined && options !== null && typeof options !== "object" && typeof options !== "function")
                     throw new TypeError("WorkerOptions must be a dictionary");
@@ -54970,7 +55413,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     }
                 }
                 // Constructor steps 3-4: encoding-parse relative to outsideSettings.
-                const href = adapter.parseURL(scriptURL);
+                const href = adapter.parseURL(adapter.trustedInputs.string(scriptURL,"TrustedScriptURL","Worker constructor"));
                 if (href === null) throw new g.DOMException("Invalid worker script URL", "SyntaxError");
                 super();
                 const state = { id: -1 };
@@ -55071,7 +55514,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class SharedWorker extends EventTarget {
         constructor(scriptURL, options = undefined) {
             if (arguments.length < 1) throw new TypeError("SharedWorker requires a script URL");
-            scriptURL = sharedWorkerWellFormed(`${scriptURL}`);
+            scriptURL = trustedInputs.urlValue(scriptURL);
             // (DOMString or SharedWorkerOptions): null, undefined and objects
             // convert to the dictionary (members in lexicographic order).
             let name = "", type = "classic";
@@ -55090,6 +55533,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             } else name = `${options}`;
             // HTML #dom-sharedworker: encoding-parse relative to this's
             // relevant settings object (see the Worker constructor).
+            scriptURL = trustedInputs.string(scriptURL,"TrustedScriptURL","SharedWorker constructor");
             const parsed = __url_parse(scriptURL, baseHref(), documentQueryEncoding(g.document));
             if (!parsed) throw new DOMException("Invalid shared worker script URL", "SyntaxError");
             const href = parsed[0];

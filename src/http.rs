@@ -372,7 +372,7 @@ pub(crate) struct WebRequestOptions {
     pub cache: &'static str,
     pub(crate) cache_access: response_cache::Access,
     pub integrity: String,
-    pub(crate) script_policy: Option<std::sync::Arc<script_policy::RequestPolicy>>,
+    pub(crate) request_policy: Option<std::sync::Arc<script_policy::RequestPolicy>>,
     pub keepalive: bool,
     pub priority: &'static str,
     pub reload_navigation: bool,
@@ -399,7 +399,7 @@ impl Default for WebRequestOptions {
             cache: "default",
             cache_access: Default::default(),
             integrity: String::new(),
-            script_policy: None,
+            request_policy: None,
             keepalive: false,
             priority: "auto",
             reload_navigation: false,
@@ -3459,12 +3459,12 @@ async fn fetch_redirecting_inner(
         // or network on each hop. Redirect targets ignore only the path.
         if request
             .web
-            .script_policy
+            .request_policy
             .as_ref()
             .is_some_and(|policy| !policy.permits(&request.url, redirect_count != 0))
         {
             return Err(TimedFetchError::network(
-                "Script blocked by Content Security Policy".into(),
+                "Request blocked by Content Security Policy".into(),
                 navigation_start,
             ));
         }

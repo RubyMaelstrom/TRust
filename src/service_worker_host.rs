@@ -779,6 +779,7 @@ impl Profile {
             },
             name: String::new(),
             script_blob: None,
+            local_policies: Vec::new(),
             blobs: self.blobs.clone(),
             referrer_source: Some(version.environment.client.clone()),
             referrer_policy: version.root.referrer_policy().unwrap_or_default(),

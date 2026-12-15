@@ -6,19 +6,61 @@
 
 use super::embedding::{ContentPolicy, url_source_matches};
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::sync::Mutex;
 use url::{Origin, Url};
 
-#[derive(Clone, Debug)]
+/// CSP #create-violation-for-request: only the *initial* URL can be
+/// reported to the client. Do not expose a redirect target, which can
+/// contain private data. The network task records only policy indices.
+#[derive(Debug)]
 pub(crate) struct RequestPolicy {
     pub(crate) origin: Origin,
     pub(crate) lists: Vec<ContentPolicy>,
+    pub(crate) connection: Option<Connection>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Connection {
+    pub(crate) initial: String,
+    pub(crate) violations: Mutex<Vec<usize>>,
 }
 
 impl RequestPolicy {
     pub(crate) fn permits(&self, url: &Url, redirected: bool) -> bool {
-        self.lists.iter().all(|policy| {
-            policy.report_only || policy.permits_script_url(url, &self.origin, redirected)
-        })
+        let Some(connect) = &self.connection else {
+            return self
+                .lists
+                .iter()
+                .all(|p| p.report_only || p.permits_script_url(url, &self.origin, redirected));
+        };
+        let mut allowed = true;
+        for (index, policy) in self.lists.iter().enumerate() {
+            if !policy.permits_connection(url, &self.origin, redirected) {
+                allowed &= policy.report_only;
+                // The prelude already handled the initial URL, including
+                // for local schemes that never enter the HTTP layer.
+                if redirected {
+                    connect
+                        .violations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(index);
+                }
+            }
+        }
+        allowed
+    }
+
+    pub(crate) fn take_reports(&self) -> Option<(&str, Vec<&ContentPolicy>)> {
+        let connect = self.connection.as_ref()?;
+        let mut slots = connect.violations.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.is_empty() {
+            return None;
+        }
+        Some((
+            &connect.initial,
+            slots.drain(..).map(|i| &self.lists[i]).collect(),
+        ))
     }
 }
 
@@ -210,11 +252,170 @@ impl ContentPolicy {
     }
 }
 
+// Trusted Types §§4.3.1–4.3.5 (W3C afcdd463). Directive names and
+// quoted keywords are ASCII case-insensitive. Policy names are not.
+// Each directive is independent of default-src. A first, empty
+// trusted-types directive blocks every name.
+impl ContentPolicy {
+    fn directive_tokens(&self, directive: &str) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+        self.text
+            .split(';')
+            .filter(|d| d.is_ascii())
+            .find_map(|item| {
+                let mut words = item.split_ascii_whitespace();
+                words
+                    .next()?
+                    .eq_ignore_ascii_case(directive)
+                    .then_some(words)
+            })
+    }
+
+    /// CSP3 #can-compile-strings. Unlike an inline script element, a
+    /// dynamically compiled string is never governed by script-src-elem.
+    /// Some(sample) indicates a violation and whether to include a sample.
+    pub(crate) fn compilation_violation(&self, trusted_required: bool) -> Option<bool> {
+        let words = self
+            .directive_tokens("script-src")
+            .or_else(|| self.directive_tokens("default-src"))?;
+        let mut sample = false;
+        for word in words {
+            if word.eq_ignore_ascii_case("'unsafe-eval'")
+                || (trusted_required && word.eq_ignore_ascii_case("'trusted-types-eval'"))
+            {
+                return None;
+            }
+            sample |= word.eq_ignore_ascii_case("'report-sample'");
+        }
+        Some(sample)
+    }
+
+    pub(crate) fn has_connection_directive(&self) -> bool {
+        self.directive_tokens("connect-src").is_some()
+            || self.directive_tokens("default-src").is_some()
+    }
+
+    /// CSP3 #directive-connect-src (pre/post request checks). The
+    /// default directive participates only if connect-src is absent.
+    pub(crate) fn permits_connection(&self, url: &Url, origin: &Origin, redirected: bool) -> bool {
+        self.directive_tokens("connect-src")
+            .or_else(|| self.directive_tokens("default-src"))
+            .is_none_or(|mut list| {
+                list.any(|word| url_source_matches(word, url, origin, redirected))
+            })
+    }
+
+    pub(crate) fn requires_trusted_types(&self) -> bool {
+        self.directive_tokens("require-trusted-types-for")
+            .is_some_and(|mut words| words.any(|word| word.eq_ignore_ascii_case("'script'")))
+    }
+
+    pub(crate) fn permits_policy(&self, name: &str, duplicate: bool) -> bool {
+        let Some(words) = self.directive_tokens("trusted-types") else {
+            return true;
+        };
+        let mut allowed = false;
+        let mut unique = true;
+        for word in words {
+            if word.eq_ignore_ascii_case("'allow-duplicates'") {
+                unique = false;
+            } else if word == "*"
+                || (word == name
+                    && word
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-#=_/@.%".contains(&c)))
+            {
+                allowed = true;
+            }
+        }
+        allowed && (!duplicate || !unique)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn policy(text: &str) -> ContentPolicy {
         ContentPolicy::meta(text).unwrap()
+    }
+
+    #[test]
+    fn trusted_types_compilation_uses_script_sources_and_only_enforced_requirements() {
+        let p = policy(
+            "default-src 'unsafe-eval'; script-src 'trusted-types-eval' 'report-sample';script-src-elem 'none'",
+        );
+        assert_eq!(p.compilation_violation(true), None);
+        assert_eq!(p.compilation_violation(false), Some(true));
+        assert_eq!(
+            policy("script-src 'unsafe-eval'").compilation_violation(false),
+            None
+        );
+        assert_eq!(
+            policy("script-src-elem 'none'").compilation_violation(false),
+            None
+        );
+        assert_eq!(
+            policy("default-src 'none'").compilation_violation(true),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn connection_policy_redirect_reports_only_initial_url_and_follows_disposition() {
+        let mut p = policy("connect-src 'self'");
+        p.report_only = true;
+        let mut check = RequestPolicy {
+            origin: Url::parse("https://a.test").unwrap().origin(),
+            lists: vec![p],
+            connection: Some(Connection {
+                initial: "https://a.test/begin".into(),
+                violations: Mutex::default(),
+            }),
+        };
+        let target = Url::parse("https://b.test/redirected").unwrap();
+        assert!(check.permits(&target, true));
+        let (reported, list) = check.take_reports().unwrap();
+        assert_eq!(reported, "https://a.test/begin");
+        assert_eq!(list.len(), 1);
+        assert!(check.take_reports().is_none());
+        check.lists[0].report_only = false;
+        assert!(!check.permits(&target, true));
+        assert_eq!(check.take_reports().unwrap().0, "https://a.test/begin");
+    }
+
+    #[test]
+    fn connection_policy_uses_websocket_request_urls_and_rechecks_redirect_hosts() {
+        let origin = Url::parse("https://a.test").unwrap().origin();
+        let c = policy("default-src 'none';connect-src 'self' wss://b.test/path/;connect-src *");
+        assert!(c.permits_connection(&Url::parse("https://a.test/x").unwrap(), &origin, false));
+        assert!(c.permits_connection(
+            &Url::parse("https://b.test/path/y").unwrap(),
+            &origin,
+            false
+        ));
+        let other = Url::parse("https://b.test/other").unwrap();
+        assert!(!c.permits_connection(&other, &origin, false));
+        assert!(c.permits_connection(&other, &origin, true));
+        assert!(!c.permits_connection(&Url::parse("https://c.test/other").unwrap(), &origin, true));
+        assert!(!policy("default-src 'none'").permits_connection(&other, &origin, false));
+    }
+
+    #[test]
+    fn trusted_types_csp_keeps_names_case_keywords_duplicates_and_first_directives_distinct() {
+        let p = policy(
+            "require-trusted-types-for 'script'; trusted-types Foo 'NONE' Extra; trusted-types *",
+        );
+        assert!(p.requires_trusted_types());
+        assert!(p.permits_policy("Foo", false));
+        assert!(!p.permits_policy("foo", false));
+        assert!(!p.permits_policy("Foo", true));
+        assert!(!p.permits_policy("'NONE'", false));
+        let p = policy(
+            "trusted-types * 'Allow-Duplicates'; require-trusted-types-for;require-trusted-types-for 'script'",
+        );
+        assert!(p.permits_policy("Any name", true));
+        assert!(!p.requires_trusted_types());
+        assert!(!policy("trusted-types").permits_policy("a", false));
+        assert!(policy("default-src 'none'").permits_policy("a", true));
     }
 
     #[test]
@@ -286,6 +487,7 @@ mod tests {
         let origin = Url::parse("https://example.test/").unwrap().origin();
         let p = RequestPolicy {
             origin,
+            connection: None,
             lists: vec![policy("default-src https://cdn.test/lib/")],
         };
         assert!(p.permits(&Url::parse("https://cdn.test/lib/j.js").unwrap(), false));

@@ -106,10 +106,19 @@ impl BlobUrlEntry {
     }
 }
 
+/// The creating environment's policy container travels with the entry.
+/// Atomic lookups keep it paired with the bytes across revocation and
+/// same-profile store membership changes.
+#[derive(Clone, Debug)]
+struct Stored {
+    blob: Arc<BlobUrlEntry>,
+    policies: Arc<[crate::http::embedding::ContentPolicy]>,
+}
+
 /// One page's ownership shard of the user agent's blob URL store.
 #[derive(Debug, Default)]
 pub struct BlobUrlStore {
-    entries: Mutex<HashMap<String, Arc<BlobUrlEntry>>>,
+    entries: Mutex<HashMap<String, Stored>>,
     domain: Mutex<Option<Arc<Domain>>>,
 }
 
@@ -129,7 +138,7 @@ pub fn key(url: &str) -> &str {
 }
 
 impl BlobUrlStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<BlobUrlEntry>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Stored>> {
         self.entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -137,7 +146,22 @@ impl BlobUrlStore {
 
     /// #add-an-entry: `url` is a freshly generated blob URL (#unicodeBlobURL).
     pub fn add(&self, url: String, entry: BlobUrlEntry) {
-        self.lock().insert(url, Arc::new(entry));
+        self.add_with_policies(url, entry, Vec::new());
+    }
+
+    pub(crate) fn add_with_policies(
+        &self,
+        url: String,
+        entry: BlobUrlEntry,
+        policies: Vec<crate::http::embedding::ContentPolicy>,
+    ) {
+        self.lock().insert(
+            url,
+            Stored {
+                blob: Arc::new(entry),
+                policies: policies.into(),
+            },
+        );
     }
 
     /// Join existing stores without copying entries or invalidating callers'
@@ -182,6 +206,23 @@ impl BlobUrlStore {
 
     /// #blob-url-resolve: the entry of `url`, ignoring its fragment.
     pub fn resolve(&self, url: &str) -> Option<Arc<BlobUrlEntry>> {
+        self.stored(url).map(|entry| entry.blob)
+    }
+
+    pub(crate) fn worker_source(
+        &self,
+        url: &str,
+        key: &str,
+    ) -> Option<(
+        Arc<BlobUrlEntry>,
+        Vec<crate::http::embedding::ContentPolicy>,
+    )> {
+        self.stored(url)
+            .filter(|entry| entry.blob.storage_key == key)
+            .map(|entry| (entry.blob, entry.policies.to_vec()))
+    }
+
+    fn stored(&self, url: &str) -> Option<Stored> {
         let _lookup = DOMAINS.read().unwrap();
         if let Some(entry) = self.lock().get(key(url)).cloned() {
             return Some(entry);
@@ -219,7 +260,7 @@ impl BlobUrlStore {
         let Some(entry) = entries.get(key(url)) else {
             return false;
         };
-        if entry.storage_key == storage_key {
+        if entry.blob.storage_key == storage_key {
             entries.remove(url);
         }
         true
@@ -229,8 +270,8 @@ impl BlobUrlStore {
     /// every entry of the agent (a worker that ended).
     pub fn remove_environment(&self, agent: u64, realm: Option<u64>) {
         self.lock().retain(|_, entry| {
-            entry.environment.agent != agent
-                || realm.is_some_and(|realm| entry.environment.realm != realm)
+            entry.blob.environment.agent != agent
+                || realm.is_some_and(|realm| entry.blob.environment.realm != realm)
         });
     }
 
@@ -247,7 +288,16 @@ impl BlobUrlStore {
         let entries = self.lock();
         entries
             .iter()
-            .map(|(url, entry)| url.len() + entry.retained_bytes())
+            .map(|(url, entry)| {
+                url.len()
+                    + entry.blob.retained_bytes()
+                    + std::mem::size_of_val(&*entry.policies)
+                    + entry
+                        .policies
+                        .iter()
+                        .map(|p| p.text.capacity())
+                        .sum::<usize>()
+            })
             .sum()
     }
 
@@ -274,7 +324,7 @@ impl BlobUrlStore {
     pub fn snapshot(&self) -> Vec<(String, Arc<BlobUrlEntry>)> {
         self.lock()
             .iter()
-            .map(|(url, entry)| (url.clone(), entry.clone()))
+            .map(|(url, entry)| (url.clone(), entry.blob.clone()))
             .collect()
     }
 }

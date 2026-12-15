@@ -785,6 +785,7 @@ impl TrustJsBodyStream {
 }
 
 struct TrustJsPendingFetch {
+    connection: Option<Arc<crate::http::script_policy::RequestPolicy>>,
     /// Fetch's task destination: the environment whose global receives the
     /// networking task and owns the resulting Response/Body objects.
     context: u64,
@@ -1128,6 +1129,7 @@ struct TrustJsWorkerLaunch {
     /// outside settings' partition, File API #blob-url-obtain-object) when the constructor
     /// parsed the URL, so a later revocation does not affect the worker's script fetch.
     script_blob: Option<Arc<crate::blob_url_store::BlobUrlEntry>>,
+    local_policies: Vec<crate::http::embedding::ContentPolicy>,
     /// The page's blob URL store, shared with the worker.
     blobs: crate::js::BlobMap,
     /// Fetch #determine-requests-referrer for the script fetch, whose client is the outside
@@ -2168,6 +2170,11 @@ impl HostState {
         // container before evaluating author code. import() can start its
         // fetch during that evaluation, so its early loader needs them too.
         self.base = script.url.clone();
+        if !script.content_policies.is_empty() {
+            let mut dom = self.dom.borrow_mut();
+            let doc = dom.document();
+            dom.add_content_policies(doc, script.content_policies.clone());
+        }
         if let Some(policy) = script.referrer_policy
             && let Some(worker) = self.worker_self.as_mut()
         {
@@ -19725,6 +19732,8 @@ host_functions! {
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
     ("__dom_script_kind", 1, guarded_script_kind, [0]),
     ("__dom_script_policy", 2, guarded_script_policy, [0]),
+    ("__trusted_type_policy", 1, guarded_trusted_types, [0]),
+    ("__connect_policy", 2, guarded_connect_policy, [0]),
     ("__dom_nonce", 1, guarded_nonce, [0]),
     ("__dom_script_started", 1, guarded_script_started, [0]),
     ("__dom_insertion_resources", 1, guarded_insertion_resources, [0]),
@@ -20821,6 +20830,8 @@ node_access_guards! {
     guarded_run_injected_script = host_run_injected_script, [0], Invalidate;
     guarded_script_kind = host_script_kind, [0], Invalidate;
     guarded_script_policy = host_script_policy, [0], Invalidate;
+    guarded_trusted_types = host_trusted_types, [0], Invalidate;
+    guarded_connect_policy = host_connect_policy, [0], Invalidate;
     guarded_nonce = host_nonce, [0], Invalidate;
     guarded_script_started = host_script_started, [0], Invalidate;
     guarded_insertion_resources = host_insertion_resources, [0], Invalidate;
@@ -22277,7 +22288,28 @@ fn request_web_options<'s>(
     ctx: &mut Ctx<'s>,
     args: &[Value<'s>],
 ) -> crate::http::WebRequestOptions {
+    let context = ctx.host_job_context();
+    let request_policy = if matches!(args.get(17).map(Value::kind), Some(ValueKind::Bool(true))) {
+        ctx.host_mut::<HostState>().and_then(|state| {
+            let mut lists = environment_policies(state, context);
+            lists.retain(|p| p.has_connection_directive());
+            if lists.is_empty() {
+                return None;
+            }
+            Some(Arc::new(crate::http::script_policy::RequestPolicy {
+                origin: realm_origin(state, context),
+                lists,
+                connection: Some(crate::http::script_policy::Connection {
+                    initial: args.first()?.as_text()?.to_string(),
+                    violations: Default::default(),
+                }),
+            }))
+        })
+    } else {
+        None
+    };
     crate::http::WebRequestOptions {
+        request_policy,
         cache: match host_arg_string(ctx, args, 9).as_str() {
             "no-store" => "no-store",
             "reload" => "reload",
@@ -22344,12 +22376,27 @@ fn record_resource_timing_ref<'s>(ctx: &mut Ctx<'s>, report: &TrustJsResourceTim
 
 /// XMLHttpRequest's synchronous flag uses HTML's pause semantics. The network future runs on the
 /// application runtime while only this page thread waits, avoiding a nested Tokio `block_on`.
+fn report_connection_redirect(
+    ctx: &mut Ctx<'_>,
+    policy: Option<&crate::http::script_policy::RequestPolicy>,
+) -> bool {
+    let Some((url, policies)) = policy.and_then(|policy| policy.take_reports()) else {
+        return false;
+    };
+    let blocked = policies.iter().any(|policy| !policy.report_only);
+    let list = ctx.string(serde_json::to_string(&policies).expect("serializable content policies"));
+    let url = ctx.string(url.to_owned());
+    let _ = host_call_trust(ctx, "reportConnection", &[list, url]);
+    blocked
+}
+
 fn host_http_fetch<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let web = request_web_options(ctx, args);
+    let connection = web.request_policy.clone();
     let started = crate::performance::now_ms();
     // A body whose selected file can no longer be read is a network error.
     let Ok((target, method, body, headers, policy)) = host_fetch_args(ctx, args) else {
@@ -22399,6 +22446,7 @@ fn host_http_fetch<'s>(
         }
         None => (None, None),
     };
+    report_connection_redirect(ctx, connection.as_deref());
     record_resource_timing(ctx, timing);
     Ok(host_fetch_result_value(ctx, result))
 }
@@ -22597,6 +22645,7 @@ fn host_http_navigate_async<'s>(
         network.pending_fetches.insert(
             id,
             TrustJsPendingFetch {
+                connection: None,
                 context,
                 resolve: resolve_handle,
                 native_lease: None,
@@ -22877,6 +22926,7 @@ fn host_http_fetch_async<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let web = request_web_options(ctx, args);
+    let connection = web.request_policy.clone();
     // A body whose selected file can no longer be read is a network error.
     let Ok((target, method, body, headers, policy)) = host_fetch_args(ctx, args) else {
         let (promise, resolve, _reject) = ctx.new_promise_with_resolvers();
@@ -22953,6 +23003,15 @@ fn host_http_fetch_async<'s>(
                     .flatten()
                     .and_then(|url| network.cache.peek(&url))
                     .filter(|shared| {
+                        // A redirected cache response needs its URL chain
+                        // checked. Take the normal policy-aware path.
+                        if connection.is_some()
+                            && !shared.peek().is_some_and(|result| {
+                                result.as_ref().is_ok_and(|r| r.url_list.len() == 1)
+                            })
+                        {
+                            return false;
+                        }
                         policy.is_none()
                             || shared.peek().is_some_and(|result| {
                                 result.as_ref().is_ok_and(|response| {
@@ -22991,6 +23050,7 @@ fn host_http_fetch_async<'s>(
                 network.pending_fetches.insert(
                     id,
                     TrustJsPendingFetch {
+                        connection,
                         context,
                         resolve: resolve_handle,
                         native_lease: None,
@@ -25714,7 +25774,7 @@ fn spawn_resource_fetch<'s>(
     } else {
         String::new()
     };
-    let redirect_policy = request.web.script_policy.clone();
+    let redirect_policy = request.web.request_policy.clone();
     let started = crate::performance::now_ms();
     let name = request.url.to_string();
     let client = element_request_client_url(ctx, node_id);
@@ -26125,6 +26185,122 @@ fn host_nonce<'s>(
     }
 }
 
+/// CSP list of an environment (HTML #initialize-worker-policy-container).
+/// Local-scheme workers inherit the creator's list, blob: the list of the
+/// environment that created the object URL. HTTP(S) uses the response.
+fn environment_policies(
+    state: &HostState,
+    context: u64,
+) -> Vec<crate::http::embedding::ContentPolicy> {
+    let dom = state.dom.borrow();
+    let doc = state
+        .window_cookie_contexts
+        .get(&context)
+        .and_then(|(frame, _, _)| dom.frame_document(*frame))
+        .unwrap_or(dom.document());
+    dom.content_policies(doc).to_vec()
+}
+
+/// Fetch #main-fetch, CSP3 #connect-src-pre-request and WebSockets
+/// #concept-websocket-establish. Return only the policies which produced
+/// violations, for the relevant global's policy violation task.
+fn host_connect_policy<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let handle = host_dom(ctx);
+    let dom = handle.borrow();
+    let doc = host_arg_node(&dom, args, 0).unwrap_or_else(|| dom.document());
+    let policies = dom.content_policies(doc);
+    if policies.is_empty() {
+        return Ok(Value::Null);
+    }
+    let Some(target) = args.get(1).and_then(Value::as_text) else {
+        return Ok(Value::Null);
+    };
+    let Ok(mut url) = url::Url::parse(target.as_ref()) else {
+        return Ok(Value::Null);
+    };
+    match url.scheme() {
+        "ws" => {
+            let _ = url.set_scheme("http");
+        }
+        "wss" => {
+            let _ = url.set_scheme("https");
+        }
+        _ => {}
+    }
+    let context = ctx.host_job_context();
+    let Some(state) = ctx.host_mut::<HostState>() else {
+        return Ok(Value::Null);
+    };
+    let origin = realm_origin(state, context);
+    let violations: Vec<_> = policies
+        .iter()
+        .filter(|p| !p.permits_connection(&url, &origin, false))
+        .collect();
+    if violations.is_empty() {
+        return Ok(Value::Null);
+    }
+    let encoded = serde_json::to_string(&violations).expect("serializable content policies");
+    drop(dom);
+    Ok(ctx.string(encoded))
+}
+
+/// Trusted Types checks never depend on author-visible copies of CSP meta
+/// elements or policy objects. The common negative path doesn't allocate
+/// strings. Only violations cross the boundary as structured policy data.
+fn host_trusted_types<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let handle = host_dom(ctx);
+    let dom = handle.borrow();
+    let node = host_arg_node(&dom, args, 0).unwrap_or_else(|| dom.document());
+    let policies = dom.content_policies(node);
+    if args.len() < 2 {
+        return Ok(Value::Bool(
+            policies.iter().any(|p| p.requires_trusted_types()),
+        ));
+    }
+    if policies.is_empty() {
+        return Ok(Value::Null);
+    }
+    // A boolean requests the independent CSP string compilation check.
+    if matches!(args[1].kind(), ValueKind::Bool(_)) {
+        let require = policies
+            .iter()
+            .any(|p| !p.report_only && p.requires_trusted_types());
+        let violations: Vec<_> = policies
+            .iter()
+            .filter_map(|p| p.compilation_violation(require).map(|sample| (p, sample)))
+            .collect();
+        if violations.is_empty() {
+            return Ok(Value::Null);
+        }
+        let encoded = serde_json::to_string(&violations).expect("serializable content policies");
+        drop(dom);
+        return Ok(ctx.string(encoded));
+    }
+    let name = args[1].as_text();
+    let duplicate = matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true)));
+    let violations: Vec<_> = policies
+        .iter()
+        .filter(|policy| match &name {
+            Some(name) => !policy.permits_policy(name.as_ref(), duplicate),
+            None => policy.requires_trusted_types(),
+        })
+        .collect();
+    if violations.is_empty() {
+        return Ok(Value::Null);
+    }
+    let encoded = serde_json::to_string(&violations).expect("serializable content policies");
+    drop(dom);
+    Ok(ctx.string(encoded))
+}
+
 /// CSP3 #should-block-inline and #script-pre-request. Script preparation
 /// decides once, including data/blob URLs which do not enter HTTP. A
 /// request reaching Fetch also carries its outstanding URL checks.
@@ -26210,7 +26386,12 @@ fn host_script_policy<'s>(
     let source = if request.is_some() {
         String::new()
     } else {
-        dom_text_out(&attribute.unwrap_or_else(|| dom.child_text_content(node))).into_owned()
+        let text = attribute.or_else(|| {
+            args.get(4)
+                .and_then(Value::as_text)
+                .map(|text| text.to_string())
+        });
+        dom_text_out(&text.unwrap_or_else(|| dom.child_text_content(node))).into_owned()
     };
     let nonce = dom.script_nonce(node);
     let integrity = dom.get_attribute_ns(node, None, "integrity").unwrap_or("");
@@ -26293,7 +26474,11 @@ fn attach_script_policy(
         return;
     };
     let origin = realm_origin(state, context);
-    request.web.script_policy = Some(std::sync::Arc::new(RequestPolicy { origin, lists }));
+    request.web.request_policy = Some(std::sync::Arc::new(RequestPolicy {
+        origin,
+        lists,
+        connection: None,
+    }));
 }
 
 /// `__dom_script_started(script)`: set the element's "already started" flag
@@ -26349,7 +26534,10 @@ fn host_run_injected_script<'s>(
         }
         let src = dom.script_source(node_id).map(str::to_owned);
         let text = if src.is_none() {
-            dom_text_out(&dom.child_text_content(node_id)).into_owned()
+            args.get(2)
+                .and_then(Value::as_text)
+                .map(|text| text.to_string())
+                .unwrap_or_else(|| dom_text_out(&dom.child_text_content(node_id)).into_owned())
         } else {
             String::new()
         };
@@ -26815,10 +27003,10 @@ fn host_worker_spawn<'s>(
     // worker's script fetch obtains the Blob for the outside settings (File API
     // #blob-url-obtain-object), so another partition's URL is a network error.
     let (_, _, storage_key) = blob_environment(ctx);
-    let script_blob = (script_url.scheme() == "blob")
+    let resolved_blob = (script_url.scheme() == "blob")
         .then(|| {
             ctx.host_mut::<HostState>()
-                .and_then(|state| state.blobs.obtain(script_url.as_str(), Some(&storage_key)))
+                .and_then(|state| state.blobs.worker_source(script_url.as_str(), &storage_key))
         })
         .flatten();
     let Some(state) = ctx
@@ -26826,6 +27014,11 @@ fn host_worker_spawn<'s>(
         .filter(|state| state.workers.is_some())
     else {
         return Err(ctx.make_error("InvalidStateError", "worker host is unavailable"));
+    };
+    let (script_blob, local_policies) = match resolved_blob {
+        Some((entry, policies)) => (Some(entry), policies),
+        None if script_url.scheme() == "data" => (None, environment_policies(state, context)),
+        None => (None, Vec::new()),
     };
     let client = if matches!(script_url.scheme(), "http" | "https") {
         service_worker_host::fetch::for_context(state, context).and_then(|client| {
@@ -26883,6 +27076,7 @@ fn host_worker_spawn<'s>(
         kind,
         name,
         script_blob,
+        local_policies,
         blobs: state.blobs.clone(),
         referrer_source,
         referrer_policy,
@@ -27096,6 +27290,8 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
     engine.define_global("__navigator_binding", 1, host_navigator_binding);
     engine.define_global("__performance_binding", 1, host_performance_binding);
     engine.define_global("__platform_slots", 2, host_platform_slots);
+    engine.define_global("__trusted_type_policy", 1, host_trusted_types);
+    engine.define_global("__connect_policy", 2, host_connect_policy);
     engine.define_global("__promise_is_handled", 1, host_promise_is_handled);
     engine.define_global(
         "__promise_mark_outstanding",
@@ -27292,6 +27488,7 @@ fn trust_js_same_origin(left: &url::Url, right: &url::Url) -> bool {
 }
 
 struct TrustJsWorkerScript {
+    content_policies: Vec<crate::http::embedding::ContentPolicy>,
     url: url::Url,
     source: String,
     /// HTML #run-a-worker: the policy container's referrer policy from the script response
@@ -27328,6 +27525,7 @@ fn fetch_trust_js_worker_script(
         let body = entry.read().ok()?;
         return Some(TrustJsWorkerScript {
             url: launch.script_url.clone(),
+            content_policies: launch.local_policies.clone(),
             source: String::from_utf8_lossy(&body).into_owned(),
             // HTML #initialize-worker-policy-container: a blob: worker's container is the
             // entry's environment's (#creating-a-policy-container-from-a-fetch-response).
@@ -27344,6 +27542,7 @@ fn fetch_trust_js_worker_script(
         let body = crate::img::decode_data_url(launch.script_url.as_str())?;
         return Some(TrustJsWorkerScript {
             url: launch.script_url.clone(),
+            content_policies: launch.local_policies.clone(),
             source: String::from_utf8_lossy(&body).into_owned(),
             referrer_policy: None,
         });
@@ -27406,6 +27605,7 @@ fn fetch_trust_js_worker_script(
         }
         return Some(TrustJsWorkerScript {
             url: url.clone(),
+            content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
             source: crate::document_encoding::decode_utf8(&response.body),
             referrer_policy: Some(
                 crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers)
@@ -27421,12 +27621,14 @@ fn fetch_trust_js_worker_script(
                 response.status,
                 response.content_type,
                 response.body,
+                crate::http::embedding::ContentPolicy::headers(&response.headers),
                 crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers),
             )
         });
         let _ = sender.send(result);
     });
-    let (response_url, status, content_type, body, policy) = receiver.recv().ok().flatten()?;
+    let (response_url, status, content_type, body, content_policies, policy) =
+        receiver.recv().ok().flatten()?;
     if !trust_js_same_origin(&launch.owner_page, &response_url)
         || !crate::http::module_script_response_allowed(status, &content_type)
     {
@@ -27434,6 +27636,7 @@ fn fetch_trust_js_worker_script(
     }
     Some(TrustJsWorkerScript {
         url: response_url,
+        content_policies,
         source: String::from_utf8_lossy(&body).into_owned(),
         referrer_policy: Some(policy.unwrap_or_default()),
     })
@@ -28000,6 +28203,7 @@ fn run_trust_js_worker(
         .map(|service| TrustJsWorkerScript {
             url: service.worker.script.clone(),
             source: service.version.root.source.to_string(),
+            content_policies: service.version.root.content_policies(),
             referrer_policy: service.version.root.referrer_policy(),
         })
         .or_else(|| fetch_trust_js_worker_script(&launch, &handle, &cache));
@@ -30043,6 +30247,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                 if let Some(trace) = trace {
                     trace.log(format_args!("phase=response_task"));
                 }
+                report_connection_redirect(cx, pending.connection.as_deref());
                 let value = host_fetch_result_value(cx, result);
                 if matches!(value.kind(), ValueKind::Obj(_)) {
                     // The body is read from the network buffer: element 8 is
@@ -30114,7 +30319,12 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             // event loop.
             run_in_context_realm(engine, context, "fetch task", move |cx| {
                 record_resource_timing(cx, timing);
-                let value = host_fetch_result_value(cx, result);
+                let blocked = report_connection_redirect(cx, pending.connection.as_deref());
+                let value = if blocked {
+                    Value::Bool(false)
+                } else {
+                    host_fetch_result_value(cx, result)
+                };
                 let resolve = held(cx, &resolve);
                 cx.call_function_interruptible(&resolve, Value::Undefined, &[value])
                     .map(|_| ())
@@ -32924,15 +33134,12 @@ fn host_set_inner_html<'s>(
     // fragment script's end tag clears the parser association while the
     // script is still disconnected. An incomplete script stays started
     // (text-mode EOF), even when runScripts was requested.
-    let mut force_async = Vec::new();
+    let mut parsed_scripts = Vec::new();
     if run_scripts {
         for &root in &nodes {
             dom.visit_shadow_including_subtree(root, |script| {
-                if dom.tag_name(script) == Some("script")
-                    && !dom.script_started(script)
-                    && dom.get_attribute_ns(script, None, "async").is_none()
-                {
-                    force_async.push(script);
+                if dom.tag_name(script) == Some("script") && !dom.script_started(script) {
+                    parsed_scripts.push(script);
                 }
                 true
             });
@@ -32946,7 +33153,7 @@ fn host_set_inner_html<'s>(
     drop(dom);
     let resources = host_fragment_resource_ids(ctx, resources);
     if run_scripts {
-        let scripts = host_ids_array(ctx, force_async);
+        let scripts = host_ids_array(ctx, parsed_scripts);
         return Ok(ctx.make_array(vec![resources, scripts]));
     }
     Ok(resources)
@@ -36724,7 +36931,8 @@ fn host_blob_url<'s>(
             }
             let state = ctx.host_mut::<HostState>().expect("HostState installed");
             let referrer_policy = environment_referrer_policy(state, environment.realm);
-            state.blobs.add(
+            let policies = environment_policies(state, environment.realm);
+            state.blobs.add_with_policies(
                 url,
                 crate::blob_url_store::BlobUrlEntry {
                     parts,
@@ -36734,6 +36942,7 @@ fn host_blob_url<'s>(
                     environment,
                     referrer_policy,
                 },
+                policies,
             );
             Ok(Value::Undefined)
         }
@@ -42503,6 +42712,98 @@ mod tests {
                 })()"#,
             ),
             "37||true|true|Assigned text Raw slot|true",
+        );
+    }
+
+    #[test]
+    fn trusted_types_factories_hold_private_strings_in_windows_and_workers() {
+        for mut engine in [platform_engine_with_body(), worker_platform_engine()] {
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r#"(() => {
+                const factory=trustedTypes;
+                const p=factory.createPolicy("t",{ createHTML(s,v){return s+v}, createScript(){ return null; } });
+                const h=p.createHTML("initial"," text"), s=p.createScript("test");
+                const seen=[p.name, h.toJSON(),factory.isHTML(h),factory.isScript(s),String(s),
+                    factory.isHTML(Object.create(TrustedHTML.prototype)), factory.isHTML(new Proxy(h,{})),
+                    factory.getAttributeType("SCRIPT","SrC"),factory.getPropertyType("div","innerHTML")];
+                try { p.createScriptURL("x"); } catch(e) { seen.push(e.name); }
+                factory.createPolicy("default",{});
+                try { factory.createPolicy("default",{}); } catch(e) { seen.push(e.name); }
+                return seen.join("|");
+            })()"#
+                ),
+                "t|initial text|true|true||false|false|TrustedScriptURL|TrustedHTML|TypeError|TypeError"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_types_use_adopted_policy_but_methods_exception_realm() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const frame = document.createElement("iframe");
+                    document.body.append(frame);
+                    __trust.hydrateFrames();
+                    const other = frame.contentWindow;
+                    const node = other.document.createElement("div");
+                    const m = document.createElement("meta");
+                    m.httpEquiv = "Content-Security-Policy";
+                    m.content = "require-trusted-types-for 'script'";
+                    document.head.append(m);
+                    node.setAttribute("onclick", "old");
+                    document.body.append(node);
+                    const result = [];
+                    for (const w of [other,window]) {
+                        try { w.Element.prototype.setAttribute.call(node,"onclick","new"); }
+                        catch (e) { result.push(e instanceof w.TypeError); }
+                    }
+                    return result.join("|")+"|"+node.getAttribute("onclick");
+                })()"#
+            ),
+            "true|true|old"
+        );
+    }
+
+    #[test]
+    fn trusted_types_markup_vets_options_before_mutation_and_snapshots_sanitizers() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const log=[],t=document.createElement("div"),m=document.createElement("meta");
+            document.body.append(t); t.textContent="initial";
+            m.httpEquiv="Content-Security-Policy";
+            m.content="trusted-types allowed default;require-trusted-types-for 'script'";
+            document.head.append(m); m.remove();
+            const p=trustedTypes.createPolicy("allowed",{createHTML:x=>x,createParserOptions:x=>x});
+            const h=p.createHTML("<b>ok</b>"); h.toString=()=>"<script>broken()</script>";
+            for (const fn of [()=>trustedTypes.createPolicy("bad",{}),()=>t.setHTMLUnsafe("bad"),
+                ()=>t.beforeHTMLUnsafe(h,{runScripts:true}),()=>t.innerHTML="bad",
+                ()=>t.appendHTMLUnsafe(h,{sanitizer:{removeElements:[]}})]) {
+                try{fn()}catch(e){log.push(e.name)}
+            }
+            log.push(t.textContent);
+            t.setHTMLUnsafe(h,{sanitizer:{}}); log.push(t.innerHTML);
+            const filter=new Sanitizer({removeElements:["i"]});
+            const options=p.createParserOptions({sanitizer:filter});
+            filter.allowElement("i");
+            t.appendHTMLUnsafe("<i>no</i>yes",options);
+            trustedTypes.createPolicy("default",{createParserOptions(input,type,sink){
+                log.push(input.runScripts,type,sink);
+                return {sanitizer:{removeElements:["b"]}};
+            },createHTML(){ throw Error("not needed"); }});
+            t.appendHTMLUnsafe("<b>filtered</b>!",{runScripts:true});
+            log.push(t.textContent);
+            return log.join("|");
+        })()"#
+            ),
+            "TypeError|TypeError|TypeError|TypeError|TypeError|initial|<b>ok</b>|true|TrustedHTMLParserOptions|Element appendHTMLUnsafe|okyes!"
         );
     }
 
@@ -50181,7 +50482,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 300, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 302, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -57382,6 +57683,7 @@ mod tests {
                 url: response_url.clone(),
                 source: String::new(),
                 referrer_policy: response_policy,
+                content_policies: Vec::new(),
             });
             {
                 let loaders = state.early_imports.borrow();

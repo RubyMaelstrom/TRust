@@ -137,13 +137,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // WorkerGlobalScope: TimerHandler accepts a Function or a DOMString. Convert
     // string handlers when scheduled, then compile their classic script in the
     // worker realm when the timer task runs. Web IDL ToString rejects Symbols.
-    function prepareTimerHandler(handler) {
-        if (typeof handler === "function") return handler;
-        if (typeof handler === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
-        var source = String(handler);
-        // HTML #timer-initialisation-steps: create and run a classic script
-        // (a Script, not indirect eval code), with the API base URL.
+    // HTML #timer-initialisation-steps. The default Trusted Types
+    // policy can rewrite a string before the separate CSP check. The
+    // resulting callback is retained for every subsequent interval tick.
+    function prepareTimerHandler(handler,repeat) {
+        const sink = "WorkerGlobalScope " + (repeat ? "setInterval" : "setTimeout");
+        const source = trustedInputs.string(handler,"TrustedScript",sink);
+        if (reportPolicy(policyCheck(null,false), false, "", source)) return null;
         return function () { __classic_script_run(source, lp[0]); };
+    }
+    function timerArgument(handler) {
+        if (typeof handler === "function" || trustedInputs.data(handler,"TrustedScript") !== undefined) return handler;
+        return `${handler}`;
     }
     function timerTimeout(value) {
         var number = Number(value);
@@ -157,8 +162,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return parentNesting > 5 && timeout < 4 ? 4 : timeout;
     }
     function addTimer(fn, timeout, args, interval, previousId, parentNesting) {
-        fn = prepareTimerHandler(fn);
+        fn = timerArgument(fn);
         timeout = timerTimeout(timeout);
+        if (typeof fn !== "function") {
+            fn = prepareTimerHandler(fn,interval);
+            if (fn === null) return 0;
+        }
         parentNesting = parentNesting === undefined ? WK.activeNesting : parentNesting;
         var id = previousId === undefined ? WK.nextId++ : previousId;
         WK.ids.add(id);
@@ -364,6 +373,41 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__html_events_api;
     const MessageEvent = htmlEventsAPI.MessageEvent, ErrorEvent = htmlEventsAPI.ErrorEvent;
     const CloseEvent = htmlEventsAPI.CloseEvent;
+    /*__HANDLER_NAMES_SHARED__*/
+    const policyCheck = g.__trusted_type_policy;
+    delete g.__trusted_type_policy;
+    const connectPolicy = g.__connect_policy;
+    delete g.__connect_policy;
+    const ttAdapter = {
+        slot: value => internalsApply(internalsWeakGet, internalSlotMap, [value]),
+        required: () => policyCheck(null),
+        check(name,duplicate,sink,source) {
+            return reportPolicy(policyCheck(null,name,duplicate),name, sink, source);
+        },
+    };
+    WK.reportConnection = (policies,url) => reportPolicy(policies,undefined,"",url);
+    function connectBlocked(url) {return reportPolicy(connectPolicy(null,url),undefined,"",url);}
+    function reportPolicy(encoded,name,sink,source) {
+            if (!encoded) return false;
+            const policies = workerJsonParse(encoded);
+            let blocked = false;
+            const directive = name === false ? "script-src" : name === undefined ? "connect-src" : name === null ? "require-trusted-types-for" : "trusted-types";
+            const excerpt = name === undefined ? "" : name === null ? sink + "|" + source.slice(0,40)
+                : name === false ? source.slice(0,40) : name.slice(0,40);
+            for (let i=0;i<policies.length;++i) {
+                const policy = name === false ? policies[i][0] : policies[i];
+                const sample = name === false && !policies[i][1] ? "" : excerpt;
+                if (!policy.report_only) blocked = true;
+                platformTasks.push(() => dispatchScopeEvent(trustedScopeEvent(htmlEventsAPI.SecurityPolicyViolationEvent,
+                    "securitypolicyviolation",{bubbles:true, composed:true, documentURI:cfg.url,
+                    blockedURI:name === false ? "eval" : name === undefined ? source.split("#")[0] : name === null ? "trusted-types-sink" : "trusted-types-policy",
+                    effectiveDirective:directive, violatedDirective:directive, sample,
+                    originalPolicy:policy.text,disposition:policy.report_only ? "report" : "enforce"}),true));
+            }
+            return blocked;
+    }
+    /*__TRUSTED_TYPES_SHARED__*/
+
     for (const C of [Event,g.CustomEvent]) {
         scopeDefine(C,'length',{value:1,configurable:true});
         scopeDefine(C.prototype,'constructor',{value:C,writable:true,configurable:true});
@@ -566,6 +610,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // [Exposed=(Window,DedicatedWorker,SharedWorker)]): nested dedicated
     // workers are owned by this global; their events are tasks of this loop.
     g.__worker_adapter = {
+        trustedInputs,
         control: WK, EventTarget: g.EventTarget, Event, MessageEvent, ErrorEvent,
         fire(target, C, type, init) { return dispatchScopeEvent(trustedScopeEvent(C, type, init), true, target); },
         handlers(proto, types) { installTargetHandlers(proto, types); },
@@ -1013,9 +1058,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const importException = g.DOMException, importParse = JSON.parse, importEncode = JSON.stringify;
     const importCreate = Object.create;
     g.importScripts = function () {
-        if (cfg.type === "module") throw new TypeError("importScripts() is unavailable in a module worker");
         var urls = [], i;
-        for (i = 0; i < arguments.length; i++) urls.push(`${arguments[i]}`.toWellFormed());
+        for (i = 0; i < arguments.length; i++) urls.push(trustedInputs.urlValue(arguments[i]));
+        for (i = 0; i < urls.length; i++) urls[i] = trustedInputs.string(urls[i],"TrustedScriptURL","WorkerGlobalScope importScripts");
+        if (cfg.type === "module") throw new TypeError("importScripts() is unavailable in a module worker");
         var records = [];
         for (i = 0; i < urls.length; i++) {
             var parsed = __url_parse(urls[i], lp[0]);
@@ -1090,6 +1136,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
     };
     g.__fetch_adapter = {
+        connectBlocked,
         baseURL() { return lp[0]; },
         origin() { return lp[8] || "null"; },
         resolveBlobURL(url) {
@@ -1113,7 +1160,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         remove(target, type, callback) { removeListener.call(target, type, callback); },
         fire(target, C, type, init) { dispatchScopeEvent(trustedScopeEvent(C || Event, type, init), true, target); },
         baseURL() { return lp[0]; },
-        open(url, protocols) { return __ws_open(url, protocols); },
+        open(url, protocols) { return connectBlocked(url) ? -1 : __ws_open(url, protocols); },
         send(id, data, binary) { return __ws_send(id, data, binary); },
         close(id, code, reason) { __ws_close(id, code, reason); },
         taskQueue() { return function (fn) { platformTasks.push(fn); }; },
