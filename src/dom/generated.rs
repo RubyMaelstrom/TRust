@@ -284,11 +284,9 @@ fn events(dom: &Dom) -> Vec<Event> {
         };
         if display.as_deref() == Some("none")
             || (pseudo.is_none()
-                && (dom.attr(id, "hidden").is_some()
-                    || (dom.tag_name(id) == Some("dialog")
-                        && dom.attr(id, "open").is_none()
-                        && !dom.author_declares(id, "display"))
-                    || (dom.attr(id, "popover").is_some() && !dom.is_popover_showing(id))))
+                && dom.attr(id, "popover").is_some()
+                && !dom.is_popover_showing(id)
+                && !(dom.tag_name(id) == Some("dialog") && dom.attr(id, "open").is_some()))
         {
             continue;
         }

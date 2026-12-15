@@ -262,7 +262,8 @@ impl Dom {
                 matches!(&node.data, NodeData::Element { name, attrs, .. }
                 if (name.ns == ns!(html) && name.local == local_name!("details"))
                     || attrs.iter().any(|attr| {
-                        &*attr.name.local == "style" && may_declare_content_visibility(&attr.value)
+                        (&*attr.name.local == "style" && may_declare_content_visibility(&attr.value))
+                            || (&*attr.name.local == "hidden" && attr.value.eq_ignore_ascii_case("until-found"))
                     }))
             });
         cache.set(Some((self.content_visibility_revision(), found)));
@@ -493,9 +494,16 @@ impl Dom {
         Some(subjects)
     }
 
+    pub(crate) fn hidden_until_found(&self, id: NodeId) -> bool {
+        self.attr(id, "hidden")
+            .is_some_and(|v| v.eq_ignore_ascii_case("until-found"))
+            && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+    }
+
     fn own_hidden_contents(&self, id: NodeId, subjects: Option<&HiddenSubjects>) -> bool {
         self.tag_name(id).is_some()
             && (subjects.is_none_or(|subjects| subjects.may_match(self, id))
+                || self.hidden_until_found(id)
                 || self
                     .inline_style_attr(id)
                     .is_some_and(may_declare_visibility_override)

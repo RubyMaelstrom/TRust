@@ -2337,7 +2337,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         dispatch(target, ev, false);
     }
     function parsedTabIndex(el) {
-        const raw = el.getAttribute("tabindex");
+        const raw = readAttributeByName(el, "tabindex");
         if (raw === null) return null;
         // HTML's integer parser accepts leading ASCII whitespace and a sign,
         // then the longest initial digit run. The IDL attribute is a Web IDL
@@ -2345,8 +2345,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const match = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
         if (!match) return null;
         const value = Number(match[1]);
+        // HTML #dom-tabindex returns a mathematical integer within long
+        // range. Normalize −0 only after range validation (Web IDL #js-long).
         return Number.isFinite(value) && value >= -2147483648 && value <= 2147483647
-            ? value : null;
+            ? idlLong(value) : null;
     }
     function defaultTabIndex(el) {
         const tag = el.localName;
@@ -2365,22 +2367,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // options that are disabled (#concept-option-disabled).
     function isActuallyDisabled(el) {
         const tag = htmlElementName(el);
-        if (tag === "optgroup") return el.hasAttribute("disabled");
+        if (tag === "optgroup") return readAttributeByName(el, "disabled") !== null;
         if (tag === "option") {
-            if (el.hasAttribute("disabled")) return true;
+            if (readAttributeByName(el, "disabled") !== null) return true;
             const parent = parentElementOf(el);
-            return !!parent && htmlElementName(parent) === "optgroup" && parent.hasAttribute("disabled");
+            return !!parent && htmlElementName(parent) === "optgroup" && readAttributeByName(parent, "disabled") !== null;
         }
         const formControl = tag === "button" || tag === "fieldset" || tag === "input"
             || tag === "select" || tag === "textarea" || isFormAssociatedCustomElement(el);
         if (!formControl) return false;
-        if (el.hasAttribute("disabled")) return true;
+        if (readAttributeByName(el, "disabled") !== null) return true;
         // HTML's "actually disabled" state propagates from every disabled
         // fieldset to descendant form controls, except those inside that
         // fieldset's first legend child. A meaningless disabled attribute on a
         // generic tabindex element does not make it unfocusable.
         for (let parent = el.parentElement; parent; parent = parent.parentElement) {
-            if (parent.localName !== "fieldset" || !parent.hasAttribute("disabled")) continue;
+            if (parent.localName !== "fieldset" || readAttributeByName(parent, "disabled") === null) continue;
             const firstLegend = Array.from(parent.children).find((child) => child.localName === "legend");
             if (!firstLegend || !firstLegend.contains(el)) return true;
         }
@@ -2396,15 +2398,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // and slot assignment, which also carry inherited inertness.
         for (let p = el; p; p = assignedSlotInternal(p) || p.parentNode || p.host) {
             if (p.nodeType !== 1) continue;
-            if (p.hasAttribute("inert")) return false;
-            if (p.hasAttribute("popover") && !p.matches(":popover-open")
-                && !(p.localName === "dialog" && p.hasAttribute("open"))) return false;
+            if (readAttributeByName(p, "inert") !== null) return false;
+            if (readAttributeByName(p, "popover") !== null && !p.matches(":popover-open")
+                && !(p.localName === "dialog" && readAttributeByName(p, "open") !== null)) return false;
         }
         const tag = el.localName;
         const candidate = el === g.document.documentElement || parsedTabIndex(el) !== null
-            || ((tag === "a" || tag === "area") && el.hasAttribute("href"))
+            || ((tag === "a" || tag === "area") && readAttributeByName(el, "href") !== null)
             || (tag === "input" && String(el.type || "").toLowerCase() !== "hidden")
-            || ((tag === "audio" || tag === "video") && el.hasAttribute("controls"))
+            || ((tag === "audio" || tag === "video") && readAttributeByName(el, "controls") !== null)
             || tag === "button" || tag === "select" || tag === "textarea"
             || tag === "iframe" || (tag === "summary" && defaultTabIndex(el) === 0)
             || (tag === "details" && hasDefaultDisclosureSummary(el)) || ceHost(el);
@@ -8469,8 +8471,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // root). Mirrors `Dom::is_contenteditable_host` so both sides agree on which
     // element the edit targets.
     function ceHost(el) {
-        if (!el || el.nodeType !== 1 || !el.hasAttribute("contenteditable")) return false;
-        const v = (el.getAttribute("contenteditable") || "").trim().toLowerCase();
+        if (!el || el.nodeType !== 1) return false;
+        const raw = readAttributeByName(el, "contenteditable");
+        if (raw === null) return false;
+        const v = raw.trim().toLowerCase();
         return v === "" || v === "true" || v === "plaintext-only";
     }
     function ceDisabled(el) {
@@ -11640,8 +11644,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set className(v) { this.setAttribute("class", v); }
         // `name`, `value`, `checked`, `selected`, `multiple`, `disabled` and the
         // <select>/<option> surfaces moved to their owning interfaces (see below).
-        get hidden() { return this.hasAttribute("hidden"); }
-        set hidden(v) { if (v) this.setAttribute("hidden", ""); else this.removeAttribute("hidden"); }
         // Reflected string IDL attributes (HTML spec): the getter returns the
         // content attribute or "" — NOT undefined — so the universal idiom
         // `el.lang.toLowerCase()` / `el.dir === "rtl"` works. pixiv reads
@@ -11965,7 +11967,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const parsed = parsedTabIndex(this);
             return parsed === null ? defaultTabIndex(this) : parsed;
         }
-        set tabIndex(v) { this.setAttribute("tabindex", String(Number(v) | 0)); }
+        set tabIndex(v) { setReflectedValue(this, "tabindex", String(idlLong(v))); }
         // --- The Popover API (HTML #the-popover-attribute) --------------
         // The arena owns the popover visibility state and the top layer
         // (`__dom_popover`, read by `:popover-open`, the UA hide rule and
@@ -12140,24 +12142,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // getter-only, so assigning one on its owning element throws in strict mode
     // (what a browser does); off-type the name is just an own data property.
     //
-    // HTMLElement is the base for HTML elements (chain: HTMLDivElement →
-    // HTMLElement → Element → Node). A real browser also splits the HTMLElement
-    // mixin members (lang/dir/title/hidden/dataset/style/click/focus/innerText/
-    // offset*) onto HTMLElement, but TRust keeps those on Element: SVGElement
-    // (also `extends Element`) genuinely shares most of them via the
-    // HTMLOrSVGElement / ElementCSSInlineStyle mixins, and moving them to a
-    // separate HTMLElement would STRIP them from SVG for no real-world gain. The
-    // per-INTERFACE accessors below are the ones that fool `"prop" in el` feature
-    // tests, so those are what we relocate. HTMLElement still exists as its own
-    // constructor: page custom elements `extends HTMLElement`, `div instanceof
-    // HTMLElement` is true, and `svg instanceof HTMLElement` is correctly false.
+    // Some interface mixins use shared definitions here. The relocation
+    // step at the end installs them on the including interface prototypes.
+    function hiddenUntilFound(element) {
+        const value = reflectedValue(element, "hidden");
+        return value !== null && asciiLower(value) === "until-found";
+    }
     class HTMLElement extends Element {
+        // HTML #dom-hidden (c4aab9ee). Web IDL converts objects and BigInt
+        // through DOMString, keeping primitive numbers and booleans distinct.
+        get hidden() {
+            if (htmlElementName(this) === "") throw new TypeError("Illegal invocation");
+            const value = reflectedValue(this, "hidden");
+            return value === null ? false : asciiLower(value) === "until-found" ? "until-found" : true;
+        }
+        set hidden(value) {
+            if (htmlElementName(this) === "") throw new TypeError("Illegal invocation");
+            if (value !== null && value !== undefined && typeof value !== "boolean" && typeof value !== "number")
+                value = domString(value);
+            if (!value) removeReflectedValue(this, "hidden");
+            else setReflectedValue(this, "hidden", typeof value === "string" && asciiLower(value) === "until-found" ? "until-found" : "");
+        }
         // HTML #dom-attachinternals.
         attachInternals() {
             if (htmlElementName(this) === "") throw new TypeError("Illegal invocation");
             return attachInternalsSteps(this);
         }
     }
+    Object.defineProperty(HTMLElement.prototype, "hidden", {enumerable: true});
     Object.defineProperty(HTMLElement.prototype, "attachInternals", {enumerable: true});
 
     // HTML #media-elements (local whatwg/html@e5071a2).
@@ -31006,6 +31018,32 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return fragment;
     };
     const fragmentScrollIntoView = Element.prototype.scrollIntoView;
+    // HTML #ancestor-revealing-algorithm. Snapshot the innermost-first
+    // list before dispatch. A handler can disconnect any later candidate,
+    // change its state, or move the target while keeping it connected.
+    function revealAncestors(target) {
+        const reveal = [];
+        for (let node = target; node; ) {
+            const parent = flatTreeParent(node);
+            if (!parent) break;
+            if (htmlElementName(node) !== "" && hiddenUntilFound(node)) reveal.push([node, false]);
+            if (htmlElementName(parent) === "details" && reflectedValue(parent, "open") === null
+                && !isDisclosureSummary(node, parent)) reveal.push([parent, true]);
+            node = parent;
+        }
+        for (const [node, details] of reveal) {
+            if (!__dom_is_connected(nodeIds.get(node))) return;
+            if (details) {
+                if (reflectedValue(node, "open") !== null) return;
+                setReflectedValue(node, "open", "");
+            } else {
+                if (!hiddenUntilFound(node)) return;
+                dispatch(node, createTrustedEvent(Event, "beforematch", {bubbles:true}), false);
+                if (!__dom_is_connected(nodeIds.get(node)) || !hiddenUntilFound(node)) return;
+                removeReflectedValue(node, "hidden");
+            }
+        }
+    }
     function applyFragmentTarget(fragment) {
         // HTML #scroll-to-the-fragment-identifier: update :target, reveal
         // enclosing details/hidden-until-found sections, then focus the target.
@@ -31013,24 +31051,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const id = __dom_fragment_target(fragment, nodeIds.get(g.document));
         const target = id === null ? null : wrap(id);
         if (target) {
-            const reveal = [];
-            for (let node = target; node; node = flatTreeParent(node)) {
-                if (node.nodeType !== 1) continue;
-                if ((node.getAttribute('hidden') || '').toLowerCase() === 'until-found') reveal.push([node, false]);
-                const parent = node.parentNode;
-                if (parent && htmlElementName(parent) === "details" && !parent.hasAttribute("open")
-                    && !isDisclosureSummary(node, parent)) reveal.push([parent, true]);
-            }
-            for (const [node, details] of reveal) {
-                if (!node.isConnected) break;
-                if (details) { if (node.hasAttribute('open')) break; node.setAttribute('open', ''); }
-                else {
-                    if ((node.getAttribute('hidden') || '').toLowerCase() !== 'until-found') break;
-                    dispatch(node, createTrustedEvent(Event, 'beforematch', {bubbles:true}), false);
-                    if (!node.isConnected || (node.getAttribute('hidden') || '').toLowerCase() !== 'until-found') break;
-                    node.removeAttribute('hidden');
-                }
-            }
+            revealAncestors(target);
             messageApply(fragmentScrollIntoView, target, [{behavior:"auto",block:"start",inline:"nearest"}]);
             if (elementCanFocus(target)) focusElement(target, {preventScroll:true});
             else blurElement(focusedArea);
@@ -37972,8 +37993,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function flatTreeParent(node) {
         const slot = assignedSlotInternal(node);
         if (slot) return slot;
-        const parent = node.parentNode;
-        if (parent && parent.nodeType === 11) return internalsFor(parent).host || null;
+        const parent = nodeTreeParent(node);
+        if (parent && nodeTypeOf(parent) === 11) return internalsFor(parent).host || null;
         return parent || null;
     }
     function isFlatTreeDescendant(node, ancestor) {
@@ -60720,7 +60741,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 delete from.prototype[name];
             }
         }
-        relocate(Element, ["title", "lang", "dir", "hidden", "click", "popover", "showPopover", "hidePopover",
+        relocate(Element, ["title", "lang", "dir", "click", "popover", "showPopover", "hidePopover",
             "togglePopover", "offsetParent", "offsetTop", "offsetLeft", "offsetWidth", "offsetHeight"],
             [HTMLElement]);
         relocate(Element, ["dataset", "tabIndex", "focus", "blur", "style"],

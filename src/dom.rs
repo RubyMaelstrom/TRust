@@ -6385,15 +6385,6 @@ impl Dom {
         }
     }
 
-    /// Is this element hidden — by the `hidden` attribute, or by the
-    /// cascaded `display` (inline style, `<style>` elements, shadow sheets,
-    /// adoptedStyleSheets, fetched `<link>` sheets)? Winner per property is
-    /// the lexicographic max of (!important, inline, layer, specificity,
-    /// source order) — inline beats sheets except under !important, the
-    /// real rules for a single author origin (`@media`/`@supports`/`@layer`
-    /// evaluated at index build). Hidden subtrees don't render. This reads
-    /// the author cascade directly (`cascaded`), NOT inheritance. For
-    /// inherited/UA-defaulted values use `computed_value`.
     /// Whether `id` is the host of an editing region — it carries a truthy
     /// `contenteditable` attribute (`""`/`true`/`plaintext-only`). This is the
     /// editor ROOT (where the attribute sits); descendants merely inherit
@@ -6570,19 +6561,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     fn box_generation_inner(&self, id: NodeId) -> BoxGeneration {
         let _timer = StyleTimer::start();
-        if self.attr(id, "hidden").is_some() {
-            return BoxGeneration::HIDDEN;
-        }
-        // UA default `dialog:not([open]) { display:none }`: a closed dialog
-        // is a modal that hasn't been shown — never render its content (its
-        // text otherwise bleeds into the page). An author rule setting the
-        // dialog's `display` wins, so only apply when the cascade is silent.
-        if self.tag_name(id) == Some("dialog")
-            && self.attr(id, "open").is_none()
-            && self.cascaded(id, "display").is_none()
-        {
-            return BoxGeneration::HIDDEN;
-        }
         // HTML Popover: hidePopover removes the element from the top layer AND
         // applies display:none. This is visibility state, not an ordinary UA
         // declaration which author `display:block` can override. Tooltip
@@ -6646,17 +6624,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         ) {
             return false;
         }
-        if self.attr(id, "hidden").is_some() || self.computed_display(id).as_deref() == Some("none")
-        {
-            return true;
-        }
-        // HTML's UA default for a closed dialog is display:none. Preserve the
-        // existing author override behavior until origins are represented in
-        // the cascade proper.
-        if self.tag_name(id) == Some("dialog")
-            && self.attr(id, "open").is_none()
-            && self.cascaded(id, "display").is_none()
-        {
+        if self.computed_display(id).as_deref() == Some("none") {
             return true;
         }
         // A non-showing popover is in the UA's display:none state regardless
@@ -6972,20 +6940,43 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
-    /// The cascaded `display` value for an element (the mini-cascade
-    /// winner), or `None` when no rule sets it. `hidden` attribute counts
-    /// as `display:none`. Drives block/inline flow in the layout pass and
-    /// is baked into the serialized HTML so the re-parsed layout arena
-    /// sees the same computed display the engine did.
+    /// The display winner, including attribute-dependent UA rules. When
+    /// absent the element type's static UA default still applies.
     pub fn computed_display(&self, id: NodeId) -> Option<String> {
         self.retained_display(id, || self.computed_display_uncached(id))
     }
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
+    /// HTML #hidden-elements and #flow-content-3. Ordinary UA declarations
+    /// lose to author declarations and are restored by 'revert'. The
+    /// important input and scripting rules outrank author !important
+    /// (CSS Cascade 5 #cascade-sort).
+    fn ua_hidden_display(&self, id: NodeId) -> Option<String> {
+        let hidden = self.attr(id, "hidden");
+        if hidden.is_none() && self.tag_name(id) != Some("dialog") {
+            return None;
+        }
+        if self.namespace_uri(id) != Some(HTML_NAMESPACE) {
+            return None;
+        }
+        if self.tag_name(id) == Some("embed") {
+            return Some("inline".into());
+        }
+        (hidden.is_some_and(|value| !value.eq_ignore_ascii_case("until-found"))
+            || (self.tag_name(id) == Some("dialog") && self.attr(id, "open").is_none()))
+        .then(|| "none".into())
+    }
+
     fn computed_display_uncached(&self, id: NodeId) -> Option<String> {
-        if self.attr(id, "hidden").is_some() {
-            return Some("none".to_string());
+        if matches!(self.tag_name(id), Some("input" | "noscript"))
+            && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+            && (self.tag_name(id) == Some("noscript")
+                || self
+                    .attr(id, "type")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("hidden")))
+        {
+            return Some("none".into());
         }
         // HTML Rendering #embedded-content-rendering-rules: an audio element
         // that is not exposing a user interface has its display forced to
@@ -6998,7 +6989,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         {
             return Some("none".to_string());
         }
-        let v = self.cascaded(id, "display")?;
+        let Some(v) = self.cascaded(id, "display") else {
+            return self.ua_hidden_display(id);
+        };
         // CSS Values 5 #resolve-property: validate the substituted keyword
         // before it determines box generation.
         let v = self.resolve_property_functions(id, None, "display", v);
@@ -7011,13 +7004,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let display = match wide_keyword(&v) {
             // `display` doesn't inherit: `inherit` takes the parent's
             // computed display, `initial`/`unset` the initial value
-            // (`inline`), `revert` the UA display table (`None` here — the
-            // `effective_display` fallback).
+            // (`inline`), `revert` rolls back to the UA origin.
             Some(WideKeyword::Inherit) => self
                 .style_parent(id)
                 .and_then(|p| self.effective_display(p)),
             Some(WideKeyword::Initial | WideKeyword::Unset) => Some("inline".to_string()),
-            Some(WideKeyword::Revert) => None,
+            Some(WideKeyword::Revert) => self.ua_hidden_display(id),
             None => Some(v),
         }?;
         if !display.trim().eq_ignore_ascii_case("contents") {
@@ -9366,6 +9358,23 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             }
             "list-style-type" if matches!(tag, "ul" | "menu" | "dir") => self.ul_marker_default(id),
             "list-style-type" if tag == "ol" => self.ol_marker_default(id),
+            // HTML #hidden-elements.
+            "content-visibility"
+                if tag != "embed"
+                    && self
+                        .attr(id, "hidden")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("until-found"))
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "hidden"
+            }
+            "width" | "height"
+                if tag == "embed"
+                    && self.attr(id, "hidden").is_some()
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "0px"
+            }
             // HTML Rendering #the-details-and-summary-elements: only the
             // first summary child is the disclosure's list-item caption.
             "display" if self.is_details_summary(id) => "list-item",
@@ -21110,7 +21119,7 @@ fn ua_display(tag: &str) -> &'static str {
         // user agents without embed support; TRust gives every embed a box).
         "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "noscript"
         | "template" | "source" | "track" | "datalist" | "noframes" | "noembed" | "param"
-        | "basefont" | "area" => "none",
+        | "basefont" | "area" | "rp" => "none",
         // HTML Rendering #frames-and-framesets: a frameset's cols/rows grid
         // (see `html_presentational_hints`); its frames fill their cells.
         "frameset" => "grid",

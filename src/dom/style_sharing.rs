@@ -124,6 +124,9 @@ struct ComputationInput {
     parent: Option<Identity<RefCell<computed_cache::Row>>>,
     tag: String,
     ua: UaContext,
+    /// HTML #hidden-elements. The attribute supplies content-visibility
+    /// on every HTML element except embed, where its presence affects size.
+    hidden_until_found: Option<bool>,
     /// The UA `direction` rule an element's `dir` attribute (or `bdi`,
     /// `input[type=tel]`) selects (`ComputeView::ua_direction`).
     direction: Option<bool>,
@@ -508,6 +511,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             parent: parent.as_ref().map(|row| Identity(Rc::downgrade(row))),
             tag: tag.to_owned(),
             ua: UaContext::of(self, id, tag),
+            hidden_until_found: self
+                .attr(id, "hidden")
+                .map(|v| v.eq_ignore_ascii_case("until-found")),
             direction: self.ua_direction(id, tag),
             bidi: self.ua_unicode_bidi(id, tag),
             focus_visible: self.style_view().matches_focus_visible(id),
@@ -831,6 +837,32 @@ mod tests {
             Some("disc")
         );
         assert_eq!(value(&dom, "c", "list-style-type").as_deref(), Some("disc"));
+    }
+
+    #[test]
+    fn hidden_until_found_is_part_of_the_shared_ua_computation() {
+        let mut dom = Dom::parse_document(
+            "<div id=a></div><div hidden=until-found id=b><button id=c></button></div><embed id=d hidden><embed id=e>",
+        );
+        let state = |dom: &Dom, id: &str| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), "content-visibility")
+                .unwrap()
+        };
+        let b = dom.get_by_id("b").unwrap();
+        let c = dom.get_by_id("c").unwrap();
+        assert_eq!(state(&dom, "a"), "visible");
+        assert_eq!(state(&dom, "b"), "hidden");
+        assert!(dom.inside_hidden_contents(c));
+        assert_eq!(value(&dom, "d", "width").as_deref(), Some("0px"));
+        assert_ne!(value(&dom, "e", "width").as_deref(), Some("0px"));
+        for token in ["", "until-found", "false", "UNTIL-FOUND"] {
+            dom.set_attr(b, "hidden", token);
+            let found = token.eq_ignore_ascii_case("until-found");
+            assert_eq!(state(&dom, "b"), if found { "hidden" } else { "visible" });
+            assert_eq!(dom.is_hidden(b), !found);
+            assert_eq!(dom.inside_hidden_contents(c), found);
+            assert_eq!(state(&dom, "a"), "visible");
+        }
     }
 
     #[test]

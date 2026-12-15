@@ -632,7 +632,11 @@ mod tests {
         let y = dom.get_by_id("y").unwrap();
         assert_eq!(dom.effective_display(x).as_deref(), Some("block"));
         assert_eq!(dom.effective_display(x).as_deref(), Some("block"));
+        // HTML #hidden-elements is a normal UA rule.
+        assert_eq!(dom.effective_display(y).as_deref(), Some("block"));
+        dom.remove_attr(y, "class");
         assert_eq!(dom.effective_display(y).as_deref(), Some("none"));
+        dom.set_attr(y, "class", "same");
         let html = dom
             .children(DOCUMENT)
             .into_iter()

@@ -49855,6 +49855,101 @@ mod tests {
     }
 
     #[test]
+    fn hidden_until_found_keeps_its_box_and_follows_the_cascade() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r##"
+            const check=(ok,msg)=>{if(!ok)throw Error(msg)};
+            document.body.innerHTML="<div id='outer' hidden='Until-Found' style='height:24px'><button>text</button></div>"
+                +"<input type=HIDDEN style='display:grid!important'><dialog></dialog><embed hidden>"
+                +"<div hidden style='display:flex'>visible</div><svg hidden></svg>";
+            const [host,input,dialog,embed,visible,svg]=document.body.children;
+            const box = node => node.getClientRects().length;
+            const style = node => getComputedStyle(node);
+            const button=host.firstElementChild;
+            check(style(host).display==='block' && style(host).contentVisibility==='hidden'
+               && host.getBoundingClientRect().height===24, "kept box");
+            button.focus();
+            check(document.activeElement!==button, "hidden contents cannot receive focus");
+            check(style(input).display==="none"&&!box(input), "UA important");
+            input.type="text";
+            check(style(input).display==="grid" && box(input), "new input state");
+            check(style(dialog).display==="none"&&!box(dialog),"closed dialog");
+            dialog.style.display="block";
+            check(style(dialog).display==="block" && box(dialog),"author dialog");
+            check(style(visible).display==="flex" && box(visible),"author hidden override");
+            visible.style.display="revert";
+            check(style(visible).display==="none" && !box(visible),"rollback to hidden");
+            check(style(embed).display==="inline" && style(embed).width==="0px"
+                && style(embed).height==="0px", "hidden embed "+style(embed).width+" "+style(embed).height);
+            check(!("hidden" in svg) && style(svg).display!=="none", "HTML namespace only");
+            host.style.contentVisibility="visible";
+            button.focus();
+            check(document.activeElement===button, "author content visibility");
+            host.style.contentVisibility="revert";
+            check(style(host).contentVisibility==="hidden","rollback to skipped");
+        "##,"hidden UA rules").unwrap();
+    }
+
+    #[test]
+    fn tabindex_integer_normalizes_zero_and_preserves_signed_bounds() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            for (const el of [document.createElement("span"),document.createElement("a"),
+                document.createElementNS("http://www.w3.org/2000/svg","svg"),
+                document.createElementNS("http://www.w3.org/1998/Math/MathML","mi")]){
+                const fallback=el.tabIndex;
+                el.getAttribute=el.setAttribute=()=>{throw Error("clobbered")};
+                for (const [raw,expected] of [[" -000",0],["-0foo",0],["+4x",4],["-77",-77],
+                    ["-2147483648",-2147483648],["2147483647",2147483647],["2147483648",fallback],
+                    ["-2147483649",fallback],["+",fallback],["x0",fallback]]) {
+                    Element.prototype.setAttribute.call(el,"tabindex",raw);
+                    if (!Object.is(el.tabIndex,expected)) throw Error(raw+" yields "+el.tabIndex);
+                }
+                el.tabIndex=-0;
+                if (!Object.is(el.tabIndex,0)) throw Error("signed zero");
+                let threw=false;
+                try{el.tabIndex=1n}catch(e){threw=e instanceof TypeError}
+                if(!threw) throw Error("BigInt setter");
+            }
+        "#,
+            "tabIndex signed zero",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn hidden_until_found_uses_nullable_union_and_revalidates_reveal_steps() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r##"
+            const check=(ok,msg)=>{if(!ok)throw Error(msg)};
+            document.body.innerHTML="<details><summary>caption</summary><div id=found><p id=target>target</p></div></details>";
+            const details=document.body.firstChild, host=details.lastChild;
+            const descriptor=Object.getOwnPropertyDescriptor(HTMLElement.prototype,"hidden");
+            check(descriptor.enumerable && !("hidden" in Element.prototype),"prototype");
+            for(const [v,expected] of [[0n,true],[NaN,false],[-0,false],[Infinity,true],[{},true],[{toString(){return "Until-Found"}},"until-found"]]){
+                host.hidden=v;
+                check(host.hidden===expected,"union "+String(v));
+            }
+            let errors=0;
+            for(const run of [()=>descriptor.get.call({}),()=>descriptor.set.call(document,1),()=>{host.hidden=Symbol()}]){
+                try{run()}catch(e){if(e instanceof TypeError)errors++}
+            }
+            check(errors===3,"type errors "+errors);
+            const seen=[];
+            host.onbeforematch=e=>{seen.push(e.isTrusted,e.bubbles,e.cancelable);host.hidden=true};
+            location.hash="target";
+            check(!details.open && host.hidden===true && seen.join()==="true,true,false", "revalidation "+seen);
+            host.hidden="until-found";
+            host.onbeforematch=null;
+            host.getAttribute=host.removeAttribute=()=>{throw Error("overridden")};
+            location.hash="found";
+            check(details.open && !host.hidden,"innermost first");
+        "##, "hidden union and reveal").unwrap();
+    }
+
+    #[test]
     fn details_content_slot_is_measurable_but_unavailable_to_focus_when_closed() {
         let mut engine = platform_engine_with_body();
         eval(&mut engine, r##"

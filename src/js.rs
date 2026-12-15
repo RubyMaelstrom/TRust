@@ -2135,6 +2135,7 @@ fn clickable_set_in(
                 dom.tag_name(node),
                 Some("form" | "input" | "button" | "select" | "textarea" | "object" | "embed")
             ) || dom.is_contenteditable_host(node)
+                || dom.hidden_until_found(node)
                 || (dom.get_attribute_ns(node, None, "onwheel").is_some()
                     && matches!(
                         dom.namespace_uri(node),
