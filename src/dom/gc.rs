@@ -211,6 +211,7 @@ impl Dom {
             self.container_sizes.get_mut().remove(&id);
             self.contain_intrinsic_sizes.get_mut().forget(id);
             self.container_dependencies.get_mut().remove_node(id);
+            self.details.remove(id);
             self.properties.remove_node(id);
             self.transitions.remove_node(id);
             self.animations.remove_node(id);
@@ -464,6 +465,7 @@ impl Dom {
             container_sizes.shrink_to(container_sizes.len().saturating_mul(2));
         }
         self.container_dependencies.get_mut().retain_nodes(&valid);
+        self.details.retain(&valid);
         self.properties.retain_nodes(&valid);
         self.transitions.retain_nodes(&valid);
         self.animations.retain_nodes(&valid);

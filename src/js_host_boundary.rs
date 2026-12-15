@@ -87,6 +87,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_slot_check", 2),
     ("__dom_slot_signals", 1),
     ("__dom_track_changes", 0),
+    ("__dom_details_changes", 1),
     ("__dom_autofocus", 2),
     ("__dom_editable_model", 5),
     ("__dom_move_before", 5),

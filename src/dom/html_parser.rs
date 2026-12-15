@@ -13,6 +13,7 @@ use std::{
 
 pub(crate) enum Effect {
     Base,
+    Details(NodeId),
     MetaRefresh(String),
     Link(NodeId),
     Image(NodeId),

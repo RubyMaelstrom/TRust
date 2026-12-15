@@ -38,6 +38,7 @@ mod content_visibility;
 mod counter_styles;
 pub(crate) mod cssom;
 pub(crate) mod custom_registry;
+mod details;
 mod document_names;
 mod editing;
 mod embedded;
@@ -807,6 +808,7 @@ pub struct Dom {
     ce_registries: custom_registry::State,
     /// HTML #sourcing-out-of-band-text-tracks: track element parent changes
     /// awaiting the platform (see `media_tracks`).
+    details: details::State,
     media_tracks: media_tracks::State,
     /// HTML #the-autofocus-attribute: autofocus elements inserted into a
     /// document, awaiting the platform (see `autofocus`).
@@ -1246,12 +1248,15 @@ struct CascadedMaps {
     placeholder: FxHashMap<String, String>,
     backdrop: FxHashMap<String, String>,
     selection: FxHashMap<String, String>,
-    slider: Option<Box<SliderMaps>>,
+    // Element-backed pseudo styles are uncommon. Keep them out of the
+    // per-element allocation unless an author rule targets one.
+    parts: Option<Box<ElementPartMaps>>,
     custom_bases: FxHashMap<(Option<PseudoEl>, String), std::sync::Arc<url::Url>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct SliderMaps {
+struct ElementPartMaps {
+    details: FxHashMap<String, String>,
     thumb: FxHashMap<String, String>,
     track: FxHashMap<String, String>,
     fill: FxHashMap<String, String>,
@@ -1268,7 +1273,7 @@ impl CascadedMaps {
             && self.placeholder == other.placeholder
             && self.backdrop == other.backdrop
             && self.selection == other.selection
-            && self.slider == other.slider
+            && self.parts == other.parts
             && self.custom_bases.len() == other.custom_bases.len()
             && self
                 .custom_bases
@@ -1283,11 +1288,12 @@ impl CascadedMaps {
             PseudoEl::FirstLetter => &self.first_letter,
             PseudoEl::Marker => &self.marker,
             PseudoEl::Placeholder => &self.placeholder,
+            PseudoEl::DetailsContent => &self.parts.as_ref()?.details,
             PseudoEl::Backdrop => &self.backdrop,
             PseudoEl::Selection => &self.selection,
-            PseudoEl::SliderThumb => &self.slider.as_ref()?.thumb,
-            PseudoEl::SliderTrack => &self.slider.as_ref()?.track,
-            PseudoEl::SliderFill => &self.slider.as_ref()?.fill,
+            PseudoEl::SliderThumb => &self.parts.as_ref()?.thumb,
+            PseudoEl::SliderTrack => &self.parts.as_ref()?.track,
+            PseudoEl::SliderFill => &self.parts.as_ref()?.fill,
         })
     }
 
@@ -1299,11 +1305,12 @@ impl CascadedMaps {
             Some(PseudoEl::FirstLetter) => &mut self.first_letter,
             Some(PseudoEl::Marker) => &mut self.marker,
             Some(PseudoEl::Placeholder) => &mut self.placeholder,
+            Some(PseudoEl::DetailsContent) => &mut self.parts.get_or_insert_default().details,
             Some(PseudoEl::Backdrop) => &mut self.backdrop,
             Some(PseudoEl::Selection) => &mut self.selection,
-            Some(PseudoEl::SliderThumb) => &mut self.slider.get_or_insert_default().thumb,
-            Some(PseudoEl::SliderTrack) => &mut self.slider.get_or_insert_default().track,
-            Some(PseudoEl::SliderFill) => &mut self.slider.get_or_insert_default().fill,
+            Some(PseudoEl::SliderThumb) => &mut self.parts.get_or_insert_default().thumb,
+            Some(PseudoEl::SliderTrack) => &mut self.parts.get_or_insert_default().track,
+            Some(PseudoEl::SliderFill) => &mut self.parts.get_or_insert_default().fill,
         }
     }
 }
@@ -1419,6 +1426,7 @@ impl Dom {
             content_visibility,
             slot_signals: _,
             ce_registries,
+            details,
             media_tracks,
             autofocus,
             style_load,
@@ -1691,6 +1699,7 @@ impl Dom {
         fixed_map!(shadow_data, (NodeId, shadow::ShadowRootData));
         bytes = bytes.saturating_add(self.slotting_retained_bytes());
         bytes = bytes.saturating_add(ce_registries.retained_bytes());
+        bytes = bytes.saturating_add(details.retained_bytes());
         bytes = bytes.saturating_add(media_tracks.retained_bytes());
         bytes = bytes.saturating_add(autofocus.retained_bytes());
         bytes = bytes.saturating_add(style_load.retained_bytes());
@@ -1916,8 +1925,8 @@ impl Dom {
                         continue;
                     }
                     bytes = bytes.saturating_add(std::mem::size_of::<CascadedMaps>());
-                    if value.slider.is_some() {
-                        bytes = bytes.saturating_add(std::mem::size_of::<SliderMaps>());
+                    if value.parts.is_some() {
+                        bytes = bytes.saturating_add(std::mem::size_of::<ElementPartMaps>());
                     }
                     for map in [
                         &value.elem,
@@ -1926,14 +1935,13 @@ impl Dom {
                         &value.first_letter,
                         &value.marker,
                         &value.placeholder,
+                        &value.backdrop,
+                        &value.selection,
                     ]
                     .into_iter()
-                    .chain(
-                        value
-                            .slider
-                            .iter()
-                            .flat_map(|slider| [&slider.thumb, &slider.track, &slider.fill]),
-                    ) {
+                    .chain(value.parts.iter().flat_map(|parts| {
+                        [&parts.thumb, &parts.track, &parts.fill, &parts.details]
+                    })) {
                         fixed_map!(map, (String, String));
                         for (name, value) in map {
                             bytes = bytes
@@ -2116,6 +2124,7 @@ impl Dom {
             content_visibility: Default::default(),
             slot_signals: slotting::SlotSignals::default(),
             ce_registries: custom_registry::State::default(),
+            details: details::State::default(),
             media_tracks: media_tracks::State::default(),
             autofocus: autofocus::State::default(),
             style_load: style_load::State::default(),
@@ -4742,6 +4751,7 @@ impl Dom {
         if input_form_reference {
             self.form_reference_inputs.insert(id);
         }
+        self.details_created(id);
         if self.gc_allocation_leases {
             self.pending_allocations.insert(id);
         }
@@ -5181,7 +5191,7 @@ impl Dom {
         self.note_picture_child_change(parent, child);
         self.note_track_parent_change(parent, child, true);
         self.note_autofocus_insertion(child);
-        self.note_inserted_referrer_metas(child);
+        self.note_inserted_elements(child);
     }
 
     /// Link a newly-created, detached node while constructing another detached
@@ -5264,6 +5274,7 @@ impl Dom {
         if self.tag_name(child) == Some("meta") {
             self.note_base_policy_meta(child);
         }
+        self.details_subtree_entered_tree(child);
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -5294,6 +5305,7 @@ impl Dom {
             self.nodes[parent].first_child = Some(child);
         }
         self.child_collection_changed(parent, child, true);
+        self.details_subtree_entered_tree(child);
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -5451,6 +5463,7 @@ impl Dom {
             self.invalidate_style_subtree(child, true);
             self.note_track_parent_change(parent, child, true);
             self.note_autofocus_insertion(child);
+            self.details_subtree_entered_tree(child);
             previous = Some(child);
         }
         self.nodes[parent].last_child = previous;
@@ -5524,7 +5537,7 @@ impl Dom {
         self.note_picture_child_change(parent, child);
         self.note_track_parent_change(parent, child, true);
         self.note_autofocus_insertion(child);
-        self.note_inserted_referrer_metas(child);
+        self.note_inserted_elements(child);
     }
 
     /// Implement the DOM Standard's adopt algorithm (DOM §4.5): remove the
@@ -6000,6 +6013,7 @@ impl Dom {
         let sheet_el = matches!(self.tag_name(id), Some("style" | "link"));
         let scheme_meta = self.color_scheme_meta_attribute(id, name);
         let base_reset = self.reset_base_href(id, name);
+        let prior_details = self.details_before_change(id, name);
         if let NodeData::Element {
             name: qname, attrs, ..
         } = &mut self.nodes[id].data
@@ -6079,6 +6093,9 @@ impl Dom {
                 custom_data_value_only,
             );
             self.input_attribute_changed(id, invalidated_attribute, old_input_type);
+            if let Some(open) = prior_details {
+                self.details_changed(id, open);
+            }
             if canvas_reset {
                 self.reset_canvas(id);
             }
@@ -6137,6 +6154,7 @@ impl Dom {
             return;
         };
         let name = name.as_str();
+        let prior_details = self.details_before_change(id, name);
         self.reset_base_href(id, name);
         let old_class = name
             .eq_ignore_ascii_case("class")
@@ -6181,6 +6199,9 @@ impl Dom {
                 }
                 self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
                 self.input_attribute_changed(id, name, old_input_type);
+                if let Some(open) = prior_details {
+                    self.details_changed(id, open);
+                }
                 if self.tag_name(id) == Some("canvas")
                     && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
                 {
@@ -9603,12 +9624,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// HTML #summary-for-its-parent-details (light-tree child order).
     pub(crate) fn is_details_summary(&self, id: NodeId) -> bool {
         self.tag_name(id) == Some("summary")
+            && self.namespace_uri(id) == Some(HTML_NAMESPACE)
             && self.style_view().nodes.parent(id).is_some_and(|parent| {
                 self.tag_name(parent) == Some("details")
-                    && self
-                        .child_iter(parent)
-                        .find(|&child| self.tag_name(child) == Some("summary"))
-                        == Some(id)
+                    && self.namespace_uri(parent) == Some(HTML_NAMESPACE)
+                    && self.child_iter(parent).find(|&child| {
+                        self.tag_name(child) == Some("summary")
+                            && self.namespace_uri(child) == Some(HTML_NAMESPACE)
+                    }) == Some(id)
             })
     }
 }
@@ -9844,6 +9867,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             mut selection,
             mut slider_thumb,
             mut slider_track,
+            mut details_content,
             mut slider_fill,
             conditional: conditional_pseudos,
             ..
@@ -9867,7 +9891,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     placeholder: Default::default(),
                     backdrop: Default::default(),
                     selection: Default::default(),
-                    slider: None,
+                    parts: None,
                     custom_bases: Default::default(),
                 }),
             );
@@ -9888,6 +9912,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     Some(PseudoEl::Selection) => &mut selection,
                     Some(PseudoEl::SliderThumb) => &mut slider_thumb,
                     Some(PseudoEl::SliderTrack) => &mut slider_track,
+                    Some(PseudoEl::DetailsContent) => &mut details_content,
                     Some(PseudoEl::SliderFill) => &mut slider_fill,
                     _ => &mut after,
                 };
@@ -9921,6 +9946,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             (Some(PseudoEl::Selection), &selection),
             (Some(PseudoEl::SliderThumb), &slider_thumb),
             (Some(PseudoEl::SliderTrack), &slider_track),
+            (Some(PseudoEl::DetailsContent), &details_content),
             (Some(PseudoEl::SliderFill), &slider_fill),
         ];
         let mut maps = CascadedMaps::default();
@@ -9970,6 +9996,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             &selection,
             &slider_thumb,
             &slider_track,
+            &details_content,
             &slider_fill,
         ]
         .iter()
@@ -9991,6 +10018,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 (Some(PseudoEl::Selection), &mut selection),
                 (Some(PseudoEl::SliderThumb), &mut slider_thumb),
                 (Some(PseudoEl::SliderTrack), &mut slider_track),
+                (Some(PseudoEl::DetailsContent), &mut details_content),
                 (Some(PseudoEl::SliderFill), &mut slider_fill),
             ] {
                 let logical: Vec<_> = winners
@@ -10809,6 +10837,7 @@ impl Dom {
                 matches!(self.tag_name(id), Some("input" | "textarea"))
                     && self.attr(id, "placeholder").is_some()
             }
+            PseudoEl::DetailsContent => self.tag_name(id) == Some("details"),
             PseudoEl::Backdrop => self.in_top_layer(id),
             PseudoEl::SliderThumb | PseudoEl::SliderTrack | PseudoEl::SliderFill => {
                 self.style_view().is_range_control(id)
@@ -11017,6 +11046,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 return self.backdrop_ua_value(id, prop);
             }
             match (which, prop) {
+                (PseudoEl::DetailsContent, "display") => Some("block".into()),
+                (PseudoEl::DetailsContent, "content-visibility")
+                    if self.attr(id, "open").is_none() =>
+                {
+                    Some("hidden".into())
+                }
                 (PseudoEl::Placeholder, "color") => Some(self.placeholder_ua_color(id)),
                 (
                     PseudoEl::SliderThumb | PseudoEl::SliderTrack | PseudoEl::SliderFill,
@@ -14136,6 +14171,7 @@ impl Dom {
             _ => None,
         };
         let copy = self.new_node(data);
+        self.copy_parsed_details(copy, other, id);
         if !other.parser_form_owners.is_empty()
             && (other.tag_name(id) == Some("form") || other.parser_form_owners.contains_key(&id))
         {
@@ -14297,11 +14333,11 @@ impl Dom {
         self.referrer_meta_updates.push((root, policy));
     }
 
-    /// Run [`Self::note_referrer_meta`] for every meta element an insertion
-    /// connected, in tree order (HTML: each is "inserted into the document").
-    fn note_inserted_referrer_metas(&mut self, child: NodeId) {
+    /// HTML insertion steps for tree-sensitive metadata and disclosures.
+    fn note_inserted_elements(&mut self, child: NodeId) {
         let mut stack = vec![child];
         while let Some(node) = stack.pop() {
+            self.details_entered_tree(node);
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
                 self.note_base_policy_meta(node);
@@ -16080,6 +16116,16 @@ impl Dom {
                 out.push_str(PseudoEl::Selection.baked_style_attr());
                 out.push_str("=\"");
                 out.push_str(&escape_attr(&selection));
+                out.push('"');
+            }
+        }
+        if self.tag_name(id) == Some("details") {
+            let part = self.baked_pseudo_style(id, PseudoEl::DetailsContent);
+            if !part.is_empty() {
+                out.push(' ');
+                out.push_str(PseudoEl::DetailsContent.baked_style_attr());
+                out.push_str("=\"");
+                out.push_str(&escape_attr(&part));
                 out.push('"');
             }
         }
@@ -18196,6 +18242,8 @@ pub enum PseudoEl {
     /// CSS Position 4 #backdrop: the box below an element rendered in the
     /// top layer.
     Backdrop,
+    /// CSS Pseudo 4 #details-content-pseudo: the second UA slot.
+    DetailsContent,
     /// CSS Pseudo 4 #selectordef-selection: the part of the element's text
     /// that a selection highlights. It generates no box; highlight
     /// inheritance and painting live in `layout2::highlight`.
@@ -18237,6 +18285,7 @@ impl PseudoEl {
             PseudoEl::FirstLetter => "data-trust-first-letter-style",
             PseudoEl::Marker => "data-trust-marker-style",
             PseudoEl::Placeholder => "data-trust-placeholder-style",
+            PseudoEl::DetailsContent => "data-trust-details-content-style",
             PseudoEl::Backdrop => "data-trust-backdrop-style",
             PseudoEl::Selection => "data-trust-selection-style",
             PseudoEl::SliderThumb => "data-trust-slider-thumb-style",
@@ -18258,6 +18307,7 @@ impl PseudoEl {
             PseudoEl::Marker => Some(("data-trust-marker", "data-trust-marker-items")),
             PseudoEl::FirstLetter
             | PseudoEl::Placeholder
+            | PseudoEl::DetailsContent
             | PseudoEl::Backdrop
             | PseudoEl::Selection
             | PseudoEl::SliderThumb
@@ -18267,12 +18317,13 @@ impl PseudoEl {
     }
 
     /// Every pseudo-element TRust generates boxes for.
-    pub(crate) const ALL: [PseudoEl; 9] = [
+    pub(crate) const ALL: [PseudoEl; 10] = [
         PseudoEl::Before,
         PseudoEl::After,
         PseudoEl::FirstLetter,
         PseudoEl::Marker,
         PseudoEl::Placeholder,
+        PseudoEl::DetailsContent,
         PseudoEl::Backdrop,
         PseudoEl::SliderThumb,
         PseudoEl::SliderTrack,
@@ -18290,6 +18341,7 @@ impl PseudoEl {
             PseudoEl::FirstLetter => "::first-letter",
             PseudoEl::Marker => "::marker",
             PseudoEl::Placeholder => "::placeholder",
+            PseudoEl::DetailsContent => "::details-content",
             PseudoEl::Backdrop => "::backdrop",
             PseudoEl::Selection => "::selection",
             PseudoEl::SliderThumb => "::slider-thumb",
@@ -18307,6 +18359,7 @@ impl PseudoEl {
             PseudoEl::Marker => 2,
             PseudoEl::FirstLetter => 3,
             PseudoEl::Placeholder => 4,
+            PseudoEl::DetailsContent => 10,
             PseudoEl::Backdrop => 5,
             PseudoEl::Selection => 6,
             PseudoEl::SliderThumb => 7,
@@ -19649,6 +19702,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     // Layout 4 #backdrop) are rendered; those of a ::slotted()
                     // element stay inert.
                     && !((name == "marker"
+                        || name == "details-content"
                         || name == "backdrop"
                         || name == "selection"
                         || placeholder_pseudo_element(&name)
@@ -19772,6 +19826,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                 } else if matches!(name.as_str(), "before" | "after" | "first-letter")
                     || (double_colon
                         && (name == "marker"
+                            || name == "details-content"
                             || name == "backdrop"
                             || name == "selection"
                             || placeholder_pseudo_element(&name)
@@ -19793,6 +19848,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         "marker" => PseudoEl::Marker,
                         "first-letter" => PseudoEl::FirstLetter,
                         // CSS Position 4 #backdrop.
+                        "details-content" => PseudoEl::DetailsContent,
                         "backdrop" => PseudoEl::Backdrop,
                         // CSS Pseudo 4 #selectordef-selection.
                         "selection" => PseudoEl::Selection,
@@ -23594,6 +23650,7 @@ struct CascadeWinners<'r> {
     selection: FxHashMap<String, CascadeWinner>,
     slider_thumb: FxHashMap<String, CascadeWinner>,
     slider_track: FxHashMap<String, CascadeWinner>,
+    details_content: FxHashMap<String, CascadeWinner>,
     slider_fill: FxHashMap<String, CascadeWinner>,
     /// Pseudo-element rules whose container conditions need layout sizes.
     conditional: Vec<&'r StyleRule>,
@@ -23857,6 +23914,7 @@ impl StyleView<'_> {
         let mut selection = Winners::default();
         let mut slider_thumb = Winners::default();
         let mut slider_track = Winners::default();
+        let mut details_content = Winners::default();
         let mut slider_fill = Winners::default();
         let mut conditional_pseudos = Vec::new();
         // CSS Cascade 5 #cascade-context: the element's own tree context.
@@ -23926,6 +23984,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Selection) => &mut selection,
                 Some(PseudoEl::SliderThumb) => &mut slider_thumb,
                 Some(PseudoEl::SliderTrack) => &mut slider_track,
+                Some(PseudoEl::DetailsContent) => &mut details_content,
                 Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
             for (pk, (imp, v)) in &r.decls {
@@ -23991,6 +24050,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Selection) => &mut selection,
                 Some(PseudoEl::SliderThumb) => &mut slider_thumb,
                 Some(PseudoEl::SliderTrack) => &mut slider_track,
+                Some(PseudoEl::DetailsContent) => &mut details_content,
                 Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
             let r = part.rule;
@@ -24109,6 +24169,7 @@ impl StyleView<'_> {
             selection,
             slider_thumb,
             slider_track,
+            details_content,
             slider_fill,
             conditional: conditional_pseudos,
             preserve_layers,
@@ -28495,6 +28556,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             let effect = match dom.tag_name(node) {
                 Some("link") => html_parser::Effect::Link(node),
                 Some("base") => html_parser::Effect::Base,
+                Some("details") if dom.has_details_changes() => html_parser::Effect::Details(node),
                 Some("img") => html_parser::Effect::Image(node),
                 Some("video" | "audio") => html_parser::Effect::MediaCreated(node),
                 Some("frame" | "iframe") => html_parser::Effect::Frame(node),

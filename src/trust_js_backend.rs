@@ -19626,6 +19626,7 @@ host_functions! {
     ("__dom_slot_check", 2, guarded_slot_check, [0]),
     ("__dom_slot_signals", 1, host_slot_signals, []),
     ("__dom_track_changes", 0, host_track_changes, []),
+    ("__dom_details_changes", 1, guarded_details_changes, [0]),
     ("__dom_autofocus", 2, host_autofocus, [1]),
     ("__dom_editable_model", 5, guarded_editable_model, [0, 1, 3]),
     ("__dom_move_before", 5, guarded_move_before, [0, 1, 2]),
@@ -20784,6 +20785,7 @@ node_access_guards! {
     guarded_window_named_items = host_window_named_items, [0], Invalidate;
     guarded_document_named_items = host_document_named_items, [0], Invalidate;
     guarded_doc_element = host_doc_element, [0], Invalidate;
+    guarded_details_changes = host_details_changes, [0], Invalidate;
     guarded_pi_target = host_pi_target, [0], Invalidate;
     guarded_css_sheet = host_css_sheet, [0], Invalidate;
     guarded_image_current_src = host_image_current_src, [0], Invalidate;
@@ -31446,6 +31448,37 @@ fn host_autofocus<'s>(
     Ok(array)
 }
 
+fn host_details_changes<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let handle = host_dom(ctx);
+    let changes = {
+        let mut dom = handle.borrow_mut();
+        let Some(node) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Null);
+        };
+        dom.take_details_changes(node)
+    };
+    if changes.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut items = Vec::with_capacity(changes.len() * 4);
+    for (id, change) in changes {
+        let removed = change
+            .removed
+            .map_or(Value::Null, |s| ctx.string_from_engine_text(s));
+        items.extend([
+            Value::Num(id as f64),
+            Value::Bool(change.old_open),
+            Value::Bool(change.open),
+            removed,
+        ]);
+    }
+    Ok(ctx.make_array(items))
+}
+
 fn host_track_changes<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -32881,6 +32914,9 @@ fn host_insertion_effects<'s>(
         return Ok(Value::Num(255.0));
     };
     let mut effects = 0u32;
+    if dom.has_details_changes() {
+        effects |= 512;
+    }
     if state.live_ranges.may_have_ranges() {
         effects |= 1;
     }
@@ -33571,6 +33607,7 @@ fn host_css_style<'s>(
                         "::placeholder" | "::-webkit-input-placeholder" | "::-moz-placeholder",
                     ) => Some(crate::dom::PseudoEl::Placeholder),
                     // CSS Position 4 #backdrop.
+                    Some("::details-content") => Some(crate::dom::PseudoEl::DetailsContent),
                     Some("::backdrop") => Some(crate::dom::PseudoEl::Backdrop),
                     // CSS Pseudo 4 #getComputedStyle: as if the highlight
                     // were active.
@@ -49180,7 +49217,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 296, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 297, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -49769,6 +49806,80 @@ mod tests {
             ),
             "|123|anchor|anchor|attribute-only|renamed|123"
         );
+    }
+
+    #[test]
+    fn details_keyboard_activation_follows_key_cancellation_and_space_release() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r##"
+            const check=(ok,n)=>{if(!ok)throw Error(n)};
+            const d=document.createElement('details');
+            d.innerHTML='<summary>normal</summary><summary>other</summary><p>panel</p>';
+            const fallback=document.createElement('details');
+            document.body.append(d,fallback);
+            const s=d.firstElementChild;
+            const key=(k,up=false)=>__trust.key(null,k,k===' '?'Space':'Enter',false,false,false,false,false,false,up);
+            let clicks=0;
+            s.addEventListener('click',e=>{check(e.isTrusted,'trusted');clicks++});
+            s.focus();
+            check(document.activeElement===s,'focus');
+            check(key(' ') && !d.open && clicks===0,'Space held');
+            check(key(' ',true) && d.open && clicks===1 && scrollY===0,'Space activation');
+            check(key('Enter') && !d.open && clicks===2,'Enter activation');
+            s.onkeydown=e=>e.preventDefault();
+            key(' ');key(' ',true);key('Enter');
+            check(!d.open && clicks===2,'canceled keys');
+            s.onkeydown=null;
+            key(' ');s.blur();s.focus();key(' ',true);
+            check(!d.open && clicks===2,'blur cancels Space');
+            s.onclick=e=>e.preventDefault();
+            key('Enter');
+            check(!d.open && clicks===3,'canceled click');
+            fallback.focus();
+            check(key('Enter') && fallback.open,'default summary');
+        "##,"disclosure keys").unwrap();
+    }
+
+    #[test]
+    fn details_toggle_delivery_coalesces_mutations_and_respects_tree_roots() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine_with_body();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(
+                string_value(&mut engine, include_str!("fixtures/details_toggle.mjs")),
+                "details-ok",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn details_content_slot_is_measurable_but_unavailable_to_focus_when_closed() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r##"
+            const d=document.createElement("details");
+            d.innerHTML="<div id=extra style='width:32px;height:19px'><button>B</button></div><summary>A</summary>";
+            document.body.append(d);
+            const extra=d.firstElementChild, button=extra.firstElementChild;
+            const check=(ok,msg)=>{if(!ok)throw Error(msg)};
+            const pseudo=()=>getComputedStyle(d,'::details-content');
+            const closed=d.getBoundingClientRect().height;
+            const box=extra.getBoundingClientRect();
+            check(pseudo().contentVisibility==="hidden"&&pseudo().display==="block","default slot style "+pseudo().contentVisibility);
+            check(box.width===32 && box.height===19 && box.top>=d.lastElementChild.getBoundingClientRect().bottom,"closed layout "+JSON.stringify(box));
+            button.focus();
+            check(document.activeElement!==button,"closed controls skipped");
+            d.lastElementChild.click();
+            check(d.open && d.getBoundingClientRect().height>=closed+19,"open layout");
+            button.focus();
+            check(document.activeElement===button,"open control receives focus");
+            d.open=false;
+            const style=document.createElement("style");
+            style.textContent="details::details-content{content-visibility:visible;padding-top:4px}";
+            document.head.append(style);
+            check(pseudo().contentVisibility==="visible" && pseudo().paddingTop==="4px","slot cascade");
+        "##, "details content slot").unwrap();
     }
 
     #[test]

@@ -259,9 +259,11 @@ impl Dom {
         let found = self.style_index().has_content_visibility
             || self.animations.supplies_content_visibility()
             || self.nodes.iter().any(|node| {
-                matches!(&node.data, NodeData::Element { attrs, .. } if attrs.iter().any(|attr| {
-                    &*attr.name.local == "style" && may_declare_content_visibility(&attr.value)
-                }))
+                matches!(&node.data, NodeData::Element { name, attrs, .. }
+                if (name.ns == ns!(html) && name.local == local_name!("details"))
+                    || attrs.iter().any(|attr| {
+                        &*attr.name.local == "style" && may_declare_content_visibility(&attr.value)
+                    }))
             });
         cache.set(Some((self.content_visibility_revision(), found)));
         found
@@ -502,9 +504,32 @@ impl Dom {
             && self.own_skipped_contents(id) & HIDDEN != 0
     }
 
+    // HTML #the-details-and-summary-elements. The content slot is a
+    // UA shadow box, so its state applies below each assigned child. The
+    // summary and the details element's own box remain interactive.
+    fn in_hidden_details_slot(&self, node: NodeId) -> bool {
+        let Some(parent) = self.nodes[node].parent else {
+            return false;
+        };
+        self.tag_name(parent) == Some("details")
+            && self.namespace_uri(parent) == Some(HTML_NAMESPACE)
+            && !self.is_details_summary(node)
+            && (self
+                .pseudo_layout_value(parent, PseudoEl::DetailsContent, "display")
+                .as_deref()
+                == Some("none")
+                || self
+                    .pseudo_layout_value(parent, PseudoEl::DetailsContent, "content-visibility")
+                    .as_deref()
+                    == Some("hidden"))
+    }
+
     fn skipped_ancestor_flags(&self, id: NodeId, hidden_only: bool) -> u8 {
         if !self.is_valid(id) || (!hidden_only && !self.may_have_content_visibility()) {
             return 0;
+        }
+        if self.in_hidden_details_slot(id) {
+            return HIDDEN;
         }
         let cache = &self.content_visibility.ancestors;
         let revision = self.content_visibility_revision();
@@ -535,6 +560,9 @@ impl Dom {
             .then(|| self.hidden_style_subjects())
             .flatten();
         for node in path.into_iter().rev() {
+            if self.in_hidden_details_slot(node) {
+                flags |= HIDDEN;
+            }
             if hidden_only {
                 if flags == 0 && self.own_hidden_contents(node, subjects.as_deref()) {
                     flags = HIDDEN;

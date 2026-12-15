@@ -1968,7 +1968,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Document anchor to body, then documentElement, exactly as the specified
     // getter does. Keep the focused DOM anchor itself when an element owns
     // focus so modal/focus-restoration code never observes `undefined`.
-    let focusedArea = null;
+    let focusedArea = null, spaceDisclosure = null;
     // Whether this child navigable's Document is in the focus chain. A
     // top-level Document always is while its window has focus.
     let inFocusChain = !cfg.parentWindow;
@@ -2302,6 +2302,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return child ? trustOf(child).documentFocused() : false;
     }
     function setFocusedArea(el) {
+        if (spaceDisclosure !== el) spaceDisclosure = null;
         focusedArea = el;
         // CSS :focus / :focus-within observe the same focused area as
         // activeElement, including inside synchronous blur/focus listeners.
@@ -2351,8 +2352,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const tag = el.localName;
         if (tag === "summary") {
             const parent = el.parentElement;
-            return parent && parent.localName === "details"
-                && Array.from(parent.children).find((child) => child.localName === "summary") === el ? 0 : -1;
+            return parent && htmlElementName(parent) === "details" && isDisclosureSummary(el,parent) ? 0 : -1;
         }
         return tag === "a" || tag === "area" || tag === "button" || tag === "frame"
             || tag === "iframe" || tag === "input" || tag === "object"
@@ -2406,7 +2406,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             || (tag === "input" && String(el.type || "").toLowerCase() !== "hidden")
             || ((tag === "audio" || tag === "video") && el.hasAttribute("controls"))
             || tag === "button" || tag === "select" || tag === "textarea"
-            || tag === "iframe" || tag === "summary" || ceHost(el);
+            || tag === "iframe" || (tag === "summary" && defaultTabIndex(el) === 0)
+            || (tag === "details" && hasDefaultDisclosureSummary(el)) || ceHost(el);
         if (!candidate) return false;
         if (tag === "area") return __dom_image_map(nodeIds.get(el)) !== null;
         // HTML #table-fa and CSS Display #invisible: focus needs rendered
@@ -4744,8 +4745,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #getting-the-current-value-of-the-event-handler.
     function currentEventHandlerValue(target, name, record) {
         const value = record.value;
-        if (value === null || value.raw === undefined) return value;
+        if (value === null || typeof value === "function" || value.raw === undefined) return value;
         const {body, element} = value.raw;
+        // HTML #getting-the-current-value-of-the-event-handler (c4aab9ee):
+        // only compilation of an uncompiled content attribute requires a
+        // browsing context. An IDL callback installed by a live script also
+        // handles events dispatched in a DOMParser-created Document.
+        const owner = target === g ? g.document : __dom_owner_document(element);
+        if (!documentFullyActive(owner) || internalsOf(owner).scriptsSandboxed) return null;
         const onerror = name === "error" && target === g;
         const parameters = onerror ? "event, source, lineno, colno, error" : "event";
         // The body must parse as a FunctionBody on its own; a syntax error
@@ -4775,11 +4782,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function eventHandlerProcessing(target, name, event) {
         const record = existingEventHandlerRecord(target, name);
         if (!record) return;
-        // "If scripting is disabled for eventTarget, then return."
-        if (nodeIds.get(target) !== undefined) {
-            const document = target.nodeType === 9 ? target : target.ownerDocument;
-            if (document && !document.defaultView) return;
-        }
         const callback = currentEventHandlerValue(target, name, record);
         if (callback === null || typeof callback !== "function") return;
         const slots = eventRecord(event);
@@ -5200,7 +5202,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (isActivationEvent) {
             for (let i = 0; i < path.length; i++) {
                 if ((i === 0 || eventSlots.eventBubbles || path[i].n === path[i].t)
-                    && hasClickActivation(path[i].n)) {
+                    && (hasClickActivation(path[i].n) ||
+                        i === 0 && ev.isTrusted && hasDefaultDisclosureSummary(path[i].n))) {
                     activationTarget = path[i].n;
                     break;
                 }
@@ -5818,6 +5821,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(frame).contentRealmWindow = g;
         internalsFor(frame).contentDoc = frameDocument(frame);
         installFrameHistory(frame);
+        processDetailsChanges(nodeIds.get(g.document));
         finishParsedFrameLoad(frame, Number(generation), mediaDocument);
         return true;
     };
@@ -6408,6 +6412,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // listener does not erase or replace the selected activation target.
     let pendingClickHyperlink = null;
     let pendingClickNewTab = null;
+    function hasDefaultDisclosureSummary(node) {
+        if (!node || node.localName !== "details" || htmlElementName(node) !== "details") return false;
+        for (const id of __dom_children(nodeIds.get(node)))
+            if (htmlElementName(wrap(id)) === "summary") return false;
+        return true;
+    }
     function hasClickActivation(node) {
         if (!node || node.nodeType !== 1 || node.namespaceURI !== HTML_NS) return false;
         const tag = node.localName;
@@ -6416,8 +6426,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (tag === "a" || tag === "area") return node.hasAttribute("href");
         if (tag !== "summary") return false;
         const parent = node.parentElement;
-        return parent && parent.localName === "details"
-            && Array.from(parent.children).find(child => child.localName === "summary") === node;
+        return parent && htmlElementName(parent) === "details" && isDisclosureSummary(node,parent);
     }
     // The submit control at or above `el` (the default action of clicking it
     // is to submit its form). A <button>'s type defaults to "submit";
@@ -6753,17 +6762,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // attribute. This is a default action of the click, so it must run
         // after bubbling listeners (which may cancel it), just like the
         // submit-control actions below.
+        if (trusted && originalTarget === t && hasDefaultDisclosureSummary(t)) {
+            if (t.hasAttribute("open")) t.removeAttribute("open");
+            else t.setAttribute("open", "");
+            return true;
+        }
         if (t.localName === "summary") {
             const parent = t.parentElement;
             if (parent && parent.localName === "details") {
-                let firstSummary = null;
-                for (const child of parent.children) {
-                    if (child.localName === "summary") {
-                        firstSummary = child;
-                        break;
-                    }
-                }
-                if (firstSummary === t) {
+                if (isDisclosureSummary(t, parent)) {
                     if (parent.hasAttribute("open")) parent.removeAttribute("open");
                     else parent.setAttribute("open", "");
                     return true;
@@ -6930,6 +6937,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.lastClickSubmit = previousSubmit;
         }
     };
+    // UI Events #event-type-keydown. Enter activates on keydown;
+    // Space holds the summary active and completes on keyup. A canceled
+    // key or a focus change cancels that pending activation.
+    function disclosureKeyTarget(node) {
+        return node && ((node.localName === "summary" && hasClickActivation(node))
+            || (node.localName === "details" && hasDefaultDisclosureSummary(node)));
+    }
     trust.key = function (id, key, code, repeat, composing, shift, ctrl, alt, meta, released = false, location = 0, resolveKeypress = null) {
         trust.lastClickSubmit = null;
         // UI Events #events-keyboard-event-order / native-key-up and HTML's
@@ -6966,7 +6980,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const ev = createTrustedEvent(KeyboardEvent, released ? "keyup" : "keydown", init);
             dispatch(t, ev, false);
             prevented = ev.defaultPrevented;
+            if (released && init.key === " " && spaceDisclosure) {
+                const summary = spaceDisclosure;
+                spaceDisclosure = null;
+                if (!prevented && !composing && t === summary && t === focusedArea && disclosureKeyTarget(t))
+                    activateClick(t, false, true);
+                return true;
+            }
             if (released) return prevented;
+            if (init.key === " " && !repeat) spaceDisclosure = null;
             if (rangeEditingKey(init.key) && !composing && !ctrl && !alt && !meta && isRangeControl(t)) {
                 if (!prevented) pointerInput.rangeKey = () =>
                     focusedArea === t && editRangeControl(t, "key", init.key, false);
@@ -6993,6 +7015,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 } else {
                     prevented = fireLegacyKeypress(t, press);
                 }
+            }
+            if (!prevented && !composing && !ctrl && !meta && !alt &&
+                (init.key === "Enter" || init.key === " ") && t === focusedArea && disclosureKeyTarget(t)) {
+                if (init.key === "Enter") activateClick(t, false, true);
+                else if (!repeat) spaceDisclosure = t;
+                return true;
             }
             // HTML #implicit-submission applies only to an actual form owner.
             // Frontends group formless editors for presentation, but submitting
@@ -9218,7 +9246,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // runs: only internal bookkeeping precedes the last of them.
     const INSERT_RANGES = 1, INSERT_LISTENERS = 2, INSERT_SLOTS = 4,
         INSERT_SCRIPT = 8, INSERT_LINK = 16, INSERT_BASE = 32, INSERT_FORM_STATE = 64, INSERT_TRACK = 128,
-        INSERT_MEDIA = 256;
+        INSERT_MEDIA = 256, INSERT_DETAILS = 512;
     function insertedNodeSteps(parent, node, oldParent, oldIndex, silent = false) {
         const id = nodeIds.get(node);
         const effects = __dom_insertion_effects(id, nodeIds.get(parent));
@@ -9229,6 +9257,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (effects & INSERT_LISTENERS) syncWrapperSubtreeRetention(id);
         if (effects & INSERT_FORM_STATE) formStateSubtreeChanged(node, true);
         if (effects & INSERT_SLOTS) slotQueueCheck(parent, true);
+        if (effects & INSERT_DETAILS) processDetailsChanges(id);
         if (!silent) moChildInsert(parent, node);
         // HTML #sourcing-out-of-band-text-tracks: a track element's parent
         // changed (its old parent's removal included).
@@ -9475,6 +9504,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
         const removed = MO.length ? Array.from(target.childNodes) : null;
         const resources = __dom_set_inner_html(id, markup, false, undefined, declarative, sanitizer);
+        processDetailsChanges(id);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
         syncKnownWrapperRetention(removedWrapperIds, false);
         baseHrefCache = null;
@@ -9785,7 +9815,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 removedNodes: [old], previousSibling: prev, nextSibling: next });
             // Reactions in enqueue order once the replacement is complete.
             if (ceDefined) { ceDisconnect(old); ceScan(n); }
-            insertionResourceSteps(n);
+            processDetailsChanges(nodeIds.get(n));
+            insertionResourceSteps(__dom_insertion_resources(nodeIds.get(n)));
             if (internalsFor(old).trustLN === "base") baseHrefCache = null;
             maybeProcessInsertedFrames(n, this);
             processTrackChanges();
@@ -9857,6 +9888,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const attr = internalsOf(this).attrNode;
             if (attr) return createAttrNode(attr.document, null, attr.namespace, attr.prefix, attr.localName, attrValue(attr));
             const clone = wrap(__dom_clone(nodeIds.get(this), !!deep));
+            processDetailsChanges(nodeIds.get(clone));
             if (nodeTypeOf(this) === 9) {
                 // DOM #concept-node-clone: a Document copy keeps its URL
                 // and snapshots the base even when the copy has no children.
@@ -11734,6 +11766,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // A DocumentFragment parent parses in a body context; the native
             // insertion falls back to an equivalent flow-content context.
             const resources = __dom_insert_adjacent(nodeIds.get(this), "beforebegin", v);
+            processDetailsChanges(nodeIds.get(this));
             baseHrefCache = null;
             const added = before ? Array.from(parent.childNodes).filter((k) => !before.has(nodeIds.get(k))) : [];
             // DOM #concept-node-replace removes this, then inserts the
@@ -11774,6 +11807,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (__dom_insert_adjacent(nodeIds.get(this), p, h, true) === false) throw notWellFormedMarkup();
             if (!MO.length || !container) {
                 const resources = __dom_insert_adjacent(nodeIds.get(this), p, h);
+                processDetailsChanges(nodeIds.get(this));
                 baseHrefCache = null;
                 slotQueueCheck(container, true);
                 insertionResourceSteps(resources);
@@ -11784,6 +11818,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             const before = new Set(Array.from(container.childNodes).map((k) => nodeIds.get(k)));
             const resources = __dom_insert_adjacent(nodeIds.get(this), p, h);
+            processDetailsChanges(nodeIds.get(this));
             baseHrefCache = null;
             slotQueueCheck(container, true);
             const added = Array.from(container.childNodes).filter((k) => !before.has(nodeIds.get(k)));
@@ -23004,6 +23039,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const id = __dom_parse_document(s, t);
             const doc = rememberWrapper(id, new Document(id), false);
             documentURLs.set(doc, global.document.URL);
+            processDetailsChanges(id);
             return doc;
         }
     }
@@ -25343,6 +25379,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, v);
+        if (localName === "details" && (lower === "open" || lower === "name"))
+            processDetailsChanges(nodeIds.get(element));
         // DOM §4.2.2.4: changing a light child's `slot`, or a slot's
         // `name`, can change the assigned-node lists and must signal the
         // affected slots at the next microtask checkpoint.
@@ -25403,6 +25441,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, null);
+        if (localName === "details" && (lower === "open" || lower === "name"))
+            processDetailsChanges(nodeIds.get(element));
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
         // Removing src/srcdoc re-runs "process the iframe attributes".
         if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
@@ -25459,13 +25499,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // DOM #concept-element-attributes-remove: the removed attribute's Attr
     // keeps the value it had.
-    function detachAttrNode(element, namespace, localName) {
+    function detachAttrNode(element, namespace, localName, prior = undefined) {
         const cache = internalsOf(element).attrNodes;
         if (!cache || !cache.size) return;
         const key = attrKey(namespace, localName), attr = cache.get(key);
         if (!attr) return;
         const state = internalsOf(attr).attrNode;
-        const value = __dom_attr_ns(nodeIds.get(element), "get", namespace, localName, null, null);
+        const value = prior === undefined
+            ? __dom_attr_ns(nodeIds.get(element), "get", namespace, localName, null, null) : prior;
         if (value !== null) state.value = value;
         state.element = null;
         cache.delete(key);
@@ -30530,18 +30571,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 record.commit(p, !!replace || isInitialDocument(), null);
                 fireHistoryEvents(old, p[0], null);
             }
-            // Same document, only the fragment moved (or was re-set): HTML's
-            // "navigate to a fragment" scrolls the indicated element into view.
-            // Signal the app the new target (`""` = the top, for a bare URL /
-            // `#top`); the live engine has no scroll model of its own. This is
-            // how Astro's ClientRouter #anchor links (`location.href = "#x"`)
-            // reach the app to scroll — see PageEvt::ScrollToFragment.
-            trust.scrollFragment = locState.hash ? locState.hash.slice(1) : "";
-            // HTML #navigate-fragid runs "scroll to the fragment" within the
-            // navigation. A child navigable's Document (its own Realm, or a
-            // scoped one sharing this Realm) has no frontend scroll to wait
-            // for: apply its target element now.
-            if (realmRootFrame || nodeIds.get(g.document) !== topDocumentId) trust.takeScrollFragment();
+            // HTML #navigate-fragid performs the scroll and ancestor
+            // revealing synchronously, before rendering callbacks. Keep the
+            // frontend signal independent of the already-applied DOM steps.
+            if (locState.href !== p[0]) return;
+            const fragment = locState.hash ? locState.hash.slice(1) : "";
+            const applied = applyFragmentTarget(fragment);
+            if (locState.href === p[0] && !realmRootFrame && nodeIds.get(g.document) === topDocumentId) {
+                trust.scrollFragment = fragment;
+                trust.fragmentApplied = applied;
+            }
         } else if (!hashOnly) {
             trust.navigation = p[0];
             const initiator = windowMessageSlots && windowMessageState(incumbent);
@@ -30682,6 +30721,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         updateLoc(url);
         historyRecord(historyObject).length = historyTop.sessionLength();
         historyObject = newDocumentHistory();
+        internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();
         watchDocumentStorage();
         // HTML #event-handler-attributes. A body in the replacement
         // Document sets its attributes on the reused Window. Its existing
@@ -30960,6 +31000,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const fragment = trust.scrollFragment;
         trust.scrollFragment = undefined;
         if (fragment === undefined || fragment === null) return null;
+        const applied = trust.fragmentApplied;
+        trust.fragmentApplied = false;
+        if (!applied) applyFragmentTarget(fragment);
+        return fragment;
+    };
+    const fragmentScrollIntoView = Element.prototype.scrollIntoView;
+    function applyFragmentTarget(fragment) {
         // HTML #scroll-to-the-fragment-identifier: update :target, reveal
         // enclosing details/hidden-until-found sections, then focus the target.
         // HTML #target-element: this Realm's own Document.
@@ -30967,12 +31014,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const target = id === null ? null : wrap(id);
         if (target) {
             const reveal = [];
-            for (let node = target; node; node = node.parentNode || node.host) {
+            for (let node = target; node; node = flatTreeParent(node)) {
                 if (node.nodeType !== 1) continue;
                 if ((node.getAttribute('hidden') || '').toLowerCase() === 'until-found') reveal.push([node, false]);
                 const parent = node.parentNode;
-                if (parent && parent.localName === 'details' && !parent.hasAttribute('open')
-                    && node !== parent.querySelector('summary')) reveal.push([parent, true]);
+                if (parent && htmlElementName(parent) === "details" && !parent.hasAttribute("open")
+                    && !isDisclosureSummary(node, parent)) reveal.push([parent, true]);
             }
             for (const [node, details] of reveal) {
                 if (!node.isConnected) break;
@@ -30984,11 +31031,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     node.removeAttribute('hidden');
                 }
             }
+            messageApply(fragmentScrollIntoView, target, [{behavior:"auto",block:"start",inline:"nearest"}]);
             if (elementCanFocus(target)) focusElement(target, {preventScroll:true});
             else blurElement(focusedArea);
+            return true;
         }
-        return fragment;
-    };
+        if (fragment === "" || asciiLower(fragment) === "top") {
+            windowScroll(0, 0, false, 2);
+            return true;
+        }
+        return false;
+    }
+    function isDisclosureSummary(node, parent) {
+        if (htmlElementName(node) !== "summary") return false;
+        for (const id of __dom_children(nodeIds.get(parent))) {
+            const child = wrap(id);
+            if (htmlElementName(child) === "summary") return child === node;
+        }
+        return false;
+    }
     if (L[0].includes('#')) trust.scrollFragment = L[7].slice(1);
     // Host objects must NOT look like plain objects. Real browsers tag
     // them, so `Object.prototype.toString.call(window)` is "[object
@@ -37934,6 +37995,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return createTrustedEvent(ToggleEvent, type, {oldState, newState, source: source || null,
             cancelable: !!cancelable});
     }
+    // HTML #the-details-element. Each native transition reaches the
+    // element's own task queue, including an initially open parser element.
+    // A peer's automatic closure also removed its real Attr in the arena.
+    function processDetailsChanges(node) {
+        const changes = __dom_details_changes(node);
+        if (!changes) return;
+        for (let i=0; i<changes.length; i+=4) {
+            const details = wrap(changes[i]);
+            if (!details) continue;
+            const removed = changes[i+3];
+            if (removed !== null) {
+                detachAttrNode(details, null, "open", removed);
+                attributesChanged(details);
+                moAttr(details, "open", removed);
+                ceAttrChanged(details, "open", removed, null);
+            }
+            const doc = __dom_owner_document(details);
+            const owner = doc && trustOf(doc.defaultView);
+            (owner || trust).queueDetailsToggle(details, changes[i+1], changes[i+2]);
+        }
+    }
+    trust.processDetailsChanges = processDetailsChanges;
+    trust.queueDetailsToggle = function(element, wasOpen, open) {
+        queueToggleEventTask(element, "detailsToggleTracker",
+            wasOpen ? "open" : "closed", open ? "open" : "closed", null);
+    };
+    const toggleLastIndex = Array.prototype.lastIndexOf, toggleSplice = Array.prototype.splice;
     // HTML #toggle-task-tracker: queue (or coalesce into) an element task
     // that fires `toggle`. A pending task is removed from its queue and its
     // old state carried into the new one.
@@ -37942,15 +38030,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const tracker = record[slot];
         if (tracker) {
             oldState = tracker.oldState;
-            tracker.cancelled = true;
+            tracker.cancel();
             record[slot] = null;
         }
-        const next = {oldState, cancelled: false};
+        const next = {oldState, cancel() {
+            const index = messageApply(toggleLastIndex, domTasks, [next.task]);
+            if (index >= 0) messageApply(toggleSplice, domTasks, [index, 1]);
+        }};
         __queue_dom_task(() => {
-            if (next.cancelled) return;
             dispatch(element, toggleEvent("toggle", oldState, newState, source, false), false);
             if (internalsOf(element)[slot] === next) internalsFor(element)[slot] = null;
-        });
+        }, undefined, next);
         record[slot] = next;
     }
 
@@ -40518,6 +40608,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function timerDelay(timeout, parentNesting) {
         return parentNesting > 5 && timeout < 4 ? 4 : timeout;
     }
+    // HTML #event-loop-processing-model permits ordering task sources
+    // together. A timer must yield to DOM tasks already queued when it
+    // was scheduled. Later tasks cannot perpetually postpone it.
+    let domTaskSerial = 0;
+    function earlierDomTask(timer) {
+        return domTasks.length > 0 && domTasks[0].serial <= timer.afterDOM;
+    }
     function addTimer(handler, timeout, args, repeat, previousId, parentNesting,
                       windowState, frame, scriptCaller) {
         windowState = windowState || activeWindowState();
@@ -40530,6 +40627,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         timers.q.push({
             id,
             at: currentTime() + wait,
+            afterDOM:domTaskSerial,
             fn: handler,
             every: repeat ? timeout : null,
             args,
@@ -40575,11 +40673,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     const domTasks = [];
     const bitmapTasks = [];
-    const __queue_dom_task = function (fn, frame) {
+    const __queue_dom_task = function (fn, frame, tracker) {
         if (typeof fn === "function") {
             frame = frame === undefined ? (trust.__activeFrame || null) : frame;
-            domTasks.push({ fn: fn, frame: frame,
-                windowState: frame ? windowStateForFrame(frame) : topWindowState });
+            const task = { fn, frame, serial:++domTaskSerial,
+                windowState: frame ? windowStateForFrame(frame) : topWindowState };
+            if (tracker) tracker.task = task;
+            domTasks.push(task);
         }
     };
     const intersectionTasks = [];
@@ -40914,6 +41014,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function ownNextDeadline() {
         let best = animationFrameDeadline();
         for (const t of timers.q) {
+            if (earlierDomTask(t)) continue;
             const due = timerDue(t);
             if (best === null || due < best) best = due;
         }
@@ -40951,7 +41052,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const frameDeadline = animationFrameDeadline();
         if (frameDeadline === null) return false;
         for (const timer of timers.q)
-            if (timerDue(timer) < frameDeadline) return false;
+            if (!earlierDomTask(timer) && timerDue(timer) < frameDeadline) return false;
         return true;
     };
     trust.nextTimerInfo = function () {
@@ -41003,7 +41104,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const localAbsMs = Math.max(currentTime(), absMs - agentTimeOffset);
         let task = null;
         for (const t of timers.q) {
-            if (timerDue(t) > localAbsMs) continue;
+            if (earlierDomTask(t) || timerDue(t) > localAbsMs) continue;
             if (!task || t.at < task.at || (t.at === task.at && t.id < task.id)) task = t;
         }
         const frameDeadline = animationFrameDeadline();
@@ -60861,4 +60962,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     initializeScopedWindowGlobals();
+    internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();
+    if (!cfg.resumedDocument) processDetailsChanges(nodeIds.get(g.document));
 })();

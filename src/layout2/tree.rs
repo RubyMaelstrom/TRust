@@ -1586,8 +1586,8 @@ impl Builder<'_> {
     }
 
     fn children_inner(&mut self, id: NodeId) -> Vec<Built> {
-        let closed_details =
-            self.dom.tag_name(id) == Some("details") && self.dom.attr(id, "open").is_none();
+        let disclosure = self.dom.tag_name(id) == Some("details")
+            && self.dom.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml");
         // CSS Shadow 1 #flattening precedes CSS Display 3 #box-generation:
         // assigned nodes remain children when contents removes a slot's box.
         // Keep nested slots as nodes so authored display can create a box
@@ -1604,7 +1604,11 @@ impl Builder<'_> {
         } else {
             self.dom.children(id)
         };
-        let mut out = self.build_child_list(&child_ids, closed_details);
+        let mut out = if disclosure {
+            self.disclosure_children(id, child_ids)
+        } else {
+            self.build_child_list(&child_ids)
+        };
         // Living pages used to gain these compact handles as synthetic HTML
         // during serialization. Direct layout keeps the canonical DOM intact
         // and generates the equivalent anonymous UA content in the box tree.
@@ -1755,21 +1759,47 @@ impl Builder<'_> {
         }))))
     }
 
-    /// Build a list of child node ids into box-level `Built`s: text runs become
-    /// anonymous inline text, elements build (with `display:contents` and
-    /// `<slot>` hoists flattened in), and a closed `<details>` keeps only its
-    /// first `<summary>`. Shared by `children` and the `<slot>` projection.
-    fn build_child_list(&mut self, ids: &[NodeId], closed_details: bool) -> Vec<Built> {
+    /// HTML #the-details-and-summary-elements: two internal slots, independent
+    /// of source order. The content box has size and paint containment when
+    /// closed. Its descendants retain their explicitly queried geometry.
+    fn disclosure_children(&mut self, id: NodeId, mut children: Vec<NodeId>) -> Vec<Built> {
+        let mut summary = if let Some(at) = children
+            .iter()
+            .position(|&c| self.dom.is_details_summary(c))
+        {
+            self.build_child_list(&[children.remove(at)])
+        } else {
+            let marker = if self.dom.attr(id, "open").is_some() {
+                "▾"
+            } else {
+                "▸"
+            };
+            vec![Built::Inline(Inline::Text(
+                format!("{marker} Details"),
+                TextOrigin::NONE,
+            ))]
+        };
+        let which = PseudoEl::DetailsContent;
+        let display = self.dom.pseudo_layout_value(id, which, "display");
+        if display.as_deref() == Some("none") {
+            return summary;
+        }
+        let outer = std::mem::replace(&mut self.items_parent, false);
+        let content = self.build_child_list(&children);
+        self.items_parent = outer;
+        if display.as_deref() == Some("contents") {
+            summary.extend(content);
+        } else {
+            let style = BoxStyle::of_pseudo(self.dom, id, which, self.vp);
+            let part = self.assemble(crate::layout2::NO_NODE, style, content, None, None, false);
+            summary.push(Built::Block(Arc::new(part)));
+        }
+        summary
+    }
+
+    fn build_child_list(&mut self, ids: &[NodeId]) -> Vec<Built> {
         let mut out = Vec::new();
-        let mut summary_shown = false;
         for &c in ids {
-            if closed_details {
-                let is_summary = self.dom.tag_name(c) == Some("summary");
-                if !is_summary || summary_shown {
-                    continue;
-                }
-                summary_shown = true;
-            }
             match &self.dom.node(c).data {
                 NodeData::Text(t) if !t.is_empty() => {
                     out.push(Built::Inline(Inline::Text(
@@ -2111,7 +2141,7 @@ impl Builder<'_> {
             return;
         }
         let parent = self.dom.parent_flat(pending[0]);
-        let mut kids = self.build_child_list(&std::mem::take(pending), false);
+        let mut kids = self.build_child_list(&std::mem::take(pending));
         if !kids.iter().any(|child| match child {
             Built::Block(_) => true,
             Built::Inline(inline) => inline_has_content(inline),

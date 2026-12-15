@@ -2065,6 +2065,7 @@ fn clickable_set_in(
                 true
             }
             Some("summary") if dom.is_details_summary(node) => true,
+            Some("details") if dom.has_default_summary(node) => true,
             Some(_) => {
                 dom.attr(node, "onclick").is_some() || dom.attr(node, "role") == Some("button")
             }

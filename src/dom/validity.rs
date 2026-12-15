@@ -814,7 +814,9 @@ impl Dom {
     /// button inputs, hyperlinks, summaries).
     pub(crate) fn has_key_activation(&self, id: NodeId) -> bool {
         match self.tag_name(id) {
-            Some("button" | "summary") => true,
+            Some("button") => true,
+            Some("summary") => self.is_details_summary(id),
+            Some("details") => self.has_default_summary(id),
             Some("a" | "area") => self.attr(id, "href").is_some(),
             Some("input") => matches!(
                 self.input_type(id).as_str(),

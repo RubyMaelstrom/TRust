@@ -109,6 +109,7 @@ impl Dom {
                 into.note_copied_shadow_data(&data);
                 into.shadow_data.insert(id, data);
             }
+            self.details.move_node(id, &mut into.details);
             if let Some(sources) = self.properties.adopted_sources.remove(&id) {
                 into.properties.adopted_sources.insert(id, sources);
             }

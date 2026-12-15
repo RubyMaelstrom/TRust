@@ -378,13 +378,8 @@ impl Dom {
                 "input" => !self
                     .attr(node, "type")
                     .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden")),
-                "summary" => {
-                    self.tag_name(parent) == Some("details")
-                        && self
-                            .child_iter(parent)
-                            .find(|&child| self.tag_name(child) == Some("summary"))
-                            == Some(node)
-                }
+                "summary" => self.is_details_summary(node),
+                "details" => self.has_default_summary(node),
                 _ => self.is_contenteditable_host(node),
             };
             let focusable = (index.is_some() || default || subwidgets.contains(&node))

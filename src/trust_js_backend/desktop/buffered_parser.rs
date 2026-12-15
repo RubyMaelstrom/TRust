@@ -416,6 +416,7 @@ impl BufferedParser {
                 match effect {
                     Effect::Base | Effect::MetaRefresh(_) => {}
                     Effect::Link(node)
+                    | Effect::Details(node)
                     | Effect::Image(node)
                     | Effect::Frame(node)
                     | Effect::StyleClosed(node)
@@ -461,6 +462,10 @@ impl BufferedParser {
                         host_call_trust(ctx, "parserCustomInserted", &[Value::Num(node as f64)]);
                 }
 
+                Effect::Details(node) => {
+                    let _ =
+                        host_call_trust(ctx, "processDetailsChanges", &[Value::Num(node as f64)]);
+                }
                 Effect::Base => {
                     if self.child_context.is_some() {
                         // The child resolves its base through its own Document.
