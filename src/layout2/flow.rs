@@ -2723,7 +2723,7 @@ impl Flow<'_> {
     /// same default when the computed value itself is `auto`.)
     fn iframe_auto_height(&self, b: &BoxNode, s: &BoxStyle, bt: f32, bb: f32) -> Option<f32> {
         (b.node != NO_NODE
-            && (matches!(self.dom.tag_name(b.node), Some("iframe" | "frame"))
+            && (self.dom.is_child_viewport(b.node)
                 || super::tree::embedded_representation(self.dom, b.node)
                     == Some(super::tree::Embedded::Replaced)))
         .then(|| {
@@ -4989,7 +4989,7 @@ impl Flow<'_> {
         // Rendering §15.2/§15.4.1). Its contents never paint through the
         // replaced element's border box even when the iframe's own computed
         // overflow is the initial `visible` value.
-        if matches!(self.dom.tag_name(id), Some("iframe" | "frame")) {
+        if self.dom.is_child_viewport(id) {
             return (true, true);
         }
         let clips = |axis| {
@@ -5024,7 +5024,7 @@ impl Flow<'_> {
         if !cx && !cy {
             return None;
         }
-        if matches!(self.dom.tag_name(f.node), Some("iframe" | "frame")) {
+        if self.dom.is_child_viewport(f.node) {
             let content = f.content_box();
             return Some(Clip {
                 x0: content.x,
@@ -5146,7 +5146,7 @@ impl Flow<'_> {
         // block for the child navigable. `data-trust-frame` is the equivalent
         // presentation wrapper used after serializing that navigable.
         let frame_viewport = f.node != NO_NODE
-            && (matches!(self.dom.tag_name(f.node), Some("iframe" | "frame"))
+            && (self.dom.is_child_viewport(f.node)
                 || self
                     .dom
                     .internal_marker(f.node, "data-trust-frame")

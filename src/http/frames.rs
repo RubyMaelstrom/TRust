@@ -364,6 +364,7 @@ struct Pending {
     base: Url,
     url: Url,
     ancestors: Vec<String>,
+    origins: Vec<url::Origin>,
     encoding: &'static encoding_rs::Encoding,
     policy: crate::referrer_policy::ReferrerPolicy,
     owner: Option<DocumentClient>,
@@ -411,6 +412,7 @@ pub(super) async fn prefetch_frame_documents(
         base: base.clone(),
         url: page.clone(),
         ancestors: vec![strip_fragment(page.as_str()).into()],
+        origins: vec![owner.map_or_else(|| page.origin(), |o| o.client().origin())],
         encoding,
         policy,
         owner: owner.cloned(),
@@ -440,7 +442,20 @@ pub(super) async fn prefetch_frame_documents(
             if !matches!(record.url.scheme(), "about") {
                 ancestors.push(strip_fragment(record.url.as_str()).into());
             }
+            let mut origins = parent.origins.clone();
+            let origin = if record.sandboxed {
+                url::Origin::new_opaque()
+            } else if record.url.scheme() == "about" {
+                origins.last().unwrap().clone()
+            } else {
+                record
+                    .navigation_client
+                    .as_ref()
+                    .map_or_else(|| record.url.origin(), |doc| doc.client().origin())
+            };
+            origins.push(origin);
             queue.push_back(Pending {
+                origins,
                 path: path.clone(),
                 markup: record.markup.clone(),
                 base: record.base.clone(),
@@ -584,7 +599,16 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                 let current = record.initial.as_ref().map(|owner| owner.client());
                 settle_no_content_navigation(response, current.as_ref());
                 let media = response.content_type.split(';').next().unwrap_or("").trim();
+                let destination = if sandboxed {
+                    url::Origin::new_opaque()
+                } else {
+                    response
+                        .service_client
+                        .as_ref()
+                        .map_or_else(|| response.url.origin(), |doc| doc.client().origin())
+                };
                 if !matches!(response.status, 204 | 205)
+                    && embedding::allows(&response.headers, &destination, &parent.origins)
                     && (media.eq_ignore_ascii_case("text/html")
                         || media.eq_ignore_ascii_case("application/xhtml+xml"))
                 {

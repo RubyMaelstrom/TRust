@@ -290,7 +290,7 @@ impl ScrollAreas {
             }
             return Edge::point(0., 0.);
         }
-        let frame = f.node != NO_NODE && matches!(dom.tag_name(f.node), Some("iframe" | "frame"));
+        let frame = f.node != NO_NODE && dom.is_child_viewport(f.node);
         let [top, right, bottom, left] = f.border;
         let content = f.content_box();
         let (x, y, end) = if frame {

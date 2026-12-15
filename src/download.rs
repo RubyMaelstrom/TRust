@@ -402,7 +402,7 @@ fn looks_like_mp3_frame(bytes: &[u8]) -> bool {
         && bytes[2] & 0x0c != 0x0c
 }
 
-fn distinguish_text_or_binary(bytes: &[u8]) -> &'static str {
+pub(crate) fn distinguish_text_or_binary(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0xfe, 0xff])
         || bytes.starts_with(&[0xff, 0xfe])
         || bytes.starts_with(&[0xef, 0xbb, 0xbf])
@@ -417,7 +417,7 @@ fn distinguish_text_or_binary(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn parse_mime(value: &str) -> Option<String> {
+pub(crate) fn parse_mime(value: &str) -> Option<String> {
     let value = value.trim();
     let (raw_essence, parameters) = value.split_once(';').unwrap_or((value, ""));
     let essence = raw_essence.trim().to_ascii_lowercase();

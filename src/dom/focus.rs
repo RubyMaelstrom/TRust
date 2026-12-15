@@ -213,9 +213,9 @@ impl Dom {
         let chains = |focused: Option<NodeId>| {
             let mut focus = FxHashSet::default();
             let mut within = FxHashSet::default();
-            let Some(focused) = focused.filter(|&node| {
-                self.is_valid(node) && !matches!(self.tag_name(node), Some("iframe" | "frame"))
-            }) else {
+            let Some(focused) =
+                focused.filter(|&node| self.is_valid(node) && !self.is_child_viewport(node))
+            else {
                 return (focus, within);
             };
             let mut current = Some(focused);
@@ -457,7 +457,7 @@ impl StyleView<'_> {
             .focused_areas
             .get(&self.nodes.owner_document(id))
             .copied();
-        if focused.is_some_and(|node| matches!(self.tag_name(node), Some("iframe" | "frame"))) {
+        if focused.is_some_and(|node| self.is_child_viewport(node)) {
             return false;
         }
         let mut current = focused;
@@ -476,7 +476,7 @@ impl StyleView<'_> {
         let document = self.nodes.owner_document(id);
         self.state.system_focus
             && self.state.focused_areas.get(&document) == Some(&id)
-            && !matches!(self.tag_name(id), Some("iframe" | "frame"))
+            && !self.is_child_viewport(id)
             && self
                 .state
                 .element_states

@@ -225,7 +225,7 @@ pub(super) fn frame_viewport(
     top_layer: &[TopFrag],
     frame: NodeId,
 ) -> Option<CssRect> {
-    if !matches!(dom.tag_name(frame), Some("iframe" | "frame")) {
+    if !dom.is_child_viewport(frame) {
         return None;
     }
     fn visit(f: &Frag, frame: NodeId, found: &mut Option<CssRect>) {
@@ -369,7 +369,7 @@ fn walk(dom: &Dom, f: &Frag, o: &mut Own, parent: Affine2d, visual: bool) {
             if let Some(size) = f.css_size {
                 o.css_size.insert(f.node, size);
             }
-            if matches!(dom.tag_name(f.node), Some("iframe" | "frame")) {
+            if dom.is_child_viewport(f.node) {
                 // HTML Rendering #the-page: each child Document fits the
                 // embedding element's content box, not its border/padding box.
                 o.frame_viewports.insert(f.node, f.content_box());

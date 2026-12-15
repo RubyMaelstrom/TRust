@@ -530,6 +530,16 @@ pub fn info(bytes: &[u8]) -> Result<ImageInfo, String> {
     Ok(svg.info)
 }
 
+/// HTML #the-object-element. A raster handler must not interpret an SVG
+/// response as a bitmap when its MIME metadata selected a non-XML image.
+/// SVG Documents go through the XML loader and a separate Window.
+pub(crate) fn raster_natural_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if raster_format(bytes).is_none() && cur_hotspot(bytes).is_none() {
+        return None;
+    }
+    natural_size(bytes).ok()
+}
+
 /// The natural dimensions of an image resource, without decoding its pixels
 /// where the format allows. HTML #img-load and #img-error make an image
 /// request completely available once the user agent can determine the image's

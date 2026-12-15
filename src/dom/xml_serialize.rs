@@ -213,6 +213,9 @@ impl<'a> Serializer<'a> {
         map: &PrefixMap,
     ) -> Serialized<()> {
         for child in self.dom.child_iter(parent) {
+            if matches!(self.dom.nodes[child].data, NodeData::Document) {
+                continue;
+            }
             self.node(child, namespace, map)?;
         }
         Ok(())

@@ -137,6 +137,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_inner_html", 1),
     ("__dom_set_inner_html", 4),
     ("__dom_load_frame", 3),
+    ("__dom_embedded", 5),
     ("__dom_resume_frame", 1),
     ("__dom_parsed_style_resources", 1),
     ("__dom_outer_html", 1),

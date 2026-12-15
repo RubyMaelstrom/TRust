@@ -38,6 +38,7 @@ mod counter_styles;
 pub(crate) mod cssom;
 pub(crate) mod custom_registry;
 mod editing;
+mod embedded;
 mod focus;
 mod form_owner;
 pub(crate) mod gauge;
@@ -3712,6 +3713,10 @@ impl Dom {
         // and their tree order change only when an inserted or removed subtree
         // holds a candidate element; unknown changes stay conservative.
         if changed.is_empty()
+            // Creating or destroying an object/embed navigable changes
+            // Window's indexed children even for an unnamed, empty document.
+            || (id.is_some_and(|n|matches!(self.tag_name(n),Some("object" | "embed")))
+                && changed.iter().any(|&n| matches!(self.node(n).data,NodeData::Document)))
             || changed
                 .iter()
                 .any(|&node| self.subtree_has_window_name(node))
@@ -4805,9 +4810,9 @@ impl Dom {
             return false;
         };
         document == self.document()
-            || self.nodes[document].parent.is_some_and(|container| {
-                matches!(self.tag_name(container), Some("iframe" | "frame"))
-            })
+            || self.nodes[document]
+                .parent
+                .is_some_and(|container| self.is_child_viewport(container))
     }
 
     /// Whether `id`'s node document is in quirks mode (DOM #concept-document-quirks).
@@ -4847,7 +4852,7 @@ impl Dom {
     pub(crate) fn resource_cookies_restricted(&self, node: NodeId) -> bool {
         let mut parent = self.parent_flat(node);
         while let Some(id) = parent {
-            if matches!(self.tag_name(id), Some("iframe" | "frame"))
+            if self.is_child_viewport(id)
                 && self
                     .properties
                     .document_cookie_restrictions
@@ -5384,9 +5389,19 @@ impl Dom {
             self.invalidate_detaching_children(parent);
         }
         let mut changed: Vec<NodeId> = self.child_iter(parent).collect();
+        // DOM #concept-node-replace-all only removes light children.
+        // An installed Document is a presentation edge, never fallback
+        // content. Keep its identity, focus, and ownership through the edit.
+        let mut document = None;
         let mut old = self.nodes[parent].first_child;
         while let Some(child) = old {
             old = self.nodes[child].next_sibling;
+            if matches!(self.nodes[child].data, NodeData::Document) {
+                document = Some(child);
+                self.nodes[child].prev_sibling = None;
+                self.nodes[child].next_sibling = None;
+                continue;
+            }
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
             self.reset_auto_content_subtree_observations(child);
@@ -5395,12 +5410,12 @@ impl Dom {
             node.prev_sibling = None;
             node.next_sibling = None;
         }
-        self.nodes[parent].first_child = None;
-        self.nodes[parent].last_child = None;
+        self.nodes[parent].first_child = document;
+        self.nodes[parent].last_child = document;
         self.clear_top_layer_disconnected();
 
         let owner_document = self.nodes[parent].owner_document;
-        let mut previous = None;
+        let mut previous = document;
         for child in new_children {
             let registry_context = self.registry_context_before_insertion(child);
             debug_assert!(self.nodes[child].parent.is_none());
@@ -5710,7 +5725,7 @@ impl Dom {
         if classes.is_empty() {
             return Vec::new();
         }
-        let frame = if document_root && matches!(self.tag_name(root), Some("iframe" | "frame")) {
+        let frame = if document_root && self.is_child_viewport(root) {
             Some(root)
         } else {
             self.frame_owner(root)
@@ -11184,7 +11199,7 @@ impl Dom {
     fn window_name_candidate(&self, node: NodeId) -> Option<(NodeId, bool, &str, &str)> {
         let tag = self.tag_name(node)?;
         let html = self.namespace_uri(node) == Some("http://www.w3.org/1999/xhtml");
-        let frame = html && matches!(tag, "iframe" | "frame");
+        let frame = html && self.is_child_viewport(node);
         let id = self.attr(node, "id").unwrap_or("");
         let name = if html && matches!(tag, "embed" | "form" | "img" | "object") {
             self.attr(node, "name").unwrap_or("")
@@ -11789,7 +11804,7 @@ impl Dom {
             if !self.is_connected(*scope) {
                 continue;
             }
-            let document = if matches!(self.tag_name(*scope), Some("iframe" | "frame")) {
+            let document = if self.is_child_viewport(*scope) {
                 *scope
             } else {
                 self.registration_document(*scope)
@@ -12728,14 +12743,17 @@ impl Dom {
         }
     }
 
-    /// Whether `root`'s shadow-including inclusive subtree holds an `iframe`
-    /// or `frame` element: the navigable containers whose insertion creates
+    /// Whether `root`'s shadow-including inclusive subtree holds a possible
+    /// frame, object or embed: the navigable containers whose insertion creates
     /// and whose removal destroys a child navigable (HTML #the-iframe-element
     /// insertion and removing steps). Every other subtree can skip that work.
     pub(crate) fn shadow_including_subtree_has_frames(&self, root: NodeId) -> bool {
         let mut found = false;
         self.visit_shadow_including_subtree(root, |id| {
-            found = matches!(self.tag_name(id), Some("iframe" | "frame"));
+            found = matches!(
+                self.tag_name(id),
+                Some("iframe" | "frame" | "object" | "embed")
+            );
             !found
         });
         found
@@ -13028,7 +13046,7 @@ impl Dom {
         self.style_view().frame_document(frame)
     }
 
-    /// The nearest iframe/frame whose active nested document contains `id`.
+    /// The navigable container whose active nested document contains `id`.
     ///
     /// Nested documents share this arena for layout, but CSSOM View hit testing
     /// is scoped to one `Document`: a top-level query returns the embedding
@@ -13449,7 +13467,12 @@ impl Dom {
             NodeData::ProcessingInstruction { data, .. } => return data.clone(),
             _ => {}
         }
-        for d in self.descendants(id) {
+        // DOM #concept-descendant-text-content. A navigable container's
+        // presentation edge never joins its child Document to the DOM tree.
+        let mut descendants = self.descendants(id);
+        while let Some(d) = descendants
+            .next_skipping_children(|child| matches!(self.nodes[child].data, NodeData::Document))
+        {
             if let NodeData::Text(t) | NodeData::CData(t) = &self.nodes[d].data {
                 out.push_str(t);
             }
@@ -14386,6 +14409,9 @@ impl Dom {
         if !self.serializes_as_void(id) {
             self.write_serialized_shadow_root(id, MarkupMode::Script, &mut out);
             for c in self.child_iter(self.content_target(id)) {
+                if matches!(self.nodes[c].data, NodeData::Document) {
+                    continue;
+                }
                 self.serialize_node_inner(c, None, MarkupMode::Script, &mut out);
             }
         }
@@ -14444,6 +14470,9 @@ impl Dom {
                 return out;
             }
             for c in self.child_iter(self.content_target(id)) {
+                if matches!(self.nodes[c].data, NodeData::Document) {
+                    continue;
+                }
                 self.serialize_node_inner(c, None, MarkupMode::Script, &mut out);
             }
             out
@@ -15332,7 +15361,7 @@ impl Dom {
                 // content realizes, and preserve the nested BODY as a separate
                 // formatting box when it does. Putting BODY's children directly
                 // in the viewport loses its display/flex/alignment semantics.
-                if !js_serialization && matches!(tag, "iframe" | "frame") {
+                if !js_serialization && self.is_child_viewport(id) {
                     out.push_str("<div data-trust-frame=\"\" style=\"");
                     out.push_str(&escape_attr(&self.serialized_frame_wrapper_style(id)));
                     out.push_str("\">");
@@ -15364,6 +15393,9 @@ impl Dom {
                 if !js_serialization && tag == "frameset" {
                     let element = self.write_serialized_frameset_open(id, out);
                     for c in self.child_iter(id) {
+                        if js_serialization && matches!(self.nodes[c].data, NodeData::Document) {
+                            continue;
+                        }
                         self.serialize_node_inner(c, host, mode, out);
                     }
                     out.push_str("</");
@@ -15452,6 +15484,9 @@ impl Dom {
                         self.write_serialized_shadow_root(id, mode, out);
                     }
                     for c in self.child_iter(id) {
+                        if js_serialization && matches!(self.nodes[c].data, NodeData::Document) {
+                            continue;
+                        }
                         self.serialize_node_inner(c, host, mode, out);
                     }
                 }
@@ -15518,7 +15553,7 @@ impl Dom {
         // Retain the iframe's replaced viewport and the nested document BODY as
         // distinct boxes (see the static serializer + `frame_body`). This also
         // keeps an empty/unrealized iframe's normal replaced-element footprint.
-        if matches!(tag, "iframe" | "frame") {
+        if self.is_child_viewport(id) {
             out.push_str("<div data-trust-frame=\"\"");
             // An iframe can itself be in the top layer (Fullscreen API's
             // container chain) or be the blocking element's descendant.
@@ -16647,7 +16682,10 @@ impl<'a> StyleView<'a> {
         }
         let document = self.nodes.owner_document(id);
         if let Some(parent) = self.nodes.try_parent(document)?
-            && matches!(self.tag_name(parent), Some("iframe" | "frame"))
+            && matches!(
+                self.tag_name(parent),
+                Some("iframe" | "frame" | "object" | "embed")
+            )
         {
             return Some(parent);
         }

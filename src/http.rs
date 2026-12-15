@@ -31,6 +31,7 @@ mod alt_svc;
 mod body_stream;
 mod content_coding;
 pub(crate) mod cookie_store;
+pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
 pub(crate) mod response_cache;

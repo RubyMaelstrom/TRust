@@ -29,6 +29,8 @@ mod audio_worklet_host;
 mod content_visibility_host;
 #[path = "cookie_store_host.rs"]
 mod cookie_store_host;
+#[path = "embedded_host.rs"]
+mod embedded_host;
 #[path = "font_loading_host.rs"]
 mod font_loading_host;
 #[path = "geometry_host.rs"]
@@ -6437,7 +6439,12 @@ mod desktop {
                 .borrow()
                 .flat_descendants(dom.borrow().document())
                 .into_iter()
-                .any(|node| matches!(dom.borrow().tag_name(node), Some("iframe" | "frame")));
+                .any(|node| {
+                    matches!(
+                        dom.borrow().tag_name(node),
+                        Some("iframe" | "frame" | "object" | "embed")
+                    )
+                });
         if let Some(client) = &env.service_client {
             state.realm_origins.insert(0, client.client().origin());
             state
@@ -16637,6 +16644,166 @@ mod desktop {
             }
         }
 
+        #[tokio::test]
+        async fn embedded_object_raster_and_document_replace_fallback_without_losing_it() {
+            let html = r##"<!doctype html><body><output id=result></output>
+                <object id=host><span id=fb>Fallback</span></object>
+                <script>
+                    const o = document.getElementById("host"), fb = document.getElementById("fb"), seen = [];
+                    const report = data => document.getElementById("result").textContent = "done " + data;
+                    o.onerror = e => {
+                        seen.push(e.type, e.isTrusted, o.contentWindow === null, !!fb.offsetWidth, fb.parentNode===o);
+                        report(seen.join("|"));
+                    };
+                    o.onload = e => {
+                        try {
+                            if (!seen.length) {
+                                seen.push(e.type,o.contentDocument===null,o.contentWindow===null,o.getSVGDocument()===null,
+                                    o.offsetWidth,fb.offsetWidth);
+                                o.data = "about:blank";
+                            } else {
+                                seen.push(e.type,o.contentDocument.URL, o.contentWindow.document === o.contentDocument,
+                                    o.contentDocument.defaultView === o.contentWindow, o.childNodes.length,
+                                    o.textContent,fb.offsetWidth);
+                                o.data = "data:image/png,invalid";
+                            }
+                        } catch (err) {report(String(err));}
+                    };
+                    // Superseded before setup. It must never expose this invalid resource.
+                    o.data = "data:image/png,bad";
+                    o.data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+                </script>"##;
+            let mut env = PageEnv::bare("https://example.org/");
+            env.net = Some(tokio::runtime::Handle::current());
+            assert_eq!(
+                page_result(html, env).await,
+                "load|true|true|true|1|0|load|about:blank|true|true|1|Fallback|0|error|true|true|true|true"
+            );
+        }
+
+        #[tokio::test]
+        async fn embedded_svg_getters_are_scoped_to_the_loaded_document_and_its_origin() {
+            let html = r##"<!doctype html><body><output id=result></output><script>
+                const svg='<svg xmlns="http://www.w3.org/2000/svg" width="52" height="18"></svg>';
+                const url=URL.createObjectURL(new Blob([svg], {type:"image/svg+xml"}));
+                const els=[];
+                let count=0;
+                for (const tag of ["embed","object","iframe","object"]) {
+                    const el=document.createElement(tag);
+                    el.onload = () => count++;
+                    el[tag === "object" ? "data" : "src"]=els.length===3?"data:image/svg+xml,"+encodeURIComponent(svg):url;
+                    els.push(el);document.body.appendChild(el);
+                }
+                window.onload=()=>{
+                    const [e,o,f,opaque]=els;
+                    let report;
+                    try {
+                        report=[count,e.getSVGDocument()?.documentElement.localName,o.getSVGDocument()===o.contentDocument,
+                            f.getSVGDocument()===f.contentDocument,opaque.getSVGDocument()===null,opaque.contentDocument===null,
+                            !!opaque.contentWindow,"contentWindow" in e,e.scrollWidth,e.scrollHeight].join("|");
+                    } catch (err) {report=String(err);}
+                    document.getElementById("result").textContent = "done " + report;
+                };
+            </script>"##;
+            let mut env = PageEnv::bare("https://example.org/");
+            env.net = Some(tokio::runtime::Handle::current());
+            assert_eq!(
+                page_result(html, env).await,
+                "4|svg|true|true|true|true|true|false|52|18"
+            );
+        }
+
+        #[tokio::test]
+        async fn embedded_document_owns_its_markup_while_fallback_is_edited() {
+            let html = r##"<!doctype html><body><output></output>
+                <object data="about:blank"><b>Alt</b></object>
+                <script>
+                    const o = document.querySelector("object");
+                    o.onload = () => {
+                        const doc=o.contentDocument, result=[];
+                        const report = () => result.push(o.innerHTML, o.getHTML(), o.textContent,
+                            o.childNodes.length, o.firstChild.nodeName, o.lastChild.nodeName,
+                            doc===o.contentDocument, doc.body.textContent);
+                        doc.body.textContent="Child";
+                        report();
+                        o.innerHTML="<i>New</i>"; report();
+                        o.textContent="Third"; report();
+                        document.querySelector("output").textContent = "done "+result.join("|");
+                    };
+                </script>"##;
+            let mut env = PageEnv::bare("https://example.org/");
+            env.net = Some(tokio::runtime::Handle::current());
+            assert_eq!(
+                page_result(html, env)
+                    .await
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">"),
+                "<b>Alt</b>|<b>Alt</b>|Alt|1|B|B|true|Child|<i>New</i>|<i>New</i>|New|1|I|I|true|Child|Third|Third|Third|1|#text|#text|true|Child"
+            );
+        }
+
+        #[tokio::test]
+        async fn embedded_object_honors_response_policy_and_delivers_child_script_before_load() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let parent = format!("http://{}/page", server.local_addr().unwrap());
+            let serve = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = server.accept().await.unwrap();
+                    let mut buf = [0u8; 8192];
+                    let mut n = 0;
+                    while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        let consumed = stream.read(&mut buf[n..]).await.unwrap();
+                        assert!(consumed > 0);
+                        n += consumed;
+                    }
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let allowed = request.starts_with("get /ok ");
+                    let csp = if allowed {
+                        "Content-Security-Policy: frame-ancestors 'self'\r\n"
+                    } else {
+                        ""
+                    };
+                    let body = if allowed {
+                        "<!doctype html><p>Inner</p><script>parent.called++</script>"
+                    } else {
+                        "<script>parent.called+=10</script>"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\n{csp}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    requests.push(request);
+                }
+                requests
+            });
+            let html = r##"<!doctype html><body><output></output>
+              <script>window.called=0;let state="";</script>
+              <object id=x data="/blocked" onerror="state='blocked'"><b>Fallback</b></object>
+              <embed src="/ok" id=e>
+              <script>
+              onload=()=>document.querySelector("output").textContent="done "+[state,window.called,window.length,
+                  document.getElementById("x").contentDocument===null,window[0]?.document.querySelector("p").textContent].join("|");
+              </script>"##;
+            let mut env = PageEnv::bare(&parent);
+            env.net = Some(tokio::runtime::Handle::current());
+            assert_eq!(page_result(html, env).await, "blocked|1|1|true|Inner");
+            let requests = serve.await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.contains("sec-fetch-dest: object"))
+            );
+            assert!(requests.iter().any(|r| r.contains("sec-fetch-dest: embed")));
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r.contains("sec-fetch-mode: navigate"))
+            );
+        }
+
         async fn hyperlink_offer(html: &str, url: &str) -> Box<crate::download::DownloadOffer> {
             let mut env = PageEnv::bare(url);
             env.net = Some(tokio::runtime::Handle::current());
@@ -19542,6 +19709,7 @@ host_functions! {
     ("__dom_scroll_get", 2, guarded_scroll_get, [0]),
     ("__dom_scroll_set", 3, guarded_scroll_set, [0]),
     ("__dom_load_frame", 3, guarded_load_frame, [0]),
+    ("__dom_embedded", 5, guarded_embedded, [0]),
     ("__dom_resume_frame", 1, guarded_resume_frame, [0]),
     ("__dom_parsed_style_resources", 1, guarded_parsed_style_resources, [0]),
     ("__cookie_get", 3, host_cookie_get, []),
@@ -20529,6 +20697,7 @@ node_access_guards! {
     guarded_media_load = media_host::load, [0], Invalidate;
     guarded_media_control = media_host::control, [0], Invalidate;
     guarded_media_attach = media_host::attach, [0], Invalidate;
+    guarded_embedded = embedded_host::call, [0], Throw;
     guarded_load_frame = host_load_frame, [0], Invalidate;
     guarded_resume_frame = host_resume_frame, [0], Invalidate;
     guarded_parsed_style_resources = host_parsed_style_resources, [0], Invalidate;
@@ -20560,7 +20729,7 @@ fn guarded_detach<'s>(
         host_arg_node(&dom, args, 0)
             .filter(|&node| matches!(dom.node(node).data, NodeData::Document))
             .and_then(|document| dom.node(document).parent)
-            .filter(|&parent| matches!(dom.tag_name(parent), Some("iframe" | "frame")))
+            .filter(|&parent| dom.is_child_viewport(parent))
     };
     match container {
         Some(container) => {
@@ -22179,12 +22348,16 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     };
     let client = request_context_url(ctx, context);
     let cookie_context = cookie_context_for_id(ctx, context);
-    let destination =
-        if node.is_some_and(|node| host_dom(ctx).borrow().tag_name(node) == Some("frame")) {
-            "frame"
-        } else {
-            "iframe"
-        };
+    let destination = {
+        let dom = host_dom(ctx);
+        let dom = dom.borrow();
+        match node.and_then(|id| dom.tag_name(id)) {
+            Some("frame") => "frame",
+            Some("embed") => "embed",
+            Some("object") => "object",
+            _ => "iframe",
+        }
+    };
     let state = ctx.host_mut::<HostState>()?;
     let (handle, cache, mut request) = prepare_client_request(
         state,
@@ -22376,6 +22549,65 @@ fn navigation_result_value<'s>(
     target: &str,
     destination: &str,
 ) -> Result<Value<'s>, Value<'s>> {
+    // HTML #process-a-navigate-response. Apply restrictions to navigable
+    // documents before exposing the response to the child realm. A raster
+    // object is an image, not a navigation.
+    if let Some(container) = node
+        && details.response.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("content-security-policy")
+                || k.eq_ignore_ascii_case("x-frame-options")
+        })
+    {
+        let media = details
+            .response
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let image = destination == "object"
+            && media.starts_with("image/")
+            && !crate::js::is_xml_mime_type(&media);
+        if !image && let Some(state) = ctx.host_mut::<HostState>() {
+            let (mut context, sandboxed) = {
+                let dom = state.dom.borrow();
+                let Some(context) = node_window_context(state, &dom, container) else {
+                    return Ok(Value::Null);
+                };
+                let sandboxed = dom.tag_name(container) == Some("iframe")
+                    && dom.attr(container, "sandbox").is_some_and(|tokens| {
+                        !tokens
+                            .split_ascii_whitespace()
+                            .any(|s| s.eq_ignore_ascii_case("allow-same-origin"))
+                    });
+                (context, sandboxed)
+            };
+            let mut ancestors = Vec::new();
+            loop {
+                ancestors.push(realm_origin(state, context));
+                let Some(&parent) = state.window_parents.get(&context) else {
+                    break;
+                };
+                if parent == context || ancestors.len() > state.window_parents.len() {
+                    break;
+                }
+                context = parent;
+            }
+            let origin = if sandboxed {
+                url::Origin::new_opaque()
+            } else {
+                details.response.service_client.as_ref().map_or_else(
+                    || details.response.url.origin(),
+                    |doc| doc.client().origin(),
+                )
+            };
+            if !crate::http::embedding::allows(&details.response.headers, &origin, &ancestors) {
+                crate::http::settle_aborted_navigation(&mut details.response, None);
+                return Ok(Value::Null);
+            }
+        }
+    }
     let current = ctx.host::<HostState>().and_then(|state| {
         let context = match node {
             Some(node) => state
@@ -23839,7 +24071,7 @@ fn host_create_window_realm<'s>(
         let Some(frame_id) = host_arg_node(&dom, args, 1) else {
             return Err(ctx.make_error("InvalidStateError", "invalid navigable container"));
         };
-        if !matches!(dom.tag_name(frame_id), Some("iframe" | "frame")) {
+        if !dom.is_child_viewport(frame_id) {
             return Err(ctx.make_error("InvalidStateError", "invalid navigable container"));
         }
         frame_id
@@ -32115,7 +32347,10 @@ fn host_set_inner_html<'s>(
         return Ok(Value::Bool(true));
     }
     dom.replace_all_children(target, nodes);
-    let resources = dom.connected_insertion_resources(dom.child_iter(target));
+    let resources = dom.connected_insertion_resources(
+        dom.child_iter(target)
+            .filter(|&child| !matches!(dom.node(child).data, NodeData::Document)),
+    );
     drop(dom);
     Ok(host_fragment_resource_ids(ctx, resources))
 }
@@ -32616,7 +32851,12 @@ fn host_rendering_frames<'s>(
         let mut ids = host_arg_node(&dom, args, 0)
             .map(|root| dom.shadow_including_subtree(root))
             .unwrap_or_default();
-        ids.retain(|&id| matches!(dom.tag_name(id), Some("iframe" | "frame")));
+        ids.retain(|&id| {
+            matches!(
+                dom.tag_name(id),
+                Some("iframe" | "frame" | "object" | "embed")
+            ) && dom.is_html_element(id)
+        });
         ids
     };
     Ok(host_ids_array(ctx, ids))
@@ -34425,16 +34665,15 @@ fn host_rect<'s>(
         if id.is_none_or(|id| !dom.is_connected(id)) {
             return Ok(Value::Null);
         }
-        let top_level_frame = id.is_some_and(|id| {
-            matches!(dom.tag_name(id), Some("iframe" | "frame")) && dom.frame_owner(id).is_none()
-        });
+        let top_level_frame =
+            id.is_some_and(|id| dom.is_child_viewport(id) && dom.frame_owner(id).is_none());
         // A nested Document's node also projects its container's content-box
         // origin; viewport requests and tables retain the complete projection.
         let requested_box = id.filter(|&id| {
             !matches!(
                 args.get(1).map(|value| value.kind()),
                 Some(ValueKind::Bool(true))
-            ) && !matches!(dom.tag_name(id), Some("iframe" | "frame"))
+            ) && !dom.is_child_viewport(id)
                 && !dom
                     .computed_value_resolved(id, "display")
                     .is_some_and(|display| display.contains("table"))
@@ -34823,7 +35062,7 @@ fn queue_element_scroll(ctx: &mut Ctx<'_>, node: crate::dom::NodeId) {
     let dom = host_dom(ctx);
     let (target, viewport) = {
         let dom = dom.borrow();
-        if matches!(dom.tag_name(node), Some("iframe" | "frame"))
+        if dom.is_child_viewport(node)
             && let Some(document) = dom.frame_document(node)
         {
             (
@@ -48737,7 +48976,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 293, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 294, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

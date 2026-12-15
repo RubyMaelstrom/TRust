@@ -61,6 +61,13 @@ pub(crate) fn embedded_natural(dom: &Dom, node: NodeId) -> Option<(f32, f32)> {
         .then(|| dom.canvas_size(node))
         .flatten()
         .or_else(|| media.then(|| dom.media_natural_size(node)).flatten())
+        .or_else(|| {
+            if !replacement && matches!(dom.tag_name(node), Some("object" | "embed")) {
+                dom.embedded_image(node).map(|(_, size)| size)
+            } else {
+                None
+            }
+        })
         .map(|(w, h)| (w as f32, h as f32))
 }
 
@@ -530,6 +537,48 @@ fn svg_view_box_ratio(url: Option<&str>) -> Option<f32> {
 pub(super) fn is_inline_svg(dom: &Dom, node: NodeId) -> bool {
     dom.tag_name(node) == Some("svg")
         && dom.namespace_uri(node) == Some("http://www.w3.org/2000/svg")
+}
+
+/// SVG 2 #SizingSVGInCSS and CSS Images 3 #default-sizing. Percentages
+/// and auto have no intrinsic length. Resolve the omitted dimension from
+/// the viewBox ratio or contain it inside the default 300 by 150 rectangle.
+pub(super) fn svg_document_size(
+    dom: &Dom,
+    svg: NodeId,
+    outer: &super::style::BoxStyle,
+    vp: Vp,
+) -> (f32, f32) {
+    let units = Units::of(dom, svg);
+    let length = |name| {
+        dom.author_cascades(svg, name)
+            .then(|| dom.computed_value_resolved(svg, name))
+            .flatten()
+            .as_deref()
+            .or_else(|| dom.attr(svg, name))
+            .and_then(|v| Len::parse(v, units, vp)?.resolve(None))
+            .filter(|n| *n >= 0.)
+    };
+    let (w, h) = (length("width"), length("height"));
+    let ratio = match (w, h) {
+        (Some(w), Some(h)) if h > 0. && w > 0. => Some(w / h),
+        _ => inline_svg_ratio(dom, svg),
+    };
+    let (ow, oh) = (outer.width.resolve(None), outer.height.resolve(None));
+    if let Some(ratio) = ratio.filter(|r| r.is_finite() && *r > 0.) {
+        match (ow, oh) {
+            (Some(w), _) => return (w, w / ratio),
+            (_, Some(h)) => return (h * ratio, h),
+            _ => {}
+        }
+        if let Some(w) = w {
+            return (w, w / ratio);
+        }
+        if let Some(h) = h {
+            return (h * ratio, h);
+        }
+        return ((150. * ratio).min(300.), (300. / ratio).min(150.));
+    }
+    (w.unwrap_or(300.), h.unwrap_or(150.))
 }
 
 /// SVG 2 §8.12: an inline `svg` retains its exact `viewBox` ratio.

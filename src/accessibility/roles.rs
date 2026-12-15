@@ -286,6 +286,8 @@ impl Role {
             "iframe" | "frame" => Frame,
             "audio" => Audio,
             "video" => Video,
+            "object" | "embed" if dom.is_child_viewport(id) => Frame,
+            "object" | "embed" if dom.embedded_image(id).is_some() => Image,
             "object" | "embed" => EmbeddedObject,
             _ if field.is_some_and(|f| matches!(f.kind, FieldKind::Textarea)) => Textarea,
             _ => Generic,

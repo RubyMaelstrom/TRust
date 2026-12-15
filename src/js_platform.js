@@ -1842,6 +1842,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const id of __dom_rendering_frames(nodeIds.get(root))) {
             const frame = wrap(id);
             if (!frame || !frame.isConnected || frame.ownerDocument !== root.ownerDocument) continue;
+            if (embeddedTag(frame)) { queueEmbedded(frame); continue; }
             const src = frame.getAttribute("src");
             const blank = frame.getAttribute("srcdoc") === null &&
                 (src === null || src.trim() === "");
@@ -2898,9 +2899,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameNavigationURLs.delete(frame);
         frameBlobOrigins.delete(frame);
         let descendants = [];
-        try { descendants = internalsOf(frame).contentDoc ? internalsOf(frame).contentDoc.querySelectorAll("iframe, frame") : []; } catch (e) {}
+        try { descendants = internalsOf(frame).contentDoc ? internalsOf(frame).contentDoc.querySelectorAll("iframe, frame, object, embed") : []; } catch (e) {}
         for (let i = descendants.length - 1; i >= 0; i--)
-            destroyFrameNavigable(descendants[i]);
+            if (embeddedTag(descendants[i])) discardEmbedded(descendants[i]);
+            else destroyFrameNavigable(descendants[i]);
         const pending = internalsFor(frame).trustPendingNavigationReservations;
         if (pending) {
             for (const reservation of pending.slice())
@@ -2945,11 +2947,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML's navigable destruction is an internal tree operation. Do not
         // call author-overridable querySelectorAll/contains during textContent
         // or child replacement (forms may also have named-property collisions).
-        const descendants = __dom_query(nodeIds.get(root), "iframe, frame", false)[0];
+        const descendants = __dom_query(nodeIds.get(root), "iframe, frame, object, embed", false)[0];
         for (const id of descendants) {
             const frame = wrap(id);
             const owner = frameOwnerForNode(frame);
-            if (!owner || !__dom_contains(nodeIds.get(root), nodeIds.get(owner))) destroyFrameNavigable(frame);
+            if (!owner || !__dom_contains(nodeIds.get(root), nodeIds.get(owner))) {
+                if (embeddedTag(frame)) discardEmbedded(frame);
+                else destroyFrameNavigable(frame);
+            }
         }
     }
     function destroyFrameNavigablesIn(root) {
@@ -2958,6 +2963,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // without a navigable container.
         const rootId = nodeIds.get(root);
         if (typeof rootId === "number" && !__dom_has_frames(rootId)) return;
+        if (embeddedTag(root)) discardEmbedded(root);
         if (internalsFor(root).trustLN === "iframe" || internalsFor(root).trustLN === "frame") {
             destroyFrameNavigable(root);
             return;
@@ -5209,6 +5215,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     };
     trust.updateCssTransitions = function () {
+        refreshEmbedded();
         trust.dispatchCssTransitionEvents(__dom_transition_events());
         trust.dispatchCssAnimationEvents(__dom_animation_events());
     };
@@ -5285,6 +5292,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         trust.pendingFrameNavigationTasks = Math.max(
             0, trust.pendingFrameNavigationTasks - 1);
+        if (!trust.pendingFrameNavigationTasks && frameLoadWaiters.length)
+            for (const resume of frameLoadWaiters.splice(0)) __queue_dom_task(resume);
     }
     function retireFrameNavigation(frame, generation) {
         const pending = frame && internalsFor(frame).trustPendingNavigationReservations;
@@ -5514,7 +5523,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return childWindow;
     }
-    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false) {
+    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null) {
         if (!resuming) {
             const loading = __clockNow();
             if (!navigationTiming) {
@@ -5574,7 +5583,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     frameResponsePolicies.delete(frame);
                     internalsFor(frame).contentRealmWindow = initialWindow;
                     internalsFor(frame).contentDoc = initialWindow.document;
-                    trustOf(initialWindow).finishParsedFrameLoad(nodeIds.get(frame), generation);
+                    trustOf(initialWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument);
                     return;
                 }
             } catch (e) {
@@ -5590,10 +5599,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // fallback below.
         const childWindow = createFrameWindowRealm(frame, frameUrl, contentType, navigationTiming);
         if (childWindow) {
-            trustOf(childWindow).finishParsedFrameLoad(nodeIds.get(frame), generation);
+            trustOf(childWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument);
             return;
         }
-        finishParsedFrameLoad(frame, generation);
+        finishParsedFrameLoad(frame, generation, mediaDocument);
     }
 
     // HTML #read-text and MIME Sniffing §4.6: navigation to a JavaScript,
@@ -5612,7 +5621,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // is the response's bytes, or text already decoded as UTF-8.
     function loadFrameResource(frame, body, contentType, url, generation, referrer = "", navigationTiming = null) {
         const essence = String(contentType || "text/html").split(";", 1)[0].trim().toLowerCase();
-        if (essence === "text/html" || isXmlMime(essence) || isTextDocumentType(essence)) {
+        if (essence.startsWith("video/") || essence.startsWith("audio/") || essence === "application/ogg") {
+            // HTML #read-media. Install a normal controls host and hand its
+            // request the navigation bytes. No extra GET or URL interpolation
+            // into markup is necessary. Playback remains user-initiated.
+            const tag = essence.startsWith("audio/") ? "audio" : "video";
+            const markup = '<!doctype html><style>html,body,video,audio{margin:0;width:100%;height:100%}</style><body><'
+                + tag + ' controls preload="none"></' + tag + '>';
+            loadFrameMarkup(frame, markup, url, url, generation, referrer, essence, navigationTiming,
+                "UTF-8", false, {tag, url, type:contentType, bytes:body});
+        } else if (essence === "text/html" || isXmlMime(essence) || isTextDocumentType(essence)) {
             let text = body, encoding = "UTF-8";
             if (typeof body !== "string") {
                 // HTML #read-html / #read-text: decode with the encoding
@@ -5631,12 +5649,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
 
-    function finishParsedFrameLoad(frame, generation) {
+    function finishParsedFrameLoad(frame, generation, mediaDocument = null) {
         ftrace("finishParsedFrameLoad frame=" + nodeIds.get(frame));
         // A cross-document navigation creates a new Document object. All
         // access paths within this navigation must subsequently return that
         // same object (Web IDL interface identity / Window.document).
         internalsFor(frame).contentDoc = frameDocument(frame);
+        if (mediaDocument) {
+            const host = frameDocument(frame).querySelector(mediaDocument.tag);
+            if (host) {
+                internalsFor(host).mediaDocument = mediaDocument;
+                host.setAttribute("src", mediaDocument.url);
+            }
+        }
         if (cfg.resumedDocument && frame === realmRootFrame) {
             queueFrameNavigationsIn(frameDocument(frame));
             // HTML #current-document-readiness: this Document completed
@@ -5675,8 +5700,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let stylesDone = false;
         let domContentLoaded = false;
         let imagesDone = false;
+        let awaitingFrames = false;
         function maybeFinishLoad() {
             if (!stillCurrent() || !domContentLoaded || !allScriptsDone || !stylesDone || !imagesDone) return;
+            if (frame === realmRootFrame && trust.pendingFrameNavigationTasks) {
+                if (!awaitingFrames) frameLoadWaiters.push(function () { awaitingFrames = false; maybeFinishLoad(); });
+                awaitingFrames = true;
+                return;
+            }
             fireFrameLoad(frame, generation);
         }
         loadFrameStyles(frame, function () {
@@ -5709,14 +5740,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             maybeFinishLoad();
         }, startParserImages);
     }
-    trust.finishParsedFrameLoad = function (frameId, generation) {
+    trust.finishParsedFrameLoad = function (frameId, generation, mediaDocument = null) {
         frameId = Number(frameId);
         const frame = realmRootFrame && nodeIds.get(realmRootFrame) === frameId
             ? realmRootFrame : wrap(frameId);
         if (!frame) return false;
         internalsFor(frame).contentRealmWindow = g;
         internalsFor(frame).contentDoc = frameDocument(frame);
-        finishParsedFrameLoad(frame, Number(generation));
+        finishParsedFrameLoad(frame, Number(generation), mediaDocument);
         return true;
     };
     // "Process the iframe attributes". The initialInsertion / re-process cases
@@ -5733,7 +5764,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // be resurrected by that stale task.
         if (!frame || !frame.isConnected) return;
         const ln = frame.localName;
-        if (ln !== "iframe" && ln !== "frame") return;
+        if (ln !== "iframe" && ln !== "frame" && !(embeddedTag(frame) && frameNavigationURLs.get(frame)?.location)) return;
         const navigationURL = frameNavigationURLs.get(frame);
         frameNavigationURLs.delete(frame);
         const locationNavigation = !!navigationURL?.location;
@@ -5797,8 +5828,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (typeof result === "string" && frame.getAttribute("src") === oldSrc) {
                 loadFrameMarkup(frame, result, frameBaseURL(frame), frameURLFor(frame), generation);
-            } else {
+            } else if (!locationNavigation) {
                 fireFrameLoad(frame, generation);
+            } else {
+                retireFrameNavigation(frame, generation);
+                internalsFor(frame).trustLoadGeneration = generation - 1;
             }
             return;
         }
@@ -5892,14 +5926,196 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameResponsePolicies.set(frame, typeof r[9] === "string" ? r[9] : "");
         loadFrameResource(frame, body, r[1], finalURL, generation, r[6] || "", r[7]);
     }
+    // HTML #the-object-element, #the-embed-element. These are resource
+    // consumers first. Only a committed Document creates a navigable.
+    // Keep the fallback DOM connected and separate from that Document.
+    const embeddedElements = new Set();
+    const embeddedRecords = new WeakMap();
+    let embeddedEpoch = -1;
+    function embeddedTag(element) {
+        const name = internalsOf(element).trustLN ?? htmlElementName(element);
+        return (name === "object" || name === "embed") && htmlElementName(element) === name;
+    }
+    function embeddedBlocked(element) {
+        for (let node = element.parentElement; node; node = node.parentElement) {
+            if (node.localName !== "object") continue;
+            const parent = embeddedRecords.get(node);
+            if (parent ? parent.mode !== "fallback" : node.getAttribute("data")) return true;
+        }
+        return false;
+    }
+    function embeddedEligible(element) {
+        return element.isConnected && documentFullyActive(element.ownerDocument)
+            && !embeddedBlocked(element) && __dom_embedded(nodeIds.get(element), "rendered");
+    }
+    function embeddedChildren(element) {
+        // A change in what an ancestor object represents can enable/disable
+        // each of its embedded descendants. Never traverse child Documents.
+        if (element.localName !== "object" || !element.firstChild) return;
+        for (const id of __dom_rendering_frames(nodeIds.get(element))) {
+            if (id === nodeIds.get(element)) continue;
+            const child = wrap(id);
+            if (child && embeddedTag(child) && child.ownerDocument === element.ownerDocument)
+                queueEmbedded(child);
+        }
+    }
+    function refreshEmbedded() {
+        if (!embeddedElements.size) return;
+        const epoch = __dom_epoch();
+        if (embeddedEpoch === epoch) return;
+        embeddedEpoch = epoch;
+        for (const element of embeddedElements) {
+            if (!element.isConnected) discardEmbedded(element);
+            else queueEmbedded(element);
+        }
+    }
+    function closeEmbeddedDocument(element) {
+        const meta = internalsOf(element);
+        if (!meta.contentDoc && !meta.contentRealmWindow) return;
+        const child = meta.contentRealmWindow;
+        const control = child && trustOf(child);
+        if (control && control !== trust && !control.unloading())
+            control.unloadTree();
+        destroyFrameNavigable(element);
+    }
+    function discardEmbedded(element) {
+        const old = embeddedRecords.get(element);
+        embeddedRecords.delete(element);
+        embeddedElements.delete(element);
+        if (old && old.pending) retireFrameNavigationReservation(element, old.pending);
+        closeEmbeddedDocument(element);
+        __dom_embedded(nodeIds.get(element), "clear");
+    }
+    function embeddedAttribute(element, name) {
+        if (!element.isConnected) return;
+        if (element.localName === "embed" ? name === "src" || name === "type"
+            : name === "classid" || (!element.hasAttribute("classid")
+                && (name === "data" || (name === "type" && !element.hasAttribute("data")))))
+            queueEmbedded(element, true);
+    }
+    function queueEmbedded(element, force = false) {
+        const tag = htmlElementName(element);
+        if ((tag !== "object" && tag !== "embed") || !element.isConnected) return;
+        const id = nodeIds.get(element);
+        const enabled = embeddedEligible(element);
+        let state = embeddedRecords.get(element);
+        if (state && !force && enabled === state.enabled) return;
+        embeddedElements.add(element);
+        // The newest queued setup supersedes any earlier task or fetch.
+        if (state && state.pending) retireFrameNavigationReservation(element, state.pending);
+        const raw = element.getAttribute(tag === "object" ? "data" : "src");
+        const parsed = raw ? encodingParseForNode(raw,element) : null;
+        const url = parsed && parsed[0];
+        const blob = parsed && parsed[1] === "blob:" ? blobURLEntry(withoutHash(url)) : null;
+        const reservation = {active:true, generation:null};
+        trust.pendingFrameNavigationTasks++;
+        state = {enabled, mode:enabled && raw ? "pending" : "fallback", pending:reservation};
+        embeddedRecords.set(element,state);
+        const current = () => embeddedRecords.get(element) === state && element.isConnected;
+        function retire() {
+            state.pending = null;
+            retireFrameNavigationReservation(element,reservation);
+        }
+        function event(type) {
+            if (current()) dispatch(element,createTrustedEvent(Event,type),false);
+        }
+        function fallback(failed) {
+            if (!current()) { retire(); return; }
+            closeEmbeddedDocument(element);
+            if (current()) {
+                __dom_embedded(id,"clear");
+                state.mode = "fallback";
+                embeddedChildren(element);
+                if (failed) event(tag === "object" ? "error" : "load");
+            }
+            retire();
+        }
+        function consume(response) {
+            if (!current()) { retire(); return; }
+            if (!embeddedEligible(element)) { state.enabled = false; fallback(false); return; }
+            if (!response || (tag === "object" && (response[0] < 200 || response[0] > 299))) {
+                fallback(true);
+                return;
+            }
+            if (response[8]) trust.recordResourceTiming(response[8]);
+            const target = response[5] || url;
+            const bytes = response[3] instanceof ArrayBuffer || ArrayBuffer.isView(response[3])
+                ? response[3] : (response[2] || "");
+            const mime = __dom_embedded(id,"response",response[1] || "",bytes,target);
+            if (!mime || mime === "unsupported") { fallback(!mime && tag === "object"); return; }
+            if (mime === "image") {
+                closeEmbeddedDocument(element);
+                if (!current()) { retire(); return; }
+                state.mode = "image";
+                embeddedChildren(element);
+                __queue_dom_task(function () {
+                    if (current() && state.enabled) event("load");
+                    retire();
+                });
+                return;
+            }
+            state.mode = "document";
+            __dom_embedded(id,"clear");
+            const generation = beginFrameLoad(element);
+            reservation.generation = generation;
+            // Retain this reservation on the resource record until the
+            // element task runs. A superseding attribute change can arrive
+            // during a child script or while its stylesheet is outstanding.
+            (internalsFor(element).trustPendingNavigationReservations ||= []).push(reservation);
+            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10]});
+            else frameResponseOrigins.delete(element);
+            frameResponsePolicies.set(element,typeof response[9] === "string" ? response[9] : "");
+            embeddedChildren(element);
+            if (/^about:blank(?:[?#]|$)/.test(target))
+                loadFrameMarkup(element,"",nodeBaseHref(element),target,generation);
+            else
+                loadFrameResource(element,bytes,mime,target,generation,response[6] || "",response[7]);
+        }
+        function received(response) {
+            __queue_dom_task(function () {
+                try { consume(response); }
+                catch (error) {
+                    trust.errors.push("Loading " + tag + ": " + error);
+                    fallback(true);
+                }
+            });
+        }
+        __queue_dom_task(function () {
+            if (!current()) { retire(); return; }
+            try {
+                if (!enabled || !raw || !embeddedEligible(element)) { fallback(false); return; }
+                if (!url || frameAncestorHasUrl(element,url)) { fallback(tag === "object"); return; }
+                if (/^about:blank(?:[?#]|$)/.test(url)) { received([200,"text/html",""]); return; }
+                if (parsed[1] === "data:") {
+                    const parts = __dataURLParts(withoutHash(url));
+                    received(parts ? [200, parts.ctype, "", __latin1ToBytes(parts.bytes)] : null);
+                    return;
+                }
+                if (parsed[1] === "blob:") {
+                    const entry = __blobURLParts(blob);
+                    if (entry) frameBlobOrigins.set(element,{url,origin:entry.origin,originKey:entry.originKey});
+                    received(entry ? [200,entry.type,"",__latin1ToBytes(entry.bytes)] : null);
+                    return;
+                }
+                // An attribute is a fetch, never a javascript: navigation.
+                if (!/^(?:https?|file):/i.test(url)) { fallback(tag === "object"); return; }
+                const pending = navigateDocumentAsync(url,element.ownerDocument.URL,"",id);
+                messageApply(platformPromiseThen,pending,[received,() => received(null)]);
+            } catch (error) {
+                trust.errors.push("Fetching " + tag + ": " + error);
+                fallback(true);
+            }
+        });
+    }
     // Process every frame within `root` (the document at load, or a freshly
     // installed frame document for nested frames). Idempotent (the __loaded*
     // de-dup), so re-sweeping is cheap.
     function hydrateFramesIn(root) {
         let frames;
-        try { frames = root.querySelectorAll("iframe, frame"); } catch (e) { return 0; }
+        try { frames = root.querySelectorAll("iframe, frame, object, embed"); } catch (e) { return 0; }
         ftrace("hydrate in " + (root && root.localName ? root.localName : "doc") + " frames=" + frames.length);
         for (let i = 0; i < frames.length; i++) {
+            if (embeddedTag(frames[i])) { queueEmbedded(frames[i]); continue; }
             try {
                 const src = frames[i].getAttribute("src");
                 const blank = frames[i].getAttribute("srcdoc") === null &&
@@ -5916,6 +6132,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // child document on the DOM-mutating script's stack. The counter remains
     // nonzero until the frame's queued load event has run; nested frames add
     // their own entries before their parent entry retires.
+    const frameLoadWaiters = [];
     trust.pendingFrameNavigationTasks = 0;
     trust.hasInitialFramesPending = function () {
         return trust.pendingFrameNavigationTasks > 0;
@@ -5991,9 +6208,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function queueFrameNavigationsIn(root) {
         if (!root || !root.isConnected) return 0;
         let frames;
-        try { frames = root.querySelectorAll("iframe, frame"); } catch (e) { return 0; }
+        try { frames = root.querySelectorAll("iframe, frame, object, embed"); } catch (e) { return 0; }
         ftrace("queueFrameNavigationsIn root=" + (root && root.localName || "doc") + " frames=" + frames.length);
         for (let i = 0; i < frames.length; i++) {
+            if (embeddedTag(frames[i])) { queueEmbedded(frames[i]); continue; }
             const src = frames[i].getAttribute("src");
             const blank = frames[i].getAttribute("srcdoc") === null &&
                 (src === null || src.trim() === "");
@@ -6059,6 +6277,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // load sweep (or for a frame inserted after load). The de-dup guards keep a
     // repeat call cheap; a frame with neither src nor srcdoc stays about:blank.
     function ensureFrameProcessed(frame) {
+        if (embeddedTag(frame)) return;
         const src = frame.getAttribute("src");
         const blank = frame.getAttribute("srcdoc") === null &&
             (src === null || src.trim() === "");
@@ -12256,6 +12475,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // resource until the user requests it, as for the preload
         // attribute's None state, idles until then.
         const deferred = provider === null && preloadNone(element, state);
+        const documentMedia = internalsOf(element).mediaDocument;
+        if (documentMedia && provider === null && url === documentMedia.url) {
+            bytes = documentMedia.bytes;
+            type = documentMedia.type;
+        }
+        if (documentMedia) internalsFor(element).mediaDocument = null;
         const id = __media_load(nodeIds.get(element), url || "", element.localName, type || "", bytes, deferred);
         if (typeof id !== "number" || id < 0) return failure();
         adoptPlayer(element, state, id, candidate);
@@ -20203,138 +20428,162 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const ownWindowFacades = new WeakSet();
     const weakSetAdd = WeakSet.prototype.add, weakSetHas = WeakSet.prototype.has;
     const ProxyConstructor = Proxy, createObject = Object.create;
-    function installFrameSurface(Cls) {
-        Object.defineProperty(Cls.prototype, "contentDocument", { configurable: true, enumerable: false,
-            get() {
-                if (!this.isConnected) return null;
-                ensureFrameProcessed(this); // load src/srcdoc if a script reads us early
-                if (!frameContentSameOrigin(this)) return null;
-                if (internalsOf(this).contentRealmWindow) return internalsOf(this).contentRealmWindow.document;
-                return frameDocument(this);
-            } });
-        Object.defineProperty(Cls.prototype, "contentWindow", { configurable: true, enumerable: false,
-            get() {
-                if (!this.isConnected) return null;
-                ensureFrameProcessed(this);
-                if (internalsOf(this).contentRealmWindow && frameContentSameOrigin(this)) {
-                    return internalsOf(this).contentRealmWindow;
-                }
-                if (!internalsOf(this).contentWin) {
-                    const frame = this;
-                    // HTML #dom-window-closed through this WindowProxy: the
-                    // navigable's record, shared with any Window it hosts.
-                    const navigable = internalsFor(frame).navigableRecord ||
-                        (internalsFor(frame).navigableRecord = {closed: false});
-                    internalsFor(this).contentWin = {
-                        get closed() { return navigable.closed; },
-                        get document() { return frame.contentDocument; },
-                        get location() {
-                            const u = internalsOf(frame).frameUrl;
-                            const href = u && u !== "about:srcdoc" ? u : "about:blank";
-                            const parsed = __url_parse(href, g.location.href);
-                            return {
-                                href: href,
-                                origin: parsed ? parsed[8] : "null",
-                                replace(v) { try { frame.setAttribute("src", String(v)); } catch (e) {} },
-                                assign(v) { try { frame.setAttribute("src", String(v)); } catch (e) {} },
-                            };
-                        },
-                        parent: g, top: g, frames: g, frameElement: this,
-                        // Parent code may address a child browsing context
-                        // through WindowProxy.postMessage. Route the task to
-                        // the child's scoped global rather than dropping it;
-                        // reCAPTCHA's anchor protocol depends on this.
-                        postMessage(message, targetOrigin, transfer) {
-                            postMessageToFrame(frame, message, g,
-                                transferPorts(targetOrigin, transfer), g.location.origin,
-                                internalsOf(frame).trustParentWindow || g);
-                        },
-                        matchMedia(query) {
-                            return mediaQueryListForViewport(query, function () {
-                                return [frameViewportDimension(frame, "width"),
-                                    frameViewportDimension(frame, "height")];
-                            });
-                        },
-                        // HTML #dom-window-close: a child navigable is not a
-                        // top-level traversable, so close() returns at step 2.
-                        close() {},
-                        focus() {}, blur() {},
-                        addEventListener() {}, removeEventListener() {},
-                    };
-                    // A same-origin frame's contentWindow is a real Window with
-                    // the standard constructors. We run one realm, so exposing the
-                    // realm's globals on it is faithful: the well-known "pristine
-                    // constructor" idiom `let {URL}=iframe.contentWindow` (grabbing
-                    // an unmonkeypatched URL/Function from a hidden frame — ChatGPT's
-                    // auth bundle does this) then finds `URL` et al instead of
-                    // undefined → `new (undefined)()` "not a constructor". Own
-                    // getters below (document/location/self/window/parent…) still
-                    // shadow the global's.
-                    Object.setPrototypeOf(internalsOf(this).contentWin, g);
-                    Object.defineProperties(internalsOf(this).contentWin, {
-                        innerWidth: { configurable: true, enumerable: true,
-                            get() { return frameViewportDimension(frame, "width"); } },
-                        innerHeight: { configurable: true, enumerable: true,
-                            get() { return frameViewportDimension(frame, "height"); } },
-                    });
-                    // WindowProxy forwards ordinary property access to its
-                    // current Window. The compact single-global frame model
-                    // needs one extra step for callable properties: invoking
-                    // a child global function obtained through contentWindow
-                    // must keep the child's Document, Location, and scoped
-                    // scheduling APIs active for the whole call.
-                    const facade = internalsOf(this).contentWin;
-                    messageApply(weakSetAdd, ownWindowFacades, [facade]);
-                    messageApply(messageWeakSet, windowMessageSlots, [facade, {
-                        resolve() { return windowMessageState(internalsOf(frame).contentRealmWindow); }
-                    }]);
-                    // Keep this as a native operation: a JavaScript forwarding
-                    // wrapper would itself become the apparent message sender.
-                    facade.postMessage = g.postMessage;
-                    const callableWrappers = new WeakMap();
-                    let proxy;
-                    function scopedCallable(callable) {
-                        let wrapped = callableWrappers.get(callable);
-                        if (wrapped) return wrapped;
-                        wrapped = new Proxy(callable, {
-                            apply(target, thisArg, args) {
-                                return runInFrame(frame, function () {
-                                    return Reflect.apply(target, thisArg === proxy ? g : thisArg, args);
-                                });
-                            },
-                            construct(target, args, newTarget) {
-                                return runInFrame(frame, function () {
-                                    return Reflect.construct(target, args,
-                                        newTarget === wrapped ? target : newTarget);
-                                });
-                            },
-                        });
-                        callableWrappers.set(callable, wrapped);
-                        return wrapped;
-                    }
-                    proxy = new Proxy(facade, {
-                        get(target, property, receiver) {
-                            if (Object.prototype.hasOwnProperty.call(target, property))
-                                return Reflect.get(target, property, receiver);
-                            const value = runInFrame(frame, function () { return g[property]; });
-                            return typeof value === "function" ? scopedCallable(value) : value;
-                        },
-                    });
-                    // Its own self/window: the Window's are accessors (window is
-                    // [LegacyUnforgeable], without a setter to assign through).
-                    for (const key of ["self", "window"])
-                        Object.defineProperty(proxy, key, {value: proxy, writable: true, enumerable: true, configurable: true});
-                    messageApply(weakSetAdd, ownWindowFacades, [proxy]);
-                    messageApply(messageWeakSet, windowMessageSlots, [proxy, {
-                        resolve() { return windowMessageState(internalsOf(frame).contentRealmWindow); }
-                    }]);
-                    internalsFor(this).contentWin = proxy;
-                }
-                return internalsOf(this).contentWin;
-            } });
+    function hasChildDocument(frame) {
+        return frame.isConnected && (!embeddedTag(frame) || __dom_frame_document(nodeIds.get(frame)) !== null);
     }
-    installFrameSurface(HTMLIFrameElement);
-    installFrameSurface(HTMLFrameElement);
+    function containerDocument(frame) {
+        if (!hasChildDocument(frame)) return null;
+        ensureFrameProcessed(frame);
+        if (!frameContentSameOrigin(frame)) return null;
+        return internalsOf(frame).contentRealmWindow ? internalsOf(frame).contentRealmWindow.document : frameDocument(frame);
+    }
+    function installFrameSurface(Cls, tag) {
+        if (tag !== "embed") {
+            Object.defineProperty(Cls.prototype, "contentDocument", { configurable: true, enumerable: true,
+                get() { requireHTMLInterface(this,[tag]); return containerDocument(this); } });
+            Object.defineProperty(Cls.prototype, "contentWindow", { configurable: true, enumerable: true,
+                get() { requireHTMLInterface(this,[tag]); return containerWindow(this); } });
+        }
+        if (tag !== "frame") {
+            Object.defineProperty(Cls.prototype, "getSVGDocument", { configurable:true, enumerable:true, writable:true,
+                value: function getSVGDocument() {
+                    requireHTMLInterface(this,[tag]);
+                    const doc = containerDocument(this);
+                    return doc && doc.contentType === "image/svg+xml" ? doc : null;
+                } });
+        }
+    }
+    function containerWindow(element) {
+        // WindowProxy identity belongs to the observer. A child delivering
+        // postMessage must give its parent the parent's view of the source.
+        if (element === realmRootFrame && cfg.parentWindow) {
+            const parent = trustOf(cfg.parentWindow);
+            if (parent && parent !== trust) return parent.containerWindow(element);
+        }
+        return messageApply(containerWindowGetter, element, []);
+    }
+    trust.containerWindow = containerWindow;
+    function containerWindowGetter() {
+        if (!hasChildDocument(this)) return null;
+        ensureFrameProcessed(this);
+        if (internalsOf(this).contentRealmWindow && frameContentSameOrigin(this)) {
+            return internalsOf(this).contentRealmWindow;
+        }
+        if (!internalsOf(this).contentWin) {
+            const frame = this;
+            // HTML #dom-window-closed through this WindowProxy: the
+            // navigable's record, shared with any Window it hosts.
+            const navigable = internalsFor(frame).navigableRecord ||
+                (internalsFor(frame).navigableRecord = {closed: false});
+            internalsFor(this).contentWin = {
+                get closed() { return navigable.closed; },
+                get document() { return frame.contentDocument; },
+                get location() {
+                    const u = internalsOf(frame).frameUrl;
+                    const href = u && u !== "about:srcdoc" ? u : "about:blank";
+                    const parsed = __url_parse(href, g.location.href);
+                    return {
+                        href: href,
+                        origin: parsed ? parsed[8] : "null",
+                        replace(v) { try { frame.setAttribute("src", String(v)); } catch (e) {} },
+                        assign(v) { try { frame.setAttribute("src", String(v)); } catch (e) {} },
+                    };
+                },
+                parent: g, top: g, frames: g, frameElement: this,
+                // Parent code may address a child browsing context
+                // through WindowProxy.postMessage. Route the task to
+                // the child's scoped global rather than dropping it;
+                // reCAPTCHA's anchor protocol depends on this.
+                postMessage(message, targetOrigin, transfer) {
+                    postMessageToFrame(frame, message, g,
+                        transferPorts(targetOrigin, transfer), g.location.origin,
+                        internalsOf(frame).trustParentWindow || g);
+                },
+                matchMedia(query) {
+                    return mediaQueryListForViewport(query, function () {
+                        return [frameViewportDimension(frame, "width"),
+                            frameViewportDimension(frame, "height")];
+                    });
+                },
+                // HTML #dom-window-close: a child navigable is not a
+                // top-level traversable, so close() returns at step 2.
+                close() {},
+                focus() {}, blur() {},
+                addEventListener() {}, removeEventListener() {},
+            };
+            // A same-origin frame's contentWindow is a real Window with
+            // the standard constructors. We run one realm, so exposing the
+            // realm's globals on it is faithful: the well-known "pristine
+            // constructor" idiom `let {URL}=iframe.contentWindow` (grabbing
+            // an unmonkeypatched URL/Function from a hidden frame — ChatGPT's
+            // auth bundle does this) then finds `URL` et al instead of
+            // undefined → `new (undefined)()` "not a constructor". Own
+            // getters below (document/location/self/window/parent…) still
+            // shadow the global's.
+            Object.setPrototypeOf(internalsOf(this).contentWin, g);
+            Object.defineProperties(internalsOf(this).contentWin, {
+                innerWidth: { configurable: true, enumerable: true,
+                    get() { return frameViewportDimension(frame, "width"); } },
+                innerHeight: { configurable: true, enumerable: true,
+                    get() { return frameViewportDimension(frame, "height"); } },
+            });
+            // WindowProxy forwards ordinary property access to its
+            // current Window. The compact single-global frame model
+            // needs one extra step for callable properties: invoking
+            // a child global function obtained through contentWindow
+            // must keep the child's Document, Location, and scoped
+            // scheduling APIs active for the whole call.
+            const facade = internalsOf(this).contentWin;
+            messageApply(weakSetAdd, ownWindowFacades, [facade]);
+            messageApply(messageWeakSet, windowMessageSlots, [facade, {
+                resolve() { return windowMessageState(internalsOf(frame).contentRealmWindow); }
+            }]);
+            // Keep this as a native operation: a JavaScript forwarding
+            // wrapper would itself become the apparent message sender.
+            facade.postMessage = g.postMessage;
+            const callableWrappers = new WeakMap();
+            let proxy;
+            function scopedCallable(callable) {
+                let wrapped = callableWrappers.get(callable);
+                if (wrapped) return wrapped;
+                wrapped = new Proxy(callable, {
+                    apply(target, thisArg, args) {
+                        return runInFrame(frame, function () {
+                            return Reflect.apply(target, thisArg === proxy ? g : thisArg, args);
+                        });
+                    },
+                    construct(target, args, newTarget) {
+                        return runInFrame(frame, function () {
+                            return Reflect.construct(target, args,
+                                newTarget === wrapped ? target : newTarget);
+                        });
+                    },
+                });
+                callableWrappers.set(callable, wrapped);
+                return wrapped;
+            }
+            proxy = new Proxy(facade, {
+                get(target, property, receiver) {
+                    if (Object.prototype.hasOwnProperty.call(target, property))
+                        return Reflect.get(target, property, receiver);
+                    const value = runInFrame(frame, function () { return g[property]; });
+                    return typeof value === "function" ? scopedCallable(value) : value;
+                },
+            });
+            // Its own self/window: the Window's are accessors (window is
+            // [LegacyUnforgeable], without a setter to assign through).
+            for (const key of ["self", "window"])
+                Object.defineProperty(proxy, key, {value: proxy, writable: true, enumerable: true, configurable: true});
+            messageApply(weakSetAdd, ownWindowFacades, [proxy]);
+            messageApply(messageWeakSet, windowMessageSlots, [proxy, {
+                resolve() { return windowMessageState(internalsOf(frame).contentRealmWindow); }
+            }]);
+            internalsFor(this).contentWin = proxy;
+        }
+        return internalsOf(this).contentWin;
+    }
+    installFrameSurface(HTMLIFrameElement, "iframe");
+    installFrameSurface(HTMLFrameElement, "frame");
 
     // CharacterData: the shared text-bearing interface for Text and Comment.
     // `data` is [LegacyNullToEmptyString] — null becomes "" (but undefined
@@ -20579,7 +20828,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (internalsOf(this).frame) {
             if (internalsFor(this).destroyed || __dom_frame_document(nodeIds.get(internalsOf(this).frame)) !== nodeIds.get(this) ||
                 !internalsOf(this).frame.isConnected || internalsOf(this).frame.ownerDocument.location === null) return null;
-            return trust.__activeFrame === internalsOf(this).frame ? g.location : internalsOf(this).frame.contentWindow.location;
+            return trust.__activeFrame === internalsOf(this).frame ? g.location : containerWindow(internalsOf(this).frame).location;
         }
         return nodeIds.get(this) === topDocumentId ? g.location : null;
     }
@@ -21054,7 +21303,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get body() { return this.documentElement?.querySelector("body, frameset") || null; }
         get defaultView() {
             if (internalsFor(this).destroyed) return null;
-            return trust.__activeFrame === internalsOf(this).frame ? g : internalsOf(this).frame.contentWindow;
+            return trust.__activeFrame === internalsOf(this).frame ? g : containerWindow(internalsOf(this).frame);
         }
         get readyState() { return internalsFor(this).documentReadiness || "complete"; }
         // HTML #document.title.
@@ -21789,7 +22038,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return frame ? frameOwnerForNode(frame) : null;
     }
     function frameLocationObject(frame, fallback) {
-        return frame ? frame.contentWindow.location : fallback;
+        return frame ? containerWindow(frame).location : fallback;
     }
     function frameSameOriginWithParent(frame, parentLocation) {
         const raw = frameURLFor(frame);
@@ -21911,7 +22160,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // iframe Element. reCAPTCHA inspects that object while validating
             // its handshake; passing the element made its source probe read
             // an absent value and throw on Object/URL conversion.
-            postMessageToFrame(targetFrame || null, message, child && child.contentWindow,
+            postMessageToFrame(targetFrame || null, message, child && containerWindow(child),
                 transferPorts(targetOrigin, transfer), g.location.origin);
         };
         parent.location = frameLocationObject(targetFrame, parentLocation);
@@ -24956,6 +25205,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // affected slots at the next microtask checkpoint.
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
         // Changing src/srcdoc re-runs "process the iframe attributes".
+        if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
         if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
@@ -25009,6 +25259,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ceAttrChanged(element, n, old, null);
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
         // Removing src/srcdoc re-runs "process the iframe attributes".
+        if (localName === "embed" || localName === "object") embeddedAttribute(element, n);
         if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
         if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
@@ -26219,6 +26470,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     HTML_INTERFACE_PROTOTYPES.set(HTMLElement.prototype, "HTMLElement");
     for (const name of new Set(Object.values(HTML_ELEMENT_INTERFACES).concat(["HTMLUnknownElement"])))
         if (name !== "HTMLElement" && typeof g[name] === "function") HTML_INTERFACE_PROTOTYPES.set(g[name].prototype, name);
+    installFrameSurface(g.HTMLObjectElement, "object");
+    installFrameSurface(g.HTMLEmbedElement, "embed");
     const parserUnknownElementPrototype = g.HTMLUnknownElement.prototype;
     const setParserFallbackPrototype = Object.setPrototypeOf;
     // HTML #dom-fae-form exposes the same owner used for validation,
@@ -30610,7 +30863,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (index >= 4294967295) return undefined;
         refreshWindowNames();
         const frame = windowFrames[index];
-        const value = frame && frame.contentWindow;
+        const value = frame && containerWindow(frame);
         return value ? {value, writable:false, enumerable:false, configurable:true} : undefined;
     }
     const namedTarget = Object.create(EventTarget.prototype);
@@ -30632,7 +30885,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         refreshWindowNames();
         let value;
         const frame = namedFrames.get(property), elements = namedElements.get(property);
-        if (frame) value = frame.contentWindow;
+        if (frame) value = containerWindow(frame);
         else if (elements && elements.length === 1) value = wrap(elements[0]);
         else {
             // HTML #dom-window-nameditem also returns a collection if an
@@ -32776,7 +33029,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return {record, frame: null};
             const frame = control && typeof control.descendantNavigableNamed === "function"
                 ? control.descendantNavigableNamed(name) : null;
-            const child = frame && frame.contentWindow;
+            const child = frame && containerWindow(frame);
             if (frame && (!child || familiarWithWindow(windowMessageState(child)
                 ? windowMessageState(child).window : record.window, record)))
                 return {record, frame};
@@ -32965,7 +33218,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             case "self": return g;
             case "parent": return g.parent;
             case "top": return g.top;
-            case "frame": return chosen.frame.contentWindow;
+            case "frame": return containerWindow(chosen.frame);
             default: return traversableWindowProxy(chosen.record);
         }
     }
@@ -34831,6 +35084,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // its autofocus insertions and style block updates here.
     trust.hasRenderingUpdate = function () {
         styleLoadTask();
+        refreshEmbedded();
         let pending = autofocusRenderingUpdate() || ioInitialUpdatePending || roInitialUpdatePending ||
             lazyImageUpdatePending || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
         for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
@@ -36979,12 +37233,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         namedChild(name) {
             refreshWindowNames();
             const frame = namedFrames.get(name);
-            return frame ? frame.contentWindow : undefined;
+            return frame ? containerWindow(frame) : undefined;
         },
         indexedChild(index) {
             refreshWindowNames();
             const frame = windowFrames[index];
-            return frame ? frame.contentWindow : undefined;
+            return frame ? containerWindow(frame) : undefined;
         },
         childCount() { refreshWindowNames(); return windowFrames.length; },
         documentURL() { return g.document.URL; },
@@ -37011,7 +37265,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // HTML #window-post-message-steps exposes the sender's WindowProxy
             // for sibling recipients too, preserving identity with the
             // embedder's named/indexed access instead of leaking the raw Realm.
-            return realmRootFrame && receiver !== g ? realmRootFrame.contentWindow : g;
+            return realmRootFrame && receiver !== g ? containerWindow(realmRootFrame) : g;
         },
         serialize(value, transfer) { return serializeMessage(value, transfer); },
         enqueue(wire, origin, source, ports, targetOrigin, buffers, sourceFrameId, transferred) {

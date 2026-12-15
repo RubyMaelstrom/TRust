@@ -2141,7 +2141,7 @@ fn clickable_set_in(
         || walk.iter().any(|&(node, _)| {
             matches!(
                 dom.tag_name(node),
-                Some("form" | "input" | "button" | "select" | "textarea")
+                Some("form" | "input" | "button" | "select" | "textarea" | "object" | "embed")
             ) || dom.is_contenteditable_host(node)
                 || (dom.get_attribute_ns(node, None, "onwheel").is_some()
                     && matches!(

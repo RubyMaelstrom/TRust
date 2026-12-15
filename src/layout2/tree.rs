@@ -557,40 +557,38 @@ pub(crate) enum Embedded {
     Nothing,
     /// HTML Rendering #embedded-content-rendering-rules: a replaced element.
     Replaced,
+    /// An embedded raster image.
+    Image,
     /// HTML #the-object-element "fallback": the object represents its
     /// children and renders as an ordinary element.
     Fallback,
 }
 
-/// HTML #the-embed-element / #the-object-element and HTML Rendering
-/// #embedded-content-rendering-rules, for a user agent without plugins
-/// that does not load these elements' resources. `None` for other elements.
-///
-/// An `embed` with a non-empty `src` is a replaced element; one with no
-/// `src` and no `type` represents nothing. Gecko and Blink agree on both.
-/// For `type` alone or an empty `src` (which never runs the setup steps
-/// or displays no plugin) Blink still draws a box and Gecko draws none;
-/// TRust follows Gecko, consistent with representing nothing.
-///
-/// An `object` represents its resource (an image or a content navigable)
-/// only once that resource is available; until then, and whenever it
-/// cannot be shown, the object "represents the element's children"
-/// (#the-object-element, the steps labeled fallback). TRust fetches no
-/// object resource, so it never reaches that state: an object always shows
-/// its fallback content, never a blank box in the resource's place.
+/// HTML #the-embed-element, #the-object-element and Rendering
+/// #embedded-content-rendering-rules. An object in fallback contributes
+/// ordinary children. Only a child navigable establishes a child viewport.
+/// A raster representation uses the ordinary image layout path instead.
 pub(crate) fn embedded_representation(dom: &Dom, id: NodeId) -> Option<Embedded> {
-    if dom.namespace_uri(id) != Some("http://www.w3.org/1999/xhtml") {
+    let tag = dom.tag_name(id)?;
+    if !matches!(tag, "object" | "embed") || !dom.is_html_element(id) {
         return None;
     }
-    match dom.tag_name(id)? {
-        "embed" => Some(if dom.attr(id, "src").is_some_and(|src| !src.is_empty()) {
+    if dom.embedded_image(id).is_some() {
+        return Some(Embedded::Image);
+    }
+    if dom.frame_document(id).is_some() {
+        return Some(Embedded::Replaced);
+    }
+    if tag == "object" {
+        return Some(Embedded::Fallback);
+    }
+    Some(
+        if dom.attr(id, "src").is_some_and(|src| !src.is_empty()) && !dom.suppressed_embed(id) {
             Embedded::Replaced
         } else {
             Embedded::Nothing
-        }),
-        "object" => Some(Embedded::Fallback),
-        _ => None,
-    }
+        },
+    )
 }
 
 struct Builder<'a> {
@@ -663,17 +661,11 @@ impl Builder<'_> {
         if matches!(tag, "iframe" | "frame") {
             return self.frame(id, disp);
         }
-        // HTML Rendering #embedded-content-rendering-rules: an `embed`, and an
-        // `object` representing its resource, are replaced elements too.
-        // TRust neither has plugins nor loads their resources, so the box is
-        // an empty one of the same default object size, its width/height
-        // attributes mapping to the dimension properties (#dimRendering).
-        // A hidden 0×0 music player is still an atomic inline on its own
-        // line (CSS 2 §9.4.2), not a phantom line.
+        // HTML Rendering #embedded-content-rendering-rules.
         match embedded_representation(self.dom, id) {
             Some(Embedded::Nothing) => return Built::Skip,
             Some(Embedded::Replaced) => return self.frame(id, disp),
-            Some(Embedded::Fallback) | None => {}
+            Some(Embedded::Image | Embedded::Fallback) | None => {}
         }
         // Replaced elements are atomic regardless of their content model.
         if tag == "br" {
@@ -965,6 +957,12 @@ impl Builder<'_> {
     fn frame(&mut self, id: NodeId, disp: Disp) -> Built {
         let root = self.dom.frame_root(id);
         let mut style = BoxStyle::of(self.dom, id, self.vp);
+        style.child_viewport = self.dom.is_child_viewport(id);
+        let intrinsic = root
+            .filter(|&root| super::replaced::is_inline_svg(self.dom, root))
+            .filter(|_| matches!(self.dom.tag_name(id), Some("object" | "embed")))
+            .map(|root| super::replaced::svg_document_size(self.dom, root, &style, self.vp))
+            .unwrap_or((300., 150.));
         let dimension = |name: &str, fallback: f32| {
             // Iframe, embed and object dimension attributes already
             // participate in the cascade. An authored auto must use the
@@ -983,14 +981,14 @@ impl Builder<'_> {
             style.width = if style.contained_intrinsic_width().is_some() {
                 super::value::Len::MaxContent
             } else {
-                super::value::Len::px(dimension("width", 300.0))
+                super::value::Len::px(dimension("width", intrinsic.0))
             };
         }
         if matches!(style.height, super::value::Len::Auto) {
             style.height = if style.contained_intrinsic_height().is_some() {
                 super::value::Len::MaxContent
             } else {
-                super::value::Len::px(dimension("height", 150.0))
+                super::value::Len::px(dimension("height", intrinsic.1))
             };
         }
         // HTML Rendering #the-page and CSS Display #root: the content box
@@ -1042,6 +1040,17 @@ impl Builder<'_> {
                 // image request while building (or reusing) layout geometry.
                 url: None,
                 density: 1.0,
+                dimension_source: id,
+                alt: String::new(),
+                control: None,
+            });
+        }
+        if matches!(tag, "object" | "embed")
+            && let Some((url, _)) = self.dom.embedded_image(id)
+        {
+            return Replaced::Atom(AtomKind::Img {
+                url: Some(url.to_owned()),
+                density: 1.,
                 dimension_source: id,
                 alt: String::new(),
                 control: None,

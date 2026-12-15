@@ -345,6 +345,45 @@ impl PageImages {
         (fetch, ImageJoin::Started)
     }
 
+    /// Publish a completed object/embed bitmap to presentation consumers.
+    /// Replace stale bytes for a reload and charge the normal retention
+    /// budget. No undecoded payload crosses into a script-visible response.
+    pub(crate) fn embedded(&self, key: ImageRequestKey, owner: u64, image: Arc<FetchedImage>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return;
+        }
+        let size = image.body.len();
+        let fetch = futures::future::ready(Ok(image)).boxed().shared();
+        inner.publish(&key.url, &fetch);
+        let entries = inner.entries.entry(key.url.clone()).or_default();
+        let replacement = entries.iter().position(|entry| entry.key == key);
+        if let Some(index) = replacement {
+            entries.remove(index);
+        }
+        entries.insert(
+            0,
+            Entry {
+                key: key.clone(),
+                fetch,
+                owner,
+            },
+        );
+        if replacement.is_some() {
+            let mut removed = 0usize;
+            inner.retained.retain(|(old, bytes)| {
+                if old == &key {
+                    removed = removed.saturating_add(*bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+            inner.retained_bytes = inner.retained_bytes.saturating_sub(removed);
+        }
+        inner.retain(key, size);
+    }
+
     /// Register an equivalent response obtained elsewhere for the document
     /// (HTML #consume-a-preloaded-resource), unless one is already present.
     pub(crate) fn adopt(

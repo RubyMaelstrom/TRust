@@ -555,6 +555,21 @@ struct Context {
 // exclusion, assigned descendants and fallback text are evaluated in order.
 // Ordinary siblings have back-links and need no temporary allocation.
 fn rendered_children_rev(dom: &Dom, id: NodeId, mut visit: impl FnMut(NodeId)) {
+    // Only the active representation is exposed. An object's fallback
+    // remains a real DOM subtree while an image or a document replaces it.
+    if matches!(
+        dom.tag_name(id),
+        Some("iframe" | "frame" | "embed" | "object")
+    ) && dom.is_html_element(id)
+    {
+        if let Some(document) = dom.frame_document(id) {
+            visit(document);
+            return;
+        }
+        if dom.tag_name(id) != Some("object") || dom.embedded_image(id).is_some() {
+            return;
+        }
+    }
     if dom.tag_name(id) == Some("slot") && dom.is_html_element(id) {
         let assigned = dom.slot_assigned_nodes(id);
         if !assigned.is_empty() {
@@ -747,6 +762,44 @@ mod tests {
                         .collect::<Vec<_>>()
                 )
             })
+    }
+
+    #[test]
+    fn accessibility_uses_only_the_active_embedded_representation() {
+        let mut dom = Dom::parse_document(
+            r#"<object id=o data="file" title="Illustration">Hidden fallback <button>Alternative</button></object>"#,
+        );
+        let object = dom.get_by_id("o").unwrap();
+        let tree = render_tree(&dom, None);
+        assert_eq!(named(&tree, "Alternative").role, Role::Button);
+        dom.set_embedded_image(object, Some(("https://example.org/a.png".into(), (12, 16))));
+        let tree = render_tree(&dom, None);
+        assert_eq!(named(&tree, "Illustration").role, Role::Image);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("fallback") || n.name == "Alternative")
+        );
+        dom.set_embedded_image(object, None);
+        dom.install_frame_document(
+            object,
+            "<button>Current</button>",
+            "https://example.org/sub",
+        );
+        let tree = render_tree(&dom, None);
+        assert_eq!(named(&tree, "Current").role, Role::Button);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.contains("fallback") || n.name == "Alternative")
+        );
+        dom.detach(dom.frame_document(object).unwrap());
+        assert_eq!(
+            named(&render_tree(&dom, None), "Alternative").role,
+            Role::Button
+        );
     }
 
     #[test]

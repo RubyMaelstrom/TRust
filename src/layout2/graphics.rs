@@ -879,7 +879,7 @@ impl<'a> Builder<'a> {
         let node = fragment.node;
         if node != NO_NODE && self.scroll_tree.axes(node).into_iter().any(|axis| axis) {
             let tag = self.dom.tag_name(node);
-            let nested_viewport = matches!(tag, Some("iframe" | "frame"));
+            let nested_viewport = self.dom.is_child_viewport(node);
             let viewport = if nested_viewport {
                 fragment.content_box()
             } else {
@@ -2407,10 +2407,7 @@ fn paint_fragment_in_scope(
         // `background-attachment: scroll` positioning as the viewport moves.
         if fragment.node != NO_NODE
             && !skips_contents
-            && matches!(
-                builder.dom.tag_name(fragment.node),
-                Some("iframe" | "frame")
-            )
+            && builder.dom.is_child_viewport(fragment.node)
         {
             paint_nested_document_canvas(fragment, builder);
         }
@@ -4517,7 +4514,7 @@ fn paint_background_images(
 /// document. The child document is retained below its iframe owner in TRust's
 /// arena, but it remains a distinct document/canvas for CSS painting.
 fn frame_canvas_background(dom: &Dom, frame: NodeId) -> Option<(NodeId, NodeId)> {
-    if !matches!(dom.tag_name(frame), Some("iframe" | "frame")) {
+    if !dom.is_child_viewport(frame) {
         return None;
     }
     let root = dom
@@ -7547,7 +7544,7 @@ fn push_dot(path: &mut Vec<PathElement>, center: CssPoint, width: f32, thin: boo
 }
 
 fn rectangular_overflow_clip(dom: &Dom, fragment: &Frag) -> Option<Clip> {
-    if matches!(dom.tag_name(fragment.node), Some("iframe" | "frame")) {
+    if dom.is_child_viewport(fragment.node) {
         return None;
     }
     let [x, y] = overflow_axes(dom, fragment.node).map(|value| {
