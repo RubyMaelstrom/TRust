@@ -1635,3 +1635,108 @@ async fn an_ending_page_unloads_and_its_beacons_outlive_it() {
         .await;
     assert_eq!(server.log.lock().unwrap().len(), 2, "{:?}", server.log);
 }
+
+#[tokio::test]
+async fn storage_events_reach_an_auxiliary_window_but_session_changes_stay_in_their_shed() {
+    // HTML #broadcast. This path uses the opener's activation, real
+    // auxiliary WindowProxy and a shared page actor. The auxiliary writes
+    // back through the proxy from the handler called for that Window.
+    let html = r#"<button id=b>open</button><output id=o></output><script>
+        const o = document.getElementById("o"), log = [];
+        document.getElementById("b").onclick = () => {
+            const w = window.open("", "events");
+            const theirs = w.localStorage;
+            onstorage = e => {
+                log.push([e.key,e.oldValue,e.newValue,e.storageArea === localStorage].join(":"));
+                o.textContent = log.join("|");
+            };
+            w.onstorage = e => {
+                log.push([e.key,e.oldValue,e.newValue,e.storageArea === theirs,e.url].join(":"));
+                if (e.key === "local") theirs.setItem("reply","from-popup");
+            };
+            sessionStorage.setItem("session","one");
+            localStorage.setItem("local","first");
+            localStorage.setItem("local","first");
+            log.push("sync");
+        };
+        setInterval(()=>{}, 1000);
+    </script>"#;
+    let (_page, events, _auxiliary) =
+        run_group(html, vec![PageCmd::Click(node(html, "b"))], |events, _| {
+            output(presented(events)).contains("reply")
+        })
+        .await;
+    assert_eq!(
+        output(presented(&events)),
+        "sync|local::first:true:https://tabs.example/page|reply::from-popup:true"
+    );
+}
+
+#[tokio::test]
+async fn storage_events_use_the_current_frame_document_and_drop_retired_deliveries() {
+    let html = r#"<output id=o></output><script>
+        const o=document.getElementById("o"), f=document.createElement("iframe"), seen=[];
+        const src='<body onstorage="parent.capture(event)">';
+        let count=0;
+        window.capture = e => {
+            seen.push(e.newValue);
+            if (e.newValue === "one") f.srcdoc=src;
+            else if(e.newValue === "two") {
+                localStorage.key="retired";
+                f.remove();
+                setTimeout(()=>{o.textContent=seen.join("|")},60);
+            }
+        };
+        f.srcdoc=src; f.onload=()=>{localStorage.key=++count===1 ? "one" : "two"};
+        document.body.append(f);
+    </script>"#;
+    let (last, _) = run_page(html, TraversableState::SHOWN, vec![], |html| {
+        output(html).contains("two")
+    })
+    .await;
+    assert_eq!(output(&last), "one|two");
+}
+
+#[tokio::test]
+async fn storage_events_wake_a_hidden_tab_with_no_other_activity() {
+    let storage = crate::js::WebStorage::default();
+    let mut target = PageEnv::bare(URL);
+    target.storage = Some(storage.clone());
+    target.terminal_presentation = false;
+    target.traversable.hidden = true;
+    target.traversable.focused = false;
+    target.traversable.storage_shed = 1;
+    let (_reading, mut events) = crate::js::spawn_page(
+        r#"<title>Waiting</title><script>
+            onstorage = e => document.title = document.visibilityState + ":" + e.newValue;
+        </script>"#
+            .into(),
+        target,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(PageEvt::Updated { .. })) => break,
+            Ok(Some(PageEvt::Static { .. })) => panic!("listener-only page retired"),
+            Ok(Some(_)) => {}
+            _ => panic!("missing initial render"),
+        }
+    }
+    let mut source = PageEnv::bare(URL);
+    source.storage = Some(storage);
+    source.traversable.storage_shed = 2;
+    let (_writing, _updates) = crate::js::spawn_page(
+        "<script>sessionStorage.note='private';localStorage.note='shared';</script>".into(),
+        source,
+    );
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(PageEvt::Title(title))) if title != "Waiting" => {
+                assert_eq!(title, "hidden:shared");
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => panic!("hidden tab did not process storage task"),
+        }
+    }
+}

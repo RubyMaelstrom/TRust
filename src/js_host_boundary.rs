@@ -216,6 +216,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__clock_set", 1),
     ("__clock_sample_animation", 1),
     ("__storage_allowed", 1),
+    ("__storage_watch", 3),
     ("__storage_get", 2),
     ("__storage_cas", 4),
     ("__indexed_db", 2),

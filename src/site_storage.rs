@@ -533,7 +533,7 @@ impl Service {
                 }
             }
         }
-        *self.storage.lock().unwrap() = local;
+        **self.storage.lock().unwrap() = local;
         crate::http::restore_cookies(cookies);
         *self.policy.lock().unwrap() = allowed
             .iter()

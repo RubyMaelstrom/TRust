@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-type StorageMap = Mutex<HashMap<String, HashMap<String, String>>>;
+type StorageMap = Mutex<crate::js::StorageMaps>;
 const EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);

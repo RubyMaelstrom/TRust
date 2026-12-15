@@ -17,6 +17,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__cookie_set;
     const __storage_allowed = g.__storage_allowed;
     delete g.__storage_allowed;
+    const __storage_watch = g.__storage_watch;
+    delete g.__storage_watch;
     const __storage_get = g.__storage_get;
     delete g.__storage_get;
     const __storage_set = g.__storage_set;
@@ -2090,13 +2092,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function hasWindowListener(type) {
         return lsFor(g, type).length > 0 || implicitEventHandler(g, type) !== null;
     }
-    // Whether a Document of this Realm or its descendants' listens for the
-    // end of its life: unload, pagehide or beforeunload at its Window,
-    // visibilitychange or freeze at itself. Such a page keeps its resident
-    // Realm, so that they still run when it ends (HTML
-    // #unloading-documents, Page Lifecycle #freeze-steps).
+    // Keep the Realm while it or a child listens for lifecycle or
+    // storage events. Storage #broadcast can wake an otherwise idle page
+    // from another tab. The existence of the map alone requires no VM.
     trust.hasLifecycleListeners = function () {
         if (hasWindowListener("beforeunload") || hasWindowListener("pagehide")
+            || hasWindowListener("storage")
             || hasWindowListener("unload") || lsFor(g.document, "visibilitychange").length > 0
             || lsFor(g.document, "freeze").length > 0) return true;
         for (const child of childWindowTrusts)
@@ -2913,6 +2914,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(frame).trustLoadGeneration = (internalsFor(frame).trustLoadGeneration || 0) + 1;
         internalsFor(frame).loadedSrc = undefined;
         internalsFor(frame).loadedSrcdoc = undefined;
+        internalsFor(frame).frameAttributeChanged = false;
         internalsFor(frame).frameUrl = undefined;
         // A container inserted again gets a new navigable and record.
         if (internalsFor(frame).navigableRecord) internalsFor(frame).navigableRecord.closed = true;
@@ -4405,6 +4407,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         idlImplements("FormData", (value) => fetchAPI.isFormData(value)), REQUIRED]]);
     // HTML #the-storageevent-interface.
     class StorageEvent extends Event {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new TypeError("StorageEvent requires a type");
+            super(type, init);
+        }
         get key() { return eventMembers(this, StorageEvent).key; }
         get oldValue() { return eventMembers(this, StorageEvent).oldValue; }
         get newValue() { return eventMembers(this, StorageEvent).newValue; }
@@ -5730,12 +5736,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const navigationURL = frameNavigationURLs.get(frame);
         frameNavigationURLs.delete(frame);
         const locationNavigation = !!navigationURL?.location;
+        const changed = !!internalsOf(frame).frameAttributeChanged;
+        internalsFor(frame).frameAttributeChanged = false;
         // srcdoc takes priority over src (spec).
         // A Location navigation targets the child navigable directly; it does
         // not reprocess or mutate the embedding element's src/srcdoc attributes.
         const srcdoc = locationNavigation ? null : frame.getAttribute("srcdoc");
         if (srcdoc !== null) {
-            if (internalsFor(frame).loadedSrcdoc === srcdoc) return;
+            if (!changed && internalsFor(frame).loadedSrcdoc === srcdoc) return;
             internalsFor(frame).loadedSrcdoc = srcdoc;
             internalsFor(frame).loadedSrc = undefined;
             // about:srcdoc: the markup IS the document; base/origin inherit the
@@ -5746,8 +5754,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (!locationNavigation) internalsFor(frame).loadedSrcdoc = undefined;
         // Shared attribute processing steps → a URL, or null (= about:blank).
-        const src = locationNavigation ? navigationURL.parsed[0] : frame.getAttribute("src");
-        if (!src || src.trim() === "") { internalsFor(frame).loadedSrc = undefined; return; }
+        let src = locationNavigation ? navigationURL.parsed[0] : frame.getAttribute("src");
+        if (!src || src.trim() === "") {
+            if (!changed) { internalsFor(frame).loadedSrc = undefined; return; }
+            src = "about:blank";
+        }
         // HTML §4.8.5's shared iframe/frame attribute-processing steps
         // encoding-parse this URL relative to the ELEMENT'S node Document.
         // The incumbent Window can already be the child when parent-side code
@@ -5756,7 +5767,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parsed = capturedURL ? capturedURL.parsed : encodingParseForNode(src, frame);
         if (!parsed) return;
         const url = parsed[0];
-        if (!locationNavigation && internalsFor(frame).loadedSrc === url) return; // already processed this src
+        if (!changed && !locationNavigation && internalsFor(frame).loadedSrc === url) return;
         // HTML §7.4.2.3.2: a javascript: URL navigates by running its decoded
         // classic-script source in the target navigable. A normal completion
         // whose value is a string replaces the active document with that HTML;
@@ -5908,9 +5919,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.hasInitialFramesPending = function () {
         return trust.pendingFrameNavigationTasks > 0;
     };
-    function queueFrameNavigation(frame, locationRequest = null) {
+    function queueFrameNavigation(frame, locationRequest = null, changedName = null) {
         if (!frame || !frame.isConnected) return false;
-        if (!locationRequest && frame.getAttribute("src") === null && frame.getAttribute("srcdoc") === null)
+        // HTML #the-iframe-element. An explicit attribute set (even to
+        // the same URL) or removal initiates a new navigation. A later
+        // discovery sweep or a getter alone must not repeat that load.
+        if (changedName === "src" && frame.hasAttribute("srcdoc")) return false;
+        if (changedName !== null) internalsFor(frame).frameAttributeChanged = true;
+        if (changedName === null && !locationRequest && frame.getAttribute("src") === null && frame.getAttribute("srcdoc") === null)
             return false;
         // HTML's iframe attribute processing parses the URL synchronously;
         // fetching/document creation follows later. URL #concept-url-blob-entry
@@ -24908,7 +24924,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // affected slots at the next microtask checkpoint.
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
         // Changing src/srcdoc re-runs "process the iframe attributes".
-        if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element); }
+        if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
         if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         if (lower === "loading" && localName === "img" && v.toLowerCase() !== "lazy") resumeLazyImage(element);
@@ -24961,7 +24977,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ceAttrChanged(element, n, old, null);
         if (lower === "slot" || (lower === "name" && localName === "slot")) slotQueueCheck(element.parentNode || element);
         // Removing src/srcdoc re-runs "process the iframe attributes".
-        if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element); }
+        if (n === "src" || n === "srcdoc") { if (localName === "iframe" || localName === "frame") queueFrameNavigation(element, null, n); }
         if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         // HTML #lazy-loading-attributes: the Eager state resumes a lazy load.
@@ -30155,6 +30171,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cfg.url = String(url);
         cfg.aboutBaseURL = aboutBaseURL;
         updateLoc(url);
+        watchDocumentStorage();
+        // HTML #event-handler-attributes. A body in the replacement
+        // Document sets its attributes on the reused Window. Its existing
+        // records (including a value set to null) must not mask them.
+        const body = g.document.body;
+        if (body && reflectsWindowHandlers(body)) {
+            for (const name of WINDOW_REFLECTING_BODY_HANDLERS) {
+                if (!existingEventHandlerRecord(g, name)) continue;
+                const source = __dom_handler_attribute(nodeIds.get(body), "on" + name, false);
+                if (source !== null) eventHandlerAttributeChanged(body, "on" + name, null, source);
+            }
+        }
         if (trust.serviceInitialNavigation) trust.serviceInitialNavigation(committed.value);
         if (trust.replaceNavigationTiming) trust.replaceNavigationTiming(navigationTiming);
         baseHrefCache = null;
@@ -39763,8 +39791,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Storage maps retain storage-key boundaries (`storageKeyFor`): an embed
     // under a cross-site ancestor gets its own partition. Only first-party
     // localStorage has bookmark-controlled persistence.
+    // Queue to eligible Windows even if storageArea hasn't been read
+    // yet, for example <body onstorage>. The proxy itself stays lazy.
+    // Neither a mutable base URL nor the caller's settings affect this key.
+    let storageDocument, storageWriter;
+    const storageKey = storageKeyFor(messageWindowState.origin);
+    const localBucket = "local:" + storageKey;
+    const sessionBucket = "session:" + storageShed + ":" + storageKey;
+    function watchDocumentStorage() {
+        // Replacing initial about:blank preserves the Window. Retire
+        // queued tasks targeting the old Document and bind the new URL.
+        storageDocument = g.document;
+        storageWriter = storageKey === "null" ? 0 :
+            __storage_watch(storageContextId, !storageOpaque && __storage_allowed(storageContextId) ? localBucket : "", sessionBucket);
+    }
+    watchDocumentStorage();
+    function writerDocumentURL() {
+        return messageApply(messageWeakGet, documentURLs, [storageDocument]) || cfg.url;
+    }
     function setStorageValue(bucket, key, value) {
-        if (__storage_set(bucket, key, value) === false) throw new QuotaExceededError("The localStorage quota was exceeded.");
+        if (__storage_set(bucket, key, value, storageWriter, writerDocumentURL()) === false) throw new QuotaExceededError("The storage quota was exceeded.");
     }
     const storageBuckets = new WeakMap();
     function storageBucket(object) {
@@ -39787,9 +39833,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         removeItem(key) {
             const bucket = storageBucket(this);
             if (!arguments.length) throw new TypeError("Storage key is required");
-            __storage_remove(bucket, domString(key));
+            __storage_remove(bucket, domString(key), storageWriter, writerDocumentURL());
         }
-        clear() { __storage_clear(storageBucket(this)); }
+        clear() { __storage_clear(storageBucket(this), storageWriter, writerDocumentURL()); }
         key(index) {
             const bucket = storageBucket(this);
             if (!arguments.length) throw new TypeError("Storage index is required");
@@ -39801,14 +39847,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     for (const key of ["getItem", "setItem", "removeItem", "clear", "key", "length"])
         Object.defineProperty(Storage.prototype, key, {...Object.getOwnPropertyDescriptor(Storage.prototype, key), enumerable: true});
     g.Storage = Storage;
-    function makeStorage(kind, key) {
+    function makeStorage(kind) {
         // Storage #storage-keys / HTML #the-localstorage-attribute: the
         // object's map belongs to its creating environment's storage key,
         // not the caller, a mutable <base> URL, or a later host settings token.
         // Keep this private key with the API object even after frame removal.
         // sessionStorage belongs to this top-level traversable's storage shed
         // (Storage #traversable-storage-shed).
-        const bucket = kind === "session" ? "session:" + storageShed + ":" + key : kind + ":" + key;
+        const bucket = kind === "session" ? sessionBucket : localBucket;
         const target = Object.create(Storage.prototype);
         // HTML #the-storage-interface and Web IDL #js-legacy-platform-objects:
         // named access and the methods share ONE map. Prototype members mask
@@ -39828,7 +39874,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             },
             has(t, key) { return key in t || visible(key); },
             deleteProperty(t, key) {
-                if (visible(key)) { __storage_remove(bucket, key); return true; }
+                if (visible(key)) { __storage_remove(bucket, key, storageWriter, writerDocumentURL()); return true; }
                 return Reflect.deleteProperty(t, key);
             },
             ownKeys(t) {
@@ -39869,15 +39915,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // serialization must not become a shared opaque-origin bucket. Use
         // the environment origin, which already preserves initial
         // about:blank/about:srcdoc inheritance, keyed by its partition.
-        const key = storageKeyFor(messageWindowState.origin);
-        if (key === "null")
+        if (storageKey === "null")
             throw new DOMException("Storage is unavailable for an opaque origin.", "SecurityError");
         if (!holders) {
             holders = { local: null, session: null };
             documentStorageHolders.set(doc, holders);
         }
-        return holders[kind] = makeStorage(kind, key);
+        return holders[kind] = makeStorage(kind);
     }
+    trust.storageChange = function (session, key, oldValue, newValue, url) {
+        if (storageDocument !== g.document) return;
+        const storageArea = windowStorage(session ? "session" : "local");
+        dispatch(g, createTrustedEvent(StorageEvent, "storage",
+            {__proto__: null, key, oldValue, newValue, url, storageArea}), false);
+    };
     Object.defineProperties(g, {
         localStorage: { configurable: true, enumerable: true, get() { return windowStorage("local"); } },
         sessionStorage: { configurable: true, enumerable: true, get() { return windowStorage("session"); } },

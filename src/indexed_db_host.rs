@@ -36,7 +36,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-type Shed = Mutex<HashMap<String, HashMap<String, String>>>;
+type Shed = Mutex<crate::js::StorageMaps>;
 
 /// A database within a storage shed: its storage key and its name.
 type DatabaseKey = (String, String);

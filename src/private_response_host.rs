@@ -6,7 +6,7 @@ use std::sync::{Mutex, Weak};
 #[path = "private_response_host/cache.rs"]
 mod cache;
 
-type StorageMap = Mutex<HashMap<String, HashMap<String, String>>>;
+type StorageMap = Mutex<crate::js::StorageMaps>;
 #[derive(Default)]
 struct ProfileState {
     tokens: HashMap<String, Weak<Payload>>,

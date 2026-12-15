@@ -56,12 +56,9 @@ impl Outcome {
     }
 }
 
-/// Origin-bucketed RAM storage; the site storage service persists only localStorage.
-/// sessionStorage buckets are `session:<storage shed>:<origin>`, one shed per
-/// top-level traversable (Storage #traversable-storage-shed).
-pub type WebStorage = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, String>>>,
->;
+#[path = "web_storage.rs"]
+pub(crate) mod web_storage;
+pub use web_storage::{StorageMaps, WebStorage};
 
 /// A new top-level traversable's storage shed (Storage
 /// #traversable-storage-shed): its sessionStorage, which no other

@@ -53,6 +53,8 @@ mod page_spare;
 mod private_response_host;
 #[path = "service_worker_host.rs"]
 mod service_worker_host;
+#[path = "storage_event_host.rs"]
+mod storage_event_host;
 pub(crate) use service_worker_host::document as prepare_service_worker_document;
 pub(crate) use service_worker_host::fetch as service_worker_fetch;
 pub(crate) use service_worker_host::forget_http_cache_site;
@@ -453,6 +455,11 @@ enum TrustJsHostTask {
     PrivateResponseReady {
         id: usize,
         ok: bool,
+    },
+    StorageChange {
+        context: u64,
+        id: u64,
+        change: Arc<crate::js::web_storage::Change>,
     },
     CookieChanges {
         context: u64,
@@ -1312,6 +1319,7 @@ struct WheelTransaction {
 struct HostState {
     private_responses: private_response_host::Agent,
     cookie_subscriptions: HashMap<u64, crate::http::cookie_store::Subscription>,
+    storage_subscriptions: HashMap<u64, crate::js::web_storage::Subscription>,
     service_workers: service_worker_host::Agent,
     service_scope: Option<Arc<service_worker_host::Scope>>,
     message_ports: message_port_host::Agent,
@@ -1683,6 +1691,7 @@ impl HostState {
             private_responses: Default::default(),
             indexed_db: Default::default(),
             cookie_subscriptions: HashMap::new(),
+            storage_subscriptions: HashMap::new(),
             service_workers: Default::default(),
             service_scope: None,
             dom,
@@ -1852,6 +1861,7 @@ impl HostState {
         self.window_request_urls.remove(&context);
         self.window_cookie_contexts.remove(&context);
         self.cookie_subscriptions.remove(&context);
+        self.storage_subscriptions.remove(&context);
         self.service_workers.remove(context);
         self.private_responses.abort(context);
         self.forget_realm_origin(context);
@@ -1927,6 +1937,7 @@ impl HostState {
             self.window_request_urls.remove(&context);
             self.window_cookie_contexts.remove(&context);
             self.cookie_subscriptions.remove(&context);
+            self.storage_subscriptions.remove(&context);
             self.service_workers.remove(context);
             self.private_responses.abort(context);
             self.import_maps.remove(&context);
@@ -2311,6 +2322,7 @@ impl RetainedMemory for HostState {
             private_responses,
             indexed_db: _,
             cookie_subscriptions: _,
+            storage_subscriptions: _,
             service_workers: _,
             service_scope: _,
             dom,
@@ -2510,6 +2522,7 @@ impl RetainedMemory for HostState {
                         .saturating_add(value.capacity());
                 }
             }
+            bytes = bytes.saturating_add(storage.auxiliary_bytes());
             report_arc_payload(visitor, "trust.web-storage", &self.storage, bytes);
         } else {
             visitor.unavailable();
@@ -19413,6 +19426,7 @@ host_functions! {
     ("__clock_set", 1, host_clock_set, []),
     ("__clock_sample_animation", 1, host_clock_sample_animation, []),
     ("__storage_allowed", 1, host_storage_allowed, []),
+    ("__storage_watch", 3, storage_event_host::subscribe, []),
     ("__storage_get", 2, host_storage_get, []),
     ("__storage_cas", 4, host_storage_cas, []),
     ("__indexed_db", 2, indexed_db_host::call, []),
@@ -24044,6 +24058,7 @@ fn host_create_window_realm<'s>(
                 state.window_request_urls.remove(&context);
                 state.window_cookie_contexts.remove(&context);
                 state.cookie_subscriptions.remove(&context);
+                state.storage_subscriptions.remove(&context);
                 state.service_workers.remove(context);
                 state.private_responses.abort(context);
                 state.forget_realm_origin(context);
@@ -28998,6 +29013,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::ServiceNotice { context, .. }
         | TrustJsHostTask::ServiceResult { context, .. }
         | TrustJsHostTask::PrivateResponseEnd { context, .. }
+        | TrustJsHostTask::StorageChange { context, .. }
         | TrustJsHostTask::CookieChanges { context, .. }
         | TrustJsHostTask::DocumentImageDone { context, .. }
         | TrustJsHostTask::DynamicModuleStart { context, .. }
@@ -29069,6 +29085,11 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             settle_network_task(engine, id, move |_| Value::Bool(ok))?;
         }
 
+        TrustJsHostTask::StorageChange {
+            context,
+            id,
+            change,
+        } => storage_event_host::dispatch(engine, context, id, change)?,
         TrustJsHostTask::CookieChanges { context, changes } => {
             cookie_store_host::dispatch(engine, context, changes)?
         }
@@ -34979,33 +35000,15 @@ fn host_storage_set<'s>(
     let key = host_arg_string(ctx, args, 1);
     let value = host_arg_string(ctx, args, 2);
     let (storage, bucket) = host_storage_bucket(ctx, args);
-    let mut storage = storage.lock().unwrap();
-    if bucket.starts_with("local:") {
-        let size = |k: &str, v: &str| 2 * (k.encode_utf16().count() + v.encode_utf16().count());
-        let mut total = 0;
-        let mut origin = 0;
-        for (other, entries) in storage.iter().filter(|(b, _)| b.starts_with("local:")) {
-            for (k, v) in entries {
-                if other == &bucket && k == &key {
-                    continue;
-                }
-                let bytes = size(k, v);
-                total += bytes;
-                if other == &bucket {
-                    origin += bytes;
-                }
-            }
-        }
-        let bytes = size(&key, &value);
-        if origin + bytes > crate::site_storage::ORIGIN_QUOTA
-            || total + bytes > crate::site_storage::PROFILE_QUOTA
-        {
-            return Ok(Value::Bool(false));
-        }
-    }
-    crate::site_storage::local_mutation(&bucket, &key, Some(&value));
-    storage.entry(bucket).or_default().insert(key, value);
-    Ok(Value::Bool(true))
+    let writer = storage_event_host::writer(ctx, args, 3);
+    let mut maps = storage.lock().unwrap();
+    let committed = if bucket.starts_with("local:") || bucket.starts_with("session:") {
+        maps.set_item(bucket, key, value, writer)
+    } else {
+        maps.entry(bucket).or_default().insert(key, value);
+        true
+    };
+    Ok(Value::Bool(committed))
 }
 
 /// Compare-and-set of one temporary bottle entry (`expected` null: absent). The Indexed Database
@@ -35058,9 +35061,11 @@ fn host_storage_remove<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let key = host_arg_string(ctx, args, 1);
     let (storage, bucket) = host_storage_bucket(ctx, args);
-    if let Some(values) = storage.lock().unwrap().get_mut(&bucket) {
-        values.remove(&key);
-        crate::site_storage::local_mutation(&bucket, &key, None);
+    if bucket.starts_with("local:") || bucket.starts_with("session:") {
+        let writer = storage_event_host::writer(ctx, args, 2);
+        storage.lock().unwrap().remove_item(&bucket, &key, writer);
+    } else if let Some(entries) = storage.lock().unwrap().get_mut(&bucket) {
+        entries.remove(&key);
     }
     Ok(Value::Undefined)
 }
@@ -35071,9 +35076,8 @@ fn host_storage_clear<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let (storage, bucket) = host_storage_bucket(ctx, args);
-    let mut storage = storage.lock().unwrap();
-    storage.remove(&bucket);
-    crate::site_storage::local_clear(&bucket);
+    let writer = storage_event_host::writer(ctx, args, 1);
+    storage.lock().unwrap().clear_items(&bucket, writer);
     Ok(Value::Undefined)
 }
 
@@ -62408,6 +62412,78 @@ mod tests {
             string_value(&mut engine, "ancestorCookieResult"),
             "exposed|SecurityError,SecurityError||ancestor=top"
         );
+    }
+
+    #[test]
+    fn storage_events_target_other_realms_in_fifo_order_and_use_writer_document_url() {
+        // HTML #broadcast, #the-storage-interface. Two page actors have
+        // different top-level traversables and one shared storage profile.
+        let storage = crate::js::WebStorage::default();
+        let window = |url: &str, shed: u64| {
+            let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut state = HostState::new(
+                Rc::new(RefCell::new(Dom::new())),
+                Rc::new(RealmClock::new()),
+            );
+            state.storage = storage.clone();
+            state.task_events = Some(TrustJsTaskSender::Page(events));
+            let mut engine = configured_engine_before_prelude(state, url);
+            eval(
+                &mut engine,
+                &format!("__trust_cfg.storageShed={shed}"),
+                "storage shed",
+            )
+            .unwrap();
+            eval_platform_prelude(&mut engine).unwrap();
+            (engine, receiver)
+        };
+        let (mut writer, mut own) = window("https://broadcast.test/write?x#here", 1);
+        let (mut reader, mut pending) = window("https://broadcast.test/receive", 2);
+        eval(&mut reader,r#"
+            globalThis.changes=[];
+            addEventListener("storage", e => changes.push([
+                e instanceof StorageEvent,e.isTrusted,e.target===window,e.storageArea===localStorage,
+                e.bubbles,e.cancelable,e.url,String(e.key),String(e.oldValue),String(e.newValue)
+            ].join("|")));
+        "#,"storage listener").unwrap();
+        eval(
+            &mut writer,
+            r#"
+            window.localStorage.key1="old";
+            localStorage.setItem("key1","old");
+            localStorage.setItem("key1","new");
+            sessionStorage.setItem("key1","tab");
+            delete localStorage.key1;
+            localStorage.removeItem("key1");
+            localStorage.clear();
+        "#,
+            "storage writer",
+        )
+        .unwrap();
+        assert!(own.try_recv().is_err());
+        assert_eq!(string_value(&mut reader, "String(changes.length)"), "0");
+        for expected in ["key1|null|old", "key1|old|new", "key1|new|null"] {
+            dispatch_host_task(&mut reader, pending.try_recv().expect("queued change")).unwrap();
+            assert_eq!(
+                string_value(&mut reader, "changes.shift()"),
+                format!(
+                    "true|true|true|true|false|false|https://broadcast.test/write?x#here|{expected}"
+                )
+            );
+        }
+        assert!(pending.try_recv().is_err());
+        // Retiring a document cancels delivery of changes already in
+        // flight and unregisters the old realm before further writes.
+        eval(&mut writer, "localStorage.key1='pending'", "queued").unwrap();
+        reader
+            .host_mut::<HostState>()
+            .unwrap()
+            .storage_subscriptions
+            .remove(&0);
+        dispatch_host_task(&mut reader, pending.try_recv().unwrap()).unwrap();
+        assert_eq!(string_value(&mut reader, "String(changes.length)"), "0");
+        eval(&mut writer, "localStorage.clear()", "late").unwrap();
+        assert!(pending.try_recv().is_err());
     }
 
     #[test]
