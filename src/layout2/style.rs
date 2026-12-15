@@ -2104,16 +2104,7 @@ impl InlineStyle {
                 }
             })
             .unwrap_or(TabSize::Spaces(8.0));
-        s.ws = dom
-            .computed_value_resolved(id, "white-space")
-            .as_deref()
-            .and_then(WhiteSpace::from_css)
-            .unwrap_or(WhiteSpace::Normal)
-            .with_longhands(
-                dom.computed_value_resolved(id, "white-space-collapse")
-                    .as_deref(),
-                nowrap_longhand(dom, id),
-            );
+        s.ws = WhiteSpace::of(dom, id);
         s.wrap_style = WrapStyle::from_css(
             dom.computed_value_resolved(id, "text-wrap-style")
                 .as_deref(),
@@ -2413,6 +2404,22 @@ fn typography_of(
     match parent {
         Some(parent) if **parent == typography => Some(parent.clone()),
         _ => Some(std::sync::Arc::new(typography)),
+    }
+}
+
+impl WhiteSpace {
+    /// CSS Text 4 #white-space-property. Layout and rendered text must
+    /// resolve the independently cascaded longhands in the same order.
+    pub(crate) fn of<D: StyleSource + ?Sized>(dom: &D, id: NodeId) -> Self {
+        dom.computed_value_resolved(id, "white-space")
+            .as_deref()
+            .and_then(WhiteSpace::from_css)
+            .unwrap_or(WhiteSpace::Normal)
+            .with_longhands(
+                dom.computed_value_resolved(id, "white-space-collapse")
+                    .as_deref(),
+                nowrap_longhand(dom, id),
+            )
     }
 }
 

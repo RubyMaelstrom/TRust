@@ -69,6 +69,7 @@ mod measure;
 mod memo;
 mod overflow;
 mod range_text;
+pub(crate) mod rendered_text;
 mod replaced;
 mod session;
 mod spatial;

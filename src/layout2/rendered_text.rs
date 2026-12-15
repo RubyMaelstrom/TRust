@@ -1,0 +1,560 @@
+//! HTML #the-innertext-idl-attribute and #rendered-text-collection-steps
+//! (WHATWG HTML c4aab9ee). Walk the requested DOM subtree in tree order.
+//! Determine box participation and style in the flat tree. Soft line wraps
+//! do not add LF, and the endpoints of an atomic inline have two sides:
+//! spaces on its outside can survive when those just inside it disappear.
+
+use super::{
+    LayoutFragments, WhiteSpace,
+    tree::{Embedded, embedded_representation},
+};
+use crate::dom::{Dom, NodeData, NodeId, PseudoEl};
+use crate::text::{
+    dom_context::{DomTextContexts, normalize},
+    transform::TextTransform,
+};
+use rustc_hash::FxHashMap;
+
+const SVG: &str = "http://www.w3.org/2000/svg";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contents {
+    Normal,
+    Select,
+    Optgroup,
+    Svg,
+    SvgText,
+    Table,
+}
+
+enum Step {
+    Visit(NodeId, Contents),
+    End {
+        node: NodeId,
+        required: u8,
+        atomic: bool,
+        separator: Option<char>,
+    },
+}
+
+enum Part {
+    Text {
+        node: NodeId,
+        parent: NodeId,
+        white: WhiteSpace,
+        transform: TextTransform,
+    },
+    Required(u8),
+    Hard(char),
+    StartAtom,
+    EndAtom,
+}
+
+#[derive(Default)]
+struct Output {
+    value: String,
+    required: u8,
+    pending_space: bool,
+    inline: bool,
+}
+
+impl Output {
+    fn boundary(&mut self, count: u8) {
+        self.pending_space = false;
+        self.inline = false;
+        self.required = self.required.max(count);
+    }
+
+    fn flush_breaks(&mut self) {
+        if self.required > 0 && !self.value.is_empty() {
+            self.value
+                .extend(std::iter::repeat_n('\n', usize::from(self.required)));
+        }
+        self.required = 0;
+    }
+
+    fn space(&mut self) {
+        if self.pending_space {
+            self.value.push(' ');
+        }
+        self.pending_space = false;
+    }
+
+    fn text(&mut self, text: &str, collapsible: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if collapsible && text.starts_with(' ') {
+            self.pending_space = self.inline;
+        }
+        let body = if collapsible {
+            text.trim_matches(' ')
+        } else {
+            text
+        };
+        if body.is_empty() {
+            return;
+        }
+        self.flush_breaks();
+        if collapsible && body.starts_with('\n') {
+            self.pending_space = false;
+        }
+        self.space();
+        self.value.push_str(body);
+        self.inline = !body.ends_with('\n');
+        self.pending_space = collapsible && self.inline && text.ends_with(' ');
+    }
+
+    fn hard(&mut self, c: char) {
+        self.boundary(0);
+        self.flush_breaks();
+        self.value.push(c);
+    }
+}
+
+fn replaced(dom: &Dom, id: NodeId, tag: &str) -> bool {
+    dom.is_html_element(id)
+        && match tag {
+            "img" | "input" | "textarea" | "iframe" | "frame" | "video" | "audio" | "canvas"
+            | "embed" | "meter" | "progress" => true,
+            "object" => !matches!(embedded_representation(dom, id), Some(Embedded::Fallback)),
+            _ => false,
+        }
+}
+
+fn unassigned(dom: &Dom, id: NodeId) -> bool {
+    let Some(parent) = dom.node(id).parent else {
+        return false;
+    };
+    (dom.shadow_root(parent).is_some() && dom.assigned_slot(id).is_none())
+        || (dom.tag_name(parent) == Some("slot") && !dom.slot_assigned_nodes(parent).is_empty())
+}
+
+// Children of an unrendered root use the DOM textContent getter. A hidden
+// descendant of a rendered root instead contributes no rendered text.
+fn rendered_root(dom: &Dom, root: NodeId) -> bool {
+    if !dom.is_connected(root) {
+        return false;
+    }
+    let mut node = root;
+    while let Some(tag) = dom.tag_name(node) {
+        if dom.is_hidden(node)
+            || dom.effective_display(node).as_deref() == Some("none")
+            || unassigned(dom, node)
+            || (node != root && replaced(dom, node, tag))
+        {
+            return false;
+        }
+        let Some(parent) = dom.parent_flat(node) else {
+            break;
+        };
+        node = parent;
+    }
+    true
+}
+
+fn next_mode(tag: &str, display: &str, svg: bool, mode: Contents) -> Contents {
+    if svg {
+        return match tag {
+            "text" | "textPath" | "tspan" => Contents::SvgText,
+            "a" if mode == Contents::SvgText => Contents::SvgText,
+            "foreignObject" => Contents::Normal,
+            _ => Contents::Svg,
+        };
+    }
+    if tag == "select" {
+        return Contents::Select;
+    }
+    if tag == "option" {
+        return Contents::Normal;
+    }
+    if mode == Contents::Select && tag == "optgroup" {
+        return Contents::Optgroup;
+    }
+    if matches!(mode, Contents::Optgroup | Contents::Select) {
+        return mode;
+    }
+    if matches!(
+        display,
+        "table"
+            | "inline-table"
+            | "table-row"
+            | "table-row-group"
+            | "table-header-group"
+            | "table-footer-group"
+    ) {
+        Contents::Table
+    } else {
+        Contents::Normal
+    }
+}
+
+struct Collector<'a> {
+    dom: &'a Dom,
+    parts: Vec<Part>,
+    last: FxHashMap<(NodeId, bool), Option<NodeId>>,
+}
+
+impl Collector<'_> {
+    fn last_box(&mut self, id: NodeId, cell: bool) -> bool {
+        let dom = self.dom;
+        let Some(mut owner) = dom.parent_flat(id) else {
+            return true;
+        };
+        while matches!(dom.effective_display(owner).as_deref(), Some("contents"))
+            || (!cell
+                && !matches!(
+                    dom.effective_display(owner).as_deref(),
+                    Some("table" | "inline-table")
+                ))
+        {
+            let Some(parent) = dom.parent_flat(owner) else {
+                return true;
+            };
+            owner = parent;
+        }
+        let last =
+            self.last.entry((owner, cell)).or_insert_with(|| {
+                let mut stack = vec![owner];
+                while let Some(parent) = stack.pop() {
+                    for child in dom.flat_children(parent) {
+                        let display = dom.effective_display(child);
+                        match display.as_deref() {
+                            Some("table-cell") if cell => stack.push(child),
+                            Some("table-row") if !cell => stack.push(child),
+                            Some(
+                                "table-row-group" | "table-header-group" | "table-footer-group",
+                            ) if !cell => stack.push(child),
+                            Some("contents") => stack.push(child),
+                            _ => {}
+                        }
+                    }
+                    if parent != owner
+                        && dom.effective_display(parent).as_deref()
+                            == Some(if cell { "table-cell" } else { "table-row" })
+                    {
+                        return Some(parent);
+                    }
+                }
+                None
+            });
+        last.is_none_or(|last| last == id)
+    }
+
+    fn collect(&mut self, root: NodeId) {
+        let dom = self.dom;
+        let mut stack = vec![Step::Visit(root, Contents::Normal)];
+        let may_skip = dom.may_have_content_visibility();
+        while let Some(step) = stack.pop() {
+            let (node, mode) = match step {
+                Step::Visit(node, mode) => (node, mode),
+                Step::End {
+                    node,
+                    required,
+                    atomic,
+                    separator,
+                } => {
+                    if let Some(c) = separator
+                        && !self.last_box(node, c == '\t')
+                    {
+                        self.parts.push(Part::Hard(c));
+                    }
+                    if required > 0 {
+                        self.parts.push(Part::Required(required));
+                    }
+                    if atomic {
+                        self.parts.push(Part::EndAtom);
+                    }
+                    continue;
+                }
+            };
+            if (may_skip && dom.inside_skipped_contents(node)) || unassigned(dom, node) {
+                continue;
+            }
+            if let NodeData::Text(data) | NodeData::CData(data) = &dom.node(node).data {
+                if data.is_empty()
+                    || matches!(mode, Contents::Select | Contents::Optgroup | Contents::Svg)
+                    || (mode == Contents::Table && data.chars().all(super::is_collapsible_space))
+                {
+                    continue;
+                }
+                let Some(parent) = dom.parent_flat(node) else {
+                    continue;
+                };
+                if dom.visibility_hidden(parent) {
+                    continue;
+                }
+                let white = WhiteSpace::of(dom, parent);
+                let transform = dom
+                    .computed_value_resolved(parent, "text-transform")
+                    .as_deref()
+                    .and_then(TextTransform::from_css)
+                    .unwrap_or_default();
+                self.parts.push(Part::Text {
+                    node,
+                    parent,
+                    white,
+                    transform,
+                });
+                continue;
+            }
+            let Some(tag) = dom.tag_name(node) else {
+                continue;
+            };
+            if dom.is_hidden(node) {
+                continue;
+            }
+            let svg = dom.namespace_uri(node) == Some(SVG);
+            // SVG 2 #RenderingTree and #TermNeverRenderedElement.
+            if svg
+                && matches!(
+                    tag,
+                    "defs"
+                        | "desc"
+                        | "title"
+                        | "metadata"
+                        | "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "pattern"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "script"
+                        | "style"
+                        | "symbol"
+                        | "filter"
+                )
+            {
+                continue;
+            }
+            let mut display = dom
+                .cssom_resolved_value(node, "display")
+                .unwrap_or_default();
+            if display == "none" {
+                continue;
+            }
+            let html = dom.is_html_element(node);
+            let name = if html { tag } else { "" };
+            let omitted = match mode {
+                Contents::Select => !matches!(name, "optgroup" | "option"),
+                Contents::Optgroup => name != "option",
+                _ => false,
+            };
+            if name == "select" {
+                display = "inline".into();
+            } else if !omitted && matches!(name, "optgroup" | "option") {
+                display = "block".into();
+            }
+            let replaced = replaced(dom, node, name);
+            if node != root && !omitted && display != "contents" && !dom.visibility_hidden(node) {
+                let required = match display.as_str() {
+                    _ if name == "p" => 2,
+                    "block" | "flow-root" | "list-item" | "table" | "flex" | "grid"
+                    | "table-caption" => 1,
+                    v if v.starts_with("block ") => 1,
+                    _ => 0,
+                };
+                let atomic = required == 0
+                    && (replaced
+                        || matches!(
+                            display.as_str(),
+                            "inline-block" | "inline-flex" | "inline-grid" | "inline-table"
+                        )
+                        || (svg && tag == "svg"));
+                if atomic {
+                    self.parts.push(Part::StartAtom);
+                }
+                if required > 0 {
+                    self.parts.push(Part::Required(required));
+                }
+                if name == "br" {
+                    self.parts.push(Part::Hard('\n'));
+                }
+                let separator = match display.as_str() {
+                    "table-cell" => Some('\t'),
+                    "table-row" => Some('\n'),
+                    _ => None,
+                };
+                if atomic || required > 0 || separator.is_some() {
+                    stack.push(Step::End {
+                        node,
+                        required,
+                        atomic,
+                        separator,
+                    });
+                }
+            }
+            if replaced || matches!(name, "br" | "wbr" | "template") {
+                continue;
+            }
+            // HTML's algorithm uses child nodes in DOM order, excluding
+            // generated and shadow content. A light child must still have a
+            // box in the flat tree to contribute.
+            let mode = next_mode(tag, &display, svg, mode);
+            let mut child = dom.node(node).last_child;
+            while let Some(id) = child {
+                stack.push(Step::Visit(id, mode));
+                child = dom.node(id).prev_sibling;
+            }
+        }
+    }
+}
+
+// A typographic pseudo can split a single text node at an arbitrary
+// source offset. The line breaker already knows that offset, even for
+// bidi, first-letter floats, expansions (ß → SS), and soft wraps. Reuse
+// those pieces and retain the source whitespace between them.
+struct LaidText<'a> {
+    start: u32,
+    end: u32,
+    text: &'a str,
+}
+
+type Typography<'a> = FxHashMap<NodeId, Vec<LaidText<'a>>>;
+fn typography(fragments: Option<&LayoutFragments>) -> Typography<'_> {
+    use super::flow::{Frag, FragKind};
+    fn collect<'a>(frag: &'a Frag, spans: &mut Typography<'a>) {
+        if let FragKind::Line(line) = &frag.kind {
+            for piece in line.laid_pieces() {
+                if !matches!(
+                    piece.item.pseudo,
+                    Some((_, PseudoEl::FirstLetter | PseudoEl::FirstLine))
+                ) {
+                    continue;
+                }
+                for span in &piece.sources {
+                    if span.offset >= span.offset_end {
+                        continue;
+                    }
+                    if let Some(text) = piece.item.text.get(span.start as usize..span.end as usize)
+                    {
+                        spans.entry(span.node).or_default().push(LaidText {
+                            start: span.offset,
+                            end: span.offset_end,
+                            text,
+                        });
+                    }
+                }
+            }
+        }
+        for child in &frag.children {
+            collect(child, spans)
+        }
+    }
+    let mut spans = FxHashMap::default();
+    if let Some(layout) = fragments {
+        for root in std::iter::once(&layout.root)
+            .chain(&layout.fixed)
+            .chain(layout.top_layer.iter().map(|top| &top.fragment))
+        {
+            collect(root, &mut spans);
+        }
+        for runs in spans.values_mut() {
+            runs.sort_by_key(|run| run.start);
+        }
+    }
+    spans
+}
+
+fn advance_utf16(data: &str, offset: u32) -> usize {
+    if data.is_ascii() {
+        return (offset as usize).min(data.len());
+    }
+    let mut units = 0;
+    for (byte, c) in data.char_indices() {
+        if units >= offset {
+            return byte;
+        }
+        units += c.len_utf16() as u32;
+    }
+    data.len()
+}
+
+pub(crate) fn get(dom: &Dom, root: NodeId, fragments: Option<&LayoutFragments>) -> Option<String> {
+    if !rendered_root(dom, root) {
+        return None;
+    }
+    let mut collector = Collector {
+        dom,
+        parts: Vec::new(),
+        last: FxHashMap::default(),
+    };
+    collector.collect(root);
+    let contexts = DomTextContexts::new(
+        dom,
+        collector.parts.iter().filter_map(|part| match part {
+            Part::Text {
+                node, transform, ..
+            } if transform.needs_context() => Some(*node),
+            _ => None,
+        }),
+    );
+    let spans = typography(fragments);
+    let mut out = Output::default();
+    for part in collector.parts {
+        match part {
+            Part::Required(n) => out.boundary(n),
+            Part::Hard(c) => out.hard(c),
+            Part::StartAtom => {
+                out.space();
+                out.inline = false;
+            }
+            Part::EndAtom => {
+                out.pending_space = false;
+                out.inline = true;
+            }
+            Part::Text {
+                node,
+                parent,
+                white,
+                transform,
+            } => {
+                let (NodeData::Text(data) | NodeData::CData(data)) = &dom.node(node).data else {
+                    continue;
+                };
+                let collapsible = white.collapses_spaces();
+                let mut position = 0;
+                let mut original = 0;
+                let mut collapsed = 0;
+                let single = !transform.is_math() || data.chars().count() == 1;
+                let mut emit = |out: &mut Output, raw: &str, laid: Option<&str>| {
+                    if raw.is_empty() {
+                        return;
+                    }
+                    let text = normalize(raw, white);
+                    if let Some(laid) = laid {
+                        out.text(laid, collapsible);
+                    } else {
+                        let context = contexts.get(node).map(|(c, start)| (c, start + collapsed));
+                        let transformed = transform.transform(
+                            &text,
+                            dom.inherited_lang(parent),
+                            false,
+                            !collapsible,
+                            single,
+                            context,
+                        );
+                        out.text(&transformed.text, collapsible);
+                    }
+                    collapsed += text.len();
+                };
+                if let Some(runs) = spans.get(&node) {
+                    for run in runs {
+                        if run.start < original {
+                            continue;
+                        }
+                        let start =
+                            position + advance_utf16(&data[position..], run.start - original);
+                        let end = start + advance_utf16(&data[start..], run.end - run.start);
+                        emit(&mut out, &data[position..start], None);
+                        emit(&mut out, &data[start..end], Some(run.text));
+                        position = end;
+                        original = run.end;
+                    }
+                }
+                emit(&mut out, &data[position..], None);
+            }
+        }
+    }
+    Some(out.value)
+}

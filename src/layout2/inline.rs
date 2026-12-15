@@ -15,6 +15,7 @@
 //! baseline-aligned text and atomic inlines.
 
 mod bidi;
+mod first_line;
 mod shaping;
 
 use url::Url;
@@ -1048,6 +1049,7 @@ pub(crate) struct Ifc<'a, 'f, 't> {
     indent: f32,
     /// Whether the line about to be composed is the IFC's first (indent gate).
     on_first_line: bool,
+    first_line: Option<Box<first_line::FirstLine>>,
     /// An intrinsic-size probe (`intrinsic_w`), not a real layout pass:
     /// `overflow-wrap: break-word`'s emergency breaks must NOT count as
     /// min-content opportunities (CSS Text §5.5 — unlike `anywhere`).
@@ -1284,6 +1286,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             break_inset_from: 0,
             indent,
             on_first_line: true,
+            first_line: None,
             measuring: false,
             measuring_min: false,
             position_inline_atoms: true,
@@ -1575,6 +1578,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         // a table cell's top/middle alignment must not align every descendant.
         root.vertical_align = VerticalAlign::Baseline;
         let quirks = self.quirky_strut_root(root.node);
+        self.first_line = self.first_line_plan(content, &root, quirks);
         self.run_resolved(content, &root, quirks);
     }
 
@@ -1898,6 +1902,36 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         ctx: &InlineStyle,
         following: Option<&Following<'_, 't>>,
     ) {
+        if self.on_first_line
+            && let Some(plan) = &self.first_line
+            && let Some((first, end, units)) = plan.styled_prefix(self.dom, origin, t, ctx)
+        {
+            if end < t.len() {
+                self.place_run(&t[..end], origin, &first, None);
+                self.place_run(
+                    &t[end..],
+                    TextOrigin {
+                        node: origin.node,
+                        offset: origin.offset + units,
+                    },
+                    ctx,
+                    following,
+                );
+            } else {
+                self.place_run(t, origin, &first, following);
+            }
+            return;
+        }
+        self.place_run(t, origin, ctx, following);
+    }
+
+    fn place_run(
+        &mut self,
+        t: &str,
+        origin: TextOrigin,
+        ctx: &InlineStyle,
+        following: Option<&Following<'_, 't>>,
+    ) {
         if ctx.font_zero {
             // `font-size:0` text occupies no CSS geometry (the copyable-but-unseen
             // idiom); it neither paints nor owes spaces.
@@ -1910,7 +1944,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         // source spans for skipped lines so it can also reveal those nodes.
         self.source = (!origin.is_none()
             && !self.measuring
-            && (self.cells.is_none() || self.dom.inside_hidden_contents(origin.node)))
+            && (self.cells.is_none()
+                || self.first_line.is_some()
+                || matches!(ctx.pseudo, Some((_, PseudoEl::FirstLetter)))
+                || self.dom.inside_hidden_contents(origin.node)))
         .then(|| SourceCursor::new(origin, &t));
         self.place_text(&t.text, ctx, following);
         self.source = None;

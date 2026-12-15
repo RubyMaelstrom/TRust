@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::transform::Context;
 use crate::dom::{Dom, NodeData, NodeId};
+use crate::layout2::WhiteSpace;
 
 pub(crate) struct DomTextContexts {
     contexts: Vec<Context>,
@@ -50,11 +51,9 @@ impl DomTextContexts {
     fn collect(&mut self, dom: &Dom, node: NodeId, root: NodeId, text: &mut String) {
         if let NodeData::Text(data) = &dom.node(node).data {
             let parent = dom.parent_flat(node).unwrap_or(root);
-            let whitespace = dom
-                .computed_value_resolved(parent, "white-space")
-                .unwrap_or_else(|| "normal".into());
+            let whitespace = WhiteSpace::of(dom, parent);
             self.nodes.insert(node, (self.contexts.len(), text.len()));
-            text.push_str(&normalize(data, &whitespace));
+            text.push_str(&normalize(data, whitespace));
             return;
         }
         if dom.effective_display(node).as_deref() == Some("none") {
@@ -109,13 +108,17 @@ fn out_of_flow(dom: &Dom, node: NodeId) -> bool {
             .is_some_and(|v| v != "none")
 }
 
-// Match whitespace phase one in renderedTextCollection, before the host
-// call. Keeping the same bytes gives Context exact offsets after collapsing.
-fn normalize(text: &str, whitespace: &str) -> String {
-    if !matches!(whitespace, "normal" | "nowrap" | "pre-line") {
-        return text.into();
+// CSS Text 3 #white-space-phase-1. Use the same input for contextual
+// casing and rendered text so the collapsed offsets agree.
+pub(crate) fn normalize(text: &str, whitespace: WhiteSpace) -> String {
+    if !whitespace.collapses_spaces() {
+        return if whitespace.converts_to_spaces() {
+            text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ")
+        } else {
+            text.into()
+        };
     }
-    let text = if whitespace == "pre-line" {
+    let text = if whitespace.preserves_newlines() {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
         text.into()
@@ -124,7 +127,7 @@ fn normalize(text: &str, whitespace: &str) -> String {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let space = |c| {
-            if whitespace == "pre-line" {
+            if whitespace.preserves_newlines() {
                 matches!(c, ' ' | '\t')
             } else {
                 matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')
@@ -134,7 +137,9 @@ fn normalize(text: &str, whitespace: &str) -> String {
             while chars.peek().is_some_and(|c| space(*c)) {
                 chars.next();
             }
-            if whitespace != "pre-line" || (!out.ends_with('\n') && chars.peek() != Some(&'\n')) {
+            if !whitespace.preserves_newlines()
+                || (!out.ends_with('\n') && chars.peek() != Some(&'\n'))
+            {
                 out.push(' ');
             }
         } else {

@@ -1248,7 +1248,7 @@ struct CascadedMaps {
     placeholder: FxHashMap<String, String>,
     backdrop: FxHashMap<String, String>,
     selection: FxHashMap<String, String>,
-    // Element-backed pseudo styles are uncommon. Keep them out of the
+    // These pseudo styles are uncommon. Keep them out of the
     // per-element allocation unless an author rule targets one.
     parts: Option<Box<ElementPartMaps>>,
     custom_bases: FxHashMap<(Option<PseudoEl>, String), std::sync::Arc<url::Url>>,
@@ -1256,6 +1256,7 @@ struct CascadedMaps {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ElementPartMaps {
+    first_line: FxHashMap<String, String>,
     details: FxHashMap<String, String>,
     thumb: FxHashMap<String, String>,
     track: FxHashMap<String, String>,
@@ -1288,6 +1289,7 @@ impl CascadedMaps {
             PseudoEl::FirstLetter => &self.first_letter,
             PseudoEl::Marker => &self.marker,
             PseudoEl::Placeholder => &self.placeholder,
+            PseudoEl::FirstLine => &self.parts.as_ref()?.first_line,
             PseudoEl::DetailsContent => &self.parts.as_ref()?.details,
             PseudoEl::Backdrop => &self.backdrop,
             PseudoEl::Selection => &self.selection,
@@ -1305,6 +1307,7 @@ impl CascadedMaps {
             Some(PseudoEl::FirstLetter) => &mut self.first_letter,
             Some(PseudoEl::Marker) => &mut self.marker,
             Some(PseudoEl::Placeholder) => &mut self.placeholder,
+            Some(PseudoEl::FirstLine) => &mut self.parts.get_or_insert_default().first_line,
             Some(PseudoEl::DetailsContent) => &mut self.parts.get_or_insert_default().details,
             Some(PseudoEl::Backdrop) => &mut self.backdrop,
             Some(PseudoEl::Selection) => &mut self.selection,
@@ -1940,7 +1943,13 @@ impl Dom {
                     ]
                     .into_iter()
                     .chain(value.parts.iter().flat_map(|parts| {
-                        [&parts.thumb, &parts.track, &parts.fill, &parts.details]
+                        [
+                            &parts.thumb,
+                            &parts.track,
+                            &parts.fill,
+                            &parts.details,
+                            &parts.first_line,
+                        ]
                     })) {
                         fixed_map!(map, (String, String));
                         for (name, value) in map {
@@ -9876,6 +9885,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             mut selection,
             mut slider_thumb,
             mut slider_track,
+            mut first_line,
             mut details_content,
             mut slider_fill,
             conditional: conditional_pseudos,
@@ -9921,6 +9931,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     Some(PseudoEl::Selection) => &mut selection,
                     Some(PseudoEl::SliderThumb) => &mut slider_thumb,
                     Some(PseudoEl::SliderTrack) => &mut slider_track,
+                    Some(PseudoEl::FirstLine) => &mut first_line,
                     Some(PseudoEl::DetailsContent) => &mut details_content,
                     Some(PseudoEl::SliderFill) => &mut slider_fill,
                     _ => &mut after,
@@ -9955,6 +9966,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             (Some(PseudoEl::Selection), &selection),
             (Some(PseudoEl::SliderThumb), &slider_thumb),
             (Some(PseudoEl::SliderTrack), &slider_track),
+            (Some(PseudoEl::FirstLine), &first_line),
             (Some(PseudoEl::DetailsContent), &details_content),
             (Some(PseudoEl::SliderFill), &slider_fill),
         ];
@@ -10005,6 +10017,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             &selection,
             &slider_thumb,
             &slider_track,
+            &first_line,
             &details_content,
             &slider_fill,
         ]
@@ -10027,6 +10040,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 (Some(PseudoEl::Selection), &mut selection),
                 (Some(PseudoEl::SliderThumb), &mut slider_thumb),
                 (Some(PseudoEl::SliderTrack), &mut slider_track),
+                (Some(PseudoEl::FirstLine), &mut first_line),
                 (Some(PseudoEl::DetailsContent), &mut details_content),
                 (Some(PseudoEl::SliderFill), &mut slider_fill),
             ] {
@@ -10779,8 +10793,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl Dom {
-    /// Whether `::first-letter` declarations apply to `id`, from the cascade
-    /// or (in a stylesheet-free snapshot) from their baked attribute.
     /// Whether any style rule targets `::selection` (CSS Pseudo 4
     /// #highlight-styling): in the document's sheets, or, in a baked
     /// presentation snapshot, by the root element's marker.
@@ -10824,6 +10836,37 @@ impl Dom {
         None
     }
 
+    pub(crate) fn has_line_rules(&self) -> bool {
+        self.style_index().has_first_line
+    }
+    pub(crate) fn has_first_line_style(&self, id: NodeId) -> bool {
+        self.internal_marker(id, PseudoEl::FirstLine.baked_style_attr())
+            .is_some()
+            || (self.has_line_rules()
+                && self
+                    .cascaded_maps(id)
+                    .parts
+                    .as_ref()
+                    .is_some_and(|p| !p.first_line.is_empty()))
+    }
+    /// A rendered text read only needs laid source spans where a
+    /// typographic pseudo-element can change the casing of part of a run.
+    pub(crate) fn needs_text_fragments(&self, root: NodeId) -> bool {
+        if !self.style_index().has_first_letter && !self.has_line_rules() {
+            return false;
+        }
+        let affects = |id| {
+            self.tag_name(id).is_some()
+                && ((self.has_first_letter_style(id)
+                    && self.pseudo_declares(id, PseudoEl::FirstLetter, "text-transform"))
+                    || (self.has_first_line_style(id)
+                        && self.pseudo_declares(id, PseudoEl::FirstLine, "text-transform")))
+        };
+        std::iter::successors(Some(root), |&id| self.parent_flat(id))
+            .chain(self.descendants(root))
+            .any(affects)
+    }
+
     pub(crate) fn has_first_letter_style(&self, id: NodeId) -> bool {
         self.internal_marker(id, PseudoEl::FirstLetter.baked_style_attr())
             .is_some()
@@ -10846,6 +10889,7 @@ impl Dom {
                 matches!(self.tag_name(id), Some("input" | "textarea"))
                     && self.attr(id, "placeholder").is_some()
             }
+            PseudoEl::FirstLine => self.has_first_line_style(id),
             PseudoEl::DetailsContent => self.tag_name(id) == Some("details"),
             PseudoEl::Backdrop => self.in_top_layer(id),
             PseudoEl::SliderThumb | PseudoEl::SliderTrack | PseudoEl::SliderFill => {
@@ -11994,6 +12038,9 @@ impl Dom {
             .iter()
             .copied()
             .any(|r| r.decls.iter().any(|(k, _)| k == "opacity"));
+        index.has_first_line = unique
+            .iter()
+            .any(|r| r.selector.0.last().and_then(|(_, c)| c.pseudo) == Some(PseudoEl::FirstLine));
         index.has_first_letter = unique.iter().any(|r| {
             r.selector.0.last().and_then(|(_, c)| c.pseudo) == Some(PseudoEl::FirstLetter)
         });
@@ -16026,6 +16073,16 @@ impl Dom {
                 }
             }
         }
+        if self.style_index().has_first_line {
+            let first_line = self.baked_pseudo_style(id, PseudoEl::FirstLine);
+            if !first_line.is_empty() {
+                out.push(' ');
+                out.push_str(PseudoEl::FirstLine.baked_style_attr());
+                out.push_str("=\"");
+                out.push_str(&escape_attr(&first_line));
+                out.push('"');
+            }
+        }
         if self.style_index().has_first_letter {
             let first_letter = self.baked_pseudo_style(id, PseudoEl::FirstLetter);
             if !first_letter.is_empty() {
@@ -18245,6 +18302,7 @@ enum Combinator {
 pub enum PseudoEl {
     Before,
     After,
+    FirstLine,
     FirstLetter,
     Marker,
     Placeholder,
@@ -18291,6 +18349,7 @@ impl PseudoEl {
         match self {
             PseudoEl::Before => "data-trust-before-style",
             PseudoEl::After => "data-trust-after-style",
+            PseudoEl::FirstLine => "data-trust-first-line-style",
             PseudoEl::FirstLetter => "data-trust-first-letter-style",
             PseudoEl::Marker => "data-trust-marker-style",
             PseudoEl::Placeholder => "data-trust-placeholder-style",
@@ -18316,6 +18375,7 @@ impl PseudoEl {
             PseudoEl::Marker => Some(("data-trust-marker", "data-trust-marker-items")),
             PseudoEl::FirstLetter
             | PseudoEl::Placeholder
+            | PseudoEl::FirstLine
             | PseudoEl::DetailsContent
             | PseudoEl::Backdrop
             | PseudoEl::Selection
@@ -18326,12 +18386,13 @@ impl PseudoEl {
     }
 
     /// Every pseudo-element TRust generates boxes for.
-    pub(crate) const ALL: [PseudoEl; 10] = [
+    pub(crate) const ALL: [PseudoEl; 11] = [
         PseudoEl::Before,
         PseudoEl::After,
         PseudoEl::FirstLetter,
         PseudoEl::Marker,
         PseudoEl::Placeholder,
+        PseudoEl::FirstLine,
         PseudoEl::DetailsContent,
         PseudoEl::Backdrop,
         PseudoEl::SliderThumb,
@@ -18350,6 +18411,7 @@ impl PseudoEl {
             PseudoEl::FirstLetter => "::first-letter",
             PseudoEl::Marker => "::marker",
             PseudoEl::Placeholder => "::placeholder",
+            PseudoEl::FirstLine => "::first-line",
             PseudoEl::DetailsContent => "::details-content",
             PseudoEl::Backdrop => "::backdrop",
             PseudoEl::Selection => "::selection",
@@ -18368,6 +18430,7 @@ impl PseudoEl {
             PseudoEl::Marker => 2,
             PseudoEl::FirstLetter => 3,
             PseudoEl::Placeholder => 4,
+            PseudoEl::FirstLine => 11,
             PseudoEl::DetailsContent => 10,
             PseudoEl::Backdrop => 5,
             PseudoEl::Selection => 6,
@@ -19704,7 +19767,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                 if double_colon
                     && !matches!(
                         name.as_str(),
-                        "before" | "after" | "first-letter" | "slotted"
+                        "before" | "after" | "first-letter" | "first-line" | "slotted"
                     )
                     // A list item's ::marker, a text control's ::placeholder
                     // and a top-layer element's ::backdrop (CSS Positioned
@@ -19720,7 +19783,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                 {
                     if unrendered_pseudo_element(&name, arg.is_some()) {
                         // Defined pseudo-elements we do not render (e.g. CSS
-                        // Pseudo 4 ::first-line) are still valid: their
+                        // Pseudo 4 ::file-selector-button) are still valid: their
                         // presence must not invalidate a strict selector
                         // list such as `h1, p::first-line`.
                         compound.never = true;
@@ -19832,14 +19895,16 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     }
                     compound.slotted = Some(Box::new(inner));
                     compound.pseudos += 1;
-                } else if matches!(name.as_str(), "before" | "after" | "first-letter")
-                    || (double_colon
-                        && (name == "marker"
-                            || name == "details-content"
-                            || name == "backdrop"
-                            || name == "selection"
-                            || placeholder_pseudo_element(&name)
-                            || slider_pseudo_element(&name).is_some()))
+                } else if matches!(
+                    name.as_str(),
+                    "before" | "after" | "first-letter" | "first-line"
+                ) || (double_colon
+                    && (name == "marker"
+                        || name == "details-content"
+                        || name == "backdrop"
+                        || name == "selection"
+                        || placeholder_pseudo_element(&name)
+                        || slider_pseudo_element(&name).is_some()))
                 {
                     // Generated-content pseudo-element: the compound still
                     // matches the element (tag/class parts), but the rule
@@ -19855,6 +19920,7 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                         "before" => PseudoEl::Before,
                         "after" => PseudoEl::After,
                         "marker" => PseudoEl::Marker,
+                        "first-line" => PseudoEl::FirstLine,
                         "first-letter" => PseudoEl::FirstLetter,
                         // CSS Position 4 #backdrop.
                         "details-content" => PseudoEl::DetailsContent,
@@ -19957,10 +20023,6 @@ fn parse_compound(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Co
                     // defined pseudo-class that matches nothing.
                     compound.never = true;
                     compound.pseudos += 1;
-                } else if name == "first-line" && arg.is_none() {
-                    // CSS2's single-colon spelling of a pseudo-element.
-                    compound.never = true;
-                    compound.inert_pseudo_element = true;
                 } else {
                     return None;
                 }
@@ -20130,7 +20192,6 @@ fn unrendered_pseudo_element(name: &str, functional: bool) -> bool {
         matches!(
             name,
             "backdrop"
-                | "first-line"
                 | "placeholder"
                 | "-moz-placeholder"
                 | "marker"
@@ -23659,6 +23720,7 @@ struct CascadeWinners<'r> {
     selection: FxHashMap<String, CascadeWinner>,
     slider_thumb: FxHashMap<String, CascadeWinner>,
     slider_track: FxHashMap<String, CascadeWinner>,
+    first_line: FxHashMap<String, CascadeWinner>,
     details_content: FxHashMap<String, CascadeWinner>,
     slider_fill: FxHashMap<String, CascadeWinner>,
     /// Pseudo-element rules whose container conditions need layout sizes.
@@ -23923,6 +23985,7 @@ impl StyleView<'_> {
         let mut selection = Winners::default();
         let mut slider_thumb = Winners::default();
         let mut slider_track = Winners::default();
+        let mut first_line = Winners::default();
         let mut details_content = Winners::default();
         let mut slider_fill = Winners::default();
         let mut conditional_pseudos = Vec::new();
@@ -23993,6 +24056,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Selection) => &mut selection,
                 Some(PseudoEl::SliderThumb) => &mut slider_thumb,
                 Some(PseudoEl::SliderTrack) => &mut slider_track,
+                Some(PseudoEl::FirstLine) => &mut first_line,
                 Some(PseudoEl::DetailsContent) => &mut details_content,
                 Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
@@ -24059,6 +24123,7 @@ impl StyleView<'_> {
                 Some(PseudoEl::Selection) => &mut selection,
                 Some(PseudoEl::SliderThumb) => &mut slider_thumb,
                 Some(PseudoEl::SliderTrack) => &mut slider_track,
+                Some(PseudoEl::FirstLine) => &mut first_line,
                 Some(PseudoEl::DetailsContent) => &mut details_content,
                 Some(PseudoEl::SliderFill) => &mut slider_fill,
             };
@@ -24178,6 +24243,7 @@ impl StyleView<'_> {
             selection,
             slider_thumb,
             slider_track,
+            first_line,
             details_content,
             slider_fill,
             conditional: conditional_pseudos,
@@ -24368,6 +24434,7 @@ struct StyleIndex {
     has_auto_content_visibility: bool,
     /// Whether any rule targets `::first-letter`, so box construction looks
     /// for first-letter text only on pages that style it.
+    has_first_line: bool,
     has_first_letter: bool,
     /// Whether any rule targets `::marker`, so list markers consult their
     /// pseudo-element only on pages that style it.
@@ -24664,6 +24731,7 @@ impl StyleIndex {
             has_opacity,
             has_content_visibility: _,
             has_auto_content_visibility: _,
+            has_first_line,
             has_first_letter,
             has_marker,
             has_placeholder,
@@ -24678,6 +24746,7 @@ impl StyleIndex {
         } = self;
         let _ = (
             has_opacity,
+            has_first_line,
             has_first_letter,
             has_marker,
             has_placeholder,

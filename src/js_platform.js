@@ -39756,8 +39756,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return out;
     }
     function innerTextOf(element) {
-        if (!isBeingRendered(element)) return messageApply(nodeTextContent.get, element, []);
-        return renderedTextOf(element, null);
+        const text = __dom_rendered_text(elementIdentity(element));
+        return text === null ? messageApply(nodeTextContent.get, element, []) : text;
     }
     // HTML's rendered text collection steps over `element`'s children;
     // `cut(text)` gives the part of a Text node's data to collect, or null
@@ -39798,14 +39798,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const items = [];
         const children = __dom_shadow_root(elementIdentity(element)) !== null ? flatTreeChildren(element) : Array.from(element.childNodes);
         for (let i = 0; i < children.length; i++) renderedTextCollection(children[i], items, context);
-        // CSS Text #text-transform-order: transform after whitespace phase
-        // one. Plain-text copying keeps the original data (§2), whereas
-        // HTML innerText reports the rendered casing and width.
-        if (!cut && items.some(item => typeof item === "object")) {
-            const converted = JSON.parse(__dom_text_transform(nodeIds.get(element), JSON.stringify(
-                items.map(item => typeof item === "object" ? [item.node,item.text,!item.collapsible] : [null,"\n",false]))));
-            for (let i=0;i<items.length;i++) if (typeof items[i] === "object") items[i].text = converted[i];
-        }
+        // Clipboard text preserves the original casing (CSS Text §2).
         // CSS white-space processing across the collected text: a collapsible
         // space after another (or at a line start) collapses away, and one
         // at a line end (before a block boundary or a br) is removed.

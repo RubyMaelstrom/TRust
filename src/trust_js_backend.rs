@@ -19746,7 +19746,7 @@ host_functions! {
     ("__worker_self_post", 1, host_worker_self_post, []),
     ("__worker_self_close", 0, host_worker_self_close, []),
     ("__dom_computed", 2, guarded_computed_style, [0]),
-    ("__dom_text_transform", 2, guarded_text_transform, [0]),
+    ("__dom_rendered_text", 1, guarded_rendered_text, [0]),
     ("__dom_transition_events", 0, host_transition_events, []),
     ("__dom_animation_events", 0, host_animation_events, []),
     ("__dom_offset_style", 1, guarded_offset_style, [0]),
@@ -20763,7 +20763,7 @@ node_access_guards! {
     guarded_ce_candidates = host_ce_candidates, [0], Invalidate;
     guarded_input = host_input, [0], Invalidate;
     guarded_computed_style = host_computed_style, [0], Invalidate;
-    guarded_text_transform = host_text_transform, [0], Invalidate;
+    guarded_rendered_text = host_rendered_text, [0], Invalidate;
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
@@ -33614,6 +33614,7 @@ fn host_css_style<'s>(
                 let which = match pseudo.as_deref() {
                     Some(":before" | "::before") => Some(crate::dom::PseudoEl::Before),
                     Some(":after" | "::after") => Some(crate::dom::PseudoEl::After),
+                    Some(":first-line" | "::first-line") => Some(crate::dom::PseudoEl::FirstLine),
                     Some(":first-letter" | "::first-letter") => {
                         Some(crate::dom::PseudoEl::FirstLetter)
                     }
@@ -34721,64 +34722,34 @@ fn host_computed_style<'s>(
     Ok(serialized.map_or(Value::Null, |text| ctx.string_from_engine_text(text)))
 }
 
-/// HTML #rendered-text-collection-steps applies the same CSS Text mappings
-/// as layout. Batch adjacent text so inline boundaries preserve word/case
-/// context, and check every node against the authorized root's Document.
-fn host_text_transform<'s>(
+/// HTML #rendered-text-collection-steps. A single authorized tree walk
+/// avoids materializing wrappers, serializing the items twice and invoking
+/// overridable DOM methods while reading the getter.
+fn host_rendered_text<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let records =
-        serde_json::from_str::<Vec<(Option<usize>, String, bool)>>(&host_arg_string(ctx, args, 1))
-            .unwrap_or_default();
-    let dom = host_dom(ctx);
-    let dom = dom.borrow();
-    let document = host_arg_node(&dom, args, 0).and_then(|node| dom.owner_document(node));
-    let mut text = String::new();
-    let mut offsets = Vec::with_capacity(records.len());
-    for (_, part, _) in &records {
-        offsets.push(text.len());
-        text.push_str(part);
-    }
-    let context = crate::text::transform::Context::new(&text);
-    let surrounding = crate::text::dom_context::DomTextContexts::new(
-        &dom,
-        records.iter().filter_map(|(node, _, _)| {
-            node.filter(|&node| dom.is_valid(node) && dom.owner_document(node) == document)
-        }),
-    );
-    let result: Vec<_> = records
-        .iter()
-        .zip(offsets)
-        .map(|((node, text, preserve), offset)| {
-            let node =
-                node.filter(|&node| dom.is_valid(node) && dom.owner_document(node) == document);
-            let Some(node) = node else {
-                return text.clone();
-            };
-            let Some(parent) = dom.node(node).parent else {
-                return text.clone();
-            };
-            let transform = dom
-                .computed_value_resolved(parent, "text-transform")
-                .as_deref()
-                .and_then(crate::text::transform::TextTransform::from_css)
-                .unwrap_or_default();
-            transform
-                .transform(
-                    text,
-                    dom.inherited_lang(parent),
-                    false,
-                    *preserve,
-                    dom.text_content(node).chars().count() == 1,
-                    surrounding.get(node).or(Some((&context, offset))),
-                )
-                .text
-                .into_owned()
-        })
-        .collect();
-    Ok(ctx.string(serde_json::to_string(&result).unwrap()))
+    let Some(root) = host_arg_node(&host_dom(ctx).borrow(), args, 0) else {
+        return Ok(Value::Null);
+    };
+    let needs_fragments = {
+        let dom = host_dom(ctx);
+        let dom = dom.borrow();
+        dom.is_connected(root) && dom.needs_text_fragments(root)
+    };
+    let fragments = if needs_fragments {
+        ensure_host_geom_cache(ctx, "innerText")
+            .borrow()
+            .fragments
+            .clone()
+    } else {
+        None
+    };
+    let text = read_layout_dependent_style(ctx, |dom| {
+        crate::layout2::rendered_text::get(dom, root, fragments.as_deref())
+    });
+    Ok(text.map_or(Value::Null, |text| ctx.string_from_engine_text(text)))
 }
 
 fn host_offset_style<'s>(
@@ -41552,6 +41523,67 @@ mod tests {
             ),
             "llo|world|σ|Jssel|Next|ος"
         );
+    }
+
+    #[test]
+    fn inner_text_uses_independent_inline_boundaries_and_actual_participation() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r##"
+            const host=document.createElement("div");
+            document.body.append(host);
+            function pair(element,expected) {
+                for (const key of ["innerText","outerText"]) {
+                    const actual=element[key];
+                    if (actual!==expected) throw Error(key+" expected "+JSON.stringify(expected)+" got "+JSON.stringify(actual));
+                }
+            }
+            for(const [source,expected] of [
+                ["A <input> B", "A  B"],["<img> x <img>"," x "],
+                ["A<span style='display:inline-block'> b </span>C","AbC"],
+                ["a<textarea>secret</textarea>b<canvas>fallback</canvas>c","abc"],
+                ["<svg><defs><text>unused</text></defs><text>shown</text></svg>","shown"],
+                ["<select><optgroup><option>a</option><option>b</option></optgroup></select>","a\nb"],
+                ["<div hidden=until-found>skipped</div><span style='display:contents'> a  b </span>","a b"],
+                ["<div style='white-space:pre'> a  b </div>"," a  b "],
+                ["<span style='white-space-collapse:preserve-breaks'>abc  \n  def</span>", "abc\ndef"],
+                ["x<span hidden>hidden</span>y","xy"],
+                ["a<object>fallback</object>b","afallbackb"],
+            ]) {host.innerHTML=source;pair(host,expected);}
+            host.innerHTML="<x-box><i>Unassigned</i><b slot=live>light</b></x-box>";
+            host.firstElementChild.attachShadow({mode:"open"}).innerHTML="shadow<slot name=live></slot>";
+            pair(host,"light");
+            host.innerHTML=" a  <b> b </b>";
+            host.remove();
+            pair(host," a   b ");
+            const doc=new DOMParser().parseFromString("<p> a  </p><p> b </p>","text/html");
+            pair(doc.body," a   b ");
+        "##,"text boxes and fallback").unwrap();
+    }
+
+    #[test]
+    fn inner_text_tracks_laid_typographic_spans_across_reflow() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r##"
+            document.body.innerHTML="<style>#line:first-line{text-transform:uppercase} #letter::first-letter{text-transform:uppercase}</style>"
+                +"<div id=line style='width:0'>aßc def</div><div id=letter>ßeta</div>";
+            const line=document.getElementById("line"),letter=document.getElementById("letter");
+            function check(n,expected){
+                const actual=n.innerText;
+                if(actual!==expected)throw Error(n.id+" "+JSON.stringify(actual)+" / "+JSON.stringify(expected));
+            }
+            check(letter,"SSeta");
+            check(line,"ASSC def");
+            line.style.width="400px";
+            check(line,"ASSC DEF");
+            line.innerHTML="abc<br>def";
+            check(line,"ABC\ndef");
+            line.innerHTML="<b>abc</b> <i style='text-transform:lowercase'>XYZ</i>";
+            check(line,"ABC xyz");
+            line.firstElementChild.firstChild.data="x";
+            check(line.firstElementChild,"X");
+            check(line,"X xyz");
+            if(getComputedStyle(line,"::first-line").textTransform!=="uppercase")throw Error("first-line CSSOM");
+        "##,"typographic spans").unwrap();
     }
 
     #[test]
