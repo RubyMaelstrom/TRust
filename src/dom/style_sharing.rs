@@ -291,10 +291,10 @@ fn cascade_bytes(value: &CascadedMaps) -> usize {
                         .sum::<usize>()
             })
             .sum::<usize>()
-        + value.custom_bases.capacity()
+        + value.declaration_bases.capacity()
             * std::mem::size_of::<((Option<PseudoEl>, String), Rc<url::Url>)>()
         + value
-            .custom_bases
+            .declaration_bases
             .keys()
             .map(|(_, key)| key.capacity())
             .sum::<usize>()

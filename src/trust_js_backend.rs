@@ -33993,7 +33993,7 @@ fn host_css_style<'s>(
                         which
                             .and_then(|which| dom.cssom_pseudo_resolved_value(id, which, &extra))
                             .map(|value| dom
-                                .cssom_serialize_resolved(id, &extra, &value)
+                                .cssom_serialize_for(id, which, &extra, &value)
                                 .into_owned())
                     )
                 }

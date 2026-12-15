@@ -635,7 +635,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                         }
                         if let Some(r) = typed {
                             let maps = self.cascaded_maps(id);
-                            let base = maps.custom_bases.get(&(pseudo, name.to_owned()));
+                            let base = maps.declaration_bases.get(&(pseudo, name.to_owned()));
                             r.syntax
                                 .compute(
                                     &value,

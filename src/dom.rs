@@ -1255,7 +1255,7 @@ struct CascadedMaps {
     // These pseudo styles are uncommon. Keep them out of the
     // per-element allocation unless an author rule targets one.
     parts: Option<Box<ElementPartMaps>>,
-    custom_bases: FxHashMap<(Option<PseudoEl>, String), std::sync::Arc<url::Url>>,
+    declaration_bases: FxHashMap<(Option<PseudoEl>, String), std::sync::Arc<url::Url>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1268,7 +1268,7 @@ struct ElementPartMaps {
 }
 
 impl CascadedMaps {
-    /// Equal winners for every box, and equal custom-property bases.
+    /// Equal winners for every box, and equal declaration bases.
     fn same_declarations(&self, other: &Self) -> bool {
         self.elem == other.elem
             && self.before == other.before
@@ -1279,11 +1279,11 @@ impl CascadedMaps {
             && self.backdrop == other.backdrop
             && self.selection == other.selection
             && self.parts == other.parts
-            && self.custom_bases.len() == other.custom_bases.len()
+            && self.declaration_bases.len() == other.declaration_bases.len()
             && self
-                .custom_bases
+                .declaration_bases
                 .iter()
-                .all(|(key, base)| other.custom_bases.get(key) == Some(base))
+                .all(|(key, base)| other.declaration_bases.get(key) == Some(base))
     }
 
     fn pseudo(&self, which: PseudoEl) -> Option<&FxHashMap<String, String>> {
@@ -1966,11 +1966,11 @@ impl Dom {
                                 .saturating_add(value.capacity());
                         }
                     }
-                    bytes += value.custom_bases.capacity()
+                    bytes += value.declaration_bases.capacity()
                         * std::mem::size_of::<((Option<PseudoEl>, String), std::sync::Arc<url::Url>)>(
                         )
                         + value
-                            .custom_bases
+                            .declaration_bases
                             .keys()
                             .map(|(_, name)| name.capacity())
                             .sum::<usize>();
@@ -8192,6 +8192,16 @@ impl Dom {
         name: &str,
         value: &'a str,
     ) -> Cow<'a, str> {
+        self.cssom_serialize_for(id, None, name, value)
+    }
+
+    pub(crate) fn cssom_serialize_for<'a>(
+        &self,
+        id: NodeId,
+        pseudo: Option<PseudoEl>,
+        name: &str,
+        value: &'a str,
+    ) -> Cow<'a, str> {
         if name == "touch-action"
             && let Some(action) = crate::touch::TouchAction::parse(value)
         {
@@ -8205,6 +8215,19 @@ impl Dom {
                 })
         {
             return Cow::Borrowed(value);
+        }
+        // CSS Values 4 #relative-urls, CSS Variables 2 #using-variables.
+        // Resolve after substitution, against the declaration that used
+        // the URL. Embedded sheets follow the mutable document base.
+        if url_property(name) && value.contains('(') {
+            let maps = ComputeView(self).cascaded_maps(id);
+            if let Some(base) = maps.declaration_bases.get(&(pseudo, name.to_owned())) {
+                return serialize_css_components_at(value, Some(base));
+            }
+            if let Some(fallback) = self.property_base(id) {
+                let base = self.resource_base_url(id, fallback);
+                return serialize_css_components_at(value, Some(&base));
+            }
         }
         serialize_css_value_components(value)
     }
@@ -10022,7 +10045,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     backdrop: Default::default(),
                     selection: Default::default(),
                     parts: None,
-                    custom_bases: Default::default(),
+                    declaration_bases: Default::default(),
                 }),
             );
             for r in conditional_pseudos {
@@ -10089,9 +10112,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     strip_winners(winners, preserve_layers.then_some(candidates));
             }
         }
-        for (pseudo, name, order) in custom_property_sources(targets) {
-            if let Some(base) = index.rule_bases.get(&order) {
-                maps.custom_bases.insert((pseudo, name), base.clone());
+        if !index.rule_bases.is_empty() {
+            for (pseudo, name, order) in declaration_base_sources(targets) {
+                if let Some(base) = index.rule_bases.get(&order) {
+                    maps.declaration_bases.insert((pseudo, name), base.clone());
+                }
             }
         }
         for ((pseudo, _), candidates) in targets.into_iter().zip(rollbacks) {
@@ -10238,15 +10263,15 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 let selected = winner.resolve_with_key(|raw| {
                     self.candidate_reverts_layer(id, pseudo, property, raw)
                 });
-                if property.starts_with("--") {
+                if property.starts_with("--") || url_property(property) {
                     let source_key = (pseudo, property.clone());
                     let base = selected.and_then(|(key, _)| index.rule_bases.get(&key.6));
-                    if maps.custom_bases.get(&source_key) != base {
+                    if maps.declaration_bases.get(&source_key) != base {
                         changed = true;
                         if let Some(base) = base {
-                            maps.custom_bases.insert(source_key, base.clone());
+                            maps.declaration_bases.insert(source_key, base.clone());
                         } else {
-                            maps.custom_bases.remove(&source_key);
+                            maps.declaration_bases.remove(&source_key);
                         }
                     }
                 }
@@ -11994,11 +12019,17 @@ impl Dom {
             let scope = self.tree_scope(id);
             let document = self.registration_document(id);
             let base = if self.tag_name(id) == Some("link") {
-                self.attr(id, "href").and_then(|href| {
-                    self.property_base(id)
-                        .and_then(|base| base.join(href).ok())
-                        .or_else(|| url::Url::parse(href).ok())
-                })
+                // A redirect changes the sheet base, even after CSSOM edits.
+                self.external_sheets
+                    .get(&id)
+                    .and_then(|sheet| url::Url::parse(&sheet.base).ok())
+                    .or_else(|| {
+                        self.attr(id, "href").and_then(|href| {
+                            self.property_base(id)
+                                .and_then(|base| self.resource_base_url(id, base).join(href).ok())
+                                .or_else(|| url::Url::parse(href).ok())
+                        })
+                    })
             } else {
                 self.property_base(id).cloned()
             };
@@ -12018,10 +12049,16 @@ impl Dom {
                 },
                 layer_regs.entry(scope).or_default(),
             );
-            if let Some(base) = base {
+            if let Some(base) = base
+                && self.tag_name(id) == Some("link")
+            {
                 let base = std::sync::Arc::new(base);
                 for rule in &index.scopes[&scope][first..] {
-                    if rule.decls.iter().any(|(name, _)| name.starts_with("--")) {
+                    if rule
+                        .decls
+                        .iter()
+                        .any(|(name, _)| name.starts_with("--") || url_property(name))
+                    {
                         index.rule_bases.insert(rule.order, base.clone());
                     }
                 }
@@ -12076,7 +12113,11 @@ impl Dom {
                 if let Some(base) = base {
                     let base = std::sync::Arc::new(base);
                     for rule in &index.scopes[scope][first..] {
-                        if rule.decls.iter().any(|(name, _)| name.starts_with("--")) {
+                        if rule
+                            .decls
+                            .iter()
+                            .any(|(name, _)| name.starts_with("--") || url_property(name))
+                        {
                             index.rule_bases.insert(rule.order, base.clone());
                         }
                     }
@@ -23935,15 +23976,46 @@ fn strip_winners<'w>(
     }
 }
 
-/// The source order (`StyleRule::order`) of each custom property's winning
-/// declaration, for resolving its `url()`s against its sheet.
-fn custom_property_sources<'m, const N: usize>(
+// Only component values with a URL grammar need a declaration
+// base. No per-rule or per-node entries for unrelated declarations.
+fn url_property(name: &str) -> bool {
+    matches!(
+        name,
+        "background"
+            | "background-image"
+            | "border-image"
+            | "border-image-source"
+            | "content"
+            | "cursor"
+            | "filter"
+            | "backdrop-filter"
+            | "list-style"
+            | "list-style-image"
+            | "mask"
+            | "mask-image"
+            | "mask-border"
+            | "mask-border-source"
+            | "shape-outside"
+            | "clip-path"
+            | "offset-path"
+            | "fill"
+            | "stroke"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "-webkit-mask"
+            | "-webkit-mask-image"
+    )
+}
+
+fn declaration_base_sources<'m, const N: usize>(
     maps: [(Option<PseudoEl>, &'m FxHashMap<String, CascadeWinner>); N],
 ) -> impl Iterator<Item = (Option<PseudoEl>, String, usize)> + 'm {
     maps.into_iter().flat_map(|(pseudo, winners)| {
         winners
             .iter()
-            .filter(|(name, _)| name.starts_with("--"))
+            .filter(|(name, _)| name.starts_with("--") || url_property(name))
             .filter_map(move |(name, winner)| {
                 winner
                     .resolve_with_key(|_| false)
@@ -26090,13 +26162,31 @@ fn is_bare_nonzero_css_number(value: &str) -> bool {
 /// else, comments and bad tokens included, is kept as written. Borrowed when
 /// nothing changes.
 pub(crate) fn serialize_css_value_components(value: &str) -> Cow<'_, str> {
+    serialize_css_components_at(value, None)
+}
+
+fn serialize_css_components_at<'a>(value: &'a str, base: Option<&url::Url>) -> Cow<'a, str> {
     let bytes = value.as_bytes();
     let numbers = bytes.iter().any(u8::is_ascii_digit)
         && !(bytes.contains(&b'(') && has_arbitrary_substitution(value));
     if !numbers && !bytes.iter().any(|b| matches!(b, b'"' | b'\'' | b'(')) {
         return Cow::Borrowed(value);
     }
-    fn walk(parser: &mut cssparser::Parser<'_>, out: &mut String, numbers: bool) {
+    fn write_url(raw: &str, base: Option<&url::Url>, out: &mut String) {
+        // CSS Values 4 #local-urls / #empty-urls. A local reference
+        // serializes as the fragment even in a linked stylesheet.
+        let resolved = base
+            .filter(|_| !raw.is_empty() && !raw.starts_with('#'))
+            .and_then(|base| base.join(raw).ok());
+        let _ = cssparser::serialize_string(resolved.as_ref().map_or(raw, url::Url::as_str), out);
+    }
+    fn walk(
+        parser: &mut cssparser::Parser<'_>,
+        out: &mut String,
+        numbers: bool,
+        base: Option<&url::Url>,
+        image_set: bool,
+    ) {
         use cssparser::TokenSerializationType;
         // The last token written at this nesting level, and whether its
         // text differs from the source.
@@ -26125,15 +26215,22 @@ pub(crate) fn serialize_css_value_components(value: &str) -> Cow<'_, str> {
                 continue;
             }
             match token {
+                cssparser::Token::QuotedString(text) if image_set && base.is_some() => {
+                    out.push_str("url(");
+                    write_url(&text, base, out);
+                    out.push(')');
+                }
                 cssparser::Token::QuotedString(text) => {
                     let _ = cssparser::serialize_string(&text, out);
                 }
                 cssparser::Token::UnquotedUrl(url) => {
                     out.push_str("url(");
-                    let _ = cssparser::serialize_string(&url, out);
+                    write_url(&url, base, out);
                     out.push(')');
                 }
-                cssparser::Token::Function(ref name) if name.eq_ignore_ascii_case("url") => {
+                cssparser::Token::Function(ref name)
+                    if name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src") =>
+                {
                     // `url( <string> <url-modifier>* )`; any other content
                     // is not a <url> and is copied as written.
                     let mut inner = String::new();
@@ -26142,9 +26239,9 @@ pub(crate) fn serialize_css_value_components(value: &str) -> Cow<'_, str> {
                         nested.skip_whitespace();
                         if let Ok(text) = nested.try_parse(|p| p.expect_string_cloned()) {
                             url = true;
-                            let _ = cssparser::serialize_string(&text, &mut inner);
+                            write_url(&text, base, &mut inner);
                             let mut rest = String::new();
-                            walk(nested, &mut rest, numbers);
+                            walk(nested, &mut rest, numbers, base, false);
                             let rest = rest.trim();
                             if !rest.is_empty() {
                                 inner.push(' ');
@@ -26154,7 +26251,11 @@ pub(crate) fn serialize_css_value_components(value: &str) -> Cow<'_, str> {
                         Ok::<_, cssparser::ParseError<()>>(())
                     });
                     if url {
-                        out.push_str("url(");
+                        out.push_str(if name.eq_ignore_ascii_case("src") {
+                            "src("
+                        } else {
+                            "url("
+                        });
                         out.push_str(&inner);
                         out.push(')');
                     } else {
@@ -26168,8 +26269,10 @@ pub(crate) fn serialize_css_value_components(value: &str) -> Cow<'_, str> {
                 | cssparser::Token::CurlyBracketBlock => {
                     out.push_str(parser.slice_from(start.position()));
                     let mut end = None;
+                    let is_set = matches!(&token,cssparser::Token::Function(name)
+                        if name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set"));
                     let _ = parser.parse_nested_block(|nested| {
-                        walk(nested, out, numbers);
+                        walk(nested, out, numbers, base, is_set);
                         end = Some(nested.position());
                         Ok::<_, cssparser::ParseError<()>>(())
                     });
@@ -26184,7 +26287,13 @@ pub(crate) fn serialize_css_value_components(value: &str) -> Cow<'_, str> {
         }
     }
     let mut out = String::with_capacity(value.len() + 8);
-    walk(&mut cssparser::Parser::new(value), &mut out, numbers);
+    walk(
+        &mut cssparser::Parser::new(value),
+        &mut out,
+        numbers,
+        base,
+        false,
+    );
     if out == value {
         Cow::Borrowed(value)
     } else {
@@ -29212,6 +29321,56 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computed_urls_use_the_consuming_stylesheet_or_document_base() {
+        let mut dom = Dom::parse_document(
+            r#"<base id=b href="/theme/"><link id=sheet rel=stylesheet href="styles/a.css">
+            <style>:root {--icon: url(images/star.svg)} #local { background-image: var(--icon) }</style>
+            <div id=local></div><div id=external></div>"#,
+        );
+        dom.set_doc_url(Some(
+            url::Url::parse("https://example.test/page/index.html").unwrap(),
+        ));
+        let local = dom.get_by_id("local").unwrap();
+        let external = dom.get_by_id("external").unwrap();
+        let sheet = dom.get_by_id("sheet").unwrap();
+        dom.set_cssom_sheet(
+            sheet,
+            "#external {background-image:var(--icon)}".into(),
+            "".into(),
+            false,
+        );
+        let image = |dom: &Dom, id| {
+            let value = dom.cssom_resolved_value(id, "background-image").unwrap();
+            dom.cssom_serialize_resolved(id, "background-image", &value)
+                .into_owned()
+        };
+        assert_eq!(
+            image(&dom, local),
+            r#"url("https://example.test/theme/images/star.svg")"#
+        );
+        assert_eq!(
+            image(&dom, external),
+            r#"url("https://example.test/theme/styles/images/star.svg")"#
+        );
+        dom.set_attr(dom.get_by_id("b").unwrap(), "href", "/new/");
+        assert_eq!(
+            image(&dom, local),
+            r#"url("https://example.test/new/images/star.svg")"#
+        );
+        let mixed = r##"image-set('a b.png' 2x type('image/png'), url(#local) 1x), url(''), url(../file.png)"##;
+        let resolved = dom.cssom_serialize_resolved(local, "background-image", mixed);
+        assert_eq!(
+            resolved,
+            r##"image-set(url("https://example.test/new/a%20b.png") 2x type("image/png"), url("#local") 1x), url(""), url("https://example.test/file.png")"##
+        );
+        assert_eq!(dom.cssom_serialize_resolved(local, "--raw", mixed), mixed);
+        assert_eq!(
+            serialize_css_value_components("url(a.png)"),
+            r#"url("a.png")"#
+        );
+    }
 
     #[test]
     fn css_strings_and_urls_serialize_as_cssom_makes_them() {
