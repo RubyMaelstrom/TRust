@@ -158,7 +158,7 @@ impl Ownership {
         match inline {
             Inline::Text(text, _) => text.capacity(),
             Inline::Atom(atom) => atom_bytes(atom),
-            Inline::Br | Inline::Opportunity => 0,
+            Inline::Br(_) | Inline::Opportunity => 0,
             Inline::OutOfFlow(b) | Inline::Float(b) | Inline::AtomBox(b) => {
                 self.shared_box(b, edges);
                 0

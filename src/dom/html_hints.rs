@@ -69,6 +69,18 @@ impl StyleView<'_> {
             return;
         }
         let tag = self.tag_name(id).unwrap_or("");
+        // HTML Rendering #br-wbr-content. These are author-overridable
+        // presentational hints, matching ASCII case-insensitively.
+        if tag == "br"
+            && let Some(value) = self.attr(id, "clear")
+        {
+            match value.to_ascii_lowercase().as_str() {
+                "left" => hint("clear", "left".into()),
+                "right" => hint("clear", "right".into()),
+                "both" | "all" => hint("clear", "both".into()),
+                _ => {}
+            }
+        }
         // HTML #dimRendering maps embed, iframe and object dimensions to CSS
         // hints, including percentages. Keep these in the cascade so both the
         // live box tree and presentation snapshots use them, and author

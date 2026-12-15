@@ -18426,6 +18426,62 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn final_under_ruby_uses_padding_but_cannot_reduce_float_clearance() {
+        for (reading, expected) in [(50., 150.), (100., 150.), (150., 170.)] {
+            let html = format!(
+                r#"<!doctype html><style>
+               body{{margin:0}} #float{{float:left;width:100px;height:100px}}
+               #container{{padding-bottom:50px;line-height:20px}}
+               ruby{{ruby-position:under}} i{{display:inline-block;width:20px;height:20px}}
+               rt i{{width:50px;height:{reading}px}}
+            </style><div id=float></div><div id=container><ruby><i></i><rt><i></i></rt></ruby><br clear=all></div>"#
+            );
+            let dom = Dom::parse_document(&html);
+            let layout = lay_graphical(&html, 640., &HashMap::new());
+            let rect = layout.boxes[&dom.get_by_id("container").unwrap()];
+            assert_eq!(rect.height, expected, "reading {reading}");
+        }
+    }
+
+    #[test]
+    fn html_break_geometry_and_clearance_follow_float_sides_and_the_cascade() {
+        for (attr, height) in [
+            ("clear=AlL", 88.),
+            ("clear=both", 88.),
+            ("clear=left", 88.),
+            ("clear=right", 20.),
+            ("clear=all style='clear:none'", 20.),
+            ("clear=other", 20.),
+        ] {
+            let html = format!(
+                "<!doctype html><body style='margin:0;font:16px/20px sans-serif'><div style='float:left;width:30px;height:88px'></div><div id=line>test<br id=br {attr}></div><div id=next>next</div>"
+            );
+            let dom = Dom::parse_document(&html);
+            let layout = lay_graphical(&html, 640., &HashMap::new());
+            let r = |id| layout.boxes[&dom.get_by_id(id).unwrap()];
+            assert_eq!(r("line").height, height, "{attr}");
+            assert_eq!(r("next").top, height, "{attr}");
+            assert_eq!(r("br").width, 0.);
+            assert!(r("br").height > 0. && r("br").left > 30.);
+        }
+    }
+
+    #[test]
+    fn html_break_empty_inline_has_no_glyph_and_contents_suppresses_unusual_boxes() {
+        let html = r#"<!doctype html><body style='margin:0;font:16px/20px sans-serif'>
+        <div id=first>one<br id=break>two</div>
+        <div id=second>one<br id=hidden style="display:contents">two</div>
+        <meter style='display:contents'>fallback</meter>"#;
+        let dom = Dom::parse_document(html);
+        let layout = lay_graphical(html, 640., &HashMap::new());
+        assert!(!layout.boxes.contains_key(&dom.get_by_id("hidden").unwrap()));
+        assert_eq!(layout.boxes[&dom.get_by_id("first").unwrap()].height, 40.);
+        assert_eq!(layout.boxes[&dom.get_by_id("second").unwrap()].height, 20.);
+        let out = lay(html, 80);
+        assert_eq!(terminal_text(&out), "onetwoonetwo");
+    }
+
+    #[test]
     fn clear_both_drops_a_block_below_the_float() {
         let images = img_sizes(&[("http://e.com/f.png", 12, 5)]);
         let out = lay_images(

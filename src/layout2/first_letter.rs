@@ -177,7 +177,7 @@ fn wrap_inlines(inlines: &mut Vec<Inline>, wrap: &mut dyn FnMut(Vec<Inline>) -> 
                 }
             }
             Inline::Float(_) | Inline::OutOfFlow(_) | Inline::Opportunity => {}
-            Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br => return Search::Blocked,
+            Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br(_) => return Search::Blocked,
         }
     }
     Search::Continue

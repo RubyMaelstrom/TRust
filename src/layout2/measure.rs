@@ -390,13 +390,11 @@ fn walk(dom: &Dom, f: &Frag, o: &mut Own, parent: Affine2d, visual: bool) {
             o.nodes.insert(p.item.node);
             add(&mut o.own, p.item.node, r.transformed(transform));
         }
-        if !line.sideways {
-            for (node, r) in inline_box_fragments(f, line) {
-                let r = r.transformed(transform);
-                o.nodes.insert(node);
-                add(&mut o.inline, node, r);
-                add(&mut o.own, node, r);
-            }
+        for (node, r) in inline_box_fragments(f, line) {
+            let r = r.transformed(transform);
+            o.nodes.insert(node);
+            add(&mut o.inline, node, r);
+            add(&mut o.own, node, r);
         }
     }
     for c in &f.children {
@@ -428,13 +426,26 @@ fn inline_box_fragments(f: &Frag, line: &LineFrag) -> Vec<(NodeId, Rect)> {
     )
     .into_iter()
     .map(|run| {
-        let (top, bottom) = run.entry.content_area(f.y, line.height, line.baseline);
+        let (top, bottom) = run.entry.content_area(
+            0.,
+            if line.sideways { f.w } else { line.height },
+            line.baseline,
+        );
         let [above, below] = run.entry.vertical_edges;
-        let rect = Rect {
-            x0: f.x + run.x0,
-            y0: top - above,
-            x1: f.x + run.x1.max(run.x0),
-            y1: bottom + below,
+        let rect = if line.sideways {
+            Rect {
+                x0: f.x + f.w - bottom - below,
+                x1: f.x + f.w - top + above,
+                y0: f.y + run.x0,
+                y1: f.y + run.x1.max(run.x0),
+            }
+        } else {
+            Rect {
+                x0: f.x + run.x0,
+                y0: f.y + top - above,
+                x1: f.x + run.x1.max(run.x0),
+                y1: f.y + bottom + below,
+            }
         };
         (run.entry.key.0, rect)
     })
@@ -476,11 +487,9 @@ pub(super) fn client_rects(
             };
             let transform = parent.then(super::transform::matrix(f));
             if let FragKind::Line(line) = &f.kind {
-                if !line.sideways {
-                    for (node, rect) in inline_box_fragments(f, line) {
-                        let r = rect.transformed(transform);
-                        record(node, CssRect::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0));
-                    }
+                for (node, rect) in inline_box_fragments(f, line) {
+                    let r = rect.transformed(transform);
+                    record(node, CssRect::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0));
                 }
             } else if f.node != NO_NODE
                 && matches!(f.kind, FragKind::Block | FragKind::TableCell(_))

@@ -7139,6 +7139,32 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if self.top_layer_order(id).is_some() {
             return Some("block".to_string());
         }
+        // CSS Display 3 #unbox-html (Appendix B): unboxing these
+        // elements suppresses their representation, including fallback.
+        if self.namespace_uri(id) == Some(HTML_NAMESPACE)
+            && matches!(
+                self.tag_name(id),
+                Some(
+                    "br" | "wbr"
+                        | "meter"
+                        | "progress"
+                        | "canvas"
+                        | "embed"
+                        | "object"
+                        | "audio"
+                        | "iframe"
+                        | "img"
+                        | "video"
+                        | "frame"
+                        | "frameset"
+                        | "input"
+                        | "textarea"
+                        | "select"
+                )
+            )
+        {
+            return Some("none".into());
+        }
         // CSS Display 3 #unbox-svg: an svg that participates in CSS
         // layout has a different rendering context inside its box.
         if self.tag_name(id) == Some("svg")

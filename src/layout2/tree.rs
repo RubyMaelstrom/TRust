@@ -109,7 +109,7 @@ pub(crate) enum Inline {
     },
     Atom(Atom),
     /// `<br>` — a forced line break (HTML §14.3.8).
-    Br,
+    Br(NodeId),
     /// HTML #the-wbr-element: a soft wrap with no advance, DOM text or
     /// bidi paragraph boundary.
     Opportunity,
@@ -687,7 +687,7 @@ impl Builder<'_> {
         }
         // Replaced elements are atomic regardless of their content model.
         if tag == "br" {
-            return Built::Inline(Inline::Br);
+            return Built::Inline(Inline::Br(id));
         }
         // Inline SVG is a replaced box whose pixels come from the shared image
         // pipeline. Keep the SVG node and its computed box intact; direct
@@ -1411,7 +1411,7 @@ impl Builder<'_> {
                 // and flex gaps, not a line. Next to text it breaks the line
                 // inside that text's anonymous item.
                 let only_breaks = run.iter().all(|inline| {
-                    matches!(inline, Inline::Br | Inline::Opportunity)
+                    matches!(inline, Inline::Br(_) | Inline::Opportunity)
                         || matches!(inline, Inline::Text(text, _) if text.chars().all(is_collapsible_space))
                 });
                 if only_breaks {
@@ -2390,7 +2390,7 @@ fn inline_has_content(i: &Inline) -> bool {
         Inline::Atom(_) => true,
         // An atomic inline box is opaque content on the line (like an atom).
         Inline::AtomBox(_) => true,
-        Inline::Br => true,
+        Inline::Br(_) => true,
         Inline::Opportunity => false,
         // Keeps its run alive so the static-position mark has a host box;
         // the box emits no lines, so a placeholder-only run still

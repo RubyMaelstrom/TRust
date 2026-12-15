@@ -65,6 +65,7 @@ impl Flow<'_> {
         width: f32,
         ctx: &InlineStyle,
     ) -> Column {
+        let mut box_only = true;
         let mut previous = None;
         let mut over = 0.;
         let mut under = 0.;
@@ -100,13 +101,38 @@ impl Flow<'_> {
             let (margin, _) = self.margins_of(s, width);
             let edges = [LEFT, RIGHT].map(|i| margin[i] + self.pad(s, i, width) + s.border[i]);
             let natural = self.contribution(level, IMode::Max, ctx, None);
-            let (fragment, anchors) = self.item_frag(
+            let (mut fragment, anchors) = self.item_frag(
                 level,
                 (natural - edges[0] - edges[1]).max(0.),
                 width,
                 None,
                 ctx,
             );
+            // CSS Ruby 1 #interlinear-block: a level containing only
+            // atomic boxes spans their margin boxes. A synthetic line
+            // strut under a baseline-aligned box is not another reading.
+            if let [line, atom] = fragment.children.as_slice()
+                && let super::flow::FragKind::Line(line) = &line.kind
+                && line.pieces.is_empty()
+                && line.atom_boxes.len() == 1
+                && atom.flow.inline_box
+                && s.height.is_auto()
+                && s.border == [0.; 4]
+                && fragment.content_offset == [0.; 2]
+            {
+                let end = line.atom_boxes[0].y + line.atom_boxes[0].box_height;
+                if end > 0. && end < fragment.h {
+                    fragment.h = end;
+                    if let Some(size) = &mut fragment.content_size {
+                        size[1] = end;
+                    }
+                    if let Some(size) = &mut fragment.css_size {
+                        size[1] = end;
+                    }
+                }
+            } else {
+                box_only = false;
+            }
             let dy = match side {
                 Side::Over => {
                     over += fragment.h;
@@ -137,7 +163,7 @@ impl Flow<'_> {
         let base_line = first_baseline(base).unwrap_or(font.baseline);
         // Reuse half-leading before adding height to the line. A cell font
         // consumes one physical row per level.
-        let leading = if crate::text::cell_metrics().is_some() {
+        let leading = if box_only || crate::text::cell_metrics().is_some() {
             0.
         } else {
             ((font.line_height - ctx.font_size) * 0.5).max(0.)

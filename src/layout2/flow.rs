@@ -1236,6 +1236,7 @@ impl Flow<'_> {
                             &inl,
                             cfc,
                             b.style.line_clamp,
+                            bb - s.border[BOTTOM],
                         );
                         let InlineLaid {
                             lines,
@@ -2045,7 +2046,7 @@ impl Flow<'_> {
                             .chars()
                             .all(|c| c <= '\u{052f}' || ('\u{2000}'..='\u{206f}').contains(&c))
                 }
-                Inline::Br | Inline::Opportunity => true,
+                Inline::Br(_) | Inline::Opportunity => true,
                 Inline::Box { kids, .. } => text_only(kids, sideways),
                 _ => false,
             })
@@ -4477,6 +4478,7 @@ impl Flow<'_> {
                     &inl,
                     &mut own_fc,
                     s.line_clamp,
+                    bb - s.border[BOTTOM],
                 );
                 let InlineLaid {
                     lines,
@@ -5945,7 +5947,15 @@ impl Flow<'_> {
                 anchor.1 += dy;
             }
         }
+        let ruby_underside = if matches!(ab.content, Content::RubyColumn(_)) {
+            frag.children
+                .first()
+                .map_or(0., |base| (frag.y + frag.h - base.y - base.h).max(0.))
+        } else {
+            0.
+        };
         PrelaidAtom {
+            ruby_underside,
             mw: m[LEFT] + frag.w + m[RIGHT],
             mh: m[TOP] + frag.h + m[BOTTOM],
             ml: m[LEFT],
@@ -5979,6 +5989,7 @@ impl Flow<'_> {
         inl: &InlineStyle,
         fc: &mut FloatCtx,
         line_clamp: Option<usize>,
+        end_padding: f32,
     ) -> InlineLaid<'t> {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::Inline);
         // This content's first line holds a pending outside marker; floats
@@ -6075,7 +6086,36 @@ impl Flow<'_> {
             lay(&mut fc.clone(), inset, from).0
         })
         .unwrap_or((0.0, 0));
-        let (lines, marks, oofs, placements, atom_places) = lay(fc, inset, from);
+        let (mut lines, marks, oofs, placements, atom_places) = lay(fc, inset, from);
+        if end_padding > 0.
+            && !prelaid_atoms.is_empty()
+            && let Some((line, before)) = lines.split_last_mut()
+            && !line.atom_boxes.is_empty()
+        {
+            // CSS Ruby 1 #line-height: the final under-annotation can
+            // occupy end padding. Never consume another box's space or
+            // undo the clearance of a final inline break (CSS 2 §9.5.2).
+            let last = &prelaid_atoms[prelaid_atoms.len().saturating_sub(line.atom_boxes.len())..];
+            if last.iter().any(|pa| pa.ruby_underside > 0.) {
+                let mut bottom = line.height - end_padding;
+                for (piece, pa) in line.atom_boxes.iter().zip(last) {
+                    bottom = bottom.max(piece.y + piece.box_height - pa.ruby_underside);
+                }
+                for piece in &line.pieces {
+                    bottom = bottom.max(piece.y + piece.box_height);
+                }
+                let top = content_top_y
+                    + before.iter().map(|l| l.gap_before + l.height).sum::<f32>()
+                    + line.gap_before;
+                for empty in &line.empty_boxes {
+                    bottom = bottom
+                        .max(fc.clear_y(super::float::clear_of(self.dom, empty.entry.key.0)) - top);
+                }
+                let descent = (line.height - bottom).clamp(0., line.descent.max(0.));
+                line.height -= descent;
+                line.descent -= descent;
+            }
+        }
         if lines.is_empty() {
             self.marker_line.set(first_line_ascent);
         }
@@ -6263,6 +6303,7 @@ impl Flow<'_> {
                     inl,
                     &mut sub_fc,
                     b.style.line_clamp,
+                    0.,
                 );
                 self.emit_lines(laid.lines, content_x, &mut cur, &mut single);
                 single.extend(laid.float_frags);
@@ -7018,6 +7059,7 @@ struct PrelaidFloat {
 /// border-box fragment (at origin, offset to its line spot once the IFC resolves
 /// it). Placements and fragments both stay in logical order.
 struct PrelaidAtom {
+    ruby_underside: f32,
     mw: f32,
     mh: f32,
     ml: f32,

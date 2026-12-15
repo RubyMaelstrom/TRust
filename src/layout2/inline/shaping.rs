@@ -321,7 +321,7 @@ impl Builder<'_, '_, '_, '_> {
                     }
                 }
                 Inline::OutOfFlow(_) | Inline::Float(_) | Inline::Opportunity => {}
-                Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br => self.current = None,
+                Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br(_) => self.current = None,
             }
         }
     }

@@ -656,7 +656,7 @@ fn ruby_edges(b: &BoxNode) -> Option<(char, char)> {
                     base(child).map_or(Some('\u{fffc}'), |items| edge(items, last))
                 }
                 Inline::Atom(_) => Some('\u{fffc}'),
-                Inline::Br | Inline::Opportunity => Some('\u{200b}'),
+                Inline::Br(_) | Inline::Opportunity => Some('\u{200b}'),
                 _ => None,
             };
             if c.is_some() {
@@ -1154,7 +1154,7 @@ impl InlineTextContext {
                         text.push_str(run);
                     }
                     Inline::Box { kids, .. } => collect(kids, text, offsets),
-                    Inline::Br => text.push('\n'),
+                    Inline::Br(_) => text.push('\n'),
                     Inline::Atom(_) | Inline::AtomBox(_) => text.push('\u{fffc}'),
                     Inline::OutOfFlow(_) | Inline::Float(_) | Inline::Opportunity => {}
                 }
@@ -1681,7 +1681,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     fn walk(&mut self, inl: &'t Inline, ctx: &InlineStyle, following: &Following<'_, 't>) {
         match inl {
             Inline::Text(t, origin) => self.text_followed(t, *origin, ctx, Some(following)),
-            Inline::Br => self.forced_break(),
+            Inline::Br(id) => self.html_break(*id, ctx),
             Inline::Opportunity => {
                 self.word_end = None;
                 self.pending_wbr = true;
@@ -2387,7 +2387,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                         return Continues::Stopped;
                     }
                 }
-                Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br | Inline::Opportunity => {
+                Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br(_) | Inline::Opportunity => {
                     return Continues::Stopped;
                 }
             }
@@ -4043,6 +4043,57 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
 
     fn soft_break(&mut self) {
         self.flush_line(false);
+    }
+
+    /// HTML Rendering #br-wbr-content and CSS 2 #flow-control. Record
+    /// the empty inline before ending the bidi paragraph, without inserting
+    /// a glyph, a selectable space, or a replacement character.
+    fn html_break(&mut self, id: NodeId, ctx: &InlineStyle) {
+        if !self.measuring {
+            let style = InlineStyle::derive(self.dom, id, ctx, self.base);
+            let strut = crate::text::shape(" ", &style.text_style());
+            let entry = InlineBoxEntry {
+                key: (id, None),
+                decorated: false,
+                opacity_group: None,
+                vertical_edges: [0.; 2],
+                ascent: strut.ascent,
+                descent: strut.descent,
+                baseline: strut.baseline,
+                line_height: strut.line_height,
+                vertical_align: style.vertical_align,
+                offset: self.box_stack.last().map_or([0.; 2], |e| e.offset),
+                rtl: self.rtl,
+                edges: [0.; 4],
+            };
+            let x = self.pen + self.pending_gap_px;
+            self.cur_empty.push(EmptyInlineBox {
+                entry,
+                x0: x,
+                x1: x,
+                edges: [true; 2],
+            });
+            if let Some(bidi) = &mut self.bidi {
+                self.box_stack.push(entry);
+                bidi.insert_empty(entry.key, Some(self.box_stack.as_slice().into()));
+                self.box_stack.pop();
+            }
+        }
+        self.forced_break();
+        // Keep the clearance even if this is the final break, where
+        // nothing would consume a deferred gap on the following line.
+        if let Some(fc) = self.fc.as_ref().filter(|fc| !fc.is_empty()) {
+            let y = fc.clear_y(super::float::clear_of(self.dom, id));
+            let extra = y - self.content_top_y - self.laid_h;
+            if extra > 0.
+                && let Some(line) = self.lines.last_mut()
+            {
+                line.height += extra;
+                line.descent += extra;
+                self.laid_h += extra;
+                self.begin_line();
+            }
+        }
     }
 
     /// A forced break always terminates the current line — an empty one
