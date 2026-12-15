@@ -1148,6 +1148,8 @@ impl Flow<'_> {
                 cur.y = top + laid.height;
             } else {
                 match &b.content {
+                    // Ruby columns only occur inside the container's inline list.
+                    Content::RubyColumn(_) => unreachable!("ruby column outside an inline context"),
                     Content::Blocks(kids) => {
                         // A formatting-context root's child margins do not
                         // collapse through its boundary (CSS 2.2 §8.3.1 /
@@ -3039,6 +3041,13 @@ fn flex_line_offsets(style: &super::flex::FlexStyle, free: f32, count: usize) ->
 /// fallback for a fragment with no line boxes.
 pub(super) fn first_baseline(fragment: &Frag) -> Option<f32> {
     fn absolute(fragment: &Frag, best: &mut Option<(f32, f32)>) {
+        if let Some(baseline) = fragment.flow.baseline {
+            let candidate = (fragment.y, fragment.y + baseline);
+            if best.is_none_or(|current| candidate.0 < current.0) {
+                *best = Some(candidate);
+            }
+            return;
+        }
         if let FragKind::Line(line) = &fragment.kind {
             let candidate = (fragment.y, fragment.y + line.baseline);
             if best.is_none_or(|current| candidate.0 < current.0) {
@@ -3056,6 +3065,13 @@ pub(super) fn first_baseline(fragment: &Frag) -> Option<f32> {
 
 pub(super) fn last_baseline(fragment: &Frag) -> Option<f32> {
     fn absolute(fragment: &Frag, best: &mut Option<(f32, f32)>) {
+        if let Some(baseline) = fragment.flow.baseline {
+            let candidate = (fragment.y, fragment.y + baseline);
+            if best.is_none_or(|current| candidate.0 >= current.0) {
+                *best = Some(candidate);
+            }
+            return;
+        }
         if let FragKind::Line(line) = &fragment.kind {
             let candidate = (fragment.y, fragment.y + line.baseline);
             if best.is_none_or(|current| candidate.0 >= current.0) {
@@ -4400,7 +4416,15 @@ impl Flow<'_> {
             .flatten();
         let mut column_rules = None;
         let mut table_has_captions = false;
+        let mut baseline = None;
         match &b.content {
+            Content::RubyColumn(levels) => {
+                let column = self.ruby_column(levels, content_w, &inl);
+                baseline = Some(column.baseline);
+                children = column.children;
+                cur.anchors.extend(column.anchors);
+                cur.y = column.height;
+            }
             // css-multicol-1: a multicol item lays its columns like a block.
             Content::Blocks(_) | Content::Inlines(_) if let Some((n, col_w, gap)) = multicol => {
                 let max_h = self
@@ -4708,6 +4732,7 @@ impl Flow<'_> {
         (
             Frag {
                 flow: super::clamp::FlowInfo {
+                    baseline,
                     independent: true,
                     clamp_container: s.line_clamp.is_some(),
                     ..Default::default()
@@ -5894,6 +5919,8 @@ impl Flow<'_> {
         // has no baseline for vertical-align.
         let baseline = if s.contain_layout {
             None
+        } else if let Some(baseline) = frag.flow.baseline {
+            Some(m[TOP] + baseline)
         } else if matches!(ab.content, Content::Flex(_) | Content::Grid(_)) {
             // CSS Inline 3 #baseline-source: `auto` aligns an inline flex
             // or grid container by its first baseline set.
@@ -5919,7 +5946,6 @@ impl Flow<'_> {
             }
         }
         PrelaidAtom {
-            node: ab.node,
             mw: m[LEFT] + frag.w + m[RIGHT],
             mh: m[TOP] + frag.h + m[BOTTOM],
             ml: m[LEFT],
@@ -5979,16 +6005,31 @@ impl Flow<'_> {
         // and reports where it landed, so we splice the content fragment there.
         let mut atom_nodes: Vec<(&'t BoxNode, InlineStyle)> = Vec::new();
         collect_atom_boxes(self.dom, self.base, inls, inl, &mut atom_nodes);
-        let mut prelaid_atoms: Vec<Option<PrelaidAtom>> = Vec::with_capacity(atom_nodes.len());
+        let mut prelaid_atoms: Vec<PrelaidAtom> = Vec::with_capacity(atom_nodes.len());
         let mut atom_sizes: Vec<AtomBoxSize> = Vec::with_capacity(atom_nodes.len());
+        let mut push = |pa: PrelaidAtom, continues: bool| {
+            atom_sizes.push(AtomBoxSize {
+                width: pa.mw.max(0.),
+                height: pa.mh.max(0.),
+                baseline: pa.baseline,
+                continues,
+            });
+            prelaid_atoms.push(pa);
+        };
         for (ab, actx) in &atom_nodes {
             let pa = self.lay_atom_box(ab, content_w, cb_h, actx);
-            atom_sizes.push(AtomBoxSize {
-                width: pa.mw.max(0.0),
-                height: pa.mh.max(0.0),
-                baseline: pa.baseline,
-            });
-            prelaid_atoms.push(Some(pa));
+            if !super::css_px_fits(pa.mw, content_w)
+                && let Some(groups) = self.split_ruby(ab, content_w, actx)
+            {
+                for (index, part) in groups.iter().enumerate() {
+                    push(
+                        self.lay_atom_box(part, content_w, cb_h, actx),
+                        index + 1 < groups.len(),
+                    );
+                }
+            } else {
+                push(pa, false);
+            }
         }
         // CSS Text 3 #valdef-text-align-last-auto: justified text's last line
         // is start-aligned, which is the right edge in right-to-left text.
@@ -6073,15 +6114,9 @@ impl Flow<'_> {
                 y += l.height;
             }
         }
-        let mut atom_frags = Vec::new();
-        for pl in atom_places {
-            let Some(mut pa) = prelaid_atoms
-                .iter_mut()
-                .find(|s| s.as_ref().is_some_and(|p| p.node == pl.node))
-                .and_then(|s| s.take())
-            else {
-                continue;
-            };
+        debug_assert_eq!(atom_places.len(), prelaid_atoms.len());
+        let mut atom_frags = Vec::with_capacity(atom_places.len());
+        for (pl, mut pa) in atom_places.into_iter().zip(prelaid_atoms) {
             // The placeholder's margin-box top-left → the border box sits inside
             // it by the leading margins.
             let bx = content_x + pl.x + pa.ml;
@@ -6981,9 +7016,8 @@ struct PrelaidFloat {
 /// A pre-laid atomic inline box awaiting placement: its margin-box size, leading
 /// margins (the border box's offset within the margin box), and the laid
 /// border-box fragment (at origin, offset to its line spot once the IFC resolves
-/// it). `node` matches it to the IFC's `AtomBoxPlace`.
+/// it). Placements and fragments both stay in logical order.
 struct PrelaidAtom {
-    node: NodeId,
     mw: f32,
     mh: f32,
     ml: f32,
@@ -7054,6 +7088,9 @@ fn inline_block_baseline(dom: &Dom, fragment: &Frag) -> Option<f32> {
         || (fragment.node != NO_NODE && matches!(dom.effective_display(fragment.node).as_deref(), Some("table" | "inline-table")))
     {
         return None;
+    }
+    if let Some(baseline) = fragment.flow.baseline {
+        return Some(baseline);
     }
     if let FragKind::Line(line) = &fragment.kind {
         return Some(line.baseline);

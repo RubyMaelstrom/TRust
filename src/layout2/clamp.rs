@@ -14,6 +14,9 @@ use url::Url;
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FlowInfo {
     pub independent: bool,
+    /// A formatting context that exports its own baseline (e.g. a ruby
+    /// column's base, regardless of which readings are above and below).
+    pub baseline: Option<f32>,
     pub inline_box: bool,
     pub hidden: bool,
     /// An atomic inline box that `text-overflow: ellipsis` hides (CSS

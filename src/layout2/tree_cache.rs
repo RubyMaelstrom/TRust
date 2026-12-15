@@ -168,9 +168,10 @@ pub(super) fn box_bytes_with(b: &BoxNode, child: &mut dyn FnMut(&SharedBox) -> u
         + b.oof.capacity() * std::mem::size_of::<(usize, SharedBox)>()
         + b.oof.iter().map(|(_, b)| child(b)).sum::<usize>()
         + match &b.content {
-            Content::Blocks(bs) | Content::Flex(bs) | Content::Grid(bs) => {
-                boxes_bytes(bs, bs.capacity(), child)
-            }
+            Content::Blocks(bs)
+            | Content::RubyColumn(bs)
+            | Content::Flex(bs)
+            | Content::Grid(bs) => boxes_bytes(bs, bs.capacity(), child),
             Content::Inlines(is) => {
                 is.capacity() * size_of::<Inline>()
                     + is.iter().map(|i| inline_bytes(i, child)).sum::<usize>()

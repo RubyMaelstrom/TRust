@@ -486,6 +486,11 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
         "inline-grid",
         "table",
         "inline-table",
+        "ruby",
+        "ruby-base",
+        "ruby-text",
+        "ruby-base-container",
+        "ruby-text-container",
         "table-caption",
         "table-cell",
         "table-row",
@@ -509,7 +514,7 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
     for token in tokens {
         match token {
             "block" | "inline" if outside.is_none() => outside = Some(token),
-            "flow" | "flow-root" | "flex" | "grid" | "table" if inside.is_none() => {
+            "flow" | "flow-root" | "flex" | "grid" | "table" | "ruby" if inside.is_none() => {
                 inside = Some(token)
             }
             "list-item" if !list_item => list_item = true,
@@ -531,6 +536,8 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
         ("inline", "flex") => "inline-flex",
         ("block", "grid") => "grid",
         ("inline", "grid") => "inline-grid",
+        ("block", "ruby") => "block ruby",
+        ("inline", "ruby") => "ruby",
         ("block", "table") => "table",
         ("inline", "table") => "inline-table",
         _ => return None,

@@ -1066,6 +1066,19 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
              -webkit-left -webkit-right -webkit-center -moz-left -moz-right -moz-center",
         ),
         "text-overflow" => one_of("clip ellipsis"),
+        "ruby-position" => {
+            one_of("alternate over under inter-character")
+                || matches!(
+                    value
+                        .split_ascii_whitespace()
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                    ["alternate", "under" | "over"] | ["under" | "over", "alternate"]
+                )
+        }
+        "ruby-align" => one_of("start center space-between space-around"),
+        "ruby-merge" => one_of("auto separate merge"),
+        "ruby-overhang" => one_of("auto spaces none"),
         "-webkit-line-clamp" => value == "none" || value.parse::<usize>().is_ok_and(|n| n > 0),
         "-webkit-box-orient" => one_of("horizontal vertical inline-axis block-axis"),
         "object-fit" => one_of("fill contain cover none scale-down"),

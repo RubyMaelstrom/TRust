@@ -133,7 +133,7 @@ fn segmenter(word_break: TextWordBreak) -> icu_segmenter::LineSegmenterBorrowed<
 
 /// UAX #14 soft wrap opportunities after the start of `text`, in order. The
 /// end of the text is always the last.
-pub(super) fn opportunities(
+pub(crate) fn opportunities(
     text: &str,
     word_break: TextWordBreak,
 ) -> impl Iterator<Item = usize> + '_ {

@@ -7174,6 +7174,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 "inline-flex" => "flex".into(),
                 "inline-grid" => "grid".into(),
                 "inline-table" => "table".into(),
+                "ruby" => "block ruby".into(),
                 _ => display,
             });
         }
@@ -8178,6 +8179,27 @@ impl Dom {
         ComputeView(self).display_is_blockified(id)
     }
 
+    /// CSS Display 3 #transformations, CSS Ruby 1 #box-fixup.
+    /// A non-atomic inline transmits inlinification to its own children.
+    fn inlinified_by_ruby(&self, id: NodeId) -> bool {
+        let mut ancestor = self.style_parent(id);
+        while let Some(parent) = ancestor {
+            match self.effective_display(parent).as_deref() {
+                Some(
+                    "ruby"
+                    | "block ruby"
+                    | "ruby-base"
+                    | "ruby-text"
+                    | "ruby-base-container"
+                    | "ruby-text-container",
+                ) => return true,
+                Some("inline" | "contents") => ancestor = self.style_parent(parent),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// CSSOM #serialize-a-css-value of a value read through
     /// getComputedStyle (#resolved-values): its component values serialized
     /// per #serialize-a-css-component-value. CSS Variables 2
@@ -8248,6 +8270,19 @@ impl Dom {
             return self.effective_display(id).map(|display| {
                 if !self.is_document_element(id) && self.display_is_blockified(id) {
                     blockified_display(&display)
+                } else if matches!(
+                    display.as_str(),
+                    "block" | "flow-root" | "flex" | "grid" | "table" | "block ruby"
+                ) && self.inlinified_by_ruby(id)
+                {
+                    match display.as_str() {
+                        "flex" => "inline-flex",
+                        "grid" => "inline-grid",
+                        "table" => "inline-table",
+                        "block ruby" => "ruby",
+                        _ => "inline-block",
+                    }
+                    .into()
                 } else {
                     display
                 }
@@ -9210,6 +9245,18 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             return None;
         }
         match self.tag_name(id)? {
+            "rtc" | "rt"
+                if self.tag_name(id) == Some("rtc")
+                    || !self.style_parent(id).is_some_and(|p| {
+                        self.tag_name(p) == Some("rtc")
+                            && self.namespace_uri(p) == Some(HTML_NAMESPACE)
+                    }) =>
+            {
+                let bopomofo = self.style_view().inherited_lang(id).is_some_and(|lang| {
+                    lang.eq_ignore_ascii_case("zh-TW") || lang.eq_ignore_ascii_case("zh-Hanb")
+                });
+                Some(if bopomofo { "30%" } else { "50%" })
+            }
             "input" | "button" | "select" => Some("13.333333px"),
             "textarea" => Some("medium"),
             // HTML Rendering #tables-2: quirks-mode tables reset the font.
@@ -9456,6 +9503,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                     "ltr"
                 }
             }
+            "unicode-bidi"
+                if matches!(tag, "ruby" | "rb" | "rt" | "rbc" | "rtc")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "isolate"
+            }
             "unicode-bidi" if let Some(value) = self.ua_unicode_bidi(id, tag) => value,
             // HTML Rendering #phrasing-content-3, at the UA origin so
             // explicit none/initial can suppress an element's own decoration.
@@ -9541,6 +9594,41 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             }
             // HTML Rendering #the-details-and-summary-elements: only the
             // first summary child is the disclosure's list-item caption.
+            // HTML #phrasing-content-3 and CSS Ruby 1 #default-ua-ruby.
+            // Assign roles at the UA origin so author display can override them.
+            "display"
+                if self.namespace_uri(id) == Some(HTML_NAMESPACE)
+                    && matches!(tag, "ruby" | "rt" | "rb" | "rtc" | "rbc") =>
+            {
+                match tag {
+                    "ruby" => "ruby",
+                    "rt" => "ruby-text",
+                    "rb" => "ruby-base",
+                    "rtc" => "ruby-text-container",
+                    _ => "ruby-base-container",
+                }
+            }
+            "line-height"
+                if matches!(tag, "rt" | "rtc")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "1"
+            }
+            "font-variant-east-asian"
+                if matches!(tag, "rt" | "rtc")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "ruby"
+            }
+            "white-space" | "white-space-collapse" | "text-wrap-mode"
+                if tag == "rb" && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                match name {
+                    "white-space" => "nowrap",
+                    "white-space-collapse" => "collapse",
+                    _ => "nowrap",
+                }
+            }
             "display" if tag == "option" && self.hidden_selected_content_option(id) => "none",
             "display" if self.is_details_summary(id) => "list-item",
             "list-style-position" if self.is_details_summary(id) => "inside",
@@ -20944,6 +21032,10 @@ const PROPS: &[PropDef] = &[
     // baselines. The first pixel-native cut implements the interoperable CSS2
     // values in layout2 and retains unknown values as baseline.
     prop("vertical-align", false, true),
+    prop("ruby-position", true, true),
+    prop("ruby-align", true, true),
+    prop("ruby-merge", true, true),
+    prop("ruby-overhang", true, true),
     prop("list-style-type", true, true),
     // CSS Lists 3 §3.3: list-style-image is inherited and must survive the
     // stylesheet-free live-page snapshot used by layout2.
@@ -21291,6 +21383,10 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "color-scheme" => Some("normal"),
         "text-align-last" => Some("auto"),
         "vertical-align" => Some("baseline"),
+        "ruby-position" => Some("alternate"),
+        "ruby-align" => Some("space-around"),
+        "ruby-merge" => Some("separate"),
+        "ruby-overhang" => Some("auto"),
         "text-overflow" => Some("clip"),
         "object-fit" => Some("fill"),
         "cursor" | "isolation" | "will-change" | "user-select" | "touch-action"
@@ -25851,6 +25947,12 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
         "display" if wide_keyword(&value).is_none() => {
             properties::grammar::normalize_display(&value).map_or(value, str::to_owned)
         }
+        // CSS Ruby 1 #ruby-overhang and #rubypos.
+        "ruby-overhang" if value.eq_ignore_ascii_case("none") => "spaces".into(),
+        "ruby-position" if value.eq_ignore_ascii_case("under alternate") => {
+            "alternate under".into()
+        }
+        "ruby-position" if value.eq_ignore_ascii_case("over alternate") => "alternate over".into(),
         "background-origin" | "background-clip" => background_box_list(&k, &value).unwrap_or(value),
         _ => value,
     };
@@ -33557,7 +33659,8 @@ mod tests {
         assert!(!supports_condition("(clip-path: inset(3))"));
         // A box type we don't lay out, and visual-only properties we don't
         // track, are unsupported → the page's fallback applies.
-        assert!(!supports_condition("(display: ruby)"));
+        assert!(supports_condition("(display: ruby)"));
+        assert!(!supports_condition("(display: invalid-box)"));
         assert!(supports_condition(
             "(filter: blur(1px) drop-shadow(0 0 2px red))"
         ));
@@ -33569,10 +33672,14 @@ mod tests {
         assert!(!supports_condition("(backdrop-filter: blur(-1px))"));
         // not / and / or / nesting.
         assert!(!supports_condition("not (display: grid)"));
-        assert!(supports_condition("not (display: ruby)"));
+        assert!(supports_condition("not (display: invalid-box)"));
         assert!(supports_condition("(display: grid) and (gap: 1rem)"));
-        assert!(!supports_condition("(display: grid) and (display: ruby)"));
-        assert!(supports_condition("(display: ruby) or (display: grid)"));
+        assert!(!supports_condition(
+            "(display: grid) and (display: invalid-box)"
+        ));
+        assert!(supports_condition(
+            "(display: invalid-box) or (display: grid)"
+        ));
         assert!(supports_condition("((display: grid))"));
         assert!(supports_condition("selector(.a)"));
     }
@@ -33975,14 +34082,14 @@ mod tests {
         // We implement grid, so `@supports (display:grid)` applies (hiding
         // `.grid-only`); the old-browser `@supports not (display:grid)` fallback
         // is dropped (`.no-grid` stays); a value we don't implement
-        // (`@supports (display: ruby)`) is dropped (`.fancy` stays). This is the
+        // (`@supports (display: invalid-box)`) is dropped (`.fancy` stays). This is the
         // progressive-enhancement pattern (the IA infinite-scroller serves a
         // flex fallback + `@supports (display:grid)` uniform-track grid).
         let dom = Dom::parse_document(
             "<head><style>
                 @supports (display: grid) { .grid-only { display: none } }
                 @supports not (display: grid) { .no-grid { display: none } }
-                @supports (display: ruby) { .fancy { display: none } }
+                @supports (display: invalid-box) { .fancy { display: none } }
                 @supports (display: grid) and (gap: 1rem) { .both { display: none } }
              </style></head>
              <body>
@@ -34000,7 +34107,7 @@ mod tests {
         assert!(html.contains("nogrid kept"), "not(grid) dropped: {html}");
         assert!(
             html.contains("fancy kept"),
-            "@supports(display: ruby) dropped: {html}"
+            "@supports(display: invalid-box) dropped: {html}"
         );
         assert!(!html.contains("both gone"), "grid and gap applies: {html}");
     }

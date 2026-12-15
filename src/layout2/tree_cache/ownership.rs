@@ -117,9 +117,10 @@ impl Ownership {
             + b.marker_image.as_ref().map_or(0, String::capacity)
             + b.oof.capacity() * size_of::<(usize, SharedBox)>()
             + match &b.content {
-                Content::Blocks(boxes) | Content::Flex(boxes) | Content::Grid(boxes) => {
-                    self.boxes(boxes, &mut children)
-                }
+                Content::Blocks(boxes)
+                | Content::RubyColumn(boxes)
+                | Content::Flex(boxes)
+                | Content::Grid(boxes) => self.boxes(boxes, &mut children),
                 Content::Inlines(inlines) => {
                     inlines.capacity() * size_of::<Inline>()
                         + inlines

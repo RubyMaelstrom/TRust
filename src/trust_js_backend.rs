@@ -35380,10 +35380,50 @@ fn host_rect<'s>(
         // viewport-fixed fragments already use viewport coordinates. Keep the
         // fragment's actual containing-block choice (including transforms),
         // rather than guessing from this element's own position property.
-        Some((rect, viewport_fixed))
+        // CSSOM View #dom-element-getclientrects. Share the cache
+        // freshness, scroll and nested viewport decisions above. Only
+        // number primitives cross this boundary. JS constructs a static
+        // DOMRectList in the caller's realm.
+        let parts = if args.get(1).and_then(Value::as_num_opt) == Some(3.) {
+            cached
+                .fragments
+                .as_ref()
+                .and_then(|f| f.client_fragments(id))
+                .map(|boxes| {
+                    let original = cached.boxes[&id];
+                    let dx = rect.left - original.left;
+                    let dy = rect.top - original.top;
+                    let mut parts = Vec::with_capacity(1 + boxes.len() * 4);
+                    parts.push(Value::Bool(viewport_fixed));
+                    for r in boxes {
+                        parts.extend([
+                            Value::Num(f64::from(r.x) + dx),
+                            Value::Num(f64::from(r.y) + dy),
+                            Value::Num(f64::from(r.width)),
+                            Value::Num(f64::from(r.height)),
+                        ]);
+                    }
+                    parts
+                })
+        } else {
+            None
+        };
+        Some((rect, viewport_fixed, parts))
     });
     Ok(match rect {
-        Some((rect, viewport_fixed)) => ctx.make_array(vec![
+        Some((_, _, Some(parts))) => ctx.make_array(parts),
+        Some((rect, viewport_fixed, None))
+            if args.get(1).and_then(Value::as_num_opt) == Some(3.) =>
+        {
+            ctx.make_array(vec![
+                Value::Bool(viewport_fixed),
+                Value::Num(rect.left),
+                Value::Num(rect.top),
+                Value::Num(rect.width),
+                Value::Num(rect.height),
+            ])
+        }
+        Some((rect, viewport_fixed, None)) => ctx.make_array(vec![
             Value::Num(rect.left),
             Value::Num(rect.top),
             Value::Num(rect.width),
@@ -40210,6 +40250,56 @@ mod tests {
             ),
             "TypeError|[object DOMMatrix]|false|undefined|undefined|DOMQuad|12"
         );
+    }
+
+    #[test]
+    fn ruby_wraps_parallel_levels_without_losing_sources_or_reusing_stale_fragments() {
+        let mut engine = platform_engine_with_body();
+        let status = string_value(
+            &mut engine,
+            r#"(() => {
+            let b=document.body;
+            b.style.cssText="margin:0;font:20px/1 monospace;width:6ch;overflow-wrap:break-word";
+            b.innerHTML="<ruby id=r>OfflineBase<rt>abcdefghijk</rt></ruby>";
+            let ruby=b.firstChild,rt=ruby.lastChild;
+            let rects=ruby.getClientRects(),notes=rt.getClientRects();
+            if(rects.length!==2 || notes.length!==2)return "rects "+rects.length+" notes "+notes.length;
+            if(notes[0].top>=rects[0].top || notes[1].top>=rects[1].top || notes[1].top<=rects[0].top)return "placement";
+            for(let r of rects)if(r.width>b.getBoundingClientRect().width+.5)return "overflow";
+            let part=document.createRange();part.setStart(ruby.firstChild,7);part.setEnd(ruby.firstChild,10);
+            if(part.toString()!=="Bas" || part.getBoundingClientRect().top<notes[1].top)return "range";
+            b.style.width="20ch";
+            if(ruby.getClientRects().length!==1 ||rt.getClientRects().length!==1)return "unsplit";
+            b.style.width="6ch";rt.style.whiteSpace="nowrap";
+            if(ruby.getClientRects().length!==1)return "nowrap";
+            return "ok";
+        })()"#,
+        );
+        assert_eq!(status, "ok");
+    }
+
+    #[test]
+    fn client_rects_keep_fragment_order_and_static_geometry_across_reflow() {
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"(() => {
+            document.body.innerHTML='<div style="font:16px/20px monospace;width:6ch;transform:translate(17px,10px)"><span id="s">aaaaa<wbr>bbbbb</span></div>';
+            const s=document.getElementById("s"), list=s.getClientRects(), box=s.getBoundingClientRect();
+            if(list.length!==2)return "count "+list.length;
+            const [first,last]=list;
+            if(last.top-first.top!==20 || last.left!==first.left ||
+                first.left!==box.left || first.top!==box.top || last.bottom!==box.bottom ||
+                first.width!==box.width)return "bounds "+[first.top,last.top,box.top,box.bottom,first.left,last.left,box.left];
+            const bottom=last.bottom;
+            s.parentNode.style.width="20ch";
+            if(s.getClientRects().length!==1)return "wide";
+            s.hidden=true;
+            if(s.getClientRects().length!==0 || list.length!==2 || list[1].bottom!==bottom)return "snapshot";
+            return "ok";
+        })()"#,
+        );
+        assert_eq!(result, "ok");
     }
 
     #[test]

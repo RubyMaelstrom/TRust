@@ -71,6 +71,7 @@ mod overflow;
 mod range_text;
 pub(crate) mod rendered_text;
 mod replaced;
+mod ruby;
 mod session;
 mod spatial;
 mod sticky;
@@ -7894,6 +7895,50 @@ b</xmp></body>"#;
         // browser shows before you scroll right), never force-broken.
         assert_eq!(row_text(&out.rows[0]), "aaaaaaaaaa");
         assert_eq!(out.rows.len(), 1);
+    }
+
+    #[test]
+    fn ruby_annotation_position_and_size_preserve_the_surrounding_baseline() {
+        let html = r#"<!doctype html><style>
+        body{margin:0;font:20px/24px monospace}
+        #under{ruby-position:under}
+        #s{display:ruby}#reading{display:ruby-text;font-size:10px;line-height:1}
+        </style>
+        <div><ruby><span id=base>Ab</span><rp>(</rp><rt id=note>Read</rt><rp>)</rp></ruby><span id=after>after</span></div>
+        <div><ruby id=under><span id=b>X</span><rt id=r>y</rt></ruby><span id=a>after</span></div>
+        <div><ruby><span id=mono>one</span><rt id=x>two</rt><rt id=y>three</rt></ruby></div>
+        <div><ruby>abc<rt id=dup>abc</rt></ruby></div>
+        <div><span id=s><span id=main>C</span><span id=reading>D</span></span></div>"#;
+        let dom = Dom::parse_document(html);
+        let layout = lay_graphical(html, 640., &HashMap::new());
+        let r = |id| layout.boxes[&dom.get_by_id(id).unwrap()];
+        assert_eq!(
+            dom.cssom_resolved_value(dom.get_by_id("note").unwrap(), "font-size")
+                .as_deref(),
+            Some("10px")
+        );
+        assert!(r("base").top > r("note").top && r("base").height > r("note").height);
+        assert_eq!(r("after").top, r("base").top);
+        assert!(r("b").top < r("r").top);
+        assert_eq!(r("a").top, r("b").top);
+        assert!(r("x").top < r("mono").top && r("y").top > r("mono").top);
+        assert!(!layout.boxes.contains_key(&dom.get_by_id("dup").unwrap()));
+        assert!(r("main").top > r("reading").top);
+    }
+
+    #[test]
+    fn ruby_terminal_separates_readings_and_hides_fallback_delimiters() {
+        let out = lay_with_cells(
+            "<!doctype html><body style='margin:0'>\
+        <ruby>AB<rp>(</rp><rt>ab</rt><rp>)</rp>CD<rt>cd</rt></ruby>\
+        <div><ruby style='ruby-position:under'>EF<rt>ef</rt></ruby></div>",
+            60,
+            8.,
+            16.,
+        );
+        let rows = painted_rows(&out);
+        let text = rows.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>();
+        assert_eq!(text, ["abcd", "ABCD", "EF", "ef"], "{rows:?}");
     }
 
     #[test]

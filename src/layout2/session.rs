@@ -43,6 +43,7 @@ pub(crate) struct LayoutFragments {
     pub(super) viewport: Viewport,
     pub(super) anchors: Vec<(NodeId, f32)>,
     single_boxes: OnceLock<measure::SingleBoxIndex>,
+    client_rects: OnceLock<rustc_hash::FxHashMap<NodeId, Vec<crate::render::CssRect>>>,
     range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
     client_metrics: OnceLock<rustc_hash::FxHashMap<NodeId, [f32; 4]>>,
@@ -77,6 +78,7 @@ impl LayoutFragments {
                 viewport,
                 anchors,
                 single_boxes: OnceLock::new(),
+                client_rects: OnceLock::new(),
                 range_text: OnceLock::new(),
                 layout_boxes: OnceLock::new(),
                 client_metrics: OnceLock::new(),
@@ -91,6 +93,22 @@ impl LayoutFragments {
         self.single_boxes
             .get_or_init(|| measure::SingleBoxIndex::new(&self.root, &self.fixed, &self.top_layer))
             .get(node)
+    }
+
+    /// Only multiple border boxes need a separate projection. A known
+    /// unfragmented block need not build either index to answer this read.
+    pub(crate) fn client_fragments(&self, node: NodeId) -> Option<&[crate::render::CssRect]> {
+        if self
+            .single_boxes
+            .get()
+            .is_some_and(|boxes| boxes.get(node).is_some())
+        {
+            return None;
+        }
+        self.client_rects
+            .get_or_init(|| measure::client_rects(&self.root, &self.fixed, &self.top_layer))
+            .get(&node)
+            .map(Vec::as_slice)
     }
 
     pub(crate) fn text_range_rects(
@@ -388,6 +406,7 @@ impl LayoutFragments {
             viewport,
             anchors: anchors.to_vec(),
             single_boxes: OnceLock::new(),
+            client_rects: OnceLock::new(),
             range_text: OnceLock::new(),
             layout_boxes: OnceLock::new(),
             client_metrics: OnceLock::new(),

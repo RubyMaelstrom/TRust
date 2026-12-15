@@ -1194,6 +1194,7 @@ fn clip_eq(a: &Option<Clip>, b: &Option<Clip>) -> bool {
 /// purpose, like [`frag_shallow_eq`].
 fn flow_eq(a: &super::super::clamp::FlowInfo, b: &super::super::clamp::FlowInfo) -> bool {
     let super::super::clamp::FlowInfo {
+        baseline,
         independent,
         inline_box,
         hidden,
@@ -1206,7 +1207,8 @@ fn flow_eq(a: &super::super::clamp::FlowInfo, b: &super::super::clamp::FlowInfo)
         inline_cb,
         used,
     } = a;
-    *independent == b.independent
+    baseline.map(f32::to_bits) == b.baseline.map(f32::to_bits)
+        && *independent == b.independent
         && *inline_box == b.inline_box
         && *hidden == b.hidden
         && *elided == b.elided
@@ -1993,6 +1995,7 @@ mod tests {
         vary!(paint.float = true);
         vary!(paint.border_collapsed = true);
         vary!(flow.independent = true);
+        vary!(flow.baseline = Some(1.));
         vary!(flow.inline_box = true);
         vary!(flow.hidden = true);
         vary!(flow.elided = true);

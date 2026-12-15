@@ -829,16 +829,6 @@ impl Ifc<'_, '_, '_> {
             let Some(statics) = reorder_line(&mut self.lines[index], &input, &inserts) else {
                 continue;
             };
-            let line = &self.lines[index];
-            for atom in line.atom_boxes.iter().filter(|atom| atom.atom_box) {
-                if let Some(place) = self
-                    .atom_places
-                    .iter_mut()
-                    .find(|place| place.line == index && place.node == atom.item.node)
-                {
-                    place.x = atom.x;
-                }
-            }
             for (mark, x) in statics {
                 self.oofs[mark].x_px = x;
             }

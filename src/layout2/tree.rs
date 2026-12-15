@@ -21,6 +21,8 @@
 //! margin, border and padding, the last only the end edge's — and the
 //! block-level boxes become their siblings (`Builder::split_inline`).
 
+mod ruby;
+
 use std::sync::Arc;
 use url::Url;
 
@@ -178,6 +180,8 @@ impl BoxNode {
 #[derive(Clone, Debug)]
 pub(crate) enum Content {
     Blocks(Vec<SharedBox>),
+    /// A base and its attached readings, laid together on the parent line.
+    RubyColumn(Vec<SharedBox>),
     Inlines(Vec<Inline>),
     /// A block-level replaced element (`<img style="display:block">`).
     Atomic(Atom),
@@ -743,6 +747,11 @@ impl Builder<'_> {
                 Built::Block(alt)
             };
         }
+        if let Disp::Ruby { block } = disp
+            && !matches!(&rep, Replaced::Atom(_))
+        {
+            return self.ruby(id, block);
+        }
         // Out-of-flow (§9.3/§9.7): the box is removed from normal flow, its
         // display blockified, and it rides the inline list as a
         // static-position mark for the positioned post-pass.
@@ -843,7 +852,7 @@ impl Builder<'_> {
                     })
                 }
             }
-            Disp::None | Disp::Contents => unreachable!("handled above"),
+            Disp::None | Disp::Contents | Disp::Ruby { .. } => unreachable!("handled above"),
         }
     }
 

@@ -617,18 +617,56 @@ enum Continues {
 
 /// UAX #14 (CSS Text 3 #line-breaking) between two adjacent characters,
 /// using the rule-based segmenter Parley breaks text runs with.
-fn breaks_between(before: char, after: char) -> bool {
-    let mut pair = String::with_capacity(8);
-    pair.push(before);
-    pair.push(after);
-    let segmenter = const {
-        icu_segmenter::LineSegmenter::new_for_non_complex_scripts(
-            icu_segmenter::options::LineBreakOptions::default(),
-        )
-    };
-    segmenter
-        .segment_str(&pair)
-        .any(|index| index == before.len_utf8())
+fn breaks_between(before: char, after: char, ctx: &InlineStyle) -> bool {
+    // Two adjacent Unicode scalars fit on the stack. This query occurs
+    // at every style boundary, including intrinsic-size probes.
+    let mut buf = [0u8; 8];
+    let n = before.encode_utf8(&mut buf).len();
+    let m = after.encode_utf8(&mut buf[n..]).len();
+    let pair = std::str::from_utf8(&buf[..n + m]).expect("two UTF-8 characters");
+    crate::text::line_opportunities(pair, ctx.text_break_style(true).word_break).next() == Some(n)
+}
+
+/// CSS Ruby 1 #break-between: ignore annotations at a ruby boundary.
+/// Adjacent bases behave as though they were ordinary inline text.
+fn ruby_edges(b: &BoxNode) -> Option<(char, char)> {
+    use super::tree::Content;
+    fn base(b: &BoxNode) -> Option<&[Inline]> {
+        let Content::RubyColumn(levels) = &b.content else {
+            return None;
+        };
+        let Content::Inlines(items) = &levels.first()?.content else {
+            return None;
+        };
+        Some(items)
+    }
+    fn edge(items: &[Inline], last: bool) -> Option<char> {
+        let mut iter = items.iter();
+        while let Some(item) = if last { iter.next_back() } else { iter.next() } {
+            let c = match item {
+                Inline::Text(t, _) => {
+                    if last {
+                        t.chars().next_back()
+                    } else {
+                        t.chars().next()
+                    }
+                }
+                Inline::Box { kids, .. } => edge(kids, last),
+                Inline::AtomBox(child) => {
+                    base(child).map_or(Some('\u{fffc}'), |items| edge(items, last))
+                }
+                Inline::Atom(_) => Some('\u{fffc}'),
+                Inline::Br | Inline::Opportunity => Some('\u{200b}'),
+                _ => None,
+            };
+            if c.is_some() {
+                return c;
+            }
+        }
+        None
+    }
+    let items = base(b)?;
+    Some((edge(items, false)?, edge(items, true)?))
 }
 
 /// Frontend-neutral inline paint and interaction payload. Canonical fragments
@@ -847,6 +885,8 @@ pub(crate) struct AtomBoxSize {
     /// Exported baseline measured from the margin-box top. Absence means
     /// the bottom margin edge (CSS 2 §10.8.1).
     pub baseline: Option<f32>,
+    /// Another part of the same ruby column follows on a new line.
+    pub continues: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -859,13 +899,11 @@ struct AtomGeometry {
     paint_height: f32,
 }
 
-/// A resolved atomic-inline-box placement returned from the IFC: the box's
-/// element `node` (the block flow matches it to the pre-laid fragment), the
+/// A resolved atomic-inline-box placement returned from the IFC: the
 /// line it landed on, and its margin-box top-left in CSS pixels relative to the
 /// line box.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct AtomBoxPlace {
-    pub node: NodeId,
     pub line: usize,
     pub x: f32,
     pub y: f32,
@@ -1726,7 +1764,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             // An atomic inline box (inline-block/-flex/-grid): reserve its
             // pre-laid margin box on the line; the block flow splices its
             // content fragment at the resolved position.
-            Inline::AtomBox(b) => self.place_atom_box(b, ctx),
+            Inline::AtomBox(b) => self.place_atom_box(b, ctx, following),
             Inline::Box { node, style, kids } => {
                 // Generated ::before/::after inline boxes have no DOM node;
                 // their inherited text context is the originating element's
@@ -2235,7 +2273,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             && self.word_end.is_some_and(|end| {
                 word.chars()
                     .next()
-                    .is_some_and(|start| !breaks_between(end, start))
+                    .is_some_and(|start| !breaks_between(end, start, ctx))
             });
         self.place_wrapped(word, ctx, !continues, continues, true, continuation);
         self.word_end = word.chars().next_back();
@@ -2248,8 +2286,9 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         let mut width = 0.0;
         let mut end = Some(end);
         let mut level = Some(following);
+        let mut atom = self.atom_next;
         while let Some(current) = level {
-            match self.continuation_in(current.rest, current.ctx, &mut end, &mut width) {
+            match self.continuation_in(current.rest, current.ctx, &mut end, &mut width, &mut atom) {
                 Continues::Stopped => return width,
                 Continues::Through => width += current.closing_edge,
             }
@@ -2264,6 +2303,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         ctx: &InlineStyle,
         end: &mut Option<char>,
         width: &mut f32,
+        atom: &mut usize,
     ) -> Continues {
         for item in items {
             match item {
@@ -2285,14 +2325,14 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                     };
                     let mut chars = lead.chars();
                     let first = chars.next().unwrap();
-                    if breaks_between(before, first) {
+                    if breaks_between(before, first, ctx) {
                         return Continues::Stopped;
                     }
                     // Up to the first opportunity inside the run itself.
                     let mut cut = lead.len();
                     let mut previous = first;
                     for (index, c) in lead.char_indices().skip(1) {
-                        if breaks_between(previous, c) {
+                        if breaks_between(previous, c, ctx) {
                             cut = index;
                             break;
                         }
@@ -2323,12 +2363,30 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                         (LEFT, RIGHT)
                     };
                     *width += self.edge_px(style, start_side);
-                    if let Continues::Stopped = self.continuation_in(kids, &inner, end, width) {
+                    if let Continues::Stopped = self.continuation_in(kids, &inner, end, width, atom)
+                    {
                         return Continues::Stopped;
                     }
                     *width += self.edge_px(style, end_side);
                 }
                 Inline::Float(_) | Inline::OutOfFlow(_) => {}
+                Inline::AtomBox(b) if let Some((first, last)) = ruby_edges(b) => {
+                    if end.is_none_or(|c| breaks_between(c, first, ctx)) {
+                        return Continues::Stopped;
+                    }
+                    let Some(size) = self.atom_boxes.get(*atom) else {
+                        return Continues::Stopped;
+                    };
+                    *width += size.width;
+                    if size.continues {
+                        return Continues::Stopped;
+                    }
+                    *end = Some(last);
+                    *atom += 1;
+                    if *width > self.cap {
+                        return Continues::Stopped;
+                    }
+                }
                 Inline::Atom(_) | Inline::AtomBox(_) | Inline::Br | Inline::Opportunity => {
                     return Continues::Stopped;
                 }
@@ -2563,7 +2621,20 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 ) && rest
                     .chars()
                     .all(|character| character.is_ascii_alphanumeric() || character == '_'));
-            let cut = if fits(full) || plainly_unbreakable {
+            // CSS Text 3 #line-breaking and UAX #14 LB13/LB14. When
+            // the final segment is glued to the start of a later box, a
+            // legal break inside this run can still precede that segment
+            // (e.g. a fullwidth opening bracket just before a ruby base).
+            let cut = if fits(full)
+                && continuation > 0.
+                && !fits(full + continuation)
+                && !plainly_unbreakable
+            {
+                crate::text::line_opportunities(rest, break_style.word_break)
+                    .take_while(|&i| i < rest.len())
+                    .last()
+                    .unwrap_or(rest.len())
+            } else if fits(full) || plainly_unbreakable {
                 rest.len()
             } else {
                 Self::first_line_in(rest, ctx, avail, break_style, context.as_ref())
@@ -2579,6 +2650,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             // The run's last segment and the content continuing it share one
             // line: when only the segment fits, wrap before it.
             if continuation > 0.0
+                && cut == rest.len()
                 && may_wrap
                 && break_style.wrap
                 && self.pen > self.line_start
@@ -3787,17 +3859,57 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
     /// paint-nothing placeholder (`item.node` = the box id). The box's real
     /// content is a fragment the block flow splices at this piece's resolved
     /// position (`finish` returns the placement). The IFC only needs the size.
-    fn place_atom_box(&mut self, b: &BoxNode, ctx: &InlineStyle) {
-        let idx = self.atom_next;
-        self.atom_next += 1;
-        let Some(sz) = self.atom_boxes.get(idx).copied() else {
-            return;
-        };
+    fn place_atom_box(&mut self, b: &BoxNode, ctx: &InlineStyle, following: &Following<'_, 't>) {
+        while let Some(sz) = self.atom_boxes.get(self.atom_next).copied() {
+            self.atom_next += 1;
+            self.place_box_part(b, ctx, following, sz);
+            if !sz.continues {
+                break;
+            }
+            self.soft_break();
+        }
+    }
+
+    fn place_box_part(
+        &mut self,
+        b: &BoxNode,
+        ctx: &InlineStyle,
+        following: &Following<'_, 't>,
+        sz: AtomBoxSize,
+    ) {
         let node = b.node;
         // CSS 2 #propdef-vertical-align: the atomic inline's own alignment
         // positions its margin box on the surrounding line. Keep its outer
         // wrapping and inter-box spaces in the parent's text context.
         let own = InlineStyle::for_box(self.dom, node, &b.style, ctx, self.base);
+        let edges = ruby_edges(b);
+        let can_wrap = ctx.ws.wraps()
+            && (self.pending_space
+                || self.pending_wbr
+                || edges.is_none_or(|(first, _)| {
+                    self.word_end
+                        .is_none_or(|prev| breaks_between(prev, first, ctx))
+                }));
+        if !sz.continues
+            && let Some((_, last)) = edges
+            && can_wrap
+            && self.pen > self.line_start
+        {
+            let extra = self.continuation(last, following);
+            let gap = if self.pending_space {
+                self.pending_space_advance(ctx)
+            } else {
+                0.
+            };
+            if extra > 0.
+                && !super::css_px_fits(
+                    self.pen + self.pending_gap_px + gap + sz.width + extra,
+                    self.line_right,
+                )
+            {
+                self.soft_break();
+            }
+        }
         self.place_atom(
             AtomGeometry {
                 box_width: sz.width,
@@ -3827,8 +3939,9 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             false,
             own.vertical_align,
             self.pending_space_advance(ctx),
-            ctx.ws.wraps(),
+            can_wrap,
         );
+        self.word_end = edges.map(|(_, last)| last);
         if let Some(baseline) = sz.baseline
             && let Some(piece) = self.cur.last_mut()
         {
@@ -4132,25 +4245,15 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 }
             }
         }
-        // Record atomic-inline-box placements (x/y now resolved) and
-        // drop their paint-nothing placeholders: the block flow splices the
-        // box's real content fragment at each spot. Removal doesn't shift the
-        // siblings — their x positions are already absolute on the line.
+        // Bidi reorders coordinates, never the logical sequence. Keep
+        // anonymous columns in that same order all the way to finish().
         if line.contains_atomic_inline {
-            let li = self.lines.len();
-            for p in &line.pieces {
+            line.pieces.retain(|p| {
                 if p.atom_box {
                     line.atom_boxes.push(p.clone());
-                    self.atom_places.push(AtomBoxPlace {
-                        node: p.item.node,
-                        line: li,
-                        x: p.x,
-                        y: p.y,
-                        inline_cb: None,
-                    });
                 }
-            }
-            line.pieces.retain(|p| !p.atom_box);
+                !p.atom_box
+            });
         }
         self.lines.push(line);
         // Advance past this line box, then open the next against the band at
@@ -4198,15 +4301,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 let cap = (line.right - line.left).max(0.0);
                 if line.width < cap {
                     let extra = cap - line.width;
-                    for (node, shift) in justify(line, extra) {
-                        if let Some(place) = self
-                            .atom_places
-                            .iter_mut()
-                            .find(|place| place.line == i && place.node == node)
-                        {
-                            place.x += shift;
-                        }
-                    }
+                    justify(line, extra);
                 }
             }
         }
@@ -4239,6 +4334,21 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         if self.relative_offsets {
             self.offset_relative_boxes();
         }
+        // Read final positions exactly once after bidi, justification
+        // and relative offsets. Looking up by node would be quadratic
+        // and would merge anonymous boxes that share NO_NODE.
+        if self.atom_next != 0 {
+            self.atom_places.reserve(self.atom_next);
+            for (line, laid) in self.lines.iter().enumerate() {
+                self.atom_places
+                    .extend(laid.atom_boxes.iter().map(|p| AtomBoxPlace {
+                        line,
+                        x: p.x,
+                        y: p.y,
+                        inline_cb: None,
+                    }));
+            }
+        }
         if !self.positioned.is_empty() {
             self.resolve_inline_containing_blocks();
         }
@@ -4259,7 +4369,7 @@ impl Ifc<'_, '_, '_> {
     /// included) by the box's offset. The line boxes, and everything laid
     /// after the box, keep the positions they had without it.
     fn offset_relative_boxes(&mut self) {
-        for (index, line) in self.lines.iter_mut().enumerate() {
+        for line in &mut self.lines {
             for piece in line.pieces.iter_mut().chain(line.atom_boxes.iter_mut()) {
                 let Some(offset) = piece
                     .boxes
@@ -4274,15 +4384,6 @@ impl Ifc<'_, '_, '_> {
                 piece.y += offset[1];
                 piece.shift[0] += offset[0];
                 piece.shift[1] += offset[1];
-                if piece.atom_box
-                    && let Some(place) = self
-                        .atom_places
-                        .iter_mut()
-                        .find(|place| place.line == index && place.node == piece.item.node)
-                {
-                    place.x += offset[0];
-                    place.y += offset[1];
-                }
             }
         }
     }
@@ -4311,17 +4412,11 @@ impl Ifc<'_, '_, '_> {
                 })
             })
         };
-        let atom_cbs: Vec<Option<usize>> = self
-            .atom_places
+        let atom_cbs: Vec<_> = self
+            .lines
             .iter()
-            .map(|place| {
-                self.lines
-                    .get(place.line)?
-                    .atom_boxes
-                    .iter()
-                    .find(|piece| piece.item.node == place.node)
-                    .and_then(|piece| innermost_positioned(&self.positioned, piece))
-            })
+            .flat_map(|line| &line.atom_boxes)
+            .map(|piece| innermost_positioned(&self.positioned, piece))
             .collect();
         let mut wanted: Vec<usize> = self
             .oofs
@@ -4933,9 +5028,8 @@ pub(super) fn marker_image_size(
 }
 
 /// Distribute `extra` over the line's justification opportunities (the
-/// spaces before pieces), moving text and atomic inlines alike. Returns the
-/// shift of each atomic inline box, whose placement was recorded earlier.
-fn justify(line: &mut LineOut, extra: f32) -> Vec<(NodeId, f32)> {
+/// spaces before pieces), moving text and atomic inlines alike.
+fn justify(line: &mut LineOut, extra: f32) {
     // Atomic inline boxes are held apart from the pieces: merge both in
     // visual order.
     let mut order: Vec<(f32, bool, usize)> = line
@@ -4962,11 +5056,10 @@ fn justify(line: &mut LineOut, extra: f32) -> Vec<(NodeId, f32)> {
         })
         .count();
     if slots == 0 {
-        return Vec::new();
+        return;
     }
     let per_slot = extra / slots as f32;
     let mut shift = 0.0;
-    let mut moved = Vec::new();
     for (_, atom, index) in order {
         let piece = if atom {
             &mut line.atom_boxes[index]
@@ -4977,13 +5070,9 @@ fn justify(line: &mut LineOut, extra: f32) -> Vec<(NodeId, f32)> {
             shift += per_slot;
         }
         piece.x += shift;
-        if atom {
-            moved.push((piece.item.node, shift));
-        }
     }
     line.width += extra;
     line.justification = extra;
-    moved
 }
 
 /// The playable URL of a media element and the chosen `<source>` node (for

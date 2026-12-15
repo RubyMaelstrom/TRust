@@ -237,6 +237,7 @@ impl Flow<'_> {
             return 0.0;
         }
         match &b.content {
+            Content::RubyColumn(levels) => self.ruby_width(levels, &here),
             Content::Blocks(kids) => kids
                 .iter()
                 .map(|k| self.contribution(k, mode, &here, basis))
@@ -261,6 +262,7 @@ impl Flow<'_> {
                             width: w.max(0.0),
                             height: actx.text_style().size.max(1.0),
                             baseline: None,
+                            continues: false,
                         }
                     })
                     .collect();

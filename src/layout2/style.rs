@@ -177,6 +177,8 @@ pub(crate) enum Disp {
     Block,
     /// Inline-level (includes the not-yet-atomic inline-block).
     Inline,
+    /// A ruby container, possibly with a block-level wrapper (CSS Ruby 1).
+    Ruby { block: bool },
     /// Block-level with a `::marker` (CSS Lists).
     ListItem,
     /// Flex container (`flex`/`inline-flex`).
@@ -198,6 +200,8 @@ pub(crate) fn display_of(dom: &Dom, id: NodeId) -> Disp {
     match d.as_str() {
         "none" => Disp::None,
         "contents" => Disp::Contents,
+        "ruby" => Disp::Ruby { block: false },
+        "block ruby" => Disp::Ruby { block: true },
         "list-item" => Disp::ListItem,
         "flex" | "inline-flex" => Disp::Flex,
         "grid" | "inline-grid" => Disp::Grid,

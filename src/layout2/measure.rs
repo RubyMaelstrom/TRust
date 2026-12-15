@@ -441,6 +441,70 @@ fn inline_box_fragments(f: &Frag, line: &LineFrag) -> Vec<(NodeId, Rect)> {
     .collect()
 }
 
+/// CSSOM View #dom-element-getclientrects. Project fragment border areas in
+/// content order only on demand. The common single-rectangle case already
+/// has a box in the geometry snapshot, so retain only fragmented elements.
+pub(super) fn client_rects(
+    root: &Frag,
+    fixed: &[Frag],
+    top: &[TopFrag],
+) -> FxHashMap<NodeId, Vec<CssRect>> {
+    let mut first = FxHashMap::default();
+    let mut multiple = FxHashMap::<NodeId, Vec<CssRect>>::default();
+    let mut record = |id: NodeId, rect: CssRect| {
+        if id == NO_NODE {
+            return;
+        }
+        if let Some(&initial) = first.get(&id) {
+            multiple
+                .entry(id)
+                .or_insert_with(|| vec![initial])
+                .push(rect);
+        } else {
+            first.insert(id, rect);
+        }
+    };
+    for subtree in std::iter::once(root)
+        .chain(fixed)
+        .chain(top.iter().map(|layer| &layer.fragment))
+    {
+        let mut pending = vec![(std::slice::from_ref(subtree).iter(), Affine2d::IDENTITY)];
+        while let Some((children, parent)) = pending.last_mut() {
+            let Some(f) = children.next() else {
+                pending.pop();
+                continue;
+            };
+            let transform = parent.then(super::transform::matrix(f));
+            if let FragKind::Line(line) = &f.kind {
+                if !line.sideways {
+                    for (node, rect) in inline_box_fragments(f, line) {
+                        let r = rect.transformed(transform);
+                        record(node, CssRect::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0));
+                    }
+                }
+            } else if f.node != NO_NODE
+                && matches!(f.kind, FragKind::Block | FragKind::TableCell(_))
+            {
+                record(
+                    f.node,
+                    super::transform::bounds(transform, CssRect::new(f.x, f.y, f.w, f.h)),
+                );
+            }
+            if !f.children.is_empty() {
+                pending.push((
+                    f.children.iter(),
+                    if f.paint.child_viewport {
+                        Affine2d::IDENTITY
+                    } else {
+                        transform
+                    },
+                ));
+            }
+        }
+    }
+    multiple
+}
+
 /// CSS 2 #anonymous-block-level: an in-flow block-level box inside an inline
 /// box splits it, and CSSOM View engines report the inline's geometry around
 /// that block too. Union each such block into its inline ancestors (up to the
@@ -457,7 +521,9 @@ fn blocks_in_inlines(dom: &Dom, own: &Own) -> FxHashMap<NodeId, Rect> {
         };
         let in_flow_block = !dom
             .effective_display(node)
-            .is_some_and(|display| display.starts_with("inline"))
+            // Ruby annotations have independent line boxes. Their
+            // geometry contributes to overflow, never to the base's rect.
+            .is_some_and(|display| display.starts_with("inline") || display.starts_with("ruby"))
             && !dom
                 .computed_value(node, "position")
                 .is_some_and(|position| matches!(position.trim(), "absolute" | "fixed"))

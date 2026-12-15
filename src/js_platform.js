@@ -12098,7 +12098,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         getBoundingClientRect() {
             return clientBoxRect(this) || createDOMRect();
         }
-        getClientRects() { const r = clientBoxRect(this); return createDOMRectList(r ? [r] : []); }
+        getClientRects() {
+            const id = elementIdentity(this), view = this.ownerDocument && this.ownerDocument.defaultView || g;
+            const x = view.scrollX || 0, y = view.scrollY || 0;
+            const parts = __dom_rect(id, 3, x, y), list = [];
+            if (parts) {
+                const sx = parts[0] ? 0 : x, sy = parts[0] ? 0 : y;
+                for (let i = 1; i < parts.length; i += 4)
+                    list[list.length] = createDOMRect(parts[i] - sx, parts[i + 1] - sy, parts[i + 2], parts[i + 3]);
+            }
+            return createDOMRectList(list);
+        }
         get offsetWidth() { const r = offsetBoxRect(this); return r ? Math.round(r[2]) : 0; }
         get offsetHeight() { const r = offsetBoxRect(this); return r ? Math.round(r[3]) : 0; }
         get offsetTop() { return cssomOffsetCoordinate(this, "top"); }

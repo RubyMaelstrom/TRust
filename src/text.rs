@@ -38,6 +38,7 @@ pub(crate) mod transform;
 pub mod typography;
 pub use crate::font_system::FontSet;
 pub use cells::CellMetrics;
+pub(crate) use cells::opportunities as line_opportunities;
 pub(crate) use outline::append_missing_glyph_boxes;
 pub(crate) use outline::{append_glyph_path, append_text_path, x_height};
 pub use typography::FontTypography;
