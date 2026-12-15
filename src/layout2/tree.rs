@@ -203,6 +203,8 @@ pub(crate) enum Content {
 /// width preferences, and its caption boxes.
 #[derive(Clone, Debug)]
 pub(crate) struct TableBox {
+    /// Source of inherited table properties for an anonymous table.
+    pub style_source: NodeId,
     /// Caption boxes rendered ABOVE the grid (`caption-side: top`, the
     /// default) and BELOW it (`caption-side: bottom`) — §17.4.
     pub top_captions: Vec<SharedBox>,
@@ -516,12 +518,9 @@ fn blockify(d: Disp) -> Disp {
 /// The INNER (blockified) display of an atomic inline-level box, or `None` when
 /// the element is not one. `inline-block`/`inline-flex`/`inline-grid`/
 /// `inline-table` lay their content as a block/flex/grid/table formatting
-/// context and ride the parent's line as one opaque box (CSS-Display-3 §2.5); an
-/// `inline-block` holding misparented table rows becomes an anonymous table
-/// (§17.2.1), mirroring `display_of`.
+/// context and ride the parent's line as one opaque box (CSS-Display-3 §2.5).
 fn atomic_inline_disp(dom: &Dom, id: NodeId) -> Option<Disp> {
     match dom.effective_display(id)?.as_str() {
-        "inline-block" if dom.establishes_anonymous_table(id) => Some(Disp::Table),
         "inline-block" => Some(Disp::Block),
         "inline-flex" => Some(Disp::Flex),
         "inline-grid" => Some(Disp::Grid),
@@ -1639,6 +1638,8 @@ impl Builder<'_> {
         };
         let mut out = if disclosure {
             self.disclosure_children(id, child_ids)
+        } else if !self.items_parent && self.dom.establishes_anonymous_table(id) {
+            self.wrap_table_runs(id, &child_ids)
         } else {
             self.build_child_list(&child_ids)
         };
@@ -1830,6 +1831,55 @@ impl Builder<'_> {
         summary
     }
 
+    /// CSS Tables 3 #fixup-algorithm generates a missing table around
+    /// each *consecutive* run. Its parent remains a block or inline with
+    /// its own sizing, overflow and non-tabular content.
+    fn wrap_table_runs(&mut self, parent: NodeId, ids: &[NodeId]) -> Vec<Built> {
+        let inline = matches!(
+            self.dom.effective_display(parent).as_deref(),
+            Some("inline" | "ruby" | "ruby-base" | "ruby-text")
+        );
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut run = Vec::new();
+        for (at, child) in ids.iter().copied().map(Some).chain([None]).enumerate() {
+            if let Some(child) = child {
+                match &self.dom.node(child).data {
+                    NodeData::Element { .. } => {
+                        let display = self.dom.effective_display(child);
+                        if display.as_deref() == Some("none") {
+                            continue;
+                        }
+                        if display.is_some_and(|d| d.starts_with("table-"))
+                            && self.table_child_display(child).is_some()
+                        {
+                            if run.is_empty() {
+                                out.extend(self.build_child_list(&ids[start..at]));
+                            }
+                            run.push(child);
+                            start = at + 1;
+                            continue;
+                        }
+                    }
+                    NodeData::Text(s) if s.chars().all(|c| c.is_ascii_whitespace()) => continue,
+                    NodeData::Text(_) => {}
+                    _ => continue,
+                }
+            }
+            if !run.is_empty() {
+                let table = Arc::new(self.table_for_children(parent, &run, true));
+                run.clear();
+                out.push(if inline {
+                    Built::Inline(Inline::AtomBox(table))
+                } else {
+                    Built::Block(table)
+                });
+            }
+        }
+        out.extend(self.build_child_list(&ids[start..]));
+        out
+    }
+
     fn build_child_list(&mut self, ids: &[NodeId]) -> Vec<Built> {
         let mut out = Vec::new();
         for &c in ids {
@@ -1930,7 +1980,19 @@ impl Builder<'_> {
     /// change the element's display type. Intrinsic memoization bounds repeated
     /// probes; optional cache limits must not replace a table with block flow.
     fn table(&mut self, id: NodeId) -> BoxNode {
+        let children = self.dom.flat_children(id);
+        self.table_for_children(id, &children, false)
+    }
+
+    fn table_for_children(&mut self, id: NodeId, children: &[NodeId], anonymous: bool) -> BoxNode {
         let mut style = BoxStyle::of(self.dom, id, self.vp);
+        if anonymous {
+            let mut wrapper = BoxStyle::anonymous();
+            wrapper.rtl = style.rtl;
+            wrapper.vertical = style.vertical;
+            wrapper.sideways_text = style.sideways_text;
+            style = wrapper;
+        }
         // CSS Tables 3 #collapsed-style-overrides: table-root padding has
         // zero used value in the collapsed border model. Cell padding still
         // applies, including cells generated by the anonymous-table fixup.
@@ -1942,16 +2004,17 @@ impl Builder<'_> {
         if collapse {
             style.padding = std::array::from_fn(|_| super::value::Len::px(0.0));
         }
-        let fixed_layout = self
-            .dom
-            .computed_value_resolved(id, "table-layout")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("fixed"));
+        let fixed_layout = !anonymous
+            && self
+                .dom
+                .computed_value_resolved(id, "table-layout")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("fixed"));
 
         // Captions (§17.4): `table-caption` children render as block boxes
         // above the grid, or below it for `caption-side: bottom`.
         let mut top_captions = Vec::new();
         let mut bottom_captions = Vec::new();
-        for c in self.dom.flat_children(id) {
+        for &c in children {
             if self.table_child_display(c).as_deref() != Some("table-caption") {
                 continue;
             }
@@ -1971,8 +2034,8 @@ impl Builder<'_> {
 
         // Rows in visual order (§17.2.1: header group → body/implicit rows →
         // footer group), placed on the grid with `colspan`/`rowspan`.
-        let rows = self.table_cell_rows(id);
-        let (mut col_specs, mut col_boxes) = self.table_col_specs(id);
+        let rows = self.table_cell_rows(children);
+        let (mut col_specs, mut col_boxes) = self.table_col_specs(children);
         let (placed, ncols, nrows, row_boxes) =
             self.build_grid(&rows, col_specs.len(), fixed_layout);
         let mut cells: Vec<TableCell> = placed
@@ -2012,6 +2075,7 @@ impl Builder<'_> {
                     (nrows, ncols),
                     &row_boxes,
                     &col_boxes,
+                    anonymous,
                 )
             })
             .flatten()
@@ -2025,9 +2089,10 @@ impl Builder<'_> {
         }
 
         BoxNode {
-            node: id,
+            node: if anonymous { super::NO_NODE } else { id },
             style,
             content: Content::Table(Box::new(TableBox {
+                style_source: id,
                 top_captions,
                 bottom_captions,
                 col_specs,
@@ -2052,13 +2117,13 @@ impl Builder<'_> {
     /// children. In particular, positioned children are zero-size inline
     /// placeholders during fixup: their complete boxes MUST survive for the
     /// positioned post-pass. Filtering only explicit rows/cells lost them.
-    fn table_cell_rows(&mut self, table: NodeId) -> Vec<CellRows> {
+    fn table_cell_rows(&mut self, children: &[NodeId]) -> Vec<CellRows> {
         let mut header = Vec::new();
         let mut body = Vec::new();
         let mut footer = Vec::new();
         let mut implicit = Vec::new();
         let mut stray = Vec::new();
-        for child in self.dom.flat_children(table) {
+        for &child in children {
             let display = self.table_child_display(child);
             if matches!(
                 display.as_deref(),
@@ -2350,7 +2415,7 @@ impl Builder<'_> {
     /// (`<col>`/`<colgroup>` are table-only markup). Also returns each
     /// column's (column, column group) boxes, whose borders take part in the
     /// collapsing border model (CSS 2.2 §17.3); `display:none` generates none.
-    fn table_col_specs(&self, table: NodeId) -> (Vec<Option<ColSpec>>, TrackBoxes) {
+    fn table_col_specs(&self, children: &[NodeId]) -> (Vec<Option<ColSpec>>, TrackBoxes) {
         let mut specs = Vec::new();
         let mut boxes = Vec::new();
         let generated = |el: NodeId, display: &str| {
@@ -2363,7 +2428,7 @@ impl Builder<'_> {
                 boxes.push((column, group));
             }
         };
-        for child in self.dom.flat_children(table) {
+        for &child in children {
             match self.dom.tag_name(child) {
                 Some("colgroup") => {
                     let group = generated(child, "table-column-group");

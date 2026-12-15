@@ -7359,20 +7359,8 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
-    /// True when `id` must establish a table formatting context for its
-    /// children EVEN THOUGH its own `display` is not `table`/`inline-table` —
-    /// i.e. it holds misparented "proper table children" (table rows /
-    /// row-groups) that, per CSS 2.1 §17.2.1 "generate missing parents", are
-    /// wrapped in an anonymous `table` box ("a row group box is misparented
-    /// when its parent is neither a 'table' box nor an 'inline-table' box").
-    /// The common real-world trigger is markdown CSS (GitHub, many doc themes)
-    /// forcing `display:block;width:max-content;overflow:auto` onto a `<table>`
-    /// so a wide table scrolls horizontally: the `<thead>`/`<tbody>` keep their
-    /// table displays, so the table still lays as a table. Without this the
-    /// cells block-stack (every `<td>` on its own line). The layout routes such
-    /// an element through `flow_table`, which collects rows from the children
-    /// regardless of the element's own display — the element acts as the
-    /// generated anonymous table.
+    /// CSS Tables 3 #fixup-algorithm. Does the child sequence need
+    /// anonymous table wrappers? The parent keeps its own display type.
     pub fn establishes_anonymous_table(&self, id: NodeId) -> bool {
         // An element already displayed as a table is handled by its own
         // display; a table-internal box (row/cell/group) is owned by its
@@ -7385,7 +7373,16 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let is_row_ish = |c: NodeId| {
             matches!(
                 self.effective_display(c).as_deref(),
-                Some("table-row" | "table-row-group" | "table-header-group" | "table-footer-group")
+                Some(
+                    "table-row"
+                        | "table-row-group"
+                        | "table-header-group"
+                        | "table-footer-group"
+                        | "table-cell"
+                        | "table-column"
+                        | "table-column-group"
+                        | "table-caption"
+                )
             )
         };
         // Classify over the FLAT tree: a shadow host's misparented rows live in

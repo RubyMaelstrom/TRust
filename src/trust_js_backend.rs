@@ -39873,6 +39873,34 @@ mod tests {
     }
 
     #[test]
+    fn scroll_anchor_table_fixup_preserves_parent_and_non_table_siblings() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><style>body{margin:0}#box{overflow:auto;height:100px;width:400px;border-collapse:collapse}
+             .cell{display:table-cell;border:2px solid} .row{display:table-row}</style>
+             <div id=box><div style='height:40px'></div><div class=row><div class=cell>a</div>
+             <div class=cell>b</div></div><p style='height:25px;margin:0'></p>
+             <div class=cell>c</div><div class=cell>d</div><div style='height:500px'></div></div>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const box = document.getElementById("box");
+                    const [a,b,c,d] = [...document.querySelectorAll(".cell")].map(el => el.getBoundingClientRect());
+                    const spacer = document.querySelector("p").getBoundingClientRect();
+                    box.scrollTop = 40;
+                    return [box.clientWidth, box.clientHeight, box.scrollTop, a.top === b.top,
+                        b.left > a.left, c.top === d.top, d.left > c.left,
+                        spacer.top >= a.bottom-1 && spacer.bottom <= c.top+1].join("|");
+                })()"#,
+            ),
+            "400|100|40|true|true|true|true|true",
+        );
+    }
+
+    #[test]
     fn viewport_scroll_methods_and_root_setters_coalesce_before_animation_frames() {
         let dom = Rc::new(RefCell::new(Dom::parse_document(
             "<!doctype html><body style='margin:0;width:2000px;height:3000px'><div id=target></div></body>",

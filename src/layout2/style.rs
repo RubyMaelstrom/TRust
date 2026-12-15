@@ -187,8 +187,8 @@ pub(crate) enum Disp {
     Flex,
     /// Grid container (`grid`/`inline-grid`).
     Grid,
-    /// Table wrapper (`table`/`inline-table`, or a block that holds
-    /// misparented table rows — CSS 2.1 §17.2.1 "generate missing parents").
+    /// Table wrapper (`table`/`inline-table`). Misparented table boxes
+    /// generate anonymous wrappers inside their parent in tree.rs.
     Table,
 }
 
@@ -212,12 +212,6 @@ pub(crate) fn display_of(dom: &Dom, id: NodeId) -> Disp {
         // inline-table degrades to a block-level table (no atomic-inline
         // boxes yet — the same honest degradation the old engine made).
         "table" | "inline-table" => Disp::Table,
-        // A block that holds "proper table children" (rows/row-groups) with
-        // no table of its own establishes an anonymous table around them
-        // (§17.2.1) — the markdown-CSS `display:block` `<table>` (GitHub).
-        "block" | "flow-root" | "inline-block" if dom.establishes_anonymous_table(id) => {
-            Disp::Table
-        }
         "block" | "flow-root" => Disp::Block,
         // A `table-caption` is a block box (rendered above/below the grid);
         // other table internals reaching here are misparented and block-stack.

@@ -78,7 +78,7 @@ impl Flow<'_> {
         inl: &InlineStyle,
     ) -> TableCols {
         let ncols = tb.ncols;
-        let (bs, bs_y) = self.table_border_spacing(table.node);
+        let (bs, bs_y) = self.table_border_spacing(tb.style_source);
         let caption_min = self.table_caption_min_width(tb, table, inl);
         let avail_w = avail_w.max(caption_min);
         if ncols == 0 {
@@ -725,7 +725,7 @@ impl Flow<'_> {
         if ncols == 0 {
             return caption_min;
         }
-        let (bs, _) = self.table_border_spacing(table.node);
+        let (bs, _) = self.table_border_spacing(tb.style_source);
         let (col_min, col_max, _) = self.table_col_metrics(tb, bs, None, 0.0, inl);
         let cols = match mode {
             IMode::Min => col_min,
@@ -858,6 +858,9 @@ impl Flow<'_> {
     /// A DEFINITE-width table is already positioned by §10.3.3 auto margins in
     /// `horizontal`, so this only runs for the shrink-to-fit case.
     pub(super) fn table_lead(&self, id: NodeId, table_w: f32, band: f32) -> f32 {
+        if id == super::NO_NODE {
+            return 0.;
+        }
         let slack = (band - table_w).max(0.0);
         if slack <= 0.0 {
             return 0.0;
@@ -1077,6 +1080,7 @@ pub(super) fn resolve_collapsed_borders(
     (nrows, ncols): (usize, usize),
     rows: &[(Option<NodeId>, Option<NodeId>)],
     cols: &[(Option<NodeId>, Option<NodeId>)],
+    anonymous: bool,
 ) -> Option<CollapsedBorders> {
     if nrows == 0 || ncols == 0 || nrows.saturating_mul(ncols) > MAX_COLLAPSED_SLOTS {
         return None;
@@ -1178,7 +1182,9 @@ pub(super) fn resolve_collapsed_borders(
                 let (column, group) = track(cols, col);
                 candidates.extend(column.map(|c| (c, side, EdgeOrigin::Column)));
                 candidates.extend(group.map(|g| (g, side, EdgeOrigin::ColumnGroup)));
-                candidates.push((table, side, EdgeOrigin::Table));
+                if !anonymous {
+                    candidates.push((table, side, EdgeOrigin::Table));
+                }
             }
             horizontal.push(resolve(&candidates));
         }
@@ -1227,7 +1233,9 @@ pub(super) fn resolve_collapsed_borders(
                 candidates.extend(group_right.map(|g| (g, LEFT, EdgeOrigin::ColumnGroup)));
             }
             if let Some(side) = outer {
-                candidates.push((table, side, EdgeOrigin::Table));
+                if !anonymous {
+                    candidates.push((table, side, EdgeOrigin::Table));
+                }
             }
             vertical.push(resolve(&candidates));
         }
