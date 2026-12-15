@@ -150,6 +150,17 @@ impl BufferedParser {
         self.written_tail.borrow_mut().clear();
     }
 
+    pub(in crate::trust_js_backend) fn has_open_select(&self, id: usize) -> bool {
+        if self.stopped() || self.ended.get() {
+            return false;
+        }
+        // Of the parser's retained handles, only its stack of open
+        // elements can refer to a select (never an active formatting node).
+        let mut open = false;
+        self.tree.trace_handles(&mut |node| open |= node == id);
+        open
+    }
+
     pub(super) fn stopped(&self) -> bool {
         self.aborted.get()
     }
@@ -417,6 +428,7 @@ impl BufferedParser {
                     Effect::Base | Effect::MetaRefresh(_) => {}
                     Effect::Link(node)
                     | Effect::Details(node)
+                    | Effect::SelectInserted(node)
                     | Effect::Image(node)
                     | Effect::Frame(node)
                     | Effect::StyleClosed(node)
@@ -424,6 +436,10 @@ impl BufferedParser {
                     | Effect::MediaClosed(node)
                     | Effect::CustomInserted(node) => {
                         nodes.insert(*node);
+                    }
+                    Effect::SelectParsed(select, pairs) => {
+                        nodes.insert(*select);
+                        nodes.extend(pairs.iter().copied());
                     }
                     Effect::Mutation(mutation) => {
                         nodes.extend(mutation.ancestors.iter().copied());
@@ -462,6 +478,17 @@ impl BufferedParser {
                         host_call_trust(ctx, "parserCustomInserted", &[Value::Num(node as f64)]);
                 }
 
+                Effect::SelectInserted(node) => {
+                    let _ = host_call_trust(ctx, "parserSelectStep", &[Value::Num(node as f64)]);
+                }
+                Effect::SelectParsed(select, pairs) => {
+                    let copies = host_ids_array(ctx, pairs);
+                    let _ = host_call_trust(
+                        ctx,
+                        "parserSelectStep",
+                        &[Value::Num(select as f64), copies],
+                    );
+                }
                 Effect::Details(node) => {
                     let _ =
                         host_call_trust(ctx, "processDetailsChanges", &[Value::Num(node as f64)]);

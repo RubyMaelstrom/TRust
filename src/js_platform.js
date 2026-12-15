@@ -2360,19 +2360,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             || tag === "iframe" || tag === "input" || tag === "object"
             || tag === "select" || tag === "textarea" ? 0 : -1;
     }
-    // HTML #concept-element-disabled ("actually disabled") and
-    // #concept-fe-disabled: form controls (form-associated custom elements
-    // included) and fieldsets with a disabled attribute or inside a disabled
-    // fieldset outside its first legend; optgroups with the attribute; and
-    // options that are disabled (#concept-option-disabled).
+    // HTML #concept-element-disabled. Options and groups also take
+    // account of their nearest ancestor select, including a disabled fieldset.
     function isActuallyDisabled(el) {
         const tag = htmlElementName(el);
-        if (tag === "optgroup") return readAttributeByName(el, "disabled") !== null;
-        if (tag === "option") {
-            if (readAttributeByName(el, "disabled") !== null) return true;
-            const parent = parentElementOf(el);
-            return !!parent && htmlElementName(parent) === "optgroup" && readAttributeByName(parent, "disabled") !== null;
-        }
+        if (tag === "option" || tag === "optgroup") return __dom_input(elementIdentity(el), "option-disabled", null);
         const formControl = tag === "button" || tag === "fieldset" || tag === "input"
             || tag === "select" || tag === "textarea" || isFormAssociatedCustomElement(el);
         if (!formControl) return false;
@@ -6465,7 +6457,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (isFormAssociatedCustomElement(control)) {
                 // #face-reset-algorithm: the callback runs after every
                 // control has reset and after reset() releases its lock.
-                if (reactions) reactions.push(control);
+                if (reactions) reactions.push(() => ceInvoke(control, "formResetCallback", []));
                 else messageApply(microtaskThen, microtaskPromise,
                     [() => ceInvoke(control, "formResetCallback", [])]);
                 continue;
@@ -6476,21 +6468,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             userEditedRanges.delete(control);
             valueLastChangedByUser.delete(control);
             if (kind !== "output") setUserValidity(control, false);
-            resetControl(control);
+            resetControl(control, reactions);
             if (isTextControl(control)) textEditBaselines.set(control,textControlValue(control));
             beginRangeFocus(control);
         }
     }
     // HTML #concept-form-reset-control: the element's reset algorithm.
-    function resetControl(control) {
+    function resetControl(control, reactions = null) {
         const id = elementIdentity(control);
         const name = htmlElementName(control);
         if (name === "select") {
             // HTML #the-select-element reset algorithm.
-            const options = selectOptionList(control);
-            for (const option of options)
-                __dom_input(elementIdentity(option), "selected-set", [readAttributeByName(option,"selected") !== null, false]);
-            selectednessSettingAlgorithm(control);
+            __dom_input(id, "select-reset", null);
+            updateSelectedContent(control, reactions);
         } else if (name === "textarea") {
             __dom_input(id, "raw-set", null);
         } else if (name === "input") {
@@ -8145,8 +8135,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     for (let i = 0; i < options.length; i++) {
                         const option = options[i];
                         if (!optionSelectedness(option) || isActuallyDisabled(option)) continue;
-                        const value = messageApply(elementGetAttribute, option, ["value"]);
-                        append(name, value === null ? collectOptionText(option) : value);
+                        append(name, __dom_input(elementIdentity(option), "option-value", null));
                     }
                 } else if (type === "checkbox" || type === "radio") {
                     const value = messageApply(elementGetAttribute, field, ["value"]);
@@ -8904,18 +8893,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const multiple = select.hasAttribute("multiple");
         // #concept-select-pick step 1 / #concept-select-toggle.
         if (multiple !== !!toggle) return false;
-        setOptionSelectedness(select, option, multiple ? !optionSelectedness(option) : true, true);
+        setOptionSelectedness(option, multiple ? !optionSelectedness(option) : true);
         sendSelectUpdateNotifications(select);
         noteUserEdits(true);
         return true;
     };
     // HTML #send-select-update-notifications: an element task on the user
     // interaction task source sets user validity and fires input (bubbles,
-    // composed) and change (bubbles). TRust's select has no selectedcontent
-    // element or base appearance button to update.
+    // composed) and change (bubbles) after updating the select button.
     function sendSelectUpdateNotifications(select) {
         __queue_dom_task(() => {
             setUserValidity(select, true);
+            updateSelectedContent(select);
             dispatch(select, createTrustedEvent(Event, "input", {bubbles: true, composed: true}), false);
             dispatch(select, createTrustedEvent(Event, "change", {bubbles: true}), false);
         });
@@ -8994,7 +8983,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // HTML #pick-an-option for the option whose value the user chose.
             const option = selectOptionList(el).find((o) => o.value === value);
             if (option && !el.multiple && !isActuallyDisabled(el) && !optionSelectedness(option)) {
-                setOptionSelectedness(el, option, true, true);
+                setOptionSelectedness(option, true);
+                updateSelectedContent(el);
                 changed = true;
             }
         } else if (tag === "textarea") {
@@ -9264,7 +9254,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             rangesInsert(parent, node);
         }
         if (effects & INSERT_LISTENERS) syncWrapperSubtreeRetention(id);
-        if (effects & INSERT_FORM_STATE) formStateSubtreeChanged(node);
+        if (effects & INSERT_FORM_STATE) processSelectChanges(id);
         if (effects & INSERT_SLOTS) slotQueueCheck(parent, true);
         if (effects & INSERT_DETAILS) processDetailsChanges(id);
         if (!silent) moChildInsert(parent, node);
@@ -9300,7 +9290,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const name = nodeLocalName(element);
             if (name === "script") maybeRunScript(element);
             else if (name === "link") maybeLoadStylesheet(element);
-            else {
+            else if (name === "option" || name === "selectedcontent") {
+                if (deferredScriptRuns !== null) deferredScriptRuns.push(() => selectPostConnection(element));
+                else selectPostConnection(element);
+            } else {
                 baseHrefCache = null;
                 baseForDocument(__dom_owner_document(element));
             }
@@ -9365,7 +9358,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (effects & REMOVE_LISTENERS) syncWrapperSubtreeRetention(id);
             if (effects & REMOVE_SLOTS) { slotQueueCheck(parent, true); slotCheckId(id); }
         }
-        if (effects & REMOVE_FORM_STATE) formStateSubtreeChanged(c);
+        if (effects & REMOVE_FORM_STATE) processSelectChanges(id);
         if (effects & REMOVE_TRACK) processTrackChanges();
         if (effects & REMOVE_MEDIA) mediaSubtreeRemoved(c);
         // HTML #cereactions: disconnectedCallback runs once the removal is
@@ -9421,7 +9414,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         slotQueueCheck(parent, true);
         // Step 21: the HTML moving steps. An option updates its nearest
         // ancestor select; a moved base element changes the base URL.
-        formStateSubtreeChanged(node);
+        processSelectChanges(nodeId);
         baseHrefCache = null;
         // Steps 22–23.
         if (recording) {
@@ -9502,6 +9495,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
         const removed = MO.length ? Array.from(target.childNodes) : null;
         const resources = __dom_set_inner_html(id, markup, false, undefined, declarative, sanitizer);
+        processSelectChanges(id);
         processDetailsChanges(id);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
         syncKnownWrapperRetention(removedWrapperIds, false);
@@ -9521,7 +9515,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // Declarative shadow trees parsed by setHTMLUnsafe() assigned slots.
         if (declarative) slotNoteNativeSignals();
-        if (target.nodeType === 1) formStateContentReplaced(target);
         // HTML §4.8.6: innerHTML insertion still processes iframe
         // attributes and starts each newly inserted nested navigable.
         // Script elements remain inert under the fragment parser.
@@ -9615,6 +9608,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // Listener discovery changes only below a listener-bearing wrapper.
                 const listenerIds = removedRoots.length ? __dom_listener_subtree(id) : null;
                 __dom_set_text(id, v);
+                if (removedRoots.length) processSelectChanges(id);
                 if (listenerIds !== null) {
                     for (let i = 0; i < removedRoots.length; i++)
                         syncWrapperSubtreeRetention(removedRoots[i]);
@@ -9636,6 +9630,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (let i = 0; i < removed.length; i++)
                 destroyFrameNavigablesIn(removed[i]);
             __dom_set_text(nodeIds.get(this), v);
+            if (removed.length) processSelectChanges(nodeIds.get(this));
             for (let i = 0; i < removed.length; i++)
                 syncWrapperSubtreeRetention(nodeIds.get(removed[i]));
             moChildBulk(this, removed, Array.from(this.childNodes));
@@ -9814,6 +9809,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Reactions in enqueue order once the replacement is complete.
             if (ceDefined) { ceDisconnect(old); ceScan(n); }
             processDetailsChanges(nodeIds.get(n));
+            processSelectChanges(nodeIds.get(n));
             insertionResourceSteps(__dom_insertion_resources(nodeIds.get(n)));
             if (internalsFor(old).trustLN === "base") baseHrefCache = null;
             maybeProcessInsertedFrames(n, this);
@@ -11781,6 +11777,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             slotQueueCheck(this);
             if (MO.length && moHasChildList) moNotify({ type: "childList", target: parent, addedNodes: added,
                 removedNodes: [this], previousSibling: prev, nextSibling: next });
+            processSelectChanges(nodeIds.get(this));
             insertionResourceSteps(resources);
             if (ceDefined) { ceDisconnect(this); ceScan(parent); }
             queueFrameNavigationsIn(parent);
@@ -11806,6 +11803,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 processDetailsChanges(nodeIds.get(this));
                 baseHrefCache = null;
                 slotQueueCheck(container, true);
+                processSelectChanges(nodeIds.get(this));
                 insertionResourceSteps(resources);
                 if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
                 queueFrameNavigationsIn(container || this);
@@ -11819,6 +11817,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             slotQueueCheck(container, true);
             const added = Array.from(container.childNodes).filter((k) => !before.has(nodeIds.get(k)));
             moChildBulk(container, [], added);
+            processSelectChanges(nodeIds.get(this));
             insertionResourceSteps(resources);
             if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
             queueFrameNavigationsIn(container);
@@ -18437,12 +18436,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
 
     // HTML #the-select-element, #the-option-element and #the-optgroup-element
-    // (local whatwg/html e5071a2). Option selectedness and dirtiness live in
-    // the arena (dom::input::ElementState), which layout, :checked and the
-    // form entry list read too. Until script changes one of its options, a
-    // select's states are derived from the `selected` attributes after the
-    // selectedness setting algorithm; the first change makes every option's
-    // state explicit and the platform then runs the algorithms below.
+    // (local snapshot c4aab9ee). Option selectedness and dirtiness
+    // live in the arena alongside the owner and single-select index.
     function selectOptionList(select) {
         const ids = __dom_input(elementIdentity(select), "options", null);
         const options = [];
@@ -18466,83 +18461,110 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return false;
     }
-    function materializeSelect(select) {
-        const options = selectOptionList(select);
-        for (const option of options) {
-            __dom_input(elementIdentity(option), "selected-set", [optionSelectedness(option), null]);
-            internalsFor(option).cachedNearestSelect = select;
-        }
-        return options;
+    // HTML #the-selectedcontent-element (c4aab9ee). A queued update is
+    // canceled by a synchronous update, including a post-connection step.
+    // Cloning happens on the designated triggers only. Ordinary edits to an
+    // option's descendants must never be observed as selection changes.
+    function isMultipleSelect(select) {
+        return readAttributeByName(select, "multiple") !== null;
     }
-    // HTML #concept-select-size.
-    function selectDisplaySize(select) {
-        const size = select.getAttribute("size");
-        const parsed = size === null ? null : htmlNonNegativeInteger(size);
-        if (parsed !== null && parsed > 0) return parsed;
-        return select.hasAttribute("multiple") ? 4 : 1;
-    }
-    // HTML #selectedness-setting-algorithm.
-    function selectednessSettingAlgorithm(select) {
-        const options = materializeSelect(select);
-        if (select.hasAttribute("multiple")) return;
-        const selected = options.filter(optionSelectedness);
-        if (!selected.length) {
-            if (selectDisplaySize(select) !== 1) return;
-            const first = options.find((option) => !optionDisabled(option));
-            if (first) __dom_input(elementIdentity(first), "selected-set", [true, null]);
+
+    function updateSelectedContent(select, reactions = null, rebuild = false, parsed = null) {
+        const id = elementIdentity(select);
+        const multiple = isMultipleSelect(select);
+        if (multiple && !rebuild) {
+            // Keep each clone's identity. A queued structural update, if
+            // any, still needs to replace the list at the next checkpoint.
+            __dom_input(id, "select-refresh", null);
             return;
         }
-        for (let i = 0; i < selected.length - 1; i++)
-            __dom_input(elementIdentity(selected[i]), "selected-set", [false, null]);
-    }
-    // Set an option's selectedness (and dirtiness when given). Without
-    // `multiple`, an option becoming selected unselects every other option
-    // of its select (HTML #the-select-element).
-    function setOptionSelectedness(select, option, selected, dirty) {
-        if (select) materializeSelect(select);
-        __dom_input(elementIdentity(option), "selected-set", [selected, dirty]);
-        if (selected && select && !select.hasAttribute("multiple")) {
-            for (const other of selectOptionList(select))
-                if (other !== option && optionSelectedness(other))
-                    __dom_input(elementIdentity(other), "selected-set", [false, null]);
-        }
-    }
-    // HTML #the-option-element: adding or removing the `selected` attribute
-    // of an option without dirtiness sets its selectedness accordingly.
-    function optionSelectedAttributeChanged(option, present) {
-        if (__dom_input(elementIdentity(option), "selected-dirty", null) === true) return;
-        const select = optionNearestSelect(option);
-        if (!select) { __dom_input(elementIdentity(option), "selected-set", [null, null]); return; }
-        setOptionSelectedness(select, option, present, null);
-    }
-    // HTML #update-an-option's-nearest-ancestor-select for the options of an
-    // inserted, removed or moved subtree.
-    function formStateSubtreeChanged(node) {
-        const states = __dom_input(nodeIds.get(node), "subtree-controls", null);
-        if (!states) return;
-        const selects = new Set();
-        for (let i = 0; i + 1 < states.length; i += 2) {
-            const element = wrap(states[i]);
-            const slots = internalsFor(element);
-            const oldSelect = slots.cachedNearestSelect || null;
-            const newSelect = states[i + 1] >= 0 ? wrap(states[i + 1]) : null;
-            if (oldSelect !== newSelect) {
-                if (oldSelect) selects.add(oldSelect);
-                if (newSelect) selects.add(newSelect);
+        internalsFor(select).pendingSelectedContent = false;
+        if (multiple && !parsed && __dom_input(id, "select-parsing", null)) return;
+        const ids = parsed || __dom_input(id, "selected-targets", null);
+        if (!ids || !ids.length) return;
+        // Snapshot before running any post-connection steps (DOM replace-all).
+        const targets = [];
+        for (let i = 0; i < ids.length; i += parsed ? 2 : 1)
+            targets.push([wrap(ids[i]), parsed ? wrap(ids[i+1]) : null]);
+        const owner = deferScriptRuns();
+        let steps;
+        try {
+            for (const [target, copy] of targets) {
+                const fragment = copy || wrap(__dom_input(id, "selected-fragment", null));
+                if (fragment && ceDefined) {
+                    // Cloning enqueues upgrades before replace-all enqueues
+                    // disconnections. Invoke these after the new tree is whole.
+                    const children = Array.from(fragment.childNodes);
+                    deferredCeReactions.push(() => {
+                        for (const child of children) ceScan(child, true);
+                    });
+                }
+                messageApply(parentReplaceChildren, target, [fragment]);
             }
-            slots.cachedNearestSelect = newSelect;
+        } finally { steps = takeDeferredScriptRuns(owner); }
+        if (steps && reactions && steps.reactions.length) {
+            for (const reaction of steps.reactions) reactions.push(reaction);
+            steps.reactions = [];
         }
-        for (const select of selects) selectednessSettingAlgorithm(select);
+        finishDeferredInsertion(steps);
     }
-    // Content replaced natively (innerHTML and friends): a select whose
-    // options changed reruns its algorithm when script has taken over its
-    // state; an untouched select derives it.
-    function formStateContentReplaced(element) {
-        let select = htmlElementName(element) === "select" ? element : null;
-        for (let ancestor = element; !select && ancestor && ancestor.nodeType === 1; ancestor = parentElementOf(ancestor))
-            if (htmlElementName(ancestor) === "select") select = ancestor;
-        if (select) selectednessSettingAlgorithm(select);
+
+    function queueSelectedContent(select) {
+        const slots = internalsFor(select);
+        if (slots.pendingSelectedContent || (isMultipleSelect(select) &&
+            __dom_input(elementIdentity(select), "select-parsing", null))) return;
+        slots.pendingSelectedContent = true;
+        messageApply(microtaskThen, microtaskPromise, [() => {
+            if (slots.pendingSelectedContent) updateSelectedContent(select, null, true);
+        }]);
     }
+
+    function processSelectChanges(id, changedMultiple = false) {
+        const changes = __dom_input(id, "select-changes", null);
+        if (!changes) return;
+        for (let i = 0; i < changes.length; i += 2) {
+            const select = wrap(changes[i]);
+            if (changes[i+1]) updateSelectedContent(select, null, changedMultiple);
+            else queueSelectedContent(select);
+        }
+    }
+
+    function selectPostConnection(element, parser = false) {
+        const id = elementIdentity(element);
+        if (!__dom_is_connected(id)) return;
+        const selectId = __dom_input(id, "selected-owner", null);
+        if (typeof selectId !== "number") return;
+        const select = wrap(selectId);
+        if (!internalsOf(select).pendingSelectedContent ||
+            (htmlElementName(element) === "option" && isMultipleSelect(select))) return;
+        finishSelectedContent(select, parser, null);
+    }
+
+    function finishSelectedContent(select, parser, copies) {
+        // Parser-created clone upgrades run from the backup element queue
+        // at a microtask checkpoint, before the next script runs.
+        const reactions = parser && ceDefined ? [] : null;
+        updateSelectedContent(select, reactions, true, copies);
+        if (reactions && reactions.length) messageApply(microtaskThen, microtaskPromise,
+            [() => { for (const reaction of reactions) reaction(); }]);
+    }
+
+    trust.parserSelectStep = function (id, copies) {
+        processSelectChanges(id);
+        if (copies) finishSelectedContent(wrap(id), true, copies);
+        else selectPostConnection(wrap(id), true);
+    };
+
+    function selectAttributeSteps(element, name, attribute) {
+        if ((name === "select" && (attribute === "multiple" || attribute === "size")) ||
+            (name === "option" && (attribute === "disabled" || attribute === "selected")) ||
+            (name === "optgroup" && attribute === "disabled")) processSelectChanges(elementIdentity(element), attribute === "multiple");
+    }
+
+    function setOptionSelectedness(option, selected) {
+        __dom_input(elementIdentity(option), "select-option", selected);
+    }
+
     function optionsCollectionSelect(collection) {
         const select = internalsOf(collection).optionsSelect;
         if (!select) throw new TypeError("Illegal invocation");
@@ -18638,18 +18660,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #concept-select-selected-index / #set-the-selected-index.
     function selectedIndexOf(select) {
-        const options = selectOptionList(select);
-        for (let i = 0; i < options.length; i++) if (optionSelectedness(options[i])) return i;
-        return -1;
+        return __dom_input(elementIdentity(select), "select-index-get", null);
     }
     function setSelectedIndex(select, value) {
-        const options = materializeSelect(select);
-        let first = null;
-        for (let i = 0; i < options.length; i++) {
-            __dom_input(elementIdentity(options[i]), "selected-set", [false, null]);
-            if (first === null && i === value) first = options[i];
-        }
-        if (first) __dom_input(elementIdentity(first), "selected-set", [true, true]);
+        __dom_input(elementIdentity(select), "select-index", value);
+        updateSelectedContent(select);
     }
     class HTMLSelectElement extends HTMLElement {
         // The element supports indexed properties: its options (HTML
@@ -18700,19 +18715,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #dom-select-value.
         get value() {
             requireHTMLInterface(this, ["select"]);
-            const option = selectOptionList(this).find(optionSelectedness);
-            return option ? option.value : "";
+            return __dom_input(elementIdentity(this), "select-value-get", null);
         }
         set value(value) {
             requireHTMLInterface(this, ["select"]);
             value = idlDOMString(value);
-            const options = materializeSelect(this);
-            let first = null;
-            for (const option of options) {
-                __dom_input(elementIdentity(option), "selected-set", [false, null]);
-                if (first === null && option.value === value) first = option;
-            }
-            if (first) __dom_input(elementIdentity(first), "selected-set", [true, true]);
+            __dom_input(elementIdentity(this), "select-value", value);
+            updateSelectedContent(this);
         }
         // HTML #dom-select-showpicker: a select's picker needs transient
         // activation and a rendered, mutable, same-origin select; TRust's
@@ -18771,28 +18780,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "selectedIndex", "value", "showPicker"])
         Object.defineProperty(HTMLSelectElement.prototype, name, {enumerable: true});
     defineIndexedIteration(HTMLSelectElement);
-    // HTML #collect-option-text (includeAltText false): descendant text
-    // outside script elements, with ASCII whitespace stripped and collapsed.
-    function collectOptionText(option) {
-        let text = "";
-        (function walk(node) {
-            for (let child = node.firstChild; child; child = child.nextSibling) {
-                if (child.nodeType === 3) text += child.data;
-                else if (child.nodeType === 1 && !(child.localName === "script" &&
-                    (child.namespaceURI === "http://www.w3.org/1999/xhtml" ||
-                     child.namespaceURI === "http://www.w3.org/2000/svg"))) walk(child);
-            }
-        })(option);
-        return text.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
-    }
     class HTMLOptionElement extends HTMLElement {
         // HTML #dom-option-value / #dom-option-label ([ReflectSetter]).
-        get value() { const v = this.getAttribute("value"); return v === null ? collectOptionText(this) : v; }
-        set value(v) { this.setAttribute("value", idlDOMString(v)); }
-        get text() { return collectOptionText(this); }
-        set text(v) { this.textContent = idlDOMString(v); }
-        get label() { const v = this.getAttribute("label"); return v === null ? collectOptionText(this) : v; }
-        set label(v) { this.setAttribute("label", idlDOMString(v)); }
+        get value() { requireHTMLInterface(this, ["option"]); return __dom_input(elementIdentity(this), "option-value", null); }
+        set value(v) { requireHTMLInterface(this, ["option"]); this.setAttribute("value", idlDOMString(v)); }
+        get text() { requireHTMLInterface(this, ["option"]); return __dom_input(elementIdentity(this), "option-text", null); }
+        set text(v) { requireHTMLInterface(this, ["option"]); this.textContent = idlDOMString(v); }
+        get label() { requireHTMLInterface(this, ["option"]); return __dom_input(elementIdentity(this), "option-label", null); }
+        set label(v) { requireHTMLInterface(this, ["option"]); this.setAttribute("label", idlDOMString(v)); }
         // HTML #concept-option-index.
         get index() {
             requireHTMLInterface(this, ["option"]);
@@ -18808,8 +18803,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set selected(v) {
             requireHTMLInterface(this, ["option"]);
             const select = optionNearestSelect(this);
-            setOptionSelectedness(select, this, !!v, true);
-            if (select) selectednessSettingAlgorithm(select);
+            setOptionSelectedness(this, !!v);
+            if (select) {
+                __dom_input(elementIdentity(select), "select-algorithm", null);
+                updateSelectedContent(select);
+            }
         }
         get defaultSelected() { requireHTMLInterface(this, ["option"]); return this.hasAttribute("selected"); }
         set defaultSelected(v) { requireHTMLInterface(this, ["option"]); if (v) this.setAttribute("selected", ""); else this.removeAttribute("selected"); }
@@ -19192,7 +19190,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             try { resetForm(this, reactions); }
             finally {
                 slots.lockedForReset = false;
-                for (let i=0; i<reactions.length; ++i) ceInvoke(reactions[i], "formResetCallback", []);
+                for (const reaction of reactions) reaction();
             }
         }
         get elements() {
@@ -25366,8 +25364,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (topLayerOld !== undefined) topLayerAttributeChanged(element, lower, topLayerOld, v);
         if (handlerOld !== undefined) eventHandlerAttributeChanged(element, lower, handlerOld, v);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
-        if (lower === "selected" && localName === "option" && htmlElementName(element) === "option")
-            optionSelectedAttributeChanged(element, true);
+        selectAttributeSteps(element, localName, lower);
         if (n === "href" && localName === "base") {
             baseHrefCache = null;
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
@@ -25426,8 +25423,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // an attribute that does not exist.
         if (handlerOld !== undefined && handlerOld !== null) eventHandlerAttributeChanged(element, lower, handlerOld, null);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
-        if (lower === "selected" && localName === "option" && htmlElementName(element) === "option")
-            optionSelectedAttributeChanged(element, false);
+        selectAttributeSteps(element, localName, lower);
         if (n === "href" && localName === "base") {
             baseHrefCache = null;
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
@@ -29423,10 +29419,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const option = g.document.createElement("option");
         if (text !== "") option.appendChild(g.document.createTextNode(text));
         if (value !== undefined) option.setAttribute("value", String(value));
-        // TRust models an option's selectedness by its `selected` attribute
-        // (see HTMLOptionElement), so the two flags cannot diverge as HTML's
-        // steps 5–6 allow: either one selects the option.
-        if (defaultSelected || selected) option.setAttribute("selected", "");
+        // HTML #dom-option: the third and fourth arguments initialize
+        // defaultSelected and selectedness independently, without dirtiness.
+        if (defaultSelected) option.setAttribute("selected", "");
+        __dom_input(elementIdentity(option), "selected-set", [!!selected, false]);
         return option;
     });
     // Blob, File and FileList (File API) are the shared FILE block's; a

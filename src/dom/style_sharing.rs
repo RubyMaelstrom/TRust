@@ -150,6 +150,7 @@ enum UaContext {
     List(&'static str),
     Input(bool, Option<&'static str>),
     Summary(Option<bool>),
+    Option(bool),
     Align(Option<&'static str>),
 }
 
@@ -160,6 +161,7 @@ impl UaContext {
             "ul" | "menu" | "dir" => Self::List(dom.ul_marker_default(id)),
             "ol" => Self::List(dom.ol_marker_default(id)),
             "input" => Self::Input(dom.ua_input_border_box(id), dom.ua_control_color(id, tag)),
+            "option" => Self::Option(dom.hidden_selected_content_option(id)),
             "summary" => Self::Summary(dom.is_details_summary(id).then(|| {
                 dom.attr(dom.style_view().nodes.parent(id).unwrap(), "open")
                     .is_some()

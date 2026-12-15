@@ -62,6 +62,7 @@ mod query_collections;
 mod radio;
 pub(crate) mod sanitizer;
 mod script;
+mod select;
 pub(crate) use script::ScriptKind;
 mod selection;
 mod style_load;
@@ -811,6 +812,7 @@ pub struct Dom {
     /// awaiting the platform (see `media_tracks`).
     details: details::State,
     radios: radio::State,
+    selects: select::State,
     media_tracks: media_tracks::State,
     /// HTML #the-autofocus-attribute: autofocus elements inserted into a
     /// document, awaiting the platform (see `autofocus`).
@@ -1433,6 +1435,7 @@ impl Dom {
             ce_registries,
             details,
             radios,
+            selects,
             media_tracks,
             autofocus,
             style_load,
@@ -1707,6 +1710,7 @@ impl Dom {
         bytes = bytes.saturating_add(ce_registries.retained_bytes());
         bytes = bytes.saturating_add(details.retained_bytes());
         bytes = bytes.saturating_add(radios.retained_bytes());
+        bytes = bytes.saturating_add(selects.retained_bytes());
         bytes = bytes.saturating_add(media_tracks.retained_bytes());
         bytes = bytes.saturating_add(autofocus.retained_bytes());
         bytes = bytes.saturating_add(style_load.retained_bytes());
@@ -2139,6 +2143,7 @@ impl Dom {
             ce_registries: custom_registry::State::default(),
             details: details::State::default(),
             radios: radio::State::default(),
+            selects: select::State::default(),
             media_tracks: media_tracks::State::default(),
             autofocus: autofocus::State::default(),
             style_load: style_load::State::default(),
@@ -4658,7 +4663,9 @@ impl Dom {
             parser.tokenizer.sink.after_formatting_reconstruction =
                 Some(Sink::retarget_replacements);
         }
-        parser.one(StrTendril::from(html)).into_inner()
+        let mut dom = parser.one(StrTendril::from(html)).into_inner();
+        dom.settle_parsed_selections();
+        dom
     }
 
     /// HTML §7.5.5 “Loading text documents”: a no-quirks HTML document with
@@ -5096,13 +5103,24 @@ impl Dom {
         for root in roots {
             // Connected, in a document with a browsing context (scripts of a
             // DOMParser or createHTMLDocument document never run).
-            if !self.is_dom_connected(root) || !self.scripting_enabled_for(root) {
+            if !self.is_dom_connected(root) {
+                continue;
+            }
+            let active = self.scripting_enabled_for(root);
+            if !active && self.selects.is_empty() {
                 continue;
             }
             self.visit_shadow_including_subtree(root, |id| {
                 match self.tag_name(id) {
-                    Some("script") if !self.started_scripts.contains(&id) => out.push(id),
-                    Some("link" | "base") => out.push(id),
+                    Some("script") if active && !self.started_scripts.contains(&id) => out.push(id),
+                    Some("link" | "base") if active => out.push(id),
+                    Some("option" | "selectedcontent")
+                        if self
+                            .selected_content_owner(id)
+                            .is_some_and(|s| self.has_selected_content(s)) =>
+                    {
+                        out.push(id)
+                    }
                     _ => {}
                 }
                 true
@@ -5132,14 +5150,6 @@ impl Dom {
             let n = &self.nodes[id];
             (n.parent, n.prev_sibling, n.next_sibling)
         };
-        // HTML #the-select-element: options leaving a select's list of
-        // options run its selectedness setting algorithm, over the states
-        // the options had (a pristine select's are derived, so fix them
-        // first).
-        let affected_select = parent.and_then(|parent| self.select_losing_options(parent, id));
-        if let Some(select) = affected_select {
-            self.materialize_select_states(select);
-        }
         // The PARENT's child list is what changed; `None` (an already-orphan
         // node, e.g. a fresh child about to be appended) is a no-op for the
         // rendered tree — dirties the epoch but records no relayout target.
@@ -5174,14 +5184,12 @@ impl Dom {
         if let Some(parent) = parent {
             self.reset_separated_forms(id);
             self.radio_tree_changed(id);
+            self.select_tree_changed(id, select::Change::Remove);
             self.child_collection_changed(parent, id, false);
             self.note_picture_child_change(parent, id);
             self.note_track_parent_change(parent, id, false);
             self.reset_auto_content_subtree_observations(id);
             self.clear_top_layer_disconnected();
-        }
-        if let Some(select) = affected_select {
-            self.run_selectedness_setting_algorithm(select);
         }
     }
 
@@ -5264,6 +5272,7 @@ impl Dom {
         if let Some(parent) = parent {
             self.reset_separated_forms(id);
             self.radio_tree_changed(id);
+            self.select_tree_changed(id, select::Change::Remove);
             self.child_collection_changed(parent, id, false);
             self.note_track_parent_change(parent, id, false);
         }
@@ -5293,6 +5302,7 @@ impl Dom {
         }
         self.details_subtree_entered_tree(child);
         self.radio_tree_changed(child);
+        self.select_tree_changed(child, select::Change::Insert);
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -5325,6 +5335,7 @@ impl Dom {
         self.child_collection_changed(parent, child, true);
         self.details_subtree_entered_tree(child);
         self.radio_tree_changed(child);
+        self.select_tree_changed(child, select::Change::Insert);
         self.note_track_parent_change(parent, child, true);
     }
 
@@ -5452,7 +5463,10 @@ impl Dom {
                 continue;
             }
             self.before_base_removal(child);
-            if !self.radios.is_empty() || !self.parser_form_owners.is_empty() {
+            if !self.radios.is_empty()
+                || !self.parser_form_owners.is_empty()
+                || !self.selects.is_empty()
+            {
                 detached_controls.push(child);
             }
             self.note_track_parent_change(parent, child, false);
@@ -5468,6 +5482,7 @@ impl Dom {
         for child in detached_controls {
             self.reset_separated_forms(child);
             self.radio_tree_changed(child);
+            self.select_tree_changed(child, select::Change::Remove);
         }
         self.clear_top_layer_disconnected();
 
@@ -5492,6 +5507,7 @@ impl Dom {
             self.note_autofocus_insertion(child);
             self.details_subtree_entered_tree(child);
             self.radio_tree_changed(child);
+            self.select_tree_changed(child, select::Change::Insert);
             previous = Some(child);
         }
         self.nodes[parent].last_child = previous;
@@ -6042,6 +6058,23 @@ impl Dom {
         let scheme_meta = self.color_scheme_meta_attribute(id, name);
         let base_reset = self.reset_base_href(id, name);
         let prior_details = self.details_before_change(id, name);
+        let folded_name;
+        let select_name = if matches!(target, AttributeTarget::Qualified(_))
+            && html_document
+            && matches!(self.tag_name(id), Some("select" | "option" | "optgroup"))
+            && name.bytes().any(|byte| byte.is_ascii_uppercase())
+        {
+            folded_name = name.to_ascii_lowercase();
+            &*folded_name
+        } else {
+            name
+        };
+        let prior_select = if matches!(target, AttributeTarget::Namespaced { namespace, .. } if !namespace.is_empty())
+        {
+            None
+        } else {
+            self.select_before_attribute(id, select_name)
+        };
         if let NodeData::Element {
             name: qname, attrs, ..
         } = &mut self.nodes[id].data
@@ -6065,6 +6098,7 @@ impl Dom {
                         && !cssom_reset
                         && !input_reset
                         && !base_reset
+                        && !(prior_select.is_some() && select_name == "size")
                     {
                         return identity;
                     }
@@ -6122,6 +6156,9 @@ impl Dom {
             );
             self.input_attribute_changed(id, invalidated_attribute, old_input_type);
             self.radio_attribute_changed(id, invalidated_attribute);
+            if let Some(prior) = prior_select {
+                self.select_after_attribute(id, select_name, prior);
+            }
             if let Some(open) = prior_details {
                 self.details_changed(id, open);
             }
@@ -6184,6 +6221,7 @@ impl Dom {
         };
         let name = name.as_str();
         let prior_details = self.details_before_change(id, name);
+        let prior_select = self.select_before_attribute(id, name);
         self.reset_base_href(id, name);
         let old_class = name
             .eq_ignore_ascii_case("class")
@@ -6229,6 +6267,9 @@ impl Dom {
                 self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
                 self.input_attribute_changed(id, name, old_input_type);
                 self.radio_attribute_changed(id, name);
+                if let Some(prior) = prior_select {
+                    self.select_after_attribute(id, name, prior);
+                }
                 if let Some(open) = prior_details {
                     self.details_changed(id, open);
                 }
@@ -6983,6 +7024,9 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// important input and scripting rules outrank author !important
     /// (CSS Cascade 5 #cascade-sort).
     fn ua_hidden_display(&self, id: NodeId) -> Option<String> {
+        if self.tag_name(id) == Some("option") && self.hidden_selected_content_option(id) {
+            return Some("none".into());
+        }
         let hidden = self.attr(id, "hidden");
         if hidden.is_none() && self.tag_name(id) != Some("dialog") {
             return None;
@@ -6996,6 +7040,30 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         (hidden.is_some_and(|value| !value.eq_ignore_ascii_case("until-found"))
             || (self.tag_name(id) == Some("dialog") && self.attr(id, "open").is_none()))
         .then(|| "none".into())
+    }
+
+    // HTML Rendering: select selectedcontent > option:not(:checked).
+    fn hidden_selected_content_option(&self, id: NodeId) -> bool {
+        let Some(parent) = self.style_view().nodes.parent(id) else {
+            return false;
+        };
+        if self.tag_name(parent) != Some("selectedcontent")
+            || self.namespace_uri(parent) != Some(HTML_NAMESPACE)
+            || self.namespace_uri(id) != Some(HTML_NAMESPACE)
+            || self.style_view().option_selectedness(id)
+        {
+            return false;
+        }
+        let mut ancestor = self.style_view().nodes.parent(parent);
+        while let Some(node) = ancestor {
+            if self.tag_name(node) == Some("select")
+                && self.namespace_uri(node) == Some(HTML_NAMESPACE)
+            {
+                return true;
+            }
+            ancestor = self.style_view().nodes.parent(node);
+        }
+        false
     }
 
     fn computed_display_uncached(&self, id: NodeId) -> Option<String> {
@@ -9407,6 +9475,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             }
             // HTML Rendering #the-details-and-summary-elements: only the
             // first summary child is the disclosure's list-item caption.
+            "display" if tag == "option" && self.hidden_selected_content_option(id) => "none",
             "display" if self.is_details_summary(id) => "list-item",
             "list-style-position" if self.is_details_summary(id) => "inside",
             "counter-increment" if self.is_details_summary(id) => "list-item 0",
@@ -13749,7 +13818,7 @@ impl Dom {
     /// template always owns a fresh content fragment, populated when
     /// deep (webcomponents-loader probes exactly this).
     pub fn clone_subtree(&mut self, id: NodeId, deep: bool) -> NodeId {
-        self.clone_node(id, deep, None, custom_registry::CeRegistry::Null)
+        self.clone_node(id, deep, None, custom_registry::CeRegistry::Null, None)
     }
 
     /// DOM #concept-node-clone with a `document` other than the node's node
@@ -13761,7 +13830,7 @@ impl Dom {
         document: NodeId,
         fallback: custom_registry::CeRegistry,
     ) -> NodeId {
-        self.clone_node(id, deep, Some(document), fallback)
+        self.clone_node(id, deep, Some(document), fallback, None)
     }
 
     fn clone_node(
@@ -13770,6 +13839,7 @@ impl Dom {
         deep: bool,
         document: Option<NodeId>,
         fallback: custom_registry::CeRegistry,
+        exclude: Option<fn(&Dom, NodeId) -> bool>,
     ) -> NodeId {
         // importNode() clones into its Document, which also takes a copy of
         // template contents out of their inert document.
@@ -13780,7 +13850,7 @@ impl Dom {
         // A copy in an inert template contents owner document is never fully
         // active, so its images never load.
         let (registries, inert_copy) = self.clone_registries(id, document, fallback);
-        self.clone_subtree_with(id, deep, inert_copy, document, registries)
+        self.clone_subtree_with(id, deep, inert_copy, document, registries, exclude)
     }
 
     /// `inert`: the copy lands in template contents, whose node document is
@@ -13793,6 +13863,7 @@ impl Dom {
         inert: bool,
         document: Option<NodeId>,
         registries: custom_registry::CloneRegistries,
+        exclude: Option<fn(&Dom, NodeId) -> bool>,
     ) -> NodeId {
         let data = match &self.nodes[id].data {
             NodeData::Document => NodeData::Document,
@@ -13882,7 +13953,8 @@ impl Dom {
                     fallback: custom_registry::CeRegistry::Null,
                 };
                 for c in self.children(sc) {
-                    let cc = self.clone_subtree_with(c, true, true, document, inert_registries);
+                    let cc =
+                        self.clone_subtree_with(c, true, true, document, inert_registries, None);
                     self.append(frag, cc);
                 }
             }
@@ -13893,7 +13965,10 @@ impl Dom {
                 if matches!(self.nodes[c].data, NodeData::Document) {
                     continue;
                 }
-                let cc = self.clone_subtree_with(c, true, inert, document, registries);
+                if exclude.is_some_and(|filter| filter(self, c)) {
+                    continue;
+                }
+                let cc = self.clone_subtree_with(c, true, inert, document, registries, exclude);
                 self.append(copy, cc);
             }
         }
@@ -13912,7 +13987,17 @@ impl Dom {
                 ..registries
             };
             for child in self.children(root) {
-                let cc = self.clone_subtree_with(child, true, inert, document, shadow_registries);
+                if exclude.is_some_and(|filter| filter(self, child)) {
+                    continue;
+                }
+                let cc = self.clone_subtree_with(
+                    child,
+                    true,
+                    inert,
+                    document,
+                    shadow_registries,
+                    exclude,
+                );
                 self.append(copy_root, cc);
             }
             // Appending the shadow children assigns the copy's slots.
@@ -14415,6 +14500,7 @@ impl Dom {
     /// HTML insertion steps for tree-sensitive metadata and disclosures.
     fn note_inserted_elements(&mut self, child: NodeId) {
         self.radio_tree_changed(child);
+        self.select_tree_changed(child, select::Change::Insert);
         let mut stack = vec![child];
         while let Some(node) = stack.pop() {
             self.details_entered_tree(node);
@@ -17449,26 +17535,20 @@ impl<'a> StyleView<'a> {
                 .is_some_and(|value| value.eq_ignore_ascii_case("range"))
     }
 
-    /// HTML's "actually disabled": a disableable element with the `disabled`
-    /// attribute, an `<option>` under a disabled `<optgroup>`, or a form
-    /// control inside a disabled `<fieldset>` (outside its first `<legend>`).
-    /// HTML #concept-element-disabled: form controls (form-associated
-    /// custom elements included, #concept-fe-disabled) and fieldsets with a
-    /// disabled attribute or inside a disabled fieldset outside its first
-    /// legend, optgroups with the attribute, and options that have it or
-    /// whose parent optgroup does (#concept-option-disabled).
+    /// HTML #concept-element-disabled. An option can be disabled
+    /// through a wrapping optgroup. Both also match :disabled if their
+    /// nearest ancestor select is disabled (including via a fieldset).
     fn actually_disabled(&self, id: NodeId, tag: &str) -> bool {
         match tag {
             "button" | "input" | "select" | "textarea" | "fieldset" => {
-                self.attr(id, "disabled").is_some() || self.disabled_by_fieldset(id)
+                self.nodes.null_attr(id, "disabled").is_some() || self.disabled_by_fieldset(id)
             }
-            "optgroup" => self.attr(id, "disabled").is_some(),
-            "option" => {
-                self.attr(id, "disabled").is_some()
-                    || self.nodes.parent(id).is_some_and(|parent| {
-                        self.tag_name(parent) == Some("optgroup")
-                            && self.attr(parent, "disabled").is_some()
-                    })
+            "optgroup" | "option" => {
+                self.nodes.null_attr(id, "disabled").is_some()
+                    || (tag == "option" && self.option_disabled(id))
+                    || self
+                        .option_nearest_select(id)
+                        .is_some_and(|select| self.actually_disabled(select, "select"))
             }
             _ if self.is_form_associated_custom_element(id) => {
                 self.attr(id, "disabled").is_some() || self.disabled_by_fieldset(id)
@@ -28659,6 +28739,14 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                 Some("link") => html_parser::Effect::Link(node),
                 Some("base") => html_parser::Effect::Base,
                 Some("details") if dom.has_details_changes() => html_parser::Effect::Details(node),
+                Some("option" | "selectedcontent")
+                    if dom.has_select_changes()
+                        || dom
+                            .selected_content_owner(node)
+                            .is_some_and(|s| dom.has_selected_content(s)) =>
+                {
+                    html_parser::Effect::SelectInserted(node)
+                }
                 Some("img") => html_parser::Effect::Image(node),
                 Some("video" | "audio") => html_parser::Effect::MediaCreated(node),
                 Some("frame" | "iframe") => html_parser::Effect::Frame(node),
@@ -29021,9 +29109,39 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
     fn pop(&self, target: &NodeId) {
         self.flush_pending_text_record();
         if let Some(effects) = &self.live_effects {
-            let dom = self.arena().borrow();
-            if dom.owner_document(*target) == Some(dom.document()) {
+            let mut dom = self.arena().borrow_mut();
+            if dom.owner_document(*target) == Some(effects.document) {
                 let effect = match dom.tag_name(*target) {
+                    Some("option" | "select") if dom.is_html_element(*target) => {
+                        let select = if dom.tag_name(*target) == Some("option") {
+                            let Some(select) = dom.selected_content_owner(*target) else {
+                                return;
+                            };
+                            if !dom.option_selectedness(*target)
+                                || dom.get_attribute_ns(select, None, "multiple").is_some()
+                            {
+                                return;
+                            }
+                            select
+                        } else {
+                            if dom.get_attribute_ns(*target, None, "multiple").is_none() {
+                                return;
+                            }
+                            *target
+                        };
+                        if !dom.has_selected_content(select) {
+                            return;
+                        }
+                        // #remove-an-element-from-the-stack-of-open-elements:
+                        // capture now. The same token can reparent these
+                        // children before the tree builder yields to the actor.
+                        let mut pairs = Vec::new();
+                        for content in dom.selected_content_targets(select) {
+                            pairs.push(content);
+                            pairs.push(dom.clone_selected_children(select));
+                        }
+                        html_parser::Effect::SelectParsed(select, pairs)
+                    }
                     Some("style") => html_parser::Effect::StyleClosed(*target),
                     Some("video" | "audio") => html_parser::Effect::MediaClosed(*target),
                     _ => return,

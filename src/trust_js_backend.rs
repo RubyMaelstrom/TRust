@@ -31908,25 +31908,34 @@ fn host_input<'s>(
             .map_or(Value::Undefined, host_id_value));
     }
     let mut dom = dom.borrow_mut();
-    // Options in tree order, each followed by its nearest ancestor select.
-    if op == "subtree-controls" {
-        let Some(root) = host_arg_node(&dom, args, 0) else {
-            return Ok(Value::Null);
-        };
-        let mut values = Vec::new();
-        for node in std::iter::once(root).chain(dom.descendants(root)) {
-            if dom.tag_name(node) == Some("option") && dom.is_html_element(node) {
-                values.push(Value::Num(node as f64));
-                values.push(Value::Num(
-                    dom.option_nearest_select(node).map_or(-1.0, |s| s as f64),
-                ));
-            }
-        }
-        if values.is_empty() {
+    // HTML #the-selectedcontent-element. Insertion/removal can affect
+    // both the former and current owners. Return pairs to preserve order
+    // without exposing internal flags or an array to author code.
+    if op == "select-changes" {
+        if !dom.has_select_changes() {
             return Ok(Value::Null);
         }
+        let changes = dom.take_select_changes();
         drop(dom);
-        return Ok(ctx.make_array(values));
+        return Ok(ctx.make_array(
+            changes
+                .into_iter()
+                .flat_map(|(select, sync)| [Value::Num(select as f64), Value::Bool(sync)])
+                .collect(),
+        ));
+    }
+    if op == "option-disabled" {
+        return Ok(Value::Bool(host_arg_node(&dom, args, 0).is_some_and(
+            |id| {
+                matches!(dom.tag_name(id), Some("option" | "optgroup"))
+                    && dom.actually_disabled(id, dom.tag_name(id).unwrap())
+            },
+        )));
+    }
+    if op == "selected-owner" {
+        return Ok(host_id_value(
+            host_arg_node(&dom, args, 0).and_then(|id| dom.selected_content_owner(id)),
+        ));
     }
     // HTML #designMode: a Document's design mode enabled flag.
     if op == "design-mode" {
@@ -32131,6 +32140,91 @@ fn host_input<'s>(
             return Ok(Value::Bool(
                 dom.set_option_selectedness(id, selected, dirty),
             ));
+        }
+        ("selected-targets", Some("select")) => {
+            let targets = dom.selected_content_targets(id);
+            if targets.is_empty() {
+                return Ok(Value::Null);
+            }
+            drop(dom);
+            return Ok(host_ids_array(ctx, targets));
+        }
+        ("select-parsing", Some("select")) => {
+            drop(dom);
+            return Ok(Value::Bool(ctx.host::<HostState>().is_some_and(|state| {
+                state
+                    .parser
+                    .traced_parsers()
+                    .any(|parser| parser.has_open_select(id))
+            })));
+        }
+        ("select-refresh", Some("select")) => {
+            dom.refresh_cloned_options(id);
+            return Ok(Value::Undefined);
+        }
+        ("selected-fragment", Some("select")) => {
+            let fragment = dom.clone_selected_children(id);
+            return Ok(Value::Num(fragment as f64));
+        }
+        ("select-algorithm", Some("select")) => return Ok(Value::Bool(dom.reset_selectedness(id))),
+        ("select-reset", Some("select")) => {
+            for option in dom.select_options(id) {
+                let selected = dom.get_attribute_ns(option, None, "selected").is_some();
+                dom.set_option_selectedness(option, Some(selected), Some(false));
+            }
+            dom.reset_selectedness(id);
+            return Ok(Value::Undefined);
+        }
+        ("option-value" | "option-label" | "option-text", Some("option")) => {
+            let v = dom.option_text(id, &op["option-".len()..]);
+            return Ok(ctx.string_from_engine_text(v));
+        }
+        ("select-index-get" | "select-value-get", Some("select")) => {
+            let selected = dom
+                .select_options(id)
+                .into_iter()
+                .enumerate()
+                .find(|(_, option)| dom.option_selectedness(*option));
+            if op == "select-index-get" {
+                return Ok(Value::Num(selected.map_or(-1., |(index, _)| index as f64)));
+            }
+            let v = selected
+                .map(|(_, option)| dom.option_text(option, "value"))
+                .unwrap_or_default();
+            return Ok(ctx.string_from_engine_text(v));
+        }
+        ("select-index" | "select-value", Some("select")) => {
+            let choose = arg.as_num_opt().unwrap_or(-1.);
+            let value = (op == "select-value").then(|| host_arg_string(ctx, args, 2));
+            let mut picked = None;
+            for (index, option) in dom.select_options(id).into_iter().enumerate() {
+                if picked.is_none()
+                    && (index as f64 == choose
+                        || value.as_ref().is_some_and(|value| {
+                            dom.get_attribute_ns(option, None, "value").map_or_else(
+                                || dom.option_text(option, "value") == *value,
+                                |v| v == value,
+                            )
+                        }))
+                {
+                    picked = Some(option);
+                }
+                if dom.option_selectedness(option) {
+                    dom.set_option_selectedness(option, Some(false), None);
+                }
+            }
+            if let Some(option) = picked {
+                dom.set_option_selectedness(option, Some(true), Some(true));
+            }
+            return Ok(Value::Undefined);
+        }
+        ("select-option", Some("option")) => {
+            let selected = matches!(arg.kind(), ValueKind::Bool(true));
+            let changed = dom.set_option_selectedness(id, Some(selected), Some(true));
+            if selected && let Some(select) = dom.option_nearest_select(id) {
+                dom.select_exclusively(select, id);
+            }
+            return Ok(Value::Bool(changed));
         }
         ("nearest-select", Some("option")) => {
             return Ok(dom
@@ -32952,14 +33046,14 @@ fn host_insertion_effects<'s>(
         effects |= 4;
     }
     // HTML option insertion steps.
-    if dom.subtree_has_form_state_controls(node) {
+    if dom.has_select_changes() {
         effects |= 64;
     }
     // HTML's post-connection steps for script, link and base elements among
     // the inserted node's shadow-including inclusive descendants, once that
     // node is connected in a document with scripting (see
     // `Dom::connected_insertion_resources`).
-    if dom.is_dom_connected(parent) && dom.scripting_enabled_for(parent) {
+    if dom.is_dom_connected(parent) {
         for id in dom.connected_insertion_resources([node]) {
             effects |= match dom.tag_name(id) {
                 Some("script") => 8,
@@ -33015,7 +33109,7 @@ fn host_removal_effects<'s>(
         effects |= 4;
     }
     // HTML option removing steps (the old select's selectedness).
-    if dom.subtree_has_form_state_controls(node) {
+    if dom.has_select_changes() {
         effects |= 8;
     }
     // HTML #playing-the-media-resource: a removed media element with a
@@ -40848,6 +40942,87 @@ mod tests {
             ),
             "function|true|[object BarProp]|function|[object External]|\"\"||false|function"
         );
+    }
+
+    #[test]
+    fn selected_content_snapshots_and_native_pick_notifications_are_ordered() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"
+            const f = document.createElement("form");
+            f.innerHTML = '<select><button><selectedcontent></selectedcontent></button>' +
+                '<option value=a label=alternate><b>A</b></option><option value=b>B</option></select>';
+            document.body.append(f);
+            const s = f.querySelector("select"), c = s.querySelector("selectedcontent");
+            const out = [c.innerHTML, c.firstChild !== s[0].firstChild];
+            s[0].firstChild.textContent = "edited";
+            out.push(c.textContent);
+            s.selectedIndex = 0;
+            out.push(c.textContent);
+            s.value = "missing";
+            out.push(c.childNodes.length);
+            f.reset();
+            out.push(c.textContent);
+            s.oninput = e => out.push(e.type, c.textContent);
+            s.onchange = e => out.push(e.type, c.textContent);
+            out.push(__trust.formPickOption(s.__id, s[1].__id, false), c.textContent);
+        "#, "selectedcontent snapshots").unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(&mut engine, "out.join('|')"),
+            "<b>A</b>|true|A|edited|0|edited|true|edited|input|B|change|B"
+        );
+    }
+
+    #[test]
+    fn selected_content_removal_move_and_multiple_updates_coalesce() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"
+            document.body.innerHTML = '<select><button><selectedcontent></selectedcontent></button>' +
+                '<option>A<option>B<option>C</select>';
+            const s = document.querySelector("select"), c = s.querySelector("selectedcontent");
+            const log = [];
+            let count = 0;
+            const observer = new MutationObserver(records => count += records.length);
+            observer.observe(c, { childList: true });
+            s[0].remove();
+            s[0].remove();
+            log.push(c.textContent, s.value);
+        "#, "remove two options").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            log.push(c.textContent, count + observer.takeRecords().length);
+            s.multiple = true;
+            const copy = c.firstChild;
+            s[0].selected = false;
+            log.push(copy === c.firstChild, copy.selected, s.length, copy.index, copy.form,
+                     getComputedStyle(copy).display);
+            s.append(new Option("D", "d", true, false));
+            log.push(c.children.length, s[1].selected, s[1].defaultSelected);
+            log.join("|")
+        "#
+            ),
+            "A|C|C|1|true|false|1|0||none|1|false|true"
+        );
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const second = c.lastChild;
+            s[1].selected = true;
+            const result = [c.children.length, s.length, second === c.lastChild, second.selected,
+                c.textContent, s.value, second.matches(":checked")];
+            s.moveBefore(s[1], s[0]);
+            result.join("|")
+        "#
+            ),
+            "2|2|true|true|CD|d|true"
+        );
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(string_value(&mut engine, "c.textContent"), "DC");
     }
 
     #[test]

@@ -12328,53 +12328,6 @@ fn submit_button_from_arena(
     }
 }
 
-/// HTML #strip-and-collapse-ascii-whitespace.
-fn strip_and_collapse_ascii_whitespace(text: &str) -> String {
-    text.split(['\t', '\n', '\x0c', '\r', ' '])
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// HTML #get-html-aware-text-content. The label includes image alt text,
-/// while the value and label both skip script subtrees.
-fn select_option_text(dom: &crate::dom::Dom, option: usize) -> (String, String) {
-    use crate::dom::NodeData;
-
-    const HTML: &str = "http://www.w3.org/1999/xhtml";
-    const SVG: &str = "http://www.w3.org/2000/svg";
-    let mut value = String::new();
-    let mut label: Option<String> = None;
-    let mut descendants = dom.descendants(option);
-    while let Some(node) = descendants.next_skipping_children(|node| {
-        matches!(
-            (dom.tag_name(node), dom.namespace_uri(node)),
-            (Some("img"), Some(HTML)) | (Some("script"), Some(HTML | SVG))
-        )
-    }) {
-        match &dom.node(node).data {
-            NodeData::Text(text) | NodeData::CData(text) => {
-                value.push_str(text);
-                if let Some(label) = &mut label {
-                    label.push_str(text);
-                }
-            }
-            NodeData::Element { name, .. } if &*name.local == "img" && &*name.ns == HTML => {
-                if let Some(alt) = dom.attr(node, "alt") {
-                    label.get_or_insert_with(|| value.clone()).push_str(alt);
-                }
-            }
-            _ => {}
-        }
-    }
-    let value = strip_and_collapse_ascii_whitespace(&value);
-    let label = label.map_or_else(
-        || value.clone(),
-        |label| strip_and_collapse_ascii_whitespace(&label),
-    );
-    (label, value)
-}
-
 /// HTML #the-select-element: the select's list of options with each
 /// option's label (#concept-option-label: a non-empty `label` attribute,
 /// else its text), value (#concept-option-value), disabled state, current
@@ -12384,24 +12337,14 @@ fn select_control_from_arena(dom: &crate::dom::Dom, id: usize) -> crate::doc::Se
         .select_options(id)
         .into_iter()
         .map(|option| {
-            let label = dom.attr(option, "label").filter(|label| !label.is_empty());
-            let value = dom.attr(option, "value");
-            let (text_label, text_value) = if label.is_none() || value.is_none() {
-                select_option_text(dom, option)
-            } else {
-                (String::new(), String::new())
-            };
-            let group = dom
-                .node(option)
-                .parent
-                .filter(|&parent| dom.tag_name(parent) == Some("optgroup"))
-                .map(|parent| dom.attr(parent, "label").unwrap_or("").to_string());
+            let (label, value) = dom.option_label_value(option);
+            let group = dom.option_group_label(option, id);
             crate::doc::SelectOption {
-                label: label.map_or(text_label, str::to_owned),
-                value: value.map_or(text_value, str::to_owned),
+                label,
+                value,
+                group,
                 disabled: dom.option_is_disabled(option),
                 selected: dom.option_selectedness(option),
-                group,
                 live_node: live_node(dom, option),
             }
         })

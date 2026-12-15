@@ -323,19 +323,28 @@ impl StyleView<'_> {
 
     /// HTML #placeholder-label-option of a required select.
     fn placeholder_label_option(&self, select: NodeId, options: &[NodeId]) -> Option<NodeId> {
-        if self.attr(select, "multiple").is_some() || self.select_display_size(select) != 1 {
+        if self.select_display_size(select) != 1 {
             return None;
         }
         let first = *options.first()?;
-        (self.nodes.parent_of(first) == Some(select) && self.option_value_is_empty(first))
-            .then_some(first)
+        let mut ancestor = self.nodes.parent_of(first);
+        while let Some(parent) = ancestor {
+            if parent == select {
+                break;
+            }
+            if self.tag_name(parent) == Some("optgroup") && self.is_html_element(parent) {
+                return None;
+            }
+            ancestor = self.nodes.parent_of(parent);
+        }
+        self.option_value_is_empty(first).then_some(first)
     }
 
     /// Whether an option's value (#concept-option-value) is the empty
     /// string: its value attribute, else its text (#dom-option-text) with
     /// ASCII whitespace stripped and collapsed.
     fn option_value_is_empty(&self, option: NodeId) -> bool {
-        if let Some(value) = self.attr(option, "value") {
+        if let Some(value) = self.nodes.null_attr(option, "value") {
             return value.is_empty();
         }
         let mut stack: Vec<NodeId> = self.child_iter(option).collect();

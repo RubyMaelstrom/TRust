@@ -111,6 +111,7 @@ impl Dom {
             }
             self.details.move_node(id, &mut into.details);
             self.radios.move_node(id, &mut into.radios);
+            self.selects.move_node(id, &mut into.selects);
             if let Some(sources) = self.properties.adopted_sources.remove(&id) {
                 into.properties.adopted_sources.insert(id, sources);
             }

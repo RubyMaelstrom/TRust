@@ -109,14 +109,6 @@ impl Dom {
             self.nodes[node].owner_document,
             self.nodes[new_parent].owner_document
         );
-        // HTML option moving steps ("update an option's nearest ancestor
-        // select"): the select the options leave reruns its selectedness
-        // setting algorithm over the states they had, as removal does. The
-        // platform updates each option's cached nearest select afterwards.
-        let old_select = self.select_losing_options(old_parent, node);
-        if let Some(select) = old_select {
-            self.materialize_select_states(select);
-        }
         // Step 13: remove the node from its old parent's children. Unlike
         // `detach`, no removing steps run: focus stays (HTML's focus fixup is
         // part of the removing steps) and nothing becomes disconnected.
@@ -171,9 +163,7 @@ impl Dom {
         self.child_collection_changed(new_parent, node, true);
         self.note_picture_child_change(new_parent, node);
         self.note_track_parent_change(new_parent, node, true);
-        if let Some(select) = old_select {
-            self.run_selectedness_setting_algorithm(select);
-        }
+        self.select_tree_changed(node, super::select::Change::Move(old_parent));
         // The focused area stays focused, but `:focus-within` changes on the
         // ancestors it left and joined (Selectors 4 #the-focus-within-pseudo).
         let document = self.nodes[node].owner_document;

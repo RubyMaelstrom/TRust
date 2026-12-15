@@ -76,6 +76,9 @@ impl Dom {
         if let Some(&host) = self.shadow_hosts.get(&id) {
             visit(id, host);
         }
+        if let Some(source) = self.selects.source(id) {
+            visit(id, source);
+        }
         if let Some(&target) = self.fragment_targets.get(&id) {
             visit(id, target);
         }
@@ -213,6 +216,7 @@ impl Dom {
             self.container_dependencies.get_mut().remove_node(id);
             self.details.remove(id);
             self.radios.remove(id);
+            self.selects.remove(id);
             self.properties.remove_node(id);
             self.transitions.remove_node(id);
             self.animations.remove_node(id);
@@ -468,6 +472,7 @@ impl Dom {
         self.container_dependencies.get_mut().retain_nodes(&valid);
         self.details.retain(&valid);
         self.radios.retain(&valid);
+        self.selects.retain(&valid);
         self.properties.retain_nodes(&valid);
         self.transitions.retain_nodes(&valid);
         self.animations.retain_nodes(&valid);

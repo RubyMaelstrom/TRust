@@ -894,7 +894,7 @@ where
 
             let Some((furthest_block_index, furthest_block)) = maybe_furthest_block else {
                 // 10.
-                self.open_elems.borrow_mut().truncate(fmt_elem_stack_index);
+                self.pop_to_length(fmt_elem_stack_index);
                 self.active_formatting.borrow_mut().remove(fmt_elem_index);
                 return;
             };
@@ -930,12 +930,14 @@ where
                     self.position_in_active_formatting(&node)
                         .map(|position| self.active_formatting.borrow_mut().remove(position));
                     self.open_elems.borrow_mut().remove(node_index);
+                    self.sink.pop(&node);
                     continue;
                 }
 
                 let Some(node_formatting_index) = self.position_in_active_formatting(&node) else {
                     // 13.6.
                     self.open_elems.borrow_mut().remove(node_index);
+                    self.sink.pop(&node);
                     continue;
                 };
 
@@ -958,6 +960,7 @@ where
                 self.open_elems.borrow_mut()[node_index] = new_element.clone();
                 self.active_formatting.borrow_mut()[node_formatting_index] =
                     FormatEntry::Element(new_element.clone(), tag);
+                self.sink.pop(&node);
                 node = new_element;
 
                 // 13.8.
@@ -1054,6 +1057,15 @@ where
 
         self.sink.pop(&elem);
         elem
+    }
+
+    // HTML #remove-an-element-from-the-stack-of-open-elements finishes
+    // parsing each element's children, including implicit and error-recovery
+    // removals. Preserve the order from the current node upwards.
+    fn pop_to_length(&self, length: usize) {
+        while self.open_elems.borrow().len() > length {
+            self.pop();
+        }
     }
 
     fn remove_from_stack(&self, elem: &Handle) {
@@ -1288,7 +1300,7 @@ where
         TagSet: Fn(ExpandedName) -> bool,
     {
         while !self.current_node_in(&tag_set) {
-            self.open_elems.borrow_mut().pop();
+            self.pop();
         }
     }
 
@@ -1304,6 +1316,7 @@ where
             match self.open_elems.borrow_mut().pop() {
                 None => break,
                 Some(elem) => {
+                    self.sink.pop(&elem);
                     if pred(self.sink.elem_name(&elem).expanded()) {
                         break;
                     }
@@ -1762,7 +1775,7 @@ where
             // mis-nested tags
             self.unexpected(&tag);
         }
-        self.open_elems.borrow_mut().truncate(match_idx);
+        self.pop_to_length(match_idx);
     }
 
     fn handle_misnested_a_tags(&self, tag: &Tag) {

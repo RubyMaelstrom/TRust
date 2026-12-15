@@ -159,6 +159,12 @@ impl<'a> NodesRef<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn null_attr(self, id: NodeId, local: &str) -> Option<&'a str> {
+        self.attrs_in_no_namespace(id)
+            .find_map(|(name, value)| (name == local).then_some(value))
+    }
+
     /// CSSOM #update-style-attribute-for uses the exact null-namespace name.
     #[inline]
     pub(super) fn inline_style_attr(self, id: NodeId) -> Option<&'a str> {

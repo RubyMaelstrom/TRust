@@ -14,6 +14,8 @@ use std::{
 pub(crate) enum Effect {
     Base,
     Details(NodeId),
+    SelectInserted(NodeId),
+    SelectParsed(NodeId, Vec<NodeId>),
     MetaRefresh(String),
     Link(NodeId),
     Image(NodeId),

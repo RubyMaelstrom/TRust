@@ -338,83 +338,6 @@ impl Dom {
         self.update_control_state(id, |state| state.custom_states = states);
         self.touch_attr(id, CUSTOM_STATE_DEPENDENCY);
     }
-    /// The select whose list of options loses options when `removed` leaves
-    /// `parent`: the nearest select ancestor of `parent` (HTML
-    /// #option-element-nearest-ancestor-select stops at datalist, hr and
-    /// option), when the removed subtree holds an HTML option.
-    pub(super) fn select_losing_options(&self, parent: NodeId, removed: NodeId) -> Option<NodeId> {
-        let mut current = Some(parent);
-        let mut select = None;
-        while let Some(node) = current {
-            match self.tag_name(node) {
-                Some("select") if self.is_html_element(node) => {
-                    select = Some(node);
-                    break;
-                }
-                Some("datalist" | "hr" | "option") if self.is_html_element(node) => return None,
-                _ => {}
-            }
-            current = self.nodes[node].parent;
-        }
-        let select = select?;
-        std::iter::once(removed)
-            .chain(self.descendants(removed))
-            .any(|node| self.tag_name(node) == Some("option") && self.is_html_element(node))
-            .then_some(select)
-    }
-    /// Fix a pristine select's derived option selectedness into explicit
-    /// state before its list of options changes.
-    pub(super) fn materialize_select_states(&mut self, select: NodeId) {
-        let options = self.select_options(select);
-        if options.iter().any(|option| {
-            self.element_states
-                .get(option)
-                .is_some_and(|s| s.selected.is_some())
-        }) {
-            return;
-        }
-        let selected: Vec<bool> = options
-            .iter()
-            .map(|&option| self.option_selectedness(option))
-            .collect();
-        for (option, selected) in options.into_iter().zip(selected) {
-            self.update_control_state(option, |state| state.selected = Some(selected));
-        }
-    }
-    /// HTML #selectedness-setting-algorithm.
-    pub(super) fn run_selectedness_setting_algorithm(&mut self, select: NodeId) {
-        if !self.is_valid(select) || self.attr(select, "multiple").is_some() {
-            return;
-        }
-        let options = self.select_options(select);
-        let selected: Vec<NodeId> = options
-            .iter()
-            .copied()
-            .filter(|&option| self.option_selectedness(option))
-            .collect();
-        if selected.is_empty() {
-            if self.style_view().select_display_size(select) != 1 {
-                return;
-            }
-            let first = options
-                .into_iter()
-                .find(|&option| !self.style_view().option_disabled(option));
-            if let Some(first) = first {
-                self.set_option_selectedness(first, Some(true), None);
-            }
-            return;
-        }
-        for &option in &selected[..selected.len() - 1] {
-            self.set_option_selectedness(option, Some(false), None);
-        }
-    }
-    /// Option insertion/removal updates nearest-select state in the realm.
-    /// Radio group maintenance runs in the arena itself.
-    pub fn subtree_has_form_state_controls(&self, root: NodeId) -> bool {
-        std::iter::once(root)
-            .chain(self.descendants(root))
-            .any(|node| self.tag_name(node) == Some("option") && self.is_html_element(node))
-    }
     pub fn is_html_element(&self, id: NodeId) -> bool {
         self.style_view().nodes.namespace_uri(id) == Some(HTML_NAMESPACE)
     }
@@ -455,6 +378,9 @@ impl Dom {
             return false;
         }
         let before = self.option_selectedness(id);
+        if selected != Some(before) {
+            self.selects.forget_selection(id);
+        }
         self.update_control_state(id, |state| {
             state.selected = selected;
             if let Some(dirty) = dirty {
@@ -1000,7 +926,7 @@ impl<'a> StyleView<'a> {
         if let Some(selected) = self.presented_bool(id, "data-trust-selected") {
             return selected;
         }
-        self.default_option_selectedness(id)
+        self.nodes.null_attr(id, "selected").is_some()
     }
     /// HTML #option-element-nearest-ancestor-select.
     pub(super) fn option_nearest_select(&self, id: NodeId) -> Option<NodeId> {
@@ -1014,7 +940,7 @@ impl<'a> StyleView<'a> {
                 continue;
             }
             match self.tag_name(ancestor) {
-                Some("datalist" | "hr" | "option") => return None,
+                Some("datalist" | "hr" | "option" | "selectedcontent") => return None,
                 Some("optgroup") => {
                     if optgroup {
                         return None;
@@ -1054,8 +980,10 @@ impl<'a> StyleView<'a> {
                 }
                 nested
             };
-            let skip =
-                matches!(tag, Some("select" | "hr" | "option" | "datalist")) || nested_optgroup;
+            let skip = matches!(
+                tag,
+                Some("select" | "hr" | "option" | "datalist" | "selectedcontent")
+            ) || nested_optgroup;
             node = if !skip && let Some(child) = self.nodes.first_child_of(current) {
                 Some(child)
             } else {
@@ -1080,14 +1008,18 @@ impl<'a> StyleView<'a> {
     }
     /// HTML #concept-option-disabled.
     pub(super) fn option_disabled(&self, id: NodeId) -> bool {
-        if self.attr(id, "disabled").is_some() {
+        if self.nodes.null_attr(id, "disabled").is_some() {
             return true;
         }
         let mut current = self.nodes.parent_of(id);
         while let Some(ancestor) = current {
+            if self.nodes.namespace_uri(ancestor) != Some(HTML_NAMESPACE) {
+                current = self.nodes.parent_of(ancestor);
+                continue;
+            }
             match self.tag_name(ancestor) {
                 Some("select" | "hr" | "datalist" | "option") => return false,
-                Some("optgroup") => return self.attr(ancestor, "disabled").is_some(),
+                Some("optgroup") => return self.nodes.null_attr(ancestor, "disabled").is_some(),
                 _ => {}
             }
             current = self.nodes.parent_of(ancestor);
@@ -1097,51 +1029,14 @@ impl<'a> StyleView<'a> {
     /// HTML #concept-select-size.
     pub(super) fn select_display_size(&self, select: NodeId) -> usize {
         match self
-            .attr(select, "size")
+            .nodes
+            .null_attr(select, "size")
             .and_then(parse_non_negative_integer)
         {
             Some(size) if size > 0 => size,
-            _ if self.attr(select, "multiple").is_some() => 4,
+            _ if self.nodes.null_attr(select, "multiple").is_some() => 4,
             _ => 1,
         }
-    }
-    /// The selectedness an untouched option has: the selected attribute's
-    /// presence after its select's selectedness setting algorithm
-    /// (HTML #selectedness-setting-algorithm).
-    fn default_option_selectedness(&self, id: NodeId) -> bool {
-        let attribute = self.attr(id, "selected").is_some();
-        let Some(select) = self.option_nearest_select(id) else {
-            return attribute;
-        };
-        if self.attr(select, "multiple").is_some() {
-            return attribute;
-        }
-        let options = self.select_options(select);
-        // Once script has set any option's selectedness, the platform keeps
-        // the select's states and runs the algorithm itself.
-        if options.iter().any(|option| {
-            self.state
-                .element_states
-                .get(option)
-                .is_some_and(|s| s.selected.is_some())
-        }) {
-            return attribute;
-        }
-        let selected: Vec<NodeId> = options
-            .iter()
-            .copied()
-            .filter(|&option| self.attr(option, "selected").is_some())
-            .collect();
-        if selected.is_empty() {
-            if self.select_display_size(select) != 1 {
-                return false;
-            }
-            return options
-                .into_iter()
-                .find(|&option| !self.option_disabled(option))
-                == Some(id);
-        }
-        selected.last() == Some(&id)
     }
     pub(super) fn textarea_api_value(&self, id: NodeId) -> String {
         let raw = if let Some(raw) = self
