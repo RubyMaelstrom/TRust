@@ -2488,30 +2488,65 @@ pub(crate) fn external_resources_at(
     external_resources_in(&dom)
 }
 
-pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
-    // HTML #render-blocking-mechanism / #link-type-stylesheet: capture
-    // parser-time eligibility before the complete DOM reaches the page actor.
-    // Head children are encountered before the parser creates the body. A
-    // stylesheet is implicitly eligible; scripts require blocking=render.
-    let blocks = |node, sheet| {
-        let mut parent = dom.node(node).parent;
-        let mut in_head = false;
-        while let Some(id) = parent {
-            if dom.tag_name(id) == Some("head") {
-                in_head = true;
-                break;
+/// HTML #render-blocking-mechanism, #link-type-stylesheet and
+/// #prepare-the-script-element. Snapshot this at request setup, before a body
+/// appears or the author changes media/blocking. The preload scanner and
+/// prebuilt parser can see nodes the parser has not reached (below watermark).
+pub(crate) fn resource_render_blocking(
+    dom: &Dom,
+    node: usize,
+    parser_inserted: bool,
+    watermark: usize,
+) -> bool {
+    let implicit = parser_inserted
+        && match dom.tag_name(node) {
+            Some("link" | "style") => true,
+            Some("script") => {
+                dom.script_kind(node) == Some(ScriptKind::Classic)
+                    && dom.attr(node, "async").is_none()
+                    && dom.attr(node, "defer").is_none()
             }
-            parent = dom.node(id).parent;
-        }
-        in_head
-            && (sheet
-                || dom.attr(node, "blocking").is_some_and(|tokens| {
-                    tokens
-                        .split_ascii_whitespace()
-                        .any(|token| token.eq_ignore_ascii_case("render"))
-                }))
-            && (!sheet || dom.media_matches(dom.attr(node, "media").unwrap_or("all")))
+            _ => false,
+        };
+    if !implicit && !has_render_token(dom, node) {
+        return false;
+    }
+    let Some(document) = dom.owner_document(node) else {
+        return false;
     };
+    if dom.document_content_type(document) != "text/html" || !dom.is_html_element(node) {
+        return false;
+    }
+    if matches!(dom.tag_name(node), Some("link" | "style"))
+        && (dom.attr(node, "disabled").is_some()
+            || dom
+                .attr(node, "media")
+                .is_some_and(|media| !media.is_empty() && !dom.media_matches(media)))
+    {
+        return false;
+    }
+    let body = dom
+        .child_iter(document)
+        .find(|&id| dom.tag_name(id).is_some())
+        .filter(|&id| dom.is_html_element(id) && dom.tag_name(id) == Some("html"))
+        .and_then(|root| {
+            dom.child_iter(root).find(|&id| {
+                matches!(dom.tag_name(id), Some("body" | "frameset")) && dom.is_html_element(id)
+            })
+        });
+    body.is_none_or(|id| parser_inserted && node < id && id < watermark)
+}
+
+pub(crate) fn has_render_token(dom: &Dom, node: usize) -> bool {
+    dom.attr(node, "blocking").is_some_and(|tokens| {
+        tokens
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("render"))
+    })
+}
+
+pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
+    let blocks = |node| resource_render_blocking(dom, node, true, usize::MAX);
     let mut scripts = Vec::new();
     let mut sheets = Vec::new();
     let mut modules = Vec::new();
@@ -2528,7 +2563,7 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
                 source: source.to_owned(),
                 cross_origin: dom.attr(node, "crossorigin").map(str::to_string),
                 initiator: "script",
-                render_blocking: blocks(node, false),
+                render_blocking: blocks(node),
                 charset: dom.attr(node, "charset").map(str::to_string),
                 referrer_policy: dom
                     .attr(node, "referrerpolicy")
@@ -2560,8 +2595,8 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
                 (_, Some("script")) => "script",
                 _ => "other",
             },
-            render_blocking: kind == ExternalResourceKind::Sheet && blocks(node, true)
-                || tag == Some("script") && blocks(node, false),
+            render_blocking: (kind == ExternalResourceKind::Sheet || tag == Some("script"))
+                && blocks(node),
             charset: dom.attr(node, "charset").map(str::to_string),
             // SVG `use` has no referrerpolicy attribute.
             referrer_policy: matches!(tag, Some("link" | "script"))

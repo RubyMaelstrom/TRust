@@ -7087,7 +7087,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return parserDocumentURL(g.document) || locState.href;
     };
     trust.parserLoadLink = function (id) {
-        maybeLoadStylesheet(wrap(id));
+        maybeLoadStylesheet(wrap(id), true);
     };
     trust.parserFrameInserted = function (id) {
         const frame = wrap(id);
@@ -22619,7 +22619,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (parserBlocking) internalsFor(script).legacyFrameParserBlocking = true;
                 pendingResources++;
                 waitForFrameResource(script, function () {
-                    __dom_run_injected_script(nodeIds.get(script));
+                    __dom_run_injected_script(nodeIds.get(script), true);
                 }, function () {
                     pendingResources--;
                     if (!active()) return;
@@ -22654,7 +22654,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (type === "suppressed") { markScriptStarted(script); continue; }
                     if (type === "importmap" || type === "speculationrules") {
                         markScriptStarted(script);
-                        __dom_run_injected_script(nodeIds.get(script));
+                        __dom_run_injected_script(nodeIds.get(script), true);
                         continue;
                     }
                     const module = type === "module";

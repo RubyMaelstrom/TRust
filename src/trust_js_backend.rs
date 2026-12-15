@@ -6956,8 +6956,11 @@ mod desktop {
             let module = kind == ScriptKind::Module;
             if kind.is_metadata() {
                 page.engine.scope(|cx| {
-                    let _ =
-                        host_run_injected_script(cx, Value::Undefined, &[Value::Num(node as f64)]);
+                    let _ = host_run_injected_script(
+                        cx,
+                        Value::Undefined,
+                        &[Value::Num(node as f64), Value::Bool(true)],
+                    );
                 });
                 continue;
             }
@@ -7022,9 +7025,13 @@ mod desktop {
                     )
                 });
             } else if let Err(message) = page.engine.scope(|cx| {
-                host_run_injected_script(cx, Value::Undefined, &[Value::Num(node as f64)])
-                    .map(|_| ())
-                    .map_err(|error| describe_throw(cx, error, "prepare parser script"))
+                host_run_injected_script(
+                    cx,
+                    Value::Undefined,
+                    &[Value::Num(node as f64), Value::Bool(true)],
+                )
+                .map(|_| ())
+                .map_err(|error| describe_throw(cx, error, "prepare parser script"))
             }) {
                 page.outcome.errors.push(message);
                 continue;
@@ -7407,7 +7414,7 @@ mod desktop {
         /// identity against the current insertion position.
         fn note_render_blocking_script(&mut self, page: &TrustJsPage, node: usize) {
             let dom = page.dom.borrow();
-            if !Self::has_render_token(&dom, node) {
+            if !crate::js::has_render_token(&dom, node) {
                 return;
             }
             let Some(state) = page.engine.host::<HostState>() else {
@@ -7427,14 +7434,6 @@ mod desktop {
             let root = dom.document_element()?;
             dom.child_iter(root)
                 .find(|&node| matches!(dom.tag_name(node), Some("body" | "frameset")))
-        }
-
-        fn has_render_token(dom: &Dom, node: usize) -> bool {
-            dom.attr(node, "blocking").is_some_and(|tokens| {
-                tokens
-                    .split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("render"))
-            })
         }
 
         fn render_deadline(&self, page: &TrustJsPage) -> Option<Instant> {
@@ -7461,7 +7460,9 @@ mod desktop {
                 return None;
             }
             let still_blocked = self.render_blocking_scripts.iter().any(|&node| {
-                dom.is_valid(node) && dom.is_connected(node) && Self::has_render_token(&dom, node)
+                dom.is_valid(node)
+                    && dom.is_connected(node)
+                    && crate::js::has_render_token(&dom, node)
             });
             (!still_blocked).then_some(deadline)
         }
@@ -25672,6 +25673,7 @@ fn spawn_resource_fetch<'s>(
     node_id: usize,
     kind: TrustJsResourceKind,
     mut request: crate::http::Request,
+    parser_inserted: bool,
 ) -> bool {
     let started = crate::performance::now_ms();
     let name = request.url.to_string();
@@ -25751,7 +25753,17 @@ fn spawn_resource_fetch<'s>(
         (shared, false)
     };
     let trace_fetch = std::env::var_os("TRUST_TRACE_FETCH").is_some();
-    let environment = dom_fallback_encoding(&host_dom(ctx).borrow(), node_id);
+    let watermark = ctx
+        .host::<HostState>()
+        .map_or(0, |state| state.parser.watermark);
+    let (environment, render_blocking) = {
+        let dom = host_dom(ctx);
+        let dom = dom.borrow();
+        (
+            dom_fallback_encoding(&dom, node_id),
+            crate::js::resource_render_blocking(&dom, node_id, parser_inserted, watermark),
+        )
+    };
     let cors_mode = credentials.is_some();
     // A module script's descendants are fetched when its own fetch completes
     // (`speculate_module_graph`), as `speculate_engine_imports` permits.
@@ -25775,7 +25787,7 @@ fn spawn_resource_fetch<'s>(
         .unwrap_or_default();
     cache.spawn(&handle, async move {
         let mut response_url = request.url.clone();
-        let (result, timing) = match shared {
+        let (result, mut timing) = match shared {
             Some((shared, preloaded)) => match shared.await {
                 Ok(response) => {
                     let timing = if preloaded {
@@ -25832,6 +25844,9 @@ fn spawn_resource_fetch<'s>(
                 ),
             },
         };
+        if let Some(entry) = &mut timing {
+            entry.timing.render_blocking = render_blocking;
+        }
         let (text, sheet) = match &result {
             Some((status, content_type, body, headers))
                 if matches!(kind, TrustJsResourceKind::Stylesheet(_))
@@ -26193,7 +26208,9 @@ fn host_run_injected_script<'s>(
         };
         match request {
             Some(request) => {
-                if !spawn_resource_fetch(ctx, node_id, kind, request) {
+                let parser_inserted =
+                    matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
+                if !spawn_resource_fetch(ctx, node_id, kind, request, parser_inserted) {
                     queue_resource_error(ctx, node_id, kind, src);
                 }
             }
@@ -26311,7 +26328,7 @@ fn host_load_injected_stylesheet<'s>(
     let request = prepare_element_request(ctx, node_id, &href, "style", false);
     match request {
         Some(request) => {
-            if !spawn_resource_fetch(ctx, node_id, kind, request) {
+            if !spawn_resource_fetch(ctx, node_id, kind, request, use_parsed_sheet) {
                 queue_resource_error(ctx, node_id, kind, href);
             }
         }

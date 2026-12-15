@@ -77,6 +77,7 @@ async fn resource_timing_element_fetches_keep_native_measurements_and_completion
           check(e.responseStatus===200 && e.decodedBodySize>0,path+' real response');return e;};
         check(parserTimingVisible,'parser script entry before execution');
         check(entry('/parser.js','script').transferSize>0,'parser preload retains network timing');
+        check(entry('/parser.js','script').renderBlockingStatus==='blocking','parser script blocks');
         check(entry('/main.css','css').renderBlockingStatus==='blocking','head sheet blocks');
         check(entry('/print.css','css').renderBlockingStatus==='non-blocking','unmatched media does not block');
         check(entry('/module.js','script').transferSize>0,'module preload retains network timing');
@@ -84,7 +85,7 @@ async fn resource_timing_element_fetches_keep_native_measurements_and_completion
         const observed=[];const observer=new PerformanceObserver(list=>observed.push(...list.getEntries()));
         observer.observe({type:'resource'});
         await new Promise((resolve,reject)=>{const s=document.createElement('script');s.src='/dynamic.js';
-          s.onload=()=>{try{entry('/dynamic.js','script');check(dynamicTimingVisible,'dynamic entry before execution');resolve()}catch(e){reject(e)}};
+          s.onload=()=>{try{check(entry('/dynamic.js','script').renderBlockingStatus==='non-blocking','late script');check(dynamicTimingVisible,'dynamic entry before execution');resolve()}catch(e){reject(e)}};
           s.onerror=reject;document.head.appendChild(s)});
         await new Promise((resolve,reject)=>{const l=document.createElement('link');l.rel='stylesheet';l.href='/dynamic.css';
           l.onload=()=>{try{check(entry('/dynamic.css','css').renderBlockingStatus==='non-blocking','late sheet');resolve()}catch(e){reject(e)}};

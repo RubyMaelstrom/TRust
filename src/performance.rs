@@ -474,6 +474,8 @@ mod tests {
             <link rel='stylesheet' href='/head'><link rel='stylesheet' href='/wide' media='(min-width:900px)'>
             <link rel='stylesheet' href='/density' media='(min-resolution:2dppx)'>
             <script src='/plain'></script><script blocking='RENDER other' src='/explicit'></script>
+            <script defer src='/defer'></script><script async src='/async'></script>
+            <script type='module' src='/es'></script><script type='module' blocking='render' src='/es-blocking'></script>
             <link rel='modulepreload' href='/module'>
             </head><body><link rel='stylesheet' href='/body'><script blocking='render' src='/late'></script>"#,
             640.0,
@@ -483,11 +485,43 @@ mod tests {
         let get = |name| resources.iter().find(|r| r.source == name).unwrap();
         assert!(get("/head").render_blocking);
         assert!(get("/explicit").render_blocking);
-        for name in ["/wide", "/density", "/plain", "/module", "/body", "/late"] {
+        assert!(get("/plain").render_blocking);
+        assert!(get("/es-blocking").render_blocking);
+        for name in [
+            "/wide", "/density", "/defer", "/async", "/es", "/module", "/body", "/late",
+        ] {
             assert!(!get(name).render_blocking, "{name}");
         }
         assert_eq!(get("/head").initiator, "css");
         assert_eq!(get("/module").initiator, "script");
+    }
+
+    #[test]
+    fn resource_timing_reads_blocking_when_fetch_starts_in_its_own_document() {
+        // HTML #render-blocking-mechanism. A dynamic resource in head can
+        // be added only while the HTML document is still without a body.
+        let mut dom = crate::dom::Dom::parse_document(
+            "<head><script id=s blocking=render></script><link id=l rel='alternate stylesheet' title='alt'><body id=b>",
+        );
+        let script = dom.get_by_id("s").unwrap();
+        let link = dom.get_by_id("l").unwrap();
+        let body = dom.get_by_id("b").unwrap();
+        let blocks = |dom: &crate::dom::Dom, node, parser| {
+            crate::js::resource_render_blocking(dom, node, parser, 0)
+        };
+        assert!(!blocks(&dom, script, false));
+        assert!(!blocks(&dom, link, true));
+        dom.detach(body);
+        assert!(blocks(&dom, script, false));
+        assert!(!blocks(&dom, link, false));
+        // #link-type-stylesheet excludes disabled links at request
+        // setup. The alternate flag is assigned to the resulting sheet.
+        assert!(blocks(&dom, link, true));
+        dom.set_attr(link, "disabled", "");
+        assert!(!blocks(&dom, link, true));
+        let xml = dom.create_document("application/xhtml+xml");
+        dom.append(xml, script);
+        assert!(!blocks(&dom, script, true));
     }
 
     #[test]

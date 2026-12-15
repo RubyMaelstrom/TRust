@@ -538,7 +538,10 @@ impl BufferedParser {
         self.blocking_sheets.borrow_mut().push(sheet);
         // HTML #block-rendering admits a parser-created applicable style
         // sheet before this Document has a body.
-        if self.child_context.is_none() && ParserTasks::body(dom).is_none() {
+        let node = match sheet {
+            BlockingSheet::Style(node) | BlockingSheet::Link { node, .. } => node,
+        };
+        if self.child_context.is_none() && crate::js::resource_render_blocking(dom, node, true, 0) {
             self.render_blocking_sheets.borrow_mut().push(sheet);
         }
     }
@@ -612,9 +615,11 @@ impl BufferedParser {
             return;
         }
         if inline.is_none() {
-            if let Err(error) =
-                host_run_injected_script(ctx, Value::Undefined, &[Value::Num(node as f64)])
-            {
+            if let Err(error) = host_run_injected_script(
+                ctx,
+                Value::Undefined,
+                &[Value::Num(node as f64), Value::Bool(true)],
+            ) {
                 let message = describe_throw(ctx, error, "prepare parser script");
                 host_push_injected_error(ctx, message);
                 return;
