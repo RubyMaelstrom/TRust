@@ -358,7 +358,7 @@ impl VideoFrame {
     }
 
     #[inline]
-    fn sample(&self, x: usize, y: usize) -> (u32, u32, u32) {
+    pub(crate) fn sample(&self, x: usize, y: usize) -> (u32, u32, u32) {
         let x = x.min(self.width as usize - 1);
         let y = y.min(self.height as usize - 1);
         let luma = read(&self.planes[0], y * self.planes[0].stride + x);

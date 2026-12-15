@@ -481,10 +481,11 @@ fn pixels<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Value<'s> {
         .host_mut::<HostState>()
         .and_then(|state| state.image_payloads.get(&token))
         .map(|payload| payload.bytes.clone());
-    let Some(image) = bytes.and_then(|bytes| crate::img::decode_graphical(&bytes).ok()) else {
-        return Value::Null;
-    };
-    ctx.make_uint8array(&image.rgba).unwrap_or(Value::Null)
+    let ignore_profile = args.get(2).and_then(Value::as_num_opt) == Some(1.);
+    let flip = args.get(3).and_then(Value::as_num_opt) == Some(1.);
+    bytes
+        .and_then(|b| super::image_bitmap_host::loaded(ctx, &b, ignore_profile, flip))
+        .unwrap_or(Value::Null)
 }
 
 /// The element task that completed an image request either made it the

@@ -78,6 +78,17 @@
     document.getElementById("matrix").setAttribute("values", "0 0 0 0 0  0 0 0 0 0  0 0 0 0 1  0 0 0 1 0");
     check(near(fill("url(#green)"), [0, 0, 255, 255]), "a changed SVG filter is used by the next draw");
     check(near(fill("url(#green) invert(1)"), [255, 255, 0, 255]), "references chain with functions");
+    // A referenced filter on a wide canvas works in sRGB and feeds the
+    // following function before conversion back to the context's space.
+    for (const colorType of ["float16", "unorm8"]) {
+        const w = document.createElement("canvas");
+        w.width = w.height = 4;
+        const x = w.getContext("2d", {colorType, colorSpace: "display-p3"});
+        x.filter = "url(#green) invert(1)";
+        x.fillStyle = "red"; x.fillRect(0,0,4,4);
+        const sample = x.getImageData(1,1,1,1,{colorSpace:"srgb"}).data;
+        check(near(sample, [255,255,0,255], 6), "wide filtered pixel " + colorType + " " + sample);
+    }
     // A missing reference ignores the whole chain; an external document that
     // is not loaded draws without filtering.
     check(near(fill("invert(1) url(#missing)"), [255, 0, 0, 255]), "missing reference");

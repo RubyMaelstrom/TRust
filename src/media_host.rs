@@ -113,6 +113,19 @@ pub(super) struct MediaHost {
 }
 
 impl MediaHost {
+    /// Only a surface owned by this agent and this element can supply a
+    /// frame. Treat unknown response state as opaque until CORS is known.
+    pub(super) fn canvas_frame(
+        &self,
+        node: usize,
+        raw: bool,
+    ) -> Option<(crate::canvas::Bitmap, bool)> {
+        let entry = self.players.values().find(|entry| entry.node == node)?;
+        let (frame, _) = entry.player.surface().current()?;
+        let clean = entry.taint.opaque() == Some(false);
+        Some((super::image_bitmap_host::video(&frame, raw)?, clean))
+    }
+
     /// Whether a media element of the page has a player: live playback the
     /// page's actor must keep.
     pub(super) fn has_players(&self) -> bool {

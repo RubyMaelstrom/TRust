@@ -1090,16 +1090,8 @@ impl CanvasImage {
     pub(crate) fn data_url(&self) -> Option<String> {
         self.encoded
             .get_or_init(|| {
-                use image::ImageEncoder as _;
-                let mut encoded = Vec::new();
-                image::codecs::png::PngEncoder::new(&mut encoded)
-                    .write_image(
-                        &self.image.rgba,
-                        self.image.width,
-                        self.image.height,
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .ok()?;
+                let encoded =
+                    crate::canvas::png8(&self.image.rgba, self.image.width, self.image.height, 0)?;
                 Some(format!(
                     "data:image/png;base64,{}",
                     crate::img::base64_encode(&encoded)

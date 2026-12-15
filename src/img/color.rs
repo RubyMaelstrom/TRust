@@ -452,6 +452,56 @@ impl Cms {
     }
 }
 
+/// CSS Color 4 #tagged-images. A display preview can project into sRGB.
+/// A canvas source must survive a later conversion to Display P3. For
+/// RGB matrix/TRC profiles apply the linearization curves and relative
+/// colorimetric transform in floating point, leaving negative and extended
+/// components intact. ICC.1:2022 §§8.4.3, 8.10.2 give LUTs precedence.
+pub(crate) struct LinearRgb {
+    matrix: moxcms::Matrix3d,
+    curves: [Box<dyn moxcms::ToneCurveEvaluator + Send + Sync>; 3],
+}
+impl LinearRgb {
+    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let v = std::array::from_fn(|i| f64::from(self.curves[i].evaluate_value(rgb[i])));
+        self.matrix
+            .mul_vector(moxcms::Vector3d { v })
+            .v
+            .map(|x| x as f32)
+    }
+}
+
+impl Conversion {
+    pub(crate) fn linear_rgb(&self) -> Option<LinearRgb> {
+        let Kind::Cms(cms) = &self.kind else {
+            return None;
+        };
+        let p = &cms.source;
+        if cms.gray
+            || cms.narrow_range
+            || p.pcs != DataColorSpace::Xyz
+            || p.lut_a_to_b_colorimetric.is_some()
+            || p.lut_a_to_b_perceptual.is_some()
+        {
+            return None;
+        }
+        let matrix = p.transform_matrix(&ColorProfile::new_srgb());
+        let det = matrix.determinant()?;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let curve = |trc: &Option<ToneReprCurve>| trc.as_ref()?.make_linear_evaluator().ok();
+        Some(LinearRgb {
+            matrix,
+            curves: [
+                curve(&p.red_trc)?,
+                curve(&p.green_trc)?,
+                curve(&p.blue_trc)?,
+            ],
+        })
+    }
+}
+
 impl Conversion {
     /// Convert a decoded image to sRGB. The result keeps an 8-bit, 16-bit
     /// or floating-point representation as the source had.
@@ -525,7 +575,7 @@ fn unit_to_u16(value: f32) -> u16 {
 /// (hundreds of KiB) and their LUT transforms are costly to prepare.
 const CMYK_CACHE_ENTRIES: usize = 4;
 
-/// A conversion of CMYK samples to sRGB through a CMYK ICC profile (an
+/// A conversion of CMYK samples to an RGB space through a CMYK ICC profile (an
 /// output or input profile whose data colour space is CMYK). Samples are
 /// ICC device values: 0 is no colorant and 255 full coverage.
 pub(crate) struct CmykConversion {
@@ -540,12 +590,21 @@ pub(crate) fn is_cmyk_profile(profile: &[u8]) -> bool {
 
 /// The prepared conversion of a CMYK ICC profile tag, or `None` when the
 /// profile is invalid or not CMYK.
-pub(crate) fn cmyk_conversion(tag: &Tag) -> Option<Arc<CmykConversion>> {
+pub(crate) fn cmyk_conversion(tag: &Tag, p3: bool) -> Option<Arc<CmykConversion>> {
     static CACHE: Cache<CmykConversion> = Mutex::new(Vec::new());
-    cached(&CACHE, CMYK_CACHE_ENTRIES, tag, prepare_cmyk)
+    static WIDE: Cache<CmykConversion> = Mutex::new(Vec::new());
+    if p3 {
+        cached(&WIDE, CMYK_CACHE_ENTRIES, tag, |tag| {
+            prepare_cmyk(tag, ColorProfile::new_display_p3())
+        })
+    } else {
+        cached(&CACHE, CMYK_CACHE_ENTRIES, tag, |tag| {
+            prepare_cmyk(tag, ColorProfile::new_srgb())
+        })
+    }
 }
 
-fn prepare_cmyk(tag: &Tag) -> Option<CmykConversion> {
+fn prepare_cmyk(tag: &Tag, target: ColorProfile) -> Option<CmykConversion> {
     let Tag::Icc(bytes) = tag else {
         return None;
     };
@@ -556,18 +615,13 @@ fn prepare_cmyk(tag: &Tag) -> Option<CmykConversion> {
     // moxcms takes CMYK in the four-channel RGBA layout; RGB output keeps
     // K from being treated as alpha.
     let rgb8 = profile
-        .create_transform_8bit(
-            Layout::Rgba,
-            &ColorProfile::new_srgb(),
-            Layout::Rgb,
-            options(),
-        )
+        .create_transform_8bit(Layout::Rgba, &target, Layout::Rgb, options())
         .ok()?;
     Some(CmykConversion { rgb8 })
 }
 
 impl CmykConversion {
-    /// Convert interleaved CMYK pixels to interleaved sRGB (`rgb` holds
+    /// Convert interleaved CMYK pixels to interleaved RGB (`rgb` holds
     /// three bytes for every four of `cmyk`).
     pub(crate) fn convert(&self, cmyk: &[u8], rgb: &mut [u8]) -> bool {
         self.rgb8.transform(cmyk, rgb).is_ok()

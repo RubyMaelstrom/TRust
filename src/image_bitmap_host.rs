@@ -2,6 +2,7 @@
 //! Local WHATWG snapshot e5071a20 (2026-09-06). Bitmap bytes stay in privately
 //! rooted JS typed arrays, so closing or collecting a bitmap releases its storage.
 use super::{Ctx, Value, host_arg_string};
+use crate::canvas::Format;
 use image::{ImageDecoder, RgbaImage, imageops::FilterType};
 
 const MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -13,19 +14,26 @@ fn byte_len(width: u32, height: u32) -> Option<usize> {
     (width != 0 && height != 0 && size <= MAX_BYTES).then_some(size)
 }
 
-fn decode(bytes: &[u8], from_image: bool) -> Option<RgbaImage> {
+fn decode(bytes: &[u8], from_image: bool, ignore_profile: bool) -> Option<Pixels> {
     // AVIF's transformative properties (clap, irot, imir) are part of
     // producing its image, not EXIF-style orientation metadata, so they apply
     // whatever `imageOrientation` says.
     if let Some(image) = crate::img::decode_avif_rgba(bytes, MAX_BYTES as u64) {
         let image = image.ok()?;
         byte_len(image.width(), image.height())?;
-        return Some(image);
+        return Some(Pixels::rgba((image, false), Format::default()));
+    }
+    if let Some(result) = crate::img::decode_canvas_svg(bytes) {
+        let (image, space) = result.ok()?;
+        byte_len(image.width(), image.height())?;
+        return Some(Pixels::rgba((image, false), Format::new(space, false)));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
-    let mut limits = image::Limits::default();
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let png = reader.format() == Some(image::ImageFormat::Png);
+    let mut limits = crate::img::raster_limits();
     limits.max_alloc = Some(MAX_BYTES as u64);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
@@ -36,44 +44,352 @@ fn decode(bytes: &[u8], from_image: bool) -> Option<RgbaImage> {
     } else {
         image::metadata::Orientation::NoTransforms
     };
+    // CSS Color 4 #tagged-images. Keep out-of-gamut components when
+    // decoding a canvas source. The page's sRGB display preview has
+    // already been projected to the narrower display gamut.
+    let tag = if ignore_profile {
+        None
+    } else if png {
+        crate::img::color::png_tag(bytes)
+    } else {
+        crate::img::color::icc_tag(decoder.icc_profile().ok().flatten())
+    };
+    // JPEG decoders normally discard K in their fallback RGB projection.
+    // Transform the original device values into the widest 2D output space
+    // before the narrower presentation path can clip the cyan primary.
+    if jpeg
+        && matches!(&tag, Some(crate::img::color::Tag::Icc(profile)) if crate::img::color::is_cmyk_profile(profile))
+        && let Some(image) =
+            crate::img::jpeg_cmyk::decode(bytes, crate::img::MAX_DIMENSION, MAX_BYTES as u64, true)
+    {
+        let mut image = image::DynamicImage::ImageRgb8(image);
+        image.apply_orientation(orientation);
+        return Some(Pixels::rgba(
+            (image.into_rgba8(), false),
+            Format::new(2, false),
+        ));
+    }
+    let conversion = tag.as_ref().and_then(crate::img::color::conversion);
     let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
-    Some(image.into_rgba8())
+    let (width, height) = (image.width(), image.height());
+    let matrix = conversion.as_ref().and_then(|cms| cms.linear_rgb());
+    if matrix.is_none()
+        && let Some(cms) = conversion
+    {
+        image = cms.apply_image(image);
+    }
+    if matrix.is_some() || image.color().bytes_per_pixel() > image.color().channel_count() {
+        let format = Format::new(u8::from(matrix.is_some()), true);
+        let len = format.len(width, height)?;
+        let mut bytes = Vec::with_capacity(len);
+        for p in image.into_rgba16().into_raw().as_chunks::<4>().0 {
+            let [r, g, b, a] = p.map(|v| f32::from(v) / 65535.);
+            let rgb = [r, g, b];
+            let [r, g, b] = matrix.as_ref().map_or(rgb, |m| m.apply(rgb));
+            for value in [r, g, b, a] {
+                bytes.extend_from_slice(&half::f16::from_f32(value).to_ne_bytes());
+            }
+        }
+        return Some(Pixels {
+            width,
+            height,
+            format,
+            bytes,
+            pre: false,
+        });
+    }
+    Some(Pixels::rgba((image.into_rgba8(), false), Format::default()))
+}
+
+/// HTML #imagesources / #dom-createimagebitmap. Snapshot the presented frame,
+/// without the player's controls, poster, subtitles or CSS transforms. The
+/// field dimensions include any sample-aspect-ratio correction.
+pub(super) fn video(
+    frame: &crate::media::frame::VideoFrame,
+    raw: bool,
+) -> Option<crate::canvas::Bitmap> {
+    use crate::img::color::{Tag, conversion};
+    let (w, h) = (frame.width, frame.height);
+    let (width, height) = (frame.display_width, frame.display_height);
+    byte_len(w, h)?;
+    byte_len(width, height)?;
+    if !frame.valid() {
+        return None;
+    }
+    // H.273 (2024) §§8.1-8.3. The Y'CbCr matrix already expands the
+    // quantization range, so the RGB input to the transfer curve is full.
+    let cms = if raw {
+        None
+    } else {
+        conversion(&Tag::Cicp {
+            primaries: frame.color.primaries,
+            transfer: frame.color.transfer,
+            full_range: true,
+            peak: None,
+        })
+    };
+    let mut source = if frame.bit_depth == 8 && cms.is_none() {
+        let (rgba, _, _) = frame.to_rgba(1)?;
+        Pixels {
+            width: w,
+            height: h,
+            bytes: rgba,
+            format: Format::default(),
+            pre: true,
+        }
+    } else {
+        let matrix = cms.as_ref().and_then(|profile| profile.linear_rgb());
+        let format = Format::new(u8::from(matrix.is_some()), true);
+        let mut bytes = vec![0; format.len(w, h)?];
+        let rows = frame.rgb_rows();
+        let mut line = vec![0.; w as usize * 3];
+        for (y, row) in bytes.chunks_exact_mut(w as usize * 8).enumerate() {
+            for (x, rgb) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let (l, u, v) = frame.sample(x, y);
+                *rgb = rows.map(|[a, b, c, d]| {
+                    (l as f32 * a + u as f32 * b + v as f32 * c + d).clamp(0., 1.)
+                });
+            }
+            if matrix.is_none()
+                && let Some(cms) = &cms
+            {
+                cms.apply_rgb_f32(&mut line);
+            }
+            for (pixel, &rgb) in row
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(line.as_chunks::<3>().0)
+            {
+                let [r, g, b] = matrix.as_ref().map_or(rgb, |m| m.apply(rgb));
+                format.store(pixel, [r, g, b, 1.]);
+            }
+        }
+        Pixels {
+            width: w,
+            height: h,
+            bytes,
+            format,
+            pre: true,
+        }
+    };
+    if (w, h) != (width, height) {
+        source = source.formatted(&[
+            0.,
+            0.,
+            f64::NAN,
+            f64::NAN,
+            width.into(),
+            height.into(),
+            0.,
+            -1.,
+            1.,
+        ])?;
+    }
+    crate::canvas::Bitmap::from_bytes(width, height, source.format, source.bytes)
+}
+
+/// HTML image records keep compressed data until the first pixel consumer.
+/// A decoder unsupported by the bitmap path (e.g. SVG) uses the browser's
+/// ordinary graphical decoder and its existing safety checks.
+pub(super) fn loaded<'s>(
+    ctx: &mut Ctx<'s>,
+    bytes: &[u8],
+    ignore_profile: bool,
+    flip: bool,
+) -> Option<Value<'s>> {
+    let (samples, format) = if let Some(pixels) = decode(bytes, !flip, ignore_profile) {
+        (ctx.make_uint8array(&pixels.bytes).ok()?, pixels.format)
+    } else {
+        let image = crate::img::decode_graphical(bytes).ok()?;
+        (ctx.make_uint8array(&image.rgba).ok()?, Format::default())
+    };
+    Some(ctx.make_array(vec![
+        samples,
+        Value::Num(f64::from(format.space)),
+        Value::Bool(format.half),
+    ]))
+}
+
+/// HTML #cropped-to-the-source-rectangle-with-formatting. Resolve the
+/// signed rectangle and output dimensions once for both sample formats.
+struct Plan {
+    x: i64,
+    y: i64,
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+    premultiplied: bool,
+}
+
+fn plan(size: (u32, u32), format: Format, input_premultiplied: bool, n: &[f64]) -> Option<Plan> {
+    if n.len() != 9 {
+        return None;
+    }
+    let (x, y, width, height) = if n[2].is_nan() {
+        (0, 0, size.0, size.1)
+    } else {
+        let (sx, sy, w, h) = (n[0] as i64, n[1] as i64, n[2] as i64, n[3] as i64);
+        (
+            sx.checked_add(w.min(0))?,
+            sy.checked_add(h.min(0))?,
+            u32::try_from(w.unsigned_abs()).ok()?,
+            u32::try_from(h.unsigned_abs()).ok()?,
+        )
+    };
+    if format.len(width, height)? == 0 {
+        return None;
+    }
+    let dimension = |v: f64, other: f64, d: u32, o: u32| {
+        if !v.is_nan() {
+            Some(v as u32)
+        } else if other.is_nan() {
+            Some(d)
+        } else {
+            u32::try_from((u64::from(d) * u64::from(other as u32)).div_ceil(u64::from(o))).ok()
+        }
+    };
+    let out_width = dimension(n[4], n[5], width, height)?;
+    let out_height = dimension(n[5], n[4], height, width)?;
+    if format.len(out_width, out_height)? == 0 {
+        return None;
+    }
+    let premultiplied = if n[7] < 0. {
+        input_premultiplied
+    } else {
+        n[7] != 0.
+    };
+    Some(Plan {
+        x,
+        y,
+        width,
+        height,
+        out_width,
+        out_height,
+        premultiplied,
+    })
+}
+
+struct Pixels {
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    format: Format,
+    pre: bool,
+}
+
+impl Pixels {
+    fn rgba((image, pre): (RgbaImage, bool), format: Format) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            bytes: image.into_raw(),
+            format,
+            pre,
+        }
+    }
+
+    fn formatted(self, n: &[f64]) -> Option<Self> {
+        let f = self.format;
+        if !f.half {
+            let image = RgbaImage::from_raw(self.width, self.height, self.bytes)?;
+            return Some(Self::rgba(format(image, self.pre, n)?, f));
+        }
+        let Plan {
+            x,
+            y,
+            width,
+            height,
+            out_width,
+            out_height,
+            premultiplied,
+        } = plan((self.width, self.height), f, self.pre, n)?;
+        let flip = n[6] != 0.;
+        let resize = width != out_width || height != out_height;
+        if !resize
+            && !flip
+            && x == 0
+            && y == 0
+            && width == self.width
+            && height == self.height
+            && self.pre == premultiplied
+        {
+            return Some(self);
+        }
+        // The byte image resizer would discard negative and HDR channels.
+        // Read the crop (transparent outside the source) without allocating
+        // a second potentially enormous intermediate surface.
+        let mut bytes = vec![0; f.len(out_width, out_height)?];
+        let get = |i: i64, j: i64| {
+            let col = x.saturating_add(i.clamp(0, i64::from(width) - 1));
+            let row = y.saturating_add(j.clamp(0, i64::from(height) - 1));
+            if col < 0 || col >= i64::from(self.width) || row < 0 || row >= i64::from(self.height) {
+                return [0.; 4];
+            }
+            let start = 8 * (row as usize * self.width as usize + col as usize);
+            f.load(&self.bytes[start..start + 8])
+        };
+        let sw = f64::from(width) / f64::from(out_width);
+        let sh = f64::from(height) / f64::from(out_height);
+        for row in 0..out_height {
+            let sy = (f64::from(if flip { out_height - 1 - row } else { row }) + 0.5) * sh;
+            for col in 0..out_width {
+                let sx = (f64::from(col) + 0.5) * sw;
+                let mut color = if !resize || n[8] == 0. {
+                    get(sx as i64, sy as i64)
+                } else {
+                    let lerp = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+                        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+                    };
+                    let (u, v) = ((sx - 0.5).floor() as i64, (sy - 0.5).floor() as i64);
+                    let line = |j| lerp(get(u, j), get(u + 1, j), (sx - 0.5 - u as f64) as f32);
+                    lerp(line(v), line(v + 1), (sy - 0.5 - v as f64) as f32)
+                };
+                if premultiplied != self.pre {
+                    let a = color[3];
+                    for c in &mut color[..3] {
+                        *c = if premultiplied {
+                            *c * a
+                        } else if a == 0. {
+                            0.
+                        } else {
+                            *c / a
+                        };
+                    }
+                }
+                let start = 8 * (row as usize * out_width as usize + col as usize);
+                f.store(&mut bytes[start..start + 8], color);
+            }
+        }
+        Some(Self {
+            width: out_width,
+            height: out_height,
+            bytes,
+            format: f,
+            pre: premultiplied,
+        })
+    }
 }
 
 /// `[sx, sy, sw, sh, resizeWidth, resizeHeight, flipY, alpha, quality]`.
 /// A missing rectangle/dimension is represented only by the private binding's NaN.
 fn format(mut input: RgbaImage, input_premultiplied: bool, n: &[f64]) -> Option<(RgbaImage, bool)> {
-    if n.len() != 9 {
-        return None;
-    }
-    let (x, y, width, height) = if n[2].is_nan() {
-        (0, 0, input.width(), input.height())
-    } else {
-        let (x, y, w, h) = (n[0] as i64, n[1] as i64, n[2] as i64, n[3] as i64);
-        (
-            x + w.min(0),
-            y + h.min(0),
-            u32::try_from(w.unsigned_abs()).ok()?,
-            u32::try_from(h.unsigned_abs()).ok()?,
-        )
-    };
-    byte_len(width, height)?;
-    let out_width = if !n[4].is_nan() {
-        n[4] as u32
-    } else if !n[5].is_nan() {
-        u32::try_from((width as u64 * n[5] as u64).div_ceil(height as u64)).ok()?
-    } else {
-        width
-    };
-    let out_height = if !n[5].is_nan() {
-        n[5] as u32
-    } else if !n[4].is_nan() {
-        u32::try_from((height as u64 * n[4] as u64).div_ceil(width as u64)).ok()?
-    } else {
-        height
-    };
-    byte_len(out_width, out_height)?;
+    let Plan {
+        x,
+        y,
+        width,
+        height,
+        out_width,
+        out_height,
+        premultiplied,
+    } = plan(
+        input.dimensions(),
+        Format::default(),
+        input_premultiplied,
+        n,
+    )?;
     if x != 0 || y != 0 || width != input.width() || height != input.height() {
         let mut cropped = RgbaImage::new(width, height);
         // Intersect before iterating: a distant crop is transparent, without a
@@ -107,11 +423,6 @@ fn format(mut input: RgbaImage, input_premultiplied: bool, n: &[f64]) -> Option<
     }
     // Preserve the source representation for default. Explicit alpha options
     // are applied once, including when the source is another ImageBitmap.
-    let premultiplied = if n[7] < 0. {
-        input_premultiplied
-    } else {
-        n[7] != 0.
-    };
     if premultiplied != input_premultiplied {
         for pixel in input.pixels_mut() {
             let alpha = pixel[3] as u32;
@@ -165,55 +476,74 @@ pub(super) fn call<'s>(
     let Some(bytes) = args.get(2).and_then(|v| ctx.typed_array_bytes(v)) else {
         return Ok(Value::Null);
     };
-    let result = if op == "decode" && n.len() == 9 {
-        decode(&bytes, n[6] == 0.).and_then(|input| format(input, false, &n))
-    } else if op == "raw" && n.len() == 14 {
+    let result = if op == "decode" && n.len() == 10 {
+        decode(&bytes, n[6] == 0., n[9] != 0.).and_then(|img| img.formatted(&n[..9]))
+    } else if (op == "raw" && n.len() == 14) || (op == "bitmap" && n.len() == 15) {
         let (width, height) = (n[0] as u32, n[1] as u32);
-        let half = n[2] != 0.;
-        let space = n[3] as u8;
-        let expected =
-            byte_len(width, height).and_then(|len| len.checked_mul(if half { 2 } else { 1 }));
-        if expected != Some(bytes.len()) {
-            None
+        let mut input = Format::new(n[3] as u8, n[2] != 0.);
+        if input.len(width, height) != Some(bytes.len()) || input.space > 3 {
+            return Ok(Value::Null);
+        }
+        let pre = n[4] != 0.;
+        if op == "bitmap" {
+            input.extended = n[5] != 0.;
+            Pixels {
+                width,
+                height,
+                bytes,
+                format: input,
+                pre,
+            }
+            .formatted(&n[6..])
         } else {
-            let rgba = if !half && space == 0 {
+            // WebGL's byte upload bridge consumes sRGB. Resolve extended
+            // channels at this boundary, never during createImageBitmap.
+            let rgba = if !input.half && input.space == 0 {
                 bytes
             } else {
-                let mut rgba = Vec::with_capacity(bytes.len() / if half { 2 } else { 1 });
-                for p in bytes.chunks_exact(if half { 8 } else { 4 }) {
-                    let v: [f32; 4] = std::array::from_fn(|i| {
-                        if half {
-                            half::f16::from_ne_bytes([p[i * 2], p[i * 2 + 1]]).to_f32()
-                        } else {
-                            p[i] as f32 / 255.
+                let mut rgba = Vec::with_capacity(byte_len(width, height).unwrap_or(0));
+                for p in bytes.chunks_exact(input.stride()) {
+                    let mut v = input.load(p);
+                    let a = v[3].clamp(0., 1.);
+                    if pre && a > 0. {
+                        for c in &mut v[..3] {
+                            *c /= a;
                         }
-                    });
-                    let c = crate::canvas::convert([v[0], v[1], v[2]], space, 0);
-                    rgba.extend(
-                        [c[0], c[1], c[2], v[3]].map(|v| (v.clamp(0., 1.) * 255.).round() as u8),
-                    );
+                    }
+                    let mut output = Format::default().straight_from(input.space, v);
+                    if pre {
+                        for c in &mut output[..3] {
+                            *c = c.clamp(0., 1.) * a;
+                        }
+                    }
+                    rgba.extend(output.map(|v| (v * 255.).round() as u8));
                 }
                 rgba
             };
             RgbaImage::from_raw(width, height, rgba)
-                .and_then(|input| format(input, n[4] != 0., &n[5..]))
+                .and_then(|img| format(img, pre, &n[5..]))
+                .map(|r| Pixels::rgba(r, Format::default()))
         }
     } else {
         None
     };
-    let Some((image, premultiplied)) = result else {
+    let Some(image) = result else {
         return Ok(Value::Null);
     };
-    let pixels = ctx.make_uint8array(image.as_raw())?;
+    let pixels = ctx.make_uint8array(&image.bytes)?;
     // Do not let inherited setters/thenables expose opaque source pixels.
     let record = ctx.new_object_with_proto(&Value::Null);
     for (i, value) in [
-        Value::Num(image.width() as f64),
-        Value::Num(image.height() as f64),
+        Value::Num(image.width as f64),
+        Value::Num(image.height as f64),
         pixels,
         Value::Bool(true),
         Value::Num(1.),
-        Value::Bool(premultiplied),
+        Value::Bool(image.pre),
+        Value::Undefined,
+        Value::Num(f64::from(image.format.space)),
+        Value::Bool(image.format.half),
+        Value::Bool(image.format.extended),
     ]
     .into_iter()
     .enumerate()
@@ -229,6 +559,71 @@ mod tests {
     fn options() -> [f64; 9] {
         [0., 0., f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0., -1., 0.]
     }
+    #[test]
+    fn video_bitmap_uses_native_samples_and_display_dimensions() {
+        use crate::media::{
+            frame::{Layout, Plane, VideoFrame},
+            track::ColorInfo,
+        };
+        let mut frame = VideoFrame {
+            width: 2,
+            height: 1,
+            display_width: 4,
+            display_height: 1,
+            pts: 0,
+            duration: 1,
+            bit_depth: 10,
+            layout: Layout::Planar {
+                chroma_shift: (1, 1),
+            },
+            color: ColorInfo {
+                matrix: 9,
+                transfer: 14,
+                primaries: 9,
+                full_range: false,
+            },
+            planes: vec![
+                Plane::u16(vec![294, 294], 2, 2, 1),
+                Plane::u16(vec![387], 1, 1, 1),
+                Plane::u16(vec![960], 1, 1, 1),
+            ],
+        };
+        let image = video(&frame, false).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 1));
+        assert!(image.format.half);
+        let [r, g, b, a] = Format::new(1, true).premul_from(image.format.space, image.at(3));
+        assert!(r > 1.5 && g < 0. && b < 0. && a == 1., "{r} {g} {b} {a}");
+        let raw = video(&frame, true).unwrap();
+        assert_eq!(raw.format.space, 0);
+        assert!(raw.at(0)[0] <= 1.);
+        frame.display_width = u32::MAX;
+        assert!(video(&frame, false).is_none());
+    }
+
+    #[test]
+    fn image_bitmap_color_manages_four_component_jpegs_before_rgb_conversion() {
+        for bytes in [
+            &include_bytes!("img/fixtures/cmyk/cmyk-adobe.jpg")[..],
+            &include_bytes!("img/fixtures/cmyk/ycck-adobe.jpg")[..],
+        ] {
+            let image = decode(bytes, true, false).unwrap();
+            assert_eq!(image.format.space, 2);
+            let i = (4 * 32 + 20) * 4;
+            let pixel = image.format.load(&image.bytes[i..i + 4]);
+            let [r, g, b, a] = Format::default().straight_from(2, pixel);
+            assert!(
+                r < 0.03
+                    && (g * 255. - 173.).abs() <= 5.
+                    && (b * 255. - 239.).abs() <= 5.
+                    && a == 1.,
+                "{pixel:?} -> {r} {g} {b} {a}"
+            );
+            let raw = decode(bytes, true, true).unwrap();
+            assert_eq!(raw.format.space, 0);
+            assert_ne!(image.bytes, raw.bytes);
+        }
+    }
+
     #[test]
     fn crop_padding_negative_extents_flip_and_aspect_resize() {
         let image = RgbaImage::from_raw(

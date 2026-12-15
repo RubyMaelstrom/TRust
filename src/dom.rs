@@ -19,7 +19,7 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, Namespace, ParseOpts, Prefix, QualName, local_name, ns};
 use style_view::{ClassMemo, StyleView};
 
-pub(crate) use properties::{select_css_image, select_image_set_option};
+pub(crate) use properties::{resolved_color, select_css_image, select_image_set_option};
 
 #[cfg(feature = "architecture-diagnostics")]
 pub(crate) mod architecture_diagnostics;
@@ -6362,7 +6362,12 @@ impl Dom {
     /// resolvable. None when no such element exists, which makes the whole
     /// filter chain ignored (Filter Effects 1 #FilterProperty), or when its
     /// id cannot be named in a `url()`.
-    pub(crate) fn canvas_svg_filter(&self, context: NodeId, fragment: &str) -> Option<String> {
+    pub(crate) fn canvas_svg_filter(
+        &self,
+        context: NodeId,
+        fragment: &str,
+        precision_box: Option<crate::render::CssRect>,
+    ) -> Option<crate::canvas_filter::Resolved> {
         const SVG: &str = "http://www.w3.org/2000/svg";
         if fragment.is_empty()
             || fragment.chars().any(|c| {
@@ -6382,6 +6387,29 @@ impl Dom {
             .find(|&node| self.attr(node, "id") == Some(fragment))?;
         if self.tag_name(target) != Some("filter") || self.namespace_uri(target) != Some(SVG) {
             return None;
+        }
+        // Native filter graphs preserve half-float samples. Template and
+        // image references still need the outer SVG's resource dictionary.
+        if let Some(bbox) = precision_box
+            && self.attr(target, "href").is_none()
+            && !self
+                .descendants(target)
+                .into_iter()
+                .any(|node| self.tag_name(node) == Some("feImage"))
+        {
+            let graph = self.svg_filter_graph_for(
+                target,
+                bbox,
+                &FilterUse {
+                    fill_paint: [0., 0., 0., 1.],
+                    stroke_paint: [0.; 4],
+                    document_url: None,
+                    origin: None,
+                },
+            );
+            return Some(crate::canvas_filter::Resolved::Function(
+                crate::render::CssFilter::Graph(std::sync::Arc::new(graph)),
+            ));
         }
         let mut root = target;
         let mut current = self.nodes[target].parent;
@@ -6409,7 +6437,10 @@ impl Dom {
                 1,
             );
         }
-        Some(self.resolve_svg_current_color(root, svg))
+        Some(crate::canvas_filter::Resolved::Svg {
+            markup: self.resolve_svg_current_color(root, svg),
+            id: fragment.to_owned(),
+        })
     }
 
     pub(crate) fn canvas_changed(&mut self, id: NodeId) {

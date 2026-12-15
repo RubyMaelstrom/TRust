@@ -9,7 +9,7 @@ use super::{
     Ctx, HostState, Value, ValueKind, host_arg_node, host_arg_string, host_dom,
     host_layout_environment,
 };
-use crate::canvas::{Canvas, Sizing};
+use crate::canvas::{Bitmap, Canvas, Format, Sizing};
 use crate::canvas_offscreen::{Mode, Offscreen};
 use crate::dom::Dom;
 use resvg::tiny_skia as sk;
@@ -210,6 +210,7 @@ impl<'a> Environment<'a> {
         &self,
         filter: &crate::canvas_filter::Filter,
         base: &url::Url,
+        precision_box: Option<crate::render::CssRect>,
     ) -> Option<Vec<crate::canvas_filter::Resolved>> {
         use crate::canvas_filter::{Resolved, Step};
         let mut chain = Vec::with_capacity(filter.steps.len());
@@ -229,8 +230,11 @@ impl<'a> Environment<'a> {
                         (fragment, (without != document).then_some(url))
                     };
                     let fragment = percent_decoded(&fragment)?;
-                    let markup = match external {
-                        None => self.dom.canvas_svg_filter(self.document?, &fragment)?,
+                    let resolved = match external {
+                        None => {
+                            self.dom
+                                .canvas_svg_filter(self.document?, &fragment, precision_box)?
+                        }
                         // A filter in an external resource document, loaded
                         // as for CSS references (`dom::svg_external`); the
                         // drawing proceeds unfiltered until it has loaded.
@@ -241,15 +245,14 @@ impl<'a> Environment<'a> {
                             else {
                                 return None;
                             };
-                            document
-                                .dom
-                                .canvas_svg_filter(document.dom.document(), &fragment)?
+                            document.dom.canvas_svg_filter(
+                                document.dom.document(),
+                                &fragment,
+                                precision_box,
+                            )?
                         }
                     };
-                    chain.push(Resolved::Svg {
-                        markup,
-                        id: fragment,
-                    });
+                    chain.push(resolved);
                 }
             }
         }
@@ -281,25 +284,25 @@ fn percent_decoded(fragment: &str) -> Option<String> {
 }
 
 /// Decode a private image record `[width, height, pixels, clean, _,
-/// premultiplied]` (a loaded image or an ImageBitmap) into a bitmap.
+/// premultiplied, image token, space, float16, extended]`. Retain format
+/// metadata even when a bitmap has crossed a Window/worker boundary.
 fn record_bitmap<'s>(
     ctx: &mut Ctx<'s>,
     record: &Value<'s>,
-) -> Result<Option<(sk::Pixmap, bool)>, Value<'s>> {
+) -> Result<Option<(Bitmap, bool)>, Value<'s>> {
     let width = ctx.member_get(record, "0")?.as_num_opt().unwrap_or(0.) as u32;
     let height = ctx.member_get(record, "1")?.as_num_opt().unwrap_or(0.) as u32;
     let pixels = ctx.member_get(record, "2")?;
     let clean = matches!(ctx.member_get(record, "3")?.kind(), ValueKind::Bool(true));
     let premultiplied = matches!(ctx.member_get(record, "5")?.kind(), ValueKind::Bool(true));
+    let format = Format {
+        space: ctx.member_get(record, "7")?.as_num_opt().unwrap_or(0.) as u8,
+        half: matches!(ctx.member_get(record, "8")?.kind(), ValueKind::Bool(true)),
+        extended: matches!(ctx.member_get(record, "9")?.kind(), ValueKind::Bool(true)),
+    };
     Ok(ctx
         .typed_array_bytes(&pixels)
-        .and_then(|bytes| {
-            if premultiplied {
-                sk::Pixmap::from_vec(bytes, sk::IntSize::from_wh(width, height)?)
-            } else {
-                rgba_bitmap(width, height, &bytes)
-            }
-        })
+        .and_then(|bytes| Bitmap::from_samples(width, height, format, bytes, premultiplied))
         .map(|bitmap| (bitmap, clean)))
 }
 
@@ -309,7 +312,7 @@ fn image_source<'s>(
     ctx: &mut Ctx<'s>,
     req: &Request<'s>,
     origin: &str,
-) -> Result<Option<(sk::Pixmap, bool)>, Value<'s>> {
+) -> Result<Option<(Bitmap, bool)>, Value<'s>> {
     match req.payload.kind() {
         ValueKind::Undefined => {
             let dom = host_dom(ctx);
@@ -337,7 +340,7 @@ fn offscreen<'s>(ctx: &mut Ctx<'s>, id: u32) -> Option<Rc<RefCell<Offscreen>>> {
 /// A premultiplied bitmap as a private ImageBitmap record.
 fn bitmap_record<'s>(
     ctx: &mut Ctx<'s>,
-    bitmap: &sk::Pixmap,
+    bitmap: &Bitmap,
     clean: bool,
 ) -> Result<Value<'s>, Value<'s>> {
     let pixels = ctx.make_uint8array(bitmap.data())?;
@@ -350,6 +353,10 @@ fn bitmap_record<'s>(
         Value::Bool(clean),
         Value::Num(1.),
         Value::Bool(true),
+        Value::Undefined,
+        Value::Num(f64::from(bitmap.format.space)),
+        Value::Bool(bitmap.format.half),
+        Value::Bool(bitmap.format.extended),
     ]
     .into_iter()
     .enumerate()
@@ -413,6 +420,15 @@ pub(super) fn call<'s>(
     let dom = host_dom(ctx);
     let id = host_arg_node(&dom.borrow(), args, 0)
         .ok_or_else(|| ctx.make_error("TypeError", "Invalid canvas"))?;
+    if op == "videoSnapshot" {
+        let frame = ctx
+            .host_mut::<HostState>()
+            .and_then(|state| state.media.canvas_frame(id, n.first() == Some(&1.)));
+        return match frame {
+            Some((bitmap, clean)) => bitmap_record(ctx, &bitmap, clean),
+            None => Ok(Value::Null),
+        };
+    }
     let readback = if matches!(op, "url" | "snapshot") {
         Some(id)
     } else if image_op && matches!(payload.kind(), ValueKind::Undefined) {
@@ -512,25 +528,10 @@ pub(super) fn call<'s>(
                 blank = canvas;
                 &blank
             };
-            let Some(bytes) = canvas.get(0, 0, width, height) else {
-                return Ok(Value::Null);
+            return match canvas.backing() {
+                Some(bitmap) => bitmap_record(ctx, bitmap, canvas.origin_clean),
+                None => Ok(Value::Null),
             };
-            let pixels = ctx.make_uint8array(&bytes)?;
-            let record = ctx.new_object_with_proto(&Value::Null);
-            for (i, value) in [
-                Value::Num(width as f64),
-                Value::Num(height as f64),
-                pixels,
-                Value::Bool(canvas.origin_clean),
-                Value::Num(1.),
-                Value::Bool(false),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ctx.member_set(&record, &i.to_string(), value)?;
-            }
-            return Ok(record);
         }
         "init" => {
             let dom = dom.borrow();
@@ -544,6 +545,7 @@ pub(super) fn call<'s>(
             if let std::collections::hash_map::Entry::Vacant(entry) = canvases.entry(id) {
                 let mut canvas = Canvas::new(0, 0, n.first().copied().unwrap_or(1.) != 0.)
                     .expect("an empty bitmap");
+                canvas.format = Format::from_settings(n);
                 // A bitmap that cannot be allocated leaves the context lost
                 // (HTML #concept-canvas-context-lost), not absent.
                 let _ = canvas.resize(width, height);
@@ -643,7 +645,7 @@ pub(super) fn call<'s>(
                     canvas.serialize(text, quality)
                 } else {
                     Canvas::new(width, height, true)
-                        .and_then(|mut canvas| canvas.serialize(text, quality))
+                        .and_then(|canvas| canvas.serialize(text, quality))
                 }
             };
             return encoded(ctx, bytes);
@@ -882,6 +884,7 @@ pub(super) fn offscreen_call<'s>(
             let mut canvas = Canvas::new(0, 0, alpha).expect("empty canvas");
             canvas.document_origin = target.origin.clone();
             if op == "init2d" {
+                canvas.format = Format::from_settings(n);
                 // An allocation failure leaves the context lost, not absent.
                 let _ = canvas.resize(width, height);
                 target.mode = Mode::TwoD;
@@ -956,11 +959,15 @@ pub(super) fn offscreen_call<'s>(
             let quality = n.first().copied().filter(|q| q.is_finite());
             let bytes = {
                 let target = target.borrow();
-                target.snapshot().and_then(|(bitmap, clean)| {
-                    let mut copy = Canvas::new(0, 0, true)?;
-                    copy.adopt(bitmap.width(), bitmap.height(), Some(bitmap), clean);
-                    copy.serialize(&req.text, quality)
-                })
+                // The encoder snapshots bytes synchronously. Borrow the
+                // backing allocation instead of copying it and allocating
+                // another canvas before beginning the encode.
+                if let Some(canvas) = &target.canvas {
+                    canvas.serialize(&req.text, quality)
+                } else {
+                    let (w, h) = target.bitmap_size();
+                    Canvas::new(w, h, true).and_then(|c| c.serialize(&req.text, quality))
+                }
             };
             return encoded(ctx, bytes);
         }
@@ -1123,7 +1130,7 @@ fn context_op<'s>(
     canvas: &mut Canvas,
     environment: &Environment<'_>,
     base: &url::Url,
-    source: Option<(sk::Pixmap, bool)>,
+    source: Option<(Bitmap, bool)>,
 ) -> Result<(Value<'s>, bool), Value<'s>> {
     let op = req.op.as_str();
     let n = &req.n;
@@ -1143,11 +1150,15 @@ fn context_op<'s>(
             | "strokeText"
             | "draw"
     ) {
-        canvas.filter_chain = canvas
-            .state
-            .filter
-            .clone()
-            .and_then(|filter| environment.filter_chain(&filter, base));
+        canvas.filter_chain = canvas.state.filter.clone().and_then(|filter| {
+            environment.filter_chain(
+                &filter,
+                base,
+                (canvas.format.half || canvas.format.space != 0).then(|| {
+                    crate::render::CssRect::new(0., 0., canvas.width as f32, canvas.height as f32)
+                }),
+            )
+        });
     }
     let mut changed = false;
     let result = match op {
@@ -1374,7 +1385,7 @@ fn context_op<'s>(
                 text.clone()
             };
             if let Some((color, serialized)) = Canvas::color(&value) {
-                canvas.state.shadow.color = color;
+                canvas.state.shadow.color = canvas.paint_color(color);
                 canvas.state.shadow.serialized = serialized;
             }
             Value::Undefined
@@ -1403,6 +1414,7 @@ fn context_op<'s>(
         }
         "setStyle" => {
             if let Some((color, serialized)) = Canvas::color(text) {
+                let color = canvas.paint_color(color);
                 canvas.state.gradients[usize::from(n.first() == Some(&1.))] = None;
                 canvas.state.patterns[usize::from(n.first() == Some(&1.))] = None;
                 if n.first() == Some(&1.) {
@@ -1419,8 +1431,9 @@ fn context_op<'s>(
         }
         "setGradient" => {
             if let Some((&index, values)) = n.split_first()
-                && let Some(gradient) = crate::canvas::Gradient::from_numbers(values)
+                && let Some(mut gradient) = crate::canvas::Gradient::from_numbers(values)
             {
+                gradient.convert_to(canvas);
                 canvas.state.gradients[usize::from(index == 1.)] =
                     Some(std::sync::Arc::new(gradient));
                 canvas.state.patterns[usize::from(index == 1.)] = None;
@@ -1600,7 +1613,7 @@ fn source_bitmap<'s>(
     dom: &crate::dom::Dom,
     id: usize,
     destination_origin: &str,
-) -> Option<(sk::Pixmap, bool)> {
+) -> Option<(Bitmap, bool)> {
     if !dom.is_valid(id) {
         return None;
     }
@@ -1613,6 +1626,9 @@ fn source_bitmap<'s>(
         return Canvas::new(width, height, true)?
             .snapshot()
             .map(|bitmap| (bitmap, true));
+    }
+    if dom.tag_name(id) == Some("video") {
+        return ctx.host_mut::<HostState>()?.media.canvas_frame(id, false);
     }
     if dom.tag_name(id) != Some("img") {
         return None;
@@ -1659,7 +1675,7 @@ fn source_bitmap<'s>(
     Some((rgba_bitmap(image.width, image.height, &image.rgba)?, clean))
 }
 
-fn rgba_bitmap(width: u32, height: u32, rgba: &[u8]) -> Option<sk::Pixmap> {
+fn rgba_bitmap(width: u32, height: u32, rgba: &[u8]) -> Option<Bitmap> {
     if (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?
@@ -1680,5 +1696,5 @@ fn rgba_bitmap(width: u32, height: u32, rgba: &[u8]) -> Option<sk::Pixmap> {
         }
         out[3] = pixel[3];
     }
-    Some(bitmap)
+    Some(bitmap.into())
 }

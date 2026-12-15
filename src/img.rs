@@ -21,9 +21,10 @@ use ratatui_image::sliced::SlicedProtocol;
 use ratatui_image::{FilterType, Resize};
 
 mod avif;
-mod color;
+pub(crate) mod color;
 mod inline_svg;
-mod jpeg_cmyk;
+pub(crate) mod jpeg_cmyk;
+mod svg_color;
 mod xml_dtd;
 mod yuv;
 #[cfg(test)]
@@ -37,7 +38,7 @@ pub(crate) use inline_svg::{
 
 /// Hard ceiling on decoded raster dimensions: a small download can still claim
 /// to be a gigapixel image.
-const MAX_DIMENSION: u32 = 12_000;
+pub(crate) const MAX_DIMENSION: u32 = 12_000;
 /// Decoded-allocation ceiling for AVIF, matching the 512 MiB `max_alloc` that
 /// `image::Limits::default()` applies to the `image` codecs.
 const MAX_AVIF_BYTES: u64 = 512 * 1024 * 1024;
@@ -742,7 +743,7 @@ fn animated_raster_format(format: image::ImageFormat) -> Option<AnimatedRasterFo
     }
 }
 
-fn raster_limits() -> image::Limits {
+pub(crate) fn raster_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
@@ -1064,6 +1065,7 @@ fn decode_raster(bytes: &[u8]) -> Result<(DynamicImage, &'static str), String> {
             bytes,
             MAX_DIMENSION,
             image::Limits::default().max_alloc.unwrap_or(u64::MAX),
+            false,
         )
     {
         let mut image = DynamicImage::ImageRgb8(image);
@@ -1238,6 +1240,7 @@ fn decode_damaged_png(bytes: &[u8]) -> Option<DynamicImage> {
 /// Inline SVG serialized by the DOM carries a marker for its host document's
 /// context instead: document fonts and the document images it references.
 struct SvgImage {
+    space: u8,
     tree: resvg::usvg::Tree,
     info: ImageInfo,
 }
@@ -1257,6 +1260,29 @@ fn parse_svg_at_size_with(
     bytes: &[u8],
     viewport: Option<(f32, f32)>,
     stretch: bool,
+) -> Result<SvgImage, String> {
+    parse_svg_for_space(bytes, viewport, stretch, false)
+}
+
+/// An SVG source for a canvas or ImageBitmap keeps CSS Color 4 paints in
+/// the wider display gamut. The same static-document limits apply.
+pub(crate) fn decode_canvas_svg(bytes: &[u8]) -> Option<Result<(image::RgbaImage, u8), String>> {
+    if !looks_like_svg(bytes) {
+        return None;
+    }
+    Some(
+        parse_svg_for_space(bytes, None, false, true).and_then(|svg| {
+            let pixels = rasterize_svg(&svg.tree, svg.info.width, svg.info.height, false)?;
+            Ok((pixels.into_rgba8(), svg.space))
+        }),
+    )
+}
+
+fn parse_svg_for_space(
+    bytes: &[u8],
+    viewport: Option<(f32, f32)>,
+    stretch: bool,
+    wide: bool,
 ) -> Result<SvgImage, String> {
     let data = bounded_svg_data(bytes)?;
     let text = std::str::from_utf8(&data).map_err(|_| String::from("SVG is not UTF-8"))?;
@@ -1290,8 +1316,9 @@ fn parse_svg_at_size_with(
     let natural = width.zip(height);
     let (width, height) = concrete_object_size(width, height, ratio)?;
     let (width, height) = viewport.unwrap_or((width, height));
-    let mut original_root = text[root.range()].to_string();
+    let original_root = &text[root.range()];
     let mut edits = Vec::new();
+    let space = svg_color::paints(&text, root, wide, &mut edits);
     let name_end = root.range().start
         + original_root
             .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
@@ -1359,12 +1386,20 @@ fn parse_svg_at_size_with(
             edits.push((name_end..name_end, format!(r#" style="{root_style}""#)));
         }
     }
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    for (range, value) in edits {
-        original_root.replace_range(
-            range.start - root.range().start..range.end - root.range().start,
-            &value,
-        );
+    // Emit all edits in a single pass, including on SVG documents with
+    // thousands of distinct paint declarations.
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut original_root = Cow::Borrowed(original_root);
+    if !edits.is_empty() {
+        let mut out = String::with_capacity(original_root.len());
+        let mut pos = root.range().start;
+        for (range, value) in edits {
+            out.push_str(&text[pos..range.start]);
+            out.push_str(&value);
+            pos = range.end;
+        }
+        out.push_str(&text[pos..root.range().end]);
+        original_root = Cow::Owned(out);
     }
     let viewport_style = if viewport.is_some() {
         format!(r#" style="width:{width}px!important;height:{height}px!important""#)
@@ -1382,6 +1417,7 @@ fn parse_svg_at_size_with(
     let tree =
         resvg::usvg::Tree::from_str(&wrapped, &options).map_err(|e| format!("svg parse: {e}"))?;
     Ok(SvgImage {
+        space,
         tree,
         info: ImageInfo {
             width: css_pixels(width),

@@ -170,6 +170,33 @@ globalThis.offscreenResult = "pending";
     check(ported.oncontextlost === handler, "handler set");
     ported.oncontextlost = 5;
     check(ported.oncontextlost === null, "non-object handler");
+    // HTML #colour-spaces-and-colour-correction and #drawing-model.
+    // Extended values must survive a transfer and a structured clone.
+    for (const colorSpace of ["srgb", "display-p3", "srgb-linear", "display-p3-linear"]) {
+        const wide = new OffscreenCanvas(4, 2);
+        const options = {colorSpace, colorType:"float16", toneMapping:{mode:"extended"}};
+        const source = wide.getContext("2d", options);
+        const read = (context, x) => context.getImageData(x, 0, 1, 1, {pixelFormat:"rgba-float16"});
+        check(source.createImageData(1,1).colorSpace === colorSpace, "canvas default color space");
+        check(source.createImageData(1,1).pixelFormat === "rgba-unorm8", "read format defaults independently");
+        source.fillStyle = "color(" + colorSpace + " 1.25 -0.25 0.5 / 0.5)";
+        source.fillRect(0,0,1,1);
+        const data = read(source, 0);
+        check(data.colorSpace === colorSpace && data.data.join(",") === "1.25,-0.25,0.5,0.5",
+            "wide fill " + colorSpace + " " + data.data.join(","));
+        const moved = wide.transferToImageBitmap(), copy = structuredClone(moved);
+        moved.close();
+        const dest = worker ? new OffscreenCanvas(4,2) : document.createElement("canvas");
+        const paint = dest.getContext("2d", options);
+        paint.drawImage(copy, 1, 0); copy.close();
+        check(read(paint, 1).data.join(",") === data.data.join(","), "copy preserved format " + colorSpace);
+        paint.globalCompositeOperation = "copy";
+        paint.fillStyle = "#00ff00"; paint.fillRect(2,0,1,1);
+        check(read(paint,1).data[3] === 0 && read(paint,2).data[3] === 1, "copy outside shape");
+        wide.width = wide.width;
+        check(source.getContextAttributes().colorType === "float16" && read(source,0).data[3] === 0,
+              "settings after width reset");
+    }
     offscreenResult = "ok";
 })().catch(error => { offscreenResult = String(error && error.stack || error); });
 "offscreen-pending";

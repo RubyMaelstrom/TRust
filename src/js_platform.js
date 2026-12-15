@@ -17413,7 +17413,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if(!record||!record[0]||!record[1])return null;
             if(!record[3])return {clean:false};
-            if(half||space||record[5])record=bitmapNativeForCanvas("raw",[record[0],record[1],half,space,+!!record[5],0,0,NaN,NaN,NaN,NaN,0,0,0],record[2]);
+            const bytes = record[2];
+            half=+!!record[8]; space=record[7]||0;
+            if(half||space||record[5])record=bitmapNativeForCanvas("raw",[record[0],record[1],half,space,+!!record[5],0,0,NaN,NaN,NaN,NaN,0,0,0],bytes);
             return record&&{width:record[0],height:record[1],data:record[2],clean:record[3],bitmap:false};
         }
     });
@@ -17442,10 +17444,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // language and directionality.
         inheritance() { return canvasNative(0, "inheritance", []); },
         documentNode() { const id = nodeIds.get(g.document); return id === undefined ? -1 : id; },
-        // CanvasImageSource elements: canvas, img and SVG image.
+        // CanvasImageSource elements: canvas, video, img and SVG image.
         elementSource(image) {
             const name = htmlElementName(image), id = elementIdentity(image);
             if (name === "canvas") return {kind: "canvas", node: id, size: canvasNative(id, "size", []), payload: undefined};
+            if (name === "video") {
+                const state = mediaStates.get(image);
+                return {kind: "image", node: id, pending: !!state && state.readyState < HAVE_CURRENT_DATA, payload: undefined};
+            }
             const request = imageState(image);
             if (request || name === "img")
                 return {kind: "image", node: id, broken: !!(request && request.broken),
@@ -18045,7 +18051,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const mode = modeValue === undefined ? "standard" : `${modeValue}`;
         if (mode !== "standard" && mode !== "extended") throw new TypeError("Invalid toneMapping.mode");
         const willReadFrequently = !!options.willReadFrequently;
-        return {alpha, colorSpace, colorType, desynchronized, mode, willReadFrequently};
+        const backing = [+alpha, imageDataFormat({colorSpace})[1], +(colorType === "float16"), +(mode === "extended")];
+        return {alpha, colorSpace, colorType, desynchronized, mode, willReadFrequently, backing};
     }
     function newContext2D(proto, kind, owner, call, settings) {
         const context = create(proto);
@@ -18163,9 +18170,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return state.mode === contextId || (state.mode === "webgl" && state.contextId === contextId) ? state.context : null;
             if (contextId === "2d") {
                 const settings = settings2D(options);
-                // Do not claim a wide-gamut/float backing store when unavailable.
-                if (settings.colorSpace !== "srgb" || settings.colorType !== "unorm8") return null;
-                if (!native(state.id, "init2d", [+settings.alpha])) return null;
+                if (!native(state.id, "init2d", settings.backing)) return null;
                 state.mode = "2d";
                 state.context = newContext2D(OffscreenCanvasRenderingContext2D.prototype, "offscreen", this, offscreenCall(state), settings);
                 return state.context;
@@ -18291,7 +18296,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (!record || !record[0] || !record[1]) return null;
         if (!record[3]) return {clean: false};
-        if (!bitmap && record[5]) record = rawBitmap([record[0], record[1], 0, 0, 1, 0, 0, NaN, NaN, NaN, NaN, 0, 0, 0], record[2]);
+        if (record[8] || record[7] || (!bitmap && record[5]))
+            record = rawBitmap([record[0], record[1], +!!record[8], record[7] || 0, +!!record[5],
+                0, 0, NaN, NaN, NaN, NaN, 0, bitmap ? -1 : 0, 0], record[2]);
         return record && {width: record[0], height: record[1], data: record[2], clean: record[3], bitmap: !!bitmap};
     }
 
@@ -18469,9 +18476,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (kind === "2d") {
                 const settings = canvasAPI.settings2D(options);
-                // Do not claim a wide-gamut/float backing store when unavailable.
-                if (settings.colorSpace !== "srgb" || settings.colorType !== "unorm8") return null;
-                if (!canvasNative(nodeIds.get(this),"init",[+settings.alpha],canvasRealmOrigin)) return null;
+                if (!canvasNative(nodeIds.get(this),"init",settings.backing,canvasRealmOrigin)) return null;
                 const context = canvasAPI.newContext2D(CanvasRenderingContext2D.prototype, "element", this, canvasElementCall(this), settings);
                 canvasApply(canvasSet, canvasContexts, [this, context]);
                 return context;
@@ -19606,7 +19611,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let pixels;
         imageDefine(result, "2", {
             get() {
-                if (pixels === undefined) pixels = imageNative("pixels", token);
+                if (pixels === undefined) {
+                    const decoded = imageNative("pixels", token);
+                    if (!decoded) return (pixels = null);
+                    pixels = decoded[0];
+                    result[7] = decoded[1]; result[8] = decoded[2];
+                }
                 return pixels;
             },
             enumerable: true,
@@ -53103,7 +53113,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (bitmap) {
                 bitmapCodec.check(bitmap);
                 const r = bitmap.record;
-                return ["IB", enc(r[2], heap, seen, forStorage), r[0], r[1], !!r[5]];
+                return ["IB", enc(r[2], heap, seen, forStorage), r[0], r[1], !!r[5], r[7] || 0, !!r[8], !!r[9]];
             }
             const cryptoKey = cryptoKeyCodec && cryptoKeyCodec.serialize(v);
             if (cryptoKey) return ["CK", cryptoKey];
@@ -53307,6 +53317,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const record = create(null);
                     record[0] = n[2]; record[1] = n[3]; record[2] = decRef(n[1], built);
                     record[3] = true; record[4] = 1; record[5] = n[4];
+                    record[7] = n[5] || 0; record[8] = !!n[6]; record[9] = !!n[7];
                     built[i] = bitmapCodec.make(record);
                 }
             }
@@ -53324,7 +53335,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__SC_CODEC_END__*/
     g.__bitmap_adapter = {
         queue(fn) { bitmapTasks.push({fn, frame: trust.__activeFrame || null}); },
-        source(image, snapshot) {
+        source(image, snapshot, preserve = false, flip = false) {
             const offscreen = canvasAPI.bitmapSource(image, snapshot);
             if (offscreen !== undefined) return offscreen;
             const name = htmlElementName(image);
@@ -53336,8 +53347,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return canvasNative(id, "snapshot", []);
             }
             const state = imageState(image);
-            if (name === "img") return snapshot ? state && state.current : true;
-            if (name === "video") return snapshot ? null : true;
+            if (name === "img") {
+                if (!snapshot) return true;
+                const current = state && state.current;
+                if (!current || !(preserve || flip)) return current;
+                // #cropped-to-the-source-rectangle-with-formatting:
+                // ignore embedded profile or orientation per operation,
+                // leaving later ordinary draws of the source unchanged.
+                const decoded = imageNative("pixels", current[6], +preserve, +flip);
+                if (!decoded) return null;
+                const result = Object.create(null);
+                result[0] = current[0]; result[1] = current[1];
+                result[2] = decoded[0]; result[3] = current[3];
+                result[7] = decoded[1]; result[8] = decoded[2];
+                return result;
+            }
+            if (name === "video") {
+                if (!snapshot) return true;
+                const state = mediaStates.get(image);
+                if (state && state.network === NETWORK_EMPTY) return null;
+                return canvasNative(elementIdentity(image), "videoSnapshot", [+preserve]);
+            }
             return undefined;
         }
     };
@@ -53382,7 +53412,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         function cloneRecord(record) {
             const copy = create(null);
-            for (let i=0; i<6; i++) copy[i] = record[i];
+            for (let i=0; i<10; i++) copy[i] = record[i];
             return copy;
         }
         function enumValue(value, values, fallback) {
@@ -53427,7 +53457,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         throw new TypeError("Expected ImageBitmapOptions");
                     options = options || {};
                     // Web IDL dictionary members are read in lexicographic order.
-                    enumValue(options.colorSpaceConversion, ["default","none"], "default");
+                    const preserve = enumValue(options.colorSpaceConversion, ["default","none"], "default") === "none";
                     const orientation = enumValue(options.imageOrientation, ["from-image","flipY"], "from-image");
                     const alpha = enumValue(options.premultiplyAlpha, ["default","none","premultiply"], "default");
                     const height = dimension(options.resizeHeight);
@@ -53439,7 +53469,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         alpha === "default" ? -1 : +(alpha === "premultiply"),
                         ["pixelated","low","medium","high"].indexOf(quality)];
                     let record;
-                    if (kind === "element") source = adapter.source(image, true);
+                    if (kind === "element") source = adapter.source(image, true, preserve, orientation === "flipY");
                     if (kind === "blob") {
                         // Blob bytes are immutable. Decoding and promise settlement
                         // run in a later bitmap task, after the calling task's jobs.
@@ -53447,7 +53477,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                             const bytes = fileAPI.bytes(image);
                             adapter.queue(() => {
                                 try {
-                                    const decoded = native("decode", numbers, bytes);
+                                    const decoded = native("decode", [...numbers, +preserve], bytes);
                                     if (!decoded) throw invalid();
                                     resolve(make(decoded));
                                 } catch (error) { reject(error); }
@@ -53463,10 +53493,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         const w = apply(imageGetters.width, image, []), h = apply(imageGetters.height, image, []);
                         const half = apply(imageGetters.pixelFormat, image, []) === "rgba-float16";
                         const space = spaces.indexOf(apply(imageGetters.colorSpace, image, []));
-                        record = native("raw", [w,h,+half,space,0,...numbers], imageData);
+                        record = native("bitmap", [w,h,+half,space,0,0,...numbers], imageData);
                     } else {
                         if (!source || !source[0] || !source[1]) throw invalid();
-                        record = native("raw", [source[0],source[1],0,0,+!!source[5],...numbers], source[2]);
+                        const bytes = source[2]; // May lazily decode the image and its profile.
+                        const ignore = preserve && source[6] !== undefined;
+                        record = native("bitmap", [source[0], source[1], +!!source[8], ignore ? 0 : source[7] || 0,
+                            +!!source[5], +!!source[9], ...numbers], bytes);
                         if (record) record[3] = source[3];
                     }
                     if (!record) throw invalid();

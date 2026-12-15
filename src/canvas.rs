@@ -5,6 +5,14 @@
 //! into a JS array or JSON. Presentation encodes at most once per changed bitmap,
 //! lazily, through the same image pipeline as other replaced content.
 
+mod bitmap;
+mod brush;
+mod composite;
+mod effects;
+mod encode;
+pub(crate) use encode::png8;
+mod raster;
+pub(crate) use bitmap::{Bitmap, Format};
 use std::sync::Arc;
 
 use resvg::tiny_skia as sk;
@@ -25,6 +33,13 @@ pub(crate) struct Gradient {
 }
 
 impl Gradient {
+    pub fn convert_to(&mut self, canvas: &Canvas) {
+        for stop in &mut self.stops {
+            let [offset, r, g, b, a] = *stop;
+            let [r, g, b, a] = canvas.paint_color([r, g, b, a]);
+            *stop = [offset, r, g, b, a];
+        }
+    }
     fn vello_paint(&self) -> vello_common::paint::PaintType {
         use vello_cpu::color::{AlphaColor, Srgb};
         use vello_cpu::peniko::{ColorStop, Gradient as PaintGradient, InterpolationAlphaSpace};
@@ -193,7 +208,7 @@ impl Gradient {
 /// matrix. Contexts painting with the pattern share it; `setTransform()`
 /// therefore affects every later paint, as it does through the JS object.
 pub(crate) struct Pattern {
-    image: sk::Pixmap,
+    image: Bitmap,
     repeat_x: bool,
     repeat_y: bool,
     pub origin_clean: bool,
@@ -202,7 +217,7 @@ pub(crate) struct Pattern {
 }
 
 impl Pattern {
-    pub fn new(image: sk::Pixmap, repetition: &str, origin_clean: bool) -> Option<Self> {
+    pub fn new(image: Bitmap, repetition: &str, origin_clean: bool) -> Option<Self> {
         let (repeat_x, repeat_y) = match repetition {
             "repeat" => (true, true),
             "repeat-x" => (true, false),
@@ -242,8 +257,11 @@ impl Pattern {
 
     /// Filtering wraps to the image's dimensions whatever the repetition.
     fn shader(&self, to_device: Affine, alpha: f32, quality: sk::FilterQuality) -> sk::Shader<'_> {
+        let Some(source) = self.image.pixmap() else {
+            return sk::Shader::SolidColor(sk::Color::TRANSPARENT);
+        };
         sk::Pattern::new(
-            self.image.as_ref(),
+            source.as_ref(),
             sk::SpreadMode::Repeat,
             quality,
             alpha,
@@ -304,7 +322,7 @@ impl Pattern {
                 let width = u16::try_from(self.image.width()).ok()?;
                 let height = u16::try_from(self.image.height()).ok()?;
                 Some(Arc::new(vello_common::pixmap::Pixmap::from_parts(
-                    self.image.data().to_vec(),
+                    self.image.pixmap()?.data().to_vec(),
                     width,
                     height,
                     vello_common::pixmap::PixelMetadata::new(
@@ -516,7 +534,8 @@ pub(crate) struct Canvas {
     path: BezPath,
     current: Option<Point>,
     start: Option<Point>,
-    bitmap: Option<sk::Pixmap>,
+    pub format: Format,
+    bitmap: Option<Bitmap>,
     presentation: Option<crate::render::CanvasImage>,
     webgl_front: Option<crate::render::CanvasImage>,
     image_handle: crate::render::ImageHandle,
@@ -542,6 +561,7 @@ impl Canvas {
             path: BezPath::new(),
             current: None,
             start: None,
+            format: Format::default(),
             bitmap: None,
             presentation: None,
             webgl_front: None,
@@ -565,18 +585,8 @@ impl Canvas {
         self.stack.clear();
         self.begin();
         self.generation = self.generation.wrapping_add(1);
-        let bytes = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        if bytes > MAX_BITMAP_BYTES {
-            return None;
-        }
         if width != 0 && height != 0 {
-            self.bitmap = sk::Pixmap::new(width, height);
-            let bitmap = self.bitmap.as_mut()?;
-            if !self.alpha {
-                bitmap.fill(sk::Color::BLACK);
-            }
+            self.bitmap = Some(Bitmap::new(width, height, self.format, self.alpha)?);
         }
         // New backing storage ends an earlier loss.
         self.lost_notified = false;
@@ -590,21 +600,18 @@ impl Canvas {
         &mut self,
         width: u32,
         height: u32,
-        pixels: Option<sk::Pixmap>,
+        pixels: Option<Bitmap>,
         origin_clean: bool,
     ) {
         self.width = width;
         self.height = height;
         self.bitmap = pixels.filter(|p| p.width() == width && p.height() == height);
-        if self.bitmap.is_none()
-            && width != 0
-            && height != 0
-            && (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|n| n.checked_mul(4))
-                .is_some_and(|bytes| bytes <= MAX_BITMAP_BYTES)
-        {
-            self.bitmap = sk::Pixmap::new(width, height);
+        self.format = self
+            .bitmap
+            .as_ref()
+            .map_or_else(Format::default, |b| b.format);
+        if self.bitmap.is_none() {
+            self.bitmap = Bitmap::new(width, height, self.format, self.alpha);
         }
         self.webgl_front = None;
         self.origin_clean = origin_clean;
@@ -614,15 +621,10 @@ impl Canvas {
     /// HTML #dom-offscreencanvas-transfertoimagebitmap: hand over the bitmap
     /// and continue with a new one of the same dimensions, transparent black
     /// or (alpha off) opaque black. The drawing state is unaffected.
-    pub(crate) fn take_bitmap(&mut self) -> Option<(sk::Pixmap, bool)> {
+    pub(crate) fn take_bitmap(&mut self) -> Option<(Bitmap, bool)> {
         let bitmap = self.bitmap.take()?;
         let clean = self.origin_clean;
-        self.bitmap = sk::Pixmap::new(self.width, self.height);
-        if !self.alpha
-            && let Some(bitmap) = self.bitmap.as_mut()
-        {
-            bitmap.fill(sk::Color::BLACK);
-        }
+        self.bitmap = Bitmap::new(self.width, self.height, self.format, self.alpha);
         self.origin_clean = true;
         self.webgl_front = None;
         self.changed();
@@ -851,18 +853,65 @@ impl Canvas {
     }
 
     pub fn color(value: &str) -> Option<([f32; 4], String)> {
-        let parsed: DynamicColor = value.parse().ok()?;
-        let rgba = parsed
-            .convert(ColorSpaceTag::Srgb)
-            .components
-            .map(|v| v.clamp(0., 1.));
-        let [r, g, b, a] = rgba.map(|v| (v * 255.).round() as u8);
-        let text = if a == 255 {
+        // CSS Color 4 #converting-colors and #serializing-color-values.
+        // Preserve unbounded RGB until conversion to the canvas space.
+        // The color crate supports linear sRGB but not linear P3. Reuse
+        // its color() grammar, applying P3 primaries to those coordinates.
+        let value = value.trim();
+        let mut replacement;
+        let linear_p3 = value
+            .get(..6)
+            .is_some_and(|h| h.eq_ignore_ascii_case("color("))
+            && value[6..]
+                .trim_start()
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("display-p3-linear"));
+        let css = if linear_p3 {
+            let start = value.len() - value[6..].trim_start().len();
+            replacement = value.to_owned();
+            replacement.replace_range(start..start + "display-p3-linear".len(), "srgb-linear");
+            &replacement
+        } else {
+            value
+        };
+        let parsed: DynamicColor = css.parse().ok()?;
+        let legacy = matches!(
+            parsed.cs,
+            ColorSpaceTag::Srgb | ColorSpaceTag::Hsl | ColorSpaceTag::Hwb
+        ) && !value
+            .get(..6)
+            .is_some_and(|v| v.eq_ignore_ascii_case("color("));
+        let mut rgba = if linear_p3 {
+            Format::default().straight_from(3, parsed.components)
+        } else {
+            parsed.convert(ColorSpaceTag::Srgb).components
+        };
+        rgba[3] = rgba[3].clamp(0., 1.);
+        if legacy {
+            rgba = rgba.map(|v| v.clamp(0., 1.));
+        }
+        let text = if legacy && rgba[3] == 1. {
+            let [r, g, b, _] = rgba.map(bitmap::byte);
             format!("#{r:02x}{g:02x}{b:02x}")
         } else {
-            format!("rgba({r}, {g}, {b}, {})", rgba[3])
+            let text = crate::dom::resolved_color(css)?;
+            if linear_p3 {
+                text.replacen("srgb-linear", "display-p3-linear", 1)
+            } else {
+                text
+            }
         };
         Some((rgba, text))
+    }
+
+    pub fn paint_color(&self, color: [f32; 4]) -> [f32; 4] {
+        let color = self.format.straight_from(0, color);
+        if self.format.half {
+            color
+        } else {
+            color.map(|v| v.clamp(0., 1.))
+        }
     }
 
     pub fn paint_path(&mut self, stroke: bool, evenodd: bool) {
@@ -975,6 +1024,9 @@ impl Canvas {
         if op != "strokeRect" && (w == 0. || h == 0.) {
             return;
         }
+        if self.format.half && self.solid_rectangle(op, Rect::new(x, y, x + w, y + h)) {
+            return;
+        }
         let mut path = BezPath::new();
         path.move_to(self.point(x, y));
         if op == "strokeRect" && (w == 0. || h == 0.) {
@@ -997,7 +1049,14 @@ impl Canvas {
         {
             return;
         }
-        let Some(bitmap) = self.bitmap.as_mut() else {
+        if self.precision_source(stroke) {
+            if let Some(mut raster) = self.raster() {
+                raster.text(text, n, stroke);
+                self.invalidate_presentation();
+            }
+            return;
+        }
+        let Some(bitmap) = self.bitmap.as_mut().and_then(Bitmap::pixmap_mut) else {
             return;
         };
         if let Some(chain) = self.filter_chain.as_deref() {
@@ -1221,6 +1280,13 @@ impl Canvas {
     }
 
     fn paint(&mut self, path: BezPath, stroke: bool, evenodd: bool, clear: bool) {
+        if self.precision_source(stroke) {
+            if let Some(mut raster) = self.raster() {
+                raster.path(path, stroke, evenodd, clear);
+                self.invalidate_presentation();
+            }
+            return;
+        }
         let device_bounds = path.bounding_box();
         let pattern = if clear {
             None
@@ -1230,7 +1296,7 @@ impl Canvas {
         let pattern_device = pattern
             .as_ref()
             .map(|pattern| pattern.device(self.state.transform));
-        let Some(bitmap) = self.bitmap.as_mut() else {
+        let Some(bitmap) = self.bitmap.as_mut().and_then(Bitmap::pixmap_mut) else {
             return;
         };
         let mut paint = sk::Paint::default();
@@ -1439,9 +1505,6 @@ impl Canvas {
     /// to the clipping region: no shadow, global alpha, compositing operator,
     /// fill or stroke style, or line styles.
     pub fn focus_ring(&mut self, path: &BezPath) {
-        let Some(bitmap) = self.bitmap.as_mut() else {
-            return;
-        };
         let Some(path) = sk_path(path) else {
             return;
         };
@@ -1451,6 +1514,16 @@ impl Canvas {
         let ring = sk::Stroke {
             width: 2.,
             ..sk::Stroke::default()
+        };
+        if self.format.half || self.format.space != 0 {
+            if let Some(mut raster) = self.raster() {
+                raster.focus(&path, &ring);
+                self.invalidate_presentation();
+            }
+            return;
+        }
+        let Some(bitmap) = self.bitmap.as_mut().and_then(Bitmap::pixmap_mut) else {
+            return;
         };
         bitmap.stroke_path(
             &path,
@@ -1482,16 +1555,17 @@ impl Canvas {
         self.state.clip = Some(Arc::new(mask));
     }
 
-    fn changed(&mut self) {
+    fn invalidate_presentation(&mut self) {
         self.bitmap_revision = self.bitmap_revision.wrapping_add(1);
+        self.presentation = None;
+    }
+    fn changed(&mut self) {
+        self.invalidate_presentation();
         if !self.alpha
             && let Some(bitmap) = self.bitmap.as_mut()
         {
-            for pixel in bitmap.data_mut().as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
+            bitmap.opaque();
         }
-        self.presentation = None;
     }
 
     /// HTML put-pixels algorithm: dirty-rectangle clipping in source coordinates;
@@ -1508,8 +1582,9 @@ impl Canvas {
         let Some(bitmap) = self.bitmap.as_mut() else {
             return;
         };
-        let stride = if half { 8 } else { 4 };
-        if bytes.len() != width as usize * height as usize * stride {
+        let input = Format::new(color_space, half);
+        let stride = input.stride();
+        if input.len(width, height) != Some(bytes.len()) || n.len() < 6 {
             return;
         }
         let (dx, dy, mut x, mut y, mut w, mut h) = (
@@ -1532,13 +1607,46 @@ impl Canvas {
         let bottom = (y + h).min(height as i64).min(self.height as i64 - dy);
         x = x.max(0).max(-dx);
         y = y.max(0).max(-dy);
-        if !half && color_space == 0 {
-            // 8-bit sRGB ImageData: no color conversion, so premultiplying by the 8-bit alpha
+        if x >= right || y >= bottom {
+            return;
+        }
+        if half && self.format.half && color_space == self.format.space {
+            let len = (right - x) as usize * 8;
+            for sy in y..bottom {
+                let source = (sy * width as i64 + x) as usize * 8;
+                let target = ((sy + dy) * self.width as i64 + x + dx) as usize * 8;
+                let from = &bytes[source..source + len];
+                let to = &mut bitmap.data_mut()[target..target + len];
+                if input.opaque_row(from) {
+                    to.copy_from_slice(from);
+                } else if !self.alpha {
+                    to.copy_from_slice(from);
+                    for p in to.as_chunks_mut::<8>().0 {
+                        p[6..].copy_from_slice(&half::f16::ONE.to_ne_bytes());
+                    }
+                } else {
+                    for (src, dst) in from
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .zip(to.as_chunks_mut::<8>().0)
+                    {
+                        let mut pixel = input.load(src);
+                        pixel[3] = pixel[3].clamp(0., 1.);
+                        input.store(dst, bitmap::premultiply(pixel));
+                    }
+                }
+            }
+            self.invalidate_presentation();
+            return;
+        }
+        if !half && !self.format.half && color_space == self.format.space {
+            // Same-space 8-bit ImageData: no color conversion, so premultiplying by the 8-bit alpha
             // is the whole job. round(c * a / 255) in integers is exactly what the float
             // path below computes, since c * a / 255 is never within 1/510 of a half-integer
             // (the f32 error is far smaller); x -> (t + (t >> 8)) >> 8 with t = x + 128 is the
             // exact rounded division by 255 on 0..=255*255.
-            if right > x {
+            {
                 let columns = (right - x) as usize;
                 let opaque = !self.alpha;
                 for sy in y..bottom {
@@ -1582,36 +1690,29 @@ impl Canvas {
                     }
                 }
             }
-            self.changed();
+            self.invalidate_presentation();
             return;
         }
         for sy in y..bottom {
             for sx in x..right {
                 let source = (sy * width as i64 + sx) as usize * stride;
-                let target = (((sy + dy) * self.width as i64 + sx + dx) * 4) as usize;
-                let mut rgba = [0.; 4];
-                for c in 0..4 {
-                    rgba[c] = if half {
-                        half::f16::from_ne_bytes([bytes[source + c * 2], bytes[source + c * 2 + 1]])
-                            .to_f32()
-                    } else {
-                        bytes[source + c] as f32 / 255.
-                    };
-                }
-                let rgb = convert([rgba[0], rgba[1], rgba[2]], color_space, 0);
-                let alpha = if self.alpha {
-                    (rgba[3].clamp(0., 1.) * 255.).round() as u8
+                let target = ((sy + dy) * self.width as i64 + sx + dx) as usize;
+                let mut pixel = self
+                    .format
+                    .straight_from(color_space, input.load(&bytes[source..source + stride]));
+                pixel[3] = if self.alpha {
+                    pixel[3].clamp(0., 1.)
                 } else {
-                    255
+                    1.
                 };
-                let out = &mut bitmap.data_mut()[target..target + 4];
-                for c in 0..3 {
-                    out[c] = (rgb[c].clamp(0., 1.) * alpha as f32).round() as u8;
+                if !self.format.half {
+                    pixel = pixel.map(|v| v.clamp(0., 1.));
+                    pixel[3] = f32::from(bitmap::byte(pixel[3])) / 255.;
                 }
-                out[3] = alpha;
+                bitmap.store(target, bitmap::premultiply(pixel));
             }
         }
-        self.changed();
+        self.invalidate_presentation();
     }
 
     pub fn get(&self, x: i64, y: i64, width: u32, height: u32) -> Option<Vec<u8>> {
@@ -1657,6 +1758,9 @@ impl Canvas {
         let Some(bitmap) = &self.bitmap else {
             return len > 0;
         };
+        let Some(bitmap) = bitmap.pixmap().filter(|_| bitmap.format.space == 0) else {
+            return bitmap.read((x, y, width, height), Format::default(), out);
+        };
         let (x0, x1) = (x.max(0), (x + width as i64).min(self.width as i64));
         let mut translucent = x1 - x0 < width as i64;
         if x1 <= x0 {
@@ -1695,7 +1799,11 @@ impl Canvas {
         translucent
     }
 
-    pub fn snapshot(&self) -> Option<sk::Pixmap> {
+    pub fn backing(&self) -> Option<&Bitmap> {
+        self.bitmap.as_ref()
+    }
+
+    pub fn snapshot(&self) -> Option<Bitmap> {
         self.bitmap.clone()
     }
 
@@ -1714,8 +1822,8 @@ impl Canvas {
         self.width = width;
         self.height = height;
         let straight: Option<Arc<[u8]>> = (present && opaque).then(|| pixels.as_slice().into());
-        self.bitmap =
-            sk::IntSize::from_wh(width, height).and_then(|size| sk::Pixmap::from_vec(pixels, size));
+        self.format = Format::default();
+        self.bitmap = Bitmap::from_bytes(width, height, self.format, pixels);
         // The snapshot already made an `alpha: false` frame opaque, so this is
         // `changed()` without its alpha pass.
         self.bitmap_revision = self.bitmap_revision.wrapping_add(1);
@@ -1749,36 +1857,18 @@ impl Canvas {
         half: bool,
         color_space: u8,
     ) -> Option<Vec<u8>> {
-        let bytes = self.get(x, y, width, height)?;
         if !half && color_space == 0 {
-            return Some(bytes);
+            return self.get(x, y, width, height);
         }
-        let mut out = Vec::with_capacity(bytes.len() * if half { 2 } else { 1 });
-        for pixel in bytes.as_chunks::<4>().0 {
-            let rgb = convert(
-                [
-                    pixel[0] as f32 / 255.,
-                    pixel[1] as f32 / 255.,
-                    pixel[2] as f32 / 255.,
-                ],
-                0,
-                color_space,
-            );
-            for value in [rgb[0], rgb[1], rgb[2], pixel[3] as f32 / 255.] {
-                if half {
-                    out.extend_from_slice(&half::f16::from_f32(value).to_ne_bytes());
-                } else {
-                    out.push((value.clamp(0., 1.) * 255.).round() as u8);
-                }
-            }
+        let dst = Format::new(color_space, half);
+        let mut out = vec![0; dst.len(width, height)?];
+        if let Some(bitmap) = &self.bitmap {
+            bitmap.read((x, y, width, height), dst, &mut out);
         }
         Some(out)
     }
 
-    pub fn draw(&mut self, source: &sk::Pixmap, n: &[f64]) {
-        let Some(bitmap) = self.bitmap.as_mut() else {
-            return;
-        };
+    pub fn draw(&mut self, source: &Bitmap, n: &[f64]) {
         if n.iter().any(|n| !n.is_finite()) {
             return;
         }
@@ -1805,6 +1895,23 @@ impl Canvas {
             * Affine::translate((-sx, -sy));
         let transform = self.state.transform * mapping;
         let Some(rect) = sk::Rect::from_ltrb(x0 as f32, y0 as f32, x1 as f32, y1 as f32) else {
+            return;
+        };
+        if self.format.half
+            || source.format.half
+            || self.format.space != source.format.space
+            || (self.format.space != 0 && self.filter_chain.is_some())
+        {
+            if let Some(mut raster) = self.raster() {
+                raster.image(source, transform, rect);
+                self.invalidate_presentation();
+            }
+            return;
+        }
+        let Some(source) = source.pixmap() else {
+            return;
+        };
+        let Some(bitmap) = self.bitmap.as_mut().and_then(Bitmap::pixmap_mut) else {
             return;
         };
         let quality = self.state.filter_quality();
@@ -1888,71 +1995,6 @@ impl Canvas {
         );
         self.presentation = Some(image.clone());
         Some(image)
-    }
-
-    /// HTML #a-serialisation-of-the-bitmap-as-a-file: PNG unless JPEG or WebP
-    /// is requested. JPEG has no alpha channel, so the bitmap is composited
-    /// onto opaque black; `quality` in [0, 1] guides it (0.92 otherwise).
-    /// WebP is encoded losslessly. None when the bitmap has no pixels.
-    pub fn serialize(
-        &mut self,
-        mime: &str,
-        quality: Option<f64>,
-    ) -> Option<(&'static str, Vec<u8>)> {
-        use image::ImageEncoder as _;
-        let image = self.backing_image()?;
-        let resource = &image.image;
-        let (width, height) = (resource.width, resource.height);
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let mut out = Vec::new();
-        match mime.to_ascii_lowercase().as_str() {
-            "image/jpeg" => {
-                let mut rgb = Vec::with_capacity(resource.rgba.len() / 4 * 3);
-                for pixel in resource.rgba.as_chunks::<4>().0 {
-                    let alpha = u32::from(pixel[3]);
-                    for channel in &pixel[..3] {
-                        rgb.push(((u32::from(*channel) * alpha + 127) / 255) as u8);
-                    }
-                }
-                let quality = quality
-                    .filter(|quality| (0.0..=1.0).contains(quality))
-                    .map_or(92, |quality| (quality * 100.).round().clamp(1., 100.) as u8);
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-                    .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
-                    .ok()?;
-                Some(("image/jpeg", out))
-            }
-            "image/webp" => {
-                image::codecs::webp::WebPEncoder::new_lossless(&mut out)
-                    .write_image(
-                        &resource.rgba,
-                        width,
-                        height,
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .ok()?;
-                Some(("image/webp", out))
-            }
-            _ => {
-                image::codecs::png::PngEncoder::new(&mut out)
-                    .write_image(
-                        &resource.rgba,
-                        width,
-                        height,
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .ok()?;
-                Some(("image/png", out))
-            }
-        }
-    }
-
-    pub fn data_url(&mut self) -> String {
-        self.backing_image()
-            .and_then(|image| image.data_url())
-            .unwrap_or_else(|| "data:,".into())
     }
 }
 
@@ -2165,7 +2207,7 @@ mod tests {
         let mode = blend(&canvas.state.composite).unwrap_or_default();
         let clip = canvas.state.clip.clone();
         composite_full(
-            canvas.bitmap.as_mut().unwrap(),
+            canvas.bitmap.as_mut().unwrap().pixmap_mut().unwrap(),
             &layer,
             mode,
             clip.as_deref(),
@@ -2395,6 +2437,8 @@ mod tests {
                 canvas
                     .bitmap
                     .as_mut()
+                    .unwrap()
+                    .pixmap_mut()
                     .unwrap()
                     .fill(sk::Color::from_rgba8(200, 180, 40, 160));
             }

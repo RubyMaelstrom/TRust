@@ -36,9 +36,14 @@ use zune_jpeg::JpegDecoder;
 
 use super::color;
 
-/// Decode a CMYK or YCCK JPEG with an embedded CMYK ICC profile to sRGB.
+/// Decode a CMYK or YCCK JPEG with an embedded CMYK ICC profile to sRGB or Display P3.
 /// `None` for any other JPEG, or when colour management is impossible.
-pub(crate) fn decode(bytes: &[u8], max_dimension: u32, max_alloc: u64) -> Option<RgbImage> {
+pub(crate) fn decode(
+    bytes: &[u8],
+    max_dimension: u32,
+    max_alloc: u64,
+    p3: bool,
+) -> Option<RgbImage> {
     let max = max_dimension as usize;
     let options = DecoderOptions::default()
         .set_strict_mode(false)
@@ -54,7 +59,7 @@ pub(crate) fn decode(bytes: &[u8], max_dimension: u32, max_alloc: u64) -> Option
     if !color::is_cmyk_profile(&profile) {
         return None;
     }
-    let conversion = color::cmyk_conversion(&color::icc_tag(Some(profile))?)?;
+    let conversion = color::cmyk_conversion(&color::icc_tag(Some(profile))?, p3)?;
     let (width, height) = decoder.dimensions()?;
     let (width32, height32) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     if width == 0
@@ -220,7 +225,7 @@ mod tests {
             .position(|window| window == b"A2B0")
             .unwrap();
         bytes[at..at + 4].copy_from_slice(b"zzzz");
-        assert!(decode(&bytes, 12_000, u64::MAX).is_none());
+        assert!(decode(&bytes, 12_000, u64::MAX, false).is_none());
         assert_near(pixel(&bytes, 20, 4), [0, 255, 255], "renamed A2B0");
         // A profile whose header names another colour space is not taken.
         let mut bytes = fixture("cmyk-adobe.jpg");
@@ -229,16 +234,16 @@ mod tests {
             .position(|window| window == b"CMYK")
             .unwrap();
         bytes[at..at + 4].copy_from_slice(b"RGB ");
-        assert!(decode(&bytes, 12_000, u64::MAX).is_none());
+        assert!(decode(&bytes, 12_000, u64::MAX, false).is_none());
         assert!(super::super::decode_raster(&bytes).is_ok());
     }
 
     #[test]
     fn limits_apply_before_decoding() {
         let bytes = fixture("cmyk-adobe.jpg");
-        assert!(decode(&bytes, 12_000, u64::MAX).is_some());
-        assert!(decode(&bytes, 31, u64::MAX).is_none());
-        assert!(decode(&bytes, 12_000, 32 * 16 * 4 - 1).is_none());
+        assert!(decode(&bytes, 12_000, u64::MAX, false).is_some());
+        assert!(decode(&bytes, 31, u64::MAX, false).is_none());
+        assert!(decode(&bytes, 12_000, 32 * 16 * 4 - 1, false).is_none());
     }
 
     #[test]

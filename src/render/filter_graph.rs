@@ -542,6 +542,15 @@ impl FilterImage {
         }
     }
 
+    /// Blur a premultiplied tile whose caller already supplied the full
+    /// kernel margin. Avoid a second edge-expansion allocation in Canvas.
+    pub(crate) fn blur_padded(&mut self, sigma: f32) {
+        if sigma >= 0.01 {
+            blur_axis(self, sigma, true);
+            blur_axis(self, sigma, false);
+        }
+    }
+
     /// Zero every pixel outside `rect`.
     fn clip_to(&mut self, rect: PixelRect) {
         let rect = rect.intersect(self.full());
@@ -1260,7 +1269,7 @@ fn composite(
 }
 
 /// Compositing 1 #blending: B(Cb, Cs) on straight colors.
-fn blend_channels(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+pub(crate) fn blend_channels(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
     fn separable(mode: BlendMode, cb: f32, cs: f32) -> f32 {
         let multiply = |cb: f32, cs: f32| cb * cs;
         let screen = |cb: f32, cs: f32| cb + cs - cb * cs;

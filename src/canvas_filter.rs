@@ -24,7 +24,7 @@ use crate::render::{CssFilter, PaintColor};
 /// The largest standard deviation a filter blur uses. HTML permits the same
 /// implementation limit for shadows; filters need it for the same reason:
 /// the kernel's reach determines how much of A must be rendered.
-const MAX_SIGMA: f32 = 256.;
+pub(crate) const MAX_SIGMA: f32 = 256.;
 /// Transient filter buffers are bounded like canvas bitmaps.
 const MAX_REGION_BYTES: usize = 256 * 1024 * 1024;
 
@@ -122,10 +122,10 @@ impl Region {
         }
     }
 
-    fn inflate(self, margin: u32) -> Self {
+    pub(crate) fn inflate(self, margin: u32) -> Self {
         Self {
-            x: self.x - i64::from(margin),
-            y: self.y - i64::from(margin),
+            x: self.x.saturating_sub(i64::from(margin)),
+            y: self.y.saturating_sub(i64::from(margin)),
             width: self.width.saturating_add(margin.saturating_mul(2)),
             height: self.height.saturating_add(margin.saturating_mul(2)),
         }
@@ -137,11 +137,11 @@ impl Region {
             .checked_mul(4)
     }
 
-    fn intersects(self, rect: Rect) -> bool {
+    pub(crate) fn intersects(self, rect: Rect) -> bool {
         rect.x1 > self.x as f64
             && rect.y1 > self.y as f64
-            && rect.x0 < (self.x + i64::from(self.width)) as f64
-            && rect.y0 < (self.y + i64::from(self.height)) as f64
+            && rect.x0 < self.x.saturating_add(i64::from(self.width)) as f64
+            && rect.y0 < self.y.saturating_add(i64::from(self.height)) as f64
     }
 
     /// The smallest region containing `rect`.
@@ -227,8 +227,8 @@ impl Evaluation<'_, '_> {
                 let margin = if sigma > 0. { blur_margin(sigma) } else { 0 } + 1;
                 // The shadow at p is the blurred alpha at p - (dx, dy).
                 let source = Region::new(
-                    region.x - f64::from(*dx).ceil() as i64,
-                    region.y - f64::from(*dy).ceil() as i64,
+                    region.x.saturating_sub(f64::from(*dx).ceil() as i64),
+                    region.y.saturating_sub(f64::from(*dy).ceil() as i64),
                     region.width.saturating_add(1),
                     region.height.saturating_add(1),
                 )
@@ -260,8 +260,10 @@ impl Evaluation<'_, '_> {
                     .iter_mut()
                     .enumerate()
                 {
-                    let x = (index % width) as f64 + (region.x - source.x) as f64 - f64::from(*dx);
-                    let y = (index / width) as f64 + (region.y - source.y) as f64 - f64::from(*dy);
+                    let x = (index % width) as f64 + (region.x as f64 - source.x as f64)
+                        - f64::from(*dx);
+                    let y = (index / width) as f64 + (region.y as f64 - source.y as f64)
+                        - f64::from(*dy);
                     let coverage = sample(&alpha, sw, sh, x, y) / 255.;
                     let shadow_alpha = f32::from(a) / 255. * coverage;
                     if shadow_alpha <= 0. {
@@ -357,7 +359,7 @@ pub(crate) fn draw(
 }
 
 /// The reach of the blur kernel `blur()` uses for `sigma`.
-fn blur_margin(sigma: f32) -> u32 {
+pub(crate) fn blur_margin(sigma: f32) -> u32 {
     if sigma >= 2. {
         let d = box_size(sigma);
         // Three boxes reach at most 3d/2 on either side.
@@ -549,7 +551,7 @@ fn color_matrix(layer: &mut sk::Pixmap, m: &[f32; 20]) {
 /// Apply an SVG `<filter>` (`id` within `markup`) to `input`, which covers the
 /// canvas, "in the same manner as SVG": the canvas image is the filtered
 /// element (SourceGraphic) and one pixel is one user unit.
-fn svg_filter(input: &sk::Pixmap, markup: &str, id: &str) -> Option<sk::Pixmap> {
+pub(crate) fn svg_filter(input: &sk::Pixmap, markup: &str, id: &str) -> Option<sk::Pixmap> {
     use image::ImageEncoder as _;
     let (width, height) = (input.width(), input.height());
     let mut straight = Vec::with_capacity(input.data().len());

@@ -11,9 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, Weak};
 
-use resvg::tiny_skia as sk;
-
-use crate::canvas::Canvas;
+use crate::canvas::{Bitmap, Canvas};
 
 /// HTML #offscreencanvas-context-mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +80,7 @@ impl Offscreen {
 
     /// A premultiplied copy of the bitmap and its origin-clean flag, or None
     /// when it has no pixels. A context-less bitmap is transparent black.
-    pub fn snapshot(&self) -> Option<(sk::Pixmap, bool)> {
+    pub fn snapshot(&self) -> Option<(Bitmap, bool)> {
         if self.mode == Mode::Detached {
             return None;
         }
@@ -129,7 +127,7 @@ impl Offscreen {
 pub(crate) struct Frame {
     pub width: u32,
     pub height: u32,
-    pub pixels: Option<sk::Pixmap>,
+    pub pixels: Option<Bitmap>,
     pub origin_clean: bool,
 }
 
