@@ -398,6 +398,19 @@ def parse_js_errors(log_text, limit=6):
     return errors
 
 
+def missing_report_status(exit_code, log_text):
+    if exit_code is None:
+        return "NO_RESULT_TIMEOUT"
+    # Normal script diagnostics include "panicked=false". Neither that
+    # nor arbitrary page text mentioning a panic indicates a browser crash.
+    if not 0 <= exit_code <= 3 or re.search(
+        r"^\[js-outcome\] panicked=true\b|^thread '.*?' (?:\(\d+\) )?panicked at ",
+        log_text, re.MULTILINE,
+    ):
+        return "CRASH"
+    return "NO_RESULT"
+
+
 def run_test(test, args, origin, results_dir, logs_dir):
     origin_parts = urllib.parse.urlsplit(origin)
     host = f"www.localhost:{origin_parts.port}" if "www" in test["flags"] else origin_parts.netloc
@@ -445,12 +458,7 @@ def run_test(test, args, origin, results_dir, logs_dir):
     record = {"url": test["url"], "source": test["source"], "flags": test["flags"],
               "timeout": test["timeout"], "duration": round(duration, 2), "exit_code": exit_code}
     if report is None:
-        if exit_code is None:
-            record["status"] = "NO_RESULT_TIMEOUT"
-        elif exit_code < 0 or exit_code > 3 or "panicked" in log_text:
-            record["status"] = "CRASH"
-        else:
-            record["status"] = "NO_RESULT"
+        record["status"] = missing_report_status(exit_code, log_text)
         record["message"] = None
         record["subtests"] = []
     else:
