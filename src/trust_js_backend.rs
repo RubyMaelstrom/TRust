@@ -5056,6 +5056,23 @@ mod desktop {
                     state.blob_agent,
                 );
             }
+            if let Some(blank) = env
+                .navigation_history
+                .as_ref()
+                .and_then(|h| h.blank(&response_url))
+            {
+                state
+                    .window_request_urls
+                    .insert(context, blank.creation.clone());
+                if !sandbox.contains(Sandbox::ORIGIN) {
+                    state.realm_origins.insert(context, blank.origin.clone());
+                    if state.blob_agent == blank.source_agent
+                        && let Some(source) = state.domains.source(blank.source_id)
+                    {
+                        state.domains.inherit(context, &source);
+                    }
+                }
+            }
             context
         }) else {
             return;
@@ -5069,7 +5086,7 @@ mod desktop {
         if let Some(entry) = page.realm_entry.take() {
             page.engine.leave_realm(entry);
         }
-        let config = format!(
+        let mut config = format!(
             "{}globalThis.__trust_cfg.hostSettingsContext = {context}; globalThis.__trust_cfg.agentTimeOffset = {}; globalThis.__trust_cfg.traversableId = {}; globalThis.__trust_cfg.resetTargetName = {reset_target_name}; globalThis.__trust_cfg.requestsOriginCluster = {};",
             main_window_config(
                 &response_url,
@@ -5095,6 +5112,13 @@ mod desktop {
             id.0,
             env.requests_origin_cluster,
         );
+        if let Some(blank) = env
+            .navigation_history
+            .as_ref()
+            .and_then(|h| h.blank(&response_url))
+        {
+            append_blank_settings(&mut config, blank);
+        }
         match create_top_level_realm(&mut page.engine, context, &config) {
             Ok((realm, entry)) => {
                 page.traversables[index].realm = Some(realm);
@@ -6860,6 +6884,16 @@ mod desktop {
                 .service_workers
                 .document(0, client, state.blobs.clone(), state.blob_agent);
         }
+        if let Some(blank) = env
+            .navigation_history
+            .as_ref()
+            .and_then(|h| h.blank(&response_url))
+        {
+            state.window_request_urls.insert(0, blank.creation.clone());
+            if !sandbox.contains(Sandbox::ORIGIN) {
+                state.realm_origins.insert(0, blank.origin.clone());
+            }
+        }
         state.viewport.set(viewport);
         state.device_pixel_ratio.set(device_pixel_ratio);
         state.screen_position.set(env.screen_position);
@@ -6939,6 +6973,13 @@ mod desktop {
             env.service_client.as_ref(),
             sandbox,
         );
+        if let Some(blank) = env
+            .navigation_history
+            .as_ref()
+            .and_then(|h| h.blank(&response_url))
+        {
+            append_blank_settings(&mut config, blank);
+        }
         if env.requests_origin_cluster {
             config.push_str("globalThis.__trust_cfg.requestsOriginCluster = true;\n");
         }
@@ -7152,6 +7193,13 @@ mod desktop {
             dom.set_device_pixel_ratio(device_pixel_ratio);
             dom.set_doc_url(url::Url::parse(&env.url).ok());
             let document = dom.document();
+            if let Some(blank) = dom
+                .doc_url()
+                .and_then(|url| env.navigation_history.as_ref()?.blank(url))
+                && let Ok(fallback) = url::Url::parse(&blank.base)
+            {
+                dom.update_document_url(document, fallback);
+            }
             dom.set_document_encoding(document, env.document_encoding);
             dom.add_content_policies(document, env.content_policies.clone());
             dom.set_document_sandbox(document, env.sandbox());
@@ -12167,7 +12215,7 @@ mod desktop {
     }
 
     fn take_navigation(page: &mut TrustJsPage) -> Option<(String, NavigationAction)> {
-        let (url, action, policy, context, script, sandbox) = call_trust_read(
+        let (url, action, policy, context, script, sandbox, blank) = call_trust_read(
             page,
             "takeNavigationRequest",
             &[],
@@ -12203,6 +12251,32 @@ mod desktop {
                 } else {
                     None
                 };
+                let blank = if crate::http::parse_about_blank(&url).is_some() {
+                    let data = ctx.member_get(&value, "8").ok()?;
+                    let source = if data.is_nullish() {
+                        Value::Undefined
+                    } else {
+                        ctx.member_get(&data, "aboutSource").ok()?
+                    };
+                    if source.is_nullish() {
+                        None
+                    } else {
+                        let id = ctx.member_get(&source, "id").ok()?.as_num_opt()? as u64;
+                        let origin = ctx.host::<HostState>()?.domains.source(id)?;
+                        let base = ctx.member_get(&value, "3").ok()?;
+                        Some(Arc::new(crate::http::BlankDocument {
+                            base: ctx.coerce_usv_string(&base).ok()?,
+                            creation: origin.creation.clone(),
+                            origin: origin.origin.clone(),
+                            policy: origin.policy,
+                            policies: origin.policies.clone(),
+                            source_id: id,
+                            source_agent: ctx.host::<HostState>()?.blob_agent,
+                        }))
+                    }
+                } else {
+                    None
+                };
                 let sandbox = ctx
                     .member_get(&value, "10")
                     .ok()
@@ -12215,6 +12289,7 @@ mod desktop {
                     context,
                     script,
                     Sandbox::from_bits(sandbox),
+                    blank,
                 ))
             },
         )
@@ -12229,6 +12304,9 @@ mod desktop {
             return None;
         }
         let mut initiator = navigation_initiator(page, &url, &policy, context, sandbox);
+        if let Some(source) = &mut initiator {
+            source.blank_document = blank;
+        }
         if let Some((html, referrer)) = script {
             let source = initiator.as_mut()?;
             let dom = page.dom.borrow();
@@ -12426,6 +12504,7 @@ mod desktop {
         Some(Box::new(crate::http::NavigationInitiator {
             sandbox,
             script_document: None,
+            blank_document: None,
             service_worker_context: service_worker_host::fetch::for_context(state, context),
             service_worker_reply: state.service_workers.top_navigation_reply.take(),
             document_aborted: false,
@@ -27069,6 +27148,14 @@ impl MainWindowTraces {
 
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| String::from("\"\""))
+}
+
+fn append_blank_settings(config: &mut String, source: &crate::http::BlankDocument) {
+    config.push_str(&format!(
+        "globalThis.__trust_cfg.aboutBaseURL = {}; globalThis.__trust_cfg.blankSourceId = {};",
+        json_string(&source.base),
+        source.source_id
+    ));
 }
 
 /// The `__trust_cfg` script a top-level Window Realm's platform bootstrap consumes.

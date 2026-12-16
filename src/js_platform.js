@@ -292,7 +292,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #explicitly-set-attr-element for Element? reflections.
     const explicitAttrElements = new WeakMap();
-    const trust = { errors: [], logs: [], readyState: cfg.resumedDocument ? "complete" : "loading" };
+    // HTML #current-document-readiness starts at "complete" for an
+    // initial about:blank, which bypasses #initialise-the-document-object.
+    const trust = { errors: [], logs: [], readyState: cfg.resumedDocument || cfg.initialAboutBlank ? "complete" : "loading" };
     // The control object is private to the platform. The native host and the
     // bootstraps of same-Agent Window Realms reach it through one host-rooted
     // WeakMap keyed by each Realm's global object, never an author-visible
@@ -362,6 +364,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #resetBCName: a Document of another origin clears the target
         // name, unless this is an auxiliary browsing context with an opener.
         if (cfg.resetTargetName === true && !record.opener) record.name = "";
+        if (record.pendingBlank && cfg.blankSourceId===record.pendingBlank.id)
+            cfg.aboutSource=record.pendingBlank;
+        record.pendingBlank=undefined;
         record.window = g;
         record.trust = trust;
         return record;
@@ -374,7 +379,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let navigableRecord = traversableRecord ? traversableRecord.navigable : {closed: false, closing: false};
     // HTML #is-initial-about:blank for this top-level traversable's Document:
     // an auxiliary browsing context's first, which a navigation replaces.
-    const initialAboutBlank = !cfg.parentWindow && cfg.initialAboutBlank === true;
+    let initialAboutBlank = !cfg.parentWindow && cfg.initialAboutBlank === true;
     trust.adoptNavigableRecord = function (record) { navigableRecord = record; };
     trust.navigableClosed = function () { return navigableRecord.closed || navigableRecord.closing === true; };
     trust.detachChildWindow = function (childWindow) {
@@ -23320,27 +23325,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             baseHrefCache = null;
             eraseDocumentTree(doc, targets);
             if (generation !== documentStreamGeneration) return true;
+            // HTML #document-open-steps. A same-origin Window can open
+            // another Window's Document. The entry Document supplies the
+            // URL, independently of whether the target is a child.
+            const url = entry === g ? entryURL : stripFragment(entryURL || locState.href);
+            const parsed = __url_parse(url || locState.href, null);
+            if (parsed) {
+                const record = historyRecord(g.history);
+                record.commit(parsed, true, record.owner.point.entry.serialized, true);
+                if (generation !== documentStreamGeneration) return true;
+            }
             if (realmRootFrame) {
                 const frame = internalsFor(realmRootFrame);
                 if (frame.trustInitialAboutBlank) {
                     frame.trustInitialAboutBlank = false;
                     trustOf(cfg.parentWindow)?.frameDocumentBecameNonInitial(nodeIds.get(realmRootFrame));
                 }
-                const url = entry === g ? entryURL : stripFragment(entryURL || locState.href);
-                const parsed = __url_parse(url || locState.href, null);
-                if (parsed) {
-                    const record = historyRecord(g.history);
-                    // The URL/history update retains the classic history
-                    // state and scroll-restoration mode of this entry.
-                    record.commit(parsed, true, record.owner.point.entry.serialized, true);
-                }
-                const fallback = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(locState.href)
-                    ? flags.fallbackBaseURL : locState.href;
-                __dom_buffered_parser_reset(id, fallback);
-            } else {
-                trust.historyUpdates.push({url: locState.href, replace: true});
-                __dom_buffered_parser_reset(id);
-            }
+            } else initialAboutBlank = false;
+            const fallback = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(locState.href)
+                ? flags.fallbackBaseURL : locState.href;
+            __dom_buffered_parser_reset(id, fallback);
             trust.setDocumentReadiness("loading");
         } finally { finishDeferredInsertion(takeDeferredScriptRuns(owner)); }
         return true;
@@ -33243,7 +33247,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         replace = !!replace || (!details?.forcePush && old===p[0]) || isInitialDocument() ||
             (!details && loading);
         const initiator=windowMessageSlots && windowMessageState(incumbent);
-        const inherit=realmRootFrame && initiator && !same && /^about:blank(?:[?#]|$)/.test(p[0]);
+        const inherit=initiator && !same && /^about:blank(?:[?#]|$)/.test(p[0]);
         const aboutSource=inherit ? blankSource(initiator) : null;
         const aboutBase=inherit ? initiator.apiBaseURL() : null;
         const normal = op => {
@@ -33906,6 +33910,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // no-navigation path. Capture the disposition before consuming it.
         if (!trust.navigation) return null;
         const script=typeof trust.navigationData?.script==="string";
+        // The group keeps the mutable domain reference until its next
+        // top-level Document starts. The frontend carries immutable data.
+        if (traversableRecord) traversableRecord.pendingBlank=trust.navigationData?.aboutSource;
         const result = [trust.navigation, script ? "script" : trust.navigationReload ? 'reload' :
             trust.navigationReplace ? 'replace' : 'navigate', realmRootFrame ? nodeIds.get(realmRootFrame) : 0,
             trust.navigationSourceBase || baseHref(), trust.navigationSourceURL || g.document.URL,
@@ -36643,8 +36650,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const record = chosen.record;
             // 14.3-14.5. about:blank (matching about:blank) needs only the
             // URL and history update steps: the initial Document stays.
-            if (urlRecord && !/^about:blank(?:[?#]|$)/i.test(urlRecord[0]))
-                record.trust.navigateTopLevel(urlRecord[0], true, g, referrerPolicy);
+            if (urlRecord) {
+                if (/^about:blank(?:[?#]|$)/.test(urlRecord[0]))
+                    record.trust.initialFrameURL(urlRecord);
+                else record.trust.navigateTopLevel(urlRecord[0], true, g, referrerPolicy);
+            }
         } else {
             // 15.1. Navigate the chosen navigable, if there is a URL.
             if (urlRecord) navigateChosen(chosen, urlRecord, referrerPolicy, incumbent);

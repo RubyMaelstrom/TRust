@@ -701,6 +701,38 @@ async fn native_touch_ids_are_independent_between_top_level_contexts() {
 }
 
 #[tokio::test]
+async fn window_open_blank_query_and_fragment_keep_the_initial_document() {
+    // HTML #window-open-steps updates the initial Document's URL
+    // synchronously when the new URL matches about:blank.
+    let html = r#"<base href='/other/'><button id=b>open</button><output id=o></output><script>
+        document.getElementById("b").onclick = () => {
+            const w = window.open("ABOUT:blank?test#suffix");
+            const report = [w.document.URL, w.location.href, w.document.baseURI,
+                w.document.readyState, w.history.length, w.navigation.entries().length];
+            history.replaceState(null, "", "/called?value#discard");
+            w.document.open();
+            w.document.close();
+            report.push(w.document.URL, w.location.href, w.document.baseURI, w.history.length);
+            document.getElementById("o").textContent = report.join(" ");
+        };
+    </script>"#;
+    let (_page, events, auxiliaries) =
+        run_group(html, vec![PageCmd::Click(node(html, "b"))], |events, _| {
+            !output(presented(events)).is_empty()
+        })
+        .await;
+    assert_eq!(auxiliaries.len(), 1);
+    assert_eq!(
+        output(presented(&events)),
+        concat!(
+            "about:blank?test#suffix about:blank?test#suffix https://tabs.example/other/ complete 1 0 ",
+            "https://tabs.example/called?value https://tabs.example/called?value ",
+            "https://tabs.example/called?value 1"
+        )
+    );
+}
+
+#[tokio::test]
 async fn window_open_uses_the_entry_document_of_a_reentrant_child_script() {
     // HTML #window-open-steps takes the entry Document even when
     // another same-origin Window supplied the function.
@@ -734,6 +766,8 @@ async fn window_open_creates_an_auxiliary_browsing_context_its_opener_reaches() 
     // call with its name finds it (#find-a-navigable-by-target-name) and
     // returns the same WindowProxy. Its opener is the creator's WindowProxy
     // (#dom-opener) and its target name the name (#dom-name).
+    // The implicit #document-open-steps of document.write() assign
+    // the calling Document's URL to the new input stream.
     let (_page, events, auxiliaries) = run_group(
         OPENER,
         vec![PageCmd::Click(node(OPENER, "b"))],
@@ -751,7 +785,7 @@ async fn window_open_creates_an_auxiliary_browsing_context_its_opener_reaches() 
     .await;
     assert_eq!(
         output(presented(&events)),
-        "true written true aux false about:blank true true true true true true"
+        "true written true aux false https://tabs.example/page true true true true true true"
     );
     let [auxiliary] = auxiliaries.as_slice() else {
         panic!("{auxiliaries:?}", auxiliaries = auxiliaries.len());

@@ -8180,6 +8180,23 @@ async fn execute_js_with_presentation(
             traversable,
         );
     }
+    if let Some(blank) = history.as_ref().and_then(|h| h.blank(&response.url)) {
+        response.referrer_policy = Some(blank.policy);
+        if let Some(document) = &response.service_client {
+            let client = document.client();
+            client.set_document_origin(blank.origin.clone());
+            client.set_storage_key(blank.origin.ascii_serialization());
+            client.set_secure_context(true);
+        }
+        for policy in &blank.policies {
+            let name = if policy.report_only {
+                "content-security-policy-report-only"
+            } else {
+                "content-security-policy"
+            };
+            response.headers.push((name.into(), policy.text.clone()));
+        }
+    }
     let service_worker = response
         .service_client
         .as_ref()
@@ -11378,6 +11395,47 @@ pub(crate) fn document_referrer_policy(
         .unwrap_or(container)
 }
 
+/// HTML #matches-about-blank. A query or a fragment is permitted.
+pub(crate) fn about_blank(url: &Url) -> bool {
+    url.scheme() == "about"
+        && url.host().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "blank"
+}
+
+pub(crate) fn parse_about_blank(input: &str) -> Option<Url> {
+    let input = input.trim();
+    input
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("about:"))?;
+    Url::parse(input).ok().filter(about_blank)
+}
+
+/// HTML #navigate. A synthetic about:blank response has no fetch URL
+/// from which to reconstruct its creator, base URL or policy container.
+/// Preserve those settings across the handoff to the top-level frontend.
+#[derive(Clone, Debug)]
+pub(crate) struct BlankDocument {
+    pub base: String,
+    pub creation: Url,
+    pub origin: url::Origin,
+    pub policy: crate::referrer_policy::ReferrerPolicy,
+    pub policies: Vec<embedding::ContentPolicy>,
+    pub source_id: u64,
+    pub source_agent: u64,
+}
+
+pub(crate) fn blank_response(url: &Url) -> Response {
+    local_navigation_response(
+        url,
+        "text/html;charset=UTF-8".into(),
+        Vec::new(),
+        String::new(),
+        Default::default(),
+    )
+}
+
 /// HTML #evaluate-a-javascript:-url. A normal String completion is a
 /// synthetic UTF-8 HTML response at the active Document's URL. It must never
 /// turn into a GET, a history entry with a javascript: address, or a bypass
@@ -11422,6 +11480,7 @@ pub struct NavigationInitiator {
     /// the initiating frame disappears before the response arrives.
     pub(crate) sandbox: sandbox::Sandbox,
     pub(crate) script_document: Option<std::sync::Arc<ScriptDocument>>,
+    pub(crate) blank_document: Option<std::sync::Arc<BlankDocument>>,
     pub(crate) service_worker_context:
         Option<crate::trust_js_backend::service_worker_fetch::Context>,
     pub(crate) service_worker_reply: Option<std::sync::Arc<crate::service_worker::WindowReply>>,
@@ -11453,6 +11512,7 @@ impl NavigationInitiator {
         Self {
             sandbox: sandbox::Sandbox::NONE,
             script_document: None,
+            blank_document: None,
             service_worker_context: None,
             service_worker_reply: None,
             document_aborted: false,
@@ -11476,6 +11536,7 @@ impl NavigationInitiator {
         Self {
             sandbox: sandbox::Sandbox::NONE,
             script_document: None,
+            blank_document: None,
             client: url.clone(),
             referrer: None,
             service_worker_context: None,

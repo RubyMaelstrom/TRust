@@ -1513,8 +1513,9 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_reset<'s>(
                 );
                 state.window_request_urls.insert(owner.context, url);
             } else {
-                dom.set_buffered_document_base(url.clone(), url.clone());
-                state.base = url;
+                let fallback = base.unwrap_or_else(|| url.clone());
+                dom.set_buffered_document_base(fallback.clone(), fallback.clone());
+                state.base = fallback;
             }
         }
     }

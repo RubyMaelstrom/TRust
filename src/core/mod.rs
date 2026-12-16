@@ -3437,6 +3437,9 @@ impl BrowserController {
             &self.back,
             &self.forward,
             |entry| &entry.navigation,
+            initiator
+                .as_ref()
+                .and_then(|source| source.blank_document.as_ref()),
         );
         let stream_new_document = self.current.is_none()
             && self.navigation.current.is_none() && self.back.is_empty()
@@ -5802,6 +5805,7 @@ impl BrowserController {
             &self.back,
             &self.forward,
             |entry| &entry.navigation,
+            None,
         );
         let replaces_client_id = self.current_service_client_id();
         self.task = Some(self.runtime.spawn(async move {
@@ -5875,6 +5879,9 @@ pub(crate) async fn fetch_protocol_in_profile(
             Ok(FetchedDocument::Http(Box::new(
                 document.response(url, source.policy_container),
             )))
+        }
+        Link::Http(url) if http::about_blank(url) => {
+            Ok(FetchedDocument::Http(Box::new(http::blank_response(url))))
         }
         Link::Http(url) if url.scheme() == "blob" => http::blob_navigation_response(url, initiator)
             .map(|response| FetchedDocument::Http(Box::new(response))),
@@ -5986,6 +5993,8 @@ async fn fetch_protocol_interactive(
             && let Some(script) = source.script_document.as_ref()
         {
             (script.response(url, source.policy_container), None)
+        } else if http::about_blank(url) {
+            (http::blank_response(url), None)
         } else if url.scheme() == "blob" {
             // Fetch #scheme-fetch: the GET method restriction applies to a
             // blob: form submission too.
@@ -6196,6 +6205,9 @@ fn fetched_status(target: &Link, document: &FetchedDocument) -> String {
 /// Parse a typed navigation target into a fetchable protocol target. A bare host is
 /// HTTPS with HTTP fallback, matching the existing terminal address behavior.
 pub fn parse_navigation_target(address: &str) -> Result<(Link, bool), String> {
+    if let Some(url) = http::parse_about_blank(address) {
+        return Ok((Link::Http(url), false));
+    }
     if crate::protocol_handler::is_candidate(address.trim()) {
         return Ok((Link::External(address.trim().to_owned()), false));
     }
@@ -7137,6 +7149,74 @@ mod tests {
             browser.snapshot().address,
             format!("{}/start#place", server.base)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn about_blank_popup_navigation_inherits_the_initiators_base_and_origin() {
+        // HTML #navigate, #determining-the-origin, #document-base-url.
+        // The popup's opener and the Window initiating the subsequent
+        // navigation are distinct. This crosses the frontend boundary.
+        let server = crate::http::referer_server::Server::start(|path| {
+            let html = match path {
+                "/opener" => {
+                    r#"<!doctype html><body><script>
+                    window.popup = window.open();
+                    const old = popup.document;
+                    let unloaded = false;
+                    popup.onunload = () => { unloaded = true; };
+                    const frame = document.createElement("iframe");
+                    frame.srcdoc = '<base href="/initiator/"><script>' +
+                        'top.popup.location.href="about:blank?next#part"<\/script>';
+                    document.body.append(frame);
+                    const check = setInterval(() => {
+                        if (!unloaded || popup.document === old) return;
+                        clearInterval(check);
+                        const d = popup.document;
+                        fetch("/observed/" + [d.URL === "about:blank?next#part",
+                            d.baseURI === location.origin + "/initiator/",
+                            popup.origin === origin,
+                            popup.opener === window,
+                            d.defaultView === popup,
+                            popup.history.length].join("-"));
+                    }, 25);
+                </script>"#
+                }
+                _ => "",
+            };
+            (
+                "text/html;charset=utf-8".into(),
+                String::new(),
+                html.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        let viewport = CssSize::new(800., 600.);
+        let mut main = BrowserController::new(Handle::current(), || {}, viewport);
+        main.set_new_traversables_available(true);
+        main.set_popup_allowance(1);
+        main.handle_action(UserAction::Navigate(format!("{}/opener", server.base)));
+        let NewTraversableRequest::Auxiliary(aux) =
+            observe_browser(&mut main, "popup", |browser| browser.take_new_traversable()).await
+        else {
+            panic!("missing auxiliary");
+        };
+        let mut popup = main.new_in_same_profile(|| {}, viewport);
+        popup.adopt_auxiliary(aux);
+        let result = observe_browser(&mut main, "about:blank navigation", |_| {
+            popup.process_async_events();
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path.starts_with("/observed/"))
+                .map(|(path, _)| path.clone())
+        })
+        .await;
+        assert_eq!(result, "/observed/true-true-true-true-true-1");
+        assert_eq!(popup.snapshot().address, "about:blank?next#part");
+        popup.close();
+        main.close();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

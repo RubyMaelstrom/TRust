@@ -3991,6 +3991,7 @@ impl App {
             return;
         }
         match http::parse_url(target)
+            .or_else(|| http::parse_about_blank(target))
             .or_else(|| crate::file::parse_url(target))
             .or_else(|| http::parse_blob_url(target))
         {
@@ -4059,13 +4060,14 @@ impl App {
         &mut self,
         mode: crate::history::Mode,
         url: Option<&url::Url>,
+        blank: Option<&std::sync::Arc<http::BlankDocument>>,
     ) -> crate::history::Load {
         let (back, forward) = self
             .browser
             .as_ref()
             .map_or((&[][..], &[][..]), |g| (&g.history[..], &g.forward[..]));
         self.navigation
-            .prepare(mode, url, back, forward, |entry| &entry.navigation)
+            .prepare(mode, url, back, forward, |entry| &entry.navigation, blank)
     }
 
     fn fetch_history_entry(
@@ -4203,7 +4205,11 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
-        let history = self.prepare_navigation(mode, crate::history::http_url(&target));
+        let history = self.prepare_navigation(
+            mode,
+            crate::history::http_url(&target),
+            initiator.as_ref().and_then(|s| s.blank_document.as_ref()),
+        );
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {
@@ -4441,7 +4447,7 @@ impl App {
         let f = self.picker.font_size();
         let viewport = self.last_inner;
         let cell_px = (f.width, f.height);
-        let history = self.prepare_navigation(crate::history::Mode::Push, Some(&url));
+        let history = self.prepare_navigation(crate::history::Mode::Push, Some(&url), None);
         let storage = self.web_storage.clone();
         let js_on = self.js_enabled;
         let task = tokio::spawn(async move {
@@ -7354,7 +7360,9 @@ impl App {
             // current history slot rather than retaining the intermediary.
             self.replace_nav = replace;
             if reload {
-                if let Some(target) = http::parse_url(&url).or_else(|| crate::file::parse_url(&url))
+                if let Some(target) = http::parse_url(&url)
+                    .or_else(|| crate::file::parse_url(&url))
+                    .or_else(|| http::parse_about_blank(&url))
                     && self.allow_page_file_navigation(&Link::Http(target.clone()))
                 {
                     self.start_fetch_with_timing(

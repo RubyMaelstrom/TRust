@@ -19,6 +19,9 @@ pub(crate) type Load = Option<Arc<Snapshot>>;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Entry {
     pub(crate) url: String,
+    // Owned by the frontend. Never serialize native settings into JS.
+    #[serde(skip)]
+    blank: Option<Arc<crate::http::BlankDocument>>,
     origin: String,
     key: String,
     id: String,
@@ -96,8 +99,15 @@ fn uuid(bytes: &[u8]) -> String {
 
 impl Entry {
     pub(crate) fn fresh(url: &Url) -> Slot {
-        let origin = url.origin().ascii_serialization();
-        if origin == "null" {
+        Self::with_source(url, None)
+    }
+
+    fn with_source(url: &Url, blank: Option<Arc<crate::http::BlankDocument>>) -> Slot {
+        let origin = blank
+            .as_ref()
+            .map_or_else(|| url.origin(), |b| b.origin.clone())
+            .ascii_serialization();
+        if origin == "null" && blank.is_none() {
             return None;
         }
         let mut random = [0u8; 48];
@@ -105,6 +115,7 @@ impl Entry {
         Some(Arc::new(Self {
             url: url.to_string(),
             origin,
+            blank,
             key: uuid(&random[..16]),
             id: uuid(&random[16..32]),
             document: uuid(&random[32..]),
@@ -128,13 +139,21 @@ impl Cursor {
         // Only the current top-level Document can publish its slot. Stale
         // events from a retired actor cannot overwrite an unrelated entry.
         let Some(url) = url else { return };
-        if update.entry.url != url.as_str()
-            || update.entry.origin == "null"
-            || update.entry.origin != url.origin().ascii_serialization()
+        let mut entry = update.entry;
+        if crate::http::about_blank(url) {
+            entry.blank = self.current.as_ref().and_then(|old| old.blank.clone());
+        }
+        let origin = entry
+            .blank
+            .as_ref()
+            .map_or_else(|| url.origin(), |b| b.origin.clone());
+        if entry.url != url.as_str()
+            || !origin.is_tuple()
+            || entry.origin != origin.ascii_serialization()
         {
             return;
         }
-        self.current = Some(Arc::new(update.entry));
+        self.current = Some(Arc::new(entry));
         self.proposal = update.destination.map(|target| (target, update.state));
     }
 
@@ -147,12 +166,28 @@ impl Cursor {
         back: &[T],
         forward: &[T],
         slot: impl Fn(&T) -> &Slot,
+        blank: Option<&Arc<crate::http::BlankDocument>>,
     ) -> Load {
         self.pending = None;
         let proposal = self.proposal.take();
         let url = url?;
-        let fresh = Entry::fresh(url)?;
         let previous = self.current.clone();
+        let source = if crate::http::about_blank(url) {
+            let existing = match mode {
+                Mode::Reload | Mode::Restore => previous.as_ref(),
+                Mode::Traverse(delta) => {
+                    super::entry(back, forward, delta).and_then(|v| slot(v).as_ref())
+                }
+                _ => None,
+            };
+            existing
+                .and_then(|entry| entry.blank.as_ref())
+                .or(blank)
+                .cloned()
+        } else {
+            None
+        };
+        let fresh = Entry::with_source(url, source)?;
         let mut entries: Vec<_> = back.iter().map(|e| slot(e).clone()).collect();
         let position = match mode {
             Mode::Push => {
@@ -225,13 +260,26 @@ impl Cursor {
 }
 
 impl Snapshot {
+    pub(crate) fn blank(&self, url: &Url) -> Option<&crate::http::BlankDocument> {
+        let entry = self.entries[self.position].as_ref()?;
+        (crate::http::about_blank(url) && entry.url == url.as_str())
+            .then_some(entry.blank.as_deref())
+            .flatten()
+    }
+
     pub(crate) fn selected(&self) -> Slot {
         self.entries[self.position].clone()
     }
 
     fn active(&self, url: &Url, crossed: bool) -> Slot {
         let mut selected = self.selected()?;
-        if crossed || selected.origin != url.origin().ascii_serialization() {
+        if crossed {
+            return None;
+        }
+        if self.blank(url).is_some() {
+            return Some(selected);
+        }
+        if selected.origin != url.origin().ascii_serialization() {
             return None;
         }
         if selected.url != url.as_str() {
@@ -249,7 +297,12 @@ impl Snapshot {
         origin: &url::Origin,
         crossed: bool,
     ) -> Option<Restoration> {
-        if !origin.is_tuple() || *origin != url.origin() {
+        if !origin.is_tuple()
+            || *origin
+                != self
+                    .blank(url)
+                    .map_or_else(|| url.origin(), |b| b.origin.clone())
+        {
             return None;
         }
         let current = self.active(url, crossed)?;
@@ -424,8 +477,50 @@ mod tests {
         forward: &[Slot],
     ) -> Arc<Snapshot> {
         cursor
-            .prepare(mode, Some(url), back, forward, |entry| entry)
+            .prepare(mode, Some(url), back, forward, |entry| entry, None)
             .unwrap()
+    }
+
+    #[test]
+    fn about_blank_history_retains_the_source_only_for_its_own_entry() {
+        let here = address("page");
+        let url = crate::http::parse_about_blank("ABOUT:blank?q#part").unwrap();
+        for value in [
+            "about:BLANK",
+            "about:srcdoc",
+            "about:///blank",
+            "about://user@host/blank",
+            "about:blank/",
+        ] {
+            assert!(crate::http::parse_about_blank(value).is_none(), "{value}");
+        }
+        let source = Arc::new(crate::http::BlankDocument {
+            origin: here.origin(),
+            creation: here.clone(),
+            base: address("private/").to_string(),
+            policies: vec![],
+            policy: Default::default(),
+            source_id: 7,
+            source_agent: 5,
+        });
+        let mut cursor = Cursor::default();
+        let snapshot = cursor
+            .prepare::<Slot>(Mode::Replace, Some(&url), &[], &[], |s| s, Some(&source))
+            .unwrap();
+        assert!(snapshot.active(&url, true).is_none());
+        assert!(snapshot.bootstrap(&url, &url.origin(), false).is_none());
+        let view = snapshot.bootstrap(&url, &here.origin(), false).unwrap();
+        assert!(!view.header.contains("private"));
+        cursor.complete(Some(&url), false);
+        let reload = plan(&mut cursor, Mode::Reload, &url, &[], &[]);
+        assert_eq!(reload.blank(&url).unwrap().creation, here);
+        let old = cursor.current.clone();
+        let other = plan(&mut cursor, Mode::Push, &here, &[], &[]);
+        assert!(other.blank(&url).is_none());
+        cursor.complete(Some(&here), false);
+        let restored = plan(&mut cursor, Mode::Traverse(-1), &url, &[old], &[]);
+        assert_eq!(restored.blank(&url).unwrap().base, source.base);
+        assert!(restored.blank(&here).is_none());
     }
 
     #[test]
