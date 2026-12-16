@@ -27211,6 +27211,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // operation consumes nodes. Iteration snapshots all wrappers up front so a
     // callback that mutates the DOM runs against the same platform objects; one
     // batched native connectedness query retains them correctly.
+    // Private backing arrays must not inherit indexed accessors from
+    // author code. Capture the intrinsics before installing any lists.
+    const WrapperArray = Array, setWrapperPrototype = Object.setPrototypeOf;
+    const freezeWrappers = Object.freeze;
+    const wrapperSlots = length => setWrapperPrototype(new WrapperArray(length), null);
     const NODE_LIST_DATA = internalsFor(internalSlots).nodeLists ||= privateSlots();
     const NODE_LIST_INDEX = /^(0|[1-9][0-9]*)$/;
     function nodeListData(list) {
@@ -27220,7 +27225,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             data.ids = data.resolve();
             data.epoch = __dom_epoch();
             data.connected = undefined;
-            data.wrappers = new Array(data.ids.length);
+            data.wrappers = wrapperSlots(data.ids.length);
             data.materialized = false;
             data.firstIndex = -1;
         }
@@ -27237,7 +27242,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // definition for every indexed legacy-platform-object internal method.
         return Number.isSafeInteger(index) && index < 0xffffffff ? index : -1;
     }
-    function nodeListItem(data, index) {
+    function nodeListItem(data, index, list) {
         let wrapper = data.wrappers[index];
         if (wrapper === undefined) {
             // One isolated indexed read stays lazy. A second distinct index is
@@ -27245,7 +27250,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // one connectedness batch rather than crossing the host boundary
             // once per remaining node.
             if (!data.materialized && data.firstIndex !== -1 && data.firstIndex !== index) {
-                materializeNodeListData(data);
+                materializeNodeListData(data, list);
                 return data.wrappers[index];
             }
             // Reuse the query root's connectedness only while the arena epoch
@@ -27259,7 +27264,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return wrapper;
     }
-    function materializeNodeListData(data) {
+    function materializeNodeListData(data, list) {
         if (data.materialized) return data.wrappers;
         if (__dom_epoch() === data.epoch) {
             for (let i = 0; i < data.ids.length; i++) {
@@ -27274,10 +27279,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         data.materialized = true;
+        // DOM #interface-nodelist, Web IDL LegacyPlatformObjectGetOwnProperty.
+        // After the second distinct read a static list owns all of its
+        // wrappers. Publish the same array to TRust JS. The collection's
+        // length and its prototype remain ordinary observable properties.
+        if (list && !data.resolve)
+            __dom_install_readonly_indexed(list, null, freezeWrappers(data.wrappers));
         return data.wrappers;
-    }
-    function materializeNodeList(list) {
-        return materializeNodeListData(nodeListData(list));
     }
     class NodeList {
         constructor() { throw new TypeError("Illegal constructor"); }
@@ -27291,7 +27299,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const data = nodeListData(this);
             index = index >>> 0;
             if (data.liveGet) return data.liveGet(index);
-            return index < data.ids.length ? nodeListItem(data, index) : null;
+            return index < data.ids.length ? nodeListItem(data, index, this) : null;
         }
         get [Symbol.toStringTag]() { return "NodeList"; }
     }
@@ -27299,13 +27307,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // `iterable<Node>` make NodeList a value-iterable legacy platform object.
     defineIndexedIteration(NodeList, true);
     function nodeListIndexedGetter(index) {
-        return nodeListItem(nodeListData(this), index);
+        return nodeListItem(nodeListData(this), index, this);
     }
     function makeStaticNodeList(ids, epoch, connected, resolve = null, prototype = NodeList.prototype) {
         const target = Object.create(prototype);
         const data = {
             ids: ids,
-            wrappers: new Array(ids.length),
+            wrappers: wrapperSlots(ids.length),
             materialized: false,
             firstIndex: -1,
             epoch: epoch,

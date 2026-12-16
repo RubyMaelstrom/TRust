@@ -32948,6 +32948,13 @@ fn host_install_readonly_indexed<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let target = args.first().cloned().unwrap_or(Value::Undefined);
+    // Null length: the lazy indexed view has finished materializing. The
+    // engine verifies the frozen backing before replacing the callback.
+    if matches!(args.get(1).map(Value::kind), Some(ValueKind::Null)) {
+        return Ok(Value::Bool(args.get(2).is_some_and(|values| {
+            ctx.publish_frozen_indexed_values(&target, values)
+        })));
+    }
     let length = args
         .get(1)
         .and_then(Value::as_num_opt)
@@ -46242,6 +46249,42 @@ mod tests {
              1|href||2|href|true|href,null,v,http://www.w3.org/1999/xlink;\
              href,v,null,http://www.w3.org/1999/xlink;href,null,w,null"
         );
+    }
+
+    #[test]
+    fn static_node_lists_preserve_indexed_identity_after_materialization_and_gc() {
+        // DOM #interface-nodelist, ECMA-262 Array.prototype.indexOf gets
+        // the observable length even when the underlying indices are fixed.
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            eval(&mut engine,r#"
+            const holder=document.createElement("div");
+            holder.innerHTML="<p id='a'></p><p id='b'></p><p id='c'></p>";
+            const list=holder.querySelectorAll("p");
+            const last=list[2], first=list.item(0);
+            holder.replaceChildren();
+            const log=[];
+            Object.defineProperty(list,"length",{configurable:true,get(){log.push("short");return 2;}});
+            log.push(Array.prototype.indexOf.call(list,last));
+            "#,"materialize a static NodeList").unwrap();
+            engine.scope(|cx| cx.collect_garbage_for_host());
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r#"
+                Object.defineProperty(list,"length",{value:4});
+                Object.setPrototypeOf(list,Object.create(NodeList.prototype,{3:{get(){log.push("tail");return "tail";}}}));
+                log.push(Array.prototype.lastIndexOf.call(list,"tail"), Array.prototype.includes.call(list,last),
+                    list[0]===first, list[1].id, list[2]===last, list.item(3), Reflect.set(list,"1",first));
+                log.join("|")
+            "#
+                ),
+                "short|-1|tail|3|true|true|b|true||false",
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]
