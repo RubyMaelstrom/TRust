@@ -2702,7 +2702,36 @@ fn paint_fragment_in_scope(
             if let Some((Some(widget), rect)) = checkable {
                 paint_checkable_widget(builder, node, style_node, widget, rect, clip);
             }
-            if let Some(control) = piece.control_track.filter(|_| !skips_contents) {
+            if !skips_contents
+                && let Some(mark) = piece.picker
+                && let Some(rect) = piece_rect
+            {
+                use super::inline::PickerMark;
+                let pushed = clip.is_some_and(|r| builder.push_hard_clip(r));
+                match mark {
+                    PickerMark::Arrow(left) => paint_drop_arrow(builder, style_node, rect, left),
+                    PickerMark::Swatch([r, g, b, a]) => {
+                        // HTML #the-input-element-as-a-color-well: the value
+                        // paints the single inset child of the button's box.
+                        let x = (rect.width * 0.1).min(4.);
+                        let y = (rect.height * 0.15).min(4.);
+                        let rect = CssRect::new(
+                            rect.x + x,
+                            rect.y + y,
+                            rect.width - 2. * x,
+                            rect.height - 2. * y,
+                        );
+                        builder.commands.push(DisplayCommand::FillRect {
+                            rect,
+                            color: PaintColor::Rgba(r, g, b, a),
+                        });
+                    }
+                }
+                if pushed {
+                    builder.commands.push(DisplayCommand::PopClip);
+                }
+            }
+            if let Some(control) = piece.control_track.as_deref().filter(|_| !skips_contents) {
                 let content = CssRect::new(
                     fragment.x + piece.x + piece.paint_x,
                     fragment.y + piece.y + piece.paint_y,
@@ -3833,7 +3862,7 @@ fn paint_number_spin_buttons(fragment: &Frag, builder: &mut Builder<'_>) {
 /// HTML Rendering #the-select-element-2: the drop-down button belongs to the
 /// widget's box, independently of the selected option's label.
 fn paint_select_indicator(fragment: &Frag, builder: &mut Builder<'_>) {
-    use super::inline::{SELECT_INDICATOR_WIDTH, select_indicator_side};
+    use super::inline::select_indicator_side;
     use super::style::LEFT;
 
     if fragment.paint.pseudo.is_some() {
@@ -3843,18 +3872,32 @@ fn paint_select_indicator(fragment: &Frag, builder: &mut Builder<'_>) {
         return;
     };
     let [top, right, bottom, left] = fragment.border;
-    let rail = (fragment.w - left - right).min(SELECT_INDICATOR_WIDTH);
-    let height = fragment.h - top - bottom;
-    if rail <= 0.0 || height <= 0.0 {
+    paint_drop_arrow(
+        builder,
+        fragment.node,
+        CssRect::new(
+            fragment.x + left,
+            fragment.y + top,
+            fragment.w - left - right,
+            fragment.h - top - bottom,
+        ),
+        side == LEFT,
+    );
+}
+
+fn paint_drop_arrow(builder: &mut Builder<'_>, node: NodeId, rect: CssRect, left: bool) {
+    let rail = rect.width.min(super::inline::SELECT_INDICATOR_WIDTH);
+    let height = rect.height;
+    if rail <= 0. || height <= 0. {
         return;
     }
     paint_cache::taint(paint_cache::Taint::Form);
-    let x = if side == LEFT {
-        fragment.x + left + rail / 2.0
+    let x = if left {
+        rect.x + rail / 2.
     } else {
-        fragment.x + fragment.w - right - rail / 2.0
+        rect.x + rect.width - rail / 2.
     };
-    let y = fragment.y + top + height / 2.0;
+    let y = rect.y + height / 2.;
     let half_width = (rail * 0.35).min(4.0);
     let half_height = (height * 0.25).min(2.0);
     let mut style = StrokeStyle::solid((rail.min(height) * 0.25).min(1.5));
@@ -3865,7 +3908,7 @@ fn paint_select_indicator(fragment: &Frag, builder: &mut Builder<'_>) {
             PathElement::LineTo(CssPoint::new(x, y + half_height)),
             PathElement::LineTo(CssPoint::new(x + half_width, y - half_height)),
         ]),
-        brush: PaintBrush::Solid(text_color(builder.dom, fragment.node, false)),
+        brush: PaintBrush::Solid(text_color(builder.dom, node, false)),
         style,
     });
 }
@@ -11360,6 +11403,71 @@ mod tests {
             }
         }
         assert_eq!(tiles, [true, true]);
+    }
+
+    #[test]
+    fn input_picker_swatch_and_suggested_range_positions() {
+        for display in ["inline-block", "block"] {
+            let html = format!(
+                r#"<!doctype html><body style="margin:0">
+                <input type=color value=#1264ee style="display:{display};width:150px;height:45px;padding:0;vertical-align:top">"#
+            );
+            let pixel = render_form_pixels(&html);
+            assert_eq!(pixel(64, 16), [18, 100, 238], "{display}");
+        }
+        for (style, vertical) in [
+            ("", false),
+            ("direction:rtl", false),
+            ("writing-mode:vertical-rl", true),
+        ] {
+            let (_, layout) = render_form_fixture(&format!(
+                r#"<!doctype html><body style="margin:0">
+                <input list=l type=range min=0 max=100 step=any style="width:100px;height:100px;{style}">
+                <datalist id=l><option>-2<option>0<option>0.000001<option disabled>40<option>50<option>100<option>200</datalist>"#
+            ));
+            let commands = &layout.paint.primitives;
+            let (min, max) = commands
+                .iter()
+                .find_map(|cmd| {
+                    if let DisplayCommand::RangeControl {
+                        minimum, maximum, ..
+                    } = cmd
+                    {
+                        Some((*minimum, *maximum))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let ticks = commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DisplayCommand::FillRect { rect, .. }
+                        if vertical && rect.width == 4. && rect.height == 1. =>
+                    {
+                        Some(rect.y + 0.5)
+                    }
+                    DisplayCommand::FillRect { rect, .. }
+                        if !vertical && rect.height == 4. && rect.width == 1. =>
+                    {
+                        Some(rect.x + 0.5)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (lo, hi) = if vertical {
+                (min.y, max.y)
+            } else {
+                (min.x, max.x)
+            };
+            assert_eq!(ticks.len(), 3, "{style}: {ticks:?}");
+            for (actual, expected) in ticks.into_iter().zip([lo, (lo + hi) * 0.5, hi]) {
+                assert!(
+                    (actual - expected).abs() < 0.00001,
+                    "{style}: {actual} vs {expected}"
+                );
+            }
+        }
     }
 
     #[test]

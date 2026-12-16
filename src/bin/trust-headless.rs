@@ -43,9 +43,11 @@ use trust::core::{
     BrowserController, BrowserPage, ButtonState, CssPoint, CssSize, FetchedDocument, PointerButton,
     UserAction,
 };
+use trust::core::{Key, KeyInput, KeyState};
 use trust::doc::{Doc, Link};
 use trust::dom::PseudoEl;
 use trust::js::{PointerMetadata, RangePointer};
+use trust::render::picker::Dialog;
 use trust::render::{DisplayCommand, PagePaint};
 
 /// One positioned text run lifted out of the display list.
@@ -79,6 +81,12 @@ enum Settle {
 }
 
 #[derive(Clone)]
+enum Interaction {
+    Click(CssPoint),
+    Key(String),
+}
+
+#[derive(Clone)]
 struct Options {
     address: String,
     width: f32,
@@ -89,9 +97,10 @@ struct Options {
     list_links: bool,
     max_chars: usize,
     js_diagnostics: bool,
+    focused: bool,
     site_data: bool,
-    /// Viewport points to click, in order, after the page settles.
-    clicks: Vec<CssPoint>,
+    /// Explicit user steps, in order, after the page settles.
+    interactions: Vec<Interaction>,
     /// The quiet period after each click (default: `settle`).
     click_settle: Option<Duration>,
 }
@@ -110,12 +119,15 @@ usage: trust-headless [options] URL|FILE
   --links         also list every linked target found in the page
   --js-diagnostics  print the last page-script outcome: JS errors, console
                   output, module skips, panic flag, and fetch count
+  --focused       model a foreground window with keyboard focus
   --site-data     load the saved profile's bookmarked-site cookies and
                   storage (under XDG_DATA_HOME) and write changes back to it
   --click X,Y     after the page settles, click this viewport point as the
                   desktop does, then settle again (repeatable; the dump and
                   snapshot show the final page)
-  --click-settle SECONDS  quiet period after each click (default: --settle)
+  --key KEY       press and release a UI Events key, e.g. F4, ArrowDown,
+                  Enter, Escape or a single character (repeatable)
+  --click-settle SECONDS  quiet period after each action (default: --settle)
   -h, --help      show this message
 
 Exit status: 0 when the dump is complete, 1 when no page loaded, 2 on a bad
@@ -134,8 +146,9 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut list_links = false;
     let mut max_chars = 8000usize;
     let mut js_diagnostics = false;
+    let mut focused = false;
     let mut site_data = false;
-    let mut clicks = Vec::new();
+    let mut interactions = Vec::new();
     let mut click_settle = None;
 
     let mut args = std::env::args().skip(1);
@@ -158,6 +171,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 };
             }
             "--links" => list_links = true,
+            "--focused" => focused = true,
             "--js-diagnostics" => js_diagnostics = true,
             "--site-data" => site_data = true,
             "--click" => {
@@ -167,7 +181,14 @@ fn parse_args() -> Result<Option<Options>, String> {
                     .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
                     .filter(|(x, y): &(f32, f32)| x.is_finite() && y.is_finite())
                     .ok_or_else(|| format!("--click needs X,Y in CSS pixels, got {raw}"))?;
-                clicks.push(CssPoint::new(point.0, point.1));
+                interactions.push(Interaction::Click(CssPoint::new(point.0, point.1)));
+            }
+            "--key" => {
+                let key = string("--key", &mut args)?;
+                if key.is_empty() || key.chars().any(char::is_control) {
+                    return Err("--key needs a key name or a character".into());
+                }
+                interactions.push(Interaction::Key(key));
             }
             "--click-settle" => {
                 click_settle = Some(Duration::from_secs_f32(
@@ -204,8 +225,9 @@ fn parse_args() -> Result<Option<Options>, String> {
         list_links,
         max_chars,
         js_diagnostics,
+        focused,
         site_data,
-        clicks,
+        interactions,
         click_settle,
     }))
 }
@@ -279,7 +301,7 @@ fn try_run(options: Options) -> Result<bool, Box<dyn Error>> {
     // Warm the page engine while the runtime starts and the document is
     // fetched. Only a click can lead this single-document dump to another
     // navigation, so only then does a navigation warm a further spare.
-    if trust::js::enable_spare_page_engine(!options.clicks.is_empty())
+    if trust::js::enable_spare_page_engine(!options.interactions.is_empty())
         && trust::js::start_address_may_use_page_engine(&options.address)
     {
         trust::js::prewarm_page_engine();
@@ -483,10 +505,49 @@ fn replay_click(
         "node {} link {:?} actor {:?}",
         hit.node, hit.link, hit.actor
     );
+    if !live
+        && let Some(Link::Form { form, field }) = &activation
+        && controller.request_static_picker(*form, *field)
+    {
+        return description;
+    }
     if let Some(link) = activation {
         controller.handle_action(UserAction::Activate(link));
     }
     description
+}
+
+fn replay_key(key: &str) -> KeyInput {
+    let key = match key {
+        "Enter" => Key::Enter,
+        "Tab" => Key::Tab,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        "Escape" => Key::Escape,
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        s if s.chars().count() == 1 => Key::Character(s.to_owned()),
+        other => Key::Other(other.to_owned()),
+    };
+    KeyInput {
+        code: if matches!(key, Key::Character(_)) {
+            String::new()
+        } else {
+            key.dom_name().to_owned()
+        },
+        key,
+        location: 0,
+        state: KeyState::Pressed,
+        modifiers: Default::default(),
+        repeat: false,
+        composing: false,
+    }
 }
 
 /// Drive one navigation to a settled page and print it.
@@ -494,6 +555,11 @@ async fn navigate_and_settle(
     controller: &mut BrowserController,
     options: &Options,
 ) -> Result<bool, Box<dyn Error>> {
+    // HTML #tlbc-system-focus: model a focused window when a test
+    // requests one, or when the caller sends genuine interaction steps.
+    if options.focused || !options.interactions.is_empty() {
+        controller.handle_action(UserAction::Focus(true));
+    }
     controller.handle_action(UserAction::Navigate(options.address.clone()));
 
     let started = Instant::now();
@@ -501,9 +567,44 @@ async fn navigate_and_settle(
     // timeline starts once the navigation has produced its document.
     let mut timeline_origin: Option<Instant> = None;
     let mut settled = settle_page(controller, options, started, &mut timeline_origin).await;
-    for (index, &point) in options.clicks.iter().enumerate() {
-        let target = replay_click(controller, options, point, (index as u32).wrapping_add(1));
-        eprintln!("[click] {},{} hit {target}", point.x, point.y);
+    let mut dialog = None;
+    let viewport = trust::render::CssRect::new(0., 0., options.width, options.height);
+    for (index, step) in options.interactions.iter().enumerate() {
+        Dialog::sync(&mut dialog, controller);
+        let mut outcome = trust::input_picker::Outcome::Continue;
+        let message = match step {
+            Interaction::Click(point) => {
+                let target = if let Some(picker) = &mut dialog {
+                    let action = picker.hit(viewport, *point);
+                    outcome = picker.activate(action);
+                    format!("picker {action:?}")
+                } else {
+                    replay_click(controller, options, *point, (index as u32).wrapping_add(1))
+                };
+                eprintln!("[click] {},{} hit {target}", point.x, point.y);
+                format!("[click] {},{}", point.x, point.y)
+            }
+            Interaction::Key(key) => {
+                let mut input = replay_key(key);
+                let text = if let Key::Character(s) = &input.key {
+                    Some(s.as_str())
+                } else {
+                    None
+                };
+                let description = if text.is_some() { "character" } else { key };
+                if let Some(picker) = &mut dialog {
+                    outcome = picker.key(&input, text);
+                } else {
+                    controller.handle_action(UserAction::Key(input.clone()));
+                    input.state = KeyState::Released;
+                    controller.handle_action(UserAction::Key(input));
+                }
+                format!("[key] {description}")
+            }
+        };
+        if let Some((form, field, value)) = Dialog::finish(&mut dialog, controller, outcome) {
+            controller.apply_static_picker(form, field, value);
+        }
         let clicked = Instant::now();
         let after = Options {
             settle: options.click_settle.unwrap_or(options.settle),
@@ -514,12 +615,11 @@ async fn navigate_and_settle(
             .current_page()
             .map_or_else(|| String::from("(no page)"), BrowserPage::address);
         eprintln!(
-            "[click] {},{} settled after {} ms at {address}",
-            point.x,
-            point.y,
+            "{message} settled after {} ms at {address}",
             clicked.elapsed().as_millis()
         );
     }
+    Dialog::sync(&mut dialog, controller);
 
     let snapshot = controller.snapshot();
     let Some(page) = controller.current_page() else {
@@ -672,11 +772,12 @@ async fn navigate_and_settle(
             .paint
             .timeline_seconds()
             .unwrap_or_else(|| origin.elapsed().as_secs_f32());
-        let frame = trust::render::headless::render_paint_with_images(
+        let frame = trust::render::headless::render_paint_with_picker(
             &layout.paint,
             CssSize::new(options.width, options.height),
             store,
             timeline,
+            dialog.as_mut(),
         )?;
         trust::render::headless::write_png(&frame, path)?;
         eprintln!("[snapshot] display list with {loaded} image(s) loaded, {failed} failed");
@@ -855,7 +956,7 @@ async fn snapshot_with_images(
                 response,
                 trust::layout2::Viewport::new(options.width, options.height),
                 1.0,
-                None,
+                Some(&rendered.forms),
                 &sizes,
             );
         }
@@ -1293,8 +1394,9 @@ mod tests {
             list_links: false,
             max_chars: 0,
             js_diagnostics: false,
+            focused: false,
             site_data: false,
-            clicks: Vec::new(),
+            interactions: Vec::new(),
             click_settle: None,
         };
         let mut controller = BrowserController::new(
@@ -1397,8 +1499,9 @@ mod tests {
             list_links: false,
             max_chars: 0,
             js_diagnostics: false,
+            focused: false,
             site_data: false,
-            clicks: Vec::new(),
+            interactions: Vec::new(),
             click_settle: None,
         };
         let mut controller = BrowserController::new(

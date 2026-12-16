@@ -165,6 +165,26 @@ pub enum Key {
     Other(String),
 }
 
+impl Key {
+    pub fn dom_name(&self) -> &str {
+        match self {
+            Key::Character(value) | Key::Other(value) => value,
+            Key::Enter => "Enter",
+            Key::Escape => "Escape",
+            Key::Backspace => "Backspace",
+            Key::Delete => "Delete",
+            Key::Tab => "Tab",
+            Key::ArrowLeft => "ArrowLeft",
+            Key::ArrowRight => "ArrowRight",
+            Key::ArrowUp => "ArrowUp",
+            Key::ArrowDown => "ArrowDown",
+            Key::Home => "Home",
+            Key::End => "End",
+            Key::PageUp => "PageUp",
+            Key::PageDown => "PageDown",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyState {
     Pressed,
@@ -370,6 +390,10 @@ pub enum UserAction {
     PickerOpen {
         node: usize,
         open: bool,
+    },
+    PickValue {
+        node: usize,
+        choice: Box<crate::input_picker::Choice>,
     },
     /// HTML #concept-select-pick / #concept-select-toggle of a live select's
     /// option through the frontend's drop-down box.
@@ -944,6 +968,7 @@ pub struct BrowserController {
     /// picker (`set_file_picker_available`); otherwise each prompt is dismissed at once.
     file_picker_available: bool,
     pending_file_pickers: VecDeque<crate::js::FilePickerRequest>,
+    input_picker: Option<Box<crate::input_picker::Request>>,
     /// Navigations the page asked to happen in new top-level traversables,
     /// for a frontend that can create them (`set_new_traversables_available`).
     new_traversables_available: bool,
@@ -1095,6 +1120,7 @@ impl BrowserController {
             clipboard_available: false,
             file_picker_available: false,
             pending_file_pickers: VecDeque::new(),
+            input_picker: None,
             new_traversables_available: false,
             pending_new_traversables: VecDeque::new(),
             close_requested: false,
@@ -2337,6 +2363,64 @@ impl BrowserController {
         self.pending_file_pickers.pop_front()
     }
 
+    /// A new native input dialog supersedes an older one. A navigation
+    /// drops any pending request before exposing the next document.
+    pub fn take_input_picker(&mut self) -> Option<crate::input_picker::Request> {
+        self.input_picker.take().map(|request| *request)
+    }
+
+    /// Activate a value picker on the static layout owned by this
+    /// controller. Live pages use their actor's cancelable click instead.
+    pub fn request_static_picker(&mut self, form: usize, field: usize) -> bool {
+        if self.page_is_live() {
+            return false;
+        }
+        let Some(request) = self
+            .current_page()
+            .and_then(BrowserPage::rendered_page)
+            .and_then(|rendered| rendered.forms.get(form)?.fields.get(field))
+            .and_then(|control| crate::input_picker::Request::from_field(control, form, field))
+        else {
+            return false;
+        };
+        self.input_picker = Some(Box::new(request));
+        true
+    }
+
+    /// For a frontend with no separate layout cache, update form state
+    /// and reflow with that state as the seed for later snapshots.
+    pub fn apply_static_picker(&mut self, form: usize, field: usize, value: String) {
+        if self.page_is_live() {
+            return;
+        }
+        let Some(page) = &mut self.current else {
+            return;
+        };
+        let FetchedDocument::Http(response) = &page.document else {
+            return;
+        };
+        let Some(current) = page.rendered_page() else {
+            return;
+        };
+        let mut forms = current.forms.clone();
+        let Some(control) = forms.get_mut(form).and_then(|f| f.fields.get_mut(field)) else {
+            return;
+        };
+        control.set_editing_value(value);
+        if let Some(updated) = http::render_html_for_environment(
+            response,
+            current.viewport,
+            current.device_pixel_ratio,
+            Some(&forms),
+            &Default::default(),
+        ) {
+            page.adopt_rendered_page(updated);
+            page.revision = page.revision.wrapping_add(1);
+            page.rendered_revision = page.rendered_revision.wrapping_add(1);
+            self.invalidation.request_redraw();
+        }
+    }
+
     /// Queue decoded intrinsic sizes without blocking the native event loop.
     /// A full actor channel retains the handoff and retries on capacity.
     pub fn send_image_sizes(&mut self, sizes: &crate::layout2::ImageSizes) -> bool {
@@ -2654,6 +2738,12 @@ impl BrowserController {
             UserAction::PickerOpen { node, open } => {
                 self.send_user(crate::js::PageCmd::PickerOpen { node, open });
                 false
+            }
+            UserAction::PickValue { node, choice } => {
+                if self.send_user(crate::js::PageCmd::PickerChoice { node, choice }) {
+                    *self.pending_form_values.entry(node).or_default() += 1;
+                }
+                true
             }
             UserAction::PickSelectOption {
                 select,
@@ -4570,6 +4660,7 @@ impl BrowserController {
             self.close_request_results.push_back(true);
         }
         self.pending_file_pickers.clear();
+        self.input_picker = None;
         if let Some(retry) = self.user_input_retry.take() {
             retry.abort();
         }
@@ -4999,6 +5090,10 @@ impl BrowserController {
                 }
                 self.status = format!("Download · {}", offer.summary());
                 self.download_offer = Some(*offer);
+                true
+            }
+            PageEvt::ShowPicker(request) => {
+                self.input_picker = Some(request);
                 true
             }
             PageEvt::FilePicker(request) => {

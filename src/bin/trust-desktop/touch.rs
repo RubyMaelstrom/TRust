@@ -38,6 +38,7 @@ enum Route {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowserTarget {
+    InputPicker,
     Select,
     ContextMenu,
     UnloadPrompt,
@@ -68,6 +69,9 @@ impl DesktopWindow {
         }
         if self.context_menu.is_some() {
             return Some(BrowserTarget::ContextMenu);
+        }
+        if self.tab.input_dialog.is_some() {
+            return Some(BrowserTarget::InputPicker);
         }
         if self.tab.select_popup.is_some() {
             return Some(BrowserTarget::Select);
@@ -245,6 +249,7 @@ impl DesktopWindow {
         if matches!(contact.route, Route::Page { .. })
             && (self.unload_prompt.is_some()
                 || self.context_menu.is_some()
+                || self.tab.input_dialog.is_some()
                 || self.tab.select_popup.is_some())
         {
             self.cancel_touch(&mut contact);
@@ -378,6 +383,10 @@ impl DesktopWindow {
     fn touch_browser_tap(&mut self, target: BrowserTarget, point: CssPoint) {
         let mouse = std::mem::replace(&mut self.pointer, point);
         match target {
+            BrowserTarget::InputPicker => {
+                self.input_picker_button(ElementState::Pressed, MouseButton::Left);
+                self.input_picker_button(ElementState::Released, MouseButton::Left);
+            }
             BrowserTarget::Select => {
                 self.select_popup_pointer_button(true, true);
                 self.select_popup_pointer_button(false, true);

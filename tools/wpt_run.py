@@ -466,6 +466,8 @@ def run_test(test, args, origin, results_dir, logs_dir):
         report_path.unlink()
     command = [str(args.binary), "--timeout", str(int(limit) + 1), "--settle", "0",
                "--js-diagnostics", "--max-chars", "200", url]
+    if args.focused:
+        command.insert(1, "--focused")
     if args.cpus:
         command = ["taskset", "-c", args.cpus] + command
     log_path = logs_dir / (key_for(test["url"]) + ".log")
@@ -686,6 +688,8 @@ def main():
     parser.add_argument("--output", type=pathlib.Path, default=default_target / "wpt-results")
     parser.add_argument("--registrable-host", action="store_true",
                         help="use web-platform.localhost so subdomains share a registrable domain")
+    parser.add_argument("--focused", action="store_true",
+                        help="model a foreground window with keyboard focus in trust-headless")
     parser.add_argument("--console-report", action="store_true",
                         help="read testharness completion from the JS console when connect-src restricts XHR")
     parser.add_argument("--jobs", type=int, default=4)

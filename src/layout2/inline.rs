@@ -125,7 +125,8 @@ pub(crate) struct Piece {
     /// which remains the single-run label for the other consumers.
     pub(crate) control_text: Option<std::sync::Arc<ControlText>>,
     /// Position and orientation of a slider, progress bar or meter.
-    pub(crate) control_track: Option<ControlTrack>,
+    pub(crate) control_track: Option<std::sync::Arc<ControlTrack>>,
+    pub(crate) picker: Option<PickerMark>,
     /// The non-replaced inline boxes containing this piece.
     pub(crate) boxes: Option<Box<InlineBoxes>>,
     /// The relative-positioning offset already applied to `x`/`y` (CSS 2
@@ -186,7 +187,15 @@ impl ReplacedBox {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PickerMark {
+    Arrow(bool),
+    Swatch([u8; 4]),
+}
+
+/// Keep variable-size range ticks out of ordinary text pieces.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlTrack {
+    pub ticks: Vec<f32>,
     pub gauge: Option<crate::dom::gauge::Indication>,
     pub fraction: f32,
     pub vertical: bool,
@@ -826,6 +835,7 @@ impl Piece {
             replaced_box: None,
             control_text: None,
             control_track: None,
+            picker: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -863,6 +873,7 @@ impl Piece {
             replaced_box: None,
             control_text: None,
             control_track: None,
+            picker: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -2894,6 +2905,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             replaced_box: None,
             control_text: None,
             control_track: None,
+            picker: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -3060,7 +3072,8 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 if let Some(piece) = self.cur.last_mut() {
                     piece.control_text = lines;
                     piece.control_track = range;
-                    if range.is_none()
+                    piece.picker = picker_mark(f, labels.indicator_side);
+                    if piece.control_track.is_none()
                         && let Some(painted) = painted
                     {
                         piece.shaped = Some(painted);
@@ -3100,7 +3113,12 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         let paint =
             self.dom.native_gauge(node) && geometry.paint_width > 0. && geometry.paint_height > 0.;
         let track = paint.then(|| {
-            ControlTrack::new(self.dom, node, points.fraction(), Some(points.indication()))
+            std::sync::Arc::new(ControlTrack::new(
+                self.dom,
+                node,
+                points.fraction(),
+                Some(points.indication()),
+            ))
         });
         self.place_atom(
             geometry,
@@ -3454,7 +3472,8 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         if let Some(piece) = self.cur.last_mut() {
             piece.control_text = lines;
             piece.control_track = range;
-            if range.is_none()
+            piece.picker = picker_mark(f, labels.indicator_side);
+            if piece.control_track.is_none()
                 && let Some(painted) = painted
             {
                 piece.shaped = Some(painted);
@@ -3849,6 +3868,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
             replaced_box,
             control_text: None,
             control_track: None,
+            picker: None,
             boxes: None,
             shift: [0.0; 2],
             bidi_level: 0,
@@ -5303,6 +5323,15 @@ struct ControlLabels {
     indicator_side: Option<usize>,
 }
 
+fn picker_mark(field: &crate::doc::Field, side: Option<usize>) -> Option<PickerMark> {
+    let def = field.picker.as_ref()?;
+    if def.is_color() {
+        def.color_sample(&field.value).map(PickerMark::Swatch)
+    } else {
+        side.map(|s| PickerMark::Arrow(s == LEFT))
+    }
+}
+
 pub(super) const SELECT_INDICATOR_WIDTH: f32 = 18.0;
 
 /// HTML Rendering #the-select-element-2 gives drop-down boxes a button.
@@ -5499,6 +5528,7 @@ impl ControlTrack {
         Self {
             fraction,
             gauge,
+            ticks: Vec::new(),
             vertical: dom
                 .computed_value_resolved(node, "writing-mode")
                 .is_some_and(|mode| mode.starts_with("vertical-") || mode.starts_with("sideways-")),
@@ -5576,16 +5606,25 @@ pub(super) fn gauge_intrinsic_width(dom: &Dom, node: NodeId, vp: Vp, minimum: bo
     gauge_geometry(dom, node, vp, None, None, minimum).box_width
 }
 
-fn control_track(dom: &Dom, node: NodeId, field: &crate::doc::Field) -> Option<ControlTrack> {
+fn control_track(
+    dom: &Dom,
+    node: NodeId,
+    field: &crate::doc::Field,
+) -> Option<std::sync::Arc<ControlTrack>> {
     let crate::doc::FieldKind::Range(range) = &field.kind else {
         return None;
     };
-    Some(ControlTrack::new(
-        dom,
-        node,
-        range.fraction(&field.value) as f32,
-        None,
-    ))
+    let mut track = ControlTrack::new(dom, node, range.fraction(&field.value) as f32, None);
+    if let Some(def) = &field.picker {
+        let (min, max) = (range.min(), range.max());
+        track.ticks = def
+            .tick_values()
+            .map(|n| crate::doc::RangeControl::unit_fraction(n, min, max) as f32)
+            .collect();
+        track.ticks.sort_unstable_by(f32::total_cmp);
+        track.ticks.dedup();
+    }
+    Some(std::sync::Arc::new(track))
 }
 
 fn control_labels(
@@ -5597,15 +5636,36 @@ fn control_labels(
     inline_style: &InlineStyle,
     vp: Vp,
 ) -> ControlLabels {
-    let visual = f.visual_label();
+    let color = f.picker.as_ref().is_some_and(|d| d.is_color());
+    let visual = if color {
+        String::new()
+    } else {
+        f.visual_label()
+    };
     let mut terminal = f.row_label();
     use crate::doc::FieldKind;
     let text_field = matches!(
         f.kind,
-        FieldKind::Text | FieldKind::Password | FieldKind::Textarea
+        FieldKind::Picker | FieldKind::Text | FieldKind::Password | FieldKind::Textarea
     );
     let number_field = f.kind == FieldKind::Number;
-    let indicator_side = select_indicator_side(dom, node);
+    let indicator_side = if f.picker.is_some()
+        && !color
+        && text_field
+        && !dom
+            .computed_value_resolved(node, "appearance")
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+    {
+        Some(
+            if dom.computed_value_resolved(node, "direction").as_deref() == Some("rtl") {
+                LEFT
+            } else {
+                RIGHT
+            },
+        )
+    } else {
+        select_indicator_side(dom, node)
+    };
     let basis = match width_basis {
         ControlWidthBasis::ContainingBlock(width) => Some(width),
         _ => None,
@@ -5624,14 +5684,18 @@ fn control_labels(
     let box_style = BoxStyle::of(dom, node, vp);
     // HTML #the-input-element-as-a-range-control: its preferred size is
     // that of the slider widget, independent of the value's digits.
-    let range_size = matches!(f.kind, FieldKind::Range(_)).then(|| {
-        let em = inline_style.font_size.max(1.0);
-        if box_style.vertical.is_some() {
-            [em, 8.0 * em]
-        } else {
-            [8.0 * em, em]
-        }
-    });
+    let widget_size = if color {
+        Some([50., 26.])
+    } else {
+        matches!(f.kind, FieldKind::Range(_)).then(|| {
+            let em = inline_style.font_size.max(1.0);
+            if box_style.vertical.is_some() {
+                [em, 8.0 * em]
+            } else {
+                [8.0 * em, em]
+            }
+        })
+    };
     let padding = box_style
         .padding
         .each_ref()
@@ -5665,7 +5729,7 @@ fn control_labels(
     // (default 20), never from its value or placeholder. Buttons and other
     // controls use their one-line label as their intrinsic content width.
     let contained_width = box_style.contained_intrinsic_width().is_some();
-    let intrinsic_content = if let Some(size) = range_size {
+    let intrinsic_content = if let Some(size) = widget_size {
         size[0]
     } else if matches!(width_basis, ControlWidthBasis::MinContent) && (text_field || number_field) {
         // CSS Sizing 3 §5.2: a text-rendering control's min-content size is
@@ -5722,7 +5786,7 @@ fn control_labels(
         .contained_intrinsic_height()
         .and(box_style.contain_intrinsic[1])
         .unwrap_or_else(|| {
-            range_size.map_or_else(
+            widget_size.map_or_else(
                 || rows.map_or(shaped.line_height, |rows| shaped.line_height * rows as f32),
                 |size| size[1],
             )
@@ -5752,7 +5816,7 @@ fn control_labels(
     let content_height = (box_height - vertical_edges).max(0.0);
     let paint_y = box_style.border[TOP]
         + padding[TOP]
-        + if rows.is_some() || range_size.is_some() {
+        + if rows.is_some() || widget_size.is_some() {
             0.0
         } else {
             (content_height - shaped.line_height).max(0.0) / 2.0

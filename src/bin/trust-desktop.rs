@@ -222,6 +222,8 @@ impl NativeFileDrag {
 
 #[path = "trust-desktop/context_menu.rs"]
 mod context_menu;
+#[path = "trust-desktop/input_picker.rs"]
+mod input_picker;
 #[path = "trust-desktop/range.rs"]
 mod range;
 #[path = "trust-desktop/single_instance.rs"]
@@ -4469,6 +4471,9 @@ impl DesktopWindow {
         // painted beyond its viewport.
         self.paint_tab_strip(&mut scene);
         self.paint_select_popup(&mut scene);
+        if let Some(dialog) = self.tab.input_dialog.as_mut() {
+            dialog.paint(&mut scene);
+        }
         chrome.heart = self.heart_visual(&scene, &snapshot);
         paint_desktop_overlay(&mut scene, &snapshot, &chrome);
         if self.tab.focus == FocusTarget::Command
@@ -4914,6 +4919,9 @@ impl DesktopWindow {
         self.paint_keyboard_focus(&mut scene);
         self.paint_tab_strip(&mut scene);
         self.paint_select_popup(&mut scene);
+        if let Some(dialog) = self.tab.input_dialog.as_mut() {
+            dialog.paint(&mut scene);
+        }
         chrome.heart = self.heart_visual(&scene, &snapshot);
         paint_desktop_overlay(&mut scene, &snapshot, &chrome);
         self.paint_page_context_menu(&mut scene);
@@ -5694,8 +5702,8 @@ impl DesktopWindow {
             self.stop_current_page();
             return true;
         }
-        if matches!(control.kind, FieldKind::Range(_)) {
-            // A slider has no text editor or frontend keyboard default. Let
+        if matches!(control.kind, FieldKind::Range(_) | FieldKind::Picker) {
+            // A slider or specialized picker has no text editor or frontend keyboard default. Let
             // the actor target current focus and apply an uncanceled key
             // against the live range, without waiting on a paint acknowledgement.
             let pending = PendingPageKey {
@@ -5989,6 +5997,20 @@ impl DesktopWindow {
         if !pressed && self.swallowed_keys.remove(&event.physical_key) {
             return;
         }
+        if self.input_picker_key(&event) {
+            return;
+        }
+        if pressed
+            && let FocusTarget::Form { form, field } = self.tab.focus
+            && (event.logical_key == WinitKey::Named(NamedKey::F4)
+                || (event.logical_key == WinitKey::Named(NamedKey::ArrowDown)
+                    && self.modifiers.alt_key()))
+            && self.static_input_picker(form, field, true)
+        {
+            self.swallowed_keys.insert(event.physical_key);
+            return;
+        }
+
         if pressed
             && !(self.tab.focus == FocusTarget::Page
                 && self
@@ -6592,6 +6614,16 @@ impl DesktopWindow {
     }
 
     fn handle_ime(&mut self, event: Ime) {
+        if let Some(dialog) = self.tab.input_dialog.as_mut() {
+            if let Ime::Commit(text) = event {
+                self.composing = false;
+                dialog.insert(&text);
+                self.request_redraw();
+            } else if matches!(event, Ime::Disabled) {
+                self.composing = false;
+            }
+            return;
+        }
         let action = match event {
             Ime::Enabled => {
                 self.composing = false;
@@ -7687,6 +7719,9 @@ impl DesktopWindow {
     }
 
     fn activate_form_control(&mut self, form: usize, field: usize) {
+        if self.static_input_picker(form, field, false) {
+            return;
+        }
         let Some(control) = self
             .tab
             .page_layout
@@ -7727,6 +7762,16 @@ impl DesktopWindow {
             FieldKind::Text | FieldKind::Number | FieldKind::Password | FieldKind::Textarea => {
                 self.focus_form(form, field);
                 self.position_form_caret(form, field);
+            }
+            FieldKind::Picker => {
+                if let Some(node) = control.live_node
+                    && self.tab.browser.page_is_live()
+                {
+                    self.dispatch(UserAction::Activate(Link::JsClick {
+                        node,
+                        href: String::new(),
+                    }));
+                }
             }
             FieldKind::Checkbox => self.toggle_check(form, field, !control.checked),
             FieldKind::Radio => self.toggle_radio(form, field),
@@ -8807,12 +8852,14 @@ impl DesktopWindow {
     /// runs on the tokio runtime, so the event loop keeps rendering; its answer returns as
     /// `DesktopEvent::FilesPicked`. Prompts are shown one at a time.
     fn sync_file_pickers(&mut self) {
+        self.sync_input_picker();
         if self.file_dialog.is_some() {
             return;
         }
         let Some(request) = self.tab.browser.take_file_picker() else {
             return;
         };
+        self.close_input_picker();
         self.file_dialog = Some(FileDialogOwner {
             tab: self.tab.id,
             generation: self.tab.browser.document_generation(),
@@ -9232,6 +9279,9 @@ impl DesktopWindow {
             self.protocol_pointer_selection = true;
         }
         self.pointer = point;
+        if self.tab.input_dialog.is_some() && self.unload_prompt.is_none() {
+            return;
+        }
         if self.select_popup_hover(point) {
             return;
         }
@@ -9489,6 +9539,9 @@ impl DesktopWindow {
     }
 
     fn handle_pointer_button(&mut self, state: ElementState, button: MouseButton) {
+        if self.unload_prompt.is_none() && self.input_picker_button(state, button) {
+            return;
+        }
         if (self.tab.select_popup.is_some() || self.tab.select_popup_swallow_release)
             && self.select_popup_pointer_button(
                 state == ElementState::Pressed,
@@ -9808,6 +9861,9 @@ impl DesktopWindow {
                 ),
             };
             self.dispatch(UserAction::LockedWheel { dx, dy });
+            return;
+        }
+        if self.input_picker_scroll(delta) {
             return;
         }
         if self.chrome_scroll(delta) {
@@ -10764,6 +10820,8 @@ impl DesktopWindow {
                     self.cancel_touches();
                     self.cancel_range_drag();
                     self.close_select_popup();
+                    self.close_input_picker();
+                    self.tab.input_picker_button = None;
                     self.close_context_menu();
                     self.release_native_pointer_lock(true);
                     self.page_pointer_buttons = 0;

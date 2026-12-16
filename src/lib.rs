@@ -71,6 +71,7 @@ pub mod gopher;
 pub mod http;
 pub mod img;
 mod input;
+pub use input::picker as input_picker;
 pub mod js;
 mod js_bootstrap;
 mod js_host_boundary;

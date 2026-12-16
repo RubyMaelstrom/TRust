@@ -91,7 +91,11 @@ fn apply_field_state(dom: &mut Dom, node: usize, field: &crate::doc::Field) {
                 control.files.iter().map(|file| file.name.clone()).collect(),
             );
         }
-        FieldKind::Text | FieldKind::Number | FieldKind::Range(_) | FieldKind::Password => {
+        FieldKind::Picker
+        | FieldKind::Text
+        | FieldKind::Number
+        | FieldKind::Range(_)
+        | FieldKind::Password => {
             dom.set_input_value(node, field.editing_value(), true);
         }
         FieldKind::Hidden | FieldKind::Submit | FieldKind::Button | FieldKind::Reset => {}

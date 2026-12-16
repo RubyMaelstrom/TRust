@@ -1493,6 +1493,7 @@ struct HostState {
     fullscreen_requests: Vec<(u64, bool)>,
     /// HTML #show-the-picker,-if-applicable prompts awaiting delivery to the frontend, and the
     /// platform callbacks that update each control's selection (or fire `cancel`).
+    input_picker: Option<(usize, String)>,
     file_picker_requests: Vec<crate::js::FilePickerRequest>,
     file_picker_settlers: HashMap<u64, FilePickerSettler>,
     next_file_picker_request: u64,
@@ -1609,6 +1610,7 @@ struct TraversableHost {
     context_menus: Vec<bool>,
     download: hyperlink_download::State,
     fullscreen_requests: Vec<(u64, bool)>,
+    input_picker: Option<(usize, String)>,
     file_picker_requests: Vec<crate::js::FilePickerRequest>,
     clipboard_requests: Vec<(u64, crate::js::ClipboardContents)>,
     history_traversals: Vec<(u64, i32)>,
@@ -1649,6 +1651,7 @@ impl TraversableHost {
             context_menus: Vec::new(),
             download: Default::default(),
             fullscreen_requests: Vec::new(),
+            input_picker: None,
             file_picker_requests: Vec::new(),
             clipboard_requests: Vec::new(),
             history_traversals: Vec::new(),
@@ -1688,6 +1691,7 @@ impl TraversableHost {
             download,
             fullscreen_requests,
             file_picker_requests,
+            input_picker,
             clipboard_requests,
             history_traversals,
             navigation_blob,
@@ -1821,6 +1825,7 @@ impl HostState {
             context_menus: Vec::new(),
             download: Default::default(),
             fullscreen_requests: Vec::new(),
+            input_picker: None,
             file_picker_requests: Vec::new(),
             file_picker_settlers: HashMap::new(),
             next_file_picker_request: 1,
@@ -2458,6 +2463,7 @@ impl RetainedMemory for HostState {
             download: _,
             fullscreen_requests: _,
             file_picker_requests,
+            input_picker: _,
             file_picker_settlers: _,
             next_file_picker_request: _,
             user_files,
@@ -9530,7 +9536,7 @@ mod desktop {
         // Selectors 4 #the-focus-visible-pseudo: keyboard interaction
         // indicates the current focus.
         page.dom.borrow_mut().set_input_modality(true);
-        let key = key_name(&input.key);
+        let key = input.key.dom_name();
         let released = input.state == crate::core::KeyState::Released;
         use crate::core::Key;
         let page_scroll_key = node.is_none()
@@ -9569,7 +9575,7 @@ mod desktop {
             "key",
             &[
                 target_node.map_or(TrustValue::Null, |node| TrustValue::Num(node as f64)),
-                TrustValue::from_text(key.clone()),
+                TrustValue::from_text(key),
                 TrustValue::from_text(input.code),
                 TrustValue::Bool(input.repeat),
                 TrustValue::Bool(input.composing),
@@ -9586,7 +9592,7 @@ mod desktop {
         checkpoint(page, if released { "keyup" } else { "keydown" });
         if !released
             && prevented
-            && crate::doc::RangeEdit::for_key(&key, false, false).is_some()
+            && crate::doc::RangeEdit::for_key(key, false, false).is_some()
             && call_trust(page, "rangeKeyDefault", &[], "range key default")
                 .is_some_and(|value| value.truthy())
         {
@@ -10102,6 +10108,39 @@ mod desktop {
             }
             PageCmd::PasteKey(input) | PageCmd::CopyKey(input) => {
                 dispatch_key_command(page, events, interrupt, None, input, KeyDefault::Clipboard)
+            }
+            PageCmd::PickerChoice { node, choice } => {
+                prepare_interaction(page, interrupt);
+                let accepted = crate::input_picker::Request::from_dom(&page.dom.borrow(), node)
+                    .is_some_and(|request| request.accepts(&choice));
+                if accepted {
+                    use crate::input_picker::Choice;
+                    let (name, args) = match *choice {
+                        Choice::Input {
+                            value, input_type, ..
+                        } => (
+                            "pickInputValue",
+                            [
+                                TrustValue::Num(node as f64),
+                                TrustValue::from_text(input_type),
+                                TrustValue::from_text(value),
+                            ],
+                        ),
+                        Choice::Select { option, toggle } => (
+                            "formPickOption",
+                            [
+                                TrustValue::Num(node as f64),
+                                TrustValue::Num(option as f64),
+                                TrustValue::Bool(toggle),
+                            ],
+                        ),
+                    };
+                    let _ = call_trust(page, name, &args, "picker choice");
+                    checkpoint(page, "picker choice");
+                }
+                page.pending_form_acknowledgements.push(node);
+                page.render_pending = true;
+                finish_internal_task(page, events)
             }
             PageCmd::SelectPick {
                 select,
@@ -11074,26 +11113,6 @@ mod desktop {
         if value.is_finite() { value } else { 0.0 }
     }
 
-    fn key_name(key: &crate::core::Key) -> String {
-        use crate::core::Key;
-        match key {
-            Key::Character(value) | Key::Other(value) => value.clone(),
-            Key::Enter => String::from("Enter"),
-            Key::Escape => String::from("Escape"),
-            Key::Backspace => String::from("Backspace"),
-            Key::Delete => String::from("Delete"),
-            Key::Tab => String::from("Tab"),
-            Key::ArrowLeft => String::from("ArrowLeft"),
-            Key::ArrowRight => String::from("ArrowRight"),
-            Key::ArrowUp => String::from("ArrowUp"),
-            Key::ArrowDown => String::from("ArrowDown"),
-            Key::Home => String::from("Home"),
-            Key::End => String::from("End"),
-            Key::PageUp => String::from("PageUp"),
-            Key::PageDown => String::from("PageDown"),
-        }
-    }
-
     #[cfg(test)]
     enum BoundaryPatchResult {
         FullRender,
@@ -11393,6 +11412,18 @@ mod desktop {
             if events.blocking_send(event).is_err() {
                 return false;
             }
+        }
+        if let Some((node, ty)) = page
+            .engine
+            .host_mut::<HostState>()
+            .and_then(|state| state.input_picker.take())
+            && let Some(request) = crate::input_picker::Request::from_dom(&page.dom.borrow(), node)
+            && request.definition.input_type == ty
+            && events
+                .blocking_send(PageEvt::ShowPicker(Box::new(request)))
+                .is_err()
+        {
+            return false;
         }
         let file_pickers = page
             .engine
@@ -13006,6 +13037,84 @@ mod desktop {
                     assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
                 }
             }
+        }
+
+        #[tokio::test]
+        async fn actor_value_picker_commits_once_rejects_stale_and_consumes_activation() {
+            use crate::input_picker::{Choice, Target};
+            let html = r#"<input type=date id=d value="2024-02-27"><button id=show>open</button>
+                <button id=disable>disable</button><button id=finish>finish</button><output id=log></output>
+                <script>
+                const input=document.querySelector('#d'),out=document.querySelector('#log'),seen=[];
+                for (const name of ['input','change','cancel']) input.addEventListener(name,e=>{
+                    seen.push([name,input.value,e.bubbles,e.composed,e.isTrusted,input.matches(':open')].join('/'));
+                    out.textContent=seen.join(' ');
+                });
+                document.querySelector('#show').onclick=()=>{
+                    input.showPicker();
+                    try { input.showPicker(); } catch(e) { seen.push(e.name); }
+                };
+                document.querySelector('#disable').onclick=()=>{input.max='2024-02-28';out.textContent='limited';};
+                document.querySelector('#finish').onclick=()=>{out.textContent=seen.length+' '+input.value;};
+                </script>"#;
+            let dom = Dom::parse_document(html);
+            let id = |name| dom.get_by_id(name).unwrap();
+            let node = id("d");
+            let (handle, mut events) = spawn_page(html.into(), PageEnv::bare(DEFAULT_URL));
+            let send = |cmd| handle.try_send_user(cmd).unwrap();
+            let choice = |value: &str| PageCmd::PickerChoice {
+                node,
+                choice: Box::new(Choice::Input {
+                    input_type: "date".into(),
+                    value: value.into(),
+                    suggestion: None,
+                }),
+            };
+            let wait = async |events: &mut tokio::sync::mpsc::Receiver<PageEvt>, marker: &str| loop {
+                match events.recv().await {
+                    Some(PageEvt::Updated { html, outcome }) => {
+                        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                        if html.contains(&format!(">{marker}</output>")) {
+                            break;
+                        }
+                    }
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(PageEvt::ShowPicker(_)) => panic!("unexpected extra picker"),
+                    Some(_) => {}
+                    None => panic!("actor ended"),
+                }
+            };
+            let prompt = async |events: &mut tokio::sync::mpsc::Receiver<PageEvt>| loop {
+                match events.recv().await {
+                    Some(PageEvt::ShowPicker(request)) => {
+                        assert_eq!(request.target, Target::Live(node));
+                        assert_eq!(request.definition.input_type, "date");
+                        break;
+                    }
+                    Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("actor ended"),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30),async {
+                wait(&mut events,"").await;
+                send(PageCmd::Click(id("show")));
+                prompt(&mut events).await;
+                send(PageCmd::PickerOpen{node,open:true});
+                send(PageCmd::PickerOpen{node,open:false});
+                send(choice("2024-02-28"));
+                wait(&mut events,"NotAllowedError input/2024-02-28/true/true/true/false change/2024-02-28/true/false/true/false").await;
+                send(PageCmd::Click(node));
+                prompt(&mut events).await;
+                send(choice("2024-02-28"));
+                send(PageCmd::Click(node));
+                prompt(&mut events).await;
+                send(PageCmd::Click(id("disable")));
+                wait(&mut events,"limited").await;
+                send(choice("2024-02-29"));
+                send(PageCmd::Click(id("finish")));
+                wait(&mut events,"3 2024-02-28").await;
+            }).await.expect("value picker did not settle");
         }
 
         #[tokio::test]
@@ -19875,6 +19984,7 @@ host_functions! {
     ("__dom_get_attr", 2, guarded_get_attr, [0]),
     ("__dom_handler_attribute", 3, guarded_handler_attribute, [0]),
     ("__dom_input", 3, guarded_input, [0]),
+    ("__input_picker", 1, guarded_input_picker, [0]),
     ("__dom_set_attr", 3, guarded_set_attr, [0]),
     ("__dom_remove_attr", 2, guarded_remove_attr, [0]),
     ("__dom_attr_names", 1, guarded_attr_names, [0]),
@@ -21015,6 +21125,7 @@ node_access_guards! {
     guarded_upgrade_candidates = host_upgrade_candidates, [0], Invalidate;
     guarded_ce_candidates = host_ce_candidates, [0], Invalidate;
     guarded_input = host_input, [0], Invalidate;
+    guarded_input_picker = host_input_picker, [0], Invalidate;
     guarded_computed_style = host_computed_style, [0], Invalidate;
     guarded_rendered_text = host_rendered_text, [0], Invalidate;
     guarded_selected_text = host_selected_text, [0,1,3], Invalidate;
@@ -32764,6 +32875,29 @@ fn host_get_attr<'s>(
             None => Value::Null,
         },
     )
+}
+
+/// HTML #show-the-picker,-if-applicable. The capability is captured by
+/// the prelude before author code runs. Defer the snapshot until the end
+/// of the task, after synchronous edits to the control and its list.
+fn host_input_picker<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let dom = dom.borrow();
+    if let Some(node) = host_arg_node(&dom, args, 0)
+        && let Some(state) = ctx.host_mut::<HostState>()
+    {
+        let ty = match dom.tag_name(node) {
+            Some("input") => dom.input_type(node),
+            Some("select") => "select".to_owned(),
+            _ => return Ok(Value::Undefined),
+        };
+        state.input_picker = Some((node, ty));
+    }
+    Ok(Value::Undefined)
 }
 
 fn host_input<'s>(
@@ -51784,7 +51918,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 304, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 305, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

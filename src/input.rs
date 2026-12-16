@@ -2,7 +2,24 @@
 //! WHATWG HTML snapshot e5071a20 (2026-09-06), #number-state,
 //! #common-input-element-apis, #attr-input-step and #dates-and-times.
 
+pub mod picker;
+
 const DAY: f64 = 86_400_000.0;
+
+/// HTML #url-state-(type=url) and #email-state-(type=email), after
+/// removing line breaks. Infra split on commas adds no trailing token.
+pub(crate) fn sanitize_address(ty: &str, value: &str, multiple: bool) -> String {
+    let strip = |s: &str| s.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_owned();
+    if ty == "email" && multiple {
+        value
+            .split_terminator(',')
+            .map(strip)
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        strip(value)
+    }
+}
 
 /// HTML's parser deliberately accepts a numeric prefix. Value sanitization
 /// instead uses `valid_number`, which checks the entire authoring grammar.
@@ -530,6 +547,21 @@ impl NumericInput {
             q.mul_add(step, self.base)
         }
     }
+    /// HTML #has-a-reversed-range. A time interval can straddle midnight.
+    pub(crate) fn range_errors(self, n: f64) -> (bool, bool) {
+        let low = self.min.is_some_and(|min| n < min);
+        let high = self.max.is_some_and(|max| n > max);
+        if self.kind == NumericType::Time && self.min.zip(self.max).is_some_and(|(a, b)| a > b) {
+            (low && high, low && high)
+        } else {
+            (low, high)
+        }
+    }
+
+    fn outside(self, n: f64) -> bool {
+        self.range_errors(n) != (false, false)
+    }
+
     pub(crate) fn mismatch(self, n: f64) -> bool {
         self.step.is_some_and(|step| {
             if self.kind == NumericType::Number && n.is_finite() && step.is_finite() && step > 0. {
@@ -703,7 +735,11 @@ mod tests {
         ] {
             assert_eq!(NumericType::Time.format(value), expected);
         }
-        assert!(NumericType::Date.format(2.734_333_707_189_448e26).is_empty());
+        assert!(
+            NumericType::Date
+                .format(2.734_333_707_189_448e26)
+                .is_empty()
+        );
     }
 
     #[test]

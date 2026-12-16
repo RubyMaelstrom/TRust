@@ -10,7 +10,7 @@ pub(super) fn paint(
     builder: &mut Builder<'_>,
     node: NodeId,
     content: CssRect,
-    track: ControlTrack,
+    track: &ControlTrack,
     indication: Indication,
     clip: Option<CssRect>,
 ) {

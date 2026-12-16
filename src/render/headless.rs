@@ -27,6 +27,17 @@ pub fn render_paint_with_images(
     store: ImageStore,
     elapsed_seconds: f32,
 ) -> Result<OwnedRgbaFrame, String> {
+    render_paint_with_picker(page, viewport, store, elapsed_seconds, None)
+}
+
+/// Include the same browser-owned input dialog as the desktop frontend.
+pub fn render_paint_with_picker(
+    page: &super::PagePaint,
+    viewport: CssSize,
+    store: ImageStore,
+    elapsed_seconds: f32,
+    picker: Option<&mut super::picker::Dialog>,
+) -> Result<OwnedRgbaFrame, String> {
     for request in page
         .image_requests
         .iter()
@@ -54,6 +65,9 @@ pub fn render_paint_with_images(
     };
     scene.append_page_at(page, CssPoint::default(), elapsed_seconds);
     scene.append_browser_media(page, CssPoint::default(), 0.);
+    if let Some(picker) = picker {
+        picker.paint(&mut scene);
+    }
     VelloCpuRenderer::new().render_rgba(&scene)
 }
 

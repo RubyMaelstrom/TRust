@@ -224,7 +224,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             // boxes stay alt text.
             // An open file prompt covers the panel; terminal graphics would
             // paint over it (the run loop clears the screen when it closes).
-            if g.doc.laid_out() && app.file_picker.is_none() {
+            if g.doc.laid_out() && app.file_picker.is_none() && app.input_picker.is_none() {
                 render_inline_images(frame, g, inner, &app.image_protocols);
             }
             // Third pass: the PINNED fixed layer (sidebar/header rails captured
@@ -284,6 +284,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     // An open <select> dropdown overlays everything in the panel.
     render_select_menu(frame, app, inner);
+    render_input_picker(frame, app, inner);
     // A file prompt is modal over the panel, whatever it shows.
     render_file_picker(frame, app, inner);
 
@@ -380,6 +381,85 @@ fn render_file_dialog(frame: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(vec![summary, Line::from(action_spans)]).block(block),
         area,
     );
+}
+
+fn render_input_picker(frame: &mut Frame, app: &mut App, area: Rect) {
+    use crate::input_picker::Action;
+    use ratatui::style::Color;
+    app.input_picker_cells.clear();
+    let Some(picker) = app.input_picker.as_ref() else {
+        return;
+    };
+    let width = area.width.min(60);
+    let height = area.height.min(picker.rows.len() as u16 + 2);
+    if width < 3 || height < 3 {
+        return;
+    }
+    let outer = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let hint = format!(
+        " {} · Tab / Enter / Esc ",
+        picker.request.definition.input_type
+    );
+    let block = Block::bordered()
+        .title(hint)
+        .border_type(BorderType::Rounded)
+        .style(Style::new().fg(theme::NEON_CYAN).bg(theme::BG));
+    let body = block.inner(outer);
+    frame.render_widget(Clear, outer);
+    frame.render_widget(block, outer);
+    let focus = picker
+        .rows
+        .iter()
+        .position(|r| r.iter().any(|e| e.action == picker.focus))
+        .unwrap_or(0);
+    let skip = (focus + 1).saturating_sub(body.height as usize);
+    for (r, row) in picker
+        .rows
+        .iter()
+        .skip(skip)
+        .take(body.height as usize)
+        .enumerate()
+    {
+        let x = |col: usize| body.x + (col * body.width as usize / row.len()) as u16;
+        for (col, e) in row.iter().enumerate() {
+            let rect = Rect::new(x(col), body.y + r as u16, x(col + 1) - x(col), 1);
+            app.input_picker_cells.push((rect, e.action));
+            let style = if e.action == picker.focus {
+                Style::new().bg(theme::NEON_CYAN).fg(theme::BG)
+            } else if e.selected {
+                Style::new().bg(theme::PASTEL_GREEN).fg(theme::BG)
+            } else if !e.enabled {
+                Style::new().fg(if e.action == Action::Label {
+                    theme::AMBER
+                } else {
+                    theme::DIM
+                })
+            } else {
+                Style::new().fg(theme::TEXT)
+            };
+            let mut spans = Vec::new();
+            if let Some([r, g, b, _]) = e.preview {
+                spans.push(Span::styled("██", Style::new().fg(Color::Rgb(r, g, b))));
+            }
+            let label: String = e
+                .label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(width as usize)
+                .collect();
+            spans.push(Span::styled(label, style));
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)).centered().style(style),
+                rect,
+            );
+        }
+    }
+    app.input_picker_cells.push((outer, Action::Label));
 }
 
 /// Draw the open `<select>` dropdown as a bordered popup anchored to its

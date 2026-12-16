@@ -11,7 +11,7 @@ use color::{ColorSpaceTag, DynamicColor};
 
 /// HTML #attr-input-colorspace: the attribute's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ColorSpace {
+pub(crate) enum ColorSpace {
     LimitedSrgb,
     DisplayP3,
 }
@@ -19,7 +19,7 @@ pub(super) enum ColorSpace {
 impl ColorSpace {
     /// The keywords are ASCII case-insensitive; the missing value default
     /// and the invalid value default are both Limited sRGB.
-    pub(super) fn from_attribute(value: Option<&str>) -> Self {
+    pub(crate) fn from_attribute(value: Option<&str>) -> Self {
         match value {
             Some(value) if value.eq_ignore_ascii_case("display-p3") => Self::DisplayP3,
             _ => Self::LimitedSrgb,
@@ -33,6 +33,39 @@ impl ColorSpace {
 pub(super) fn sanitize(value: &str, alpha: bool, space: ColorSpace) -> String {
     let color = parse(value).unwrap_or_else(opaque_black);
     serialize(color, alpha, space)
+}
+
+/// An invalid draft has no preview or commit value. Only the element's
+/// sanitization algorithm falls back to black.
+pub(crate) fn choice(text: &str, alpha: bool, space: ColorSpace) -> Option<String> {
+    parse(text).map(|color| serialize(color, alpha, space))
+}
+
+/// CSS Color 4 #predefined: sliders in the requested color space, and an
+/// sRGB preview for the browser chrome. Keep unedited components at full
+/// precision when the user adjusts just one component.
+pub(crate) fn channels(text: &str, alpha: bool, space: ColorSpace) -> Option<[f32; 4]> {
+    let mut color = parse(text)?;
+    let missing = color.flags.missing();
+    for (index, component) in color.components.iter_mut().enumerate() {
+        if missing.contains(index) {
+            *component = 0.;
+        }
+    }
+    let mut channels = color
+        .convert(match space {
+            ColorSpace::LimitedSrgb => ColorSpaceTag::Srgb,
+            ColorSpace::DisplayP3 => ColorSpaceTag::DisplayP3,
+        })
+        .components;
+    if !alpha {
+        channels[3] = 1.;
+    }
+    Some(channels)
+}
+
+pub(crate) fn sample(text: &str, alpha: bool, space: ColorSpace) -> Option<[u8; 4]> {
+    Some(channels(text, alpha, space)?.map(|c| (c.clamp(0., 1.) * 255.).round() as u8))
 }
 
 /// CSS Color 4 #opaque-black.

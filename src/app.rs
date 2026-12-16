@@ -915,6 +915,8 @@ pub struct App {
     /// An open `<select>` dropdown, modal over the browser: it captures
     /// keys/mouse until the user picks an option or cancels.
     pub(crate) select_menu: Option<SelectMenu>,
+    pub(crate) input_picker: Option<crate::input_picker::Picker>,
+    pub(crate) input_picker_cells: Vec<(ratatui::layout::Rect, crate::input_picker::Action)>,
     range_adjustment: Option<ranges::RangeAdjustment>,
     range_gesture_serial: u32,
     /// The file prompt a File Upload control asked for (HTML
@@ -1149,6 +1151,8 @@ impl App {
             ask_file: None,
             pending_dict: None,
             select_menu: None,
+            input_picker: None,
+            input_picker_cells: Vec::new(),
             range_adjustment: None,
             range_gesture_serial: 0,
             file_picker: None,
@@ -1264,7 +1268,9 @@ impl App {
             if let Some(error) = crate::site_storage::take_notice() {
                 self.status = error;
             }
-            let menu_open = self.select_menu.is_some() || self.file_picker.is_some();
+            let menu_open = self.select_menu.is_some()
+                || self.file_picker.is_some()
+                || self.input_picker.is_some();
             if menu_was_open && !menu_open && !self.image_protocols.is_empty() {
                 terminal.clear()?;
             }
@@ -1621,6 +1627,10 @@ impl App {
         // Remember the cursor cell so a later keyboard PgUp/PgDn can scroll the
         // region under it.
         self.last_mouse = Some((mouse.column, mouse.row));
+        if self.input_picker.is_some() && self.unload_prompt.is_none() {
+            self.input_picker_mouse(mouse);
+            return;
+        }
         // A left-click on the chrome opens the command console — a
         // discoverable alternative to Tab/Ctrl-], in EVERY mode and view
         // (handled before the viewer/dropdown/browser grabs below, since the
@@ -2066,6 +2076,10 @@ impl App {
         // A page's question whether to leave it is modal until answered.
         if self.unload_prompt.is_some() {
             self.unload_prompt_key(key);
+            return;
+        }
+        if self.input_picker.is_some() {
+            self.input_picker_key(key);
             return;
         }
         // An open file prompt is modal: it owns every key, Tab included (path
@@ -2869,6 +2883,10 @@ impl App {
     /// closed the page. Text lands where typed text would; control
     /// characters never act.
     async fn on_paste(&mut self, text: String) {
+        if let Some(picker) = &mut self.input_picker {
+            picker.key("", text.lines().next(), false);
+            return;
+        }
         if let Some(picker) = &mut self.file_picker {
             picker.insert(text.lines().next().unwrap_or_default());
             return;
@@ -4764,6 +4782,7 @@ impl App {
             || self.mode != Mode::Session
             || self.select_menu.is_some()
             || self.file_picker.is_some()
+            || self.input_picker.is_some()
             || self.loading()
         {
             return None;
@@ -5990,6 +6009,7 @@ impl App {
         // The prompts belonged to the retired page; nothing awaits them.
         self.file_picker = None;
         self.file_picker_static = None;
+        self.input_picker = None;
         self.pending_file_pickers.clear();
     }
 
@@ -6572,16 +6592,25 @@ impl App {
             self.picker_open_sent = None;
             return;
         };
-        let open = self.select_menu.as_ref().and_then(|menu| {
-            self.browser
-                .as_ref()?
-                .doc
-                .forms
-                .get(menu.form)?
-                .fields
-                .get(menu.field)?
-                .live_node
-        });
+        let open = self
+            .input_picker
+            .as_ref()
+            .and_then(|p| match p.target() {
+                crate::input_picker::Target::Live(node) => Some(node),
+                _ => None,
+            })
+            .or_else(|| {
+                self.select_menu.as_ref().and_then(|menu| {
+                    self.browser
+                        .as_ref()?
+                        .doc
+                        .forms
+                        .get(menu.form)?
+                        .fields
+                        .get(menu.field)?
+                        .live_node
+                })
+            });
         if open == self.picker_open_sent {
             return;
         }
@@ -7104,6 +7133,7 @@ impl App {
                         self.file_dialog = Some(FileDialog { offer: *offer, selected: 0 });
                     }
                 }
+                Some(PageEvt::ShowPicker(request)) => self.open_input_picker(*request),
                 Some(PageEvt::FilePicker(request)) => self.open_file_picker(request),
                 Some(PageEvt::PointerLock { request, node, .. }) => {
                     if node.is_some()
@@ -8549,6 +8579,11 @@ impl App {
         self.notice = false;
         let page = i64::from(self.last_inner.1.max(2)) - 1;
         match key.code {
+            KeyCode::F(4) => {
+                if let Some(Link::Form { form, field }) = self.selected_link() {
+                    self.request_input_picker(form, field, true);
+                }
+            }
             KeyCode::Up => self.http_move(-1, false),
             KeyCode::Down => self.http_move(1, false),
             // Alt-Left/Alt-Right = history back/forward (the traditional
@@ -9980,6 +10015,9 @@ impl App {
     /// Enter on a form control: edit, toggle, cycle, or submit per kind.
     fn form_interact(&mut self, form: usize, field: usize) {
         use crate::doc::FieldKind;
+        if self.request_input_picker(form, field, false) {
+            return;
+        }
         let Some((kind, name, value, live_node)) = self
             .browser
             .as_ref()
@@ -10085,8 +10123,165 @@ impl App {
                 }
                 self.refresh_forms();
             }
-            FieldKind::Hidden => {}
+            FieldKind::Picker | FieldKind::Hidden => {}
         }
+    }
+
+    /// Enter activates the specialized control. F4 also reaches
+    /// suggestions for number and range without stealing step keys.
+    fn request_input_picker(&mut self, form: usize, field: usize, shortcut: bool) -> bool {
+        let Some(control) = self
+            .browser
+            .as_ref()
+            .and_then(|g| g.doc.forms.get(form))
+            .and_then(|f| f.fields.get(field))
+        else {
+            return false;
+        };
+        let Some(def) = control.picker.as_ref() else {
+            return false;
+        };
+        if !shortcut && matches!(def.input_type.as_str(), "number" | "range") {
+            return false;
+        }
+        if !def.mutable || control.disabled {
+            return true;
+        }
+        if let Some(node) = control.live_node
+            && let Some(handle) = &self.live_page
+        {
+            if shortcut {
+                use crate::core::{Key, KeyInput, KeyState};
+                for state in [KeyState::Pressed, KeyState::Released] {
+                    let _ = handle.try_send_user(crate::js::PageCmd::Key {
+                        node: Some(node),
+                        input: KeyInput {
+                            key: Key::Other("F4".into()),
+                            code: "F4".into(),
+                            location: 0,
+                            state,
+                            modifiers: Default::default(),
+                            repeat: false,
+                            composing: false,
+                        },
+                    });
+                }
+            } else {
+                self.dispatch_click(node, false);
+            }
+        } else if let Some(request) = crate::input_picker::Request::from_field(control, form, field)
+        {
+            self.open_input_picker(request);
+        }
+        true
+    }
+    fn finish_input_picker(&mut self, outcome: crate::input_picker::Outcome) {
+        use crate::input_picker::{Choice, Outcome, Target};
+        if outcome == Outcome::Continue {
+            return;
+        }
+        let Some(picker) = self.input_picker.take() else {
+            return;
+        };
+        self.input_picker_cells.clear();
+        self.sync_picker_state();
+        self.status.clear();
+        let Outcome::Commit(choice) = outcome else {
+            return;
+        };
+        match picker.target() {
+            Target::Live(node) => {
+                if let Some(page) = &self.live_page
+                    && page
+                        .try_send_user(crate::js::PageCmd::PickerChoice {
+                            node,
+                            choice: Box::new(choice),
+                        })
+                        .is_err()
+                {
+                    self.status = "The page is busy. Choose the value again.".into();
+                }
+            }
+            Target::Field { form, field } => {
+                if let Some(control) = self
+                    .browser
+                    .as_mut()
+                    .and_then(|g| g.doc.forms.get_mut(form))
+                    .and_then(|f| f.fields.get_mut(field))
+                    && let Choice::Input { value, .. } = choice
+                {
+                    control.set_editing_value(value);
+                    self.refresh_forms();
+                }
+            }
+        }
+    }
+
+    fn input_picker_key(&mut self, key: KeyEvent) {
+        let Some(picker) = &mut self.input_picker else {
+            return;
+        };
+        let text;
+        let name = match key.code {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                text = c.to_string();
+                &text
+            }
+            KeyCode::Tab | KeyCode::BackTab => "Tab",
+            KeyCode::Esc => "Escape",
+            KeyCode::Enter => "Enter",
+            KeyCode::Delete => "Delete",
+            KeyCode::Backspace => "Backspace",
+            KeyCode::Up => "ArrowUp",
+            KeyCode::Down => "ArrowDown",
+            KeyCode::Left => "ArrowLeft",
+            KeyCode::Right => "ArrowRight",
+            KeyCode::PageUp => "PageUp",
+            KeyCode::PageDown => "PageDown",
+            KeyCode::Home => "Home",
+            KeyCode::End => "End",
+            _ => return,
+        };
+        let result = picker.key(
+            name,
+            matches!(key.code, KeyCode::Char(_)).then_some(name),
+            key.modifiers.contains(KeyModifiers::SHIFT) || key.code == KeyCode::BackTab,
+        );
+        self.finish_input_picker(result);
+    }
+
+    fn input_picker_mouse(&mut self, mouse: MouseEvent) {
+        use crate::input_picker::Action;
+        let Some(picker) = &mut self.input_picker else {
+            return;
+        };
+        let action = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => self
+                .input_picker_cells
+                .iter()
+                .find(|(r, _)| rect_has(*r, mouse.column, mouse.row))
+                .map_or(Action::Cancel, |(_, a)| *a),
+            MouseEventKind::ScrollDown => Action::Page(1),
+            MouseEventKind::ScrollUp => Action::Page(-1),
+            _ => return,
+        };
+        let outcome = picker.activate(action);
+        self.finish_input_picker(outcome);
+    }
+
+    fn open_input_picker(&mut self, request: crate::input_picker::Request) {
+        if self.file_picker.is_some() {
+            return;
+        }
+        self.select_menu = None;
+        self.stop_range_adjustment(false);
+        self.input_picker = Some(crate::input_picker::Picker::new(request));
+        self.sync_picker_state();
+        self.status = "Type a value or use Tab and arrows · Enter chooses · Esc cancels".into();
     }
 
     /// HTML #show-the-picker,-if-applicable: display the page's file prompt,
@@ -10098,6 +10293,7 @@ impl App {
             return;
         }
         self.select_menu = None;
+        self.finish_input_picker(crate::input_picker::Outcome::Cancel);
         self.stop_range_adjustment(false);
         let picker = crate::file_picker::FilePicker::new(&request, self.file_picker_dir.clone());
         self.status = format!("{} — {}", picker.title(), picker.hints());
@@ -20245,6 +20441,63 @@ mod file_picker_tests {
             multiple: false,
             directory: false,
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_input_picker_keyboard_pointer_and_cancel() {
+        use crate::input_picker::Action;
+        let mut app = App::new(None, 23);
+        app.last_inner = (72, 24);
+        app.last_content_area = ratatui::layout::Rect::new(0, 1, 72, 24);
+        let url = url::Url::parse("https://example.com/form").unwrap();
+        app.navigate_to(crate::http::parse(&url,"text/html",br#"<form><input type=date name=day value=2024-02-28>
+            <input id=name name=town list=l><datalist id=l><option disabled>Old<option>Berlin<option>Tokyo</datalist></form>"#,72,0,&Default::default()));
+        let key = |code| Event::Key(KeyEvent::from(code));
+        let value = |app: &App, index: usize| {
+            app.browser.as_ref().unwrap().doc.forms[0].fields[index]
+                .value
+                .clone()
+        };
+        app.form_interact(0, 0);
+        assert!(app.input_picker.is_some());
+        app.on_terminal_event(key(KeyCode::Right)).await;
+        app.on_terminal_event(key(KeyCode::Esc)).await;
+        assert!(app.input_picker.is_none());
+        assert_eq!(value(&app, 0), "2024-02-28");
+        app.form_interact(0, 0);
+        app.on_terminal_event(key(KeyCode::Right)).await;
+        app.on_terminal_event(key(KeyCode::Enter)).await;
+        assert_eq!(value(&app, 0), "2024-02-29");
+        app.form_interact(0, 1);
+        app.on_terminal_event(Event::Paste("TOK".into())).await;
+        let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("Tokyo") && !screen.contains("Berlin"),
+            "{screen}"
+        );
+        let (r, _) = app
+            .input_picker_cells
+            .iter()
+            .find(|(_, a)| matches!(a, Action::Suggest(_)))
+            .unwrap();
+        app.on_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 1,
+            row: r.y,
+            modifiers: KeyModifiers::empty(),
+        });
+        assert!(app.input_picker.is_none());
+        assert_eq!(value(&app, 1), "Tokyo");
     }
 
     #[tokio::test]

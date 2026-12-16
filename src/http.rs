@@ -12144,6 +12144,7 @@ pub fn extract_forms_arena(
 /// A form or any of its controls may come first in tree order.
 #[derive(Default)]
 struct FormIndices {
+    catalog: crate::input_picker::Catalog,
     by_node: std::collections::HashMap<usize, usize>,
     implicit: Option<usize>,
 }
@@ -12212,7 +12213,8 @@ fn walk_forms_arena(
             Some(tag @ ("input" | "button" | "select" | "textarea"))
                 if dom.is_html_element(child) =>
             {
-                let Some(mut field) = field_from_arena(dom, child, tag, base) else {
+                let Some(mut field) = field_from_arena(dom, child, tag, base, &mut indices.catalog)
+                else {
                     continue;
                 };
                 // The form owner can lie outside the control's subtree
@@ -12320,6 +12322,7 @@ fn walk_forms_arena(
                     selection: None,
                     live_node: live_node(dom, child),
                     submit: None,
+                    picker: None,
                     select: None,
                     disabled: false,
                 });
@@ -12501,6 +12504,7 @@ fn field_from_arena(
     id: usize,
     tag: &str,
     document_url: &Url,
+    catalog: &mut crate::input_picker::Catalog,
 ) -> Option<Field> {
     let name = dom.attr(id, "name").unwrap_or("").to_string();
     let value = if tag == "input" {
@@ -12525,6 +12529,9 @@ fn field_from_arena(
             }
             match ty.as_str() {
                 "hidden" => FieldKind::Hidden,
+                "date" | "month" | "week" | "time" | "datetime-local" | "color" => {
+                    FieldKind::Picker
+                }
                 "number" => FieldKind::Number,
                 "range" => FieldKind::Range(crate::doc::RangeControl::new(
                     dom.attr(id, "min"),
@@ -12627,6 +12634,7 @@ fn field_from_arena(
                 selection: dom.control_selection(id),
                 live_node: live_node(dom, id),
                 submit: None,
+                picker: None,
                 select: None,
                 disabled: dom.actually_disabled(id, tag),
             });
@@ -12655,6 +12663,7 @@ fn field_from_arena(
                 live_node: live_node(dom, id),
                 submit: None,
                 disabled: select.disabled,
+                picker: None,
                 select: Some(Box::new(select)),
             });
         }
@@ -12692,6 +12701,7 @@ fn field_from_arena(
         selection: dom.control_selection(id),
         live_node: live_node(dom, id),
         submit,
+        picker: catalog.definition(dom, id),
         select: None,
         disabled: dom.actually_disabled(id, tag),
     })

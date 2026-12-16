@@ -303,6 +303,8 @@ pub struct Submission {
 pub enum FieldKind {
     /// text/search/email/... — edited through the input prompt.
     Text,
+    /// Date, month, week, time, local date and time, or a color well.
+    Picker,
     /// Numeric input; edited like a single-line text control and rendered
     /// with the user agent's spinbox affordance when graphical.
     Number,
@@ -412,6 +414,13 @@ impl RangeControl {
             return 0.0;
         }
         let value = constraints.kind.parse(value).unwrap_or(min).clamp(min, max);
+        Self::unit_fraction(value, min, max)
+    }
+
+    pub(crate) fn unit_fraction(value: f64, min: f64, max: f64) -> f64 {
+        if max <= min {
+            return 0.;
+        }
         let width = max - min;
         if width.is_finite() {
             (value - min) / width
@@ -514,6 +523,8 @@ pub struct Field {
     pub live_node: Option<usize>,
     /// A submit button's form submission attributes.
     pub submit: Option<Box<SubmitButton>>,
+    /// Input-specific constraints and shared datalist suggestions, if any.
+    pub picker: Option<std::sync::Arc<crate::input_picker::Definition>>,
     /// A select's options.
     pub select: Option<Box<SelectControl>>,
     /// HTML #concept-fe-disabled: a disabled control is not submitted.
@@ -598,7 +609,7 @@ impl Field {
             FieldKind::Select(options) => self.select_label(options).to_string(),
             FieldKind::Password if self.value.is_empty() => self.label.clone(),
             FieldKind::Password => "•".repeat(self.value.chars().count()),
-            FieldKind::Text | FieldKind::Number | FieldKind::Textarea => {
+            FieldKind::Picker | FieldKind::Text | FieldKind::Number | FieldKind::Textarea => {
                 if !self.editing_value().is_empty() {
                     self.editing_value().to_string()
                 } else {
@@ -652,7 +663,7 @@ impl Field {
             FieldKind::Range(_) => format!("[{}]", self.value),
             FieldKind::Password if self.value.is_empty() => format!("[{name}]"),
             FieldKind::Password => format!("[{}]", "•".repeat(self.value.chars().count())),
-            FieldKind::Text | FieldKind::Number | FieldKind::Textarea => {
+            FieldKind::Picker | FieldKind::Text | FieldKind::Number | FieldKind::Textarea => {
                 // Value, else the placeholder (carried in `label`), else name.
                 let shown = if !self.editing_value().is_empty() {
                     self.editing_value()
@@ -1408,6 +1419,7 @@ mod tests {
             selection: None,
             live_node: None,
             submit: None,
+            picker: None,
             select: None,
             disabled: false,
         }

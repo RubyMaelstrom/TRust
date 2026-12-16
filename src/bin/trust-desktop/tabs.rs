@@ -42,6 +42,8 @@ pub(super) struct Tab {
     pub(super) textarea_reveal: Option<(parley::editing::Generation, f32)>,
     /// A select's open drop-down box.
     pub(super) select_popup: Option<SelectPopup>,
+    pub(super) input_dialog: Option<trust::render::picker::Dialog>,
+    pub(super) input_picker_button: Option<MouseButton>,
     /// A press outside the drop-down box closed it; its release is consumed.
     pub(super) select_popup_swallow_release: bool,
     pub(super) page_layout: Option<PageLayoutCache>,
@@ -112,6 +114,8 @@ impl Tab {
             form_scroll_x: 0.0,
             textarea_reveal: None,
             select_popup: None,
+            input_dialog: None,
+            input_picker_button: None,
             select_popup_swallow_release: false,
             page_layout: None,
             protocol_page: None,
@@ -726,6 +730,8 @@ impl DesktopWindow {
         self.touches = Default::default();
         self.close_context_menu();
         self.close_select_popup();
+        self.close_input_picker();
+        self.tab.input_picker_button = None;
         self.release_native_pointer_lock(true);
         if std::mem::take(&mut self.page_fullscreen) {
             // Fullscreen API: a document that is hidden exits fullscreen.

@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native input pickers</title>
+<style>
+body { font: 16px sans-serif; margin: 16px; color: #172635; background: #f7fafc }
+label { display: block; height: 42px; }
+input,select { position: absolute; left: 168px; width: 250px; height: 30px; box-sizing: border-box; font-size:16px }
+:open { outline: 3px solid #6780dc }
+button { width: 126px; height: 32px }
+output { display:block; margin-top: 12px }
+</style>
+<form>
+<label>Leap day <input id="day" type="date" name="day" min="2024-02-27" step="2" max="2024-03-04" value="2024-02-27"></label>
+<label>Month <input id="month" type="month" value="2024-12"></label>
+<label>ISO week <input id="week" type="week" value="2020-W53"></label>
+<label>Overnight <input id="time" type="time" min="22:00" max="02:00" step="0.25" value="23:59:59.750"></label>
+<label>Local date & time <input id="local" type="datetime-local" value="2026-01-01T23:00" min="2026-01-01T15:00" max="2026-01-02T10:45" step="3600"></label>
+<label>Color <input id="swatch" type="color" value="#2266aa" list="colors"></label>
+<label>Display P3 <input id="p3" type="color" alpha colorspace="display-p3" value="color(display-p3 0 0.125 1 / 0.25)"></label>
+<label>City <input id="city" list="cities"></label>
+<label>Recipients <input id="mail" type="email" list="people" multiple value="one@test,old@test"></label>
+<label>Number <input id="amount" type="number" min="0" step="3" value="0" list="levels"></label>
+<label>Range <input id="level" type="range" min="0" max="12" step="3" value="3" list="levels"></label>
+<label>Choose <select id="choice"><option disabled>Old<option selected>First<option>Second</select></label>
+<datalist id="colors"><option value="#ff3300" label="Orange"><option value="#17764c" label="Leaf"></datalist>
+<datalist id="cities"><option disabled>Ignore<option value="Berlin" label="Straße"><option value="Tokyo" label="東京"><option value="Paris"></datalist>
+<datalist id="people"><option value="new@test"></datalist>
+<datalist id="levels"><option>0<option>2<option>3<option>6<option>9<option>12<option>15</datalist>
+</form>
+<button id="open">Show date</button> <button id="pick">Show select</button> <button id="range">Show range</button>
+<output id="log">Open a field, or use F4. Tab moves focus. Enter chooses. Escape cancels.</output>
+<script>
+const field = id => document.getElementById(id), seen = [];
+for (const event of ['input', 'change', 'cancel']) document.addEventListener(event, e => {
+    seen.push([e.type, e.target.id, e.target.value, e.isTrusted, e.bubbles, e.composed].join('|'));
+    field('log').textContent = seen.join(' ');
+});
+for (const [button, id] of [['open','day'],['pick','choice'],['range','level']])
+    field(button).onclick = () => field(id).showPicker();
+</script>

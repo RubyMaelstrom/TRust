@@ -669,6 +669,12 @@ pub enum PageCmd {
         node: usize,
         open: bool,
     },
+    /// An explicit native choice. The actor revalidates against the live
+    /// element and its current option list before committing it.
+    PickerChoice {
+        node: usize,
+        choice: Box<crate::input_picker::Choice>,
+    },
     /// HTML #the-select-element: the user picked `option` of `select`
     /// (#concept-select-pick), or toggled it (#concept-select-toggle) in a
     /// select with `multiple`, through the frontend's drop-down box.
@@ -760,6 +766,7 @@ impl PageCmd {
                 | Self::Focus(_)
                 | Self::KeyboardFocus(_)
                 | Self::PickerOpen { .. }
+                | Self::PickerChoice { .. }
                 | Self::SelectPick { .. }
                 | Self::Key { .. }
                 | Self::EditKey { .. }
@@ -1168,6 +1175,8 @@ pub enum PageEvt {
         request: u64,
         contents: ClipboardContents,
     },
+    /// A browser-owned input or select picker, after activation consumption.
+    ShowPicker(Box<crate::input_picker::Request>),
     /// HTML #show-the-picker,-if-applicable: display a file prompt and answer with
     /// `PageCmd::FilePickerResult`. A frontend without a picker answers `None` (dismissed).
     FilePicker(FilePickerRequest),

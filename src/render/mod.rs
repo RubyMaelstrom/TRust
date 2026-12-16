@@ -24,6 +24,7 @@ pub mod headless;
 mod hit_index;
 pub(crate) mod matrix3d;
 pub(crate) mod media_controls;
+pub mod picker;
 pub mod selection;
 mod tab_strip;
 mod touch_input;

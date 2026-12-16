@@ -10,7 +10,7 @@ pub(super) fn paint(
     builder: &mut Builder<'_>,
     node: NodeId,
     content: CssRect,
-    range: ControlTrack,
+    range: &ControlTrack,
     link: &Option<crate::doc::Link>,
     clip: Option<CssRect>,
 ) {
@@ -136,6 +136,33 @@ pub(super) fn paint(
         link,
         fill.as_ref().map(|fill| (fill, active_color)),
     );
+    // HTML #range-state-(type=range). The ticks use the same logical
+    // endpoints as the thumb, including vertical and reversed tracks.
+    // Coalesce positions that round to the same device pixel.
+    if native && !range.ticks.is_empty() {
+        let scale = dom.device_pixel_ratio().max(f32::EPSILON);
+        let color = muted(scheme_color(scheme, "canvastext"));
+        let mut previous = None;
+        for &n in &range.ticks {
+            let x = minimum.x + (maximum.x - minimum.x) * n;
+            let y = minimum.y + (maximum.y - minimum.y) * n;
+            let point = ((x * scale).round(), (y * scale).round());
+            if previous == Some(point) {
+                continue;
+            }
+            previous = Some(point);
+            let rect = if range.vertical {
+                let len = (content.width / 4.).min(4.);
+                CssRect::new(content.x + content.width - len, y - 0.5, len, 1.)
+            } else {
+                let len = (content.height / 4.).min(4.);
+                CssRect::new(x - 0.5, content.y + content.height - len, 1., len)
+            };
+            builder
+                .commands
+                .push(DisplayCommand::FillRect { rect, color });
+        }
+    }
     let (thumb, _) = paint_part(builder, node, &thumb, active_color, link, None);
     builder.commands.push(DisplayCommand::RangeControl {
         node,

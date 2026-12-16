@@ -1088,29 +1088,10 @@ impl<'a> StyleView<'a> {
             return config.sanitize(value);
         }
         let value = value.replace(['\r', '\n'], "");
-        let strip = |value: &str| {
-            value
-                .trim_matches(['\t', '\n', '\x0c', '\r', ' '])
-                .to_owned()
-        };
         match self.input_type(id).as_str() {
-            // HTML #url-state-(type=url) and #email-state-(type=email): strip
-            // newlines, then leading and trailing ASCII whitespace.
-            "url" => strip(&value),
-            // With `multiple`: split on commas, strip each token, and join
-            // the values with commas.
-            "email" if self.attr(id, "multiple").is_some() => {
-                if value.is_empty() {
-                    return value;
-                }
-                let mut tokens: Vec<String> = value.split(',').map(strip).collect();
-                // Infra's "split on commas" adds no token after a final comma.
-                if value.ends_with(',') {
-                    tokens.pop();
-                }
-                tokens.join(",")
+            ty @ ("url" | "email") => {
+                crate::input::sanitize_address(ty, &value, self.attr(id, "multiple").is_some())
             }
-            "email" => strip(&value),
             // HTML #color-state-(type=color): "update a color well control
             // color".
             "color" => super::color_well::sanitize(

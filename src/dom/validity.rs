@@ -18,7 +18,6 @@ use super::input::{
 };
 use super::invalidation::LiveState;
 use super::{Dom, NodeId, StyleView};
-use crate::input::NumericType;
 
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
@@ -375,16 +374,7 @@ impl StyleView<'_> {
         let Some(number) = config.kind.parse(&self.input_value(id)) else {
             return (false, false, false);
         };
-        let mut underflow = config.min.is_some_and(|min| number < min);
-        let mut overflow = config.max.is_some_and(|max| number > max);
-        // #has-a-reversed-range: a time value outside the reversed range
-        // suffers from both at once.
-        if config.kind == NumericType::Time
-            && config.min.zip(config.max).is_some_and(|(a, b)| a > b)
-        {
-            underflow = underflow && overflow;
-            overflow = underflow;
-        }
+        let (underflow, overflow) = config.range_errors(number);
         (underflow, overflow, config.mismatch(number))
     }
 
@@ -650,10 +640,15 @@ impl StyleView<'_> {
             }
             // #input-support-picker.
             "input" => {
-                matches!(
-                    self.input_type(id).as_str(),
-                    "file" | "date" | "month" | "week" | "time" | "datetime-local" | "color"
-                ) && self.picker_open(id)
+                self.picker_open(id)
+                    && match self.input_type(id).as_str() {
+                        "file" | "date" | "month" | "week" | "time" | "datetime-local"
+                        | "color" => true,
+                        "text" | "search" | "url" | "email" | "tel" | "range" | "number" => {
+                            self.attr(id, "list").is_some_and(|name| !name.is_empty())
+                        }
+                        _ => false,
+                    }
             }
             _ => false,
         }

@@ -3185,11 +3185,26 @@ fn paint_track(
         thumb,
     };
     let filled = (range.fraction * f32::from(length)).round() as u16;
+    let mut ticks = range
+        .ticks
+        .iter()
+        .map(|n| (n * f32::from(length - 1)).round() as u16)
+        .collect::<Vec<_>>();
+    ticks.dedup();
     let symbol = |cell| {
         use crate::dom::gauge::Indication;
         let Some(state) = range.gauge else {
             return if cell == thumb {
                 '●'
+            } else if ticks
+                .binary_search(&if range.reversed {
+                    length - 1 - cell
+                } else {
+                    cell
+                })
+                .is_ok()
+            {
+                '┼'
             } else if range.vertical {
                 '│'
             } else {

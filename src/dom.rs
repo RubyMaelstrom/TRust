@@ -30,7 +30,7 @@ pub(crate) mod captions;
 mod child_collections;
 mod class_tokens;
 pub(crate) mod color_scheme;
-mod color_well;
+pub(crate) mod color_well;
 mod compute;
 mod computed_cache;
 mod contain_intrinsic;

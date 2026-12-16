@@ -11,6 +11,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__media_failed;
     const __media_control = g.__media_control;
     delete g.__media_control;
+    const __input_picker = g.__input_picker;
+    delete g.__input_picker;
     // These capabilities are bootstrap-only. Author code cannot supply an
     // arbitrary cookie document or storage bucket to the native host.
     const __cookie_get = g.__cookie_get;
@@ -6916,12 +6918,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const control = labeledControl(t);
             return control ? activateClick(control, !!(context && context.record), trusted) : false;
         }
-        // HTML #file-upload-state-(type=file): the input activation behavior
-        // shows the picker, if applicable (a label's activation reaches it
-        // through the nested click above).
-        if (htmlElementName(t) === "input" && inputTypeOf(t) === "file") {
-            showPickerIfApplicable(t);
-            return true;
+        // HTML #the-input-element. Only File and Color have picker
+        // activation behavior for synthetic clicks. For other types the
+        // browser UI offers a picker on a genuine, uncanceled activation.
+        if (htmlElementName(t) === "input") {
+            const type = __dom_input(elementIdentity(t), "type", null);
+            if (type === "file" || type === "color" ||
+                (trusted && type !== "range" && type !== "number" && hasValuePicker(t, type))) {
+                showPickerIfApplicable(t);
+                return true;
+            }
         }
         if (t.localName === "a" || t.localName === "area") {
             const suffix = imageMapSuffix(t, originalTarget, event);
@@ -7172,6 +7178,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (released) return prevented;
             if (init.key === " " && !repeat) spaceDisclosure = null;
+            if (!prevented && !composing && !ctrl && !meta && !shift &&
+                (init.key === "ArrowDown" || init.key === "F4") && htmlElementName(t) === "input") {
+                const type = __dom_input(elementIdentity(t), "type", null);
+                if ((alt || init.key === "F4" || (type !== "number" && type !== "range")) &&
+                    hasValuePicker(t, type)) {
+                    if (!repeat) showPickerIfApplicable(t);
+                    return true;
+                }
+            }
             if (rangeEditingKey(init.key) && !composing && !ctrl && !alt && !meta && isRangeControl(t)) {
                 if (!prevented) pointerInput.rangeKey = () =>
                     focusedArea === t && editRangeControl(t, "key", init.key, false);
@@ -7203,6 +7218,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 (init.key === "Enter" || init.key === " ") && t === focusedArea && disclosureKeyTarget(t)) {
                 if (init.key === "Enter") activateClick(t, false, true);
                 else if (!repeat) spaceDisclosure = t;
+                return true;
+            }
+            if (!prevented && !composing && !ctrl && !meta && !alt &&
+                (init.key === "Enter" || init.key === " ") && htmlElementName(t) === "input" &&
+                specializedValuePicker(__dom_input(elementIdentity(t), "type", null))) {
+                if (!repeat) showPickerIfApplicable(t);
                 return true;
             }
             // HTML #implicit-submission applies only to an actual form owner.
@@ -9091,6 +9112,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const next = value.slice(0, selection[0]) + text + value.slice(selection[1]);
         const caret = selection[0] + text.length;
         return trust.formSet(id, next, null, "insertText", text, caret, caret, 0, false);
+    };
+    // HTML #common-input-element-events: our value picker has an
+    // explicit commit without intermediate changes. One element task
+    // fires both events, with no duplicate text change on blur.
+    trust.pickInputValue = function (id, type, value) {
+        const frame = nativeInputChildFrame(id);
+        if (frame) return trustOf(internalsOf(frame).contentRealmWindow).pickInputValue(id, type, value);
+        const input = wrap(id);
+        if (!input || htmlElementName(input) !== "input" || !__dom_is_connected(id) ||
+            __dom_input(id, "type", null) !== type || __dom_input(id, "mutable", null) !== true ||
+            textControlValue(input) === value) return false;
+        __dom_input(id, "user", value);
+        valueLastChangedByUser.add(input);
+        userEditedText.delete(input);
+        userEditedRanges.delete(input);
+        textEditBaselines.set(input, value);
+        noteUserEdits(true);
+        if (controlSelection(input, false) !== null)
+            setControlSelection(input, value.length, value.length, 0, false);
+        __queue_dom_task(() => {
+            setUserValidity(input, true);
+            dispatch(input, createTrustedEvent(Event, "input", {bubbles:true, composed:true}), false);
+            dispatch(input, createTrustedEvent(Event, "change", {bubbles:true}), false);
+        }, trust.__activeFrame || null);
+        return true;
     };
     // HTML #the-select-element: the user picks an option through the
     // frontend's drop-down box (#concept-select-pick), or toggles one of a
@@ -19725,16 +19771,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             else number = time;
             __dom_input(id, "set-number", number);
         }
-        // HTML #dom-input-list: the datalist the list attribute identifies,
-        // when the attribute applies to the type.
+        // HTML #dom-input-list: the first element with that ID wins.
         get list() {
             requireHTMLInterface(this,["input"]);
-            if (!["text", "search", "url", "tel", "email", "date", "month", "week", "time", "datetime-local",
-                "number", "range", "color"].includes(inputTypeOf(this))) return null;
-            const id = messageApply(elementGetAttribute, this, ["list"]);
-            if (id === null) return null;
-            const element = firstElementWithId(Node.prototype.getRootNode.call(this), id);
-            return element && htmlElementName(element) === "datalist" ? element : null;
+            return inputSuggestionsSource(this, __dom_input(elementIdentity(this), "type", null));
         }
         stepUp(n = 1) {
             requireHTMLInterface(this,["input"]);
@@ -27869,6 +27909,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!this.hasAttribute("value")) return -1;
         return this.value / this.max;
     }});
+    function inputSuggestionsSource(input, type) {
+        if (!["text", "search", "url", "tel", "email", "date", "month", "week", "time", "datetime-local",
+            "number", "range", "color"].includes(type)) return null;
+        const id = messageApply(elementGetAttribute, input, ["list"]);
+        if (!id) return null;
+        const element = firstElementWithId(Node.prototype.getRootNode.call(input), id);
+        return element && htmlElementName(element) === "datalist" ? element : null;
+    }
+    function specializedValuePicker(type) {
+        return type === "date" || type === "month" || type === "week" || type === "time" ||
+            type === "datetime-local" || type === "color";
+    }
+    function hasValuePicker(input, type) {
+        return specializedValuePicker(type) || !!inputSuggestionsSource(input, type);
+    }
     // HTML #dom-input-showpicker / #dom-select-showpicker.
     function sameOriginWithTopLevel() {
         let state = messageWindowState;
@@ -27877,7 +27932,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function showPickerSteps(element) {
         const name = htmlElementName(element);
-        const type = name === "input" ? inputTypeOf(element) : "";
+        const type = name === "input" ? __dom_input(elementIdentity(element), "type", null) : "";
         const mutable = name === "input" ? __dom_input(elementIdentity(element), "mutable", null) === true
             : !isActuallyDisabled(element);
         if (!mutable) throw new DOMException("The control is not mutable", "InvalidStateError");
@@ -27888,10 +27943,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new DOMException("showPicker() requires transient user activation", "NotAllowedError");
         if (name === "select" && !element.getClientRects().length)
             throw new DOMException("The select element is not being rendered", "NotSupportedError");
-        // HTML #show-the-picker,-if-applicable: consume the activation, then
-        // present the control's picker — a File Upload control's file
-        // prompt; otherwise the frontends present a focused control's
-        // choices (a select's options, a date or color editor).
         showPickerIfApplicable(element);
     }
     Object.defineProperty(HTMLInputElement.prototype, "showPicker", {configurable: true, enumerable: true, writable: true,
@@ -30669,21 +30720,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }, frame);
         });
     }
-    // HTML #show-the-picker,-if-applicable: requires transient activation and
-    // a mutable element, consumes the activation, then shows the element's
-    // picker. A File Upload control always supports one; other controls
-    // present their choices through the focused native editor.
+    // HTML #show-the-picker,-if-applicable. Even an unsupported control
+    // consumes activation. Never move focus just because showPicker ran.
     function showPickerIfApplicable(element) {
-        const windowState = activeWindowState();
-        if (!hasTransientActivation(windowState)) return;
-        const name = htmlElementName(element);
-        const mutable = name === "input" ? __dom_input(elementIdentity(element), "mutable", null) === true
-            : !isActuallyDisabled(element);
-        if (!mutable) return;
-        if (windowState.lastActivation !== Infinity) windowState.lastActivation = -Infinity;
-        if (topWindowState.lastActivation !== Infinity) topWindowState.lastActivation = -Infinity;
-        if (name === "input" && inputTypeOf(element) === "file") showFilePicker(element);
-        else trust.focusPage(elementIdentity(element));
+        if (!hasTransientActivation(activeWindowState())) return;
+        const name = htmlElementName(element), id = elementIdentity(element);
+        if (name === "input" ? __dom_input(id, "mutable", null) !== true : isActuallyDisabled(element)) return;
+        consumeUserActivationEverywhere();
+        const type = name === "input" ? __dom_input(id, "type", null) : "";
+        if (type === "file") showFilePicker(element);
+        else if (name === "select" || hasValuePicker(element, type)) __input_picker(id);
     }
 
     // HTML #the-drag-data-store and #the-datatransfer-interface. A drag data
