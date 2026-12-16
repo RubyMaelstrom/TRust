@@ -1,7 +1,8 @@
 //! HTML import-map parsing, merging and module resolution. Local WHATWG HTML
-//! snapshot e5071a20 (2026-09-06), "Import map processing model" and
+//! snapshot c4aab9ee (2026-11-19), "Import map processing model" and
 //! "Resolve a module specifier". SRI snapshot 632bf53a, verification algorithms.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 use url::Url;
 
 type Specifiers = BTreeMap<String, Option<Url>>;
@@ -12,14 +13,15 @@ pub(crate) struct ImportMap {
     imports: Specifiers,
     scopes: BTreeMap<String, Specifiers>,
     integrity: BTreeMap<String, String>,
-    resolved: BTreeSet<(String, String, bool)>,
+    // A base URL is often shared by a whole bundle of specifiers.
+    resolved: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
 // Preserve JSON member order before normalizing URL keys: distinct spellings
 // can normalize to the same key, and the later member must win.
 #[derive(Default)]
 struct Input {
-    object: Option<Vec<(String, Input)>>,
+    object: Option<indexmap::IndexMap<String, Input>>,
     string: Option<String>,
 }
 impl<'de> serde::Deserialize<'de> for Input {
@@ -34,14 +36,12 @@ impl<'de> serde::Deserialize<'de> for Input {
                 self,
                 mut map: M,
             ) -> Result<Input, M::Error> {
-                let mut members: Vec<(String, Input)> = Vec::new();
+                let mut members = indexmap::IndexMap::new();
                 while let Some(k) = map.next_key::<String>()? {
                     let v = map.next_value()?;
-                    if let Some(index) = members.iter().position(|(name, _)| *name == k) {
-                        members[index].1 = v;
-                    } else {
-                        members.push((k, v));
-                    }
+                    // A duplicate JSON member changes the value without
+                    // moving the key to the end of the object.
+                    members.insert(k, v);
                 }
                 Ok(Input {
                     object: Some(members),
@@ -91,9 +91,43 @@ pub(crate) fn url_like(value: &str, base: &Url) -> Option<Url> {
 fn scope_matches(scope: &str, base: &str) -> bool {
     scope == base || scope.ends_with('/') && base.starts_with(scope)
 }
-fn key_matches(key: &str, specifier: &str, special: bool) -> bool {
-    key == specifier || special && key.ends_with('/') && specifier.starts_with(key)
+// Only an exact key and progressively shorter slash prefixes can
+// participate in HTML's descending-order scope or specifier search.
+// Seek directly to the predecessor. A miss rules out everything past
+// the last slash shared with that predecessor, even for a long URL.
+fn matching_entries<'a, T>(
+    map: &'a BTreeMap<String, T>,
+    text: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a T)> {
+    let mut candidate = Some(text);
+    std::iter::from_fn(move || {
+        while let Some(upper) = candidate.take() {
+            let (key, value) = map
+                .range::<str, _>((Unbounded, Included(upper)))
+                .next_back()?;
+            if key == upper {
+                candidate = upper
+                    .strip_suffix('/')
+                    .unwrap_or(upper)
+                    .rfind('/')
+                    .map(|end| &upper[..=end]);
+                return Some((key.as_str(), value));
+            }
+            let mut last_slash = None;
+            for (i, (a, b)) in upper.bytes().zip(key.bytes()).enumerate() {
+                if a != b {
+                    break;
+                }
+                if a == b'/' {
+                    last_slash = Some(i);
+                }
+            }
+            candidate = last_slash.map(|end| &upper[..=end]);
+        }
+        None
+    })
 }
+
 fn special(url: Option<&Url>) -> bool {
     url.is_none_or(|u| matches!(u.scheme(), "http" | "https" | "file" | "ftp" | "ws" | "wss"))
 }
@@ -149,11 +183,25 @@ impl ImportMap {
     }
     pub(crate) fn merge(&mut self, mut new: Self) {
         for (scope, map) in &mut new.scopes {
-            map.retain(|key, _| {
-                !self.resolved.iter().any(|(base, specifier, special)| {
-                    scope_matches(scope, base) && key_matches(key, specifier, *special)
-                })
-            });
+            // Only previously resolved scripts in this scope can block its
+            // new rules. The matching bases occupy one ordered range.
+            for (_, records) in self
+                .resolved
+                .range(scope.clone()..)
+                .take_while(|(base, _)| scope_matches(scope, base))
+            {
+                map.retain(|key, _| {
+                    !records.contains_key(key)
+                        && !(key.ends_with('/')
+                            && records
+                                .range::<str, _>((Included(key.as_str()), Unbounded))
+                                .take_while(|(specifier, _)| specifier.starts_with(key))
+                                .any(|(_, special)| *special))
+                });
+                if map.is_empty() {
+                    break;
+                }
+            }
         }
         for (scope, map) in new.scopes {
             let old = self.scopes.entry(scope).or_default();
@@ -166,12 +214,25 @@ impl ImportMap {
         }
         // This prefix direction is the literal HTML merge algorithm, distinct
         // from the matching rule used for scoped entries above.
-        new.imports.retain(|key, _| {
-            !self
-                .resolved
-                .iter()
-                .any(|(_, specifier, _)| key.starts_with(specifier))
-        });
+        // Sweep the two sorted lists once. All keys starting with any
+        // one resolved specifier form a contiguous interval.
+        if !self.resolved.is_empty() && !new.imports.is_empty() {
+            let mut keys: Vec<_> = self.resolved.values().flat_map(|row| row.keys()).collect();
+            keys.sort_unstable();
+            let mut keys = keys.into_iter().peekable();
+            new.imports.retain(|key, _| {
+                while let Some(&prefix) = keys.peek() {
+                    if key.starts_with(prefix) {
+                        return false;
+                    }
+                    if prefix > key {
+                        break;
+                    }
+                    keys.next();
+                }
+                true
+            });
+        }
         for (k, v) in new.imports {
             self.imports.entry(k).or_insert(v);
         }
@@ -181,19 +242,25 @@ impl ImportMap {
         let normalized = as_url.as_ref().map_or(specifier, Url::as_str);
         let special = special(as_url.as_ref());
         let resolve = || -> Result<Option<Url>, ()> {
-            for (scope, map) in self.scopes.iter().rev() {
-                if scope_matches(scope, base.as_str())
-                    && let Some(url) = imports_match(map, normalized, special)?
-                {
+            for (_, map) in matching_entries(&self.scopes, base.as_str()) {
+                if let Some(url) = imports_match(map, normalized, special)? {
                     return Ok(Some(url));
                 }
             }
-            Ok(imports_match(&self.imports, normalized, special)?.or(as_url.clone()))
+            imports_match(&self.imports, normalized, special)
         };
-        let result = resolve().ok().flatten()?;
-        self.resolved
-            .insert((base.to_string(), normalized.into(), special));
-        Some(result)
+        let matched = resolve().ok()?;
+        if matched.is_none() && as_url.is_none() {
+            return None;
+        }
+        let row = match self.resolved.get_mut(base.as_str()) {
+            Some(row) => row,
+            None => self.resolved.entry(base.to_string()).or_default(),
+        };
+        if !row.contains_key(normalized) {
+            row.insert(normalized.into(), special);
+        }
+        matched.or(as_url)
     }
     pub(crate) fn integrity(&self, url: &Url) -> &str {
         self.integrity.get(url.as_str()).map_or("", String::as_str)
@@ -218,25 +285,28 @@ impl ImportMap {
             + self
                 .resolved
                 .iter()
-                .map(|(b, s, _)| b.len() + s.len() + 64)
+                .map(|(base, row)| {
+                    base.len() + 64 + row.keys().map(|s| s.len() + 48).sum::<usize>()
+                })
                 .sum::<usize>()
     }
 }
 fn imports_match(map: &Specifiers, specifier: &str, special: bool) -> Result<Option<Url>, ()> {
-    for (key, address) in map.iter().rev() {
-        if key == specifier {
-            return address.clone().map(Some).ok_or(());
-        }
-        if special && key.ends_with('/') && specifier.starts_with(key) {
-            let address = address.as_ref().ok_or(())?;
-            let url = address.join(&specifier[key.len()..]).map_err(|_| ())?;
-            if !url.as_str().starts_with(address.as_str()) {
-                return Err(());
-            }
-            return Ok(Some(url));
-        }
+    let Some((key, address)) = matching_entries(map, specifier).next() else {
+        return Ok(None);
+    };
+    if key == specifier {
+        return address.clone().map(Some).ok_or(());
     }
-    Ok(None)
+    if !special {
+        return Ok(None);
+    }
+    let address = address.as_ref().ok_or(())?;
+    let url = address.join(&specifier[key.len()..]).map_err(|_| ())?;
+    if !url.as_str().starts_with(address.as_str()) {
+        return Err(());
+    }
+    Ok(Some(url))
 }
 
 /// SRI #parse-metadata-section, shared by CSP source matching and
@@ -348,6 +418,56 @@ mod tests {
             assert!(ImportMap::parse(invalid, &base()).is_err());
         }
     }
+    #[test]
+    fn import_map_index_preserves_exact_and_slash_prefix_order() {
+        let keys = [
+            "/", "//", "h", "h/", "h//", "h//j", "h/j", "h/i/", "h/i/a", "h/é/", "h/ê", "h/é/z",
+            "z",
+        ];
+        let mut map = BTreeMap::new();
+        for key in keys {
+            map.insert(key.to_string(), ());
+            for start in keys {
+                for tail in ["", "/", "//", "/i/", "z", "é", "ê", "〆", "/z/q/"] {
+                    let text = format!("{start}{tail}");
+                    let actual: Vec<_> = matching_entries(&map, &text).map(|(s, _)| s).collect();
+                    let expected: Vec<_> = map
+                        .keys()
+                        .rev()
+                        .filter(|k| scope_matches(k, &text))
+                        .collect();
+                    assert_eq!(actual, expected, "{text} keys through {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn import_map_duplicate_members_and_scope_merges_keep_their_order() {
+        let mut map = ImportMap::parse(
+            r#"{"imports":{"/pkg/../q":"/1","/q":"/2","/pkg/../q":"/3"}}"#,
+            &base(),
+        )
+        .unwrap();
+        assert_eq!(map.resolve("/q", &base()).unwrap().path(), "/2");
+        let script = base().join("/nested/a").unwrap();
+        assert_eq!(
+            map.resolve("/lib/sub/file", &script).unwrap().path(),
+            "/lib/sub/file"
+        );
+        map.merge(ImportMap::parse(r#"{"scopes":{"/nested/":{"/lib/sub/":"/bad/","/lib/":"/bad/","/lib/sub/file":null,"/lib/fresh":"/good"},"/nested":{"same":"/else"}}}"#,&base()).unwrap());
+        assert_eq!(
+            map.resolve("/lib/sub/file", &script).unwrap().path(),
+            "/lib/sub/file"
+        );
+        assert_eq!(map.resolve("/lib/fresh", &script).unwrap().path(), "/good");
+        assert!(map.resolve("same", &script).is_none());
+        assert!(
+            map.resolve("same", &base().join("/nested").unwrap())
+                .is_some()
+        );
+    }
+
     #[test]
     fn import_map_integrity_uses_strongest_supported_digest() {
         let valid = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";

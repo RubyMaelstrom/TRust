@@ -182,6 +182,8 @@ ratatui-image = { version = "11.1.0", default-features = false, features = ["cro
 # resistance buys nothing for arena-internal keys.
 rustc-hash = "2"
 serde_json = "1"
+# Preserve source insertion order when normalizing JSON import-map keys.
+indexmap = "2.14.2"
 # Derives are used by our DOM representation; request them explicitly rather
 # than relying on features unified by a platform-specific dependency.
 serde = { version = "1", features = ["derive"] }
