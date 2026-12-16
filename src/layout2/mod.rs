@@ -16373,8 +16373,8 @@ b</xmp></body>"#;
     #[test]
     fn graphical_marquee_uses_html_ua_viewport_and_wraps_descendant_paint() {
         let dom = Dom::parse_document(
-            r#"<body style="margin:0"><marquee id=m direction=right scrollamount=9
-               scrolldelay=20 style="width:200px;overflow:visible"><span id=tile
+            r#"<body style="margin:0"><marquee id=m direction=right scrollamount=+9px
+               scrolldelay=20ms loop=7x style="width:200px;overflow:visible"><span id=tile
                style="display:inline-block;background:#123456">moving</span></marquee><div
                id=after style="width:40px;height:20px;background:#654321"></div></body>"#,
         );
@@ -16408,6 +16408,7 @@ b</xmp></body>"#;
             .expect("marquee translation scope");
         assert_eq!(scope.direction, crate::render::MarqueeDirection::Right);
         assert_eq!(scope.scroll_distance, 9.0);
+        assert_eq!(scope.loop_count, Some(7));
         assert_eq!(
             scope.scroll_interval_seconds, 0.06,
             "sub-60ms delay is clamped without truespeed"

@@ -44044,6 +44044,145 @@ mod tests {
     }
 
     #[test]
+    fn html_element_members_validate_the_interface_before_conversion_across_realms() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const out = [];
+            const descriptor = (ctor, name) => Object.getOwnPropertyDescriptor(ctor.prototype, name);
+            const checkType = f => {
+                try { f(); throw Error("accepted invalid call: " + f); }
+                catch (error) { if (!(error instanceof TypeError)) throw error; }
+            };
+            const make = tag => document.createElement(tag), bad = { toString(){ throw Error("converted"); } };
+            const box = make("div");
+            for (const [ctor, key, receiver] of [[HTMLMetaElement,"content",box],
+                    [HTMLIFrameElement,"referrerPolicy",box], [HTMLImageElement,"width",box],
+                    [HTMLScriptElement,"blocking",box], [HTMLInputElement,"name",make("button")],
+                    [HTMLElement,"autocorrect",Object.create(HTMLElement.prototype)],
+                    [HTMLElement,"title",document.createElementNS("http://www.w3.org/2000/svg","title")],
+                    [SVGElement,"tabIndex",box],[MathMLElement,"style",box]]) {
+                const d = descriptor(ctor,key);
+                checkType(() => d.get.call(receiver));
+                checkType(() => d.set.call(receiver,bad));
+            }
+            checkType(() => HTMLCanvasElement.prototype.getContext.call(box,bad));
+            checkType(() => HTMLSlotElement.prototype.assignedNodes.call(make("slot"),1));
+            checkType(() => HTMLElement.prototype.focus.call(box, 1));
+            checkType(() => HTMLInputElement.prototype.setSelectionRange.call(make("textarea"),bad,0));
+            out.push(HTMLInputElement.prototype.setSelectionRange.length,HTMLSlotElement.prototype.assignedElements.length);
+            const frame = make("iframe");
+            document.body.append(frame);
+            const w = frame.contentWindow, child = w.document, e = child.createElement("input");
+            child.body.append(e);
+            HTMLElement.prototype.focus.call(e);
+            out.push(document.activeElement === frame, child.activeElement === e);
+            HTMLElement.prototype.blur.call(e);
+            out.push(child.activeElement === child.body);
+            e.type="checkbox";
+            e.onclick = event => out.push(event instanceof w.MouseEvent);
+            HTMLElement.prototype.click.call(e);
+            out.push(e.checked);
+            document.body.append(e);
+            Object.setPrototypeOf(e,null);
+            const name = descriptor(HTMLInputElement,"name"), title = descriptor(w.HTMLElement,"title");
+            name.set.call(e,"example");
+            title.set.call(e,"hello");
+            out.push(name.get.call(e),title.get.call(e));
+            const script=make("script");
+            script.blocking="render";
+            out.push(script.blocking.contains("render"));
+            const forwarded={};
+            Object.defineProperty(script,"blocking",{value:forwarded});
+            descriptor(HTMLScriptElement,"blocking").set.call(script,"other");
+            out.push(forwarded.value);
+            box.tabIndex=2;
+            out.push(box.tabIndex);
+            box.setAttribute("tabindex","-0");
+            out.push(Object.is(box.tabIndex,0));
+            box.attributes.tabindex.value="5";
+            out.push(box.tabIndex);
+            HTMLMediaElement.prototype.play.call(box).catch(e=>out.push(e.name));
+        "#, "element receivers and cross-realm calls").unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        assert_eq!(
+            string_value(&mut engine, "out.join('|')"),
+            "2|0|true|true|true|true|true|example|hello|true|other|2|true|5|TypeError"
+        );
+    }
+
+    #[test]
+    fn canvas_and_image_dimensions_and_nullable_cors_attributes_follow_reflection() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const out = [], canvas = document.createElement("canvas"), img = document.createElement("img");
+            canvas.setAttribute("width","2147483648");
+            canvas.setAttribute("height"," -0abc");
+            out.push(canvas.width,canvas.height,canvas.toDataURL());
+            canvas.width = -1;
+            canvas.height = 2 ** 31;
+            img.width = -1;
+            img.height = 2 ** 31;
+            out.push(canvas.getAttribute("width"),canvas.getAttribute("height"),img.width,img.height);
+            img.setAttribute("width","\u00a015");
+            out.push(img.width);
+            canvas.setAttribute("width"," +012x");
+            canvas.setAttribute("height","1");
+            const old=canvas.getAttributeNode("width"), replacement=document.createAttribute("width");
+            replacement.value="31";
+            let holder;
+            for (const f of [() => { canvas.height = {valueOf(){holder=canvas.transferControlToOffscreen();return 5}}; },
+                       () => canvas.setAttribute("WIDTH","2"), () => {old.value="9"},
+                       () => canvas.setAttributeNode(replacement)]) {
+                try { f(); out.push("accepted"); } catch (e) { out.push(e.name); }
+            }
+            canvas.setAttributeNS("urn:test", "height", "8");
+            out.push(holder.width,holder.height,old.ownerElement===canvas,replacement.ownerElement===null,
+                canvas.width,canvas.height,canvas.getAttributeNS("urn:test","height"));
+            for (const tag of ["audio","video","img","script","link"]) {
+                const element = document.createElement(tag);
+                element.crossOrigin = "Use-Credentials";
+                if (element.crossOrigin !== "use-credentials") out.push(tag);
+                element.crossOrigin = undefined;
+                if (element.crossOrigin !== null || element.hasAttribute("crossorigin")) out.push(tag);
+            }
+            return out.join("|");
+        })()"#
+            ),
+            "300|0|data:,|300|150|0|0|0|InvalidStateError|InvalidStateError|InvalidStateError|InvalidStateError|12|1|true|true|12|1|8"
+        );
+    }
+
+    #[test]
+    fn reflected_members_preserve_named_controls_and_only_change_distinct_loop_counts() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const form = document.createElement("form"), list = form.elements;
+            form.innerHTML = '<input name=elements><button name=length></button>';
+            const length = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "length").get;
+            const m = document.createElement("marquee");
+            const out = [form.elements.localName, form.length.localName, length.call(form), list.length];
+            m.loop = -1;
+            out.push(m.hasAttribute("loop"));
+            m.setAttribute("loop", " +3x");
+            m.loop = 3.7;
+            out.push(m.loop, m.getAttribute("loop"));
+            m.loop = 0;
+            m.loop = 4294967298;
+            out.push(m.loop);
+            return out.join("|");
+        })()"#
+            ),
+            "input|button|2|2|false|3| +3x|2"
+        );
+    }
+
+    #[test]
     fn reflected_attributes_follow_html_reflection_rules() {
         // HTML #reflecting-content-attributes-in-idl-attributes: unsigned and
         // limited numbers, URLs, enumerated keywords, DOMTokenLists with

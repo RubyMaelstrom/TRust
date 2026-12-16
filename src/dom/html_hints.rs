@@ -5,6 +5,7 @@
 //! color parsing: #rules-for-parsing-a-legacy-colour-value. These are CSS
 //! declarations in the presentational-hint origin, not inline author styles.
 
+use super::non_negative_integer;
 use super::{Dom, NodeId, StyleView};
 
 /// Where a presentational hint's URL resolves (HTML #the-page: against the
@@ -490,22 +491,6 @@ fn frameset_tracks(value: &str) -> String {
         });
     }
     tracks.join(" ")
-}
-
-/// HTML #rules-for-parsing-non-negative-integers.
-fn non_negative_integer(input: &str) -> Option<u32> {
-    let digits = input.trim_start_matches(ascii_whitespace);
-    let digits = digits.strip_prefix('+').unwrap_or(digits);
-    let end = digits
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(digits.len());
-    (end > 0).then(|| {
-        digits[..end].bytes().fold(0_u32, |value, digit| {
-            value
-                .saturating_mul(10)
-                .saturating_add(u32::from(digit - b'0'))
-        })
-    })
 }
 
 fn border_property(side: &str, part: &str) -> &'static str {

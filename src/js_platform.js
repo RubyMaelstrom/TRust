@@ -2513,22 +2513,49 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         dispatch(target, ev, false);
     }
-    function parsedTabIndex(el) {
-        const raw = readAttributeByName(el, "tabindex");
-        if (raw === null) return null;
-        // HTML's integer parser accepts leading ASCII whitespace and a sign,
-        // then the longest initial digit run. The IDL attribute is a Web IDL
-        // `long`, so values outside that range use the historical default.
-        const match = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
-        if (!match) return null;
-        const value = Number(match[1]);
-        // HTML #dom-tabindex returns a mathematical integer within long
-        // range. Normalize −0 only after range validation (Web IDL #js-long).
-        return Number.isFinite(value) && value >= -2147483648 && value <= 2147483647
-            ? idlLong(value) : null;
+    function elementActions(element) {
+        return listenerAgent.globals === 1 ? trust : targetListenerGlobal(element);
     }
-    function defaultTabIndex(el) {
-        const tag = el.localName;
+    trust.clickByScript = element => { activateClick(element, false, false); };
+    trust.focusByScript = function (element, requested, preventScroll) {
+        // HTML #dom-focus: focusVisible decides whether to indicate focus;
+        // without it, Selectors 4's heuristic carries the previous
+        // focus's indication over to a focus move made by script.
+        const previous = focusedArea && focusedArea.nodeType === 1
+            ? __dom_input(elementIdentity(focusedArea), "focus-visible-get", null) : null;
+        // Platform label behavior: focus a focusable label itself.
+        // Otherwise forward an explicit focus request to its control.
+        const initial = htmlElementName(element) === "label" && !elementCanFocus(element)
+            ? labeledControl(element) || element : element;
+        const target = focusableAreaFor(initial, "other") || initial;
+        focusElement(target, {preventScroll});
+        if (focusedArea !== target) return;
+        const indicate = requested !== undefined ? !!requested : previous;
+        if (typeof indicate === "boolean") __dom_input(elementIdentity(target), "focus-visible", indicate);
+    };
+    trust.unfocusByScript = function (element) {
+        // HTML #unfocusing-steps. A slotted child is outside the
+        // delegating root, even when the host contains that child.
+        if (!focusedArea) return;
+        const root = shadowRootForFocus(element);
+        const target = root && internalsOf(root).delegatesFocus && shadowInclusiveContains(root, focusedArea)
+            ? focusedArea : element;
+        if (!__dom_inert(elementIdentity(target))) blurElement(target);
+    };
+    function parsedTabIndex(el, state = elementState(el)) {
+        if (state.tabIndexValue !== undefined) return state.tabIndexValue;
+        const raw = reflectedValue(el, "tabindex", state);
+        return state.tabIndexValue = raw === null ? null : parseTabIndex(raw);
+    }
+    function parseTabIndex(raw) {
+        // HTML #dom-tabindex. htmlInteger normalizes mathematical −0.
+        const value = htmlInteger(raw);
+        return value !== null && value >= -2147483648 && value <= 2147483647 ? value : null;
+    }
+    function defaultTabIndex(el, state = elementState(el)) {
+        const tag = state.trustLN;
+        if (state.trustNS !== HTML_NS)
+            return tag === "a" && (state.trustNS === SVG_NS || state.trustNS === MATHML_NS) ? 0 : -1;
         if (tag === "summary") {
             const parent = el.parentElement;
             return parent && htmlElementName(parent) === "details" && isDisclosureSummary(el,parent) ? 0 : -1;
@@ -10935,6 +10962,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // obsolete elements of §16), checked before custom element names; any
     // other name is an HTMLUnknownElement.
     const HTML_ELEMENT_INTERFACES = {
+        __proto__:null,
         a: "HTMLAnchorElement", abbr: "HTMLElement", acronym: "HTMLElement", address: "HTMLElement",
         applet: "HTMLUnknownElement", area: "HTMLAreaElement", article: "HTMLElement", aside: "HTMLElement",
         audio: "HTMLAudioElement", b: "HTMLElement", base: "HTMLBaseElement", basefont: "HTMLElement",
@@ -12489,18 +12517,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set className(v) { setReflectedValue(this, "class", v); }
         // `name`, `value`, `checked`, `selected`, `multiple`, `disabled` and the
         // <select>/<option> surfaces moved to their owning interfaces (see below).
-        // Reflected string IDL attributes (HTML spec): the getter returns the
-        // content attribute or "" — NOT undefined — so the universal idiom
-        // `el.lang.toLowerCase()` / `el.dir === "rtl"` works. pixiv reads
-        // `document.documentElement.lang.toLowerCase()` at boot; without this
-        // it got `undefined.toLowerCase()` and threw, killing the whole bundle.
-        get lang() { return this.getAttribute("lang") || ""; }
-        set lang(v) { this.setAttribute("lang", String(v)); }
-        // HTML #dom-dir: reflects dir limited to only known values.
-        get dir() { return knownDirection(this.getAttribute("dir")); }
-        set dir(v) { this.setAttribute("dir", String(v)); }
-        get title() { return this.getAttribute("title") || ""; }
-        set title(v) { this.setAttribute("title", String(v)); }
+        get lang() { return reflectedValue(this, "lang", requireElementKind(this, "HTMLElement")) || ""; }
+        set lang(v) { requireElementKind(this, "HTMLElement"); setReflectedValue(this, "lang", idlDOMString(v)); }
+        get dir() { return knownDirection(reflectedValue(this, "dir", requireElementKind(this, "HTMLElement"))); }
+        set dir(v) { requireElementKind(this, "HTMLElement"); setReflectedValue(this, "dir", idlDOMString(v)); }
+        get title() { return reflectedValue(this, "title", requireElementKind(this, "HTMLElement")) || ""; }
+        set title(v) { requireElementKind(this, "HTMLElement"); setReflectedValue(this, "title", idlDOMString(v)); }
         get slot() { return reflectedValue(this, "slot") || ""; }
         set slot(v) { setReflectedValue(this, "slot", v); }
         // `type`/`href`/`src` and the anchor URL components moved to their
@@ -12713,22 +12735,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const node = messageApply(treeCreateText, nodeDocumentOf(this), [data]);
             insertAdjacent(this, where, node);
         }
-        get style() { if (!internalsFor(this).style) internalsFor(this).style = styleFor(this); return internalsFor(this).style; }
-        // CSSOM #dom-elementcssinlinestyle-style and Web IDL
-        // [PutForwards=cssText]. Even an empty declaration block writes
-        // the empty style attribute, which can itself affect selectors.
-        set style(value) {
-            if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-            setForwardedAttribute(this.style, "cssText", value);
-        }
-        get dataset() {
-            const record = elementState(this);
-            if (record.ds) return record.ds;
-            const map = createNodeObject(DOMStringMap.prototype);
-            internalsFor(map).datasetElement = this;
-            installElementProperties(map, this, elementIdentity(this), datasetProperty, null, false);
-            return record.ds = map;
-        }
         get classList() { return elementTokenList(this, "class", "cl"); }
         set classList(value) { elementTokenList(this, "class", "cl").value = value; }
         // CSS Shadow Parts #idl: the [SameObject, PutForwards=value]
@@ -12738,69 +12744,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         matches(s) { return matchSelector(this, s, arguments.length, false); }
         webkitMatchesSelector(s) { return matchSelector(this, s, arguments.length, false); }
         closest(s) { return matchSelector(this, s, arguments.length, true); }
-        // HTML `HTMLElement.click()`: fire a synthetic, non-trusted `click`
-        // event (bubbles to React's delegated root listener) + run activation.
-        // Was a no-op, so any programmatic click (consent "Accept" buttons,
-        // framework-driven toggles, auto-clickers) silently did nothing.
+        // HTML #dom-click. Activation belongs to the element's node
+        // document even when a method is borrowed from another Realm.
         click() {
-            if (internalsFor(this).trustClickInProgress || isActuallyDisabled(this)) return;
-            internalsFor(this).trustClickInProgress = true;
-            try { activateClick(this, false, false); } catch (e) {}
-            finally { internalsFor(this).trustClickInProgress = false; }
+            const state = requireElementKind(this, "HTMLElement");
+            if (state.trustClickInProgress || isActuallyDisabled(this)) return;
+            state.trustClickInProgress = true;
+            try { elementActions(this).clickByScript(this); }
+            finally { state.trustClickInProgress = false; }
         }
-        // `optional FocusOptions options = {}`: an optional argument, so
-        // the operation's length is 0 (Web IDL #es-operations).
-        focus(options = undefined) {
-            // HTML #dom-focus: focusVisible decides whether to indicate focus;
-            // without it, Selectors 4's heuristic carries the previous
-            // focus's indication over to a focus move made by script.
-            const previous = focusedArea && focusedArea.nodeType === 1
-                ? __dom_input(elementIdentity(focusedArea), "focus-visible-get", null) : null;
-            const requested = options ? options.focusVisible : undefined;
-            const preventScroll = !!(options && options.preventScroll);
-            // Platform label behavior: focus a focusable label itself.
-            // Otherwise forward an explicit focus request to its control.
-            const initial = htmlElementName(this) === "label" && !elementCanFocus(this)
-                ? labeledControl(this) || this : this;
-            const target = focusableAreaFor(initial, "other") || initial;
-            focusElement(target, {preventScroll});
-            if (focusedArea !== target) return;
-            const indicate = requested !== undefined ? !!requested : previous;
-            if (typeof indicate === "boolean") __dom_input(elementIdentity(target), "focus-visible", indicate);
-        }
-        blur() {
-            // HTML #unfocusing-steps. A slotted child is outside the
-            // delegating root, even when the host contains that child.
-            if (!focusedArea) return;
-            const root = shadowRootForFocus(this);
-            const target = root && internalsOf(root).delegatesFocus && shadowInclusiveContains(root, focusedArea)
-                ? focusedArea : this;
-            if (!__dom_inert(elementIdentity(target))) blurElement(target);
-        }
-        get tabIndex() {
-            const parsed = parsedTabIndex(this);
-            return parsed === null ? defaultTabIndex(this) : parsed;
-        }
-        set tabIndex(v) { setReflectedValue(this, "tabindex", String(idlLong(v))); }
         // --- The Popover API (HTML #the-popover-attribute) --------------
         // The arena owns the popover visibility state and the top layer
         // (`__dom_popover`, read by `:popover-open`, the UA hide rule and
         // layout); the algorithms, popover stacks and light dismiss are with
         // the close watchers below.
         // `popover` reflects the attribute, limited to only known values.
-        get popover() { return popoverAttributeState(this); }
+        get popover() { requireElementKind(this, "HTMLElement"); return popoverAttributeState(this); }
         set popover(v) {
+            requireElementKind(this, "HTMLElement");
             if (v === null || v === undefined) removeReflectedValue(this, "popover");
             else setReflectedValue(this, "popover", idlDOMString(v));
         }
         // HTML #dom-showpopover.
         showPopover(options = undefined) {
+            requireElementKind(this, "HTMLElement");
             showPopoverAlgorithm(this, true, popoverOptionSource(options));
         }
         // HTML #dom-hidepopover.
-        hidePopover() { hidePopoverAlgorithm(this, true, true, true, null); }
+        hidePopover() { requireElementKind(this, "HTMLElement"); hidePopoverAlgorithm(this, true, true, true, null); }
         // HTML #dom-togglepopover: (TogglePopoverOptions or boolean).
         togglePopover(options = undefined) {
+            requireElementKind(this, "HTMLElement");
             let force = null, source = null;
             if (typeof options === "boolean") force = options;
             else if (options === undefined || options === null || typeof options === "object" || typeof options === "function") {
@@ -12858,11 +12832,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return createDOMRectList(list);
         }
-        get offsetWidth() { const r = offsetBoxRect(this); return r ? Math.round(r[2]) : 0; }
-        get offsetHeight() { const r = offsetBoxRect(this); return r ? Math.round(r[3]) : 0; }
-        get offsetTop() { return cssomOffsetCoordinate(this, "top"); }
-        get offsetLeft() { return cssomOffsetCoordinate(this, "left"); }
-        get offsetParent() { return cssomOffsetParent(this); }
+        get offsetWidth() { requireElementKind(this, "HTMLElement"); const r = offsetBoxRect(this); return r ? Math.round(r[2]) : 0; }
+        get offsetHeight() { requireElementKind(this, "HTMLElement"); const r = offsetBoxRect(this); return r ? Math.round(r[3]) : 0; }
+        get offsetTop() { requireElementKind(this, "HTMLElement"); return cssomOffsetCoordinate(this, "top"); }
+        get offsetLeft() { requireElementKind(this, "HTMLElement"); return cssomOffsetCoordinate(this, "left"); }
+        get offsetParent() { requireElementKind(this, "HTMLElement"); return cssomOffsetParent(this); }
         // CSSOM View client* uses untransformed fragment padding/border edges,
         // or the owning viewport for the standards root / quirks body. It must
         // not depend on a terminal-cell or desktop-presentation round trip.
@@ -13071,8 +13045,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // The HTMLMediaElement brand: a wrapper of an HTML audio or video element.
     function mediaRecord(element) {
-        if (!(element instanceof HTMLMediaElement) || typeof nodeIds.get(element) !== "number")
-            throw new TypeError("Illegal HTMLMediaElement invocation");
+        requireElementKind(element, "HTMLMediaElement");
         return mediaState(element);
     }
     // Queue a media element task. The media element load algorithm removes
@@ -13900,6 +13873,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     class HTMLMediaElement extends HTMLElement {
         canPlayType(type) {
+            requireElementKind(this, "HTMLMediaElement");
             if (!arguments.length) throw new TypeError("canPlayType requires a type");
             const converted = `${type}`; // Web IDL DOMString conversion, including Symbol rejection.
             return canPlay(converted);
@@ -13911,7 +13885,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // by keeping their poster; the rejection is pre-observed so a page
         // that never .catch()es doesn't count as a page error.
         play() {
-            const state = mediaRecord(this);
+            let state;
+            try { state = mediaRecord(this); }
+            catch (e) { return rejectedPromise(e); }
             if (!allowedToPlay(this, state)) {
                 const p = rejectedPromise(new DOMException(
                     inlineMedia ? "play() failed because the user didn't interact with the document first"
@@ -13955,8 +13931,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // #dom-media-getstartdate: the timeline offset is NaN.
         getStartDate() { mediaRecord(this); return new Date(NaN); }
-        get src() { return reflectedURL(this, this.getAttribute("src")); }
-        set src(v) { this.setAttribute("src", String(v)); }
         // #dom-media-srcobject: MediaProvider is (MediaStream or MediaSource
         // or Blob); this user agent has Blob, and MediaSource where media
         // plays inline.
@@ -13970,30 +13944,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             loadMediaElement(this);
         }
         get currentSrc() { return mediaRecord(this).currentSrc; }
-        // [Reflect] crossorigin, limited to only known values, nullable
-        // (#cors-settings-attribute).
-        get crossOrigin() {
-            mediaRecord(this);
-            const value = this.getAttribute("crossorigin");
-            if (value === null) return null;
-            return value.toLowerCase() === "use-credentials" ? "use-credentials" : "anonymous";
-        }
-        set crossOrigin(value) {
-            mediaRecord(this);
-            if (value === null) this.removeAttribute("crossorigin");
-            else this.setAttribute("crossorigin", `${value}`);
-        }
-        // preload is an enumerated attribute limited to only known values:
-        // none, metadata, auto (the empty string is auto); its missing and
-        // invalid value defaults are the Metadata state (#attr-media-preload).
-        get preload() {
-            mediaRecord(this);
-            const value = this.getAttribute("preload");
-            if (value === null) return "metadata";
-            const lower = value.toLowerCase();
-            return lower === "" || lower === "auto" ? "auto" : lower === "none" ? "none" : "metadata";
-        }
-        set preload(value) { mediaRecord(this); this.setAttribute("preload", `${value}`); }
         // The loading attribute is a lazy loading attribute (eager or lazy;
         // missing and invalid values are eager).
         get loading() {
@@ -19565,19 +19515,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return (op, n, payload) => canvasNative(id, op, n || [], payload);
     }
     class HTMLCanvasElement extends HTMLElement {
-        // The width and height IDL attributes reflect the content attributes.
-        get width() { return canvasNative(nodeIds.get(this),"attributeSize",[])[0]; }
-        set width(value) {
-            if (internalsFor(this).canvasPlaceholder) throw new DOMException("The canvas is a placeholder for an OffscreenCanvas", "InvalidStateError");
-            this.setAttribute("width",String(value >>> 0));
-        }
-        get height() { return canvasNative(nodeIds.get(this),"attributeSize",[])[1]; }
-        set height(value) {
-            if (internalsFor(this).canvasPlaceholder) throw new DOMException("The canvas is a placeholder for an OffscreenCanvas", "InvalidStateError");
-            this.setAttribute("height",String(value >>> 0));
-        }
         // HTML #dom-canvas-getcontext.
         getContext(kind, options = null) {
+            requireElementKind(this, "HTMLCanvasElement");
             if (arguments.length < 1) throw new TypeError("Missing context kind");
             kind=`${kind}`;
             if (options === undefined || (typeof options !== "object" && typeof options !== "function")) options = null;
@@ -19608,6 +19548,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #dom-canvas-todataurl: PNG, JPEG or WebP (other types are PNG),
         // "data:," for a bitmap without pixels.
         toDataURL(type = "image/png", quality = undefined) {
+            requireElementKind(this, "HTMLCanvasElement");
             type = `${type}`;
             if (!canvasNative(nodeIds.get(this),"clean",[])) throw new DOMException("Canvas is not origin-clean","SecurityError");
             const lowered = type.toLowerCase();
@@ -19619,6 +19560,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #dom-canvas-toblob: snapshot and serialize, then invoke the
         // callback from a task on the canvas blob serialization task source.
         toBlob(callback, type = "image/png", quality = undefined) {
+            requireElementKind(this, "HTMLCanvasElement");
             if (arguments.length < 1) throw new TypeError("toBlob requires a callback");
             if (typeof callback !== "function") throw new TypeError("toBlob callback must be callable");
             type = `${type}`;
@@ -19632,6 +19574,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // HTML #dom-canvas-transfercontroltooffscreen.
         transferControlToOffscreen() {
+            requireElementKind(this, "HTMLCanvasElement");
             const internals = internalsFor(this);
             if (internals.canvasPlaceholder || canvasApply(canvasGet,canvasContexts,[this]))
                 throw new DOMException("The canvas already has a rendering context", "InvalidStateError");
@@ -20139,13 +20082,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (changed) queueControlSelectionChange(el);
     }
     for (const C of [HTMLInputElement, HTMLTextAreaElement]) {
+        const kind = C === HTMLInputElement ? "HTMLInputElement" : "HTMLTextAreaElement";
         for (const [name,index] of [["selectionStart",0],["selectionEnd",1],["selectionDirection",2]]) {
             Object.defineProperty(C.prototype,name,{configurable:true,enumerable:true,
                 get() {
+                    requireElementKind(this, kind);
                     const s = controlSelection(this,false);
                     return s === null ? null : index === 2 ? ["backward","none","forward"][s[2]+1] : s[index];
                 },
                 set(value) {
+                    requireElementKind(this, kind);
                     const s = controlSelection(this,true);
                     if (index === 2) { value = domString(value); s[2] = value === "backward" ? -1 : value === "forward" ? 1 : 0; }
                     else { s[index] = +value >>> 0; if (index === 0) s[1] = Math.max(s[0],s[1]); }
@@ -20154,19 +20100,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             });
         }
         const operations = {
-            setSelectionRange(start,end,direction) {
+            setSelectionRange(start, end, direction = undefined) {
+                requireElementKind(this, kind);
                 if (arguments.length < 2) throw new TypeError("setSelectionRange requires two arguments");
                 start = +start >>> 0; end = +end >>> 0;
                 direction = direction === undefined ? "none" : domString(direction);
                 setControlSelection(this,start,end,direction === "backward" ? -1 : direction === "forward" ? 1 : 0);
             },
             select() {
+                requireElementKind(this, kind);
                 if (controlSelection(this,false) !== null) setControlSelection(this,0,0xffffffff,0);
             },
             // HTML #dom-textarea/input-setrangetext (local whatwg/html@e5071a2):
             // setRangeText(replacement) or (replacement, start, end,
             // selectionMode = "preserve"); there is no two-argument overload.
             setRangeText(replacement, start = undefined, end = undefined, selectionMode = undefined) {
+                requireElementKind(this, kind);
                 if (arguments.length === 0 || arguments.length === 2)
                     throw new TypeError("setRangeText requires 1, 3 or 4 arguments");
                 replacement = domString(replacement);
@@ -20219,12 +20168,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     installConstraintValidation(HTMLTextAreaElement, "textarea");
     // Interfaces whose simple reflected attributes are installed below.
     class HTMLButtonElement extends HTMLElement {}
+    function slotFlatten(options) {
+        if (options == null) return false;
+        if (typeof options !== "object" && typeof options !== "function")
+            throw new ReceiverTypeError("Expected AssignedNodesOptions");
+        return !!options.flatten;
+    }
     class HTMLSlotElement extends HTMLElement {
-        assignedNodes(options) {
-            return slotAssignedNodes(this, !!(options && options.flatten));
+        assignedNodes(options = undefined) {
+            requireElementKind(this, "HTMLSlotElement");
+            return slotAssignedNodes(this, slotFlatten(options));
         }
-        assignedElements(options) {
-            return this.assignedNodes(options).filter((node) => node.nodeType === 1);
+        assignedElements(options = undefined) {
+            requireElementKind(this, "HTMLSlotElement");
+            const nodes = slotAssignedNodes(this, slotFlatten(options)), result = [];
+            for (let i = 0; i < nodes.length; ++i)
+                if (elementIdentity(nodes[i]) !== undefined) listAppend(result, nodes[i]);
+            return result;
         }
         // HTML #dom-slot-assign: `(Element or Text)... nodes` become this
         // slot's manually assigned nodes. Every argument converts before any
@@ -20253,8 +20213,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // force-async state is an internal flag: parser-created scripts begin
     // false, while Document.createElement marks new script elements true.
     class HTMLScriptElement extends HTMLElement {
-        get type() { return this.getAttribute("type") || ""; }
-        set type(v) { this.setAttribute("type", String(v)); }
         get src() {
             requireHTMLInterface(this, ["script"]);
             return reflectedURL(this,reflectedValue(this,"src"));
@@ -20264,40 +20222,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const url = trustedInputs.string(trustedInputs.urlValue(value),"TrustedScriptURL","HTMLScriptElement src");
             writeNamespacedAttribute(this,null,null,"src",url);
         }
-        get noModule() { return this.hasAttribute("nomodule"); }
-        set noModule(v) { if (v) this.setAttribute("nomodule", ""); else this.removeAttribute("nomodule"); }
-        get async() { return internalsFor(this).trustForceAsync === true || this.hasAttribute("async"); }
-        set async(v) {
-            internalsFor(this).trustForceAsync = false;
-            if (v) this.setAttribute("async", ""); else this.removeAttribute("async");
+        get async() {
+            const record = requireElementKind(this, "HTMLScriptElement");
+            return record.trustForceAsync === true || reflectedValue(this, "async", record) !== null;
         }
-        get defer() { return this.hasAttribute("defer"); }
-        set defer(v) { if (v) this.setAttribute("defer", ""); else this.removeAttribute("defer"); }
-        get blocking() {
-            return internalsFor(this).trustBlocking
-                || (internalsFor(this).trustBlocking = createDOMTokenList(this, "blocking", ["render"]));
+        set async(value) {
+            requireElementKind(this, "HTMLScriptElement").trustForceAsync = false;
+            if (value) setReflectedValue(this, "async", ""); else removeReflectedValue(this, "async");
         }
-        get crossOrigin() {
-            const raw = this.getAttribute("crossorigin");
-            if (raw === null) return null;
-            return raw.toLowerCase() === "use-credentials" ? "use-credentials" : "anonymous";
-        }
-        set crossOrigin(v) {
-            if (v === null) this.removeAttribute("crossorigin");
-            else this.setAttribute("crossorigin", String(v));
-        }
-        get referrerPolicy() {
-            const raw = (this.getAttribute("referrerpolicy") || "").toLowerCase();
-            return ["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"].includes(raw) ? raw : "";
-        }
-        set referrerPolicy(v) { this.setAttribute("referrerpolicy", String(v)); }
-        get integrity() { return this.getAttribute("integrity") || ""; }
-        set integrity(v) { this.setAttribute("integrity", String(v)); }
-        get fetchPriority() {
-            const raw = (this.getAttribute("fetchpriority") || "").toLowerCase();
-            return raw === "high" || raw === "low" ? raw : "auto";
-        }
-        set fetchPriority(v) { this.setAttribute("fetchpriority", String(v)); }
         get text() {
             requireHTMLInterface(this, ["script"]);
             return __dom_text(nodeIds.get(this), true);
@@ -20306,18 +20238,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             requireHTMLInterface(this, ["script"]);
             setTrustedScriptText(this,v,"text");
         }
-        // Obsolete but required IDL members (HTML §obsolete features).
-        get charset() { return this.getAttribute("charset") || ""; }
-        set charset(v) { this.setAttribute("charset", String(v)); }
-        get event() { return this.getAttribute("event") || ""; }
-        set event(v) { this.setAttribute("event", String(v)); }
-        get htmlFor() { return this.getAttribute("for") || ""; }
-        set htmlFor(v) { this.setAttribute("for", String(v)); }
         static supports(type) {
             if (!arguments.length) throw new TypeError("supports requires 1 argument");
             type = idlDOMString(type);
             return type === "classic" || type === "module" || type === "importmap" || type === "speculationrules";
         }
+    }
+    function formControlsCollection(form) {
+        const state = requireElementKind(form, "HTMLFormElement");
+        return state.trustElements || (state.trustElements = new HTMLFormControlsCollection(HTML_COLLECTION_TOKEN, form));
     }
     class HTMLFormElement extends HTMLElement {
         // HTML #dom-form-reset. The lock belongs to the receiver, including
@@ -20334,11 +20263,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 for (const reaction of reactions) reaction();
             }
         }
-        get elements() {
-            return internalsFor(this).trustElements
-                || (internalsFor(this).trustElements = new HTMLFormControlsCollection(HTML_COLLECTION_TOKEN, this));
-        }
-        get length() { return this.elements.length; }
+        get elements() { return formControlsCollection(this); }
+        // #dom-form-length counts the nodes even when a named control
+        // shadows "elements" or the collection has a shadowing own property.
+        get length() { return HTML_COLLECTION_DATA.get(formControlsCollection(this))().length; }
         // HTML #dom-form-checkvalidity: statically validate the constraints.
         checkValidity() { requireHTMLInterface(this, ["form"]); return formCheckValidity(this); }
         // HTML #dom-form-reportvalidity: interactively validate them.
@@ -20843,31 +20771,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return Math.max(0, Math.floor(content));
             }
         }
-        const attr = image.getAttribute(axis ? "height" : "width");
-        if (attr !== null && /^\s*\+?\d+/.test(attr)) return Math.min(4294967295, parseInt(attr, 10));
+        const attr = reflectedValue(image, axis ? "height" : "width");
+        const parsed = attr === null ? null : htmlNonNegativeInteger(attr);
+        if (parsed !== null) return Math.min(4294967295, parsed);
         return imageNaturalDimension(image, axis);
     }
     class HTMLImageElement extends HTMLElement {
         // Before its first update runs, an image has no current request.
-        get currentSrc() { const state = imageState(this); return state ? state.url : ""; }
+        get currentSrc() { requireElementKind(this, "HTMLImageElement"); const state = imageState(this); return state ? state.url : ""; }
         get complete() {
-            if (!this.hasAttribute("srcset") && !this.getAttribute("src")) return true;
+            requireElementKind(this, "HTMLImageElement");
+            if (reflectedValue(this, "srcset") === null && !reflectedValue(this, "src")) return true;
             const state = imageState(this);
             return !!state && !state.pending && !!(state.current || state.broken);
         }
-        get naturalWidth() { return imageNaturalDimension(this, 0); }
-        get naturalHeight() { return imageNaturalDimension(this, 1); }
-        get width() { return imageDimension(this, 0); }
-        set width(value) { this.setAttribute("width", String(value >>> 0)); }
-        get height() { return imageDimension(this, 1); }
-        set height(value) { this.setAttribute("height", String(value >>> 0)); }
-        get crossOrigin() {
-            const value = this.getAttribute("crossorigin");
-            return value === null ? null : value.toLowerCase() === "use-credentials" ? "use-credentials" : "anonymous";
-        }
-        set crossOrigin(value) { if (value === null) this.removeAttribute("crossorigin"); else this.setAttribute("crossorigin", String(value)); }
-        // referrerPolicy is an enumerated reflection limited to the known
-        // values (HTML #referrer-policy-attributes; ENUMERATED_REFLECTIONS).
+        get naturalWidth() { requireElementKind(this, "HTMLImageElement"); return imageNaturalDimension(this, 0); }
+        get naturalHeight() { requireElementKind(this, "HTMLImageElement"); return imageNaturalDimension(this, 1); }
         // HTML #dom-img-decode (local WHATWG snapshot e5071a20). The steps
         // run in a microtask so that `img.src = url; img.decode()` waits for
         // the request that src assignment's own microtask creates.
@@ -20886,7 +20805,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Web IDL #dfn-create-operation-function: a promise-returning
             // operation reports its brand check as a rejection.
             if (htmlElementName(image) !== "img") {
-                reject(new TypeError("Illegal invocation"));
+                reject(new ReceiverTypeError("Illegal invocation"));
                 return promise;
             }
             const waiter = { image, resolve, reject, settled: false };
@@ -20927,29 +20846,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTMLHyperlinkElementUtils (the create-an-<a>-to-parse-URLs trick;
     // router-slot reads m.pathname) lives on <a> and <area>; href + the URL
     // components are installed via installUrlParts below.
-    class HTMLAnchorElement extends HTMLElement {
-        get relList() { checkHyperlink(this, HTMLAnchorElement); return relListFor(this, HYPERLINK_REL_SUPPORTED); }
-        set relList(v) { checkHyperlink(this, HTMLAnchorElement); relListFor(this, HYPERLINK_REL_SUPPORTED).value = v; }
-    }
-    class HTMLAreaElement extends HTMLElement {
-        get relList() { checkHyperlink(this, HTMLAreaElement); return relListFor(this, HYPERLINK_REL_SUPPORTED); }
-        set relList(v) { checkHyperlink(this, HTMLAreaElement); relListFor(this, HYPERLINK_REL_SUPPORTED).value = v; }
-    }
+    class HTMLAnchorElement extends HTMLElement {}
+    class HTMLAreaElement extends HTMLElement {}
     // contentDocument/contentWindow (the nested browsing context) on <iframe>/
     // <frame>; installed below so both share one body.
-    class HTMLIFrameElement extends HTMLElement {
-        get referrerPolicy() {
-            const raw = (this.getAttribute("referrerpolicy") || "").toLowerCase();
-            return ["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"].includes(raw) ? raw : "";
-        }
-        set referrerPolicy(value) { this.setAttribute("referrerpolicy", `${value}`); }
-    }
-    // HTML #dom-iframe-srcdoc: TRust has no Trusted Types, so the setter
-    // stores the DOMString.
+    class HTMLIFrameElement extends HTMLElement {}
+    // HTML #dom-iframe-srcdoc, Trusted Types #get-trusted-type-compliant-string.
     Object.defineProperty(HTMLIFrameElement.prototype, "srcdoc", {enumerable: true, configurable: true,
         get: { srcdoc() {
             if (htmlElementName(this) !== "iframe") throw new TypeError("Illegal invocation");
-            const value = this.getAttribute("srcdoc");
+            const value = reflectedValue(this, "srcdoc");
             return value === null ? "" : value;
         } }.srcdoc,
         set: { srcdoc(value) {
@@ -20960,32 +20866,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class HTMLFrameElement extends HTMLElement {}
     // <template>.content is the inert fragment its markup parses into (read-only).
     class HTMLTemplateElement extends HTMLElement {
-        get content() { return wrap(__dom_template_content(nodeIds.get(this))); }
-        // HTML #dom-template-shadowRootMode is also the standard feature
-        // detection surface used by declarative-shadow polyfills.
-        get shadowRootMode() {
-            const mode = (this.getAttribute("shadowrootmode") || "").replace(/[A-Z]/g, c => c.toLowerCase());
-            return mode === "open" || mode === "closed" ? mode : "";
-        }
-        set shadowRootMode(value) { this.setAttribute("shadowrootmode", domString(value)); }
-        get shadowRootDelegatesFocus() { return this.hasAttribute("shadowrootdelegatesfocus"); }
-        set shadowRootDelegatesFocus(value) { this.toggleAttribute("shadowrootdelegatesfocus", !!value); }
-        get shadowRootSerializable() { return this.hasAttribute("shadowrootserializable"); }
-        set shadowRootSerializable(value) { this.toggleAttribute("shadowrootserializable", !!value); }
-        get shadowRootClonable() { return this.hasAttribute("shadowrootclonable"); }
-        set shadowRootClonable(value) { this.toggleAttribute("shadowrootclonable", !!value); }
-        get shadowRootSlotAssignment() {
-            const value = (this.getAttribute("shadowrootslotassignment") || "").replace(/[A-Z]/g, c => c.toLowerCase());
-            return value === "manual" ? "manual" : "named";
-        }
-        set shadowRootSlotAssignment(value) { this.setAttribute("shadowrootslotassignment", domString(value)); }
+        get content() { requireElementKind(this, "HTMLTemplateElement"); return wrap(__dom_template_content(nodeIds.get(this))); }
     }
-    // HTMLMetaElement.content reflects the `content` attribute (pixiv stashes
-    // boot config as JSON in <meta content='{…}'> and does JSON.parse(meta.content)).
-    class HTMLMetaElement extends HTMLElement {
-        get content() { return this.getAttribute("content") || ""; }
-        set content(v) { this.setAttribute("content", String(v)); }
-    }
+    class HTMLMetaElement extends HTMLElement {}
     // HTML #update-a-style-block removes and recreates the associated sheet
     // on child-list/connection changes, even when its source text is equal.
     function elementSheet(owner) {
@@ -21006,36 +20889,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return slots.sheet;
     }
     class HTMLStyleElement extends HTMLElement {
-        get sheet() { return elementSheet(this); }
-        get disabled() {return this.sheet?.disabled || false;}
-        set disabled(value) {if(this.sheet)this.sheet.disabled=value;}
-
+        get sheet() { requireElementKind(this, "HTMLStyleElement"); return elementSheet(this); }
+        get disabled() {
+            requireElementKind(this, "HTMLStyleElement");
+            return elementSheet(this)?.disabled || false;
+        }
+        set disabled(value) {
+            requireElementKind(this, "HTMLStyleElement");
+            const sheet = elementSheet(this);
+            if (sheet) sheet.disabled = !!value;
+        }
     }
     class HTMLLinkElement extends HTMLElement {
-        // HTML §4.2.4: SameObject DOMTokenList reflecting the rel attribute.
-        // MSN uses this for feature detection before initializing its app.
-        get relList() { requireHTMLInterface(this, ["link"]); return relListFor(this, LINK_REL_SUPPORTED); }
-        set relList(v) { requireHTMLInterface(this, ["link"]); relListFor(this, LINK_REL_SUPPORTED).value = v; }
-        get sheet() { return elementSheet(this); }
-
+        get sheet() { requireElementKind(this, "HTMLLinkElement"); return elementSheet(this); }
     }
     // <dialog> (HTML #the-dialog-element). The arena owns "is modal" and the
     // top layer (`__dom_dialog_modal`, read by `:modal`, the UA style sheet,
     // layout and inertness); the algorithms are with the close watchers below.
     class HTMLDialogElement extends HTMLElement {
-        get open() { return reflectedValue(this, "open") !== null; }
-        set open(v) { if (v) setReflectedValue(this, "open", ""); else removeReflectedValue(this, "open"); }
-        get returnValue() { return internalsFor(this).dlgReturn == null ? "" : internalsFor(this).dlgReturn; }
-        set returnValue(v) { internalsFor(this).dlgReturn = idlDOMString(v); }
+        get returnValue() { return requireElementKind(this, "HTMLDialogElement").dlgReturn ?? ""; }
+        set returnValue(v) { requireElementKind(this, "HTMLDialogElement").dlgReturn = idlDOMString(v); }
         // HTML #dom-dialog-closedby: the computed closed-by state's keyword;
         // [ReflectSetter].
         get closedBy() {
             requireHTMLInterface(this, ["dialog"]);
             return computedClosedByState(this);
         }
-        set closedBy(v) { setReflectedValue(this, "closedby", idlDOMString(v)); }
+        set closedBy(v) { requireElementKind(this, "HTMLDialogElement"); setReflectedValue(this, "closedby", idlDOMString(v)); }
         // HTML #dom-dialog-show.
         show() {
+            requireElementKind(this, "HTMLDialogElement");
             syncPopoverRemovals();
             if (hasOpenAttribute(this) && !dialogIsModal(this)) return;
             if (hasOpenAttribute(this))
@@ -21050,60 +20933,45 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             dialogFocusingSteps(this);
         }
         // HTML #dom-dialog-showmodal.
-        showModal() { showModalDialog(this, null); }
+        showModal() { requireElementKind(this, "HTMLDialogElement"); showModalDialog(this, null); }
         // HTML #dom-dialog-close.
         close(returnValue = undefined) {
+            requireElementKind(this, "HTMLDialogElement");
             closeTheDialog(this, returnValue === undefined ? null : idlDOMString(returnValue), null);
         }
         // HTML #dom-dialog-requestclose.
         requestClose(returnValue = undefined) {
+            requireElementKind(this, "HTMLDialogElement");
             requestCloseTheDialog(this, returnValue === undefined ? null : idlDOMString(returnValue), null);
         }
     }
 
+    // HTML #dom-marquee-loop. Compare the converted long with the
+    // current count, including the default, before changing an attribute.
+    function marqueeLoopCount(element) {
+        const raw = reflectedValue(element, "loop");
+        const count = raw === null ? null : htmlInteger(raw);
+        return count !== null && count >= 1 && count <= 2147483647 ? count : -1;
+    }
     // Obsolete but required by HTML §16.3.1. The rendering layer samples the
     // same page-relative clock from these internal pause markers, so stop()
     // freezes at the current step and start() resumes without counting the
     // paused interval.
     class HTMLMarqueeElement extends HTMLElement {
-        get behavior() { return this.getAttribute("behavior") || ""; }
-        set behavior(v) { this.setAttribute("behavior", String(v)); }
-        get bgColor() { return this.getAttribute("bgcolor") || ""; }
-        set bgColor(v) { this.setAttribute("bgcolor", String(v)); }
-        get direction() { return this.getAttribute("direction") || ""; }
-        set direction(v) { this.setAttribute("direction", String(v)); }
-        get height() { return this.getAttribute("height") || ""; }
-        set height(v) { this.setAttribute("height", String(v)); }
-        get width() { return this.getAttribute("width") || ""; }
-        set width(v) { this.setAttribute("width", String(v)); }
-        get hspace() { return Math.max(0, Number(this.getAttribute("hspace")) || 0) >>> 0; }
-        set hspace(v) { this.setAttribute("hspace", String(Number(v) >>> 0)); }
-        get vspace() { return Math.max(0, Number(this.getAttribute("vspace")) || 0) >>> 0; }
-        set vspace(v) { this.setAttribute("vspace", String(Number(v) >>> 0)); }
-        get scrollAmount() {
-            const n = Number(this.getAttribute("scrollamount"));
-            return Number.isFinite(n) && n >= 0 ? n >>> 0 : 6;
-        }
-        set scrollAmount(v) { this.setAttribute("scrollamount", String(Number(v) >>> 0)); }
-        get scrollDelay() {
-            const n = Number(this.getAttribute("scrolldelay"));
-            return Number.isFinite(n) && n >= 0 ? n >>> 0 : 85;
-        }
-        set scrollDelay(v) { this.setAttribute("scrolldelay", String(Number(v) >>> 0)); }
-        get trueSpeed() { return this.hasAttribute("truespeed"); }
-        set trueSpeed(v) { if (v) this.setAttribute("truespeed", ""); else this.removeAttribute("truespeed"); }
         get loop() {
-            const n = Number(this.getAttribute("loop"));
-            return Number.isInteger(n) && n >= 1 ? n : -1;
+            requireElementKind(this, "HTMLMarqueeElement");
+            return marqueeLoopCount(this);
         }
         set loop(v) {
-            const n = Number(v);
-            if (Number.isInteger(n) && (n > 0 || n === -1)) this.setAttribute("loop", String(n));
+            requireElementKind(this, "HTMLMarqueeElement");
+            const count = idlLong(v);
+            if ((count > 0 || count === -1) && count !== marqueeLoopCount(this))
+                setReflectedValue(this, "loop", String(count));
         }
         // HTML #dom-marquee-start / #dom-marquee-stop. The pause clock is
         // the arena's internal state, not a content attribute.
-        start() { __dom_marquee(nodeIds.get(this), true, currentTime() / 1000); }
-        stop() { __dom_marquee(nodeIds.get(this), false, currentTime() / 1000); }
+        start() { requireElementKind(this, "HTMLMarqueeElement"); __dom_marquee(nodeIds.get(this), true, currentTime() / 1000); }
+        stop() { requireElementKind(this, "HTMLMarqueeElement"); __dom_marquee(nodeIds.get(this), false, currentTime() / 1000); }
     }
 
     // HTML §4.9 (tables), DOM §4.2.10 (collections), Web IDL integer/interface
@@ -21111,13 +20979,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Use native identity/names for brands: a forged prototype or an SVG <tr>
     // does not implement an HTML table interface.
     function htmlElementName(element) {
-        const id = elementIdentity(element);
-        if (id === undefined) return "";
-        const record = elementState(element);
-        return record.trustNS === HTML_NS ? record.trustLN : "";
+        const record = internalSlots.get(element);
+        return record !== undefined && record.trustNS === HTML_NS ? record.trustLN : "";
+    }
+    // Web IDL #dfn-attribute-getter, #dfn-attribute-setter and
+    // #dfn-create-operation-function. Only genuine wrappers carry
+    // these expanded-name slots. Neither a mutable prototype nor
+    // adoption into another Realm changes the implemented interface.
+    function requireElementKind(element, kind) {
+        const record = internalSlots.get(element);
+        if (record !== undefined && record.trustLN !== undefined) {
+            if (kind === "Element") return record;
+            const local = record.trustLN, namespace = record.trustNS;
+            if (namespace === HTML_NS) {
+                if (kind === "HTMLElement" || HTML_ELEMENT_INTERFACES[local] === kind ||
+                    kind === "HTMLMediaElement" && (local === "audio" || local === "video")) return record;
+            } else if (namespace === SVG_NS && kind === "SVGElement" ||
+                namespace === MATHML_NS && (kind === "MathMLElement" ||
+                    kind === "MathMLAnchorElement" && local === "a")) return record;
+        }
+        throw new ReceiverTypeError("Expected " + kind);
     }
     function requireHTMLInterface(element, names) {
-        if (!names.includes(htmlElementName(element))) throw new TypeError("Illegal invocation");
+        const record = internalSlots.get(element);
+        if (record !== undefined && record.trustNS === HTML_NS) {
+            for (let i = 0; i < names.length; ++i) if (record.trustLN === names[i]) return;
+        }
+        throw new ReceiverTypeError("Illegal invocation");
     }
     function htmlChildren(element, names) {
         return Array.from(element.children).filter(child => names.includes(htmlElementName(child)));
@@ -26943,12 +26831,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function writeAttributeByName(element, name, value) {
         return __dom_set_attr(nodeIds.get(element), name, value) ?? value;
     }
+    // HTML #attr-canvas-width / #attr-canvas-height. Check after
+    // conversion (it can transfer the canvas) but before changing any
+    // Attr association, recording mutations or resizing the bitmap.
+    function checkPlaceholderSize(element, name, qualified) {
+        if (qualified) {
+            const entry = attributeEntryByName(element, name);
+            if (entry && entry[0] !== null) return;
+            if (htmlAttributeNames(element)) name = asciiLower(name);
+        }
+        if (name === "width" || name === "height")
+            throw new DOMException("The canvas is a placeholder for an OffscreenCanvas", "InvalidStateError");
+    }
     function setAttributeSteps(element, n, v, read, write) {
         const lower = n.toLowerCase();
         // The element's own local name (never changes) selects the
         // element-specific attribute change steps below.
         const localName = nodeLocalName(element);
-        const old = (internalsFor(element).ceUpgraded || MO.length) ? read(element, n) : null;
+        const state = internalsFor(element);
+        if (state.canvasPlaceholder) checkPlaceholderSize(element, n, write === writeAttributeByName);
+        const old = (state.ceUpgraded || MO.length) ? read(element, n) : null;
         const linkOld = ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(lower) &&
             localName === "link" ? read(element, n) : undefined;
         // HTML #event-handler-attributes: on* content attributes change the
@@ -27083,7 +26985,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function attributesChanged(element) {
         const record = internalsFor(element);
         record.ac = undefined;
-        record.reflected = undefined;
+        record.reflected = record.tabIndexValue = undefined;
         record.attrName = record.attrValue = undefined;
         record.attrMapStale = true;
         record.attrEntries = undefined;
@@ -27279,6 +27181,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new DOMException("The attribute is in use by another element.", "InUseAttributeError");
         const old = attributeNodeByNamespace(element, state.namespace, state.localName);
         if (old === attr) return attr;
+        if (state.namespace === null && internalsOf(element).canvasPlaceholder)
+            checkPlaceholderSize(element, state.localName, false);
         state.value = verified;
         if (old) detachAttrNode(element, state.namespace, state.localName);
         const record = internalsFor(element);
@@ -28728,6 +28632,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ["HTMLSourceElement","type",0,"s"], ["HTMLSourceElement","srcset",0,"u"],
         ["HTMLSourceElement","sizes",0,"s"], ["HTMLSourceElement","media",0,"s"],
         ["HTMLSourceElement","width",0,"ul"], ["HTMLSourceElement","height",0,"ul"],
+        ["HTMLCanvasElement","width",0,"ul","",300], ["HTMLCanvasElement","height",0,"ul","",150],
         ["HTMLImageElement","alt",0,"s"], ["HTMLImageElement","src",0,"url"],
         ["HTMLImageElement","srcset",0,"u"], ["HTMLImageElement","sizes",0,"s"],
         ["HTMLImageElement","useMap",0,"s"], ["HTMLImageElement","isMap",0,"b"],
@@ -28961,18 +28866,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         [["HTMLInputElement", "HTMLButtonElement"], "popoverTargetAction", "popovertargetaction",
             {keywords: {toggle: "toggle", show: "show", hide: "hide"}, missing: "toggle", invalid: "toggle"}],
     ];
+    const objectHasOwn = Object.hasOwn;
     // An enumerated attribute's keyword for a content attribute value.
     function enumeratedKeyword(definition, value) {
         if (value === null) return definition.missing;
-        const keyword = definition.keywords[asciiLower(value)];
-        return keyword === undefined || !Object.prototype.hasOwnProperty.call(definition.keywords, asciiLower(value))
-            ? definition.invalid : keyword;
+        const key = asciiLower(value);
+        return objectHasOwn(definition.keywords, key) ? definition.keywords[key] : definition.invalid;
     }
     // HTML #reflecting-content-attributes-in-idl-attributes: use
     // (null, local name) even when a namespaced Attr has the same
     // qualified name. Never dispatch through an author override.
-    function reflectedValue(element, name) {
-        const record = elementState(element);
+    function reflectedValue(element, name, record = elementState(element)) {
         const values = record.reflected || (record.reflected = createNodeObject(null));
         const value = values[name];
         return value === undefined ? (values[name] = contentAttribute(nodeIds.get(element), name)) : value;
@@ -29069,28 +28973,44 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let get, set;
         switch (kind) {
         case "s": case "sn":
-            get = function () { const value = reflectedValue(this, name); return value === null ? "" : value; };
+            get = function () {
+                const value = reflectedValue(this, name, requireElementKind(this, interfaceName));
+                return value === null ? "" : value;
+            };
             set = function (value) {
+                requireElementKind(this, interfaceName);
                 setReflectedValue(this, name, kind === "sn" && value === null ? "" : idlDOMString(value));
             };
             break;
         case "u":
-            get = function () { const value = reflectedValue(this, name); return value === null ? "" : idlUSVString(value); };
-            set = function (value) { setReflectedValue(this, name, idlUSVString(value)); };
+            get = function () {
+                const value = reflectedValue(this, name, requireElementKind(this, interfaceName));
+                return value === null ? "" : idlUSVString(value);
+            };
+            set = function (value) {
+                requireElementKind(this, interfaceName);
+                setReflectedValue(this, name, idlUSVString(value));
+            };
             break;
         case "url":
-            get = function () { return reflectedURL(this, reflectedValue(this, name)); };
-            set = function (value) { setReflectedValue(this, name, idlUSVString(value)); };
+            get = function () {
+                return reflectedURL(this, reflectedValue(this, name, requireElementKind(this, interfaceName)));
+            };
+            set = function (value) {
+                requireElementKind(this, interfaceName);
+                setReflectedValue(this, name, idlUSVString(value));
+            };
             break;
         case "b":
-            get = function () { return reflectedValue(this, name) !== null; };
+            get = function () { return reflectedValue(this, name, requireElementKind(this, interfaceName)) !== null; };
             set = function (value) {
+                requireElementKind(this, interfaceName);
                 if (value) setReflectedValue(this, name, ""); else removeReflectedValue(this, name);
             };
             break;
         case "l":
             get = function () {
-                const value = reflectedValue(this, name);
+                const value = reflectedValue(this, name, requireElementKind(this, interfaceName));
                 if (value !== null) {
                     const parsed = has("n") ? htmlNonNegativeInteger(value) : htmlInteger(value);
                     if (parsed !== null && parsed >= -2147483648 && parsed <= 2147483647) return parsed;
@@ -29099,6 +29019,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return has("n") ? -1 : 0;
             };
             set = function (value) {
+                requireElementKind(this, interfaceName);
                 value = idlLong(value);
                 if (has("n") && value < 0) throw new DOMException("The value must not be negative", "IndexSizeError");
                 setReflectedValue(this, name, String(value));
@@ -29106,7 +29027,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             break;
         case "ul":
             get = function () {
-                const value = reflectedValue(this, name);
+                const value = reflectedValue(this, name, requireElementKind(this, interfaceName));
                 let minimum = has("p") || has("f") ? 1 : 0;
                 if (range) minimum = range[0];
                 const maximum = range ? range[1] : 2147483647;
@@ -29118,6 +29039,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return fallback !== null ? fallback : minimum;
             };
             set = function (value) {
+                requireElementKind(this, interfaceName);
                 value = idlUnsignedLong(value);
                 if (has("p") && value === 0) throw new DOMException("The value must be positive", "IndexSizeError");
                 const minimum = has("p") || has("f") ? 1 : 0;
@@ -29128,7 +29050,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             break;
         case "d":
             get = function () {
-                const value = reflectedValue(this, name);
+                const value = reflectedValue(this, name, requireElementKind(this, interfaceName));
                 if (value !== null) {
                     const parsed = htmlFloat(value);
                     if (parsed !== null && parsed > 0) return parsed;
@@ -29137,6 +29059,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return fallback !== null ? fallback : 0;
             };
             set = function (value) {
+                requireElementKind(this, interfaceName);
                 value = idlDouble(value);
                 if (has("p") && !(value > 0)) return;
                 setReflectedValue(this, name, String(value));
@@ -29147,24 +29070,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 : name === "blocking" ? ["render"] : name === "sandbox" ? IFRAME_SANDBOX_SUPPORTED : null;
             const slot = "reflectedTokens_" + name;
             get = function () {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+                const slots = requireElementKind(this, interfaceName);
                 if (name === "rel") return relListFor(this, supported);
-                const slots = internalsFor(this);
                 return slots[slot] || (slots[slot] = createDOMTokenList(this, name, supported));
             };
             // [PutForwards=value].
-            set = function (value) { this[idlName].value = value; };
+            set = function (value) {
+                requireElementKind(this, interfaceName);
+                setForwardedAttribute(this[idlName], "value", value);
+            };
             break;
         }
         case "fe": {
             // HTML #reflecting-content-attributes-in-idl-attributes for
             // FrozenArray<Element>?.
             get = function () {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
-                return frozenElementList(internalsFor(this), "attrElements_" + name, attrAssociatedElements(this, name));
+                const slots = requireElementKind(this, interfaceName);
+                return frozenElementList(slots, "attrElements_" + name, attrAssociatedElements(this, name));
             };
             set = function (value) {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+                requireElementKind(this, interfaceName);
                 const list = value === null || value === undefined ? null : idlSequence(idlElement)(value);
                 let explicit = explicitAttrElements.get(this);
                 if (!explicit) explicitAttrElements.set(this, explicit = Object.create(null));
@@ -29175,9 +29100,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             break;
         }
         case "e": {
-            get = function () { return attrAssociatedElement(this, name, g.Element); };
+            get = function () {
+                requireElementKind(this, interfaceName);
+                return attrAssociatedElement(this, name, g.Element);
+            };
             set = function (value) {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+                requireElementKind(this, interfaceName);
                 if (value !== null && value !== undefined) idlElement(value); else value = null;
                 let explicit = explicitAttrElements.get(this);
                 if (!explicit) explicitAttrElements.set(this, explicit = Object.create(null));
@@ -29196,25 +29124,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const explicit = explicitAttrElements.get(element);
         if (explicit && explicit[name]) explicit[name] = null;
     }
-    // Attributes whose existing hand-written accessors are reflections the
-    // table defines exactly; everything else keeps its specialized steps.
-    const REFLECTION_OVERRIDES = new Set(["HTMLMarqueeElement.behavior", "HTMLMarqueeElement.bgColor",
-        "HTMLMarqueeElement.direction", "HTMLMarqueeElement.height", "HTMLMarqueeElement.hspace",
-        "HTMLMarqueeElement.scrollAmount", "HTMLMarqueeElement.scrollDelay", "HTMLMarqueeElement.trueSpeed",
-        "HTMLMarqueeElement.vspace", "HTMLMarqueeElement.width"]);
-    function installReflection(C, idlName, descriptor, interfaceName) {
+    function installReflection(C, idlName, descriptor) {
         const existing = Object.getOwnPropertyDescriptor(C.prototype, idlName);
-        if (existing && !REFLECTION_OVERRIDES.has(interfaceName + "." + idlName)) {
+        if (existing) {
             // Web IDL attributes are enumerable accessors.
             if (!existing.enumerable) Object.defineProperty(C.prototype, idlName, {enumerable: true});
             return;
-        }
-        if (C === MathMLAnchorElement || C === HTMLAnchorElement || C === HTMLAreaElement) {
-            const {get, set} = descriptor;
-            descriptor = {
-                get: get && function () { checkHyperlink(this, C); return Reflect.apply(get, this, []); },
-                set: set && function (value) { checkHyperlink(this, C); Reflect.apply(set, this, [value]); },
-            };
         }
         const named = {get [idlName]() {}, set [idlName](value) {}};
         const names = Object.getOwnPropertyDescriptor(named, idlName);
@@ -29232,26 +29147,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const override = reflectedGetterOverrides.get(row[0] + "." + row[1]);
             if ((row[4] || "").indexOf("S") >= 0) {
                 if (!override) continue;
-                descriptor.get = override;
+                descriptor.get = function () {
+                    requireElementKind(this, row[0]);
+                    return messageApply(override, this, []);
+                };
             }
-            installReflection(C, row[1], descriptor, row[0]);
+            installReflection(C, row[1], descriptor);
         }
         for (const [interfaces, idlName, contentName, definition] of ENUMERATED_REFLECTIONS) {
-            const get = definition.nullable
-                ? function () {
-                    const value = reflectedValue(this, contentName);
-                    return value === null ? definition.missing : enumeratedKeyword(definition, value);
-                }
-                : function () { return enumeratedKeyword(definition, reflectedValue(this, contentName)); };
-            const set = definition.nullable
-                ? function (value) {
-                    if (value === null || value === undefined) removeReflectedValue(this, contentName);
-                    else setReflectedValue(this, contentName, idlDOMString(value));
-                }
-                : function (value) { setReflectedValue(this, contentName, idlDOMString(value)); };
             for (const interfaceName of interfaces) {
+                const get = function () {
+                    const value = reflectedValue(this, contentName, requireElementKind(this, interfaceName));
+                    return enumeratedKeyword(definition, value);
+                };
+                const set = function (value) {
+                    requireElementKind(this, interfaceName);
+                    if (definition.nullable && (value === null || value === undefined))
+                        removeReflectedValue(this, contentName);
+                    else setReflectedValue(this, contentName, idlDOMString(value));
+                };
                 const C = g[interfaceName];
-                if (C) installReflection(C, idlName, {get, set}, interfaceName);
+                if (C) installReflection(C, idlName, {get, set});
             }
         }
     }
@@ -29322,6 +29238,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     for (const name of ["value", "min", "max", "low", "high", "optimum"])
         reflectedGetterOverrides.set("HTMLMeterElement." + name, function () { return meterPoints(this)[name]; });
+    // HTML #img-dimensions. The IDL setters use ordinary unsigned long
+    // reflection; only the getters consult layout and image data.
+    reflectedGetterOverrides.set("HTMLImageElement.width", function () { return imageDimension(this, 0); });
+    reflectedGetterOverrides.set("HTMLImageElement.height", function () { return imageDimension(this, 1); });
     // HTML #dom-input-width / #dom-input-height and #input-img-dimensions.
     function inputImageDimension(input, axis) {
         if (htmlElementName(input) !== "input" || asciiLower(reflectedValue(input, "type") || "") !== "image") return 0;
@@ -29432,6 +29352,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     Object.defineProperty(HTMLElement.prototype, "autocorrect", {enumerable: true, configurable: true,
         get: { autocorrect() {
+            requireElementKind(this, "HTMLElement");
             if (htmlElementName(this) === "input" &&
                 ["url", "email", "password"].includes(asciiLower(reflectedValue(this, "type") || ""))) return false;
             const own = autocorrectState(this);
@@ -29442,7 +29363,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return true;
         } }.autocorrect,
-        set: { autocorrect(value) { setReflectedValue(this, "autocorrect", value ? "on" : "off"); } }.autocorrect});
+        set: { autocorrect(value) { requireElementKind(this, "HTMLElement"); setReflectedValue(this, "autocorrect", value ? "on" : "off"); } }.autocorrect});
     installReflectedAttributes();
     // SVG 2 element interfaces. SVGGraphicsElement (types.html
     // #InterfaceSVGGraphicsElement) is the base of the elements that render
@@ -31280,40 +31201,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // boundary intervenes. Inertia's link interception also reads
     // `event.target.isContentEditable`.
     Object.defineProperty(g.HTMLElement.prototype, "isContentEditable", {
-        get() { return editingHostOf(this) !== null; },
+        get() { requireElementKind(this, "HTMLElement"); return editingHostOf(this) !== null; },
         enumerable: true, configurable: true,
     });
     Object.defineProperty(g.HTMLElement.prototype, "contentEditable", {
         get() {
-            if (!this.hasAttribute("contenteditable")) return "inherit";
-            const value = this.getAttribute("contenteditable").toLowerCase();
+            requireElementKind(this, "HTMLElement");
+            const raw = reflectedValue(this, "contenteditable");
+            if (raw === null) return "inherit";
+            const value = asciiLower(raw);
             if (value === "" || value === "true") return "true";
             if (value === "false" || value === "plaintext-only") return value;
             return "inherit";
         },
         set(value) {
-            const lower = String(value).toLowerCase();
-            if (lower === "inherit") this.removeAttribute("contenteditable");
-            else if (lower === "true" || lower === "false" || lower === "plaintext-only") this.setAttribute("contenteditable", lower);
+            requireElementKind(this, "HTMLElement");
+            const lower = asciiLower(idlDOMString(value));
+            if (lower === "inherit") removeReflectedValue(this, "contenteditable");
+            else if (lower === "true" || lower === "false" || lower === "plaintext-only")
+                setReflectedValue(this, "contenteditable", lower);
             else throw new DOMException("contentEditable must be true, false, plaintext-only or inherit", "SyntaxError");
         },
         enumerable: true, configurable: true,
     });
-    // HTML #dom-accesskey and #dom-fe-autofocus (local whatwg/html@e5071a2):
-    // HTMLElement reflects accesskey as a DOMString, and the
-    // HTMLOrSVGOrMathMLElement mixin reflects the autofocus boolean.
-    Object.defineProperty(g.HTMLElement.prototype, "accessKey", {
-        get() { return this.getAttribute("accesskey") ?? ""; },
-        set(value) { this.setAttribute("accesskey", `${value}`); },
-        enumerable: true, configurable: true,
-    });
-    for (const C of [g.HTMLElement, g.SVGElement, g.MathMLElement]) {
-        Object.defineProperty(C.prototype, "autofocus", {
-            get() { return this.hasAttribute("autofocus"); },
-            set(value) { if (value) this.setAttribute("autofocus", ""); else this.removeAttribute("autofocus"); },
-            enumerable: true, configurable: true,
-        });
-    }
     // HTML #dom-document-dir: the html element's dir, limited to only known
     // values; without one it is "" and setting does nothing.
     Object.defineProperty(g.Document.prototype, "dir", {
@@ -43025,13 +42935,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     for (const C of [HTMLElement, SVGElement, g.MathMLElement]) {
         if (!C) continue;
+        const kind = C.name;
         Object.defineProperty(C.prototype, "nonce", {configurable: true, enumerable: true,
             get: Object.getOwnPropertyDescriptor({ get nonce() {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+                requireElementKind(this, kind);
                 return __dom_nonce(elementIdentity(this));
             } }, "nonce").get,
             set: Object.getOwnPropertyDescriptor({ set nonce(value) {
-                if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
+                requireElementKind(this, kind);
                 __dom_nonce(elementIdentity(this), 1, idlDOMString(value));
             } }, "nonce").set});
     }
@@ -61968,7 +61879,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const ecRemoveAttributeMethod = Element.prototype.removeAttribute, ecHasAttributeMethod = Element.prototype.hasAttribute;
     const ecSetAttributeNSMethod = Element.prototype.setAttributeNS;
     const ecAttributesGetter = ecDescriptor(Element.prototype, "attributes").get;
-    const ecStyleGetter = ecDescriptor(Element.prototype, "style").get;
     const ecSplitTextMethod = Text.prototype.splitText;
     const ecReplaceDataMethod = CharacterData.prototype.replaceData;
     const ecDataGetter = ecDescriptor(CharacterData.prototype, "data").get;
@@ -62070,7 +61980,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parent = ecParent(node);
         if (parent) ecCall(ecRemoveChildMethod, parent, node);
     }
-    function ecStyle(element) { return ecCall(ecStyleGetter, element); }
+    function ecStyle(element) { return elementInlineStyle(element, elementState(element)); }
     // The resolved value of a CSS property (CSSOM #resolved-value), the
     // empty string for a node without one (not connected, not an Element).
     function ecResolved(element, property) {
@@ -65126,51 +65036,62 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ecExecCommand(ecNodeDocument(host), command, "");
         return true;
     }
-    // Members the node classes define once on a shared base prototype that
-    // Web IDL places on the interfaces that include them. From Element:
-    // HTMLElement's own (HTML #htmlelement: title, lang, dir, hidden,
-    // click() and the popover API; CSSOM View
-    // #extensions-to-the-htmlelement-interface: the offset* attributes), and
-    // those of the HTMLOrSVGOrMathMLElement mixin (HTML #htmlorsvgelement:
-    // dataset, tabIndex, focus(), blur()) and the ElementCSSInlineStyle
-    // mixin (CSSOM #elementcssinlinestyle: style), which HTMLElement,
-    // SVGElement and MathMLElement include; an Element of another namespace
-    // has none of them. Each including interface gets its own
-    // function objects (Web IDL #es-operations, #es-attributes).
-    (function () {
-        const getOwn = Object.getOwnPropertyDescriptor, define = Object.defineProperty;
-        const hasOwn = Object.prototype.hasOwnProperty;
-        const copy = (fn) => {
-            if (typeof fn !== "function") return fn;
-            const name = fn.name;
-            const clone = {[name](...args) { return messageApply(fn, this, args); }}[name];
-            define(clone, "length", {value: fn.length, configurable: true});
-            define(clone, "name", {value: name, configurable: true});
-            return clone;
+    function elementInlineStyle(element, state) {
+        return state.style || (state.style = styleFor(element));
+    }
+    // HTML #htmlorsvgelement and CSSOM #elementcssinlinestyle. Each
+    // including interface gets its own functions and checks the receiver
+    // against that interface before converting any arguments.
+    function elementMixin(kind) {
+        return {
+            get dataset() {
+                const record = requireElementKind(this, kind);
+                if (record.ds) return record.ds;
+                const map = createNodeObject(DOMStringMap.prototype);
+                internalsFor(map).datasetElement = this;
+                installElementProperties(map, this, elementIdentity(this), datasetProperty, null, false);
+                return record.ds = map;
+            },
+            get style() { return elementInlineStyle(this, requireElementKind(this, kind)); },
+            set style(value) {
+                requireElementKind(this, kind);
+                setForwardedAttribute(this.style, "cssText", value);
+            },
+            get tabIndex() {
+                const state = requireElementKind(this, kind);
+                const parsed = parsedTabIndex(this, state);
+                return parsed === null ? defaultTabIndex(this, state) : parsed;
+            },
+            set tabIndex(v) {
+                requireElementKind(this, kind);
+                setReflectedValue(this, "tabindex", String(idlLong(v)));
+            },
+            focus(options = undefined) {
+                requireElementKind(this, kind);
+                if (options != null && typeof options !== "object" && typeof options !== "function")
+                    throw new ReceiverTypeError("Expected FocusOptions");
+                const visible = options == null ? undefined : options.focusVisible;
+                const preventScroll = options != null && !!options.preventScroll;
+                elementActions(this).focusByScript(this, visible, preventScroll);
+            },
+            blur() {
+                requireElementKind(this, kind);
+                elementActions(this).unfocusByScript(this);
+            },
         };
-        function relocate(from, names, interfaces) {
-            for (const name of names) {
-                const descriptor = getOwn(from.prototype, name);
-                if (!descriptor) continue;
-                interfaces.forEach((C, index) => {
-                    if (messageApply(hasOwn, C.prototype, [name])) return;
-                    const own = index === 0 ? descriptor : {
-                        get: copy(descriptor.get), set: copy(descriptor.set), value: copy(descriptor.value),
-                        writable: descriptor.writable, enumerable: descriptor.enumerable,
-                        configurable: descriptor.configurable,
-                    };
-                    for (const key of ["get", "set", "value", "writable"])
-                        if (own[key] === undefined && !(key in descriptor)) delete own[key];
-                    define(C.prototype, name, own);
-                });
-                delete from.prototype[name];
-            }
+    }
+    (function () {
+        const define = Object.defineProperty;
+        // HTML #htmlelement and CSSOM View's offset* members.
+        for (const name of ["title", "lang", "dir", "click", "popover", "showPopover", "hidePopover",
+            "togglePopover", "offsetParent", "offsetTop", "offsetLeft", "offsetWidth", "offsetHeight"]) {
+            const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, name);
+            descriptor.enumerable = true;
+            define(HTMLElement.prototype, name, descriptor);
+            delete Element.prototype[name];
         }
-        relocate(Element, ["title", "lang", "dir", "click", "popover", "showPopover", "hidePopover",
-            "togglePopover", "offsetParent", "offsetTop", "offsetLeft", "offsetWidth", "offsetHeight"],
-            [HTMLElement]);
-        relocate(Element, ["dataset", "tabIndex", "focus", "blur", "style"],
-            [HTMLElement, SVGElement, MathMLElement]);
+        for (const C of [HTMLElement, SVGElement, MathMLElement])
+            Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(elementMixin(C.name)));
         // Web IDL #interface-prototype-object: each interface prototype lists
         // its [Unscopable] members, its mixins' included (DOM: ParentNode's
         // and ChildNode's mutation methods, and Element's slot).

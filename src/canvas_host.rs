@@ -483,11 +483,6 @@ pub(super) fn call<'s>(
         .canvas_size(id)
         .ok_or_else(|| ctx.make_error("TypeError", "Invalid canvas"))?;
     match op {
-        // The width and height IDL attributes reflect the content attributes.
-        "attributeSize" => {
-            let (width, height) = attribute_size(&dom.borrow(), id);
-            return Ok(ctx.make_array(vec![Value::Num(width as f64), Value::Num(height as f64)]));
-        }
         // The context lost steps: attempt to create a backing storage.
         "restoreStorage" => {
             let dom = dom.borrow();
@@ -582,7 +577,7 @@ pub(super) fn call<'s>(
                 return Ok(Value::Undefined);
             };
             // A blank output bitmap takes the content attributes' dimensions.
-            let (attr_width, attr_height) = attribute_size(&dom_ref, id);
+            let (attr_width, attr_height) = dom_ref.canvas_attribute_size(id);
             set_output_bitmap(ctx, canvas, payload, attr_width, attr_height)?;
             drop(canvases);
             drop(dom_ref);
@@ -694,25 +689,6 @@ pub(super) fn call<'s>(
         dom.borrow_mut().canvas_changed(id);
     }
     Ok(result)
-}
-
-/// HTML #attr-canvas-width / #attr-canvas-height: the rules for parsing
-/// non-negative integers, with the defaults 300 and 150.
-fn attribute_size(dom: &Dom, id: usize) -> (u32, u32) {
-    let parse = |name, default| {
-        dom.attr(id, name)
-            .map(|v| v.trim_start_matches([' ', '\t', '\n', '\r', '\u{c}']))
-            .map(|v| v.strip_prefix('+').unwrap_or(v))
-            .and_then(|v| {
-                v.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u32>()
-                    .ok()
-            })
-            .unwrap_or(default)
-    };
-    (parse("width", 300), parse("height", 150))
 }
 
 fn insert_offscreen<'s>(ctx: &mut Ctx<'s>, offscreen: Offscreen) -> u32 {

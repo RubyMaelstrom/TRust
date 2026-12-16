@@ -1106,7 +1106,7 @@ impl<'a> Builder<'a> {
             let mut delay_ms = self
                 .dom
                 .attr(fragment.node, "scrolldelay")
-                .and_then(|value| value.trim().parse::<u32>().ok())
+                .and_then(crate::dom::non_negative_integer)
                 .unwrap_or(85);
             if self.dom.attr(fragment.node, "truespeed").is_none() && delay_ms < 60 {
                 delay_ms = 60;
@@ -1114,14 +1114,13 @@ impl<'a> Builder<'a> {
             let scroll_distance = self
                 .dom
                 .attr(fragment.node, "scrollamount")
-                .and_then(|value| value.trim().parse::<u32>().ok())
+                .and_then(crate::dom::non_negative_integer)
                 .unwrap_or(6) as f32;
             let loop_count = self
                 .dom
                 .attr(fragment.node, "loop")
-                .and_then(|value| value.trim().parse::<i64>().ok())
-                .filter(|count| *count >= 1)
-                .and_then(|count| u32::try_from(count).ok());
+                .and_then(crate::dom::non_negative_integer)
+                .filter(|count| *count >= 1);
             let pause = self.dom.marquee_pause(fragment.node);
             self.marquee_scopes.insert(
                 fragment.node,

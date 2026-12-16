@@ -19,6 +19,13 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, Namespace, ParseOpts, Prefix, QualName, local_name, ns};
 use style_view::{ClassMemo, StyleView};
 
+/// HTML #rules-for-parsing-non-negative-integers. Read the initial
+/// digit run, including signed zero, and saturate at this representation's
+/// limit without allocating a copy of a potentially very long attribute.
+pub(crate) fn non_negative_integer(value: &str) -> Option<u32> {
+    input::parse_non_negative_integer(value).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 pub(crate) use properties::{resolved_color, select_css_image, select_image_set_option};
 
 #[cfg(feature = "architecture-diagnostics")]
@@ -6557,16 +6564,19 @@ impl Dom {
         {
             return Some((canvas.width, canvas.height));
         }
+        Some(self.canvas_attribute_size(id))
+    }
+
+    /// HTML #attr-canvas-width and #attr-canvas-height. The bitmap uses
+    /// the numeric content attributes. The unsigned long reflection range
+    /// applies separately to the IDL getters and setters.
+    pub(crate) fn canvas_attribute_size(&self, id: NodeId) -> (u32, u32) {
         let dimension = |name, default| {
-            let value = self
-                .attr(id, name)
-                .unwrap_or("")
-                .trim_start_matches([' ', '\t', '\n', '\r', '\u{c}']);
-            let value = value.strip_prefix('+').unwrap_or(value);
-            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse::<u32>().unwrap_or(default)
+            self.get_attribute_ns(id, None, name)
+                .and_then(non_negative_integer)
+                .unwrap_or(default)
         };
-        Some((dimension("width", 300), dimension("height", 150)))
+        (dimension("width", 300), dimension("height", 150))
     }
 
     /// HTML #the-canvas-element: dimension attribute changes act on the
@@ -30782,6 +30792,24 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_attributes_parse_signed_zero_and_the_initial_ascii_digit_run() {
+        let mut dom = Dom::new();
+        let canvas = dom.create_element("canvas");
+        for (text, expected) in [
+            ("\t-000px", (0, 0)),
+            ("-001", (300, 150)),
+            (" +301.2", (301, 301)),
+            ("\u{a0}13", (300, 150)),
+            ("2147483648", (2147483648, 2147483648)),
+            ("9999999999999999999999", (u32::MAX, u32::MAX)),
+        ] {
+            dom.set_attr(canvas, "width", text);
+            dom.set_attr(canvas, "height", text);
+            assert_eq!(dom.canvas_size(canvas), Some(expected), "{text:?}");
+        }
+    }
 
     #[test]
     fn computed_urls_use_the_consuming_stylesheet_or_document_base() {
