@@ -13,6 +13,7 @@ pub(in crate::dom) struct State {
     pub document_bases: FxHashMap<NodeId, url::Url>,
     pub content_policies: FxHashMap<NodeId, Vec<crate::http::embedding::ContentPolicy>>,
     pub frozen_bases: FxHashMap<NodeId, (NodeId, url::Url)>,
+    pub microdata_urls: FxHashMap<NodeId, String>,
     /// The raster resource currently represented by an HTML object or embed.
     pub embedded_images: FxHashMap<NodeId, (String, (u32, u32))>,
     /// Browser-owned cookie context of installed frame documents, independent
@@ -93,6 +94,7 @@ impl State {
             document_bases,
             frozen_bases,
             content_policies,
+            microdata_urls,
             embedded_images,
             document_cookie_restrictions,
             adopted_sources
@@ -122,6 +124,7 @@ impl State {
             document_bases,
             frozen_bases,
             content_policies,
+            microdata_urls,
             embedded_images,
             document_cookie_restrictions,
             adopted_sources
@@ -213,6 +216,12 @@ impl State {
     pub fn retained_bytes(&self) -> usize {
         let mut bytes = self.javascript.capacity() * std::mem::size_of::<(NodeId, Registry)>()
             + self.document_cookie_restrictions.capacity() * std::mem::size_of::<(NodeId, bool)>()
+            + self.microdata_urls.capacity() * size_of::<(NodeId, String)>()
+            + self
+                .microdata_urls
+                .values()
+                .map(String::capacity)
+                .sum::<usize>()
             + self.embedded_images.capacity() * size_of::<(NodeId, (String, (u32, u32)))>()
             + self
                 .embedded_images

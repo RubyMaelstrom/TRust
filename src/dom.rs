@@ -56,6 +56,7 @@ mod invalidation;
 pub(crate) mod mathml;
 pub(crate) mod media;
 mod media_tracks;
+mod microdata;
 mod paint_journal;
 mod parallel_match;
 mod parallel_style;
@@ -5342,6 +5343,7 @@ impl Dom {
         }
         self.nodes[parent].last_child = Some(child);
         self.child_collection_changed(parent, child, true);
+        self.note_property_url(child, None);
         if self.tag_name(child) == Some("meta") {
             self.note_content_policy_meta(child);
         }
@@ -5378,6 +5380,7 @@ impl Dom {
             self.nodes[parent].first_child = Some(child);
         }
         self.child_collection_changed(parent, child, true);
+        self.note_property_url(child, None);
         self.details_subtree_entered_tree(child);
         self.radio_tree_changed(child);
         self.select_tree_changed(child, select::Change::Insert);
@@ -6222,6 +6225,7 @@ impl Dom {
                 custom_data_value_only,
             );
             self.input_attribute_changed(id, invalidated_attribute, old_input_type);
+            self.note_property_url(id, Some(invalidated_attribute));
             self.radio_attribute_changed(id, invalidated_attribute);
             if let Some(prior) = prior_select {
                 self.select_after_attribute(id, select_name, prior);
@@ -6346,6 +6350,7 @@ impl Dom {
                 }
                 self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
                 self.input_attribute_changed(id, name, old_input_type);
+                self.note_property_url(id, Some(name));
                 self.radio_attribute_changed(id, name);
                 if let Some(prior) = prior_select {
                     self.select_after_attribute(id, name, prior);
@@ -14868,6 +14873,7 @@ impl Dom {
         let mut node = child;
         loop {
             self.details_entered_tree(node);
+            self.note_property_url(node, None);
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
                 self.note_content_policy_meta(node);

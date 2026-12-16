@@ -20082,6 +20082,7 @@ host_functions! {
     ("__dom_computed", 2, guarded_computed_style, [0]),
     ("__dom_rendered_text", 1, guarded_rendered_text, [0]),
     ("__dom_selected_text", 5, guarded_selected_text, [0,1,3]),
+    ("__drag_data", 6, guarded_drag_data, [0,1,3]),
     ("__dom_transition_events", 0, host_transition_events, []),
     ("__dom_animation_events", 0, host_animation_events, []),
     ("__dom_offset_style", 1, guarded_offset_style, [0]),
@@ -21129,6 +21130,7 @@ node_access_guards! {
     guarded_computed_style = host_computed_style, [0], Invalidate;
     guarded_rendered_text = host_rendered_text, [0], Invalidate;
     guarded_selected_text = host_selected_text, [0,1,3], Invalidate;
+    guarded_drag_data = host_drag_data, [0,1,3], Invalidate;
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
@@ -35910,6 +35912,34 @@ fn host_rendered_text<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     host_text_in_box(ctx, args, None)
+}
+
+/// HTML #drag-and-drop-processing-model. Snapshot the payload before
+/// dragstart, without running page getters or walking child Documents.
+fn host_drag_data<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let Ok(base) = url::Url::parse(&host_arg_usv(ctx, args, 5)) else {
+        return Ok(Value::Null);
+    };
+    let dom = host_dom(ctx);
+    let dom = dom.borrow();
+    let Some(source) = host_arg_node(&dom, args, 0) else {
+        return Ok(Value::Null);
+    };
+    let point = |i| {
+        Some((
+            host_arg_node(&dom, args, i)?,
+            args.get(i + 1)?.as_num_opt()? as u32,
+        ))
+    };
+    let selection = point(1).zip(point(3)).map(|(a, b)| [a, b]);
+    let (json, urls) = dom.drag_data(source, selection, &base);
+    let json = ctx.string(json);
+    let urls = ctx.string(urls);
+    Ok(ctx.make_array(vec![json, urls]))
 }
 
 fn host_selected_text<'s>(
@@ -51918,7 +51948,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 305, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 306, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

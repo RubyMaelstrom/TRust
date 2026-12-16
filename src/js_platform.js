@@ -13,6 +13,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__media_control;
     const __input_picker = g.__input_picker;
     delete g.__input_picker;
+    const __drag_data = g.__drag_data;
+    delete g.__drag_data;
     // These capabilities are bootstrap-only. Author code cannot supply an
     // arbitrary cookie document or storage bucket to the native host.
     const __cookie_get = g.__cookie_get;
