@@ -695,7 +695,7 @@ impl StyleView<'_> {
         levels.is_none_or(|levels| levels.contains(&i64::from(level)))
     }
 
-    fn heading_level(&self, id: NodeId, tag: &str) -> Option<u32> {
+    pub(super) fn heading_level(&self, id: NodeId, tag: &str) -> Option<u32> {
         let level = tag
             .strip_prefix('h')
             .and_then(|level| level.parse::<u32>().ok())

@@ -879,10 +879,17 @@ mod tests {
             margins("<body marginheight=5 topmargin=0 marginwidth=x leftmargin=2>"),
             ["5px", "8px", "5px", "8px"]
         );
-        assert_eq!(margins("<body>"), ["", "", "", ""]);
+        // HTML #the-page. Even when no attribute contributes a hint,
+        // the UA-origin margins apply to all four physical sides.
+        assert_eq!(margins("<body>"), ["8px"; 4]);
+        let plain = Dom::parse_document("<body id=b>");
+        assert_eq!(
+            plain.computed_style(plain.get_by_id("b").unwrap(), "margin-top"),
+            None
+        );
         assert_eq!(
             margins("<body topmargin=0 style=margin-top:4px>"),
-            ["4px", "", "0px", ""]
+            ["4px", "8px", "0px", "8px"]
         );
         // A frame's marginheight/marginwidth are the fallbacks.
         let mut dom = Dom::parse_document("<iframe id=f marginwidth=0 marginheight=12></iframe>");

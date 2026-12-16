@@ -72,11 +72,7 @@ pub(crate) trait StyleSource: UnitSource {
     fn internal_marker(&self, id: NodeId, name: &str) -> Option<&str>;
     /// Tree parent. Panics for an unknown id.
     fn parent(&self, id: NodeId) -> Option<NodeId>;
-    fn children(&self, id: NodeId) -> Vec<NodeId>;
-    /// The character data of a Text node. Panics for an unknown id.
-    fn text(&self, id: NodeId) -> Option<&str>;
     fn is_element(&self, id: NodeId) -> bool;
-    fn in_quirks_mode(&self, id: NodeId) -> bool;
     fn device_pixel_ratio(&self) -> f32;
     fn render_clickable(&self, id: NodeId) -> bool;
     fn inherited_lang(&self, id: NodeId) -> Option<&str>;
@@ -521,11 +517,10 @@ impl BoxStyle {
     pub fn of<D: StyleSource + ?Sized>(dom: &D, id: NodeId, vp: Vp) -> BoxStyle {
         let u = Units::of(dom, id);
         let tag = dom.tag_name(id).unwrap_or("");
-        let (ua_margin, ua_padding) = ua_box(dom, id, tag, u.fs);
-        let context = Self::context(dom, id, vp, u, ua_margin, ua_padding);
+        let context = Self::context(dom, id, vp, u);
         let containment = context.containment;
         let mut style = dom.retained_box_style(id, context, || {
-            Self::of_uncached(dom, id, vp, u, tag, (ua_margin, ua_padding), containment)
+            Self::of_uncached(dom, id, vp, u, tag, containment)
         });
         // Remembered sizes live on the page actor, outside style records that
         // can be shared or computed in parallel.
@@ -542,16 +537,14 @@ impl BoxStyle {
     }
 
     /// What a retained box record of `id` is valid for: its own metrics,
-    /// the viewport, its UA box defaults and its display.
+    /// the viewport and its display. UA edges belong to the computed style.
     pub(crate) fn record_context<D: StyleSource + ?Sized>(
         dom: &D,
         id: NodeId,
         vp: Vp,
     ) -> crate::dom::BoxContext {
         let u = Units::of(dom, id);
-        let tag = dom.tag_name(id).unwrap_or("");
-        let (ua_margin, ua_padding) = ua_box(dom, id, tag, u.fs);
-        Self::context(dom, id, vp, u, ua_margin, ua_padding)
+        Self::context(dom, id, vp, u)
     }
 
     fn context<D: StyleSource + ?Sized>(
@@ -559,26 +552,9 @@ impl BoxStyle {
         id: NodeId,
         vp: Vp,
         u: Units,
-        ua_margin: [f32; 4],
-        ua_padding: [f32; 4],
     ) -> crate::dom::BoxContext {
         crate::dom::BoxContext {
-            dimensions: [
-                u.fs,
-                u.root,
-                u.ch,
-                vp.w,
-                vp.h,
-                ua_margin[0],
-                ua_margin[1],
-                ua_margin[2],
-                ua_margin[3],
-                ua_padding[0],
-                ua_padding[1],
-                ua_padding[2],
-                ua_padding[3],
-            ]
-            .map(f32::to_bits),
+            dimensions: [u.fs, u.root, u.ch, vp.w, vp.h].map(f32::to_bits),
             document_element: dom.is_document_element(id),
             containment: Containment::for_element(dom, id),
             display: dom.computed_display(id),
@@ -591,7 +567,6 @@ impl BoxStyle {
         vp: Vp,
         u: Units,
         tag: &str,
-        (ua_margin, ua_padding): ([f32; 4], [f32; 4]),
         containment: Containment,
     ) -> BoxStyle {
         let transform = super::transform::Transform::parse(
@@ -640,9 +615,7 @@ impl BoxStyle {
                 value
             }
         };
-        let side = |prop: &str, i: usize, ua: [f32; 4]| -> Len {
-            Len::parse_or(cv(prop).as_deref(), u, vp, Len::px(ua[i]))
-        };
+        let side = |prop: &str| Len::parse_or(cv(prop).as_deref(), u, vp, Len::px(0.0));
         let intrinsic = contain_intrinsic_axes(&cv);
         BoxStyle {
             line_clamp: dom.legacy_line_clamp(id),
@@ -666,16 +639,16 @@ impl BoxStyle {
             contain_paint: containment.paint,
             skips_contents: containment.skipped,
             margin: [
-                side("margin-top", TOP, ua_margin),
-                side("margin-right", RIGHT, ua_margin),
-                side("margin-bottom", BOTTOM, ua_margin),
-                side("margin-left", LEFT, ua_margin),
+                side("margin-top"),
+                side("margin-right"),
+                side("margin-bottom"),
+                side("margin-left"),
             ],
             padding: [
-                side("padding-top", TOP, ua_padding),
-                side("padding-right", RIGHT, ua_padding),
-                side("padding-bottom", BOTTOM, ua_padding),
-                side("padding-left", LEFT, ua_padding),
+                side("padding-top"),
+                side("padding-right"),
+                side("padding-bottom"),
+                side("padding-left"),
             ],
             border: [
                 border_side(dom, id, "top", u),
@@ -1323,124 +1296,6 @@ pub(crate) fn outline_of<D: StyleSource + ?Sized>(dom: &D, id: NodeId, u: Units)
         offset,
         style,
     }
-}
-
-/// The WHATWG HTML Rendering section's UA margins/padding for a tag, in px
-/// (`fs` = the element's own computed font size, so the `em` values scale
-/// with the heading factors `Dom::font_px` already applies). Returns
-/// `(margin, padding)` in TRBL order.
-fn ua_box<D: StyleSource + ?Sized>(
-    dom: &D,
-    id: NodeId,
-    tag: &str,
-    fs: f32,
-) -> ([f32; 4], [f32; 4]) {
-    let m0 = [0.0f32; 4];
-    let p0 = [0.0f32; 4];
-    let em = fs;
-    let block = |v: f32| [v, 0.0, v, 0.0];
-    let (mut margin, padding) = match tag {
-        // The live presentation serializer cannot place a second <body>
-        // inside the parent document, so it emits this marker div for an
-        // iframe's child BODY formatting box. HTML Rendering §15.3.2 gives
-        // both the real BODY and that equivalent box the 8px UA margins.
-        "body" => ([8.0; 4], p0),
-        _ if dom.internal_marker(id, "data-trust-frame-body").is_some()
-            && dom.parent(id).is_some_and(|parent| {
-                dom.internal_marker(parent, "data-trust-frame").is_some()
-            }) =>
-        {
-            ([8.0; 4], p0)
-        }
-        "p" | "dl" | "pre" | "listing" | "plaintext" | "xmp" => (block(em), p0),
-        "blockquote" | "figure" => ([em, 40.0, em, 40.0], p0),
-        "ul" | "ol" | "menu" | "dir" => {
-            // Nested lists lose their block margins (the classic UA
-            // `ul ul { margin-block: 0 }` family of rules).
-            let nested = std::iter::successors(dom.parent(id), |&p| dom.parent(p))
-                .any(|a| matches!(dom.tag_name(a), Some("ul" | "ol" | "menu" | "dir")));
-            let m = if nested { m0 } else { block(em) };
-            (m, [0.0, 0.0, 0.0, 40.0])
-        }
-        "dd" => ([0.0, 0.0, 0.0, 40.0], p0),
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            let factor = match tag {
-                "h1" => 0.67,
-                "h2" => 0.83,
-                "h3" => 1.0,
-                "h4" => 1.33,
-                "h5" => 1.67,
-                _ => 2.33,
-            };
-            (block(factor * em), p0)
-        }
-        "hr" => (block(0.5 * em), p0),
-        "fieldset" => (
-            [0.0, 2.0, 0.0, 2.0],
-            [0.35 * em, 0.75 * em, 0.625 * em, 0.75 * em],
-        ),
-        _ => (m0, p0),
-    };
-    let (trim_start, trim_end) = quirks_margin_trims(dom, id, tag);
-    if trim_start {
-        margin[TOP] = 0.0;
-    }
-    if trim_end {
-        margin[BOTTOM] = 0.0;
-    }
-    (margin, padding)
-}
-
-/// HTML Rendering #margin-collapsing-quirks: in a quirks-mode document, the
-/// UA block-start/-end margins an element with default margins drops as the
-/// first or last substantial child of a body, td or th (blank elements and
-/// p elements only in some positions). Returns (block-start, block-end).
-fn quirks_margin_trims<D: StyleSource + ?Sized>(dom: &D, id: NodeId, tag: &str) -> (bool, bool) {
-    let with_default_margins = matches!(
-        tag,
-        "blockquote"
-            | "dir"
-            | "dl"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "listing"
-            | "menu"
-            | "ol"
-            | "p"
-            | "plaintext"
-            | "pre"
-            | "ul"
-            | "xmp"
-    );
-    if !with_default_margins || !dom.in_quirks_mode(id) {
-        return (false, false);
-    }
-    let Some(parent) = dom.parent(id) else {
-        return (false, false);
-    };
-    let cell = matches!(dom.tag_name(parent), Some("td" | "th"));
-    if !cell && dom.tag_name(parent) != Some("body") {
-        return (false, false);
-    }
-    let substantial = |node: NodeId| match dom.text(node) {
-        Some(text) => !text
-            .chars()
-            .all(|c| matches!(c, ' ' | '\t' | '\n' | '\u{c}' | '\r')),
-        None => dom.is_element(node),
-    };
-    let siblings = dom.children(parent);
-    let index = siblings.iter().position(|&node| node == id).unwrap_or(0);
-    let first = !siblings[..index].iter().any(|&node| substantial(node));
-    let last = !siblings[index + 1..].iter().any(|&node| substantial(node));
-    let blank = !dom.children(id).into_iter().any(substantial);
-    (
-        first || (cell && last && blank),
-        (first && blank) || (cell && last && tag == "p"),
-    )
 }
 
 /// Horizontal alignment of an IFC's line boxes (CSS Text §7.1). Unlike the

@@ -443,20 +443,8 @@ impl crate::layout2::StyleSource for Dom {
         self.node(id).parent
     }
     #[inline]
-    fn children(&self, id: NodeId) -> Vec<NodeId> {
-        Dom::children(self, id)
-    }
-    #[inline]
-    fn text(&self, id: NodeId) -> Option<&str> {
-        style_view::NodesRef::new(&self.nodes).text(id)
-    }
-    #[inline]
     fn is_element(&self, id: NodeId) -> bool {
         style_view::NodesRef::new(&self.nodes).is_element(id)
-    }
-    #[inline]
-    fn in_quirks_mode(&self, id: NodeId) -> bool {
-        Dom::in_quirks_mode(self, id)
     }
     #[inline]
     fn device_pixel_ratio(&self) -> f32 {
@@ -580,20 +568,8 @@ impl<B: StyleBackend + ?Sized> crate::layout2::StyleSource for ComputeView<'_, B
         self.0.style_view().nodes.parent(id)
     }
     #[inline]
-    fn children(&self, id: NodeId) -> Vec<NodeId> {
-        self.0.child_iter(id).collect()
-    }
-    #[inline]
-    fn text(&self, id: NodeId) -> Option<&str> {
-        self.0.style_view().nodes.text(id)
-    }
-    #[inline]
     fn is_element(&self, id: NodeId) -> bool {
         self.0.style_view().nodes.is_element(id)
-    }
-    #[inline]
-    fn in_quirks_mode(&self, id: NodeId) -> bool {
-        self.0.in_quirks_mode(id)
     }
     #[inline]
     fn device_pixel_ratio(&self) -> f32 {

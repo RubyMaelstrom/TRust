@@ -2574,6 +2574,7 @@ impl Dom {
 
     /// `changed` names the inserted/removed children (empty when unknown).
     pub(super) fn invalidate_structure(&mut self, parent: NodeId, changed: &[NodeId]) {
+        self.invalidate_margin_trims(parent, changed, true);
         // A known child-list consisting only of text/comments cannot change
         // the element tree. Unknown changes and mixed lists stay conservative.
         let text_only = !changed.is_empty()
@@ -2783,6 +2784,7 @@ impl Dom {
             self.touch_content(Some(parent), character_data.as_slice());
             return;
         }
+        self.invalidate_margin_trims(parent, character_data.as_slice(), empty_changed);
         let mut roots = self.svg_dirty_consumers(&[parent], false);
         roots.push(character_data.unwrap_or(parent));
         self.invalidate_layout_paths(roots);

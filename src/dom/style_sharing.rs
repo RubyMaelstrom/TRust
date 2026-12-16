@@ -124,6 +124,7 @@ struct ComputationInput {
     parent: Option<Identity<RefCell<computed_cache::Row>>>,
     tag: String,
     ua: UaContext,
+    edges: super::ua_edges::EdgeContext,
     /// HTML #hidden-elements. The attribute supplies content-visibility
     /// on every HTML element except embed, where its presence affects size.
     hidden_until_found: Option<bool>,
@@ -522,6 +523,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             parent: parent.as_ref().map(|row| Identity(Rc::downgrade(row))),
             tag: tag.to_owned(),
             ua: UaContext::of(self, id, tag),
+            edges: self.edge_context(id, tag),
             hidden_until_found: self
                 .attr(id, "hidden")
                 .map(|v| v.eq_ignore_ascii_case("until-found")),

@@ -58,7 +58,7 @@ impl Drop for Lease {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BoxContext {
-    pub dimensions: [u32; 13],
+    pub dimensions: [u32; 5],
     pub document_element: bool,
     /// Used containment also reads box blockification and viewport relevance.
     pub containment: crate::layout2::Containment,
@@ -358,7 +358,7 @@ mod tests {
         let expected = BoxStyle::of(&dom, x, vp());
         dom.computed_cache.borrow_mut().1.clear();
         let context = BoxContext {
-            dimensions: [0; 13],
+            dimensions: [0; 5],
             document_element: false,
             containment: Default::default(),
             display: None,

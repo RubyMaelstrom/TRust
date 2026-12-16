@@ -119,6 +119,7 @@ mod svg_resources;
 pub(crate) use svg_resources::FilterUse;
 mod transitions;
 mod transplant;
+mod ua_edges;
 mod validity;
 mod xml;
 mod xml_serialize;
@@ -9600,7 +9601,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             font_size_px_at(size, parent_px, root_px, self.viewport_px()).unwrap_or(parent_px)
         } else {
             self.tag_name(id)
-                .and_then(ua_font_factor)
+                .and_then(|tag| self.ua_font_factor(id, tag))
                 .map_or(parent_px, |f| f * parent_px)
         };
         let v = if guard.cyclic() {
@@ -9783,7 +9784,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                 }
             } else if let Some(size) = self.ua_font_size(current) {
                 return (size == "medium").then_some(("medium", factor));
-            } else if let Some(scale) = self.tag_name(current).and_then(ua_font_factor) {
+            } else if let Some(scale) = self
+                .tag_name(current)
+                .and_then(|tag| self.ua_font_factor(current, tag))
+            {
                 factor *= scale;
             }
             node = self.style_parent(current);
@@ -10147,7 +10151,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             {
                 "1px"
             }
-            "margin-left" | "margin-right" if tag == "hr" => "auto",
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "padding-top"
+            | "padding-right" | "padding-bottom" | "padding-left"
+                if let Some(value) = self.ua_edge(id, tag, name) =>
+            {
+                value
+            }
             "overflow" if tag == "hr" => "hidden",
             // HTML Rendering #tables-2.
             "border-spacing" if tag == "table" => "2px",
@@ -18021,7 +18030,7 @@ impl<'a> StyleView<'a> {
                 || self
                     .nodes
                     .text(c)
-                    .is_some_and(|t| !t.chars().all(char::is_whitespace))
+                    .is_some_and(|t| !t.trim_ascii().is_empty())
             {
                 return false;
             }
@@ -22684,23 +22693,6 @@ pub(crate) fn font_size_px_at(
     let size = expression.resolve(Some(parent))?;
     let calculation = crate::layout2::value::is_math_function(value);
     (size.is_finite() && (size >= 0. || calculation)).then_some(size.max(0.))
-}
-
-/// The font-size factor the UA stylesheet gives a tag (the HTML spec's
-/// rendering section): headings in em, `<small>`/`<sub>`/`<sup>` `smaller`,
-/// `<big>` `larger` (the 1.2 step browsers converged on).
-fn ua_font_factor(tag: &str) -> Option<f32> {
-    Some(match tag {
-        "h1" => 2.0,
-        "h2" => 1.5,
-        "h3" => 1.17,
-        "h4" => 1.0,
-        "h5" => 0.83,
-        "h6" => 0.67,
-        "small" | "sub" | "sup" => 1.0 / 1.2,
-        "big" => 1.2,
-        _ => return None,
-    })
 }
 
 const ABSOLUTE_SIZE_KEYWORDS: [&str; 8] = [
