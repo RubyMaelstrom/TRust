@@ -634,7 +634,7 @@ enum TrustJsHostTask {
         context: u64,
         batch: Option<module_graph::Batch>,
         request_id: u64,
-        result: Option<Box<module_graph::DynamicResult>>,
+        result: Result<Box<module_graph::DynamicResult>, ModuleFailure>,
     },
     WebSocket {
         id: usize,
@@ -2412,7 +2412,7 @@ impl HostState {
                             batch: None,
                             context,
                             request_id,
-                            result: None,
+                            result: Err(ModuleFailure::Fetch),
                         });
                         return ImportAction::Pending;
                     }
@@ -29909,7 +29909,7 @@ fn queue_dynamic_module_load(
             batch: None,
             context: loader.context,
             request_id,
-            result: None,
+            result: Err(ModuleFailure::Fetch),
         });
         return;
     }
@@ -29943,7 +29943,7 @@ fn queue_dynamic_module_load(
         batch: None,
         context: loader.context,
         request_id,
-        result,
+        result: result.ok_or(ModuleFailure::Fetch),
     });
 }
 
@@ -31308,8 +31308,18 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     |count| count.saturating_sub(1),
                 );
             }
+            let callbacks = callbacks
+                .as_deref()
+                .unwrap_or(std::slice::from_ref(&request_id));
+            if matches!(result, Err(ModuleFailure::Resolve)) {
+                // HTML #hostloadimportedmodule: the static request list
+                // failed before linking. Propagate the graph's resolution
+                // error to each caller. A failed fetch creates fresh errors.
+                engine.reject_dynamic_module_graph(callbacks);
+                return Ok(());
+            }
             let mut active = None;
-            let result = result.map(|request| {
+            let result = result.ok().map(|request| {
                 let module_graph::DynamicResult {
                     module,
                     options,
@@ -31334,10 +31344,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 }
                 module
             });
-            engine.finish_dynamic_fetched_modules(
-                callbacks.as_deref().unwrap_or(&[request_id]),
-                result,
-            );
+            engine.finish_dynamic_fetched_modules(callbacks, result);
             if let Some(old) = active {
                 module_policy::Active::restore(engine.op_state(), old);
             }

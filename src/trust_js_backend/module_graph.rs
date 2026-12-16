@@ -199,20 +199,20 @@ impl DynamicRequest {
         Ok(Self { loader, started })
     }
 
-    async fn complete(mut self) -> Option<Box<DynamicResult>> {
-        let (key, response, policy) = self.started.finish().await.ok()?;
+    async fn complete(mut self) -> Result<Box<DynamicResult>, ModuleFailure> {
+        let (key, response, policy) = self.started.finish().await?;
         let options = policy.options.clone();
         self.loader.policy = policy;
         let prepared = if key.1.is_none() {
             let base = response.url_list.last().unwrap_or(&key.0);
             match self.loader.external(base, &response.body).await {
-                Some(graph) => Some((*graph).ok()?),
+                Some(graph) => Some((*graph)?),
                 None => None,
             }
         } else {
             None
         };
-        Some(Box::new(DynamicResult {
+        Ok(Box::new(DynamicResult {
             module: fetched_module(&key.0, &response),
             prepared,
             options,

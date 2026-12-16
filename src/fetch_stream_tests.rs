@@ -3332,6 +3332,38 @@ fn import_starts_its_fetch_before_the_page_thread_takes_its_task() {
 }
 
 #[test]
+fn joined_module_fetches_share_dependency_resolution_errors_but_not_link_errors() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server = serve_each(&runtime, listener, 3, |head| {
+        let source = match head.split_whitespace().nth(1).unwrap() {
+            "/bad.js" => "import 'bare'; import './must-not-fetch.js';",
+            "/link.js" => "import {missing} from './empty.js';",
+            "/empty.js" => "export {};",
+            path => panic!("unexpected module request {path}"),
+        };
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",source.len()).into_bytes()
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        (async () => {
+            for (const src of ["/bad.js","/link.js"]) {
+                const [a,b] = await Promise.all([import(src).catch(e=>e),import(src).catch(e=>e)]);
+                log.push(a.name, a===b);
+            }
+        })();
+    "#,
+        "joined module errors",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length === 4");
+    assert_eq!(log(&mut engine), "TypeError|true|SyntaxError|false");
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
 fn joined_module_fetches_complete_each_callback_in_registration_order() {
     let runtime = runtime();
     let (listener, base) = listen(&runtime);
