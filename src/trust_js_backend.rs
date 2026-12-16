@@ -5295,6 +5295,7 @@ mod desktop {
         platform_ready: bool,
         idle_deadline: Option<f64>,
         resident_parser_ready: bool,
+        navigation_ready: bool,
         load_ready: bool,
     }
 
@@ -5368,11 +5369,14 @@ mod desktop {
             .engine
             .host::<HostState>()
             .is_some_and(buffered_parser::resident_active);
-        let resident_parser_ready = buffered_parser::resident_runnable(page);
+        let (resident_parser_ready, navigation_input) = buffered_parser::resident_runnable(page);
         let load_ready = !page.lifecycle_complete
             && !resident_parser
             && pending_resources(page) == 0
             && !trust_bool(page, "loadEventDelayed");
+        let navigation_ready = (timer_due || load_ready)
+            && (navigation_input || platform_ready && trust_bool(page, "hasReadyNavigation"))
+            && !(timer_due && trust_bool(page, "nextDeadlineIsAnimationFrame"));
         TurnPlan {
             index,
             deadline,
@@ -5383,6 +5387,7 @@ mod desktop {
             platform_ready,
             idle_deadline,
             resident_parser_ready,
+            navigation_ready,
             load_ready,
         }
     }
@@ -5716,6 +5721,7 @@ mod desktop {
         let mut input_burst_budget = INPUT_BURST_BUDGET;
         let mut interaction_burst_started: Option<Instant> = None;
         let mut background_service: Option<(Instant, usize)> = None;
+        let mut navigation_service: Option<(Instant, usize)> = None;
         let mut task_gc_defer_until: Option<Instant> = None;
         // Whether anything happened since the actor last asked whether the
         // document has become inert (see `retire_if_inert`).
@@ -5801,6 +5807,19 @@ mod desktop {
                 .iter()
                 .find(|plan| plan.load_ready)
                 .map(|plan| plan.index);
+            // HTML #event-loop-processing-model and #javascript-protocol.
+            // Feed ready navigation tasks and their buffered response
+            // before the next competing timer or load task. A long task
+            // can leave both runnable at once. Cap the preference by
+            // elapsed time *and* turns, preserving the usual rotation
+            // within each source and priority for input and rendering.
+            let navigation_turn = plans.iter().any(|plan| plan.navigation_ready)
+                && navigation_service.is_none_or(|(started, count)| {
+                    count < 16 && started.elapsed() < RENDER_INTERVAL * 2
+                });
+            if !timer_due && load_index.is_none() {
+                navigation_service = None;
+            }
             // An idle period ends before any traversable's next timer.
             let idle = plans
                 .iter()
@@ -5857,8 +5876,7 @@ mod desktop {
                 immediate = Some(wake);
             } else if let Some(index) = render_index {
                 immediate = Some(Wake::Render(index));
-            } else if prefer_platform
-                && (!timer_due || !prefer_timer)
+            } else if (navigation_turn || (prefer_platform && (!timer_due || !prefer_timer)))
                 && let Some(work) = local_work.take()
             {
                 // A stream of ready networking tasks must leave turns for
@@ -6055,6 +6073,14 @@ mod desktop {
             // not renew an already-expired window indefinitely. Otherwise a continuous
             // requestAnimationFrame stream can keep an interaction queued in the HTML task
             // scheduler forever.
+            match &wake {
+                Wake::Platform(_) | Wake::ResidentParser(_) if navigation_turn => {
+                    let (_, count) = navigation_service.get_or_insert_with(|| (Instant::now(), 0));
+                    *count += 1;
+                }
+                Wake::Lifecycle(_) | Wake::Timer(_) => navigation_service = None,
+                _ => {}
+            }
             let background_service_was_active = background_service.is_some();
             match &wake {
                 Wake::Interaction(_, Some(_)) | Wake::Hover(_, Some(_)) => {
@@ -20603,6 +20629,43 @@ document.body.appendChild(injected);
                 document.body.append(f);
             </script>"#;
             check_frame_parser_message(html, "false|false|true|parsed").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn navigation_task_yields_to_microtasks_and_runs_before_a_competing_load() {
+            // HTML #javascript-protocol. A runnable navigation task
+            // already queued at EOF can be selected before load.
+            let html = r#"<!doctype html><output></output><script>
+                window.order = ["inline"];
+                location.replace("javascript:void order.push('navigation')");
+                Promise.resolve().then(() => order.push("microtask"));
+                order.push("end");
+                window.onload = () => document.querySelector("output").textContent =
+                    "message:" + order.join("|");
+            </script>"#;
+            check_frame_parser_message(html, "inline|end|microtask|navigation").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn navigation_tasks_cannot_starve_a_ready_timer_or_the_load_task() {
+            // A navigation that queues another navigation on each
+            // turn must leave turns for other task sources.
+            let html = r#"<!doctype html><output></output><script>
+                window.steps=0;
+                let timer=false, loaded=false;
+                function finish() {
+                    if(timer && loaded) document.querySelector("output").textContent =
+                        "message:" + (steps>0 && steps < 80 ? "fair" : "unfair");
+                }
+                window.repeatNavigation=()=>{
+                    if (++steps < 80 && !(timer && loaded))
+                        location.href="javascript:void repeatNavigation()";
+                };
+                setTimeout(() => { timer=true; finish(); }, 0);
+                window.onload = () => { loaded=true; finish(); };
+                location.href="javascript:void repeatNavigation()";
+            </script>"#;
+            check_frame_parser_message(html, "fair").await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

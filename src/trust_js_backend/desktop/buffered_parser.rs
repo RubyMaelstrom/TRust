@@ -1837,8 +1837,17 @@ fn next_writer_turn(
     })
 }
 
-pub(super) fn resident_runnable(page: &mut TrustJsPage) -> bool {
-    next_writer_turn(page, true).is_some()
+/// Whether the next writer can run, and whether that turn is ready
+/// navigation input. A pending fetch, an open empty stream and load-event
+/// dispatch are never reasons to defer an author timer.
+pub(super) fn resident_runnable(page: &mut TrustJsPage) -> (bool, bool) {
+    match next_writer_turn(page, true) {
+        None => (false, false),
+        Some((parser, turn)) => (
+            true,
+            !parser.script_created && matches!(turn, ResidentTurn::Parse),
+        ),
+    }
 }
 
 /// Keep the fetch completion in its owning Document until the parser has

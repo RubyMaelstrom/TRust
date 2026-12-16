@@ -7103,7 +7103,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const reservation = {__proto__:null, active:true, generation:null, released:lazy, lazy};
         (internalsFor(frame).trustPendingNavigationReservations ||=
             []).push(reservation);
-        __queue_dom_task(function () {
+        queueNavigationTask(function () {
             if (!reservation.active) return;
             internalsFor(frame).trustNavigationQueued = false;
             if (!frame.isConnected) {
@@ -33143,7 +33143,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const client=trustOf(incumbent)?.scriptRequest(url);
         if (!client) return;
         const queued=scriptNavigation={};
-        __queue_dom_task(()=>{
+        queueNavigationTask(()=>{
             if (scriptNavigation!==queued) return;
             const result=trust.runScriptNavigation(client);
             if (!result) return;
@@ -44518,14 +44518,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     const domTasks = [];
     const bitmapTasks = [];
-    const __queue_dom_task = function (fn, frame, tracker) {
+    const __queue_dom_task = function (fn, frame, tracker, navigation = false) {
         if (typeof fn === "function") {
             frame = frame === undefined ? (trust.__activeFrame || null) : frame;
-            const task = { fn, frame, serial:++domTaskSerial,
+            const task = { fn, frame, navigation, serial:++domTaskSerial,
                 windowState: frame ? windowStateForFrame(frame) : topWindowState };
             if (tracker) tracker.task = task;
             domTasks.push(task);
         }
+    };
+    // HTML #event-loop-processing-model. The navigation and DOM
+    // manipulation task sources share one FIFO. Only the head is
+    // eligible, including on the child's own Window.
+    const queueNavigationTask = fn => __queue_dom_task(fn, undefined, undefined, true);
+    trust.hasReadyNavigation = function () {
+        if (domTasks.length && domTasks[0].navigation) return true;
+        for (const child of childWindowTrusts) {
+            if (child && child.hasReadyNavigation()) return true;
+        }
+        return false;
     };
     const intersectionTasks = [];
     const messageTasks = [];
