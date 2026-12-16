@@ -78,10 +78,7 @@ fn xml_chars(text: &str) -> bool {
             | '\u{E000}'..='\u{FFFD}'
             | '\u{10000}'..='\u{10F7FF}' => (),
             '\u{10F800}'..='\u{10FBFF}'
-                if matches!(chars.next(), Some('\u{10FC00}'..='\u{10FFFF}')) =>
-            {
-                ()
-            }
+                if matches!(chars.next(), Some('\u{10FC00}'..='\u{10FFFF}')) => {}
             _ => return false,
         }
     }
