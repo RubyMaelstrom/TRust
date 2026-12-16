@@ -23232,7 +23232,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const name = domString(args[1]), features = domString(args[2]);
             if (doc !== g.document || navigableRecord.closed || !documentFullyActive(doc))
                 throw new DOMException("The Document is not fully active.", "InvalidAccessError");
-            return windowOpenSteps(url, name, features);
+            return (trustOf(entry) || trust).windowOpenSteps(url, name, features);
         }
         if (operation === "write" || operation === "writeln")
             return documentWrite(doc, args, operation === "writeln", entry);
@@ -36565,7 +36565,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return false;
     }
     // HTML #window-open-steps.
-    function windowOpenSteps(url, target, features) {
+    function windowOpenSteps(url, target, features, incumbent=g) {
         // 1. A Document unloading cannot open anything.
         if (terminating()) return null;
         // 2. sourceDocument: the entry global object's associated Document.
@@ -36613,6 +36613,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (!chosen) {
             // A new top-level traversable is requested.
+            // A borrowed operation must not drop a sandboxed caller's
+            // restrictions, including across indirect eval.
+            if (incumbent!==g && trustOf(incumbent)?.navigationSnapshot().sandbox & SANDBOX_AUXILIARY)
+                return null;
             const choice = newTraversableChoice(sourceDocument);
             if (choice === "blocked") return null;
             if (choice === "current") chosen = {kind: "self"};
@@ -36643,7 +36647,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 record.trust.navigateTopLevel(urlRecord[0], true, g, referrerPolicy);
         } else {
             // 15.1. Navigate the chosen navigable, if there is a URL.
-            if (urlRecord) navigateChosen(chosen, urlRecord, referrerPolicy);
+            if (urlRecord) navigateChosen(chosen, urlRecord, referrerPolicy, incumbent);
             // 15.2. The opener browsing context of an existing traversable is
             // set when noopener is false.
             if (!noopener && chosen.kind === "traversable" && !chosen.record.opener)
@@ -36668,45 +36672,49 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #navigate the navigable `chosen` names to the parsed URL
     // `urlRecord`, with sourceDocument this Window's Document.
-    function navigateChosen(chosen, urlRecord, referrerPolicy) {
+    function navigateChosen(chosen, urlRecord, referrerPolicy, incumbent) {
         const url = urlRecord[0];
         if (urlRecord[1] === "blob:" && blobURLAPI) blobURLAPI.hold(url);
         switch (chosen.kind) {
             case "self":
-                navigateLoc(url, false, false, g, g, referrerPolicy,{});
+                navigateLoc(url, false, false, g, incumbent, referrerPolicy,windowOpenNavigation);
                 return;
             case "parent":
             case "top": {
                 const window = chosen.kind === "parent" ? cfg.parentWindow : cfg.topWindow;
                 const control = window && trustOf(window);
                 if (control && typeof control.navigateFromDocument === "function")
-                    control.navigateFromDocument(url, g, referrerPolicy);
+                    control.navigateFromDocument(url, g, referrerPolicy, incumbent);
                 return;
             }
             case "frame": {
                 const child = trustOf(internalsOf(chosen.frame).contentRealmWindow);
-                if (child) child.navigateFromDocument(url, g, referrerPolicy);
+                if (child) child.navigateFromDocument(url, g, referrerPolicy, incumbent);
                 return;
             }
             default:
-                chosen.record.trust.navigateFromDocument(url, g, referrerPolicy);
+                chosen.record.trust.navigateFromDocument(url, g, referrerPolicy, incumbent);
         }
     }
     // HTML #navigate for this Window's navigable, from another Document of
     // the group (`source`).
-    trust.navigateFromDocument = function (url, source, referrerPolicy) {
+    trust.navigateFromDocument = function (url, source, referrerPolicy, incumbent=source) {
         if (navigableRecord.closed) return;
-        navigateLoc(url, false, false, source, source, referrerPolicy || "", windowOpenNavigation);
+        navigateLoc(url, false, false, source, incumbent, referrerPolicy || "", windowOpenNavigation);
     };
     // HTML #dom-open: the window open steps. TRust's frontends without
     // tabs choose the current navigable for a new top-level traversable.
     const stringToWellFormed = String.prototype.toWellFormed;
-    g.open = { open(url = "", target = "_blank", features = "") {
-        targetWindow(this);
-        return windowOpenSteps(url === undefined ? "" : messageApply(stringToWellFormed, `${url}`, []),
-            target === undefined ? "_blank" : domString(target),
-            features === undefined || features === null ? "" : domString(features));
-    } }.open;
+    trust.windowOpenSteps = windowOpenSteps;
+    g.open = makeCallbackAPI(function (entry, receiver, args, incumbent) {
+        targetWindow(receiver);
+        // HTML #window-open-steps. Calling another Window's open method
+        // still uses the entry Document for the URL and opener.
+        const url = args[0] === undefined ? "" : messageApply(stringToWellFormed, domString(args[0]), []);
+        const target = args[1] === undefined ? "_blank" : domString(args[1]);
+        const features = args[2] == null ? "" : domString(args[2]);
+        return (trustOf(entry) || trust).windowOpenSteps(url, target, features, incumbent);
+    }, "open", 0, true);
     // DOM Range §4.2 / Selection API §3: keep live boundary points and one
     // Selection per Document. Rich editing hosts use the same Range object
     // that scripts read through getRangeAt(), so native insertion and editor

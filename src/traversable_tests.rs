@@ -701,6 +701,31 @@ async fn native_touch_ids_are_independent_between_top_level_contexts() {
 }
 
 #[tokio::test]
+async fn window_open_uses_the_entry_document_of_a_reentrant_child_script() {
+    // HTML #window-open-steps takes the entry Document even when
+    // another same-origin Window supplied the function.
+    let html = r#"<button id=b>open</button><output id=o></output><iframe></iframe><script>
+        const f=document.querySelector("iframe");
+        document.getElementById("b").onclick=()=>{
+            const doc=f.contentDocument, base=doc.createElement("base");
+            base.href="/child/";
+            doc.head.append(base);
+            const script=doc.createElement("script");
+            script.textContent='const popup=parent.open();'+
+                'parent.document.getElementById("o").textContent=popup ? popup.document.baseURI : "blocked";';
+            doc.body.append(script);
+        };
+    </script>"#;
+    let (_page, events, auxiliaries) =
+        run_group(html, vec![PageCmd::Click(node(html, "b"))], |events, _| {
+            !output(presented(events)).is_empty()
+        })
+        .await;
+    assert_eq!(auxiliaries.len(), 1);
+    assert_eq!(output(presented(&events)), "https://tabs.example/child/");
+}
+
+#[tokio::test]
 async fn window_open_creates_an_auxiliary_browsing_context_its_opener_reaches() {
     // HTML #window-open-steps: `window.open('', name)` creates an auxiliary
     // browsing context (#creating-a-new-auxiliary-browsing-context) whose
