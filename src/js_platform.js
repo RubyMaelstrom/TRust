@@ -54139,9 +54139,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         list.length-=end-start;
         return removed;
     }
-    function listShift(list) {
-        if (!list.length) return undefined;
-        const first=list[0]; listSplice(list,0,1); return first;
+    // Large imports can queue thousands of requests in one task.
+    // Release each head immediately and compact only after consuming
+    // half a batch, avoiding a shift of every pending entry per event.
+    class DatabaseQueue {
+        items = [];
+        head = 0;
+        get length() { return this.items.length - this.head; }
+        get first() { return this.length ? this.items[this.head] : undefined; }
+        push(item) { listPush(this.items, item); }
+        shift() {
+            if (!this.length) return undefined;
+            const item = this.items[this.head];
+            this.items[this.head++] = undefined;
+            if (!this.length) { this.items.length = 0; this.head = 0; }
+            else if (this.head >= 128 && this.head >= this.length) {
+                this.items = listSlice(this.items, this.head);
+                this.head = 0;
+            }
+            return item;
+        }
     }
     function listReverse(list) {
         for (let i=0,j=list.length-1; i<j; i++,j--) {
@@ -54187,13 +54204,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // its own operation join the FIFO at once, so the order of every database
     // task this realm caused is preserved; tasks caused by other agents join
     // when this realm observes them.
-    const databaseQueue = [];
-    function queueDatabaseTask(fn) { listPush(databaseQueue,{ fn, frame: adapter.frame(), task: null }); }
+    const databaseQueue = new DatabaseQueue();
+    function queueDatabaseTask(fn) { databaseQueue.push({ fn, frame: adapter.frame(), task: null }); }
     function takeCoordinatorTasks() {
         for (;;) {
             const task = __indexed_db("take", []);
             if (task === null) return;
-            listPush(databaseQueue,{ fn: null, frame: null, task });
+            databaseQueue.push({ fn: null, frame: null, task });
         }
     }
     function coordinator(op, argument) {
@@ -54208,7 +54225,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function registered() { return requestsById.size + connectionsById.size + transactionsById.size; }
     function runDatabaseTask() {
         if (registered() > 0) takeCoordinatorTasks();
-        const entry = listShift(databaseQueue);
+        const entry = databaseQueue.shift();
         if (entry === undefined) return false;
         if (entry.fn !== null) {
             adapter.runIn(entry.frame, entry.fn);
@@ -54322,11 +54339,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // transactions may have committed meanwhile, which the compare-and-set
     // retry preserves. An upgrade transaction is exclusive and writes all.
     function idbWriteData(transaction) {
-        const record = internalsFor(transaction), name = record.connection.name;
+        const record = internalsFor(transaction), name = internalsFor(record.connection).name;
+        // The first CAS normally succeeds with the original snapshot.
+        // Only refresh and merge disjoint scopes if another writer won.
+        let encoded = record.base;
         for (;;) {
-            const encoded = __storage_get(idbDataKind, name);
             let data;
-            if (transaction.mode === "versionchange") data = record.data;
+            if (record.mode === "versionchange" || encoded === record.base) data = record.data;
             else {
                 data = idbParseData(encoded) || idbDefaultData();
                 for (let scopeIndex=0; scopeIndex<record.scope.length; scopeIndex++) {
@@ -54339,6 +54358,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const next = stringify(data);
             idbCheckQuota(name, next.length);
             if (__storage_cas(idbDataKind, name, encoded, next)) return;
+            encoded = __storage_get(idbDataKind, name);
         }
     }
     // A connection's object store set (#database-connection): the schema of
@@ -54436,9 +54456,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (key.t === "b") return apply(typedArrayBuffer, new Uint8ArrayCtor(key.v), []);
         return listMap(key.v,idbKeyValue);
     }
+    const keyOrder = {__proto__:null, n:0, d:1, s:2, b:3, a:4};
     function idbCompare(a, b) {
-        const order = { n: 0, d: 1, s: 2, b: 3, a: 4 };
-        if (a.t !== b.t) return order[a.t] < order[b.t] ? -1 : 1;
+        if (a.t !== b.t) return keyOrder[a.t] < keyOrder[b.t] ? -1 : 1;
         if (a.t === "n") {
             const av = idbDecodeNumber(a.v), bv = idbDecodeNumber(b.v);
             return av < bv ? -1 : av > bv ? 1 : 0;
@@ -54677,6 +54697,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the transactions it blocked, and its connection may now close.
     function idbTransactionFinished(transaction) {
         const record = internalsFor(transaction);
+        record.base = record.originals = record.upgradeHandles = undefined;
         if (record.id) {
             transactionsById.delete(record.id);
             coordinator("finished", [record.id]);
@@ -54693,8 +54714,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.started = true;
         record.creatingTurn = undefined;
         if (record.state === "active") record.state = "inactive";
-        record.data = idbLoadData(record.connection.name) || idbDefaultData();
-        if (record.mode !== "readonly") idbNormalizeLegacyGenerators(record.data, record.scope);
+        const encoded = __storage_get(idbDataKind, internalsFor(record.connection).name);
+        record.data = idbParseData(encoded) || idbDefaultData();
+        if (record.mode !== "readonly") {
+            record.base = encoded;
+            idbNormalizeLegacyGenerators(record.data, record.scope);
+        }
         idbProcess(transaction);
     }
     function idbCommit(transaction) {
@@ -54735,13 +54760,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // and object store set to the database's (0 and empty if new).
             connectionRecord.version = connectionRecord.previousVersion;
             connectionRecord.schema = connectionRecord.previousSchema;
+            // IndexedDB #abort-upgrade-transaction. Existing handles
+            // regain their original definitions and index sets. New
+            // handles stay deleted even if the name survives rollback.
+            record.data = connectionRecord.schema;
+            record.scope = listMap(record.data.stores, store => store.name);
+            for (let i = 0; i < record.upgradeHandles.length; i++) {
+                const handle = record.upgradeHandles[i];
+                const original = apply(weakGet, record.originals, [handle.definition]);
+                handle.deleted = !original;
+                if (original) {
+                    handle.definition = original;
+                    handle.name = original.name;
+                }
+            }
         }
         record.state = "finished";
         record.error = error || null;
         idbTransactionFinished(transaction);
-        const pending = listSplice(record.requests,0);
-        for (let pendingIndex=0; pendingIndex<pending.length; pendingIndex++) {
-            const request = pending[pendingIndex];
+        while (record.requests.length) {
+            const request = record.requests.shift();
             const requestRecord = internalsFor(request);
             if (requestRecord.indexPopulation) continue;
             queueDatabaseTask(() => {
@@ -54778,7 +54816,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.processing = true;
         queueDatabaseTask(() => {
             if (record.state === "finished") { record.processing = false; return; }
-            const request = record.requests[0], requestRecord = internalsFor(request);
+            const request = record.requests.first, requestRecord = internalsFor(request);
             let result, error = null;
             try { result = requestRecord.operation(); }
             catch (caught) {
@@ -54788,7 +54826,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Index population is ordered with requests, but has no
             // exposed request on which to dispatch a success/error event.
             if (requestRecord.indexPopulation) {
-                listShift(record.requests);
+                record.requests.shift();
                 record.processing = false;
                 if (error) idbAbort(transaction, error);
                 else idbProcess(transaction);
@@ -54801,7 +54839,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 idbAbort(transaction, error);
                 return;
             }
-            listShift(record.requests);
+            record.requests.shift();
             requestRecord.done = true;
             requestRecord.result = error ? undefined : result;
             requestRecord.error = error;
@@ -54839,7 +54877,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // from EventTarget's get-the-parent algorithm. Open requests are never
         // queued here and therefore retain their required null parent.
         adapter.setParent(request, transaction);
-        listPush(internalsFor(transaction).requests,request);
+        internalsFor(transaction).requests.push(request);
         idbProcess(transaction);
         return request;
     }
@@ -54883,9 +54921,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             record.connection = connection;
             record.scope = listSlice(scope); record.mode = mode; record.durability = durability;
             record.state = "active"; record.started = mode === "versionchange";
-            record.processing = false; record.requests = []; record.error = null;
+            record.processing = false; record.requests = new DatabaseQueue(); record.error = null;
             record.data = upgradeData || null; record.openRequest = openRequest || null;
             record.handles = new Map(); record.commitTask = false;
+            if (upgradeData) {
+                // Link definitions by identity before any renames or
+                // deletions. A replacement can reuse the very same name.
+                const before = internalsFor(connection).previousSchema.stores;
+                record.originals = new WeakMap();
+                record.upgradeHandles = [];
+                for (let i = 0; i < upgradeData.stores.length; i++) {
+                    const store = upgradeData.stores[i];
+                    apply(weakSet, record.originals, [store, before[i]]);
+                    for (let j = 0; j < store.indexes.length; j++)
+                        apply(weakSet, record.originals, [store.indexes[j], before[i].indexes[j]]);
+                }
+            }
             record.frame = adapter.frame();
             // Indexed Database 3 §2.7.1: a transaction's event parent is its
             // database connection, whose own event parent is null.
@@ -54931,9 +54982,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The object store of a handle: the transaction's snapshot once started,
     // otherwise its connection's object store set.
     function idbStoreForHandle(handle) {
-        const transactionRecord = internalsFor(handle.transaction);
+        const handleRecord = internalsFor(handle);
+        const transactionRecord = internalsFor(handleRecord.transaction);
+        // An already queued operation keeps its own store if the name
+        // is deleted and reused later during the upgrade.
+        if (transactionRecord.mode === "versionchange") return handleRecord.definition;
         const data = transactionRecord.data || internalsFor(transactionRecord.connection).schema;
-        const store = idbStore(data, internalsFor(handle).name);
+        const store = idbStore(data, handleRecord.name);
         if (!store) throw idbException("InvalidStateError", "The object store was deleted.");
         return store;
     }
@@ -54980,10 +55035,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (direction === "prev" || direction === "prevunique") listReverse(records);
         return records;
     }
-    function idbSourceRecordList(source, range, direction) {
-        return internalsFor(source).index
-            ? idbIndexRecordList(source, range, direction)
-            : idbRecordList(idbStoreForHandle(source), range, direction);
+    // IndexedDB #iterate-a-cursor: the current ascending order belongs
+    // to the transaction snapshot. Share it across cursors on one source
+    // and release it on each successful write. Never cache deserialized
+    // values, or use an array offset as the cursor's logical position.
+    const WeakMapCtor = WeakMap;
+    function idbCursorOrder(source) {
+        const index = internalsFor(source).index;
+        const store = idbStoreForHandle(index ? internalsFor(source).objectStore : source);
+        const orders = internalsFor(store).cursorOrders ||= new WeakMapCtor();
+        let rows = apply(weakGet, orders, [source]);
+        if (rows === undefined) {
+            rows = index ? idbIndexRecordList(source, null, "next") : idbRecordList(store, null, "next");
+            apply(weakSet, orders, [source, rows]);
+        }
+        return rows;
+    }
+    // The first record at (or strictly after) the supplied key. Index
+    // traversal optionally compares the primary key to order duplicates.
+    function idbCursorBound(rows, key, primary, after) {
+        let lo = 0, hi = rows.length;
+        while (lo < hi) {
+            const mid = lo + floor((hi - lo) / 2), row = rows[mid];
+            let order = idbCompare(row.key, key);
+            if (order === 0 && primary != null) order = idbCompare(row.primaryKey, primary);
+            if (order < 0 || (order === 0 && after)) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
     const pendingIndexes = new WeakMap();
     function idbValidateUniqueIndexes(store, candidate, replacedKey) {
@@ -55047,6 +55126,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             idbValidateUniqueIndexes(store, record, index >= 0 ? record.key : null);
             const result = idbKeyValue(record.key);
             if (index >= 0) store.records[index] = record; else listPush(store.records,record);
+            internalsFor(store).cursorOrders = null;
             if (store.nextKey !== nextKey) store.nextKey = nextKey;
             return result;
         };
@@ -55109,9 +55189,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const record = internalsFor(this);
             record.objectStoreHandle = true;
             record.transaction = transaction; record.name = name; record.keyPathValue = undefined;
+            const tx = internalsFor(transaction);
+            record.definition = idbStore(tx.data || internalsFor(tx.connection).schema, name);
+            record.deleted = false;
+            record.indexHandles = new WeakMap();
+            if (tx.upgradeHandles) listPush(tx.upgradeHandles, record);
         }
-        get transaction() { return idbStoreHandleRecord(this).transaction; }
-        get name() { return idbStoreHandleRecord(this).name; }
+        get transaction() { return idbStoreHandleRecord(this, false).transaction; }
+        get name() { return idbStoreHandleRecord(this, false).name; }
         set name(value) {
             const record = idbStoreHandleRecord(this), transaction = record.transaction;
             const name = idbDOMString(value);
@@ -55126,14 +55211,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             transactionRecord.handles.delete(old); transactionRecord.handles.set(name, this);
         }
         get keyPath() {
-            const record = idbStoreHandleRecord(this);
-            const path = idbStoreForHandle(this).keyPath;
+            const record = idbStoreHandleRecord(this, false);
+            const path = record.definition.keyPath;
             if (!isArray(path)) return path;
             if (record.keyPathValue === undefined) record.keyPathValue = listSlice(path);
             return record.keyPathValue;
         }
-        get indexNames() { idbStoreHandleRecord(this); return idbSortedNames(listMap(idbStoreForHandle(this).indexes,(index) => index.name)); }
-        get autoIncrement() { idbStoreHandleRecord(this); return !!idbStoreForHandle(this).autoIncrement; }
+        get indexNames() {
+            const record = idbStoreHandleRecord(this, false);
+            return idbSortedNames(record.deleted ? [] : listMap(record.definition.indexes, index => index.name));
+        }
+        get autoIncrement() { return !!idbStoreHandleRecord(this, false).definition.autoIncrement; }
         put(value, key = undefined) { idbStoreHandleRecord(this); return objectStoreAddOrPut.call(this, value, key, arguments.length > 1 && key !== undefined, false); }
         add(value, key = undefined) { idbStoreHandleRecord(this); return objectStoreAddOrPut.call(this, value, key, arguments.length > 1 && key !== undefined, true); }
         delete(query) {
@@ -55145,6 +55233,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return idbQueueRequest(this, () => {
                 const store = idbStoreForHandle(this);
                 store.records = listFilter(store.records,(record) => !idbRangeIncludes(range, record.key));
+                internalsFor(store).cursorOrders = null;
                 return undefined;
             });
         }
@@ -55152,7 +55241,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             idbStoreHandleRecord(this);
             const transaction = this.transaction; idbRequireActive(transaction);
             if (transaction.mode === "readonly") throw idbException("ReadOnlyError", "The transaction is read-only.");
-            return idbQueueRequest(this, () => { idbStoreForHandle(this).records = []; return undefined; });
+            return idbQueueRequest(this, () => {
+                const store = idbStoreForHandle(this);
+                store.records = [];
+                internalsFor(store).cursorOrders = null;
+            });
         }
         get(query) {
             idbStoreHandleRecord(this);
@@ -55190,7 +55283,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (isArray(keyPath) && multiEntry) throw idbException("InvalidAccessError", "A sequence key path cannot be multiEntry.");
             const definition = {name, keyPath, unique, multiEntry};
             listPush(store.indexes, definition);
-            const handle = new IDBIndex(idbToken, this, name);
+            const handle = new IDBIndex(idbToken, this, definition);
             // IndexedDB #dom-idbobjectstore-createindex. The definition
             // is visible immediately. Populate in request order, so that
             // earlier writes can only fail the upgrade, never their own
@@ -55208,7 +55301,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                             throw idbException("ConstraintError", "Existing records violate the unique index.");
                     }
                 };
-                listPush(internalsFor(transaction).requests, task);
+                internalsFor(transaction).requests.push(task);
                 idbProcess(transaction);
             }
             return handle;
@@ -55219,9 +55312,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             name = idbDOMString(name);
             if (internalsFor(this.transaction).state === "finished")
                 throw idbException("InvalidStateError", "The transaction has finished.");
-            if (!listSome(idbStoreForHandle(this).indexes,(index) => index.name === name))
-                throw idbException("NotFoundError", "The index does not exist.");
-            return new IDBIndex(idbToken, this, name);
+            const record = internalsFor(this);
+            const definition = listFind(record.definition.indexes, item => item.name === name);
+            if (!definition) throw idbException("NotFoundError", "The index does not exist.");
+            // IndexedDB #index-handle-construct: one handle per index
+            // in a transaction, shared with createIndex().
+            return apply(weakGet, record.indexHandles, [definition]) ||
+                new IDBIndex(idbToken, this, definition);
         }
         deleteIndex(name) {
             idbStoreHandleRecord(this);
@@ -55231,19 +55328,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             idbRequireActive(transaction); name = idbDOMString(name);
             const store = idbStoreForHandle(this), index = listFindIndex(store.indexes,(item) => item.name === name);
             if (index < 0) throw idbException("NotFoundError", "The index does not exist.");
+            const handle = apply(weakGet, internalsFor(this).indexHandles, [store.indexes[index]]);
+            if (handle) internalsFor(handle).deleted = true;
             listSplice(store.indexes,index,1);
         }
     }
-    function idbStoreHandleRecord(handle) {
+    function idbStoreHandleRecord(handle, requireLive = true) {
         const record = (typeof handle === "object" && handle !== null) ? apply(weakGet, internalSlots, [handle]) : undefined;
         if (!record || !record.objectStoreHandle) throw new TypeError("Illegal IDBObjectStore invocation");
+        if (requireLive && record.deleted) throw idbException("InvalidStateError", "The object store was deleted.");
         return record;
     }
 
     function indexRecord() {
-        const index = listFind(idbStoreForHandle(this.objectStore).indexes,(item) => item.name === internalsFor(this).name);
-        if (!index) throw idbException("InvalidStateError", "The index was deleted.");
-        return index;
+        return internalsFor(this).definition;
     }
     function indexFirst(query, keyOnly) {
         idbRequireActive(this.objectStore.transaction);
@@ -55287,14 +55385,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return idbQueueRequest(this, () => cursorIterate.call(cursor), request);
     }
     class IDBIndex {
-        constructor(token, objectStore, name) {
+        constructor(token, objectStore, definition) {
             if (token !== idbToken) throw new TypeError("Illegal constructor");
-            const record = internalsFor(this);
+            const record = internalsFor(this), store = internalsFor(objectStore);
             record.index = true;
-            record.objectStore = objectStore; record.name = name; record.keyPathValue = undefined;
+            record.objectStore = objectStore; record.name = definition.name; record.keyPathValue = undefined;
+            record.definition = definition;
+            record.deleted = false;
+            apply(weakSet, store.indexHandles, [definition, this]);
+            const tx = internalsFor(store.transaction);
+            if (tx.upgradeHandles) listPush(tx.upgradeHandles, record);
         }
-        get objectStore() { return idbIndexHandleRecord(this).objectStore; }
-        get name() { return idbIndexHandleRecord(this).name; }
+        get objectStore() { return idbIndexHandleRecord(this, false).objectStore; }
+        get name() { return idbIndexHandleRecord(this, false).name; }
         set name(value) {
             const record = idbIndexHandleRecord(this);
             const transaction = record.objectStore.transaction;
@@ -55310,14 +55413,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             index.name = name; record.name = name;
         }
         get keyPath() {
-            const record = idbIndexHandleRecord(this);
-            const path = indexRecord.call(this).keyPath;
+            const record = idbIndexHandleRecord(this, false);
+            const path = record.definition.keyPath;
             if (!isArray(path)) return path;
             if (record.keyPathValue === undefined) record.keyPathValue = listSlice(path);
             return record.keyPathValue;
         }
-        get multiEntry() { idbIndexHandleRecord(this); return indexRecord.call(this).multiEntry; }
-        get unique() { idbIndexHandleRecord(this); return indexRecord.call(this).unique; }
+        get multiEntry() { return idbIndexHandleRecord(this, false).definition.multiEntry; }
+        get unique() { return idbIndexHandleRecord(this, false).definition.unique; }
         get(query) {
             idbIndexHandleRecord(this);
             if (arguments.length < 1) throw new TypeError("IDBIndex.get requires a query.");
@@ -55339,33 +55442,71 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         openCursor(query, direction) { idbIndexHandleRecord(this); return indexOpenCursor.call(this, query, direction, false, arguments.length > 0); }
         openKeyCursor(query, direction) { idbIndexHandleRecord(this); return indexOpenCursor.call(this, query, direction, true, arguments.length > 0); }
     }
-    function idbIndexHandleRecord(handle) {
+    function idbIndexHandleRecord(handle, requireLive = true) {
         const record = (typeof handle === "object" && handle !== null) ? apply(weakGet, internalSlots, [handle]) : undefined;
         if (!record || !record.index) throw new TypeError("Illegal IDBIndex invocation");
+        if (requireLive && (record.deleted || internalsFor(record.objectStore).deleted))
+            throw idbException("InvalidStateError", "The index was deleted.");
         return record;
     }
 
-    function cursorIterate(skip, target) {
-        const record = internalsFor(this);
-        record.records = idbSourceRecordList(record.source, record.range, record.direction);
-        let next = record.position + (skip || 1);
-        if (target) {
-            while (next < record.records.length &&
-                (record.direction.startsWith("prev")
-                    ? idbCompare(record.records[next].key, target) > 0
-                    : idbCompare(record.records[next].key, target) < 0)) next++;
+    function cursorIterate(count = 1, target = null, targetPrimary = null) {
+        const record = internalsFor(this), rows = idbCursorOrder(record.source);
+        const range = record.range && internalsFor(record.range);
+        const reverse = record.direction === "prev" || record.direction === "prevunique";
+        const unique = record.direction === "nextunique" || record.direction === "prevunique";
+        let lo = range && range.lower !== null ? idbCursorBound(rows, range.lower, null, range.lowerOpen) : 0;
+        let hi = range && range.upper !== null ? idbCursorBound(rows, range.upper, null, !range.upperOpen) : rows.length;
+        // A supplied target has already been checked to advance. Otherwise
+        // resume strictly after the old position, which might no longer exist.
+        const key = target || record.position;
+        if (key !== null) {
+            const primary = target ? targetPrimary : unique ? null : record.storePosition;
+            const bound = idbCursorBound(rows, key, primary, reverse ? target !== null : target === null);
+            if (reverse) hi = min(hi, bound);
+            else lo = max(lo, bound);
         }
-        if (next >= record.records.length) {
-            record.gotValue = false; record.position = record.records.length;
+        let pos;
+        if (!unique) pos = reverse ? hi - count : lo + count - 1;
+        else {
+            // prevunique also returns the *first* row for a given key.
+            while (lo < hi && --count > 0) {
+                if (reverse) hi = idbCursorBound(rows, rows[hi - 1].key, null, false);
+                else lo = idbCursorBound(rows, rows[lo].key, null, true);
+            }
+            pos = reverse && hi > lo ? idbCursorBound(rows, rows[hi - 1].key, null, false) : lo;
+        }
+        if (pos < lo || pos >= hi) {
+            record.gotValue = false;
             record.key = record.primaryKey = record.value = undefined;
             return null;
         }
-        record.position = next;
-        const item = record.records[next];
-        record.key = idbKeyValue(item.key);
-        record.primaryKey = idbKeyValue(item.primaryKey || item.key);
-        record.value = adapter.deserialize(item.value); record.gotValue = true;
+        const item = rows[pos];
+        record.position = item.key;
+        record.storePosition = apply(hasOwn, item, ["primaryKey"]) ? item.primaryKey : null;
+        record.key = idbKeyValue(record.position);
+        record.primaryKey = idbKeyValue(record.storePosition || record.position);
+        if (record.withValue) record.value = adapter.deserialize(item.value);
+        record.gotValue = true;
         return this;
+    }
+    function cursorSourceCheck(record) {
+        const source = internalsFor(record.source);
+        if (source.deleted || (source.index && internalsFor(source.objectStore).deleted))
+            throw idbException("InvalidStateError", "The cursor's source was deleted.");
+    }
+    function cursorContinue(cursor, record, count, key, primary) {
+        const target = key === undefined && !primary ? null : idbKey(key);
+        const storeKey = primary ? idbKey(primary.value) : null;
+        if (target !== null) {
+            let order = idbCompare(target, record.position);
+            if (order === 0 && primary) order = idbCompare(storeKey, record.storePosition);
+            const reverse = record.direction === "prev" || record.direction === "prevunique";
+            if (reverse ? order >= 0 : order <= 0)
+                throw idbException("DataError", "The continuation key does not advance the cursor.");
+        }
+        record.gotValue = false;
+        idbQueueRequest(record.source, () => cursorIterate.call(cursor, count, target, storeKey), record.request);
     }
     class IDBCursor {
         constructor(token, source, direction, range) {
@@ -55375,56 +55516,54 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             record.source = source; record.direction = direction; record.range = range;
             record.transaction = internalsFor(source).index ? source.objectStore.transaction : source.transaction;
             record.request = null;
-            record.gotValue = false; record.position = -1; record.records = null;
+            record.gotValue = false; record.position = record.storePosition = null;
             record.key = undefined; record.primaryKey = undefined; record.value = undefined;
         }
         get source() { return idbCursorRecord(this).source; }
         get direction() { return idbCursorRecord(this).direction; }
         get request() { return idbCursorRecord(this).request; }
-        get key() {
-            const record = idbCursorRecord(this);
-            if (!record.gotValue) throw idbException("InvalidStateError", "The cursor has no current value.");
-            return record.key;
-        }
-        get primaryKey() {
-            const record = idbCursorRecord(this);
-            if (!record.gotValue) throw idbException("InvalidStateError", "The cursor has no current value.");
-            return record.primaryKey;
-        }
-        continue(key) {
+        // The got-value flag gates operations. The public key and value
+        // change only when the next iteration runs, even while advancing.
+        get key() { return idbCursorRecord(this).key; }
+        get primaryKey() { return idbCursorRecord(this).primaryKey; }
+        continue(key = undefined) {
             const record = idbCursorRecord(this);
             idbRequireActive(record.transaction);
+            cursorSourceCheck(record);
             if (!record.gotValue) throw idbException("InvalidStateError", "The cursor is already advancing.");
-            let target = null;
-            if (arguments.length && key !== undefined) {
-                target = idbKey(key);
-                const compared = idbCompare(target, idbKey(record.key));
-                if ((record.direction.startsWith("next") && compared <= 0) ||
-                    (record.direction.startsWith("prev") && compared >= 0))
-                    throw idbException("DataError", "The continuation key does not advance the cursor.");
-            }
-            record.gotValue = false;
-            idbQueueRequest(this, () => cursorIterate.call(this, 1, target), record.request);
+            cursorContinue(this, record, 1, key, null);
+        }
+        continuePrimaryKey(key, primaryKey) {
+            const record = idbCursorRecord(this);
+            if (arguments.length < 2) throw new TypeError("Two keys required.");
+            idbRequireActive(record.transaction);
+            cursorSourceCheck(record);
+            if (!internalsFor(record.source).index || (record.direction !== "next" && record.direction !== "prev"))
+                throw idbException("InvalidAccessError", "A non-unique index cursor is required.");
+            if (!record.gotValue) throw idbException("InvalidStateError", "The cursor is already advancing.");
+            cursorContinue(this, record, 1, key, {value:primaryKey});
         }
         advance(count) {
             const record = idbCursorRecord(this);
-            count = Number(count);
-            if (!Number.isInteger(count) || count <= 0 || count > 4294967295) throw new TypeError("Cursor advance count must be a positive unsigned long.");
+            count = floor(+count);
+            if (!(count > 0 && count <= 4294967295)) throw new TypeError("Cursor advance count must be a positive unsigned long.");
             idbRequireActive(record.transaction);
+            cursorSourceCheck(record);
             if (!record.gotValue) throw idbException("InvalidStateError", "The cursor is already advancing.");
-            record.gotValue = false;
-            idbQueueRequest(this, () => cursorIterate.call(this, count), record.request);
+            cursorContinue(this, record, count, undefined, null);
         }
         delete() {
             const record = idbCursorRecord(this);
             idbRequireActive(record.transaction);
             if (record.transaction.mode === "readonly") throw idbException("ReadOnlyError", "The transaction is read-only.");
-            if (!record.gotValue) throw idbException("InvalidStateError", "The cursor has no current value.");
-            const key = idbKey(record.primaryKey);
+            cursorSourceCheck(record);
+            if (!record.gotValue || !record.withValue) throw idbException("InvalidStateError", "The cursor has no current value.");
+            const key = record.storePosition || record.position;
             return idbQueueRequest(this, () => {
                 const store = idbStoreForHandle(internalsFor(record.source).index
                     ? record.source.objectStore : record.source);
                 store.records = listFilter(store.records,(item) => idbCompare(item.key, key) !== 0);
+                internalsFor(store).cursorOrders = null;
                 return undefined;
             });
         }
@@ -55434,10 +55573,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (arguments.length < 1) throw new TypeError("IDBCursor.update requires a value.");
             idbRequireActive(record.transaction);
             if (record.transaction.mode === "readonly") throw idbException("ReadOnlyError", "The transaction is read-only.");
+            cursorSourceCheck(record);
             if (!record.gotValue || !record.withValue)
                 throw idbException("InvalidStateError", "The cursor cannot update a value.");
             const store = internalsFor(record.source).index ? record.source.objectStore : record.source;
-            const storeRecord = idbStoreForHandle(store), primaryKey = idbKey(record.primaryKey);
+            const storeRecord = idbStoreForHandle(store), primaryKey = record.storePosition || record.position;
             const snapshot = idbCloneValue(record.transaction, value, storeRecord.keyPath !== null);
             if (storeRecord.keyPath !== null) {
                 // In-line keys: the clone's key must equal the effective key.
@@ -55466,7 +55606,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get value() {
             const record = idbCursorRecord(this);
             if (!record.withValue) throw new TypeError("Illegal IDBCursorWithValue invocation");
-            if (!record.gotValue) throw idbException("InvalidStateError", "The cursor has no current value.");
             return record.value;
         }
     }
@@ -55556,6 +55695,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const transactionRecord = internalsFor(transaction);
             const index = listFindIndex(transactionRecord.data.stores,(store) => store.name === name);
             if (index < 0) throw idbException("NotFoundError", "The object store does not exist.");
+            const handle = transactionRecord.handles.get(name);
+            if (handle) internalsFor(handle).deleted = true;
+            transactionRecord.handles.delete(name);
             listSplice(transactionRecord.data.stores,index,1);
             transactionRecord.scope = listFilter(transactionRecord.scope,(item) => item !== name);
         }
@@ -55624,13 +55766,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             idbOpenFailure(request, idbException("AbortError", "The connection was closed before its upgrade."));
             return;
         }
-        const data = idbLoadData(name) || idbDefaultData();
+        const encoded = __storage_get(idbDataKind, name);
+        const data = idbParseData(encoded) || idbDefaultData();
         idbNormalizeLegacyGenerators(data, null);
         data.version = version;
         const transaction = new IDBTransaction(idbToken, connection,
             listMap(data.stores,(store) => store.name), "versionchange", "default", 0, data, request);
         connectionRecord.upgrade = transaction;
         const transactionRecord = internalsFor(transaction);
+        transactionRecord.base = encoded;
         transactionRecord.state = "inactive";
         queueDatabaseTask(() => {
             if (transactionRecord.state === "finished") return;

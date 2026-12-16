@@ -65497,6 +65497,72 @@ mod tests {
     }
 
     #[test]
+    fn indexed_db_cursor_positions_and_metadata_across_writes_and_abort() {
+        // IndexedDB #iterate-a-cursor, #index-handle-construct,
+        // #abort-upgrade-transaction. The exposed key is mutable, but its
+        // mutation must never alter the cursor's logical position.
+        platform_fixture_in_window_and_worker(
+            "database cursors and rollback",
+            r#"
+            const wait = r => new Promise((resolve,reject)=>{
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+            });
+            const name="live-cursor", open=indexedDB.open(name,1);
+            open.onupgradeneeded=()=>{
+                const store=open.result.createObjectStore("items");
+                const index=store.createIndex("byValue","v");
+                check(index===store.index("byValue"),"index identity");
+                for (let i=0;i<6;i++) store.put({v:i<4?"a":"b"},[i]);
+            };
+            const db=await wait(open);
+            const tx=db.transaction("items","readwrite"), store=tx.objectStore("items");
+            const index=store.index("byValue"), request=index.openCursor();
+            const cursor=await wait(request);
+            cursor.primaryKey[0]=40;
+            cursor.delete();
+            cursor.continuePrimaryKey("a",[2]);
+            check(cursor.primaryKey[0]===40,"previous result during continue");
+            check((await wait(request))===cursor && cursor.primaryKey[0]===2,"primary-key seek");
+            cursor.update({v:"z"});
+            cursor.continue();
+            await wait(request);
+            check(cursor.primaryKey[0]===3,"deleted and moved records");
+            cursor.advance(3);
+            await wait(request);
+            check(cursor.key==="z" && cursor.primaryKey[0]===2,"updated key reappears");
+            check((await wait(store.get([0])))===undefined,"delete used original key");
+            const reverse=index.openKeyCursor(undefined,"prevunique");
+            const last=await wait(reverse);
+            last.continue();
+            await wait(reverse);
+            check(last.key==="b" && last.primaryKey[0]===4,"first unique record in reverse");
+            throws(()=>last.delete(),"InvalidStateError","key-only delete");
+            db.close();
+
+            const upgrade=indexedDB.open(name,2);
+            upgrade.onupgradeneeded=()=>{
+                const db=upgrade.result, tx=upgrade.transaction;
+                const old=tx.objectStore("items"), original=old.index("byValue");
+                original.name="renamed"; old.name="old";
+                db.deleteObjectStore("old");
+                const fresh=db.createObjectStore("items");
+                const replacement=fresh.createIndex("byValue","other");
+                check(old!==fresh && original!==replacement,"different identities");
+                throws(()=>original.get("x"),"InvalidStateError","deleted index");
+                tx.abort();
+                check(old.name==="items" && original.name==="byValue" && old.indexNames[0]==="byValue" &&
+                    fresh.indexNames.length===0 && tx.objectStoreNames.length===1,"synchronous rollback");
+                throws(()=>original.get("x"),"TransactionInactiveError","restored index");
+                throws(()=>replacement.get("x"),"InvalidStateError","replacement removed");
+            };
+            await rejects(wait(upgrade),"AbortError","rollback");
+            await wait(indexedDB.deleteDatabase(name));
+            "#,
+        );
+    }
+
+    #[test]
     fn indexed_db_follows_the_standard_in_windows_and_workers() {
         // Indexed Database 3 (local w3c/IndexedDB@f704918) is [Exposed=(Window,Worker)]:
         // #factory-interface, #request-construct (request -> transaction ->
