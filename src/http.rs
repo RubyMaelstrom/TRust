@@ -12238,7 +12238,15 @@ fn collect_image_urls_for_boxes(
         // `<img src>` and `<video poster>` (the poster renders as the video's
         // clickable thumbnail) both feed the decode pipeline.
         let selected = (tag == Some("img"))
-            .then(|| crate::responsive_image::select(dom, id, base, viewport, device_pixel_ratio))
+            .then(|| {
+                crate::responsive_image::requested_or_select(
+                    dom,
+                    id,
+                    base,
+                    viewport,
+                    device_pixel_ratio,
+                )
+            })
             .flatten()
             .filter(crate::responsive_image::loadable_source);
         // An inline SVG is not fetched: its image is its own serialization,

@@ -2587,7 +2587,7 @@ impl Builder<'_> {
     /// density, picture ordering, media/type filtering, and dimension hints for
     /// discovery, layout, and the live `currentSrc` API.
     fn image_src(&self, id: NodeId) -> Option<crate::responsive_image::SelectedImage> {
-        let selected = crate::responsive_image::select(
+        let selected = crate::responsive_image::requested_or_select(
             self.dom,
             id,
             self.base,

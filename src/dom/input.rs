@@ -117,6 +117,9 @@ pub(super) struct InputValue {
 /// creation (DOM #concept-element-is-value) that serialization writes.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ElementState {
+    /// The URL, density and dimension source chosen when a live img's
+    /// request was created. Changes to the base URL do not reselect it.
+    pub(super) image: Option<Box<crate::responsive_image::SelectedImage>>,
     /// HTML #attr-nonce. None reads the untouched content attribute.
     pub(super) nonce: Option<String>,
     pub(super) duplicate_attributes: bool,
@@ -190,6 +193,7 @@ pub(super) const MUTED_DEPENDENCY: &str = "\0muted";
 impl ElementState {
     fn is_default(&self) -> bool {
         self.nonce.is_none()
+            && self.image.is_none()
             && !self.duplicate_attributes
             && !self.link_explicitly_enabled
             && self.script_line == 0
@@ -217,6 +221,9 @@ impl ElementState {
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.nonce.as_ref().map_or(0, String::capacity)
+            + self.image.as_ref().map_or(0, |image| {
+                std::mem::size_of_val(image.as_ref()) + image.source.capacity()
+            })
             + self.raw_value.as_ref().map_or(0, String::capacity)
             + self.is_value.as_ref().map_or(0, String::capacity)
             + self.custom_states.capacity() * std::mem::size_of::<String>()

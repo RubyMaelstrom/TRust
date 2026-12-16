@@ -41,6 +41,20 @@ enum DescriptorState {
     AfterDescriptor,
 }
 
+/// Use the request created by the live document. Static documents
+/// select on demand. A new relevant mutation calls the selector directly.
+pub(crate) fn requested_or_select(
+    dom: &Dom,
+    img: NodeId,
+    page_url: &Url,
+    viewport: Viewport,
+    device_pixel_ratio: f32,
+) -> Option<SelectedImage> {
+    dom.requested_image(img)
+        .cloned()
+        .or_else(|| select(dom, img, page_url, viewport, device_pixel_ratio))
+}
+
 /// Select an image using the current viewport and device pixel ratio.
 ///
 /// HTML #select-an-image-source (c4aab9ee4477) selects the least dense

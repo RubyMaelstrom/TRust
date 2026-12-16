@@ -345,7 +345,7 @@ pub(super) fn call<'s>(
         let dom = state.dom.borrow();
         if dom.is_valid(id) {
             (
-                crate::responsive_image::select(
+                crate::responsive_image::requested_or_select(
                     &dom,
                     id,
                     &client,

@@ -17087,6 +17087,75 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn image_selection_precedes_lazy_resumption_and_requires_an_active_document() {
+            let server = crate::http::referer_server::Server::start_async(|path| async move {
+                if path == "/hang.png" {
+                    std::future::pending::<()>().await;
+                }
+                ("image/png".into(), String::new(), crate::img::red_png())
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><template><img></template>
+                <button>keep</button><output>start</output><img id=slow src="/hang.png">
+                <script>
+                  const output=document.querySelector("output");
+                  const parsed = new DOMParser().parseFromString("<img>", "text/html").querySelector("img");
+                  const inert = document.querySelector("template").content.querySelector("img");
+                  parsed.src="/adopt.png";
+                  inert.src="/inert.png";
+                  document.getElementById("slow").src="";
+                  const img = new Image();
+                  img.loading="lazy";
+                  history.pushState(null,"","/old/");
+                  img.src="original.png";
+                  window.onload = async () => {
+                    if (inert.currentSrc || parsed.currentSrc) return;
+                    history.pushState(null,"","/new/");
+                    document.adoptNode(parsed);
+                    img.loading="eager";
+                    await Promise.all([img.decode(),parsed.decode()]);
+                    output.textContent=[img.currentSrc,parsed.currentSrc].map(u=>new URL(u).pathname).join();
+                  };
+                </script>"#;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let mut latest = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(12), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome } => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            latest = html;
+                            if latest.contains(">/old/original.png,/adopt.png</output>") {
+                                return;
+                            }
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                panic!("page ended before load: {latest}");
+            })
+            .await;
+            let requests = server.log.lock().unwrap();
+            assert!(result.is_ok(), "{requests:?} {latest}");
+            assert!(requests.iter().any(|(path, _)| path == "/old/original.png"));
+            assert!(
+                !requests
+                    .iter()
+                    .any(|(path, _)| path == "/inert.png" || path == "/new/original.png")
+            );
+        }
+
+        #[tokio::test]
         async fn image_decode_settles_with_the_current_request() {
             // WHATWG HTML #dom-img-decode (local snapshot e5071a20): decode()
             // resolves with undefined once the current request is completely
@@ -39045,19 +39114,36 @@ fn host_image_current_src<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let (_, viewport, density) = host_layout_environment(ctx);
-    let base = request_client_url(ctx);
-    let dom = host_dom(ctx);
-    let dom = dom.borrow();
-    let Some(id) = host_arg_node(&dom, args, 0) else {
-        return Ok(ctx.string(String::new()));
+    let (selected, id, dom) = {
+        let state = ctx.host::<HostState>().expect("image host");
+        let dom = state.dom.borrow();
+        let Some(id) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Null);
+        };
+        // HTML #fully-active, #updating-the-image-data. A document
+        // without a navigable (e.g. template contents or DOMParser)
+        // waits for activation. Adoption starts a new update.
+        let Some(owner) = node_window_context(state, &dom, id) else {
+            return Ok(Value::Null);
+        };
+        let base = state.window_request_urls.get(&owner).unwrap_or(&state.base);
+        (
+            crate::responsive_image::select(
+                &dom,
+                id,
+                base,
+                state.viewport.get(),
+                state.device_pixel_ratio.get(),
+            ),
+            id,
+            state.dom.clone(),
+        )
     };
-    Ok(
-        crate::responsive_image::select(&dom, id, &base, viewport, density).map_or_else(
-            || ctx.string(String::new()),
-            |selected| ctx.string(selected.source),
-        ),
-    )
+    let source = selected
+        .as_ref()
+        .map_or_else(String::new, |image| image.source.clone());
+    dom.borrow_mut().set_requested_image(id, selected);
+    Ok(ctx.string(source))
 }
 
 /// CSSOM View #dom-range-getclientrects. This is layout geometry in

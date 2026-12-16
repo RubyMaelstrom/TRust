@@ -15528,6 +15528,27 @@ impl Dom {
         }
     }
 
+    /// HTML #updating-the-image-data. The lazy resumption steps start
+    /// at Fetch, after URL resolution and source selection have run.
+    pub(crate) fn set_requested_image(
+        &mut self,
+        id: NodeId,
+        selected: Option<crate::responsive_image::SelectedImage>,
+    ) {
+        if let Some(image) = selected {
+            self.element_states.entry(id).or_default().image = Some(Box::new(image));
+        } else if let Some(state) = self.element_states.get_mut(&id) {
+            state.image = None;
+        }
+    }
+
+    pub(crate) fn requested_image(
+        &self,
+        id: NodeId,
+    ) -> Option<&crate::responsive_image::SelectedImage> {
+        self.element_states.get(&id)?.image.as_deref()
+    }
+
     /// Queue an `img`'s relevant mutation for the page actor's next "update
     /// the image data" (see `created_images`). A creation or adoption already
     /// queued for it runs the same update.

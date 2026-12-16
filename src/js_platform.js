@@ -20866,7 +20866,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!state) {
             state = {
                 generation: 0, current: null, url: "", pending: false, broken: false, lazy: null,
-                request: "unavailable", decodes: null, selecting: 0,
+                request: "unavailable", decodes: null, selecting: 0, releaseDelay: null,
             };
             imageApply(imageSet, imageSlots, [image, state]);
         }
@@ -20888,6 +20888,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.selecting = 0;
             const id = nodeIds.get(image);
             const source = __image_current_src(id);
+            // No request is created for an inactive document. If it
+            // gains a navigable, a newer update supersedes this one.
+            if (source === null) {
+                state.pending = false;
+                attachEarlyImageDecodes(image, state);
+                return;
+            }
             if (environment && (!source || source === state.url)) {
                 state.pending = false;
                 return;
@@ -20905,7 +20912,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const hasSource = contentAttribute(id, "src") !== null ||
                 contentAttribute(id, "srcset") !== null || imageInPicture(image);
             if (!state.current) state.url = source;
+            const previous = state.releaseDelay;
+            state.releaseDelay = null;
             let delayed = false;
+            const release = function () {
+                if (!delayed) return;
+                delayed = false;
+                if (state.releaseDelay === release) state.releaseDelay = null;
+                releaseImageLoadDelay();
+            };
             // A newer src assignment supersedes old completions, including
             // failures.
             const complete = function (result) {
@@ -20929,7 +20944,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         }
                     }
                 } finally {
-                    if (delayed) releaseImageLoadDelay();
+                    release();
                 }
             };
             // HTML #img-load: the networking task that completes a fetched
@@ -20940,13 +20955,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (networking && result) complete(result);
                 else imageTask(function () { complete(result); }, 0);
             };
-            if (!source) { finish(null); return; }
+            if (!source) { finish(null); if (previous) previous(); return; }
             // "Let delay load event be true if the img's lazy loading
             // attribute is in the Eager state" (scripting is enabled here).
             const lazy = !environment && imageWillLazyLoad(image);
             const fetchImage = function () {
                 if (state.generation !== generation) return;
-                if (!lazy) { delayed = true; imageLoadDelays++; }
+                if (!lazy) { delayed = true; state.releaseDelay = release; imageLoadDelays++; }
                 let request;
                 const navigation = internalsOf(image).mediaDocument;
                 if (navigation) internalsFor(image).mediaDocument = null;
@@ -20964,9 +20979,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 state.lazy = fetchImage;
                 startLazyImage(image);
                 imageNative("lazy", source);
-                return;
+            } else {
+                fetchImage();
             }
-            fetchImage();
+            // HTML #abort-the-image-request. A superseded fetch no
+            // longer delays load, even when other consumers share it.
+            if (previous) previous();
         });
     }
     // HTML #when-to-obtain-images: images the parser, fragment parsing or
