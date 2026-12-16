@@ -381,6 +381,9 @@ pub(crate) struct WebRequestOptions {
     pub priority: &'static str,
     pub reload_navigation: bool,
     pub history_navigation: bool,
+    /// HTML #snapshotting-target-snapshot-params. A popup can inherit
+    /// restrictions even when its response has no sandbox directive.
+    pub(crate) popup_sandboxed: bool,
     pub replaces_client_id: String,
     pub response_body: ResponseBodyPolicy,
     pub embedder_policy: cross_origin::EmbedderPolicy,
@@ -435,6 +438,7 @@ impl Default for WebRequestOptions {
             priority: "auto",
             reload_navigation: false,
             history_navigation: false,
+            popup_sandboxed: false,
             replaces_client_id: String::new(),
             response_body: ResponseBodyPolicy::default(),
             embedder_policy: Default::default(),
@@ -2712,6 +2716,7 @@ pub(crate) async fn fetch_navigation_with_type(
         navigation_type,
         replaces_client_id,
         false,
+        false,
     )
     .await
     .map(|(response, _)| response)
@@ -2727,8 +2732,10 @@ pub(crate) async fn fetch_navigation_response(
     navigation_type: NavigationType,
     replaces_client_id: &str,
     stream: bool,
+    popup_sandboxed: bool,
 ) -> Result<(Response, Option<BodyStream>), String> {
     let mut request = navigation_request(url.clone(), body, initiator);
+    request.web.popup_sandboxed = popup_sandboxed;
     request.web.reload_navigation = navigation_type == NavigationType::Reload;
     request.web.history_navigation = navigation_type == NavigationType::BackForward;
     request.web.replaces_client_id = replaces_client_id.to_owned();
@@ -2763,15 +2770,22 @@ async fn fetch_navigation_exchange(
     stream: bool,
 ) -> Result<(Response, Option<BodyStream>), String> {
     let mut body = None;
-    fetch_with_timing_into(
+    match fetch_with_timing_into(
         request,
         Default::default(),
         stream.then_some(&mut body),
         request.web.response_body,
     )
     .await
-    .map(|details| (details.response, body))
-    .map_err(|error| error.message)
+    {
+        Ok(details) => Ok((details.response, body)),
+        // An enforced policy failure replaces the current document.
+        // It cannot initiate an HTTPS-to-HTTP fallback.
+        Err(error) => match error.blocked_navigation {
+            Some(url) => Ok((blocked_navigation_response(&url), None)),
+            None => Err(error.message),
+        },
+    }
 }
 
 /// A process-global monotonic origin shared by every trace line (network
@@ -2821,6 +2835,7 @@ pub(crate) async fn fetch_with_metadata(
 /// preconditions. An HTTP cache miss records the failure without transport times.
 #[derive(Debug)]
 pub(crate) struct TimedFetchError {
+    blocked_navigation: Option<Box<Url>>,
     pub message: String,
     pub timing: Option<Box<FetchTiming>>,
 }
@@ -2829,6 +2844,7 @@ impl From<String> for TimedFetchError {
     fn from(message: String) -> Self {
         Self {
             message,
+            blocked_navigation: None,
             timing: None,
         }
     }
@@ -2838,6 +2854,7 @@ impl TimedFetchError {
     fn network(message: String, start: f64) -> Self {
         Self {
             message,
+            blocked_navigation: None,
             timing: Some(Box::new(FetchTiming {
                 start_time: start,
                 fetch_start: start,
@@ -3788,15 +3805,21 @@ async fn fetch_redirecting_inner(
                 .map(|value| value.trim().to_string())
                 .collect(),
         );
+        // HTML #create-navigation-params-by-fetching checks the union
+        // of the snapshot and CSP flags before following *each* redirect.
         if top_level
-            && sandbox::Sandbox::headers(&response.headers).bits() != 0
+            && (request.web.popup_sandboxed
+                || sandbox::Sandbox::headers(&response.headers).bits() != 0)
             && opener::Value::obtain(&response.headers, potentially_trustworthy(&response.url))
                 != opener::Value::UnsafeNone
         {
-            return Err(TimedFetchError::network(
-                "Sandboxed response cannot set Cross-Origin-Opener-Policy".into(),
-                navigation_start,
-            ));
+            return Err(TimedFetchError {
+                blocked_navigation: Some(Box::new(response.url)),
+                ..TimedFetchError::network(
+                    "Sandboxed response cannot set Cross-Origin-Opener-Policy".into(),
+                    navigation_start,
+                )
+            });
         }
         let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
         if !redirect
@@ -11767,6 +11790,21 @@ pub fn blob_navigation_response(
     Ok(response)
 }
 
+/// HTML #navigate-ua-inline. A network error has status zero. Only
+/// expose the user agent's own plain text, with no executable document,
+/// reserved client, response headers, or author-controlled content.
+pub(crate) fn blocked_navigation_response(url: &Url) -> Response {
+    let mut response = local_navigation_response(
+        url,
+        "text/plain;charset=UTF-8".into(),
+        b"Navigation blocked. A sandboxed page cannot set a restrictive Cross-Origin-Opener-Policy.".to_vec(),
+        String::new(),
+        crate::referrer_policy::ReferrerPolicy::NoReferrer,
+    );
+    response.status = 0;
+    response
+}
+
 fn local_navigation_response(
     url: &Url,
     content_type: String,
@@ -14229,6 +14267,76 @@ mod tests {
         assert_eq!(server.referer("/frame.html"), Some(full.clone()));
         assert_eq!(server.referer("/frame.css"), Some(None));
         assert_eq!(server.referer("/sprite.svg"), Some(full));
+    }
+
+    #[tokio::test]
+    async fn cross_origin_opener_policy_checks_inherited_and_response_sandbox_before_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let destination = referer_server::Server::start(|_| {
+            ("text/plain".into(), String::new(), b"arrived".to_vec())
+        })
+        .await;
+        for (i, (popup, csp, policy, blocked)) in [
+            (true, "", "same-origin", true),
+            (
+                false,
+                "sandbox allow-same-origin",
+                "same-origin-allow-popups",
+                true,
+            ),
+            (false, "sandbox", "noopener-allow-popups", true),
+            (true, "", "unsafe-none", false),
+            (false, "", "same-origin", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                Url::parse(&format!("http://{}/start", listener.local_addr().unwrap())).unwrap();
+            let target = format!("{}/{i}", destination.base);
+            let redirect = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let mut n = 0;
+                while !request[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let count = socket.read(&mut request[n..]).await.unwrap();
+                    assert_ne!(count, 0);
+                    n += count;
+                }
+                let fields = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nCross-Origin-Opener-Policy: {policy}\r\nContent-Security-Policy: {csp}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(fields.as_bytes()).await.unwrap();
+            });
+            let mut request = navigation_request(url.clone(), None, None);
+            request.web.popup_sandboxed = popup;
+            let (response, stream) = fetch_navigation_exchange(&request, true).await.unwrap();
+            redirect.await.unwrap();
+            assert_eq!(
+                destination.referer(&format!("/{i}")).is_none(),
+                blocked,
+                "case {i}"
+            );
+            if blocked {
+                assert_eq!(response.status, 0);
+                assert_eq!(response.url, url);
+                assert!(
+                    stream.is_none()
+                        && response.service_client.is_none()
+                        && response.internal.is_none()
+                );
+                assert!(response.content_type.starts_with("text/plain"));
+                assert!(
+                    response
+                        .headers
+                        .iter()
+                        .all(|(k, _)| k == "content-type" || k == "content-length")
+                );
+            } else {
+                assert_eq!(response.status, 200);
+            }
+        }
     }
 
     #[tokio::test]

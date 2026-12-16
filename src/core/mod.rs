@@ -4274,12 +4274,20 @@ impl BrowserController {
                     .pending
                     .as_deref()
                     .and_then(|snapshot| url.and_then(|url| snapshot.swap(url, crossed)));
-                let previous_navigation = self.navigation.complete(url, crossed);
-                self.end_live_page(if url.is_some() && previous_navigation.is_some() {
-                    PageEnd::Swap(destination)
+                let error_document =
+                    matches!(&document, FetchedDocument::Http(response) if response.status == 0);
+                let previous_navigation = if error_document {
+                    self.navigation.complete_error()
                 } else {
-                    PageEnd::Unload
-                });
+                    self.navigation.complete(url, crossed)
+                };
+                self.end_live_page(
+                    if !error_document && url.is_some() && previous_navigation.is_some() {
+                        PageEnd::Swap(destination)
+                    } else {
+                        PageEnd::Unload
+                    },
+                );
                 self.awaiting_dom_content_loaded = live.is_some() && before_dom_content_loaded;
                 let page = BrowserPage {
                     status: fetched_status(&pending.target, &document),
@@ -5992,6 +6000,7 @@ async fn fetch_protocol_interactive(
         ))));
     }
     if let Link::Http(url) = target {
+        let popup_sandboxed = window_environment.borrow().traversable.popup_sandbox.bits() != 0;
         let (mut response, body) = if let Some(source) = initiator
             && let Some(script) = source.script_document.as_ref()
         {
@@ -6015,16 +6024,23 @@ async fn fetch_protocol_interactive(
                 intent.timing_type(),
                 replaces_client_id,
                 stream_new_document && group.is_none() && matches!(url.scheme(), "http" | "https"),
+                popup_sandboxed,
             )
             .await?
         };
-        // HTML #create-navigation-params-by-fetching. A sandboxed
-        // auxiliary cannot navigate to a restrictive opener policy.
-        if window_environment.borrow().traversable.popup_sandbox.bits() != 0
-            && http::opener::Policy::for_response(&response).value
-                != http::opener::Value::UnsafeNone
+        // Network responses were checked before each redirect. Check
+        // locally generated responses too, before admitting any scripts.
+        if response.status == 0
+            || popup_sandboxed
+                && http::opener::Policy::for_response(&response).value
+                    != http::opener::Value::UnsafeNone
         {
-            return Err("Sandboxed popup cannot set Cross-Origin-Opener-Policy".into());
+            if response.status != 0 {
+                response = http::blocked_navigation_response(&response.url);
+            }
+            return Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
+                response,
+            ))));
         }
         if let Some(timing) = response.timing.as_mut() {
             timing.navigation_type = intent.timing_type();
@@ -6177,6 +6193,9 @@ fn fetched_status(target: &Link, document: &FetchedDocument) -> String {
     match document {
         FetchedDocument::Http(_) if matches!(target, Link::Gopher(_)) => {
             format!("{target} · Gopher document")
+        }
+        FetchedDocument::Http(response) if response.status == 0 => {
+            format!("{} — navigation blocked", response.url)
         }
         FetchedDocument::Http(response) => {
             let media = response.content_type.split(';').next().unwrap_or("").trim();
@@ -7193,6 +7212,32 @@ mod tests {
         popup.close();
         main.close();
         (result, address)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_origin_opener_policy_blocked_popup_disconnects_without_running_response() {
+        let server = crate::http::referer_server::Server::start(|path| {
+            let (html, fields) = match path {
+                "/opener" => (r#"<!doctype html><iframe src="/frame" sandbox="allow-popups allow-scripts allow-same-origin"></iframe>"#, ""),
+                "/frame" => (r#"<!doctype html><script>
+                    const w=open("/blocked");
+                    const timer=setInterval(()=>{
+                        if(w && w.closed){
+                            clearInterval(timer);
+                            fetch("/observed/closed");
+                        }
+                    },25);
+                </script>"#, ""),
+                "/blocked" => (r#"<!doctype html><script>fetch("/observed/executed")</script>"#, "Cross-Origin-Opener-Policy: same-origin\r\n"),
+                _ => ("", ""),
+            };
+            ("text/html;charset=utf-8".into(), fields.into(), html.as_bytes().to_vec())
+        }).await;
+        let (result, url) = observe_popup_result(&server, "blocked popup").await;
+        assert_eq!(result, "/observed/closed");
+        assert!(server.referer("/blocked").is_some());
+        assert_eq!(url, format!("{}/blocked", server.base));
+        assert!(server.referer("/observed/executed").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

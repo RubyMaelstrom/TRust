@@ -258,6 +258,13 @@ impl Cursor {
         Some(snapshot)
     }
 
+    /// HTML #navigate-ua-inline. An inline failure has an opaque origin.
+    /// Neither the requested URL's origin nor the previous group can be
+    /// used for this next history slot.
+    pub(crate) fn complete_error(&mut self) -> Slot {
+        std::mem::take(self).current
+    }
+
     pub(crate) fn complete(&mut self, url: Option<&Url>, crossed: bool) -> Slot {
         let pending = self.pending.take();
         if url.is_some()
