@@ -365,40 +365,40 @@ enum InsertedKind {
     },
 }
 
-/// DOM strings (text, attributes, CSSOM values) live as TRust JS engine text (see
-/// `trust_js_backend::host_arg_string`): a character in U+10F800..=U+10FFFF is the pair of
-/// private-use scalars that encodes its surrogate pair, and a lone surrogate is one such scalar.
-/// For display, combine each pair into the character it encodes. A single scalar is left as it
-/// is: documents built without the script boundary may hold that real private-use character.
-pub(crate) fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
-    const HIGH: std::ops::RangeInclusive<u32> = 0x10F800..=0x10FBFF;
-    const LOW: std::ops::RangeInclusive<u32> = 0x10FC00..=0x10FFFF;
-    if !text.as_bytes().contains(&0xF4) {
-        return std::borrow::Cow::Borrowed(text);
+/// DOM storage uses TRust JS engine text. Only convert it back to scalar
+/// values at a Unicode consumer (rendering or external serialization).
+/// DOMString getters and HTML fragment serialization retain every code unit.
+pub(crate) fn display_text(text: &str) -> Cow<'_, str> {
+    trust_js::embed::engine_to_text(text)
+}
+
+fn presentation_text(text: String) -> String {
+    match display_text(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(decoded) => decoded,
     }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut changed = false;
-    while let Some(c) = chars.next() {
-        let high = c as u32;
-        if HIGH.contains(&high)
-            && let Some(&next) = chars.peek()
-            && LOW.contains(&(next as u32))
-            && let Some(character) =
-                char::from_u32(0x10000 + ((high - 0x10F800) << 10) + (next as u32 - 0x10FC00))
-        {
-            chars.next();
-            out.push(character);
-            changed = true;
-            continue;
-        }
-        out.push(c);
+}
+
+/// HTML #numeric-character-reference-end-state and #flush-code-points-consumed-as-a-character-reference.
+/// The tokenizer's input is already in DOM storage form. Only a newly
+/// synthesized scalar in the engine's surrogate range requires expansion.
+/// At the sink a literal lone UTF-16 unit and an unencoded reference
+/// would be indistinguishable. Two-scalar named references never use
+/// this range. Keep the common path allocation-free.
+fn reference_pair(c: char) -> Option<[char; 2]> {
+    if c < '\u{10f800}' {
+        return None;
     }
-    if changed {
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
+    let mut bytes = [0; 4];
+    let encoded = trust_js::embed::text_to_engine(c.encode_utf8(&mut bytes));
+    let mut units = encoded.chars();
+    Some([units.next()?, units.next()?])
+}
+
+fn html_parse_opts() -> ParseOpts {
+    let mut opts = ParseOpts::default();
+    opts.tokenizer.expand_reference = Some(reference_pair);
+    opts
 }
 
 /// Engine text (see `display_text`) with every lone surrogate replaced by
@@ -4649,7 +4649,7 @@ impl Dom {
 
     /// Parse a full HTML document into a fresh arena.
     pub fn parse_document(html: &str) -> Self {
-        Self::parse_html_document(html, true)
+        Self::parse_html_document(&trust_js::embed::text_to_engine(html), true)
     }
 
     /// `parse_document` into an arena of a browsing context group, whose
@@ -4659,7 +4659,13 @@ impl Dom {
         html: &str,
         ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Self {
-        Self::parse_html_document_from(html, true, true, ids, None)
+        Self::parse_html_document_from(
+            &trust_js::embed::text_to_engine(html),
+            true,
+            true,
+            ids,
+            None,
+        )
     }
 
     fn parse_html_document(html: &str, allow_declarative_shadow_roots: bool) -> Self {
@@ -4691,7 +4697,7 @@ impl Dom {
             allow_declarative_shadow_roots,
             live_effects: None,
         };
-        let mut opts = ParseOpts::default();
+        let mut opts = html_parse_opts();
         opts.tree_builder.scripting_enabled = scripting;
         opts.tree_builder.sink_checks_form_attribute = true;
         let mut parser = html5ever::parse_document(sink, opts);
@@ -13888,7 +13894,8 @@ impl Dom {
         html: &str,
         base: &str,
     ) -> Option<NodeId> {
-        let doc = Dom::parse_document(html);
+        // host_load_frame supplies a DOMString, already in storage form.
+        let doc = Dom::parse_html_document(html, true);
         self.install_parsed_frame_document(frame, &doc, base, false)
     }
 
@@ -14443,7 +14450,12 @@ impl Dom {
     /// this arena, detached).
     pub fn parse_fragment_into(&mut self, context_tag: &str, html: &str) -> Vec<NodeId> {
         let context = QualName::new(None, ns!(html), context_tag.to_ascii_lowercase().into());
-        self.parse_fragment_with(context, Vec::new(), html, true)
+        self.parse_fragment_with(
+            context,
+            Vec::new(),
+            &trust_js::embed::text_to_engine(html),
+            true,
+        )
     }
 
     /// HTML #html-fragment-parsing-algorithm with `context` as the fragment
@@ -14456,7 +14468,7 @@ impl Dom {
     /// content context.
     pub fn parse_fragment_in(&mut self, context: Option<NodeId>, html: &str) -> Vec<NodeId> {
         let scripting = context.is_none_or(|id| self.scripting_enabled_for(id));
-        self.parse_html_fragment_for(context, html, scripting)
+        self.parse_html_fragment_for(context, &trust_js::embed::text_to_engine(html), scripting)
     }
 
     /// The HTML fragment parsing algorithm with the given scripting state;
@@ -14648,7 +14660,7 @@ impl Dom {
         // mode is Inert, or Disabled when scripting is disabled for the
         // context's node document; a noscript context starts in RAWTEXT
         // unless it is Disabled.
-        let mut opts = ParseOpts::default();
+        let mut opts = html_parse_opts();
         opts.tree_builder.scripting_enabled = scripting;
         opts.tree_builder.fragment_run_scripts = options.run_scripts;
         if let Some(mode) = options.quirks {
@@ -14700,7 +14712,11 @@ impl Dom {
         html: &str,
         declarative_shadow_roots: bool,
     ) -> NodeId {
-        self.parse_document_filtered(html, declarative_shadow_roots, None)
+        self.parse_document_filtered(
+            &trust_js::embed::text_to_engine(html),
+            declarative_shadow_roots,
+            None,
+        )
     }
 
     pub(crate) fn parse_document_filtered(
@@ -15058,7 +15074,7 @@ impl Dom {
             });
         }
         self.serialize_node_inner(root, None, MarkupMode::Layout, &mut out);
-        out
+        presentation_text(out)
     }
 
     /// Serialize for JavaScript (`outerHTML`) with HTML's DOM serialization
@@ -16227,7 +16243,7 @@ impl Dom {
     ) -> String {
         let mut out = String::new();
         self.serialize_live_node(root, None, clickable, false, &mut out);
-        out
+        presentation_text(out)
     }
 
     fn serialize_live_node(
@@ -30626,12 +30642,48 @@ mod tests {
     }
 
     #[test]
+    fn character_reference_scalars_round_trip_across_the_entire_engine_escape_range() {
+        // HTML #numeric-character-reference-end-state. U+10FFFE and
+        // U+10FFFF are parse errors but remain in both text and attributes.
+        use std::fmt::Write;
+        let mut scalars = String::new();
+        let mut references = String::new();
+        for low in 0..1024 {
+            // Alternate between values whose unescaped representations
+            // would be mistaken for the two halves of one surrogate pair.
+            let a = 0x10f800 + low;
+            let b = 0x10fc00 + low;
+            scalars.push(char::from_u32(a).unwrap());
+            scalars.push(char::from_u32(b).unwrap());
+            write!(references, "&#x{a:X};&#{b};").unwrap();
+        }
+        let markup =
+            format!("<!DOCTYPE html><p id=p title='{references}'>{scalars}{references}</p>");
+        let dom = Dom::parse_document(&markup);
+        let stored = trust_js::embed::text_to_engine(&scalars);
+        let p = dom.get_by_id("p").unwrap();
+        assert_eq!(dom.attr(p, "title"), Some(stored.as_ref()));
+        assert_eq!(dom.text_content(p), stored.repeat(2));
+        for source in [
+            dom.serialize(dom.document()),
+            dom.serialize_live(dom.document(), &Default::default()),
+        ] {
+            assert!(source.contains(&scalars.repeat(2)));
+            let copy = Dom::parse_document(&source);
+            assert_eq!(
+                copy.text_content(copy.get_by_id("p").unwrap()),
+                stored.repeat(2)
+            );
+        }
+    }
+
+    #[test]
     fn display_text_shows_plane_16_characters_stored_as_engine_text() {
         // Engine text stores U+10FFFD as the scalars for its surrogates DBFF DFFD.
         let stored = trust_js::embed::text_to_engine("a\u{10FFFD}b\u{10F800}");
         assert_eq!(display_text(&stored), "a\u{10FFFD}b\u{10F800}");
-        // A lone surrogate (one scalar) and plain text stay as they are.
-        assert_eq!(display_text("x\u{10F800}y"), "x\u{10F800}y");
+        // The display receives U+FFFD for isolated UTF-16 units.
+        assert_eq!(display_text("x\u{10F800}y"), "x\u{FFFD}y");
         assert!(matches!(
             display_text("plain é"),
             std::borrow::Cow::Borrowed(_)

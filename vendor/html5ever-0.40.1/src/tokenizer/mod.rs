@@ -93,6 +93,12 @@ pub struct TokenizerOpts {
     /// FIXME: Can't use Tendril because we want TokenizerOpts
     /// to be Send.
     pub last_start_tag_name: Option<String>,
+
+    /// Optional storage conversion for a scalar synthesized by a character
+    /// reference. Input strings already have the embedder's representation.
+    /// Returning a pair expands a scalar only at the flush step, including
+    /// in attributes, without re-tokenizing it or changing parse errors.
+    pub expand_reference: Option<fn(char) -> Option<[char; 2]>>,
 }
 
 impl Default for TokenizerOpts {
@@ -103,6 +109,7 @@ impl Default for TokenizerOpts {
             profile: false,
             initial_state: None,
             last_start_tag_name: None,
+            expand_reference: None,
         }
     }
 }
@@ -2757,6 +2764,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
         if num_chars == 0 {
             chars[0] = '&';
             num_chars = 1;
+        } else if num_chars == 1 {
+            if let Some(pair) = self.opts.expand_reference.and_then(|expand| expand(chars[0])) {
+                chars = pair;
+                num_chars = 2;
+            }
         }
 
         for i in 0..num_chars {

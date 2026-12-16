@@ -6971,9 +6971,9 @@ mod desktop {
         let dom = Rc::new(RefCell::new(if buffered_parser {
             Dom::new()
         } else if crate::js::is_xml_mime_type(&env.content_type) {
-            Dom::parse_xml_page_in_group(&dom_text_in(html), &env.content_type, ids)
+            Dom::parse_xml_page_in_group(html, &env.content_type, ids)
         } else {
-            Dom::parse_document_in_group(&dom_text_in(html), ids)
+            Dom::parse_document_in_group(html, ids)
         }));
         {
             let mut dom = dom.borrow_mut();
@@ -31849,7 +31849,7 @@ fn host_parse_document<'s>(
         // The XML parser reads the DOMString's scalar values: a lone
         // surrogate becomes U+FFFD (HTML #dom-domparser-parsefromstring).
         dom.borrow_mut()
-            .parse_xml_document_into(&crate::dom::replace_lone_surrogates(&html), &content_type)
+            .parse_xml_document_into(&dom_text_out(&html), &content_type)
     };
     dom.borrow_mut().set_document_encoding(id, encoding);
     Ok(host_id_value(Some(id)))
@@ -32139,8 +32139,8 @@ fn host_pi_target<'s>(
         };
         let mut items = Vec::new();
         for (name, value) in crate::dom::processing_instruction::attributes(data) {
-            items.push(ctx.string_from_engine_text(dom_text_out(name).as_ref()));
-            items.push(ctx.string_from_engine_text(dom_text_out(&value).as_ref()));
+            items.push(ctx.string_from_engine_text(name));
+            items.push(ctx.string_from_engine_text(value.as_ref()));
         }
         return Ok(ctx.make_array(items));
     }
@@ -37583,12 +37583,7 @@ fn host_load_frame<'s>(
             None
         };
         if let Some(content_type) = xml_type {
-            dom.install_frame_xml_document(
-                frame,
-                &crate::dom::replace_lone_surrogates(&html),
-                &base,
-                &content_type,
-            );
+            dom.install_frame_xml_document(frame, &dom_text_out(&html), &base, &content_type);
         } else if matches!(
             args.get(3).map(|value| value.kind()),
             Some(ValueKind::Bool(true))
@@ -74196,6 +74191,68 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "textEncoderResult"),
             "2|3|65,195,169|1|3|239,191,189"
+        );
+    }
+
+    #[test]
+    fn character_reference_scalars_and_lone_units_survive_split_html_input_and_serialization() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+            const out = [], high = String.fromCodePoint(0x10f800,0x10fffe,0x10ffff);
+            const escaped = "&#x10F800;&#1114110;&#x10ffff;", value = "\ud800:"+high+":\udffe";
+            const text = '<b title="'+value+'">'+escaped+value+'</b>';
+            const want = '<b title="'+value+'">'+high+value+'</b>';
+            function check(el) {
+                out.push(el.title===value && el.textContent===high+value && el.outerHTML===want);
+            }
+            const host = document.body.appendChild(document.createElement("div"));
+            host.innerHTML=text;
+            check(host.firstChild);
+            check(new DOMParser().parseFromString(text,"text/html").body.firstChild);
+            check(Document.parseHTMLUnsafe(text).body.firstChild);
+            const range=document.createRange();range.selectNodeContents(document.body);
+            check(range.createContextualFragment(text).firstChild);
+            const doc=document.implementation.createHTMLDocument("");
+            doc.open();
+            for(let i=0;i<text.length;i++) doc.write(text[i]);
+            doc.close();check(doc.body.firstChild);
+            host.innerHTML="<style>"+escaped+"</style><textarea>"+escaped+"&#xD800;&#1114112;</textarea>";
+            out.push(host.firstChild.textContent===escaped, host.lastChild.value===high+"\ufffd\ufffd");
+            const writer=host.streamHTMLUnsafe().getWriter();
+            (async()=>{
+                for(let i=0;i<text.length;i++) await writer.write(text[i]);
+                await writer.close(); check(host.firstChild);
+            })().catch(e=>out.push(String(e)));
+        "#,"plane 16 HTML sources").unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "out.join()"),
+            "true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn character_reference_scalars_enter_xml_dom_and_processing_instructions_once() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const high=String.fromCodePoint(0x10f800,0x10fffe,0x10ffff);
+            const refs="&#x10f800;&#1114110;&#x10ffff;";
+            const doc=new DOMParser().parseFromString(
+                '<?p x="'+high+refs+'"?><root title="'+high+refs+'">'+high+refs+
+                '<![CDATA['+high+']]><!--'+high+'--></root>', 'application/xml');
+            const root=doc.documentElement;
+            const result=[doc.firstChild.getAttribute("x")===high+high,
+                root.getAttribute("title")===high+high,root.firstChild.data===high+high,
+                root.childNodes[1].data===high,root.lastChild.data===high];
+            root.innerHTML="<b>"+high+refs+"\ud800</b>";
+            result.push(root.firstChild.textContent===high+high+"\ufffd");
+            return result.join();
+        })()"#
+            ),
+            "true,true,true,true,true,true"
         );
     }
 

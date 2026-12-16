@@ -89,7 +89,10 @@ impl BufferedParser {
         source_abort: Option<tokio::task::AbortHandle>,
     ) -> Self {
         let input = BufferQueue::default();
-        input.push_back(StrTendril::from(dom_text_in(html).as_ref()));
+        // All sources enter the tokenizer as DOM strings. Decoded bytes
+        // are converted once at the navigation boundary, writes already
+        // carry the original JavaScript code units.
+        input.push_back(StrTendril::from(html));
         let document = child.map_or_else(|| dom.borrow().document(), |(_, document)| document);
         let arena = Rc::as_ptr(&dom) as usize;
         let tree = if child.is_some() {
@@ -1111,9 +1114,7 @@ pub(in crate::trust_js_backend) fn host_stream_html<'s>(
         1 => {
             let text = host_arg_string(ctx, args, 4);
             if !text.is_empty() {
-                parser
-                    .input
-                    .push_back(StrTendril::from(dom_text_in(&text).as_ref()));
+                parser.input.push_back(StrTendril::from(text.as_str()));
             }
             return Ok(Value::Undefined);
         }
@@ -1253,9 +1254,7 @@ fn run_inactive_stream(ctx: &mut Ctx<'_>, identity: usize, text: Option<String>)
         return false;
     }
     if let Some(text) = text {
-        parser
-            .input
-            .push_back(StrTendril::from(dom_text_in(&text).as_ref()));
+        parser.input.push_back(StrTendril::from(text.as_str()));
     } else {
         parser.close_requested.set(true);
     }
@@ -1303,7 +1302,7 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
     if let Some(identity) = args.get(2).and_then(Value::as_obj).map(|o| o.addr()) {
         return open_inactive_stream(ctx, args, &args[2], identity);
     }
-    if let Some(source) = args.get(2).and_then(Value::as_text) {
+    if let Some(source) = args.get(2).and_then(Value::as_engine_text) {
         // Navigation EOF is implicit. document.close() must not end this
         // parser. Only execution of its blocking scripts defines an
         // insertion point for document.write().
@@ -1522,7 +1521,7 @@ pub(super) fn run(
     let mut parser = Rc::new(BufferedParser::new(
         page.dom.clone(),
         None,
-        html,
+        &dom_text_in(html),
         false,
         false,
         source_abort,

@@ -57,8 +57,12 @@ impl Attributes {
     fn of(dom: &crate::dom::Dom, node: usize) -> Self {
         Self {
             tag: dom.tag_name(node).unwrap_or("").into(),
-            src: dom.attr(node, "src").map(str::to_owned),
-            srcdoc: dom.attr(node, "srcdoc").map(str::to_owned),
+            src: dom
+                .attr(node, "src")
+                .map(|s| crate::dom::display_text(s).into_owned()),
+            srcdoc: dom
+                .attr(node, "srcdoc")
+                .map(|s| crate::dom::display_text(s).into_owned()),
             sandbox: dom.attr(node, "sandbox").map(str::to_owned),
             referrer_policy: dom.attr(node, "referrerpolicy").map(str::to_owned),
         }

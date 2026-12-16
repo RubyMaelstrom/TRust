@@ -2,7 +2,7 @@
 //! suspended at script end tags and after tokens that admit a resource.
 //! See WHATWG HTML c4aab9ee, #read-html and #parsing-main-incdata.
 
-use super::{Dom, NodeData, NodeId, ParseOpts, Sink, sanitizer};
+use super::{Dom, NodeData, NodeId, Sink, html_parse_opts, sanitizer};
 use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer};
 use html5ever::tree_builder::{ElementHookStep, Tracer, TreeBuilder};
 use html5ever::{TokenizerResult, buffer_queue::BufferQueue};
@@ -169,7 +169,7 @@ impl HtmlParser {
             dom.borrow().node(document).data,
             super::NodeData::Document
         ));
-        let mut options = ParseOpts::default();
+        let mut options = html_parse_opts();
         options.tree_builder.scripting_enabled = scripting;
         options.tree_builder.sink_checks_form_attribute = true;
         let sink = Sink {
@@ -196,7 +196,7 @@ impl HtmlParser {
         sandboxed: bool,
         filter: Option<std::sync::Arc<sanitizer::Config>>,
     ) -> Option<Self> {
-        let mut options = ParseOpts::default();
+        let mut options = html_parse_opts();
         let (context, document, temp, form) = {
             let mut dom = dom.borrow_mut();
             let context = match dom.node(target).data {

@@ -7,12 +7,24 @@
 //! Neither parser resolves external resources; entity expansion is bounded.
 
 use super::{Attribute, DocumentTypeInfo, Dom, Namespace, NodeData, NodeId, Prefix, QualName};
+use trust_js::embed::text_to_engine;
 use xml::reader::{ParserConfig, XmlEvent};
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 const PARSERERROR: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
+
+// XML 1.0 §§2.2, 4.1. XML readers consume Unicode scalars and expand
+// references themselves. Convert both literal and synthesized characters
+// exactly once at the sink. XML names cannot exceed U+EFFFF, but namespace
+// strings, values, character data and system literals can.
+fn xml_dom_string(text: String) -> String {
+    match text_to_engine(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(encoded) => encoded,
+    }
+}
 
 impl Dom {
     pub fn parse_xml_document_into(&mut self, source: &str, content_type: &str) -> NodeId {
@@ -58,7 +70,7 @@ impl Dom {
                 self.detach(child);
             }
             let root = self.create_element_ns(PARSERERROR, None, "parsererror");
-            let text = self.create_text(&error);
+            let text = self.create_text(&text_to_engine(&error));
             self.append(root, text);
             self.append(doc, root);
         }
@@ -198,10 +210,8 @@ impl Dom {
                 (qualified, declarations)
             }
         };
-        let source = format!(
-            "<{qualified}{declarations}>{}</{qualified}>",
-            super::replace_lone_surrogates(markup)
-        );
+        let input = format!("<{qualified}{declarations}>{markup}</{qualified}>");
+        let source = super::display_text(&input);
         let mut parsed = Dom::new();
         parsed
             .populate_xml_document(parsed.document(), &source)
@@ -297,7 +307,9 @@ impl Dom {
                     let element = self.new_node(NodeData::Element {
                         name: QualName::new(
                             name.prefix.as_deref().map(Prefix::from),
-                            Namespace::from(name.namespace.as_deref().unwrap_or("")),
+                            Namespace::from(
+                                text_to_engine(name.namespace.as_deref().unwrap_or("")).as_ref(),
+                            ),
                             name.local_name.into(),
                         ),
                         attrs,
@@ -317,24 +329,24 @@ impl Dom {
                     None
                 }
                 XmlEvent::Characters(text) | XmlEvent::Whitespace(text) => {
-                    let node = self.create_text(&text);
+                    let node = self.create_text(&text_to_engine(&text));
                     self.append(parent, node);
                     Some(node)
                 }
                 XmlEvent::CData(text) => {
-                    let node = self.new_node(NodeData::CData(text));
+                    let node = self.new_node(NodeData::CData(xml_dom_string(text)));
                     self.append(parent, node);
                     Some(node)
                 }
                 XmlEvent::Comment(text) => {
-                    let node = self.create_comment(&text);
+                    let node = self.create_comment(&text_to_engine(&text));
                     self.append(parent, node);
                     Some(node)
                 }
                 XmlEvent::ProcessingInstruction { name, data } => {
                     let node = self.new_node(NodeData::ProcessingInstruction {
                         target: name,
-                        data: data.unwrap_or_default(),
+                        data: data.map(xml_dom_string).unwrap_or_default(),
                     });
                     self.append(parent, node);
                     Some(node)
@@ -342,7 +354,11 @@ impl Dom {
                 // The document's DocumentType child (DOM #concept-doctype).
                 XmlEvent::Doctype { syntax } => {
                     let info = doctype_declaration(&syntax).ok_or("Malformed XML DOCTYPE")?;
-                    let node = self.create_doctype(&info.name, &info.public_id, &info.system_id);
+                    let node = self.create_doctype(
+                        &info.name,
+                        &info.public_id,
+                        &text_to_engine(&info.system_id),
+                    );
                     self.append(parent, node);
                     Some(node)
                 }
@@ -464,10 +480,10 @@ fn xml_attributes(
         attrs.push(Attribute {
             name: QualName::new(
                 prefix.map(Prefix::from),
-                Namespace::from(namespace),
+                Namespace::from(text_to_engine(namespace).as_ref()),
                 local.into(),
             ),
-            value: value.into(),
+            value: text_to_engine(value).as_ref().into(),
         });
     }
     Ok(attrs)

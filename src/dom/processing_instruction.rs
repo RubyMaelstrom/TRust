@@ -33,7 +33,12 @@ fn value(raw: &str) -> Option<Cow<'_, str>> {
     out.push_str(prefix);
     for part in tail.split('&') {
         let (body, rest) = part.split_once(';')?;
-        out.push(reference(body)?);
+        let scalar = reference(body)?;
+        if let Some(pair) = super::reference_pair(scalar) {
+            out.extend(pair);
+        } else {
+            out.push(scalar);
+        }
         out.push_str(rest);
     }
     Some(Cow::Owned(out))
