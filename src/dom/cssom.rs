@@ -334,6 +334,20 @@ impl Dom {
         })
     }
 
+    /// CSSOM #concept-css-style-sheet-location and Referrer Policy
+    /// #integration-with-css. A sheet keeps its first request URL even
+    /// after redirects or later changes to the document's base URL.
+    pub(crate) fn external_sheet_referrer(
+        &self,
+        owner: NodeId,
+    ) -> Option<(url::Url, Option<crate::referrer_policy::ReferrerPolicy>)> {
+        let sheet = self.external_sheets.get(&owner)?;
+        Some((
+            url::Url::parse(&sheet.location).ok()?,
+            sheet.referrer_policy,
+        ))
+    }
+
     /// Request the sheet an applicable `@import` of `owner`'s sheet names,
     /// unless it was requested (or obtained) before.
     pub(crate) fn request_import(&self, owner: NodeId, url: &str) {

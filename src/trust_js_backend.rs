@@ -9421,9 +9421,7 @@ mod desktop {
             if let Some(state) = page.engine.host_mut::<HostState>() {
                 state.in_flight_imports.insert(key.clone());
             }
-            // Referrer Policy #integration-with-css: an inline sheet's (or a
-            // CSSOM rule's) import is requested with its owner document's URL
-            // and policy container referrer policy.
+            // This includes new imports in already fetched sheets.
             let referrer = sheet_owner_referrer(page, owner);
             let events = events.clone();
             cache.spawn(&handle, async move {
@@ -9520,15 +9518,11 @@ mod desktop {
         }
     }
 
-    /// Referrer Policy #integration-with-css for a sheet owned by `owner`: a
-    /// `<link>`'s sheet requests with its location (the link's URL), any other
-    /// with its owner's document's URL, under that document's policy.
+    /// Referrer Policy #integration-with-css. Use the sheet's saved
+    /// location and response policy, independent of the response URL
+    /// used as the base for resolving @import. Reading a link's live
+    /// href would also reenter base URL resolution with the DOM borrowed.
     fn sheet_owner_referrer(page: &mut TrustJsPage, owner: usize) -> crate::http::SheetReferrer {
-        let dom = page.dom.clone();
-        let link = (dom.borrow().tag_name(owner) == Some("link"))
-            .then(|| page.engine.scope(|cx| host_resource_url(cx, owner, None)))
-            .flatten()
-            .and_then(|url| url::Url::parse(&url).ok());
         let Some(state) = page.engine.host_mut::<HostState>() else {
             return crate::http::SheetReferrer {
                 source: None,
@@ -9537,15 +9531,22 @@ mod desktop {
                 service_worker: None,
             };
         };
-        let context = {
-            let dom = dom.borrow();
-            node_window_context(state, &dom, owner).unwrap_or(0)
+        let (context, sheet) = {
+            let dom = page.dom.borrow();
+            (
+                node_window_context(state, &dom, owner).unwrap_or(state.top_context),
+                dom.external_sheet_referrer(owner),
+            )
         };
-        let policy = environment_referrer_policy(state, context);
+        let document_policy = environment_referrer_policy(state, context);
+        let (source, policy) = match sheet {
+            Some((location, policy)) => (Some(location), policy.unwrap_or(document_policy)),
+            None => (environment_referrer_source(state, context), document_policy),
+        };
         crate::http::SheetReferrer {
-            source: link.or_else(|| environment_referrer_source(state, context)),
+            source,
             policy,
-            document_policy: policy,
+            document_policy,
             service_worker: service_worker_host::fetch::for_context(state, context),
         }
     }
@@ -20020,6 +20021,58 @@ document.body.appendChild(injected);
             assert!(
                 output.contains(">image/png,true,4,true,image/png,rewritten</output>"),
                 "{output}"
+            );
+        }
+
+        #[test]
+        fn stylesheet_import_referrer_uses_the_original_location_and_sheet_policy() {
+            // CSSOM #concept-css-style-sheet-location; Referrer Policy
+            // #integration-with-css. The redirect target is the CSS base,
+            // while the link's initial request URL identifies the sheet.
+            use crate::referrer_policy::ReferrerPolicy;
+            const PAGE: &str = "https://example.com/page/start";
+            const LOCATION: &str = "https://example.com/first/main.css";
+            let mut env = PageEnv::bare(PAGE);
+            env.sheets = vec![crate::http::PageSheet {
+                link_href: Some("main.css".into()),
+                url: LOCATION.into(),
+                base: "https://example.com/last/main.css".into(),
+                text: "p{color:blue}".into(),
+                cors_same_origin: true,
+                referrer_policy: Some(ReferrerPolicy::NoReferrer),
+            }]
+            .into();
+            let (events, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                r#"<!doctype html>
+                <base href="/first/">
+                <link id="linked" rel="stylesheet" href="main.css">
+                <style id="embedded"></style>
+                <script>
+                document.querySelector("base").href="/changed/";
+                document.querySelector("link").sheet.insertRule('@import "child.css";',0);
+                </script>"#,
+                env,
+                events,
+                &mut tasks,
+                Arc::new(trust_js::RuntimeInterrupt::default()),
+            )
+            .unwrap_or_else(|outcome| panic!("loading CSSOM fixture: {outcome:?}"));
+            let id = |key| page.dom.borrow().get_by_id(key).unwrap();
+            let (linked, embedded) = (id("linked"), id("embedded"));
+            let external = sheet_owner_referrer(&mut page, linked);
+            assert_eq!(external.source.unwrap().as_str(), LOCATION);
+            assert_eq!(external.policy, ReferrerPolicy::NoReferrer);
+            let inline = sheet_owner_referrer(&mut page, embedded);
+            assert_eq!(inline.source.unwrap().as_str(), PAGE);
+            assert_eq!(inline.policy, inline.document_policy);
+            assert!(
+                page.dom
+                    .borrow()
+                    .take_import_requests()
+                    .iter()
+                    .any(|(owner, url)| *owner == linked
+                        && url == "https://example.com/last/child.css")
             );
         }
 
