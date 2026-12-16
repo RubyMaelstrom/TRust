@@ -62,6 +62,9 @@ impl Mode {
 
 #[derive(Default, Debug)]
 pub(crate) struct Cursor {
+    /// HTML #browsing-context-group. A new page actor in the same
+    /// traversable retains the previous documents' agent cluster keys.
+    pub(crate) agent_group: crate::agent_cluster::Group,
     pub(crate) current: Slot,
     pub(crate) pending: Load,
     proposal: Option<(String, Option<String>)>,
@@ -69,6 +72,7 @@ pub(crate) struct Cursor {
 
 #[derive(Debug)]
 pub(crate) struct Snapshot {
+    pub(crate) agent_group: crate::agent_cluster::Group,
     mode: Mode,
     previous: Slot,
     entries: Vec<Slot>,
@@ -197,6 +201,7 @@ impl Cursor {
         }
         *selected = Some(next);
         let snapshot = Arc::new(Snapshot {
+            agent_group: self.agent_group.clone(),
             mode,
             previous,
             entries,

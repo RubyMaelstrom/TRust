@@ -8084,6 +8084,7 @@ impl CompleteNavigationPlan {
         response: Response,
         storage: crate::js::WebStorage,
         initial_window: tokio::sync::watch::Receiver<crate::core::WindowEnvironment>,
+        history: crate::history::Load,
     ) -> Response {
         let crate::core::WindowEnvironment {
             viewport,
@@ -8110,7 +8111,7 @@ impl CompleteNavigationPlan {
             None,
             Some(initial_window),
             Some(self),
-            None,
+            history,
         )
         .await
     }
@@ -8343,6 +8344,7 @@ async fn execute_js_with_presentation(
                 sheets.into(),
                 frames,
                 Some(frames::DeferredOptions {
+                    history,
                     storage: storage.clone(),
                     screen_position,
                     fullscreen_supported,
@@ -8606,6 +8608,7 @@ async fn execute_js_with_presentation(
     let env = crate::js::PageEnv {
         referrer_policy: response_referrer_policy(&response),
         content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
+        requests_origin_cluster: crate::agent_cluster::requested(&response.headers),
         referrer: response.referrer.clone(),
         url: response.url.to_string(),
         navigation_timing: response.timing.clone(),
@@ -10661,6 +10664,26 @@ async fn css_only_with_sheets(
         font_data.extend(outcomes);
     };
     response.rendered = Some(Box::new(rendered));
+    // The static presentation also commits Documents. Do not wait for
+    // an interaction to materialize a Realm to select their cluster keys.
+    let requests_origin_cluster = crate::agent_cluster::requested(&response.headers);
+    if let Some(history) = deferred
+        .as_ref()
+        .and_then(|options| options.history.as_ref())
+    {
+        let client = response.service_client.as_ref().map(|doc| doc.client());
+        let origin = client
+            .as_ref()
+            .map_or_else(|| response.url.origin(), |client| client.origin());
+        let secure = client.as_ref().map_or_else(
+            || potentially_trustworthy(&response.url),
+            |client| client.secure_context(),
+        );
+        history
+            .agent_group
+            .obtain(origin, secure && requests_origin_cluster, false);
+        frames.remember_clusters(&history.agent_group, secure);
+    }
     if let (Some(options), Some(owner)) = (deferred, response.service_client.as_ref()) {
         let mut env = crate::js::PageEnv::bare(response.url.as_str());
         env.navigation_timing = response.timing.clone();
@@ -10678,6 +10701,8 @@ async fn css_only_with_sheets(
         env.document_encoding = document_encoding;
         env.content_type = response.content_type.clone();
         env.content_policies = embedding::ContentPolicy::headers(&response.headers);
+        env.requests_origin_cluster = requests_origin_cluster;
+        env.navigation_history = options.history;
         env.referrer_policy = referrer_policy;
         env.referrer = response.referrer.clone();
         env.last_modified = document_last_modified(&response.url, &response.headers);

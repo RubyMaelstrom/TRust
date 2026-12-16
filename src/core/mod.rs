@@ -1065,6 +1065,23 @@ pub enum NewTraversableRequest {
 
 impl BrowserController {
     pub fn new(runtime: Handle, wake: impl WakeSink + 'static, viewport: CssSize) -> Self {
+        Self::with_storage(runtime, wake, viewport, crate::site_storage::web_storage())
+    }
+
+    /// Create a separate top-level traversable in the same browser profile.
+    /// Storage #storage-sheds: this shares local storage and the profile's
+    /// messaging registry even without persistence. Session storage starts
+    /// empty unless adopt_auxiliary installs the opener's clone.
+    pub fn new_in_same_profile(&self, wake: impl WakeSink + 'static, viewport: CssSize) -> Self {
+        Self::with_storage(self.runtime.clone(), wake, viewport, self.storage.clone())
+    }
+
+    fn with_storage(
+        runtime: Handle,
+        wake: impl WakeSink + 'static,
+        viewport: CssSize,
+        storage: crate::js::WebStorage,
+    ) -> Self {
         let invalidation = InvalidationHandle {
             wake: Arc::new(wake),
         };
@@ -1149,7 +1166,7 @@ impl BrowserController {
             prompt: None,
             ask_file: None,
             pending_dict: None,
-            storage: crate::site_storage::web_storage(),
+            storage,
             external_address: None,
             generation: 0,
             document_generation: 0,
@@ -2243,7 +2260,7 @@ impl BrowserController {
         self.end_live_page(PageEnd::Unload);
         // The traversable leaves its group, and its sessionStorage goes.
         self.group_link = None;
-        crate::js::forget_storage_shed(self.storage_shed);
+        crate::js::forget_storage_shed_in(&self.storage, self.storage_shed);
     }
 
     /// Release the live page to save memory (Page Lifecycle #discarding):
@@ -5493,6 +5510,7 @@ impl BrowserController {
     /// sessionStorage its opener's copy gave it.
     pub fn adopt_auxiliary(&mut self, auxiliary: crate::js::AuxiliaryTraversable) {
         let crate::js::AuxiliaryTraversable {
+            agent_group,
             handle,
             mut events,
             storage_shed,
@@ -5504,8 +5522,9 @@ impl BrowserController {
         }
         self.abort_declarative_refresh();
         self.drop_live_page();
-        crate::js::forget_storage_shed(self.storage_shed);
+        crate::js::forget_storage_shed_in(&self.storage, self.storage_shed);
         self.storage_shed = storage_shed;
+        self.navigation.agent_group = agent_group;
         self.popup_sandbox = popup_sandbox;
         self.window_environment.send_modify(|env| {
             env.traversable.storage_shed = storage_shed;
@@ -6011,7 +6030,8 @@ async fn fetch_protocol_interactive(
                     http::CompleteNavigationPlan::prepare(&response, bytes, current_window)
                 }) {
                     body.install_complete(&mut response);
-                    plan.present(response, storage, window_environment).await
+                    plan.present(response, storage, window_environment, history)
+                        .await
                 } else {
                     http::navigation_stream::start_page(
                         response,
@@ -6019,6 +6039,7 @@ async fn fetch_protocol_interactive(
                         transport,
                         storage,
                         window_environment,
+                        history,
                     )
                 };
                 return Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
@@ -7116,6 +7137,137 @@ mod tests {
             browser.snapshot().address,
             format!("{}/start#place", server.base)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn noopener_windows_share_the_profile_but_not_session_storage_or_agent_keys() {
+        // HTML #broadcasting-to-other-browsing-contexts and Storage
+        // #storage-sheds. The default headless profile is memory-only.
+        let server = crate::http::referer_server::Server::start(|path| {
+            let (header, body) = match path {
+                "/send" => (
+                    "?0",
+                    r#"<!doctype html><script>
+                    localStorage.shared="shared";
+                    sessionStorage.private="private";
+                    const channel=new BroadcastChannel("profile");
+                    channel.onmessage=e=>fetch("/observed/"+e.data.join("-"));
+                    open("/reply","_blank","noopener");
+                </script>"#,
+                ),
+                "/reply" => (
+                    "?1",
+                    r#"<!doctype html><script>
+                    new BroadcastChannel("profile").postMessage([
+                        opener===null,originAgentCluster,localStorage.shared,
+                        sessionStorage.getItem("private")===null
+                    ]);
+                </script>"#,
+                ),
+                _ => ("?0", "<!doctype html>"),
+            };
+            (
+                "text/html".into(),
+                format!("Origin-Agent-Cluster: {header}\r\n"),
+                body.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        let viewport = CssSize::new(800., 600.);
+        let mut main = BrowserController::new(Handle::current(), || {}, viewport);
+        main.set_new_traversables_available(true);
+        main.set_popup_allowance(1);
+        main.handle_action(UserAction::Navigate(format!("{}/send", server.base)));
+        let NewTraversableRequest::Navigate(request) =
+            observe_browser(&mut main, "noopener popup", |browser| {
+                browser.take_new_traversable()
+            })
+            .await
+        else {
+            panic!("unexpected auxiliary window");
+        };
+        let mut popup = main.new_in_same_profile(|| {}, viewport);
+        assert_ne!(popup.storage_shed, main.storage_shed);
+        popup.open_new_traversable(request);
+        let observed = observe_browser(&mut main, "profile message", |_| {
+            popup.process_async_events();
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path.starts_with("/observed/"))
+                .map(|(path, _)| path.clone())
+        })
+        .await;
+        assert_eq!(observed, "/observed/true-true-shared-true");
+        popup.close();
+        main.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn origin_agent_cluster_persists_across_inert_streamed_and_live_navigations() {
+        // HTML #historical-agent-cluster-key-map. Even a first document
+        // that never creates a JS Realm selects the key for this origin.
+        let server = crate::http::referer_server::Server::start(|path| {
+            let header = match path {
+                "/plain" | "/on" => "?1;tag=\"first\"",
+                _ => "?0",
+            };
+            let body = if path == "/plain" {
+                "<!doctype html><p>first</p>"
+            } else {
+                r#"<!doctype html><script>
+                    fetch('/seen/'+location.pathname.slice(1)+'/'+originAgentCluster);
+                </script>"#
+            };
+            (
+                "text/html; charset=utf-8".into(),
+                format!("Origin-Agent-Cluster: {header}\r\n"),
+                body.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        for (first, second, expected) in [
+            ("plain", "off", true),
+            ("on", "off", true),
+            ("off", "on", false),
+        ] {
+            let mut browser =
+                BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+            for page in [first, second] {
+                let address = format!("{}/{page}", server.base);
+                server.log.lock().unwrap().clear();
+                browser.handle_action(UserAction::Navigate(address.clone()));
+                let seen = observe_browser(
+                    &mut browser,
+                    "origin agent cluster after commit",
+                    |browser| {
+                        if browser.is_loading() || browser.snapshot().address != address {
+                            return None;
+                        }
+                        if page == "plain" {
+                            return Some(None);
+                        }
+                        server
+                            .log
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(path, _)| path.starts_with("/seen/"))
+                            .map(|(path, _)| Some(path.clone()))
+                    },
+                )
+                .await;
+                if page != "plain" {
+                    assert_eq!(
+                        seen.unwrap(),
+                        format!("/seen/{page}/{expected}"),
+                        "{first} then {second}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

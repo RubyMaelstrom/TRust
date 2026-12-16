@@ -179,9 +179,14 @@ pub(super) fn set<'s>(
     };
     let serialized = parsed.to_string();
     // In origin-keyed clusters the setter validates, then does nothing.
-    if !matches!(args.get(2).map(|v| v.kind()), Some(ValueKind::Bool(true))) {
-        *domain = Some(parsed);
+    if state
+        .window_clusters
+        .get(&context)
+        .is_some_and(|cluster| cluster.origin_keyed)
+    {
+        return Ok(Value::Undefined);
     }
+    *domain = Some(parsed);
     drop(domain);
     Ok(ctx.string(serialized))
 }

@@ -412,8 +412,7 @@ impl SecondaryWindows {
                 break;
             }
             self.opened += 1;
-            let mut child =
-                BrowserController::new(tokio::runtime::Handle::current(), || {}, viewport);
+            let mut child = main.new_in_same_profile(|| {}, viewport);
             self.configure(&mut child);
             match request {
                 NewTraversableRequest::Navigate(navigation) => {

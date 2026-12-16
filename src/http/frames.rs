@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 type FramePath = Vec<usize>;
 
 pub(super) struct DeferredOptions {
+    pub history: crate::history::Load,
     pub storage: crate::js::WebStorage,
     pub screen_position: (i32, i32),
     pub fullscreen_supported: bool,
@@ -119,6 +120,29 @@ pub(crate) struct FrameDocuments {
 }
 
 impl FrameDocuments {
+    /// Only installed documents have an entry. An initial blank shares
+    /// its creator's key, including after a failed or no-content response.
+    pub(super) fn remember_clusters(&self, group: &crate::agent_cluster::Group, secure: bool) {
+        for record in self.records.values() {
+            if record.initial_blank {
+                continue;
+            }
+            let Some(doc) = record.committed.lock().unwrap().clone() else {
+                continue;
+            };
+            let request = secure
+                && record
+                    .response
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|details| {
+                        crate::agent_cluster::requested(&details.response.headers)
+                    });
+            group.obtain(doc.client().origin(), request, false);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn new() -> Self {
         Self::default()
@@ -983,6 +1007,7 @@ struct ParsingFrame {
 pub(crate) struct ResumedDocument {
     pub restrictions: Sandbox,
     pub content_policies: Vec<embedding::ContentPolicy>,
+    pub requests_origin_cluster: bool,
     pub owner: Option<DocumentClient>,
     pub url: Url,
     pub base: Url,
@@ -1012,6 +1037,10 @@ impl ActorFrames {
             .map(|(path, record)| {
                 let response = record.response.lock().unwrap().take();
                 let resumed = resume.then(|| ResumedDocument {
+                    requests_origin_cluster: !record.initial_blank
+                        && response.as_ref().is_some_and(|details| {
+                            crate::agent_cluster::requested(&details.response.headers)
+                        }),
                     restrictions: record.restrictions,
                     content_policies: response
                         .as_ref()

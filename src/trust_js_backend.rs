@@ -1610,8 +1610,10 @@ struct HostState {
     image_element_slots: Option<Handle>,
     window_message_slots: Option<Handle>,
     wasm_module_slots: Option<Handle>,
-    /// Child Window Realms share this Agent; dedicated workers inherit its cluster.
+    /// Worker cluster, or a private fallback before Window bootstrap.
     agent_cluster: u64,
+    agent_group: crate::agent_cluster::Group,
+    window_clusters: HashMap<u64, crate::agent_cluster::Cluster>,
     /// The host settings context of the selected traversable's top-level
     /// Window: 0 for the Agent's first, whose Window is the default Realm.
     top_context: u64,
@@ -1794,10 +1796,7 @@ struct TestHooks {
     window_named_exports: usize,
 }
 
-fn next_agent_cluster_id() -> u64 {
-    static NEXT_CLUSTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT_CLUSTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
+use crate::agent_cluster::next_id as next_agent_cluster_id;
 
 impl HostState {
     fn new(dom: Rc<RefCell<Dom>>, clock: Rc<RealmClock>) -> Self {
@@ -1932,6 +1931,8 @@ impl HostState {
             window_message_slots: None,
             wasm_module_slots: None,
             agent_cluster: next_agent_cluster_id(),
+            agent_group: Default::default(),
+            window_clusters: Default::default(),
             top_context: 0,
             traversables: Traversables::default(),
             test_hooks: TestHooks::default(),
@@ -2175,8 +2176,15 @@ impl HostState {
         });
     }
 
+    fn cluster_id(&self, context: u64) -> u64 {
+        self.window_clusters
+            .get(&context)
+            .map_or(self.agent_cluster, |c| c.id)
+    }
+
     fn forget_realm_origin(&mut self, context: u64) {
         self.realm_origins.remove(&context);
+        self.window_clusters.remove(&context);
         self.domains.forget(context);
         self.sandboxed_origins.remove(&context);
         self.referrer_policies.remove(&context);
@@ -2624,6 +2632,8 @@ impl RetainedMemory for HostState {
             window_message_slots: _,
             wasm_module_slots: _,
             agent_cluster: _,
+            agent_group,
+            window_clusters,
             top_context: _,
             traversables,
             test_hooks: _,
@@ -3131,6 +3141,9 @@ impl RetainedMemory for HostState {
                 "trust.realm-origins",
                 realm_origins as *const _ as usize,
                 realm_origins.capacity() * std::mem::size_of::<(u64, url::Origin)>()
+                    + window_clusters.capacity()
+                        * std::mem::size_of::<(u64, crate::agent_cluster::Cluster)>()
+                    + agent_group.storage()
                     + frame_contexts.capacity() * std::mem::size_of::<(usize, u64)>()
                     + window_parents.capacity() * std::mem::size_of::<(u64, u64)>()
                     + domains.storage()
@@ -4000,6 +4013,7 @@ mod desktop {
             traversable: env.traversable,
             referrer_policy: env.referrer_policy,
             content_policies: env.content_policies.clone(),
+            requests_origin_cluster: env.requests_origin_cluster,
             referrer: env.referrer.clone(),
             #[cfg(test)]
             test_cross_origin_isolated: env.test_cross_origin_isolated,
@@ -5027,7 +5041,7 @@ mod desktop {
             page.engine.leave_realm(entry);
         }
         let config = format!(
-            "{}globalThis.__trust_cfg.hostSettingsContext = {context}; globalThis.__trust_cfg.agentTimeOffset = {}; globalThis.__trust_cfg.traversableId = {}; globalThis.__trust_cfg.resetTargetName = {reset_target_name};",
+            "{}globalThis.__trust_cfg.hostSettingsContext = {context}; globalThis.__trust_cfg.agentTimeOffset = {}; globalThis.__trust_cfg.traversableId = {}; globalThis.__trust_cfg.resetTargetName = {reset_target_name}; globalThis.__trust_cfg.requestsOriginCluster = {};",
             main_window_config(
                 &response_url,
                 &env.referrer,
@@ -5050,6 +5064,7 @@ mod desktop {
             ),
             agent_time(page),
             id.0,
+            env.requests_origin_cluster,
         );
         match create_top_level_realm(&mut page.engine, context, &config) {
             Ok((realm, entry)) => {
@@ -5205,6 +5220,12 @@ mod desktop {
             });
             select_traversable(page, previous);
             let auxiliary = crate::js::AuxiliaryTraversable {
+                agent_group: page
+                    .engine
+                    .host_mut::<HostState>()
+                    .expect("auxiliary Window")
+                    .agent_group
+                    .clone(),
                 popup_sandbox: created.popup_sandbox,
                 handle: PageHandle::from_trust_js_parts(cmd_tx, interaction_tx, hover_tx, link),
                 events: event_rx,
@@ -6782,6 +6803,9 @@ mod desktop {
                         Some("iframe" | "frame" | "object" | "embed")
                     )
                 });
+        if let Some(history) = &env.navigation_history {
+            state.agent_group = history.agent_group.clone();
+        }
         let sandbox = env.sandbox();
         if sandbox.contains(Sandbox::ORIGIN) {
             let origin = url::Origin::new_opaque();
@@ -6876,6 +6900,9 @@ mod desktop {
             env.service_client.as_ref(),
             sandbox,
         );
+        if env.requests_origin_cluster {
+            config.push_str("globalThis.__trust_cfg.requestsOriginCluster = true;\n");
+        }
         if env.resume_static {
             config.push_str("globalThis.__trust_cfg.resumedDocument = true;\n");
         }
@@ -20676,6 +20703,54 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn origin_agent_cluster_applies_to_document_domain_and_module_messages() {
+            // Two ports on the same site. A document may initially be
+            // site- or origin-keyed. Changing the header after destroying
+            // the frame cannot change the decision for this group.
+            let server = crate::http::referer_server::Server::start(|path| {
+                let header = if path=="/on" { "?1;flag" } else { "?0" };
+                let html = r#"<!doctype html><body><script>
+                    const nested=document.body.appendChild(document.createElement("iframe"));
+                    let error;
+                    try{document.domain="no.example.org"}catch(e){error=e.name}
+                    onmessage=onmessageerror=e=>{
+                        parent.postMessage([originAgentCluster,nested.contentWindow.originAgentCluster,
+                            e.type,error,crossOriginIsolated].join(","),"*");
+                    };
+                </script>"#;
+                ("text/html".into(),format!("Origin-Agent-Cluster: {header}\r\n"),html.as_bytes().to_vec())
+            }).await;
+            for (first, expected) in [
+                ("on", "true,true,messageerror,SecurityError,false"),
+                ("off", "false,false,message,SecurityError,false"),
+            ] {
+                let html = r#"<!doctype html><output>waiting</output><script>
+                    const module=new WebAssembly.Module(Uint8Array.of(0,97,115,109,1,0,0,0));
+                    const results=[];
+                    function go(path){
+                        const frame=document.createElement("iframe");
+                        frame.src="BASE/"+path;
+                        frame.onload=()=>frame.contentWindow.postMessage(module,"*");
+                        onmessage=e=>{
+                            results.push(e.data);
+                            frame.remove();
+                            if(results.length===1) go(path==="on"?"off":"on");
+                            else document.querySelector("output").textContent="message:"+results.join("|");
+                        };
+                        document.body.append(frame);
+                    }
+                    go("FIRST");
+                </script>"#.replace("BASE",&server.base).replace("FIRST",first);
+                check_frame_message_at(
+                    &html,
+                    &format!("{expected}|{expected}"),
+                    "http://127.0.0.1:1/parent",
+                )
+                .await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn queued_frame_traversals_use_the_last_successfully_loaded_document() {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21761,6 +21836,7 @@ host_functions! {
     ("__protocol_handler", 5, guarded_protocol_handler, [0]),
     ("__protocol_link", 2, host_protocol_link, []),
     ("__dom_document_domain", 2, guarded_document_domain, [0]),
+    ("__dom_origin_agent_cluster", 2, host_origin_agent_cluster, []),
     ("__document_decode", 4, host_document_decode, []),
     ("__xhr_decode", 3, host_xhr_decode, []),
     ("__html_char_ref", 2, host_html_char_ref, []),
@@ -22154,6 +22230,24 @@ fn host_image_data_slots<'s>(
     ))
 }
 
+/// HTML #obtain-a-similar-origin-window-agent. Called once per Window,
+/// after determining its actual origin and before installing WebAssembly.
+/// Replacing the initial Document in place keeps this association.
+fn host_origin_agent_cluster<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let requested = matches!(args.first().map(Value::kind), Some(ValueKind::Bool(true)));
+    let isolated = matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
+    let context = ctx.host_job_context();
+    let state = ctx.host_mut::<HostState>().expect("Window settings");
+    let origin = realm_origin(state, context);
+    let cluster = state.agent_group.obtain(origin, requested, isolated);
+    state.window_clusters.insert(context, cluster);
+    Ok(Value::Bool(cluster.origin_keyed))
+}
+
 fn host_wasm_module_binding<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -22162,9 +22256,9 @@ fn host_wasm_module_binding<'s>(
     // Private internal slots are shared across same-Agent Realms, not author properties.
     let candidate = args.first().cloned().unwrap_or(Value::Undefined);
     let cluster = ctx
-        .host_mut::<HostState>()
+        .host::<HostState>()
         .expect("Wasm requires HostState")
-        .agent_cluster;
+        .cluster_id(ctx.host_job_context());
     let slots = shared_slot(ctx, |state| &mut state.wasm_module_slots, candidate);
     let cluster = ctx.string(cluster.to_string());
     Ok(ctx.make_array(vec![slots, cluster]))
@@ -25547,6 +25641,7 @@ fn navigation_result_value<'s>(
     let content_policies =
         crate::http::embedding::ContentPolicy::headers(&details.response.headers);
     let response_flags = Sandbox::policies(&content_policies);
+    let requests_origin_cluster = crate::agent_cluster::requested(&details.response.headers);
     let crossed_origin = details.url_list.len() > 1
         && details
             .url_list
@@ -25555,6 +25650,7 @@ fn navigation_result_value<'s>(
     let result = trust_js_fetch_result(details.response);
     let result = host_fetch_result_value(ctx, result);
     ctx.member_set(&result, "12", Value::Bool(crossed_origin))?;
+    ctx.member_set(&result, "15", Value::Bool(requests_origin_cluster))?;
     // HTML #initialise-the-document-object processes Refresh before
     // any meta directive. Carry the response policy to the new Document.
     let refresh = if let Some(directive) = refresh.directive {
@@ -27328,6 +27424,7 @@ fn host_create_window_realm<'s>(
             "hardwareConcurrency",
             "globalPrivacyControl",
             "secureContext",
+            "crossOriginIsolated",
             "frameTrace",
             "challengeMessageTrace",
             "fullscreenSupported",
@@ -27345,6 +27442,9 @@ fn host_create_window_realm<'s>(
             }
         }
         realm_ctx.member_set(&config, "cookieOpaque", Value::Bool(cookie_opaque))?;
+        if matches!(args.get(13).map(Value::kind), Some(ValueKind::Bool(true))) {
+            realm_ctx.member_set(&config, "requestsOriginCluster", Value::Bool(true))?;
+        }
         realm_ctx.member_set(&config, "resumedDocument", Value::Bool(resumed_document))?;
         realm_ctx.member_set(
             &config,
@@ -27586,6 +27686,7 @@ fn host_create_auxiliary_traversable<'s>(
             "hardwareConcurrency",
             "globalPrivacyControl",
             "secureContext",
+            "crossOriginIsolated",
             "frameTrace",
             "challengeMessageTrace",
             "fullscreenSupported",
@@ -27673,8 +27774,8 @@ fn host_create_auxiliary_traversable<'s>(
                 {
                     state.traversables.parked.swap_remove(index);
                 }
+                crate::js::forget_storage_shed_in(&state.storage, storage_shed);
             }
-            crate::js::forget_storage_shed(storage_shed);
             Err(error)
         }
     }
@@ -30319,6 +30420,7 @@ fn host_worker_spawn<'s>(
     } else {
         None
     };
+    let owner_cluster = state.cluster_id(context);
     let workers = state.workers.as_mut().unwrap();
     // HTML #dom-sharedworker: match an existing shared worker global scope by constructor
     // storage key, constructor URL and name. A type or secure-context mismatch is reported
@@ -30374,7 +30476,7 @@ fn host_worker_spawn<'s>(
         agent_cluster: if shared {
             next_agent_cluster_id()
         } else {
-            state.agent_cluster
+            owner_cluster
         },
         port_registry: state.message_ports.registry.clone(),
         port_wake: message_port_host::Wake::Worker(Arc::downgrade(&ctl)),
@@ -40290,6 +40392,7 @@ fn host_resume_frame<'s>(
                 serde_json::to_string(&resumed.content_policies).expect("policies serialize"),
             )
         },
+        Value::Bool(resumed.requests_origin_cluster),
     ]))
 }
 
@@ -57537,7 +57640,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 330, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 331, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -74729,6 +74832,32 @@ mod tests {
             check(quotaClone instanceof QuotaExceededError && quotaClone.quota === 1 && quotaClone.requested === 2, "QuotaExceededError serialization");
             "#,
         );
+    }
+
+    #[test]
+    fn broadcast_channel_keeps_only_listening_pages_available() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const listener=()=>{};
+            const channel=new BroadcastChannel("stay");
+            const active=()=>__trust.hasLifecycleListeners();
+            const results=[active()];
+            channel.addEventListener("messageerror",listener);
+            results.push(active());
+            channel.removeEventListener("messageerror",listener);
+            results.push(active());
+            channel.onmessage=listener;
+            results.push(active());
+            channel.close();
+            results.push(active());
+            if(results.join()!=="false,true,false,true,false")
+                throw new Error("channel lifetime "+results.join());
+        "#,
+            "broadcast channel and page lifetime",
+        )
+        .unwrap();
     }
 
     #[test]

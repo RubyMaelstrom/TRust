@@ -312,6 +312,7 @@ pub(crate) fn start_page(
     transport: &'static Encoding,
     storage: crate::js::WebStorage,
     window: tokio::sync::watch::Receiver<crate::core::WindowEnvironment>,
+    history: crate::history::Load,
 ) -> Response {
     let pending_timing = response
         .timing
@@ -351,6 +352,7 @@ pub(crate) fn start_page(
         referrer: response.referrer.clone(),
         referrer_policy: response_referrer_policy(&response),
         content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
+        requests_origin_cluster: crate::agent_cluster::requested(&response.headers),
         viewport,
         cell_px: (1, 1),
         device_pixel_ratio,
@@ -358,6 +360,7 @@ pub(crate) fn start_page(
         initial_window: Some(window),
         terminal_presentation: false,
         navigation_timing: response.timing.clone(),
+        navigation_history: history,
         document_encoding: input.encoding,
         net: Some(tokio::runtime::Handle::current()),
         service_client: response.service_client.clone(),

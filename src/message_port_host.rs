@@ -74,9 +74,9 @@ impl SharedBlocks {
             return Ok(Self::default());
         }
         let cluster = ctx
-            .host_mut::<HostState>()
+            .host::<HostState>()
             .expect("shared message host")
-            .agent_cluster;
+            .cluster_id(ctx.host_job_context());
         let mut buffers = Vec::new();
         let mut bytes = 0usize;
         for i in 0..len {
@@ -107,8 +107,8 @@ impl SharedBlocks {
             return Value::Undefined;
         };
         if ctx
-            .host_mut::<HostState>()
-            .is_none_or(|s| s.agent_cluster != record.cluster)
+            .host::<HostState>()
+            .is_none_or(|s| s.cluster_id(ctx.host_job_context()) != record.cluster)
         {
             return Value::Null;
         }

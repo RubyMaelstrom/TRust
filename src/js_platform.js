@@ -2257,13 +2257,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function hasWindowListener(type) {
         return lsFor(g, type).length > 0 || implicitEventHandler(g, type) !== null;
     }
-    // Keep the Realm while it or a child listens for lifecycle or
-    // storage events. Storage #broadcast can wake an otherwise idle page
-    // from another tab. The existence of the map alone requires no VM.
+    // Keep the Realm while it or a child has an externally reachable
+    // listener. Storage #broadcast and HTML #broadcasting-to-other-
+    // browsing-contexts can wake an otherwise idle page from another tab.
+    const listensForMessages = target =>
+        lsFor(target,"message").length > 0 || lsFor(target,"messageerror").length > 0;
     trust.hasLifecycleListeners = function () {
         if (hasWindowListener("beforeunload") || hasWindowListener("pageswap") || hasWindowListener("pagehide")
             || hasWindowListener("pagereveal") || trust.navigationListeners()
-            || hasWindowListener("storage")
+            || hasWindowListener("storage") || portAPI.hasListeners(listensForMessages)
             || hasWindowListener("unload") || lsFor(g.document, "visibilitychange").length > 0
             || lsFor(g.document, "freeze").length > 0) return true;
         for (const child of childWindowTrusts)
@@ -6090,7 +6092,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 contentType,
                 navigationTiming,
                 frameAboutBaseURLs.get(frame) || null,
-                frameResponsePolicies.get(frame) || ""
+                frameResponsePolicies.get(frame) || "",
+                frameResponseOrigins.get(frame)?.requestsOriginCluster === true
             );
             frameResponsePolicies.delete(frame);
         } catch (e) {
@@ -6162,7 +6165,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const parsed = encodingParseForNode(src, frame);
                 if (parsed) internalsFor(frame).loadedSrc = parsed[0];
             }
-            frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6]});
+            frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6], requestsOriginCluster:restored[10]});
             frameResponsePolicies.set(frame, restored[5]);
             internalsFor(frame).historyNavigation = {__proto__:null, sandbox:restored[8]};
             if (restored[9]) frameBasePolicies.set(frame, restored[9]);
@@ -6709,7 +6712,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const request=internalsOf(frame).historyNavigation;
         if (request && r[12]) request.crossOriginRedirect=true;
         if (request && r[14]) request.sandbox |= r[14];
-        if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10]});
+        if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10],requestsOriginCluster:r[15]});
         else frameResponseOrigins.delete(frame);
         // The response bytes (r[3]) are decoded per the document's rules; a
         // record without them carries text already decoded as UTF-8 (r[2]).
@@ -6858,7 +6861,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // element task runs. A superseding attribute change can arrive
             // during a child script or while its stylesheet is outstanding.
             (internalsFor(element).trustPendingNavigationReservations ||= []).push(reservation);
-            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10]});
+            if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10],requestsOriginCluster:response[15]});
             else frameResponseOrigins.delete(element);
             frameResponsePolicies.set(element,typeof response[9] === "string" ? response[9] : "");
             if (response[13] !== null && response[13] !== undefined)
@@ -22617,10 +22620,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!record) throw new TypeError("Illegal Document invocation");
             const input = idlUSVString(value);
             const parsed = slot.destroyed ? null :
-                setDocumentDomain(nodeIds.get(this), input, crossOriginIsolatedCapability);
+                setDocumentDomain(nodeIds.get(this), input);
             if (parsed === null)
                 throw new DOMException("Invalid document domain or browsing context", "SecurityError");
-            if (!crossOriginIsolatedCapability) domainParts(record).override = parsed;
+            if (parsed !== undefined) domainParts(record).override = parsed;
         }
         // DOM #dom-documentorshadowroot-customelementregistry.
         get customElementRegistry() {
@@ -36263,8 +36266,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         windowDefine(g, "opener", {value, writable: true, enumerable: true, configurable: true});
     });
-    // HTML #dom-originagentcluster. TRust keys ordinary agents by site.
-    defineWindowAttribute("originAgentCluster", "readonly", () => crossOriginIsolatedCapability);
+    // HTML #dom-originagentcluster and #initialise-the-document-object.
+    // An origin can already have a different key in this group.
+    const originKeyed = __dom_origin_agent_cluster(
+        secureContext && cfg.requestsOriginCluster === true, crossOriginIsolatedCapability);
+    defineWindowAttribute("originAgentCluster", "readonly", () => originKeyed);
     // HTML #barprop: visible is the negation of the top-level browsing
     // context's "is popup" (true for a browsing context gone).
     class BarProp {
@@ -56749,6 +56755,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const MapCtor = Map, SetCtor = Set;
         const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapDelete = Map.prototype.delete;
         const mapSize = getOwn(Map.prototype, "size").get;
+        const mapForEach = Map.prototype.forEach;
         const setHas = Set.prototype.has, setAdd = Set.prototype.add;
         const weakHas = WeakSet.prototype.has, weakAdd = WeakSet.prototype.add, convertedLists = new WeakSet();
         const transferBuffer = ArrayBuffer.prototype.transfer;
@@ -57223,6 +57230,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     return decode(encode(value, false, null, null, null, null, null, true),
                         null, null, null, null, null, true);
                 return deserialize(serialize(value, transfer, undefined, undefined, true), true).data;
+            },
+            hasListeners(test) {
+                if (!apply(mapSize, portsById, [])) return false;
+                let found = false;
+                apply(mapForEach, portsById, [port => { if (!found) found = test(port); }]);
+                return found;
             },
             hasTask() { return native("has"); },
             runTask() {
@@ -58132,8 +58145,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         delete G.__sc_messaging_object;
         // Bootstrap-only rendezvous with the self-contained Wasm binding below.
         // Author code cannot replace the captured serializers or constructor.
-        let wasmClone;
-        G.__wasm_register_clone = function (serialize, deserialize) {
+        let wasmClone, clusterId;
+        G.__wasm_register_clone = function (cluster, serialize, deserialize) {
+            clusterId = cluster;
             wasmClone = { serialize, deserialize };
         };
         function imageGet(value, key) {
@@ -58269,7 +58283,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (memory.local) return ["Local", __clone_shared_buffer(v)];
                 if (!memory.shared) throw dce("A shared buffer");
                 append(memory.shared, v);
-                return ["SAB", memory.shared.length - 1];
+                return ["SAB", memory.shared.length - 1, clusterId];
             }
             if (brand === "Array") return propertiesOf(v, v.length, memory);
             if (brand && primitiveValue[brand])
@@ -58456,9 +58470,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function shell(node, ports, buffers, bitmaps, streams, canvases, local, shared) {
             switch (node[0]) {
                 case "SAB": {
-                    // Only same-cluster tasks carry a shared block. Give
-                    // each deserialization a distinct target-Realm wrapper.
-                    if (!isolated || !shared || node[1] >= shared.length) throw dce("A shared buffer");
+                    // HTML #structureddeserialize. Same-thread Window
+                    // delivery can also cross agent cluster boundaries.
+                    if (!isolated || node[2] !== clusterId || !shared || node[1] >= shared.length)
+                        throw dce("A shared buffer");
                     const buffer = __clone_shared_buffer(shared[node[1]]);
                     if (buffer === undefined) throw dce("A shared buffer");
                     return buffer;
@@ -61331,7 +61346,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // WebAssembly Web API #serialization: preserve Module identity in the
     // clone graph, reconstruct in the receiving Realm, and reject persistence
     // or delivery to another agent cluster. Expandos are not serialized.
-    g.__wasm_register_clone(function (value, forStorage) {
+    g.__wasm_register_clone(agentCluster, function (value, forStorage) {
         const slots = apply(weakGet, moduleSlots, [value]);
         if (!slots) return null;
         if (forStorage) throw new CloneException("WebAssembly.Module cannot be stored", "DataCloneError");

@@ -55,18 +55,21 @@ fn local_bucket_site(bucket: &str) -> Option<String> {
     Url::parse(origin).ok().and_then(|url| site(&url))
 }
 
+/// URL #host-registrable-domain and HTML #obtain-a-site. Keep a
+/// trailing dot, which is significant when comparing sites.
+pub(crate) fn registrable_or_host(host: &str) -> &str {
+    psl::domain(host.as_bytes())
+        .and_then(|domain| std::str::from_utf8(domain.as_bytes()).ok())
+        .unwrap_or(host)
+}
+
 /// Scheme-independent permission key. Cookie same-site checks add the scheme.
 pub(crate) fn site(url: &Url) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     match url.host()? {
-        Host::Domain(host) => Some(
-            String::from_utf8_lossy(
-                psl::domain(host.as_bytes()).map_or(host.as_bytes(), |d| d.as_bytes()),
-            )
-            .into_owned(),
-        ),
+        Host::Domain(host) => Some(registrable_or_host(host).to_owned()),
         host => Some(host.to_string()),
     }
 }

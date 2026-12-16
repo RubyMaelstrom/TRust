@@ -88,11 +88,15 @@ pub(crate) fn clone_storage_shed(storage: &WebStorage, from: u64, to: u64) {
 
 /// A closed top-level traversable's session storage goes with it.
 pub fn forget_storage_shed(shed: u64) {
+    forget_storage_shed_in(&crate::site_storage::web_storage(), shed);
+}
+
+pub(crate) fn forget_storage_shed_in(storage: &WebStorage, shed: u64) {
     if shed == 0 {
         return;
     }
     let prefix = format!("session:{shed}:");
-    crate::site_storage::web_storage()
+    storage
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|bucket, _| !bucket.starts_with(&prefix));
@@ -246,6 +250,8 @@ pub struct PageEnv {
     /// initiator for a local URL (HTML #determining-navigation-params-policy-container).
     pub(crate) referrer_policy: crate::referrer_policy::ReferrerPolicy,
     pub(crate) content_policies: Vec<crate::http::embedding::ContentPolicy>,
+    /// The final navigation response's Origin-Agent-Cluster Item.
+    pub(crate) requests_origin_cluster: bool,
     /// HTML #dom-document-referrer: the navigation request's final referrer, or empty.
     pub(crate) referrer: String,
     /// Fullscreen API #fullscreen-is-supported: whether the frontend can
@@ -379,6 +385,7 @@ impl PageEnv {
             content_type: String::from("text/html"),
             referrer_policy: Default::default(),
             content_policies: Vec::new(),
+            requests_origin_cluster: false,
             referrer: String::new(),
             fullscreen_supported: true,
             traversable: TraversableState::SHOWN,
@@ -1085,6 +1092,7 @@ pub struct NewTraversable {
 /// the opener and keeps `handle.link()` while it shares the group.
 #[derive(Debug)]
 pub struct AuxiliaryTraversable {
+    pub(crate) agent_group: crate::agent_cluster::Group,
     /// HTML #popup-sandboxing-flag-set, retained across navigations.
     pub popup_sandbox: Sandbox,
     pub handle: PageHandle,
