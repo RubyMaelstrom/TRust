@@ -1359,7 +1359,7 @@ fn execute_inline_parser_script(
     let engine = &mut page.engine;
     let run = |engine: &mut trust_js::Engine| {
         let url = engine.scope(|ctx| element_request_client_url(ctx, node));
-        run_injected_classic_task(engine, node, "inline script", url.as_str(), source)
+        run_injected_classic_task(engine, node, "inline script", url.as_str(), source, None)
     };
     let result = if let Some(context) = parser.child_context {
         engine

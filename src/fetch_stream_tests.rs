@@ -2749,6 +2749,100 @@ fn a_module_scripts_static_graph_is_fetched_as_its_responses_arrive() {
 }
 
 #[test]
+fn redirected_classic_scripts_keep_the_response_base_and_muted_flag() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (other, remote) = listen(&runtime);
+    let page_origin = base.clone();
+    let bounce = remote.clone();
+    let middle = runtime.spawn(async move {
+        loop {
+            let (mut socket, _) = other.accept().await.unwrap();
+            let _ = read_head(&mut socket).await;
+            let reply = format!("HTTP/1.1 302 Found\r\nLocation: {page_origin}/final/cross.js\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let server = runtime.spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            let path = head.split_whitespace().nth(1).unwrap();
+            let reply = if matches!(path, "/classic.js" | "/bounce.js") {
+                let location = if path == "/classic.js" {
+                    "/final/classic.js".to_string()
+                } else {format!("{bounce}/middle.js")};
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            } else {
+                let source = match path {
+                    "/final/classic.js" | "/final/cross.js" =>
+                        "globalThis.result = import('./dep.js').then(m => m.value, e => e.name);",
+                    "/final/dep.js" => "export const value = 'redirected';",
+                    _ => "export const value = 'wrong';",
+                };
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",source.len())
+            };
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(&mut engine, r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        function load(src) {
+            return new Promise(resolve => {
+                const s = document.createElement('script');
+                s.src = src;
+                s.onload = () => resolve(result);
+                s.onerror = () => resolve("failed");
+                head.append(s);
+                s.crossOrigin = "anonymous";
+            });
+        }
+        (async () => {
+            log.push(await load('/classic.js'));
+            log.push(await load('/bounce.js'));
+        })();
+    "#, "classic response URLs").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length === 2");
+    assert_eq!(log(&mut engine), "redirected|TypeError");
+    server.abort();
+    middle.abort();
+}
+
+#[test]
+fn worker_import_scripts_checks_mime_and_retains_each_parsed_blob_entry() {
+    let runtime = runtime();
+    let (_listener, base) = listen(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(&mut engine, r#"
+        const workerSource = `
+            const results = [];
+            function js(code) {return URL.createObjectURL(new Blob([code], {type:'text/javascript'}));}
+            const blob = js("results.push('second')");
+            const revoke = js("URL.revokeObjectURL(" + JSON.stringify(blob) + ")");
+            importScripts(revoke, blob);
+            for(const url of [blob, 'data:text/plain,self.bad=1',
+                 URL.createObjectURL(new Blob(['self.bad=2'], {type:'text/html'}))]) {
+                try {importScripts(url)} catch(e) {results.push(e.name)}
+            }
+            importScripts("data:text/javascript,results.push('data')");
+            results.push(Boolean(self.bad));
+            postMessage(results.join(','));
+        `;
+        const worker = new Worker(URL.createObjectURL(new Blob([workerSource], {type:'text/javascript'})));
+        worker.onmessage = e => log.push(e.data);
+        worker.onerror = e => log.push(e.message);
+    "#, "worker imported blob").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(
+        log(&mut engine),
+        "second,NetworkError,NetworkError,NetworkError,data,false"
+    );
+    eval(&mut engine, "worker.terminate()", "end worker").unwrap();
+}
+
+#[test]
 fn redirected_module_graph_resolves_the_final_scope_before_fetching_its_dependencies() {
     // HTML #fetch-a-single-module-script creates the script from the response
     // URL, while the initial URL still identifies the module-map entry.

@@ -1044,24 +1044,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         register(api) { blobURLAPI = api; },
     };
 
-    // HTML "fetch a classic worker-imported script" uses Fetch's script
-    // destination response check. Keep the legacy JavaScript MIME types from
-    // MIME Sniffing; with `nosniff`, anything else is a network error.
-    var __jsMimes = Object.create(null);
-    for (var __jm of ["application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript"]) __jsMimes[__jm] = true;
-    function __classicScriptResponseOK(r) {
-        if (!r || r[0] < 200 || r[0] >= 300) return false;
-        var lines = String(r[4] || "").split("\n"), nosniff = false;
-        for (var i = 0; i + 1 < lines.length; i += 2) {
-            if (lines[i].toLowerCase() === "x-content-type-options") {
-                nosniff = lines[i + 1].split(",", 1)[0].trim().toLowerCase() === "nosniff";
-                break;
-            }
-        }
-        var essence = String(r[1] || "").split(";", 1)[0].trim().toLowerCase();
-        return !nosniff || !!__jsMimes[essence];
-    }
-
     // --- importScripts (HTML #import-scripts-into-worker-global-scope) ---
     // Parse every URL first, then fetch each classic worker-imported script
     // synchronously and run it as a classic script with rethrow errors set:
@@ -1069,18 +1051,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const importException = g.DOMException, importParse = JSON.parse, importEncode = JSON.stringify;
     const importCreate = Object.create;
     g.importScripts = function () {
-        var urls = [], i;
-        for (i = 0; i < arguments.length; i++) urls.push(trustedInputs.urlValue(arguments[i]));
-        for (i = 0; i < urls.length; i++) urls[i] = trustedInputs.string(urls[i],"TrustedScriptURL","WorkerGlobalScope importScripts");
+        const urls = importCreate(null), records = importCreate(null), count = arguments.length;
+        let i;
+        for (i = 0; i < count; i++) urls[i] = trustedInputs.urlValue(arguments[i]);
+        for (i = 0; i < count; i++) urls[i] = trustedInputs.string(urls[i],"TrustedScriptURL","WorkerGlobalScope importScripts");
         if (cfg.type === "module") throw new TypeError("importScripts() is unavailable in a module worker");
-        var records = [];
-        for (i = 0; i < urls.length; i++) {
-            var parsed = __url_parse(urls[i], lp[0]);
-            if (!parsed) throw new g.DOMException("importScripts: invalid URL " + urls[i], "SyntaxError");
-            records.push(parsed[0]);
+        for (i = 0; i < count; i++) {
+            const parsed = __url_parse(urls[i], lp[0]);
+            if (!parsed) throw new importException("importScripts: invalid URL " + urls[i], "SyntaxError");
+            urls[i] = parsed[0];
+            if (!cfg.service) records[i] = __worker_import_script(parsed[0]);
         }
-        for (i = 0; i < records.length; i++) {
-            var url = records[i], source, muted = false;
+        for (i = 0; i < count; i++) {
+            let url = urls[i], source, muted = false;
             if (cfg.service) {
                 const input=importCreate(null);input.url=url;
                 const imported = importParse(__service_worker("import", 0, importEncode(input)));
@@ -1090,18 +1073,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // HTML classic worker-imported scripts use the final
                 // response URL as their script base/source origin.
                 url = imported.value.url;
-            } else if (url.slice(0, 5) === "blob:") {
-                // Fetch #scheme-fetch "blob" for this worker's environment.
-                var entry = blobURLAPI.read(url);
-                if (!entry) throw new g.DOMException("importScripts failed to load " + url, "NetworkError");
-                source = new g.TextDecoder().decode(entry.bytes);
             } else {
-                var r = __http_fetch(url, "GET", null, null, "");
-                if (!__classicScriptResponseOK(r)) throw new g.DOMException("importScripts failed to load " + url, "NetworkError");
-                // #fetch-a-classic-worker-imported-script: UTF-8 decode the body.
-                source = r[3] instanceof ArrayBuffer ? new g.TextDecoder().decode(new Uint8Array(r[3])) : String(r[2] || "");
+                const imported = records[i] && records[i]();
+                if (!imported) throw new importException("importScripts failed to load " + url, "NetworkError");
+                source = imported[0];
+                url = imported[1];
+                muted = imported[2];
             }
-            try { __classic_script_run(source, url); }
+            try { __classic_script_run(source, muted ? "about:blank" : url); }
             catch(error) {
                 // HTML #run-a-classic-script, rethrow-errors + muted-errors:
                 // opaque imported scripts replace abrupt completion with a

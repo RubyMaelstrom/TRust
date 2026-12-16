@@ -601,8 +601,8 @@ enum TrustJsHostTask {
         /// encoding of HTML #prepare-the-script-element when the element was
         /// prepared.
         text: Option<String>,
-        /// Module script base URL, separate from the request URL (`name`).
-        module_base: Option<String>,
+        /// HTML script base URL, separate from the request URL (`name`).
+        script_base: Option<String>,
         /// Resolutions and responses from #fetch-the-descendants-of-and-link-a-module-script.
         graph: module_graph::Completion,
         script_options: Option<Arc<module_policy::Options>>,
@@ -7185,6 +7185,7 @@ mod desktop {
                     "inline script",
                     &document_url,
                     &inline,
+                    None,
                 ) {
                     page.outcome.errors.push(error);
                 }
@@ -14308,7 +14309,7 @@ mod desktop {
                             kind: TrustJsResourceKind::ClassicScript,
                             result: Some((200, "text/javascript".into(), Vec::new(), Vec::new())),
                             text: Some(format!("resource({})", index + 1)),
-                            module_base: None,
+                            script_base: None,
                             graph: None,
                             script_options: None,
                             sheet: None,
@@ -20324,6 +20325,7 @@ host_functions! {
     ("__crypto_operation", 2, host_crypto_operation, []),
     ("__compression_context", 4, host_compression_context, []),
     ("__classic_script_run", 2, host_classic_script_run, []),
+    ("__worker_import_script", 1, host_worker_import_script, []),
     ("__timer_script",1,host_timer_script,[]),
     ("__handler_function",3,host_handler_function,[]),
     ("__text_encode", 1, host_text_encode, []),
@@ -25982,7 +25984,7 @@ fn send_resource_completion<'s>(
             kind,
             result,
             text,
-            module_base: None,
+            script_base: None,
             graph,
             script_options,
             sheet: None,
@@ -26274,11 +26276,11 @@ fn host_modulepreload_link<'s>(
     }
     cache.spawn(&handle, async move {
         let name = url.to_string();
-        let mut module_base = None;
+        let mut script_base = None;
         let mut timing = None;
         let mut text = None;
         let result = shared.await.ok().map(|response| {
-            module_base = response.url_list.last().map(ToString::to_string);
+            script_base = response.url_list.last().map(ToString::to_string);
             text = Some(crate::document_encoding::decode_utf8(&response.body));
             if began {
                 timing = TrustJsResourceTiming::fetched(
@@ -26303,7 +26305,7 @@ fn host_modulepreload_link<'s>(
             kind,
             result,
             text,
-            module_base,
+            script_base,
             graph: None,
             script_options: None,
             sheet: None,
@@ -26478,7 +26480,7 @@ fn spawn_preload_fetch<'s>(
             kind: TrustJsResourceKind::Preload,
             result,
             text: None,
-            module_base: None,
+            script_base: None,
             graph: None,
             script_options: None,
             sheet: None,
@@ -26631,9 +26633,12 @@ fn spawn_resource_fetch<'s>(
         .unwrap_or_default();
     cache.spawn(&handle, async move {
         let mut response_url = request.url.clone();
+        let classic = matches!(kind, TrustJsResourceKind::ClassicScript);
+        let mut muted = false;
         let (result, mut timing) = match shared {
             Some((shared, preloaded)) => match shared.await {
                 Ok(response) => {
+                    muted = classic && classic_script_errors_muted(&request, &response.url_list);
                     let timing = if preloaded {
                         None
                     } else if fetched_now {
@@ -26668,6 +26673,7 @@ fn spawn_resource_fetch<'s>(
             },
             None => match crate::http::fetch_with_timing(&request, Default::default()).await {
                 Ok(details) => {
+                    muted = classic && classic_script_errors_muted(&request, &details.url_list);
                     let mut response = details.response;
                     response.unfilter();
                     let timing = TrustJsResourceTiming::fetched(
@@ -26779,7 +26785,13 @@ fn spawn_resource_fetch<'s>(
             kind,
             result,
             text,
-            module_base: module.then(|| response_url.into()),
+            script_base: (module || classic).then(|| {
+                if muted {
+                    String::from("about:blank")
+                } else {
+                    response_url.into()
+                }
+            }),
             graph,
             script_options,
             sheet,
@@ -28123,6 +28135,118 @@ fn host_timer_script<'s>(
     ))
 }
 
+/// HTML #fetch-a-classic-worker-imported-script. This is a script
+/// subresource, including for service worker interception, and the MIME
+/// requirement is unconditional. Decode once, without exposing the unsafe
+/// response or round-tripping its bytes through a JS ArrayBuffer.
+fn worker_import_script(
+    ctx: &mut Ctx<'_>,
+    url: &url::Url,
+    blob: Option<&crate::blob_url_store::BlobUrlEntry>,
+) -> Option<(String, String, bool)> {
+    let context = ctx.host_job_context();
+    let client = request_client_url(ctx);
+    let state = ctx.host_mut::<HostState>()?;
+    let origin = state.worker_self.as_ref()?.origin.clone();
+    let policy = module_policy::Fetch::new(state, context, Default::default());
+    let redirects = policy.check(url, "").ok()?;
+    let (body, mime, base, muted) = match url.scheme() {
+        "data" => {
+            let (_, mime, body, _) = data_resource_result(url.as_str())?;
+            (body, mime, url.to_string(), false)
+        }
+        "blob" => {
+            let entry = blob?;
+            (
+                entry.read().ok()?,
+                entry.content_type.clone(),
+                url.to_string(),
+                false,
+            )
+        }
+        _ => {
+            let (handle, cache, mut request) = prepare_client_request(
+                state,
+                context,
+                &client,
+                url.as_str(),
+                "GET".into(),
+                None,
+                vec![],
+                None,
+            )?;
+            request.web.request_policy = redirects;
+            request.service_worker =
+                service_worker_host::fetch::for_network_request(state, context);
+            crate::http::set_fetch_metadata(&mut request, &origin, "script", "no-cors");
+            request.cookie_context = Some(cookie_context_for_state(state, context));
+            let started = crate::performance::now_ms();
+            let (send, recv) = std::sync::mpsc::channel();
+            cache.spawn(&handle, async move {
+                let result = crate::http::fetch_with_timing(&request, Default::default())
+                    .await
+                    .map(|details| {
+                        let muted = classic_script_errors_muted(&request, &details.url_list);
+                        (details.response, muted)
+                    });
+                let _ = send.send(result);
+            });
+            let (mut response, muted) = recv.recv().ok()?.ok()?;
+            response.unfilter();
+            let timing =
+                TrustJsResourceTiming::fetched(url.to_string(), "script", response.timing, started);
+            record_resource_timing(ctx, timing);
+            if !(200..300).contains(&response.status) {
+                return None;
+            }
+            (
+                response.body,
+                response.content_type,
+                response.url.into(),
+                muted,
+            )
+        }
+    };
+    crate::http::is_javascript_mime_type(&mime)
+        .then(|| (crate::document_encoding::decode_utf8(&body), base, muted))
+}
+
+fn host_worker_import_script<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let Ok(url) = url::Url::parse(&host_arg_usv(ctx, args, 0)) else {
+        return Ok(Value::Null);
+    };
+    // HTML #import-scripts-into-worker-global-scope parses *all* URLs
+    // first. URL #concept-url-blob-entry captures the same-partition
+    // entry then, even if an earlier script revokes its URL. Delay the
+    // actual fetch and file read until this script's turn.
+    let blob = if url.scheme() == "blob" {
+        ctx.host::<HostState>().and_then(|state| {
+            let key = blob_storage_key(&state.worker_self.as_ref()?.settings_origin);
+            state.blobs.obtain(url.as_str(), Some(&key))
+        })
+    } else {
+        None
+    };
+    Ok(ctx.new_native_fn(
+        "",
+        0,
+        move |ctx, _this, _args| {
+            let Some((source, base, muted)) = worker_import_script(ctx, &url, blob.as_deref())
+            else {
+                return Ok(Value::Null);
+            };
+            let source = ctx.string(source);
+            let base = ctx.string(base);
+            Ok(ctx.make_array(vec![source, base, Value::Bool(muted)]))
+        },
+        trust_js::embed::NativeCaptures::None,
+    ))
+}
+
 /// HTML #run-a-classic-script with "rethrow errors" set, for the platform's own script sources:
 /// `importScripts()` in workers and string TimerHandlers in both realms. The source is a
 /// ScriptEvaluation in the current Realm (global declarations and the global lexical scope
@@ -28223,6 +28347,11 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
         ("__url_parse", 2, host_url_parse as NativeFn),
         ("__url_set", 3, host_url_set as NativeFn),
         ("__http_fetch", 5, host_http_fetch as NativeFn),
+        (
+            "__worker_import_script",
+            1,
+            host_worker_import_script as NativeFn,
+        ),
         ("__http_fetch_async", 5, host_http_fetch_async as NativeFn),
         ("__http_fetch_pull", 1, host_http_fetch_pull as NativeFn),
         ("__http_fetch_take", 2, host_http_fetch_take as NativeFn),
@@ -29805,39 +29934,18 @@ fn push_engine_error(engine: &mut trust_js::Engine, message: String) {
     engine.scope(|cx| host_push_injected_error(cx, message));
 }
 
-/// HTML #muted-errors: a classic script's errors are muted when its response
-/// was CORS-cross-origin, i.e. an HTTP(S) or file script of another origin
-/// fetched without a `crossorigin` attribute (a CORS-mode fetch that failed
-/// its check never runs). data: and blob: responses are basic, not opaque.
-fn classic_script_errors_muted<'s>(ctx: &mut Ctx<'s>, node_id: usize, url: &str) -> bool {
-    let Ok(script) = url::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(script.scheme(), "http" | "https" | "file") {
-        return false;
-    }
-    let document = element_request_client_url(ctx, node_id);
-    let calling = ctx.host_job_context();
-    let context = {
-        let dom = host_dom(ctx);
-        let dom = dom.borrow();
-        node_window_context(
-            ctx.host_mut::<HostState>().expect("script host"),
-            &dom,
-            node_id,
-        )
-        .unwrap_or(calling)
-    };
-    let document = request_origin_for_context(
-        ctx.host_mut::<HostState>().expect("script host"),
-        context,
-        &document,
-    );
-    let cors = host_dom(ctx)
-        .borrow()
-        .attr(node_id, "crossorigin")
-        .is_some();
-    !cors && !crate::http::same_origin_for_host(&document, &script)
+/// HTML #fetch-a-classic-script and #fetch-a-classic-worker-imported-script.
+/// A no-CORS fetch stays tainted across redirects, even when the last URL
+/// is back on the request's origin. Use the fetch-time settings origin and
+/// mode, independent of later attribute edits and changes of Document.
+fn classic_script_errors_muted(request: &crate::http::Request, urls: &[url::Url]) -> bool {
+    request.fetch_policy.is_none()
+        && request.timing_client.as_ref().is_some_and(|origin| {
+            std::iter::once(&request.url).chain(urls).any(|url| {
+                matches!(url.scheme(), "http" | "https" | "file")
+                    && !crate::http::same_origin_for_host(origin, url)
+            })
+        })
 }
 
 fn fire_engine_script_event(engine: &mut trust_js::Engine, node_id: usize, event_type: &str) {
@@ -29945,25 +30053,25 @@ fn run_injected_classic_task(
     name: &str,
     url: &str,
     source: &str,
+    response_base: Option<&str>,
 ) -> Result<(), String> {
-    let bases = engine.scope(|cx| {
-        host_trust(cx).map_err(|_| "read the platform control".to_string())?;
+    let (document_base, script_base) = engine.scope(|cx| {
         let document_base = state_base(cx);
-        // HTML #prepare-the-script-element: a fetched classic script's base URL is its URL; an
-        // inline one's is its node document's document base URL. TRust JS keeps it as the
-        // referrer of the script's import() calls, including later ones from functions the
-        // script created.
-        let script_base = if name == url {
-            name.to_string()
-        } else {
-            host_call_trust_interruptible(cx, "resourceBaseURL", &[Value::Num(node_id as f64)])
-                .ok()
-                .and_then(|base| cx.coerce_string(&base).ok())
-                .map_or_else(|| document_base.clone(), |base| base.to_string())
-        };
-        Ok::<_, String>((document_base, script_base))
+        // #creating-a-classic-script: the response URL supplies the base
+        // (about:blank for muted errors). Only inline scripts use the node
+        // document's base. The request URL still identifies the source.
+        let script_base = response_base.map_or_else(
+            || {
+                host_call_trust_interruptible(cx, "resourceBaseURL", &[Value::Num(node_id as f64)])
+                    .ok()
+                    .and_then(|base| cx.coerce_string(&base).ok())
+                    .map_or_else(|| document_base.clone(), |base| base.to_string())
+            },
+            String::from,
+        );
+        (document_base, script_base)
     });
-    let (document_base, script_base) = bases?;
+    let muted = response_base == Some("about:blank");
     engine.set_import_base(&script_base);
     let checkpoint = engine.scope(|cx| {
         let trust = host_trust(cx).map_err(|_| "read the platform control".to_string())?;
@@ -29974,7 +30082,7 @@ fn run_injected_classic_task(
         let current = classic_current_script(cx, node_id);
         let _ = cx.member_set(&trust, "currentScript", current);
         let mut origin = trust_js::SourceOrigin::new(url);
-        let inline = (name != url).then(|| {
+        let inline = response_base.is_none().then(|| {
             origin.line = host_dom(cx).borrow().script_line(node_id).saturating_sub(1);
             let context = cx.host_job_context();
             let options = module_policy::Options::element(cx, node_id, true);
@@ -29986,7 +30094,6 @@ fn run_injected_classic_task(
         if let Some(old) = inline {
             module_policy::Active::restore(cx.op_state(), old);
         }
-        let muted = classic_script_errors_muted(cx, node_id, url);
         match evaluated {
             Ok(Ok(Ok(_))) => {}
             Ok(Ok(Err(EvalError::Throw(error)))) => {
@@ -30230,7 +30337,7 @@ fn run_resource_task(
     kind: TrustJsResourceKind,
     result: TrustJsResourceResult,
     text: Option<String>,
-    module_base: Option<String>,
+    script_base: Option<String>,
     graph: module_graph::Completion,
     sheet: Option<Box<crate::http::FetchedStyleSheet>>,
     external: bool,
@@ -30259,7 +30366,14 @@ fn run_resource_task(
                     crate::document_encoding::decode_classic_script(&content_type, &body, fallback)
                 });
                 resource_script_execution(engine, external, |engine| {
-                    run_injected_classic_task(engine, node_id, &name, &name, &source)
+                    run_injected_classic_task(
+                        engine,
+                        node_id,
+                        &name,
+                        &name,
+                        &source,
+                        Some(script_base.as_deref().unwrap_or(&name)),
+                    )
                 })?;
                 if external {
                     fire_engine_script_event(engine, node_id, "load");
@@ -30274,7 +30388,7 @@ fn run_resource_task(
                 let import_base = url::Url::parse(&name)
                     .unwrap_or_else(|_| url::Url::parse(&engine.scope(state_base)).unwrap());
                 let context = engine.host_job_context();
-                if external && module_base.is_none() {
+                if external && script_base.is_none() {
                     let metadata =
                         engine.scope(|ctx| module_integrity(ctx, node_id, context, &import_base));
                     if !crate::import_maps::integrity_matches(&metadata, &body) {
@@ -30288,7 +30402,7 @@ fn run_resource_task(
                         return Ok(());
                     }
                     Some(Err(ModuleFailure::Resolve)) => {
-                        let base = module_base.as_deref().unwrap_or(&name);
+                        let base = script_base.as_deref().unwrap_or(&name);
                         engine.scope(|ctx| {
                             let error =
                                 ctx.make_error("TypeError", "Cannot resolve module specifier");
@@ -30309,12 +30423,12 @@ fn run_resource_task(
                 // HTML #fetch-an-inline-module-script-graph creates a fresh
                 // record for each element. Use a key outside the URL space so
                 // it cannot alias a fetched script or escape via import.meta.
-                let (name, module_base) = if external {
-                    (name, module_base)
+                let (name, script_base) = if external {
+                    (name, script_base)
                 } else {
                     (format!("inline module {node_id}"), Some(name))
                 };
-                let response_url = module_base.as_deref().filter(|base| *base != name);
+                let response_url = script_base.as_deref().filter(|base| *base != name);
                 if let Some(base) = response_url {
                     engine.prepare_module_source(&name, base, &source);
                 }
@@ -30399,7 +30513,7 @@ fn run_resource_task(
                 if module_type.is_none() {
                     engine.prepare_module_source(
                         &name,
-                        module_base.as_deref().unwrap_or(&name),
+                        script_base.as_deref().unwrap_or(&name),
                         &source,
                     );
                 }
@@ -30972,7 +31086,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             kind,
             result,
             text,
-            module_base,
+            script_base,
             graph,
             script_options,
             sheet,
@@ -31040,7 +31154,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     kind,
                     result,
                     text,
-                    module_base,
+                    script_base,
                     graph,
                     sheet,
                     external,
@@ -52265,7 +52379,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 310, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 311, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
