@@ -192,6 +192,47 @@ pub(crate) fn encoding_parse_url(
         .parse(input)
 }
 
+/// HTML #dom-location-search and URL #query-state. A state override
+/// keeps '#' in the query. For legacy encodings, encode the entire run
+/// together before escaping (in particular for ISO-2022-JP).
+pub(crate) fn set_location_query(url: &mut url::Url, value: &str, encoding: &'static Encoding) {
+    let encoding = output_encoding(encoding);
+    if encoding == UTF_8
+        || value.is_empty()
+        || !matches!(url.scheme(), "http" | "https" | "file" | "ftp")
+    {
+        url::quirks::set_search(url, value);
+        return;
+    }
+    let input = value.strip_prefix('?').unwrap_or(value);
+    let input = if input.contains(['\t', '\r', '\n']) {
+        Cow::Owned(input.replace(['\t', '\r', '\n'], ""))
+    } else {
+        Cow::Borrowed(input)
+    };
+    let mut query = String::with_capacity(input.len());
+    encode_or_fail_each(
+        encoding,
+        &input,
+        &mut query,
+        |bytes, query| {
+            for &byte in bytes {
+                if !(0x21..=0x7e).contains(&byte)
+                    || matches!(byte, b'"' | b'#' | b'\'' | b'<' | b'>')
+                {
+                    let _ = write!(query, "%{byte:02X}");
+                } else {
+                    query.push(char::from(byte));
+                }
+            }
+        },
+        |c, query| {
+            let _ = write!(query, "%26%23{}%3B", u32::from(c));
+        },
+    );
+    url.set_query(Some(&query));
+}
+
 /// HTML #convert-to-a-list-of-name-value-pairs and the multipart algorithm:
 /// every CR not followed by LF and every LF not preceded by CR becomes CRLF.
 pub(crate) fn normalize_newlines(text: &str) -> Cow<'_, str> {
@@ -283,6 +324,25 @@ mod tests {
             form_submission_encoding(Some("latin1"), UTF_8),
             WINDOWS_1252
         );
+    }
+
+    #[test]
+    fn location_query_state_preserves_fragment_and_uses_document_encoding() {
+        let mut url = url::Url::parse("https://user:pass@test.example/p?old#end").unwrap();
+        set_location_query(&mut url, "?é#\t'あ ?", WINDOWS_1252);
+        assert_eq!(
+            url.as_str(),
+            "https://user:pass@test.example/p?%E9%23%27%26%2312354%3B%20?#end"
+        );
+        set_location_query(&mut url, "あ", SHIFT_JIS);
+        assert_eq!(url.query(), Some("%82%A0"));
+        set_location_query(&mut url, "?", WINDOWS_1252);
+        assert_eq!(url.query(), Some(""));
+        set_location_query(&mut url, "", WINDOWS_1252);
+        assert_eq!(url.query(), None);
+        let mut blank = url::Url::parse("about:blank#x").unwrap();
+        set_location_query(&mut blank, "?é#", WINDOWS_1252);
+        assert_eq!(blank.as_str(), "about:blank?%C3%A9%23#x");
     }
 
     #[test]

@@ -36608,6 +36608,13 @@ fn host_url_set<'s>(
                 quirks::set_pathname(&mut url, &value);
             }
         }
+        // Location passes its Document's query encoding. URL and
+        // hyperlink component setters keep the UTF-8 default.
+        "search" if args.len() >= 4 => {
+            let encoding = crate::form_encoding::encoding_for_label(&host_arg_usv(ctx, args, 3))
+                .unwrap_or(encoding_rs::UTF_8);
+            crate::form_encoding::set_location_query(&mut url, &value, encoding);
+        }
         "search" => quirks::set_search(&mut url, &value),
         "hash" => quirks::set_hash(&mut url, &value),
         _ => return Ok(Value::Null),
@@ -46749,6 +46756,47 @@ mod tests {
              [[\"a\",\"1\"],[\"b\",\" x y\"],[\"a\",\"3\"],[\"?q\",\"✓\"]]|n.txt|text/plain|file body|é|\
              TypeError|TypeError|TypeError|TypeError|\
              text/plain;charset=UTF-8|application/x-www-form-urlencoded;charset=UTF-8|image/png||text/html|application/json|text/plain;charset=UTF-8|text/csv"
+        );
+    }
+
+    #[test]
+    fn location_members_follow_the_receiver_and_preserve_initial_blank_url_parts() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            const out = [], frame = document.createElement("iframe");
+            frame.src = "about:blank?foo#top";
+            frame.referrerPolicy = "no-referrer";
+            frame.onload = () => out.push(frame.contentWindow.location.href, frame.contentDocument.URL);
+            document.body.append(frame);
+            frame.referrerPolicy = "";
+            const child = frame.contentWindow, d = Object.getOwnPropertyDescriptor;
+            const loc = child.location, origins = loc.ancestorOrigins;
+            out.push(loc.search,loc.hash,origins[0],child.history.length,window.history.length);
+            for(const [obj,key] of [[child,"location"],[loc,"href"]]){
+                for(const fn of [()=>Object.create(obj)[key],()=>Reflect.get(obj,key,{}),
+                                ()=>{Object.create(obj)[key]="#next"},()=>Reflect.set(obj,key,"#next",{})]) {
+                    try{fn();out.push("accepted")}catch(e){if(!(e instanceof child.TypeError))throw e}
+                }
+            }
+            out.push(d(location,"search").get.call(loc),location.toString.call(loc),d(window,"location").get.call(child)===loc);
+            const hash = d(location,"hash");
+            hash.set.call(loc, "#other");
+            out.push(hash.get.call(loc));
+            frame.remove();
+            out.push(loc.href,loc.origin,loc.ancestorOrigins.length,loc.ancestorOrigins===origins,
+                loc.ancestorOrigins===loc.ancestorOrigins);
+            loc.href = "http://#";
+            loc.replace("http://:bad/");
+            loc.assign("http://test:test/");
+            loc.hash = "gone";
+            out.push(loc.href,origins.length);
+            return out.join("|");
+        })()"##
+            ),
+            "about:blank?foo#top|about:blank?foo#top|?foo|#top|null|1|1|?foo|about:blank?foo#top|true|#other|about:blank|null|0|false|true|about:blank|1"
         );
     }
 

@@ -1993,10 +1993,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const frame = wrap(id);
             if (!frame || !frame.isConnected || frame.ownerDocument !== root.ownerDocument) continue;
             if (embeddedTag(frame)) { queueEmbedded(frame); continue; }
-            const src = frame.getAttribute("src");
-            const blank = frame.getAttribute("srcdoc") === null &&
-                (src === null || src.trim() === "");
-            createInitialFrameWindow(frame, blank);
+            const blank = initializeFrameAttributes(frame);
             if (!blank) queueFrameNavigation(frame);
         }
     }
@@ -3101,6 +3098,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             internalsFor(frame).historyOwner = undefined;
         }
         internalsFor(frame).historyNavigation = undefined;
+        internalsFor(frame).pendingIframePolicy = undefined;
+        internalsFor(frame).initialFrameURL = undefined;
         frameBlobOrigins.delete(frame);
         let descendants = [];
         try { descendants = internalsOf(frame).contentDoc ? internalsOf(frame).contentDoc.querySelectorAll("iframe, frame, object, embed") : []; } catch (e) {}
@@ -5770,7 +5769,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A frame URL is same-origin with the page (about:blank/about:srcdoc
     // inherit the parent origin, so they count as same-origin).
     function frameSameOrigin(url, frame) {
-        if (!url || url === "about:srcdoc" || url === "about:blank") return true;
+        if (!url || url === "about:srcdoc" || /^about:blank(?:[?#]|$)/.test(url)) return true;
         const own = windowMessageState(g);
         const responseOrigin = frame && frameResponseOrigins.get(frame);
         if(responseOrigin && responseOrigin.url===url)
@@ -6032,7 +6031,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #the-iframe-element and #concept-bcc-content-window: DOM
     // connectedness includes detached documents without a browsing context.
     function inNavigableTree(node) { return __dom_is_connected(nodeIds.get(node), true); }
-    function createInitialFrameWindow(frame, fireElementLoad) {
+    // HTML #determining-the-iframe-element-referrer-policy.
+    function iframeReferrerPolicy(frame) {
+        return htmlElementName(frame) === "iframe" ? referrerPolicyAttributeState(frame) : "";
+    }
+    // HTML #shared-attribute-processing-steps-for-iframe-and-frame-elements.
+    // Return true when initial processing ends at the initial Document.
+    // Preserve a query or fragment synchronously, before the load event.
+    function initializeFrameAttributes(frame) {
+        const state = internalsOf(frame);
+        const src = reflectedValue(frame, "src");
+        const srcdoc = reflectedValue(frame, "srcdoc");
+        if (state.contentRealmWindow || state.trustInitialAboutBlank)
+            return srcdoc === null && (!src || (state.trustInitialAboutBlank && state.loadedSrc === src));
+        const parsed = srcdoc === null && src ? encodingParseForNode(src, frame) : null;
+        const blank = srcdoc === null && (!parsed || /^about:blank(?:[?#]|$)/.test(parsed[0]));
+        createInitialFrameWindow(frame, blank, parsed);
+        if (!blank && parsed) state.initialFrameURL = {__proto__:null, src, parsed};
+        return blank;
+    }
+    trust.initialFrameURL = function (parsed) {
+        if (parsed[0] === locState.href) return;
+        const record = historyRecord(historyObject);
+        record.commit(parsed, true, record.owner.point.entry.serialized, true);
+    };
+    function createInitialFrameWindow(frame, fireElementLoad, initialURL = null) {
         if (frame && !inNavigableTree(frame)) return null;
         if (!frame || internalsOf(frame).contentRealmWindow || internalsFor(frame).trustInitialAboutBlank)
             return frame && internalsOf(frame).contentRealmWindow || null;
@@ -6091,6 +6114,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Processing missing/empty src on initial insertion runs the iframe
         // load-event steps against the already-complete initial Document.
         if (fireElementLoad && !internalsFor(frame).trustInitialLoadFired) {
+            if (initialURL && childWindow) {
+                internalsFor(frame).loadedSrc = initialURL[0];
+                trustOf(childWindow).initialFrameURL(initialURL);
+            }
             internalsFor(frame).trustInitialLoadFired = true;
             try { fireIframeElementLoad(frame, frameDocument(frame)); } catch (e) {}
         }
@@ -6402,12 +6429,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameNavigationURLs.delete(frame);
         if (navigationURL?.canceled) return;
         const locationNavigation = !!navigationURL?.location;
-        const changed = !!internalsOf(frame).frameAttributeChanged;
-        internalsFor(frame).frameAttributeChanged = false;
+        const slot = internalsFor(frame);
+        const policy = slot.pendingIframePolicy ?? iframeReferrerPolicy(frame);
+        slot.pendingIframePolicy = undefined;
+        const changed = !!slot.frameAttributeChanged;
+        slot.frameAttributeChanged = false;
         // srcdoc takes priority over src (spec).
         // A Location navigation targets the child navigable directly; it does
         // not reprocess or mutate the embedding element's src/srcdoc attributes.
-        const slot = internalsFor(frame);
         // HTML #navigate-an-iframe-or-frame: snapshot the disposition before
         // starting the fetch. A pending load can complete before the response.
         const mode = locationNavigation ? navigationURL.mode :
@@ -6417,7 +6446,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const srcdoc = locationNavigation ? restored?.srcdoc ?? null : frame.getAttribute("srcdoc");
         if (srcdoc !== null) {
             if (!locationNavigation && !changed && slot.loadedSrcdoc === srcdoc) return;
-            slot.historyNavigation = {mode, data:navigationURL?.navigationData};
+            slot.historyNavigation = {mode, iframePolicy:policy, data:navigationURL?.navigationData};
             slot.trustNavigationToken = null;
             if (!locationNavigation) slot.loadedSrcdoc = srcdoc;
             internalsFor(frame).loadedSrc = undefined;
@@ -6439,11 +6468,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // The incumbent Window can already be the child when parent-side code
         // rereads contentDocument; it must not affect the embedding URL base.
         const capturedURL = navigationURL && (locationNavigation || navigationURL.source === src) ? navigationURL : null;
-        const parsed = capturedURL ? capturedURL.parsed : encodingParseForNode(src, frame);
+        const initial = slot.initialFrameURL;
+        slot.initialFrameURL = undefined;
+        const parsed = capturedURL ? capturedURL.parsed :
+            initial && initial.src === src ? initial.parsed : encodingParseForNode(src, frame);
         if (!parsed) return;
         const url = parsed[0];
         if (!changed && !locationNavigation && slot.loadedSrc === url) return;
-        slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode, data:navigationURL?.navigationData};
+        slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode,
+            iframePolicy:policy, data:navigationURL?.navigationData};
         slot.trustNavigationToken = null;
         // HTML #navigate-to-a-javascript:-url. Attribute navigation
         // already runs on a queued task. Use the actual child Realm, never
@@ -6508,7 +6541,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const timingStart = navigationFloorTime(__clockNow()*10)/10;
         const sourceURL = locationNavigation ? navigationURL.sourceURL : frame.ownerDocument.URL;
         const sourceContext = locationNavigation ? navigationURL.sourceContext : undefined;
-        const sourcePolicy = locationNavigation ? navigationURL.sourcePolicy : frame.referrerPolicy || "";
+        const sourcePolicy = locationNavigation ? navigationURL.sourcePolicy : policy;
         const sandbox=frame.getAttribute("sandbox");
         const allowsDownload=!trust.downloadsBlocked && !navigationURL?.navigationData?.downloadsBlocked &&
             (sandbox===null || /(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox));
@@ -6760,10 +6793,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let i = 0; i < frames.length; i++) {
             if (embeddedTag(frames[i])) { queueEmbedded(frames[i]); continue; }
             try {
-                const src = frames[i].getAttribute("src");
-                const blank = frames[i].getAttribute("srcdoc") === null &&
-                    (src === null || src.trim() === "");
-                createInitialFrameWindow(frames[i], blank);
+                const blank = initializeFrameAttributes(frames[i]);
                 if (blank) continue;
                 processIframeAttributes(frames[i]);
                 loadFrameStyles(frames[i]);
@@ -6825,9 +6855,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // byte body. A later src assignment replaces the queued URL snapshot.
         const source = frame.getAttribute("src");
         const previous = frameNavigationURLs.get(frame);
+        // HTML #target-snapshot-params-iframe-referrer-policy. Revisiting
+        // the frame during a discovery sweep cannot change this snapshot.
+        const slot = internalsFor(frame);
+        if (locationRequest || changedName !== null || !slot.trustNavigationQueued)
+            slot.pendingIframePolicy = iframeReferrerPolicy(frame);
         if (locationRequest || !internalsFor(frame).trustNavigationQueued || !previous || previous.source !== source) {
-            const parsed = locationRequest ? __url_parse(locationRequest[0], null) : frame.getAttribute("srcdoc") === null && source
-                ? encodingParseForNode(source, frame) : null;
+            const initial = slot.initialFrameURL;
+            slot.initialFrameURL = undefined;
+            const parsed = locationRequest ? __url_parse(locationRequest[0], null) :
+                initial && initial.src === source ? initial.parsed :
+                reflectedValue(frame, "srcdoc") === null && source ? encodingParseForNode(source, frame) : null;
             if (parsed) {
                 const url = parsed[0], hash = url.indexOf("#");
                 const key = hash < 0 ? url : url.slice(0, hash);
@@ -6887,10 +6925,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ftrace("queueFrameNavigationsIn root=" + (root && root.localName || "doc") + " frames=" + frames.length);
         for (let i = 0; i < frames.length; i++) {
             if (embeddedTag(frames[i])) { queueEmbedded(frames[i]); continue; }
-            const src = frames[i].getAttribute("src");
-            const blank = frames[i].getAttribute("srcdoc") === null &&
-                (src === null || src.trim() === "");
-            createInitialFrameWindow(frames[i], blank);
+            const blank = initializeFrameAttributes(frames[i]);
             if (blank) continue;
             queueFrameNavigation(frames[i]);
         }
@@ -6955,9 +6990,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // fetch a pending src or run the replacement Document's scripts.
     function ensureFrameProcessed(frame) {
         if (embeddedTag(frame) || internalsOf(frame).contentRealmWindow) return;
-        const src = frame.getAttribute("src");
-        const blank = frame.getAttribute("srcdoc") === null && (!src || src.trim() === "");
-        createInitialFrameWindow(frame, blank);
+        const blank = initializeFrameAttributes(frame);
         if (!blank) queueFrameNavigation(frame);
     }
     // Explicit one-shot hydration walks each child in its owning Realm,
@@ -23136,7 +23169,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function referrerPolicyAttributeState(element) {
         const raw = reflectedValue(element, "referrerpolicy");
         const value = raw === null ? "" : asciiLower(raw);
-        return Object.prototype.hasOwnProperty.call(REFERRER_POLICY_KEYWORDS, value) ? REFERRER_POLICY_KEYWORDS[value] : "";
+        return objectHasOwn(REFERRER_POLICY_KEYWORDS, value) ? REFERRER_POLICY_KEYWORDS[value] : "";
     }
     trust.takeHyperlinkNavigation = function () {
         const navigation = trust.hyperlinkNavigation || null;
@@ -32999,6 +33032,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         internalsFor(realmRootFrame).contentDoc = createFrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
+        snapshotAncestorPolicy();
         trust.downloadsBlocked = sandboxedDownloads();
         trust.activeParserWasAborted = false;
         documentStreamGeneration = 0;
@@ -33039,16 +33073,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         forgetWindowNames();
         return true;
     };
-    // HTML §Location component setters: copy the URL, apply the component with
-    // the URL parser's state-override semantics (`__url_set` = the same WHATWG
-    // setter the URL class uses), then Location-object navigate to the result.
-    // A value the component parser refuses leaves the URL unchanged. A valid
-    // component assignment still invokes Location-object navigate, including
-    // a same-URL cross-document navigation when the URL has no fragment.
-    const setLocPart = (which, v) => {
-        const r = __url_set(locState.href, which, String(v));
-        if (r) navigateLoc(r[0], false);
-    };
     // HTML #the-location-interface: every member is [LegacyUnforgeable].
     // Location's exotic descriptor algorithm reports default own properties
     // as configurable while its define/delete algorithms protect them;
@@ -33061,89 +33085,119 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // container documents' origins, nearest first. A container whose
     // referrerpolicy is "no-referrer" (or "same-origin" across origins)
     // masks its document's origin and that origin's further occurrences.
+    function snapshotAncestorPolicy() {
+        if (!realmRootFrame) return;
+        const request = internalsOf(realmRootFrame).historyNavigation;
+        internalsFor(g.document).iframePolicy = request?.iframePolicy ?? iframeReferrerPolicy(realmRootFrame);
+    }
     function ancestorOriginObjects() {
         const record = internalsFor(g.document);
         if (record.ancestorOriginObjects) return record.ancestorOriginObjects;
-        const output = [], opaque = () => ({serialized: "null", key: Symbol()});
+        const output = [], opaque = () => ({__proto__:null, serialized:"null", key:{__proto__:null}});
         const parent = cfg.parentWindow ? windowMessageState(cfg.parentWindow) : null;
         if (parent) {
-            const policy = parent.containerReferrerPolicy(messageWindowState.frameId);
+            const policy = record.iframePolicy;
             let masked = policy === "no-referrer" ||
                 (policy === "same-origin" && parent.originKey !== messageWindowState.originKey);
-            output.push(masked ? opaque() : {serialized: parent.origin, key: parent.originKey});
-            for (const origin of parent.ancestorOriginObjects()) {
-                if (masked && origin.key === parent.originKey) {
-                    output.push(opaque());
-                    continue;
+            listAppend(output, masked ? opaque() : {__proto__:null, serialized:parent.origin, key:parent.originKey});
+            const ancestors = parent.ancestorOriginObjects();
+            for (let i = 0; i < ancestors.length; ++i) {
+                const origin = ancestors[i];
+                if (masked && origin.key === parent.originKey) listAppend(output, opaque());
+                else {
+                    listAppend(output, origin);
+                    masked = false;
                 }
-                output.push(origin);
-                masked = false;
             }
         }
         return record.ancestorOriginObjects = output;
     }
-    function locationOwner(object) {
-        if (!internalsOf(object).locationObject) throw new TypeError("Illegal invocation");
+    // HTML #the-location-interface, #integration-with-idl. A Location
+    // belongs to its original Window even when a new Window replaces it.
+    // Check the receiver's Realm, never the receiver's public prototype.
+    function locationOwner(object, crossOrigin = false) {
+        const owner = internalsOf(object).locationObject;
+        if (!owner) throw new ReceiverTypeError("Expected Location");
+        if (owner === g) return trust;
+        if (!crossOrigin && !sameOriginDomain(windowMessageState(owner), messageWindowState))
+            throw crossOriginSecurityError();
+        return trustOf(owner);
     }
+    function hasLocationDocument() {
+        if (navigableRecord.closed || internalsOf(g.document).destroyed) return false;
+        const active = realmRootFrame && internalsOf(realmRootFrame).contentRealmWindow;
+        return !active || active === g;
+    }
+    const inactiveURL = {__proto__:null, href:"about:blank", origin:"null", protocol:"about:",
+        host:"", hostname:"", port:"", pathname:"blank", search:"", hash:""};
+    let emptyAncestorOrigins;
+    trust.locationValue = name => {
+        if (hasLocationDocument()) return name === "ancestorOrigins" ? locationAncestorOrigins() : locState[name];
+        if (name !== "ancestorOrigins") return inactiveURL[name];
+        return emptyAncestorOrigins || (emptyAncestorOrigins = createDOMStringList([]));
+    };
     function locationAncestorOrigins() {
         // HTML #dom-location-ancestororigins: the relevant Document's
         // ancestor origins list, created once for that Document.
         const record = internalsFor(g.document);
-        if (!record.ancestorOrigins)
-            record.ancestorOrigins = createDOMStringList(ancestorOriginObjects().map(origin => origin.serialized));
+        if (!record.ancestorOrigins) {
+            const objects = ancestorOriginObjects(), strings = [];
+            for (let i = 0; i < objects.length; ++i) listAppend(strings, objects[i].serialized);
+            record.ancestorOrigins = createDOMStringList(strings);
+        }
         return record.ancestorOrigins;
     }
-    const locationAccessors = {
-        get href() { locationOwner(this); return locState.href; },
-        get origin() { locationOwner(this); return locState.origin; },
-        get protocol() { locationOwner(this); return locState.protocol; },
-        set protocol(v) {
-            locationOwner(this);
-            // Basic-parse `v + ":"` with scheme start state: the scheme is
-            // whatever precedes the first ":" (so "https:" == "https::::" ==
-            // "https", and trailing junk after the colon is ignored); a
-            // non-scheme token is a SyntaxError. Location (unlike URL) then
-            // only navigates when the result stays in the HTTP(S) family.
-            v = String(v);
-            const colon = v.indexOf(":");
-            const scheme = colon < 0 ? v : v.slice(0, colon);
-            if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme))
-                throw new DOMException("Failed to set the 'protocol' property on 'Location': '" + v + "' is not a valid protocol.", "SyntaxError");
-            const r = __url_set(locState.href, "protocol", scheme);
-            if (r && (r[1] === "http:" || r[1] === "https:")) navigateLoc(r[0], false);
-        },
-        get host() { locationOwner(this); return locState.host; },
-        set host(v) { locationOwner(this); setLocPart("host", v); },
-        get hostname() { locationOwner(this); return locState.hostname; },
-        set hostname(v) { locationOwner(this); setLocPart("hostname", v); },
-        get port() { locationOwner(this); return locState.port; },
-        set port(v) { locationOwner(this); setLocPart("port", v); },
-        get pathname() { locationOwner(this); return locState.pathname; },
-        set pathname(v) { locationOwner(this); navigateLoc(locState.origin + String(v) + locState.search + locState.hash, false); },
-        get search() { locationOwner(this); return locState.search; },
-        set search(v) { locationOwner(this); const q = String(v); navigateLoc(locState.origin + locState.pathname + (q && q[0] === "?" ? q : (q ? "?" + q : "")) + locState.hash, false); },
-        get hash() { locationOwner(this); return locState.hash; },
-        set hash(v) { locationOwner(this); const h = String(v); navigateLoc(withoutHash(locState.href) + (h[0] === "#" ? h : "#" + h), true); },
-        get ancestorOrigins() { locationOwner(this); return locationAncestorOrigins(); },
+    // #dom-location-protocol through #dom-location-hash. Change only
+    // the requested component on a copy of the URL, preserving credentials,
+    // the port and the other components. URL state overrides do not parse
+    // a pathname's "?" or "#" as a query or fragment delimiter.
+    trust.changeLocationPart = function (key, input, source, incumbent) {
+        if (!hasLocationDocument()) return;
+        const current = locState.href;
+        if (key === "protocol") {
+            input = input.replace(/[\t\n\r]/g, "");
+            const colon = input.indexOf(":");
+            if (colon >= 0) input = input.slice(0, colon);
+            if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(input))
+                throw new DOMException("Invalid URL scheme", "SyntaxError");
+        }
+        if (key === "port" && (!locState.hostname || locState.protocol === "file:")) return;
+        if ((key === "pathname" || key === "host" || key === "hostname") &&
+            current[locState.protocol.length] !== "/") return;
+        if (key === "hash" && input === "") input = "#";
+        const parts = key === "search" ? __url_set(current, key, input, documentQueryEncoding(g.document))
+            : __url_set(current, key, input);
+        if (!parts || (key === "protocol" && parts[1] !== "https:" && parts[1] !== "http:")) return;
+        navigateLoc(parts[0], key === "hash", false, source, incumbent);
     };
     const locationOperations = {
-        reload() { locationOwner(this); navigationController.reloadDocument(); },
-        toString() { locationOwner(this); return locState.href; },
+        reload() { locationOwner(this).reloadLocation(); },
+        toString() { return locationOwner(this).locationValue("href"); },
+    };
+    trust.reloadLocation = () => {
+        if (hasLocationDocument()) navigationController.reloadDocument();
     };
     function locationNavigationAPI(replace, setter, forwarded = false) {
         return makeCallbackAPI(function(source, receiver, args, incumbent) {
-            // Window.location's [PutForwards=href] setter runs on the Window.
             if (forwarded) {
                 const target = targetWindow(receiver, "location");
-                if (target !== g) return trustOf(target).setLocation(args[0], source, incumbent);
-                if (windowAttributes.location !== loc) return windowAttributes.location.assign(args[0]);
-            } else locationOwner(receiver);
-            if (!setter && !args.length) throw new TypeError("Location navigation requires a URL");
-            navigateLoc(args[0], false, replace, source, incumbent);
+                if (target === g && windowAttributes.location !== loc)
+                    return windowAttributes.location.assign(args[0]);
+                // Web IDL [PutForwards=href] reaches the Location setter
+                // in the target Realm for same-origin access and the caller
+                // Realm's synthetic setter across origins.
+                const local = target === g || !sameOriginDomain(windowMessageState(target), messageWindowState);
+                return trustOf(target).setLocation(local ? idlUSVString(args[0]) : args[0], false, source, incumbent);
+            }
+            const owner = locationOwner(receiver, setter || replace);
+            if (!setter && !args.length) throw new ReceiverTypeError("Location navigation requires a URL");
+            owner.setLocation(idlUSVString(args[0]), replace, source, incumbent);
         }, forwarded ? "set location" : setter ? "set href" : replace ? "replace" : "assign", 1, true);
     }
-    trust.setLocation = (value, source, incumbent) =>
-        navigateLoc(idlUSVString(value), false, false, source, incumbent);
+    trust.setLocation = (value, replace, source, incumbent) => {
+        const url = typeof value === "string" ? value : idlUSVString(value);
+        if (hasLocationDocument()) navigateLoc(url, false, replace, source, incumbent);
+    };
     const setLocationHref = locationNavigationAPI(false, true);
     locationOperations.assign = locationNavigationAPI(false, false);
     locationOperations.replace = locationNavigationAPI(true, false);
@@ -33151,9 +33205,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // operations, then own valueOf and @@toPrimitive data properties.
     const locationTarget = Object.create(Location.prototype);
     for (const name of ["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "ancestorOrigins"]) {
-        const descriptor = Object.getOwnPropertyDescriptor(locationAccessors, name);
-        Object.defineProperty(locationTarget, name, {get: descriptor.get, set: name === "href" ? setLocationHref : descriptor.set,
-            enumerable: true, configurable: true});
+        const get = {["get " + name]() { return locationOwner(this).locationValue(name); }}["get " + name];
+        const set = name === "origin" || name === "ancestorOrigins" ? undefined :
+            name === "href" ? setLocationHref : makeCallbackAPI((source, receiver, args, incumbent) => {
+                locationOwner(receiver).changeLocationPart(name, idlUSVString(args[0]), source, incumbent);
+            }, "set " + name, 1, true);
+        Object.defineProperty(locationTarget, name, {get, set, enumerable: true, configurable: true});
     }
     for (const name of ["assign", "replace", "reload", "toString"])
         Object.defineProperty(locationTarget, name, {value: locationOperations[name], writable: false, enumerable: true, configurable: true});
@@ -33178,7 +33235,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         isExtensible() { return true; },
         preventExtensions() { return false; },
     });
-    internalsFor(loc).locationObject = true;
+    internalsFor(loc).locationObject = g;
     windowAttributes.location = loc;
     windowDefine(g, "location", {
         configurable: false, enumerable: true,
@@ -35746,9 +35803,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return wrapped;
         }
         proxy = new ProxyConstructor(createObject(null), {
-            get(_, key) {
+            get(_, key, receiver) {
                 const target = current();
-                const value = proxyGet(target, key);
+                const value = proxyGet(target, key, receiver === proxy ? target : receiver);
                 if (value === target) return proxy;
                 if (key === "location" && target === record.window && value === windowMessageState(target).location)
                     return locationForRealm(target);
@@ -35758,7 +35815,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (state) return windowProxyFor(state.window);
                 return scoped(target, value);
             },
-            set(_, key, value) { return setForwardedAttribute(current(), key, value); },
+            set(_, key, value, receiver) {
+                const target = current();
+                return setForwardedAttribute(target, key, value, receiver === proxy ? target : receiver);
+            },
             has(_, key) { return proxyHas(current(), key); },
             deleteProperty(_, key) { return proxyDelete(current(), key); },
             defineProperty(_, key, descriptor) {
@@ -40258,11 +40318,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         documentURL() { return g.document.URL; },
         // HTML #concept-document-internal-ancestor-origin-objects-list.
         ancestorOriginObjects() { return ancestorOriginObjects(); },
-        containerReferrerPolicy(frameId) {
-            const frame = wrap(frameId);
-            const policy = frame && frame.nodeType === 1 ? frame.getAttribute("referrerpolicy") : null;
-            return policy === null ? "" : policy.toLowerCase();
-        },
         frameId: realmRootFrame ? nodeIds.get(realmRootFrame) : 0,
         // The host environment settings context of this Window's Document,
         // a navigation's source Document for the host's referrer steps.
@@ -40321,6 +40376,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     };
     messageApply(messageWeakSet, windowMessageSlots, [g, messageWindowState]);
+    snapshotAncestorPolicy();
     // HTML #dom-origin and Web IDL #Replaceable: the serialization of the
     // Window's environment origin (opaque when sandboxed, inherited by
     // about:blank and srcdoc documents), unlike location.origin's URL origin.
@@ -40404,13 +40460,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const state = windowMessageState(target);
         const allowed = () => sameOriginDomain(state, messageWindowState);
         const real = state.location;
-        const methods = {
-            replace(url) { real.replace(`${url}`); },
-        };
+        const methods = {replace: locationNavigationAPI(true, false)};
         // HTML #CrossOriginGetOwnPropertyHelper memoizes operation functions
         // and accessors for this (current settings, object settings) pair.
         const hrefDescriptor = {get:undefined,
-            set(value) { real.href = `${value}`; },
+            set: setLocationHref,
             enumerable:false, configurable:true};
         view = new ProxyConstructor(createObject(null), {
             get(_, key, receiver) {
@@ -40421,7 +40475,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             set(_, key, value, receiver) {
                 if (allowed()) return setForwardedAttribute(real, key, value, receiver);
                 if (key !== "href") throw crossOriginSecurityError();
-                hrefDescriptor.set(value);
+                messageApply(hrefDescriptor.set, receiver, [value]);
                 return true;
             },
             has(_, key) {
@@ -40454,7 +40508,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             isExtensible() { return true; },
             preventExtensions() { return false; },
         });
-        internalsFor(view).locationObject = true;
+        internalsFor(view).locationObject = target;
         messageApply(messageWeakSet, locationViews, [target, view]);
         return view;
     }
@@ -40472,7 +40526,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }, "close", 0),
             focus() {},
             blur() {},
-            postMessage(message, options, transfer) {
+            postMessage(message) {
                 return messageApply(state().postMessage, target, arguments);
             },
         };
@@ -40531,10 +40585,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (Object.prototype.hasOwnProperty.call(methods,key))
                         entry = {value:methods[key], writable:false, enumerable:false, configurable:true};
                     else {
-                        entry = {get() { return value(key); }, set:undefined, enumerable:false, configurable:true};
-                        if (key === "location") entry.set = function (newValue) {
-                            windowMessageState(target).window.location.href = `${newValue}`;
-                        };
+                        const get = {["get " + key]() { return value(key); }}["get " + key];
+                        entry = {get, set:undefined, enumerable:false, configurable:true};
+                        if (key === "location") entry.set = locationNavigationAPI(false, true, true);
                     }
                     descriptors.set(key,entry);
                 }
@@ -40546,9 +40599,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         view = new ProxyConstructor(createObject(null), {
             get(_, key) { return value(key); },
-            set(_, key, newValue) {
+            set(_, key, newValue, receiver) {
                 if (key !== "location") throw crossOriginSecurityError();
-                descriptor(key).set(newValue);
+                messageApply(descriptor(key).set, receiver === view ? target : receiver, [newValue]);
                 return true;
             },
             has(_, key) { descriptor(key); return true; },
