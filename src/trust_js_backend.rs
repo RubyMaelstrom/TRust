@@ -396,6 +396,9 @@ struct LinkStylesheetRequests {
 
 struct PendingLinkStylesheet {
     request: u64,
+    /// Dropping a superseded preparation cancels its own consumer. Other
+    /// consumers of the same preload keep their references.
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     document: usize,
     context: u64,
     href: String,
@@ -405,11 +408,16 @@ impl PendingLinkStylesheet {
     fn is_current(&self, dom: &Dom, node: usize) -> bool {
         dom.owner_document(node) == Some(self.document)
             && dom.is_dom_connected(node)
-            && dom.attr(node, "href") == Some(self.href.as_str())
-            && dom.attr(node, "rel").is_some_and(|rel| {
-                rel.split_ascii_whitespace()
-                    .any(|word| word.eq_ignore_ascii_case("stylesheet"))
-            })
+            && if dom.is_style_pi(node) {
+                dom.style_instruction(node)
+                    .is_some_and(|pi| pi.href == self.href)
+            } else {
+                dom.attr(node, "href") == Some(self.href.as_str())
+                    && dom.attr(node, "rel").is_some_and(|rel| {
+                        rel.split_ascii_whitespace()
+                            .any(|word| word.eq_ignore_ascii_case("stylesheet"))
+                    })
+            }
     }
 }
 
@@ -420,6 +428,7 @@ impl LinkStylesheetRequests {
             node,
             PendingLinkStylesheet {
                 request: self.serial,
+                cancel: None,
                 document,
                 context,
                 href,
@@ -26177,6 +26186,10 @@ fn host_fire_resource_event<'s>(
     event_type: &str,
     stylesheet: bool,
 ) {
+    // CSSOM #prolog associates a sheet without HTML's link events.
+    if stylesheet && host_dom(ctx).borrow().is_style_pi(node_id) {
+        return;
+    }
     let _ = host_call_trust(ctx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
     let _ = host_call_trust(
         ctx,
@@ -26260,7 +26273,11 @@ fn start_stylesheet_request(ctx: &mut Ctx<'_>, node: usize) -> Option<u64> {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
     let document = dom.owner_document(node)?;
-    let href = dom.attr(node, "href")?.to_owned();
+    let href = if dom.is_style_pi(node) {
+        dom.style_instruction(node)?.href.into_owned()
+    } else {
+        dom.attr(node, "href")?.to_owned()
+    };
     let state = ctx.host_mut::<HostState>()?;
     let context = node_window_context(state, &dom, node).unwrap_or(calling_context);
     Some(
@@ -27033,7 +27050,20 @@ fn spawn_resource_fetch<'s>(
             environment_referrer_policy(state, context)
         })
         .unwrap_or_default();
-    cache.spawn(&handle, async move {
+    let cancelled = kind.stylesheet_request().and_then(|serial| {
+        let entry = ctx
+            .host_mut::<HostState>()?
+            .link_stylesheet_requests
+            .pending
+            .get_mut(&node_id)?;
+        if entry.request != serial {
+            return None;
+        }
+        let (cancel, rx) = tokio::sync::oneshot::channel();
+        entry.cancel = Some(cancel);
+        Some(rx)
+    });
+    let fetch = async move {
         let mut response_url = request.url.clone();
         let classic = matches!(kind, TrustJsResourceKind::ClassicScript);
         let mut muted = false;
@@ -27179,7 +27209,7 @@ fn spawn_resource_fetch<'s>(
                 None => eprintln!("[fetch-trace] resource-done url={name} FAILED"),
             }
         }
-        let _ = events.send(TrustJsHostTask::ResourceDone {
+        TrustJsHostTask::ResourceDone {
             context,
             traversable,
             node_id,
@@ -27200,7 +27230,36 @@ fn spawn_resource_fetch<'s>(
             timing,
             external: true,
             child_load_delay,
-        });
+        }
+    };
+    cache.spawn(&handle, async move {
+        // CSSOM #prolog: abort a superseded fetch, including any pending
+        // imports. Return one task even on cancellation to balance the DOM
+        // lease and Document load counters. Its serial can no longer match.
+        let done = match cancelled {
+            Some(rx) => tokio::select! {
+                biased;
+                _ = rx => TrustJsHostTask::ResourceDone {
+                    context,
+                    traversable,
+                    node_id,
+                    name: String::new(),
+                    kind,
+                    result: None,
+                    text: None,
+                    script_base: None,
+                    graph: None,
+                    script_options: None,
+                    sheet: None,
+                    timing: None,
+                    external: true,
+                    child_load_delay: None,
+                },
+                task = fetch => task,
+            },
+            None => fetch.await,
+        };
+        let _ = events.send(done);
     });
     true
 }
@@ -27931,10 +27990,59 @@ fn host_load_injected_stylesheet<'s>(
     let Some(href) = host_resource_url(ctx, node_id, href) else {
         return Ok(Value::Undefined);
     };
+    load_stylesheet(ctx, node_id, href, use_parsed_sheet);
+    Ok(Value::Undefined)
+}
+
+/// CSSOM #prolog. Retire the old request even when the node's new data
+/// is malformed, it moved outside the prolog, or its URL did not change.
+/// A detached document has no fetch client in this page.
+fn process_instruction_updates(ctx: &mut Ctx<'_>, mut updates: Vec<usize>, parser: Option<usize>) {
+    if let Some(node) = parser
+        && !updates.contains(&node)
+    {
+        updates.push(node);
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let dom = host_dom(ctx);
+    let mut seen = rustc_hash::FxHashSet::default();
+    for node in updates {
+        if !seen.insert(node) {
+            continue;
+        }
+        let input = {
+            let Some(state) = ctx.host_mut::<HostState>() else {
+                return;
+            };
+            state.link_stylesheet_requests.pending.remove(&node);
+            let dom = dom.borrow();
+            if node_window_context(state, &dom, node).is_none() {
+                continue;
+            }
+            let Some(pi) = dom.style_instruction(node) else {
+                continue;
+            };
+            dom_text_out(&pi.href).into_owned()
+        };
+        let Some(url) = host_call_trust(ctx, "resourceBaseURL", &[Value::Num(node as f64)])
+            .ok()
+            .and_then(|base| ctx.coerce_string(&base).ok())
+            .and_then(|base| url::Url::parse(base.as_ref()).ok())
+            .and_then(|base| base.join(&input).ok())
+        else {
+            continue;
+        };
+        load_stylesheet(ctx, node, url.into(), parser == Some(node));
+    }
+}
+
+fn load_stylesheet(ctx: &mut Ctx<'_>, node_id: usize, href: String, parser_inserted: bool) {
     let Some(request) = start_stylesheet_request(ctx, node_id) else {
-        return Ok(Value::Undefined);
+        return;
     };
-    let prepared = if use_parsed_sheet {
+    let prepared = if parser_inserted && !host_dom(ctx).borrow().is_style_pi(node_id) {
         let dom = host_dom(ctx);
         let mut dom = dom.borrow_mut();
         ctx.host_mut::<HostState>().and_then(|state| {
@@ -27961,7 +28069,7 @@ fn host_load_injected_stylesheet<'s>(
         ) {
             host_fire_resource_event(ctx, node_id, if obtained { "load" } else { "error" }, true);
         }
-        return Ok(Value::Undefined);
+        return;
     }
     let kind = TrustJsResourceKind::Stylesheet(request);
     let local = href.trim_start();
@@ -27974,18 +28082,17 @@ fn host_load_injected_stylesheet<'s>(
         if !send_resource_completion(ctx, node_id, href.clone(), kind, result, true, false) {
             host_fire_resource_event(ctx, node_id, "error", true);
         }
-        return Ok(Value::Undefined);
+        return;
     }
     let request = prepare_element_request(ctx, node_id, &href, "style", false);
     match request {
         Some(request) => {
-            if !spawn_resource_fetch(ctx, node_id, kind, request, use_parsed_sheet) {
+            if !spawn_resource_fetch(ctx, node_id, kind, request, parser_inserted) {
                 queue_resource_error(ctx, node_id, kind, href);
             }
         }
         None => queue_resource_error(ctx, node_id, kind, href),
     }
-    Ok(Value::Undefined)
 }
 
 /// WebSockets §3.1 constructor boundary: the prelude performs Web IDL/URL/subprotocol
@@ -30642,6 +30749,9 @@ fn element_fallback_encoding(
 }
 
 fn dom_fallback_encoding(dom: &Dom, node: usize) -> &'static encoding_rs::Encoding {
+    if let Some(encoding) = dom.style_instruction(node).and_then(|pi| pi.encoding) {
+        return encoding;
+    }
     dom.attr(node, "charset")
         .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
         .unwrap_or_else(|| {
@@ -32460,7 +32570,11 @@ fn host_insert_before<'s>(
         }
         Ok(())
     });
+    let updates = dom.take_instruction_updates();
     drop(dom);
+    if !updates.is_empty() {
+        process_instruction_updates(ctx, updates, None);
+    }
     if moved && result.is_ok() {
         follow_moved_media(ctx);
     }
@@ -32480,6 +32594,11 @@ fn host_detach<'s>(
     let mut dom = dom.borrow_mut();
     if let Some(id) = host_arg_node(&dom, args, 0) {
         dom.detach(id);
+    }
+    let updates = dom.take_instruction_updates();
+    drop(dom);
+    if !updates.is_empty() {
+        process_instruction_updates(ctx, updates, None);
     }
     Ok(Value::Undefined)
 }
@@ -32541,7 +32660,11 @@ fn host_adopt<'s>(
         Err(AdoptError::Document) => -4.0,
         Err(AdoptError::ShadowRoot) => -5.0,
     };
+    let updates = dom.take_instruction_updates();
     drop(dom);
+    if !updates.is_empty() {
+        process_instruction_updates(ctx, updates, None);
+    }
     if moved && result >= 0.0 {
         follow_moved_media(ctx);
     }
@@ -33324,6 +33447,11 @@ fn host_move_before<'s>(
     if !check_only {
         dom.move_before(node, parent, child)
             .expect("validated move");
+    }
+    let updates = dom.take_instruction_updates();
+    drop(dom);
+    if !updates.is_empty() {
+        process_instruction_updates(ctx, updates, None);
     }
     Ok(Value::Bool(true))
 }
@@ -34257,6 +34385,11 @@ fn host_set_text<'s>(
         } else {
             dom.set_text(id, &text);
         }
+    }
+    let updates = dom.take_instruction_updates();
+    drop(dom);
+    if !updates.is_empty() {
+        process_instruction_updates(ctx, updates, None);
     }
     Ok(Value::Undefined)
 }
@@ -35601,10 +35734,21 @@ fn host_css_sheet<'s>(
     let Some(version) = dom.cssom_sheet_version(id) else {
         return Ok(Value::Null);
     };
+    if cached_version == Some(-2.0) {
+        return Ok(
+            if args.get(2).and_then(Value::as_num_opt) == Some(version as f64) {
+                dom.instruction_disabled(id)
+                    .map_or(Value::Null, Value::Bool)
+            } else {
+                Value::Null
+            },
+        );
+    }
     // A fetched sheet's source is immutable until replacement. Embedded
     // sheets read live DOM text, so recheck it after a DOM revision too.
     if cached_version == Some(version as f64)
         && (dom.tag_name(id) == Some("link")
+            || dom.is_style_pi(id)
             || args.get(2).and_then(|v| v.as_num_opt()) == Some(dom.epoch() as f64))
     {
         return Ok(Value::Bool(true));
@@ -64679,6 +64823,130 @@ mod tests {
                 .host_mut::<HostState>()
                 .map(|state| state.pending_resources),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn xml_stylesheet_prolog_replaces_removes_and_cancels_pending_requests() {
+        // CSSOM #prolog. Hold a real response open until the superseding
+        // preparation has retired the old load delay (no wall-clock race).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let page =
+            url::Url::parse(&format!("http://{}/page", listener.local_addr().unwrap())).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (task_tx, mut task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = HostState::new(
+            Rc::new(RefCell::new(Dom::new())),
+            Rc::new(RealmClock::new()),
+        );
+        state.enable_network(
+            page.clone(),
+            runtime.handle().clone(),
+            Arc::default(),
+            task_tx,
+        );
+        let mut engine = configured_engine(state, page.as_str());
+        let mut drain = |engine: &mut trust_js::Engine| {
+            run_microtask_checkpoint(engine);
+            while engine
+                .host::<HostState>()
+                .is_some_and(|s| s.pending_resources != 0)
+            {
+                let task = runtime
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(10), task_rx.recv()).await
+                    })
+                    .expect("stylesheet load delay was released")
+                    .unwrap();
+                dispatch_host_task(engine, task).unwrap();
+                run_microtask_checkpoint(engine);
+            }
+        };
+        eval(&mut engine,r#"
+            const root=document.appendChild(document.createElement('html'));
+            const position=()=> getComputedStyle(root).zIndex;
+            const list=document.styleSheets;
+            const add=data=>document.insertBefore(document.createProcessingInstruction("xml-stylesheet",data),root);
+            const invalid=[add("href='bad' href='worse'"), add("alternate='yes' href='missing-title'"),
+                add("type='text/xsl' href='wrong-type'"), add("Href='wrong-case'")];
+            const pi=add("href='held.css'");
+            let events=0;
+            pi.addEventListener("load",()=>++events);
+            pi.addEventListener("error",()=>++events);
+        "#,"prepare a stylesheet instruction").unwrap();
+        assert_eq!(engine.host::<HostState>().unwrap().pending_resources, 1);
+        listener.set_nonblocking(true).unwrap();
+        let _held = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+        });
+        eval(&mut engine,r#"
+            pi.data="title='A&amp;B' media='screen' href='data:text/css,html{z-index:7}'";
+            const alt=add("title='Other' alternate='yes' href='data:text/css,html{z-index:8}'");
+            const late=document.appendChild(document.createProcessingInstruction("xml-stylesheet","href='data:text/css,html{z-index:9}'"));
+        "#,"cancel a network request, then create two sheets").unwrap();
+        drain(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            [invalid.every(node=>node.sheet===null),list.length,pi.sheet===list[0],list[0].ownerNode===pi,
+             pi.sheet.media.mediaText,pi.sheet.title,alt.sheet.disabled,late.sheet===null,position(),events].join('|')
+        "#
+            ),
+            "true|2|true|true|screen|A&B|true|true|7|0"
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const old=pi.sheet,values=[];
+            old.disabled=true; values.push(position());
+            old.disabled=false; old.insertRule("html{z-index:10}",1); values.push(position());
+            document.moveBefore(pi,alt); values.push(pi.sheet===old);
+            document.moveBefore(pi,null); values.push(old.ownerNode===null,pi.sheet===null,position());
+            document.insertBefore(pi,root); pi.setAttribute("href","data:text/css,html{z-index:11}");
+            values.join('|')
+        "#
+            ),
+            "auto|10|true|true|true|auto"
+        );
+        drain(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            old.disabled=true;
+            const active=pi.sheet;
+            const trace=[old!==active,position(),list.length];
+            pi.removeAttribute("href");trace.push(active.ownerNode===null,position(),list.length);
+            root.remove();document.appendChild(root);
+            trace.join('|')
+        "#
+            ),
+            "true|11|2|true|auto|1"
+        );
+        drain(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const oldLate=late.sheet;
+            const z=position();
+            root.remove();
+            document.insertBefore(root,late);
+            [z,oldLate.ownerNode,late.sheet,position(),events].join('|')
+        "#
+            ),
+            "9|||auto|0"
         );
     }
 

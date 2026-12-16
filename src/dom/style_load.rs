@@ -23,11 +23,18 @@ pub(crate) struct State {
     open: FxHashSet<NodeId>,
     /// `style` elements whose style block was updated, in order, each once.
     updates: Vec<NodeId>,
+    /// CSSOM #prolog. Only instructions crossing the document element
+    /// boundary or whose data changed need to restart their fetch.
+    instructions: Vec<NodeId>,
+    preferred: FxHashMap<NodeId, String>,
 }
 
 impl State {
     pub(super) fn retained_bytes(&self) -> usize {
-        (self.updates.capacity() + self.open.capacity()) * std::mem::size_of::<NodeId>()
+        (self.updates.capacity() + self.open.capacity() + self.instructions.capacity())
+            * std::mem::size_of::<NodeId>()
+            + self.preferred.capacity() * std::mem::size_of::<(NodeId, String)>()
+            + self.preferred.values().map(String::capacity).sum::<usize>()
     }
 
     /// A collected element has no load event to fire: the record holds its
@@ -35,6 +42,8 @@ impl State {
     pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
         self.updates.retain(|&id| keep(id));
         self.open.retain(|&id| keep(id));
+        self.instructions.retain(|&id| keep(id));
+        self.preferred.retain(|&id, _| keep(id));
     }
 }
 
@@ -72,6 +81,89 @@ pub(crate) enum ImportState {
 }
 
 impl Dom {
+    /// CSSOM #requirements-on-user-agents-implementing-the-xml-stylesheet-processing-instruction.
+    /// Run on removal *before* unlinking and on insertion *after* linking.
+    /// The document element crossing an instruction also changes its status.
+    pub(super) fn prolog_change(&mut self, parent: NodeId, node: NodeId) {
+        if !matches!(self.nodes[parent].data, NodeData::Document) {
+            return;
+        }
+        if self.is_prolog_pi(node) {
+            self.invalidate_instruction(node);
+        } else if self.tag_name(node).is_some() {
+            let mut cursor = self.nodes[node].next_sibling;
+            while let Some(sibling) = cursor {
+                if self.is_style_pi(sibling) {
+                    self.invalidate_instruction(sibling);
+                }
+                if self.tag_name(sibling).is_some() {
+                    break;
+                }
+                cursor = self.nodes[sibling].next_sibling;
+            }
+        }
+    }
+
+    pub(super) fn invalidate_instruction(&mut self, node: NodeId) {
+        if self.external_sheets.remove(&node).is_some() {
+            self.reset_cssom_sheet(node);
+            self.touch_style_at(node);
+        }
+        if self.style_load.recording && self.is_connected(node) {
+            self.style_load.instructions.push(node);
+        }
+    }
+
+    pub(crate) fn take_instruction_updates(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.style_load.instructions)
+    }
+
+    pub(crate) fn instruction_blocks_script(&self, node: NodeId) -> bool {
+        self.style_instruction(node).is_some_and(|pi| {
+            !pi.alternate
+                && (pi.media.trim().is_empty() || self.media_matches(&pi.media))
+                && (pi.title.is_empty()
+                    || self
+                        .style_load
+                        .preferred
+                        .get(&self.nodes[node].owner_document)
+                        .is_none_or(|title| title == pi.title.as_ref()))
+        })
+    }
+
+    /// CSSOM #add-a-css-style-sheet and #enable-a-css-style-sheet-set.
+    /// Keep the preferred title even when its first sheet is removed.
+    pub(super) fn attach_instruction(&mut self, node: NodeId, sheet: &mut cssom::LinkedSheet) {
+        let Some(pi) = self.style_instruction(node) else {
+            return;
+        };
+        let document = self.nodes[node].owner_document;
+        let title = pi.title.into_owned();
+        let media = pi.media.into_owned();
+        let alternate = pi.alternate;
+        if !title.is_empty() && !alternate && !self.style_load.preferred.contains_key(&document) {
+            self.style_load.preferred.insert(document, title.clone());
+            for (&id, other) in &mut self.external_sheets {
+                if let Some(meta) = &mut other.instruction
+                    && self.nodes[id].owner_document == document
+                    && !meta.title.is_empty()
+                {
+                    meta.disabled = meta.title != title;
+                    if let Some(edited) = self.cssom_sheets.get_mut(&id) {
+                        edited.disabled = meta.disabled;
+                    }
+                }
+            }
+        }
+        let disabled =
+            !title.is_empty() && self.style_load.preferred.get(&document) != Some(&title);
+        sheet.instruction = Some(Box::new(cssom::InstructionSheet {
+            title,
+            media,
+            disabled,
+        }));
+    }
+
     /// HTML #update-a-style-block. Keep the sheet out of CSSOM and
     /// cascade until its parser pops the element, even between chunks.
     pub(super) fn stream_style_open(&self, node: NodeId) -> bool {
@@ -110,6 +202,7 @@ impl Dom {
         self.style_load.recording = recording;
         if !recording {
             self.style_load.updates = Vec::new();
+            self.style_load.instructions = Vec::new();
         }
     }
 
@@ -169,7 +262,7 @@ impl Dom {
                     .as_ref()
                     .map(|page| self.resource_base_url(owner, page)),
             ),
-            Some("link") => match self.external_sheets.get(&owner) {
+            Some("link") | None => match self.external_sheets.get(&owner) {
                 Some(sheet) => (sheet.text.clone(), url::Url::parse(&sheet.base).ok()),
                 None => return CriticalSubresources::Complete,
             },

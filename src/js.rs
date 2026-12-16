@@ -2582,6 +2582,9 @@ pub(crate) fn resource_render_blocking(
     parser_inserted: bool,
     watermark: usize,
 ) -> bool {
+    if dom.is_style_pi(node) {
+        return parser_inserted && dom.instruction_blocks_script(node);
+    }
     let implicit = parser_inserted
         && match dom.tag_name(node) {
             Some("link" | "style") => true,

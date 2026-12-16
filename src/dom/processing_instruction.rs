@@ -81,6 +81,70 @@ pub(crate) fn attributes(data: &str) -> Attributes<'_> {
     parse(data).unwrap_or_default()
 }
 
+/// W3C XML Stylesheet §4 and CSSOM #prolog. The pseudo-attributes
+/// are case sensitive and an error rejects the whole list.
+#[derive(Default)]
+pub(crate) struct Instruction<'a> {
+    pub href: Cow<'a, str>,
+    pub title: Cow<'a, str>,
+    pub media: Cow<'a, str>,
+    pub alternate: bool,
+    pub encoding: Option<&'static encoding_rs::Encoding>,
+}
+
+impl super::Dom {
+    pub(crate) fn is_style_pi(&self, id: super::NodeId) -> bool {
+        matches!(self.nodes.get(id).map(|node| &node.data),
+            Some(super::NodeData::ProcessingInstruction {target, ..}) if target == "xml-stylesheet")
+    }
+
+    /// CSSOM #prolog is a constraint on DOM position, including documents
+    /// built and rearranged with DOM methods. A doctype's internal subset
+    /// never contributes a child of the Document.
+    pub(crate) fn is_prolog_pi(&self, id: super::NodeId) -> bool {
+        self.is_style_pi(id)
+            && self.nodes[id].parent.is_some_and(|doc| {
+                matches!(self.nodes[doc].data, super::NodeData::Document)
+                    && self
+                        .child_iter(doc)
+                        .take_while(|&n| n != id)
+                        .all(|n| self.tag_name(n).is_none())
+            })
+    }
+
+    pub(crate) fn style_instruction(&self, id: super::NodeId) -> Option<Instruction<'_>> {
+        if !self.is_prolog_pi(id) {
+            return None;
+        }
+        let super::NodeData::ProcessingInstruction { data, .. } = &self.nodes[id].data else {
+            return None;
+        };
+        let mut pi = Instruction::default();
+        let mut href = None;
+        for (name, value) in parse(data)? {
+            match name {
+                "href" => href = Some(value),
+                "alternate" => pi.alternate = value == "yes",
+                "title" => pi.title = value,
+                "media" => pi.media = value,
+                "charset" => pi.encoding = encoding_rs::Encoding::for_label(value.as_bytes()),
+                "type"
+                    if !value
+                        .split(';')
+                        .next()?
+                        .trim_ascii()
+                        .eq_ignore_ascii_case("text/css") =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        pi.href = href?;
+        (!pi.alternate || !pi.title.is_empty()).then_some(pi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

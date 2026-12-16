@@ -1759,7 +1759,10 @@ impl Dom {
                 sheet.text.capacity()
                     + sheet.location.capacity()
                     + sheet.base.capacity()
-                    + sheet.cascade.capacity(),
+                    + sheet.cascade.capacity()
+                    + sheet.instruction.as_ref().map_or(0, |pi| {
+                        std::mem::size_of_val(&**pi) + pi.title.capacity() + pi.media.capacity()
+                    }),
             );
         }
         fixed_map!(imported_sheets, (String, cssom::ImportedSheet));
@@ -3700,6 +3703,7 @@ impl Dom {
     fn tree_mutation_changes_style(&self, parent: NodeId, child: NodeId) -> bool {
         match &self.nodes[child].data {
             NodeData::Text(_) => self.tag_name(parent) == Some("style"),
+            NodeData::ProcessingInstruction { .. } => self.link_has_sheet_record(child),
             // A child navigable's Document joins (or leaves) the composed
             // tree whole, with the sheets it was built with.
             NodeData::Element { .. } | NodeData::Fragment | NodeData::Document => {
@@ -3768,7 +3772,7 @@ impl Dom {
     /// of existing record, including inactive sheets and a concurrent href
     /// replacement that still has its earlier sheet.
     fn link_has_sheet_record(&self, id: NodeId) -> bool {
-        self.tag_name(id) == Some("link")
+        (self.tag_name(id) == Some("link") || self.is_style_pi(id))
             && (self.external_sheets.contains_key(&id) || self.cssom_sheets.contains_key(&id))
     }
 
@@ -5279,7 +5283,8 @@ impl Dom {
         // An ATTACHED node leaving may take stylesheet(s) with it (the
         // orphan case skips the check entirely — the fresh-node append path
         // stays one tag check total, paid on the append side).
-        if parent.is_some() {
+        if let Some(old_parent) = parent {
+            self.prolog_change(old_parent, id);
             self.before_base_removal(id);
             self.clear_focus_in_subtree(id);
             self.note_tree_style_mutation(parent, id);
@@ -5334,6 +5339,7 @@ impl Dom {
         self.registries_after_insertion(child, registry_context);
         self.invalidate_style_subtree(child, true);
         self.touch_content(Some(parent), &[child]);
+        self.prolog_change(parent, child);
         self.child_collection_changed(parent, child, true);
         self.note_picture_child_change(parent, child);
         self.note_track_parent_change(parent, child, true);
@@ -5583,6 +5589,16 @@ impl Dom {
             self.invalidate_detaching_children(parent);
         }
         let mut changed: Vec<NodeId> = self.child_iter(parent).collect();
+        if matches!(self.nodes[parent].data, NodeData::Document) {
+            for &id in &changed {
+                if self.tag_name(id).is_some() {
+                    break;
+                }
+                if self.is_style_pi(id) {
+                    self.invalidate_instruction(id);
+                }
+            }
+        }
         // DOM #concept-node-replace-all only removes light children.
         // An installed Document is a presentation edge, never fallback
         // content. Keep its identity, focus, and ownership through the edit.
@@ -5639,6 +5655,7 @@ impl Dom {
             self.registries_after_insertion(child, registry_context);
             self.invalidate_style_subtree(child, true);
             self.note_track_parent_change(parent, child, true);
+            self.prolog_change(parent, child);
             self.note_autofocus_insertion(child);
             // DOM #concept-node-replace-all suppresses observer records, but
             // still runs the insertion steps (including HTML metadata).
@@ -5714,6 +5731,7 @@ impl Dom {
         self.registries_after_insertion(child, registry_context);
         self.invalidate_style_subtree(child, true);
         self.touch_content(Some(parent), &[child]);
+        self.prolog_change(parent, child);
         self.child_collection_changed(parent, child, true);
         self.note_picture_child_change(parent, child);
         self.note_track_parent_change(parent, child, true);
@@ -12365,7 +12383,7 @@ impl Dom {
             };
             let scope = self.tree_scope(id);
             let document = self.registration_document(id);
-            let base = if self.tag_name(id) == Some("link") {
+            let base = if self.tag_name(id) == Some("link") || self.is_style_pi(id) {
                 // A redirect changes the sheet base, even after CSSOM edits.
                 self.external_sheets
                     .get(&id)
@@ -12841,7 +12859,7 @@ impl Dom {
                     }
                 }
             }
-            Some("link") if self.style_sheet_applies(id) => {
+            Some("link") | None if self.style_sheet_applies(id) => {
                 let linked = self.external_sheets.get(&id);
                 match (self.cssom_sheets.get(&id), linked) {
                     (Some(sheet), _) => {
@@ -12870,6 +12888,25 @@ impl Dom {
     /// remains cached while inactive, allowing a later media/viewport change
     /// to activate it without another network request.
     fn style_sheet_applies(&self, id: NodeId) -> bool {
+        if self.tag_name(id).is_none() {
+            if !self.is_style_pi(id) {
+                return false;
+            }
+            let Some(pi) = self
+                .external_sheets
+                .get(&id)
+                .and_then(|sheet| sheet.instruction.as_ref())
+            else {
+                return false;
+            };
+            let (disabled, media) = self
+                .cssom_sheets
+                .get(&id)
+                .map_or((pi.disabled, &pi.media), |sheet| {
+                    (sheet.disabled, &sheet.media)
+                });
+            return !disabled && (media.trim().is_empty() || self.media_matches(media));
+        }
         if self.stream_style_open(id) {
             return false;
         }
@@ -13028,6 +13065,7 @@ impl Dom {
             .unwrap_or_else(|| sheet.text.clone());
         cssom::LinkedSheet {
             text: sheet.text.clone(),
+            instruction: None,
             location: sheet.url.clone(),
             base: sheet.base.clone(),
             origin_clean: sheet.cors_same_origin,
@@ -13070,7 +13108,10 @@ impl Dom {
             );
         }
         self.reset_cssom_sheet(id);
-        let linked = self.linked_sheet(&sheet, Some(id));
+        let mut linked = self.linked_sheet(&sheet, Some(id));
+        if self.is_style_pi(id) {
+            self.attach_instruction(id, &mut linked);
+        }
         self.external_sheets.insert(id, linked);
         self.touch_style_at(id);
     }
@@ -14218,6 +14259,9 @@ impl Dom {
             NodeData::CData(data) | NodeData::ProcessingInstruction { data, .. } => {
                 if data != text {
                     *data = text.to_owned();
+                    if self.is_prolog_pi(id) {
+                        self.invalidate_instruction(id);
+                    }
                     self.touch_content(Some(id), &[id]);
                 }
             }
@@ -30049,6 +30093,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             }
             let effect = match dom.tag_name(node) {
                 Some("link") => html_parser::Effect::Link(node),
+                None if dom.is_prolog_pi(node) => html_parser::Effect::Link(node),
                 Some("base") => html_parser::Effect::Base,
                 Some("details") if dom.has_details_changes() => html_parser::Effect::Details(node),
                 Some("option" | "selectedcontent")

@@ -650,7 +650,13 @@ impl BufferedParser {
                     register_meta_refresh(ctx, self.document, &content);
                 }
                 Effect::Link(node) => {
-                    let _ = host_call_trust(ctx, "parserLoadLink", &[Value::Num(node as f64)]);
+                    let dom = host_dom(ctx);
+                    if dom.borrow().is_style_pi(node) {
+                        let updates = dom.borrow_mut().take_instruction_updates();
+                        process_instruction_updates(ctx, updates, Some(node));
+                    } else {
+                        let _ = host_call_trust(ctx, "parserLoadLink", &[Value::Num(node as f64)]);
+                    }
                     if let Some(state) = ctx.host::<HostState>()
                         && let Some(request) = state.link_stylesheet_requests.pending.get(&node)
                         && can_block_script(&state.dom.borrow(), self.document, node)
@@ -907,6 +913,11 @@ impl Drop for RestoreCallback<'_> {
 /// HTML 'contributes a script-blocking style sheet'. Only the parser's
 /// own Document and parser-created candidates can block its later scripts.
 fn can_block_script(dom: &Dom, document: usize, node: usize) -> bool {
+    // HTML #a-style-sheet-that-is-blocking-scripts: the corresponding
+    // rules also apply to parser-created xml-stylesheet instructions.
+    if dom.is_style_pi(node) {
+        return dom.owner_document(node) == Some(document) && dom.instruction_blocks_script(node);
+    }
     dom.owner_document(node) == Some(document)
         && dom.is_dom_connected(node)
         && !dom.in_shadow_tree(node)

@@ -22267,14 +22267,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get images() { return documentCollection(this, "images", root => tagNameCollection(root, "img", HTML_NS)); }
         get links() { return documentCollection(this, "links", root => selectorCollection(root, "a[href], area[href]")); }
         get scripts() { return documentCollection(this, "scripts", root => tagNameCollection(root, "script", HTML_NS)); }
-        // CSSOM §document.styleSheets: the document's sheets in tree order.
-        // Our cascade folds fetched <link> sheets in Rust-side (link.sheet is
-        // null — no CSSOM object exists for them), so the list is the <style>
-        // elements' parsed sheets. Didn't exist at all before — code iterating
-        // it threw on `undefined`.
+        // CSSOM #dom-document-stylesheets. A prolog instruction precedes
+        // every element-owned sheet. Only direct children can qualify.
         get styleSheets() {
-            if (!internalsFor(this).styleSheets) internalsFor(this).styleSheets = new StyleSheetList(() => Array.from(this.querySelectorAll("style, link[rel~='stylesheet']"), (s) => s.sheet).filter(Boolean));
-            return internalsFor(this).styleSheets;
+            if (nodeTypeOf(this) !== 9) throw new TypeError("Illegal invocation");
+            const slots = internalsFor(this);
+            if (!slots.styleSheets) slots.styleSheets = new StyleSheetList(() => {
+                const sheets = [];
+                for (const id of __dom_children(nodeIds.get(this))) {
+                    const type = __dom_node_type(id);
+                    if (type === 1) break;
+                    if (type === 7) {
+                        const sheet = elementSheet(wrap(id));
+                        if (sheet) sheets.push(sheet);
+                    }
+                }
+                for (const owner of this.querySelectorAll("style, link[rel~='stylesheet']")) {
+                    const sheet = elementSheet(owner);
+                    if (sheet) sheets.push(sheet);
+                }
+                return sheets;
+            });
+            return slots.styleSheets;
         }
         createElement(t, options = undefined) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'createElement': 1 argument required");
@@ -26186,6 +26200,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (slots.ownerRule) cssChanged(slots.ownerRule);
         else if (slots.ownerNode) {
             const owner = slots.ownerNode;
+            if (slots.instruction && !currentInstruction(slots, false)) return;
             if (internalsOf(owner).sheet === this)
                 __css_sheet(nodeIds.get(owner), JSON.stringify([sheetText.call(this), slots.media.mediaText, slots.disabled]));
         } else sheetSync(this);
@@ -26299,12 +26314,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function requireStyleSheet(object) {
         if (!internalsOf(object).isStyleSheet) throw new TypeError("Illegal invocation");
     }
+    // CSSOM #remove-a-css-style-sheet. An old wrapper can survive data
+    // replacement and removal in another Realm. Validate the association
+    // before reporting its owner or committing a CSSOM edit.
+    function currentInstruction(slots, readDisabled) {
+        if (!slots.ownerNode) return false;
+        const disabled = __css_sheet(nodeIds.get(slots.ownerNode), -2, slots.instructionVersion);
+        if (disabled === null) {
+            slots.ownerNode = null;
+            return false;
+        }
+        if (readDisabled) slots.disabled = disabled;
+        return true;
+    }
     // The title of a sheet whose owner node supplies it (HTML: the element's
     // title attribute while it is in a document tree, else empty).
     function sheetTitle(sheet) {
         const slots = internalsOf(sheet);
         const owner = slots.ownerNode;
-        if (!owner || slots.ownerRule) return slots.title || "";
+        if (!owner || slots.ownerRule || slots.instruction) return slots.title || "";
         const root = Node.prototype.getRootNode.call(owner);
         return root && root.nodeType === 9 ? owner.getAttribute("title") || "" : "";
     }
@@ -26315,7 +26343,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get type() { requireStyleSheet(this); return "text/css"; }
         // #dom-stylesheet-href: the location.
         get href() { requireStyleSheet(this); const location = internalsOf(this).location; return location == null ? null : location; }
-        get ownerNode() { requireStyleSheet(this); return internalsOf(this).ownerNode || null; }
+        get ownerNode() {
+            requireStyleSheet(this);
+            const slots = internalsOf(this);
+            if (slots.instruction) currentInstruction(slots, true);
+            return slots.ownerNode || null;
+        }
         get parentStyleSheet() { requireStyleSheet(this); return internalsOf(this).parentSheet || null; }
         // #dom-stylesheet-title: null when the title is the empty string.
         get title() { requireStyleSheet(this); const title = sheetTitle(this); return title === "" ? null : title; }
@@ -26324,7 +26357,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get disabled() {
             requireStyleSheet(this);
             const slots = internalsFor(this), owner = slots.ownerNode;
-            if (owner && !slots.ownerRule) {
+            if (slots.instruction) currentInstruction(slots, true);
+            else if (owner && !slots.ownerRule) {
                 const attr = owner.hasAttribute("disabled");
                 if (attr !== slots.disabledAttr) { slots.disabledAttr = attr; slots.disabled = attr; }
             }
@@ -26416,6 +26450,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function makeStyleSheet(owner, source) {
         const [, text, location, clean, base] = source;
         const sheet = Object.create(CSSStyleSheet.prototype);
+        const instruction = source[6];
+        if (instruction) {
+            const slots = initStyleSheet(sheet, {ownerNode: owner, location, clean: !!clean, importBase: base,
+                mediaText: instruction.media, disabled: instruction.disabled});
+            slots.title = instruction.title;
+            slots.instruction = true;
+            slots.instructionVersion = source[0];
+            deferSheetRules(sheet, text, sheetQuirks(sheet));
+            return sheet;
+        }
         let mediaAttr = owner.getAttribute("media") || "";
         const slots = initStyleSheet(sheet, {ownerNode: owner, location, clean: !!clean, importBase: base,
             mediaText: mediaAttr, disabled: owner.hasAttribute("disabled")});
@@ -26567,6 +26611,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             rememberWrapper(id,this);
         }
         get target() { return __dom_pi_target(piId(this)); }
+        get sheet() { piId(this); return elementSheet(this); }
         hasAttributes() { return piList(this).length !== 0; }
         getAttributeNames() { return piNames(piList(this)); }
         getAttribute(name) {

@@ -113,6 +113,7 @@ impl Dom {
         // `detach`, no removing steps run: focus stays (HTML's focus fixup is
         // part of the removing steps) and nothing becomes disconnected.
         self.note_moved_style(old_parent, node);
+        let was_prolog = self.is_prolog_pi(node);
         self.invalidate_style_subtree(node, true);
         self.touch_content(Some(old_parent), &[node]);
         let (prev, next) = (self.nodes[node].prev_sibling, self.nodes[node].next_sibling);
@@ -156,6 +157,10 @@ impl Dom {
             None => self.nodes[new_parent].last_child = Some(node),
         }
         self.note_moved_style(new_parent, node);
+        if was_prolog != self.is_prolog_pi(node) {
+            self.invalidate_instruction(node);
+        }
+
         self.invalidate_style_subtree(node, true);
         self.touch_content(Some(new_parent), &[node]);
         self.reset_separated_forms(node);

@@ -14,6 +14,13 @@ pub(crate) struct Sheet {
     pub disabled: bool,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub(super) struct InstructionSheet {
+    pub title: String,
+    pub media: String,
+    pub disabled: bool,
+}
+
 /// A fetched `<link rel=stylesheet>` sheet (HTML #link-type-stylesheet,
 /// CSSOM #css-style-sheets).
 #[derive(Clone, Debug, Default)]
@@ -30,6 +37,7 @@ pub(crate) struct LinkedSheet {
     /// The cascade's text: `text` with its imported sheets spliced in place
     /// of their `@import` rules (CSS Cascade 5 #at-import).
     pub cascade: String,
+    pub(super) instruction: Option<Box<InstructionSheet>>,
 }
 
 /// A style sheet an `@import` rule fetched (CSS Cascade 4
@@ -217,11 +225,12 @@ impl Dom {
         if !self.is_dom_connected(id) || self.stream_style_open(id) {
             return None;
         }
-        let associated = match self.tag_name(id)? {
-            "style" => self
+        let associated = match self.tag_name(id) {
+            Some("style") => self
                 .attr(id, "type")
                 .is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css")),
-            "link" => {
+            None => self.is_style_pi(id) && self.external_sheets.contains_key(&id),
+            Some("link") => {
                 self.external_sheets.contains_key(&id)
                     && self.attr(id, "rel").is_some_and(|rel| {
                         rel.split_ascii_whitespace()
@@ -231,6 +240,15 @@ impl Dom {
             _ => false,
         };
         associated.then(|| self.cssom_sheet_versions.get(&id).copied().unwrap_or(0))
+    }
+
+    pub(crate) fn instruction_disabled(&self, id: NodeId) -> Option<bool> {
+        let meta = self.external_sheets.get(&id)?.instruction.as_ref()?;
+        Some(
+            self.cssom_sheets
+                .get(&id)
+                .map_or(meta.disabled, |sheet| sheet.disabled),
+        )
     }
 
     /// CSSOM #dom-linkstyle-sheet. Transfer source and creation metadata
@@ -244,6 +262,7 @@ impl Dom {
                 sheet.origin_clean,
                 &sheet.base,
                 self.epoch(),
+                &sheet.instruction,
             ))
         } else {
             let base = self
@@ -416,7 +435,9 @@ impl Dom {
         media: String,
         disabled: bool,
     ) {
-        if !matches!(self.tag_name(id), Some("style" | "link")) {
+        if !matches!(self.tag_name(id), Some("style" | "link"))
+            && !(self.is_style_pi(id) && self.external_sheets.contains_key(&id))
+        {
             return;
         }
         self.touch_style_at(id);
