@@ -174,6 +174,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const makeCallbackAPI = g.__callback_api, invokeCallback = g.__invoke_callback;
     delete g.__callback_api;
     delete g.__invoke_callback;
+    const listenerRealm = g.__listener_realm;
+    delete g.__listener_realm;
     let windowMessageSlots;
     const messageApply = Reflect.apply;
     const listenerListCopy = Array.prototype.toSpliced;
@@ -3167,6 +3169,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         while (i >= 0 && l.caps[i] !== capture) i = fns.indexOf(fn, i + 1);
         return i;
     }
+    // DOM #concept-event-listener-inner-invoke. Resolve the callback's
+    // associated Window once, without consulting author prototypes.
+    function foreignListenerOwner(callback) {
+        if (typeof callback!=="function") return null;
+        const realm=listenerRealm(callback);
+        return realm && realm!==g ? trustOf(realm) || null : null;
+    }
     function addL(target, type, fn, options) {
         if (fn === null || (typeof fn !== "function" && typeof fn !== "object")) return;
         const o = options && options.flattened ? options : lsOpts(options);
@@ -3177,7 +3186,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Remember the document whose global was current when the
         // listener was registered; dispatch restores that document before
         // invoking the callback.
-        const entry = { fn: fn, capture: o.capture, once: o.once, removed: false,
+        const entry = { fn: fn, owner:foreignListenerOwner(fn), capture: o.capture, once: o.once, removed: false,
                         passive: o.passive === null ? defaultPassiveValue(t, target) : o.passive,
                         frame: trust.__activeFrame || null };
         if (t === "wheel" && !entry.passive) {
@@ -3462,10 +3471,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             initializeEventRecord(this, type, members, chain);
         }
         get type() { return eventRecord(this).eventType; }
-        get target() { return eventRecord(this).eventTarget; }
-        // DOM #dom-event-srcelement: the legacy alias of target.
-        get srcElement() { return eventRecord(this).eventTarget; }
-        get currentTarget() { return eventRecord(this).eventCurrentTarget; }
         // DOM #dom-event-composedpath: non-empty only during dispatch, ordered
         // target-first, and clipped so nodes inside a CLOSED shadow tree are
         // invisible to listeners outside it. Each struct carries `c` =
@@ -3558,6 +3563,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     enumerableMembers(Event);
+    // HTML #the-windowproxy-exotic-object and DOM #concept-event-dispatch.
+    // Listener lists and path comparisons use the actual invocation target.
+    // Project Window entries only on return to the calling Realm, just as
+    // UIEvent.view and Document.defaultView do.
+    function eventTargetFor(caller,target) {
+        if (!target || !caller || caller===g || !windowMessageSlots || !windowMessageState(target)) return target;
+        const owner=trustOf(caller);
+        return owner ? owner.windowProxyFor(target) : target;
+    }
+    for (const name of ["target","srcElement","currentTarget"]) {
+        const key=name==="currentTarget" ? "eventCurrentTarget" : "eventTarget";
+        Object.defineProperty(Event.prototype,name,{configurable:true,enumerable:true,
+            get:makeCallbackAPI((caller,self)=>eventTargetFor(caller,eventRecord(self)[key]),"get "+name,0)});
+    }
+    const eventComposedPath=Event.prototype.composedPath;
+    Object.defineProperty(Event.prototype,"composedPath",{configurable:true,enumerable:true,writable:true,
+        value:makeCallbackAPI((caller,self)=>{
+            const path=messageApply(eventComposedPath,self,[]);
+            if (caller && caller!==g)
+                for (let i=0;i<path.length;i++) path[i]=eventTargetFor(caller,path[i]);
+            return path;
+        },"composedPath",0)});
+
     // DOM §2.4 #interface-customevent.
     class CustomEvent extends Event {
         get detail() { return eventMembers(this, CustomEvent).detail; }
@@ -4929,9 +4957,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const currentTarget = slots.eventCurrentTarget;
         const special = htmlEventsAPI.isErrorEvent(event) && slots.eventType === "error" &&
             isWindowObject(currentTarget);
-        const returnValue = special
-            ? invokeCallback(callback, currentTarget, [event.message, event.filename, event.lineno, event.colno, event.error], g)
-            : invokeCallback(callback, currentTarget, [event], g);
+        const owner=foreignListenerOwner(callback);
+        const receiver=owner && currentTarget===g ? owner.windowProxyFor(currentTarget) : currentTarget;
+        const swap=owner && !slots.invocationInShadowTree;
+        const previous=swap ? owner.swapCurrentEvent(event) : null;
+        let returnValue;
+        try {
+            returnValue = special
+                ? invokeCallback(callback, receiver, [event.message, event.filename, event.lineno, event.colno, event.error], g)
+                : invokeCallback(callback, receiver, [event], g);
+        } finally {
+            if (swap) owner.swapCurrentEvent(previous);
+        }
         if (slots.eventChain.indexOf(BeforeUnloadEvent) >= 0 && slots.eventType === "beforeunload") {
             // OnBeforeUnloadEventHandler returns DOMString?.
             if (returnValue === null || returnValue === undefined) return;
@@ -5003,6 +5040,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     } }.reportError;
     // HTML #dom-window-event: the Window's current event.
     let windowCurrentEvent = undefined;
+    trust.swapCurrentEvent = function(event) {
+        const previous=windowCurrentEvent;
+        windowCurrentEvent=event;
+        return previous;
+    };
     Object.defineProperty(g, "event", {configurable: true, enumerable: false,
         get: { event() { return windowCurrentEvent; } }.event,
         // [Replaceable].
@@ -5010,13 +5052,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #concept-event-listener-inner-invoke for one listener (or the
     // implicitly activated handler): the Window's current event, the
     // passive flag, exception reporting.
-    function invokeEventListener(cur, ev, eventSlots, callback, passive, frame) {
-        const previousEvent = windowCurrentEvent;
-        if (!eventSlots.invocationInShadowTree) windowCurrentEvent = ev;
+    function invokeEventListener(cur, ev, eventSlots, callback, passive, frame, owner = null) {
+        const changeCurrent = !eventSlots.invocationInShadowTree;
+        let previousEvent;
+        if (changeCurrent) {
+            if (owner) previousEvent=owner.swapCurrentEvent(ev);
+            else {previousEvent=windowCurrentEvent;windowCurrentEvent=ev;}
+        }
         if (passive) eventSlots.eventPassive = true;
         try {
             runInFrame(frame, () => {
-                if (typeof callback === "function") invokeCallback(callback, cur, [ev], g);
+                if (typeof callback === "function") {
+                    const receiver=owner && cur===g ? owner.windowProxyFor(cur) : cur;
+                    invokeCallback(callback, receiver, [ev], g);
+                }
                 else {
                     const handleEvent = callback.handleEvent;
                     if (typeof handleEvent !== "function") throw new TypeError("The listener's handleEvent is not callable");
@@ -5029,7 +5078,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             reportException(e, eventSlots.eventType + " handler");
         }
         eventSlots.eventPassive = false;
-        windowCurrentEvent = previousEvent;
+        if (changeCurrent) {
+            if (owner) owner.swapCurrentEvent(previousEvent);
+            else windowCurrentEvent=previousEvent;
+        }
     }
     // DOM #concept-event-listener-inner-invoke. The listener pass is distinct
     // from eventPhase: the target and retargeted shadow hosts expose AT_TARGET
@@ -5074,7 +5126,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (cur === g && eventSlots.windowTargetSet && entry.frame !== eventSlots.frameTarget) continue;
             if (entry.capture !== capture) continue;
             if (entry.once) removeL(cur, type, entry.fn, { capture: entry.capture });
-            invokeEventListener(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame);
+            invokeEventListener(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame, entry.owner);
             if (eventSlots.stopNow) break;
         }
     }

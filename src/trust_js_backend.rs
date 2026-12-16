@@ -19928,6 +19928,7 @@ host_functions! {
     ("__trace_challenge_message", 6, challenge_message_trace::call, []),
     ("__window_screen_coordinate", 1, host_window_screen_coordinate, []),
     ("__callback_api", 3, host_callback_api, []),
+    ("__listener_realm", 1, host_listener_realm, []),
     ("__invoke_callback", 4, host_invoke_callback, []),
     ("__permissions_binding", 2, host_permissions_binding, []),
     ("__audio_context_binding", 2, host_audio_context_binding, []),
@@ -20736,6 +20737,19 @@ fn host_window_message_binding<'s>(
         &[operation],
     );
     Ok(ctx.make_array(vec![slots, post]))
+}
+
+fn host_listener_realm<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    // DOM #concept-event-listener-inner-invoke. A revoked callback
+    // proxy must still be registerable. Invocation will report its error.
+    let global = args
+        .first()
+        .and_then(|callback| ctx.callable_realm_global(callback).ok());
+    Ok(global.unwrap_or(Value::Null))
 }
 
 /// Capture Web IDL callback context at the native API boundary, BEFORE the receiver Realm's
@@ -52024,7 +52038,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 307, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 308, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

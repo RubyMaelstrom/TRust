@@ -47,10 +47,18 @@
 
     frame.style.left='40px'; child.scrollTo(0,0);
     let childUp=0, parentUp=0;
-    child.addEventListener('mouseup', e=>{if(e.target===child)childUp++;});
+    const parentPrevious=window.event;
+    let delivered=null;
+    child.addEventListener('mouseup', function(e){
+        if(e.target===child && e.srcElement===child && e.currentTarget===child &&
+            e.composedPath()[0]===child && e.view===child && this===child && window.event===e)childUp++;
+        delivered=e;
+    });
     window.addEventListener('mouseup', e=>{if(e.target===window)parentUp++;});
     send('down'); send('move', {x:70,y:60,mouse:true}); send('cancel');
     check(childUp===1&&parentUp===0, 'canceled compatibility mouse release belongs to the child window');
+    check(delivered.target===child && delivered.currentTarget===null && delivered.composedPath().length===0 &&
+        window.event===parentPrevious, 'Window dispatch restores current event and clears invocation target');
 
     const parentButton=document.createElement('button');
     parentButton.style.cssText='position:absolute;left:300px;top:0;width:100px;height:100px';
