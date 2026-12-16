@@ -107,7 +107,9 @@ impl Index {
         if index.items.len() >= BATCH * 4 {
             index.batches = index
                 .items
-                .chunks_exact(BATCH)
+                .as_chunks::<BATCH>()
+                .0
+                .iter()
                 .map(|items| {
                     let mut bounds = items[0].bounds;
                     let mut end = items[0].end;
