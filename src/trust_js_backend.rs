@@ -1459,7 +1459,6 @@ struct HostState {
     /// event, but the document is not quiescent until they settle.
     pending_preloads: usize,
     pending_fonts: usize,
-    pending_module_evaluations: usize,
     modules_skipped: usize,
     pending_dynamic_modules: Arc<std::sync::atomic::AtomicUsize>,
     /// CSS Font Loading's pending stylesheet requests, by settings context.
@@ -1671,7 +1670,6 @@ struct TraversableHost {
     pending_resources: usize,
     pending_preloads: usize,
     pending_fonts: usize,
-    pending_module_evaluations: usize,
     modules_skipped: usize,
 }
 
@@ -1713,7 +1711,6 @@ impl TraversableHost {
             pending_resources: 0,
             pending_preloads: 0,
             pending_fonts: 0,
-            pending_module_evaluations: 0,
             modules_skipped: 0,
         }
     }
@@ -1753,7 +1750,6 @@ impl TraversableHost {
             pending_resources,
             pending_preloads,
             pending_fonts,
-            pending_module_evaluations,
             modules_skipped,
         );
     }
@@ -1835,7 +1831,6 @@ impl HostState {
             pending_resources: 0,
             pending_preloads: 0,
             pending_fonts: 0,
-            pending_module_evaluations: 0,
             modules_skipped: 0,
             pending_dynamic_modules: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_stylesheets: HashMap::new(),
@@ -2525,7 +2520,6 @@ impl RetainedMemory for HostState {
             pending_resources,
             pending_preloads: _,
             pending_fonts: _,
-            pending_module_evaluations: _,
             modules_skipped: _,
             pending_dynamic_modules,
             pending_stylesheets,
@@ -8219,7 +8213,7 @@ mod desktop {
 
     fn has_pending_host_work(page: &mut TrustJsPage) -> bool {
         page.engine.host_mut::<HostState>().is_some_and(|state| {
-            state.pending_resources > state.pending_module_evaluations
+            state.pending_resources != 0
                 || state.pending_preloads > 0
                 || (state.parser.buffered.is_some() && !state.in_flight_imports.is_empty())
                 || state.pending_fonts > 0
@@ -30307,67 +30301,15 @@ fn host_finish_module<'s>(ctx: &mut Ctx<'s>, node_id: usize, external: bool) {
     host_fire_script_event(ctx, node_id, if external { "load" } else { "" });
 }
 
-/// HTML's run-a-module-script completion steps wait for the module's evaluation promise, including
-/// top-level await. Retaining this as a pending resource also keeps the document load event behind
-/// parser-inserted module evaluation. Each reaction runs during the owning realm's microtask
-/// checkpoint and performs the element's success/failure steps exactly once.
-fn track_module_evaluation<'s>(
-    ctx: &mut Ctx<'s>,
-    promise: Value<'s>,
-    node_id: usize,
-    name: &str,
-    external: bool,
-) -> bool {
-    let context = ctx.host_job_context();
-    let Some(state) = ctx.host_mut::<HostState>() else {
-        return false;
-    };
-    state.pending_resources += 1;
-    state.pending_module_evaluations += 1;
-    state.dom_gc.start_resource(node_id);
-    let child_delay = desktop::start_child_load_delay(state, context, node_id)
-        .map(|delay| Rc::new(RefCell::new(Some(delay))));
-    let fulfilled_delay = child_delay.clone();
-
-    let fulfilled = ctx.new_native_fn(
-        "",
-        0,
-        move |ctx, _this, _args| {
-            let _child_delay = fulfilled_delay
-                .as_ref()
-                .and_then(|delay| delay.borrow_mut().take());
-            let _lease = ctx
-                .host_mut::<HostState>()
-                .map(|state| state.dom_gc.resource_lease(node_id));
-            if let Some(state) = ctx.host_mut::<HostState>() {
-                state.pending_resources = state.pending_resources.saturating_sub(1);
-                state.pending_module_evaluations =
-                    state.pending_module_evaluations.saturating_sub(1);
-            }
-            host_finish_module(ctx, node_id, external);
-            Ok(Value::Undefined)
-        },
-        trust_js::embed::NativeCaptures::None,
-    );
+/// HTML #run-a-module-script observes rejections but returns the
+/// evaluation promise without waiting for it. No script element, load
+/// delay or DOM lease is retained across a suspended top-level await.
+fn observe_module_rejection<'s>(ctx: &mut Ctx<'s>, promise: Value<'s>, name: &str) {
     let failed_name = name.to_string();
     let rejected = ctx.new_native_fn(
         "",
         1,
         move |ctx, _this, args| {
-            let _child_delay = child_delay
-                .as_ref()
-                .and_then(|delay| delay.borrow_mut().take());
-            let _lease = ctx
-                .host_mut::<HostState>()
-                .map(|state| state.dom_gc.resource_lease(node_id));
-            if let Some(state) = ctx.host_mut::<HostState>() {
-                state.pending_resources = state.pending_resources.saturating_sub(1);
-                state.pending_module_evaluations =
-                    state.pending_module_evaluations.saturating_sub(1);
-            }
-            // HTML #run-a-module-script reports the rejected evaluation;
-            // #execute-the-script-element then fires load at an external
-            // script, whose fetch and parse succeeded.
             let exception = args.first().cloned().unwrap_or(Value::Undefined);
             if host_report_exception(ctx, exception, &failed_name, false, None) {
                 let reason = ctx
@@ -30376,20 +30318,13 @@ fn track_module_evaluation<'s>(
                     .unwrap_or_else(|_| String::from("module evaluation failed"));
                 host_push_injected_error(ctx, format!("module {failed_name}: {reason}"));
             }
-            host_finish_module(ctx, node_id, external);
             Ok(Value::Undefined)
         },
         trust_js::embed::NativeCaptures::None,
     );
-    // Web IDL "upon fulfillment"/"upon rejection" of the evaluation promise: PerformPromiseThen,
-    // never its author-replaceable `then` property.
-    let attached = ctx.react_to_promise(&promise, fulfilled, rejected).is_ok();
-    if !attached && let Some(state) = ctx.host_mut::<HostState>() {
-        state.pending_resources = state.pending_resources.saturating_sub(1);
-        state.pending_module_evaluations = state.pending_module_evaluations.saturating_sub(1);
-        state.dom_gc.finish_resource(node_id);
-    }
-    attached
+    // Web IDL "upon rejection" uses PerformPromiseThen, never the
+    // author-replaceable `then` property.
+    let _ = ctx.react_to_promise(&promise, Value::Undefined, rejected);
 }
 
 /// Run a parser-inserted or fetched classic script. `url` is what its stack frames report: the
@@ -30557,13 +30492,11 @@ fn run_injected_module_task(
     // available. Only a failed fetch produces an element error event.
     let url = response_url.unwrap_or(name);
     let evaluated = resource_script_execution(engine, true, |engine| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.scope(|ctx| {
                 match ctx.eval_module_script_interruptible(source, name, response_url) {
-                    Ok(promise) => Ok(track_module_evaluation(
-                        ctx, promise, node_id, url, external,
-                    )),
-                    Err(EvalError::Interrupted(reason)) => Err(reason),
+                    Ok(promise) => observe_module_rejection(ctx, promise, url),
+                    Err(EvalError::Interrupted(reason)) => return Err(reason),
                     Err(EvalError::Throw(error)) => {
                         if !failed_fetch.get()
                             && host_report_exception(ctx, error, url, false, Some((url, 1)))
@@ -30571,29 +30504,37 @@ fn run_injected_module_task(
                             let msg = describe_throw(ctx, error, "module");
                             host_push_injected_error(ctx, format!("module {url}: {msg}"));
                         }
-                        Ok(false)
                     }
                 }
+                Ok(())
             })
-        }))
+        }));
+        if prepared {
+            // Release this graph's response references before running any
+            // unrelated jobs. Later import() calls consult the live map.
+            install_context_module_loader(engine, context);
+        }
+        // #clean-up-after-running-script happens inside #run-a-module-script,
+        // while the ignore-destructive-writes counter is still incremented.
+        result.map(|execution| execution.and_then(|()| engine.run_microtasks_interruptible()))
     });
-    if prepared {
-        // Release this graph's response references before running any
-        // unrelated jobs. Later import() calls consult the live map.
-        install_context_module_loader(engine, context);
-    }
     let result = match evaluated {
-        Ok(Ok(tracked)) => {
-            if !tracked {
-                if failed_fetch.get() {
-                    fire_engine_script_event(engine, node_id, "error");
-                } else {
-                    engine.scope(|ctx| host_finish_module(ctx, node_id, external));
-                }
+        Ok(Ok(())) => {
+            if failed_fetch.get() {
+                fire_engine_script_event(engine, node_id, "error");
+            } else {
+                engine.scope(|ctx| host_finish_module(ctx, node_id, external));
             }
-            engine.run_microtasks_interruptible().map_err(|reason| {
-                format!("module {url} microtasks interrupted: {}", reason.message())
-            })
+            if engine.has_pending_jobs() {
+                engine.run_microtasks_interruptible().map_err(|reason| {
+                    format!(
+                        "module {url} load handler interrupted: {}",
+                        reason.message()
+                    )
+                })
+            } else {
+                Ok(())
+            }
         }
         Ok(Err(reason)) => Err(format!("module {url} interrupted: {}", reason.message())),
         Err(_) => {
@@ -64853,10 +64794,10 @@ mod tests {
     }
 
     #[test]
-    fn top_level_await_delays_module_load_completion() {
-        // HTML §4.12.1: running a module script waits for its evaluation promise. In particular,
-        // top-level await must delay both the script element's load event and the document's load
-        // event until the awaited dynamic-import graph finishes evaluating.
+    fn top_level_await_does_not_delay_module_load_completion() {
+        // HTML #execute-the-script-element does not await the evaluation
+        // promise. Initial microtasks run before load. A later import()
+        // still settles and resumes the suspended body after that event.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -64884,7 +64825,8 @@ mod tests {
                 const script = document.createElement('script');
                 script.id = 'entry';
                 globalThis.awaitedModuleEvent = 'pending';
-                script.onload = () => awaitedModuleEvent = 'load';
+                script.onload = () => awaitedModuleEvent = globalThis.initialMicrotask + ':' +
+                    typeof globalThis.awaitedEntryBody;
                 script.onerror = () => awaitedModuleEvent = 'error';
                 body.appendChild(script);
             "#,
@@ -64900,18 +64842,21 @@ mod tests {
             &mut engine,
             node_id,
             DEFAULT_URL,
-            "await import('./dep.js'); globalThis.awaitedEntryBody = 'done';",
+            "queueMicrotask(()=>globalThis.initialMicrotask='ran'); await import('./dep.js'); globalThis.awaitedEntryBody = 'done';",
             None,
             true,
             None,
         )
         .unwrap();
-        assert_eq!(string_value(&mut engine, "awaitedModuleEvent"), "pending");
+        assert_eq!(
+            string_value(&mut engine, "awaitedModuleEvent"),
+            "ran:undefined"
+        );
         assert_eq!(
             engine
                 .host_mut::<HostState>()
                 .map(|state| state.pending_resources),
-            Some(1)
+            Some(0)
         );
 
         loop {
@@ -64931,7 +64876,10 @@ mod tests {
 
         assert_eq!(string_value(&mut engine, "awaitedModuleBody"), "done");
         assert_eq!(string_value(&mut engine, "awaitedEntryBody"), "done");
-        assert_eq!(string_value(&mut engine, "awaitedModuleEvent"), "load");
+        assert_eq!(
+            string_value(&mut engine, "awaitedModuleEvent"),
+            "ran:undefined"
+        );
         assert_eq!(
             engine
                 .host_mut::<HostState>()
@@ -77872,7 +77820,7 @@ mod tests {
         let pending = r#"<!doctype html><body>
             <script>
                 document.addEventListener('DOMContentLoaded', () => document.body.setAttribute('data-dom', document.readyState));
-                window.addEventListener('load', () => document.body.setAttribute('data-load', 'early'));
+                window.addEventListener('load', () => document.body.setAttribute('data-load', document.readyState));
             </script>
             <script type="module">await new Promise(() => {});</script>
         </body>"#;
@@ -77880,7 +77828,7 @@ mod tests {
             crate::js::transform(pending, &crate::js::PageEnv::bare(DEFAULT_URL));
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
         assert!(rendered.contains("data-dom=\"interactive\""), "{rendered}");
-        assert!(!rendered.contains("data-load="), "{rendered}");
+        assert!(rendered.contains("data-load=\"complete\""), "{rendered}");
     }
 
     #[test]
