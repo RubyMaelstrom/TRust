@@ -4321,6 +4321,9 @@ mod desktop {
     /// A top-level traversable of the page actor's browsing context group.
     struct TraversableSlot {
         id: TraversableId,
+        /// Alternate the platform and ready parser queues independently
+        /// per traversable, including when several are continuously busy.
+        prefer_parser: bool,
         /// Last controller viewport already incorporated into the current Document's bootstrap.
         initial_viewport_revision: Option<u64>,
         /// Its top-level Window's global, which the actor enters while it
@@ -5140,6 +5143,7 @@ mod desktop {
             let (events, event_rx) = tokio::sync::mpsc::channel(16);
             page.traversables.push(TraversableSlot {
                 id: created.id,
+                prefer_parser: true,
                 initial_viewport_revision: None,
                 realm: Some(realm),
                 channels: Some(TraversableChannels {
@@ -5757,10 +5761,12 @@ mod desktop {
                 .find(|plan| plan.first_edit_render_due)
                 .map(|plan| plan.index);
             let mut local_work = plans.iter().find_map(|plan| {
-                if plan.platform_ready {
-                    Some(Wake::Platform(plan.index))
-                } else if plan.resident_parser_ready {
+                if plan.resident_parser_ready
+                    && (!plan.platform_ready || page.traversables[plan.index].prefer_parser)
+                {
                     Some(Wake::ResidentParser(plan.index))
+                } else if plan.platform_ready {
+                    Some(Wake::Platform(plan.index))
                 } else {
                     None
                 }
@@ -6172,6 +6178,7 @@ mod desktop {
                 Wake::Host(None) => break,
                 Wake::Platform(index) => {
                     select_traversable(page, index);
+                    page.traversables[index].prefer_parser = true;
                     handled = Some(index);
                     prefer_platform = false;
                     prepare_unbounded_task(interrupt);
@@ -6294,6 +6301,7 @@ mod desktop {
                 }
                 Wake::ResidentParser(index) => {
                     select_traversable(page, index);
+                    page.traversables[index].prefer_parser = false;
                     handled = Some(index);
                     prefer_platform = false;
                     prepare_unbounded_task(interrupt);
@@ -6894,6 +6902,7 @@ mod desktop {
             // The page actor gives the first traversable its frontend.
             traversables: vec![TraversableSlot {
                 id: TraversableId::default(),
+                prefer_parser: true,
                 initial_viewport_revision,
                 realm: None,
                 channels: None,
@@ -19799,6 +19808,73 @@ document.body.appendChild(injected);
             })
             .await
             .expect("posted message was starved by resource completions");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_parser_consumes_ready_input_between_the_checkpoint_and_a_posted_message() {
+            // HTML #read-html and #scriptTagParserResumes. One input
+            // chunk, two inline scripts, one checkpoint per script. The
+            // posted message runs in its own task, after the parser.
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const f=document.createElement('iframe');
+                addEventListener("message", e=>{
+                    if(e.source!==f.contentWindow) return;
+                    const tail=f.contentDocument.getElementById("tail");
+                    document.querySelector('output').textContent=
+                        'message:'+f.contentWindow.trace.join('|')+'|'+(tail?.value ?? 'missing');
+                });
+                const end='</scr'+'ipt>';
+                f.srcdoc='<script>let hasTail=()=>!!document.getElementById("tail");'+
+                  'window.trace=[hasTail()]; parent.postMessage("check","*");'+
+                  'Promise.resolve().then(()=>trace.push(hasTail()));'+end+
+                  '<input id=tail value=parsed><script>trace.push(hasTail());'+end;
+                document.body.append(f);
+            </script>"#;
+            check_frame_parser_message(html, "false|false|true|parsed").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_parser_makes_progress_among_posted_tasks_after_a_string_navigation() {
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const f=document.createElement('iframe');
+                f.onload=()=>{
+                    f.onload=null;
+                    addEventListener('message', e=>{
+                        if(e.source===f.contentWindow)
+                            document.querySelector('output').textContent=
+                                'message:'+(f.contentDocument.body?.textContent ?? 'missing');
+                    });
+                    f.contentWindow.location.href="javascript:parent.postMessage('done','*'); 'new'";
+                };
+                f.srcdoc='<body>'; document.body.append(f);
+            </script>"#;
+            check_frame_parser_message(html, "new").await;
+        }
+
+        async fn check_frame_parser_message(html: &str, expected: &str) {
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_string(), env);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains(">message:") =>
+                        {
+                            assert!(
+                                html.contains(&format!(">message:{expected}</output>")),
+                                "{html}"
+                            );
+                            return;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("no iframe message");
+            })
+            .await
+            .expect("message did not run");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

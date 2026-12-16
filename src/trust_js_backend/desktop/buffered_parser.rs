@@ -1894,7 +1894,51 @@ pub(super) fn run_child_turn(page: &mut TrustJsPage) -> bool {
     true
 }
 
-fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: ResidentTurn) {
+/// HTML #read-html / #scriptTagParserResumes. A parser script in a
+/// buffered response pauses tokenization inside the input task. After
+/// its microtask checkpoint, consume the tail before yielding to other
+/// task sources. A real wait for a sheet, script or more input yields
+/// immediately. Deferred scripts, DOMContentLoaded and load have their
+/// own turns. Limit long chains of inline scripts as well as effects.
+fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, mut turn: ResidentTurn) {
+    let mut effects = 256;
+    for _ in 0..32 {
+        let resumable = matches!(turn, ResidentTurn::Parse | ResidentTurn::BlockingScript);
+        run_writer_step(page, &parser, turn, &mut effects);
+        if !resumable
+            || parser.stopped()
+            || parser.ended.get()
+            || effects == 0
+            || page.engine.has_pending_jobs()
+        {
+            break;
+        }
+        let Some(state) = page.engine.host::<HostState>() else {
+            break;
+        };
+        // A script or its checkpoint can replace the writer or its
+        // entire Realm. Never consume the old input in the replacement.
+        let current = match parser.child_context {
+            Some(context) => state.parser.child_writers.get(&(context, parser.document)),
+            None => resident_parser(state),
+        };
+        if !current.is_some_and(|current| Rc::ptr_eq(current, &parser)) {
+            break;
+        }
+        match next_resident_turn(state, &parser) {
+            Some(ResidentTurn::BlockingScript) => turn = ResidentTurn::BlockingScript,
+            Some(ResidentTurn::Parse) if !parser.input.is_empty() => turn = ResidentTurn::Parse,
+            _ => break,
+        }
+    }
+}
+
+fn run_writer_step(
+    page: &mut TrustJsPage,
+    parser: &Rc<BufferedParser>,
+    turn: ResidentTurn,
+    effects: &mut usize,
+) {
     let ready = parser.resident.as_ref().expect("resident writer");
     let context = parser
         .child_context
@@ -1911,7 +1955,7 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
             if let Some((context, _)) = child {
                 retire_child_writer(state, context);
             } else {
-                discard_resident_scripts(state, &parser);
+                discard_resident_scripts(state, parser);
                 state.parser.active = false;
                 state.parser.buffered = None;
                 state.parser.refresh = None;
@@ -1919,6 +1963,9 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
             }
         }
         ResidentTurn::Parse => {
+            // HTML #read-html queues a distinct task for the implicit EOF.
+            let eof =
+                parser.close_requested.get() && (parser.script_created || parser.input.is_empty());
             let mut boundary = Boundary::InputNeeded;
             if let Err(error) =
                 run_in_context_realm(&mut page.engine, context, "writer parser", |ctx| {
@@ -1926,7 +1973,8 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
                     // a script or EOF. A link admission isn't a task
                     // boundary. Bound unusually resource-heavy turns so
                     // input and repaint work can still make progress.
-                    for _ in 0..256 {
+                    while *effects != 0 {
+                        *effects -= 1;
                         boundary = parser.step(ctx, &parser.input, true);
                         if !matches!(boundary, Boundary::Effects) || parser.stopped() {
                             break;
@@ -1954,7 +2002,7 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
                         },
                     );
                 }
-            } else if matches!(boundary, Boundary::InputNeeded) && parser.close_requested.get() {
+            } else if matches!(boundary, Boundary::InputNeeded) && eof {
                 let _ = run_in_context_realm(&mut page.engine, context, "writer EOF", |ctx| {
                     parser.end(ctx);
                     Ok(())
@@ -1975,7 +2023,7 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
                 BlockedSource::Inline(source) => {
                     execute_inline_parser_script(
                         page,
-                        &parser,
+                        parser,
                         script.node,
                         &source,
                         "resident inline parser script",
@@ -2019,7 +2067,7 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
                     .parser
                     .child_writers
                     .get(&key)
-                    .is_some_and(|current| Rc::ptr_eq(current, &parser))
+                    .is_some_and(|current| Rc::ptr_eq(current, parser))
             {
                 state.parser.child_writers.remove(&key);
                 page.engine.scope(|ctx| {
@@ -2035,7 +2083,7 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
                 "resident DOMContentLoaded",
             );
             if let Some(state) = page.engine.host_mut::<HostState>()
-                && resident_parser(state).is_some_and(|current| Rc::ptr_eq(current, &parser))
+                && resident_parser(state).is_some_and(|current| Rc::ptr_eq(current, parser))
                 && !parser.stopped()
             {
                 // The next ordinary lifecycle task waits for the replacement
