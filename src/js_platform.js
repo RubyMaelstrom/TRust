@@ -3008,17 +3008,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         discardTasks(fontTasks);
         discardTasks(messageTasks);
         for (let i = MO.length - 1; i >= 0; i--) {
-            const observer = MO[i].deref();
+            const observer = moDeref(MO[i]);
             if (!observer || internalsFor(observer).windowState === state) {
                 if (observer) {
                     internalsFor(observer).targets = [];
                     internalsFor(observer).records = [];
-                    moPending.delete(observer);
+                    moDelete(moPending, observer);
                     __dom_observer_targets(observer, []);
                 }
-                MO.splice(i, 1);
+                moSplice(MO, i, 1);
             }
         }
+        moRecomputeKinds();
         for (let i = IO.length - 1; i >= 0; i--) {
             if (internalsFor(IO[i]).windowState === state) IO.splice(i, 1);
         }
@@ -9916,7 +9917,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const oldParent = rangeParent(node);
         const oldIndex = liveRangesExist() ? rangeIndex(node) : 0;
         if (liveNodeIterators.size) nodeIteratorsPreRemove(node);
-        const recording = MO.length && moHasChildList;
+        const recording = MO.length && moAgent.childList;
         const oldPrevious = recording ? wrap(__dom_prev(nodeId)) : null;
         const oldNext = recording ? wrap(__dom_next(nodeId)) : null;
         preInsertResult(__dom_move_before(parentId, nodeId, referenceId, false, false), false);
@@ -9933,9 +9934,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         baseHrefCache = null;
         // Steps 22–23.
         if (recording) {
-            moNotify({ type: "childList", target: oldParent, removedNodes: [node],
+            moNotify({__proto__:null, type: "childList", target: oldParent, removedNodes: [node],
                 previousSibling: oldPrevious, nextSibling: oldNext });
-            moNotify({ type: "childList", target: parent, addedNodes: [node],
+            moNotify({__proto__:null, type: "childList", target: parent, addedNodes: [node],
                 previousSibling: wrap(__dom_prev(nodeId)), nextSibling: reference });
         }
         processTrackChanges();
@@ -10294,7 +10295,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const replacementIndex = rangeIndex(n);
             if (n === old) {
                 rangesInsert(this,replacementIndex);
-                if (MO.length && moHasChildList) moNotify({ type: "childList", target: this, addedNodes: [n], removedNodes: [],
+                if (MO.length && moAgent.childList) moNotify({__proto__:null, type: "childList", target: this, addedNodes: [n], removedNodes: [],
                     previousSibling: prev, nextSibling: next });
                 // Its removal destroyed its navigables; the insertion's
                 // post-connection steps create new ones.
@@ -10315,7 +10316,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             syncWrapperSubtreeRetention(nodeIds.get(old));
             slotQueueCheck(this, true);
             slotQueueCheck(old);
-            if (MO.length && moHasChildList) moNotify({ type: "childList", target: this, addedNodes: [n],
+            if (MO.length && moAgent.childList) moNotify({__proto__:null, type: "childList", target: this, addedNodes: [n],
                 removedNodes: [old], previousSibling: prev, nextSibling: next });
             // Reactions in enqueue order once the replacement is complete.
             const reactions = ceAgent.active && ceInsertion(this, n, oldParent, adopted, old);
@@ -12476,7 +12477,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (ceAgent.active) ceDisconnect(removed[i]);
                     destroyFrameNavigablesIn(removed[i]);
                     if (MO.length) moRetainTransient(sr, removed[i]);
-                    if (MO.length && moHasChildList) moNotify({
+                    if (MO.length && moAgent.childList) moNotify({__proto__:null,
                         type: "childList", target: sr, removedNodes: [removed[i]],
                         previousSibling: null, nextSibling: removed[i + 1] || null,
                     });
@@ -12539,7 +12540,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             syncWrapperSubtreeRetention(nodeIds.get(this));
             slotQueueCheck(parent, true);
             slotQueueCheck(this);
-            if (MO.length && moHasChildList) moNotify({ type: "childList", target: parent, addedNodes: added,
+            if (MO.length && moAgent.childList) moNotify({__proto__:null, type: "childList", target: parent, addedNodes: added,
                 removedNodes: [this], previousSibling: prev, nextSibling: next });
             processSelectChanges(nodeIds.get(this));
             insertionResourceSteps(resources);
@@ -22863,8 +22864,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (doc === g.document) eraseEventListenersAndHandlers(g);
         const removed = __dom_children(nodeIds.get(doc)).map(wrap);
         for (const child of removed) removeChildSteps(doc, child, true);
-        if (removed.length && MO.length && moHasChildList)
-            moNotify({type:"childList", target:doc, addedNodes:[], removedNodes:removed,
+        if (removed.length && MO.length && moAgent.childList)
+            moNotify({__proto__:null, type:"childList", target:doc, addedNodes:[], removedNodes:removed,
                 previousSibling:null, nextSibling:null});
     }
     function openInactiveDocument(doc) {
@@ -24037,7 +24038,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return result;
     }
     class NodeIterator {
-        constructor(token) { if (token !== TRAVERSAL_TOKEN) throw new TypeError("Illegal constructor"); }
+        constructor(token = undefined) { if (token !== TRAVERSAL_TOKEN) throw new TypeError("Illegal constructor"); }
         get root() { return traversalState(this).root; }
         get referenceNode() { return traversalState(this).reference[0]; }
         get pointerBeforeReferenceNode() { return traversalState(this).reference[1]; }
@@ -24088,7 +24089,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     class TreeWalker {
-        constructor(token) { if (token !== TRAVERSAL_TOKEN) throw new TypeError("Illegal constructor"); }
+        constructor(token = undefined) { if (token !== TRAVERSAL_TOKEN) throw new TypeError("Illegal constructor"); }
         get root() { return traversalState(this).root; }
         get whatToShow() { return traversalState(this).whatToShow; }
         get filter() { return traversalState(this).filter; }
@@ -24291,27 +24292,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (id !== undefined) slotCheckId(id, childrenChanged);
     }
     function slotCheckId(id, childrenChanged = false) {
-        if (__dom_slot_check(id, childrenChanged)) moEnqueue();
+        if (__dom_slot_check(id, childrenChanged)) slotSignalled();
     }
-    function slotSignalled() { moEnqueue(); }
-    // Native steps that may have signalled (parsing declarative shadow
-    // trees, cloning a clonable one) without a per-mutation check.
+    function slotSignalled() {
+        const slots = __dom_slot_signals(true);
+        for (let i = 0; i < slots.length; ++i) {
+            const slot = wrap(slots[i]);
+            if (slot) moAdd(moAgent.signals, slot);
+        }
+        moEnqueue();
+    }
+    // Native parser and clone operations can signal outside the
+    // per-mutation check. Drain once into the same ordered agent set.
     function slotNoteNativeSignals() {
-        if (__dom_slot_signals(false)) moEnqueue();
+        if (__dom_slot_signals(false)) slotSignalled();
     }
     trust.parserSlotChange = slotSignalled;
-    function takeSlotSignals() {
-        return __dom_slot_signals(false) ? __dom_slot_signals(true) : null;
-    }
-    // DOM #notify-mutation-observers step 7: fire slotchange (bubbles, not
-    // composed) at each slot of the signal set.
-    function fireSlotChanges(signalSet) {
-        if (!signalSet) return;
-        for (let i = 0; i < signalSet.length; i++) {
-            const slot = wrap(signalSet[i]);
-            if (slot) dispatch(slot, createTrustedEvent(Event, "slotchange", { bubbles: true }), false);
-        }
-    }
+    trust.fireSlotChange = function (slot) {
+        dispatch(slot, createTrustedEvent(Event, "slotchange", { bubbles: true }), false);
+    };
 
     // --- the custom elements registry ---
     // HTML #custom-elements (local whatwg/html e5071a2). Each registry state
@@ -27108,10 +27107,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // removed with one record for the fragment, then inserted with one record
     // for the parent.
     function moFragmentInsert(parent, fragment, nodes, previousSibling, nextSibling) {
-        if (!MO.length || !moHasChildList) return;
-        moNotify({ type: "childList", target: fragment, removedNodes: nodes,
+        if (!MO.length || !moAgent.childList) return;
+        moNotify({__proto__:null, type: "childList", target: fragment, removedNodes: nodes,
             previousSibling: null, nextSibling: null });
-        moNotify({ type: "childList", target: parent, addedNodes: nodes,
+        moNotify({__proto__:null, type: "childList", target: parent, addedNodes: nodes,
             previousSibling, nextSibling });
     }
     // DOM #concept-node-insert adopts the node, which removes it from its old
@@ -27240,10 +27239,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     for (const child of removed) removeChildSteps(this, child, true);
                     for (const child of added) insertOneNode(this, child, null, true);
                 } finally { scripts = takeDeferredScriptRuns(owner); }
-                if (MO.length && moHasChildList) {
-                    if (fragment && added.length) moNotify({ type: "childList", target: node,
+                if (MO.length && moAgent.childList) {
+                    if (fragment && added.length) moNotify({__proto__:null, type: "childList", target: node,
                         removedNodes: added, previousSibling: null, nextSibling: null });
-                    if (added.length || removed.length) moNotify({ type: "childList", target: this,
+                    if (added.length || removed.length) moNotify({__proto__:null, type: "childList", target: this,
                         addedNodes: added, removedNodes: removed, previousSibling: null, nextSibling: null });
                 }
                 finishDeferredInsertion(scripts);
@@ -36166,10 +36165,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function rangeUnsignedLong(value) { return +value >>> 0; }
     const ABSTRACT_RANGE_TOKEN = {};
     class AbstractRange {
-        constructor(token) { if (token !== ABSTRACT_RANGE_TOKEN) throw new TypeError("Illegal constructor"); }
-        get startContainer() { return rangeState(this).startNode; }
+        constructor(token = undefined) { if (token !== ABSTRACT_RANGE_TOKEN) throw new TypeError("Illegal constructor"); }
         get startOffset() { return rangeState(this).startOffset; }
-        get endContainer() { return rangeState(this).endNode; }
         get endOffset() { return rangeState(this).endOffset; }
         // DOM #range-collapsed.
         get collapsed() {
@@ -36177,12 +36174,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return rangeSame(state.startNode, state.endNode) && state.startOffset === state.endOffset;
         }
     }
+    // DOM #interface-noderange. Only a node-based range exposes
+    // containers. Offsets and collapsed belong to AbstractRange.
+    class NodeRange extends AbstractRange {
+        constructor(token = undefined) { super(token); }
+        get startContainer() { return rangeState(this).startNode; }
+        get endContainer() { return rangeState(this).endNode; }
+    }
     function rangeIsCollapsed(state) {
         return rangeSame(state.startNode, state.endNode) && state.startOffset === state.endOffset;
     }
     // DOM #dom-staticrange-staticrange: StaticRangeInit has four required
     // members, converted in lexicographic order (Web IDL #es-dictionary).
-    class StaticRange extends AbstractRange {
+    class StaticRange extends NodeRange {
         constructor(init) {
             super(ABSTRACT_RANGE_TOKEN);
             if (init === undefined || init === null) throw new TypeError("StaticRangeInit requires startContainer");
@@ -36385,7 +36389,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         registerLiveRange(range);
         return range;
     }
-    class Range extends AbstractRange {
+    class Range extends NodeRange {
         // DOM #dom-range-range: (current global's associated Document, 0).
         constructor() {
             super(ABSTRACT_RANGE_TOKEN);
@@ -36603,7 +36607,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return createDOMRect(left, top, right - left, bottom - top);
         }
     }
-    for (const C of [AbstractRange, Range]) {
+    for (const C of [AbstractRange, NodeRange, Range]) {
         for (const name of Object.getOwnPropertyNames(C.prototype)) {
             if (name === "constructor") continue;
             Object.defineProperty(C.prototype, name, {enumerable: true});
@@ -36685,6 +36689,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return rects;
     }
     g.AbstractRange = AbstractRange;
+    g.NodeRange = NodeRange;
     g.StaticRange = StaticRange;
     g.Range = Range;
     // Selection API §2 (local w3c/selection-api b475d4b): one selection per
@@ -37431,79 +37436,154 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return out;
     };
-    // --- MutationObserver (real) ---------------------------------------
-    // A pure-JS DOM-mutation observer, delivered as a microtask exactly like
-    // the spec's "mutation observer microtask". Records are emitted ONLY by the
-    // mutation wrappers below (appendChild/setAttribute/…), so MO costs nothing
-    // until something actually mutates the DOM — during load/settle, a click or
-    // form dispatch, OR an at-rest timer/animation (the engine now runs at rest,
-    // so a slideshow or poller that mutates the DOM fires its observers in real
-    // time too). A page with no observers AND no scheduled work simply parks
-    // (zero idle CPU): nothing mutates, so nothing fires.
-    //
     // DOM #interface-mutationobserver: node lists are weak; each live node's
     // registered-observer list owns its observers. The native graph records
     // that direction. The pending set roots observers through notification or
     // transient cleanup. Mutation wrappers can skip record construction when
     // there are no registrations for the mutation's type.
-    const MO = [];
-    const moPending = new Set();
-    let moCreationIndex = 0;
-    const moSort = Array.prototype.sort;
-    const moFinalizer = new FinalizationRegistry(reference => {
-        const index = MO.indexOf(reference);
-        if (index >= 0) MO.splice(index, 1);
+    // DOM #mutation-observers: the registration ordering and pending
+    // queue belong to the agent. An observer may be created, registered,
+    // notified and called back in four different Window Realms.
+    const moAgent = internalsFor(internalSlots).mutationAgent ||= {
+        __proto__: null, observers: [], pending: new Set(), signals: new Set(),
+        Weak:WeakRef, Map, Set, index: null, creation: 0, childList: false, attributes: false, characterData: false,
+        queued: false, chain: 0, disabled: false,
+    };
+    const MO = moAgent.observers, moPending = moAgent.pending;
+    const moAdd = Function.prototype.call.bind(Set.prototype.add);
+    const moDelete = Function.prototype.call.bind(Set.prototype.delete);
+    const moEach = Function.prototype.call.bind(Set.prototype.forEach);
+    const moClear = Function.prototype.call.bind(Set.prototype.clear);
+    const moWeak = moAgent.Weak, moDeref = Function.prototype.call.bind(WeakRef.prototype.deref);
+    const moPush = Function.prototype.call.bind(Array.prototype.push);
+    const moSplice = Function.prototype.call.bind(Array.prototype.splice);
+    const moIndex = Function.prototype.call.bind(Array.prototype.indexOf);
+
+    const moSort = Array.prototype.sort, moMap = moAgent.Map, moSet = moAgent.Set;
+    const moGet = Function.prototype.call.bind(Map.prototype.get);
+    const moSetEntry = Function.prototype.call.bind(Map.prototype.set);
+    const moVisit = Function.prototype.call.bind(Map.prototype.forEach);
+    const moHas = Function.prototype.call.bind(Set.prototype.has);
+    const moSize = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
+    const moRegister = Function.prototype.call.bind(FinalizationRegistry.prototype.register);
+    const moFinalizer = moAgent.finalizer ||= new FinalizationRegistry(reference => {
+        const index = moIndex(MO, reference);
+        if (index >= 0) moSplice(MO, index, 1);
         moRecomputeKinds();
     });
-    const MO_EMPTY = Object.freeze([]); // shared empty addedNodes/removedNodes (frozen ⇒ safe to share)
-    let moHasChildList = false;
-    // DOM's "suppress observers flag": a compound mutation (replacing a child
-    // with a DocumentFragment) queues its own records instead of one per step.
-    let moHasAttributes = false;
-    let moHasCharacterData = false;
-    let moQueued = false;        // a delivery microtask is already scheduled
-    let moChain = 0;             // consecutive delivery turns without the queue going quiet
-    let moDisabled = false;      // tripped if an observer-feeds-observer loop runs away
     const MO_CHAIN_CAP = 1000;   // microtask-checkpoint lid (the spec has none; we need one)
 
     // Reset the loop guard at the start of each fresh compute window so a
     // pathological burst in one dispatch can't permanently mute a later one.
-    function moResetGuard() { moChain = 0; moDisabled = false; }
+    function moResetGuard() { moAgent.chain = 0; moAgent.disabled = false; }
     trust.moResetGuard = moResetGuard;
 
     function moEnqueue() {
-        if (moQueued || moDisabled) return;
-        moQueued = true;
+        if (moAgent.queued || moAgent.disabled) return;
+        moAgent.queued = true;
         promiseJob(moDeliver);
     }
+    // DOM #queue-a-mutation-record. A node ID indexes weak
+    // registrations; never put a strong reference to an observer or
+    // its target here. Rebuild only after registrations change, at
+    // most once for a batch of observe()/disconnect() calls.
+    function mutationIndex() {
+        if (moAgent.index) return moAgent.index;
+        const index = new moMap();
+        for (let i = 0; i < MO.length; ++i) {
+            const observer = moDeref(MO[i]);
+            if (!observer) continue;
+            const targets = internalsOf(observer).targets;
+            for (let j = 0; j < targets.length; ++j) {
+                const reg = targets[j];
+                if (reg.id === undefined || !moDeref(reg.target)) continue;
+                const group = moGet(index, reg.id);
+                if (!group) moSetEntry(index, reg.id, [reg]);
+                else moPush(group, reg);
+            }
+        }
+        return moAgent.index = index;
+    }
     function moRecomputeKinds() {
-        moHasChildList = moHasAttributes = moHasCharacterData = false;
+        moAgent.index = null;
+        moAgent.childList = moAgent.attributes = moAgent.characterData = false;
         for (let i = 0; i < MO.length; i++) {
-            const observer = MO[i].deref();
-            if (!observer) { MO.splice(i--, 1); continue; }
+            const observer = moDeref(MO[i]);
+            if (!observer) { moSplice(MO, i--, 1); continue; }
             const regs = internalsFor(observer).targets;
             for (let j = 0; j < regs.length; j++) {
                 const r = regs[j];
-                moHasChildList = moHasChildList || r.childList;
-                moHasAttributes = moHasAttributes || r.attributes;
-                moHasCharacterData = moHasCharacterData || r.characterData;
-                if (moHasChildList && moHasAttributes && moHasCharacterData) return;
+                moAgent.childList = moAgent.childList || r.childList;
+                moAgent.attributes = moAgent.attributes || r.attributes;
+                moAgent.characterData = moAgent.characterData || r.characterData;
+                if (moAgent.childList && moAgent.attributes && moAgent.characterData) return;
             }
         }
     }
+    // DOM #interface-mutationrecord. The queued arrays are private
+    // snapshots of wrappers. Expose a static NodeList only for a field
+    // that script actually reads, without a second owner-document walk.
+    const mutationRecords = internalsFor(internalSlots).mutationRecords ||= privateSlots();
+    function mutationData(record) {
+        const data = mutationRecords.get(record);
+        if (!data) throw new ReceiverTypeError("Expected MutationRecord");
+        return data;
+    }
+    function mutationNodeList(data, field) {
+        if (data.owner !== trust) return data.owner.mutationNodeList(data, field);
+        const nodes = data[field];
+        if (NODE_LIST_DATA.get(nodes)) return nodes;
+        const length = nodes ? nodes.length : 0;
+        const list = createNodeObject(NodeList.prototype), wrappers = wrapperSlots(length);
+        for (let i = 0; i < length; ++i) wrappers[i] = nodes[i];
+        NODE_LIST_DATA.set(list, {__proto__:null, ids:wrappers, wrappers, materialized:true});
+        __dom_install_readonly_indexed(list, length, nodeListIndexedGetter);
+        if (length) __dom_install_readonly_indexed(list, null, freezeWrappers(wrappers));
+        data[field] = list;
+        return list;
+    }
+    trust.mutationNodeList = mutationNodeList;
+    class MutationRecord {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        get type() { return mutationData(this).type; }
+        get target() { return mutationData(this).target; }
+        get addedNodes() { return mutationNodeList(mutationData(this), "addedNodes"); }
+        get removedNodes() { return mutationNodeList(mutationData(this), "removedNodes"); }
+        get previousSibling() { return mutationData(this).previousSibling; }
+        get nextSibling() { return mutationData(this).nextSibling; }
+        get attributeName() { return mutationData(this).attributeName; }
+        get attributeNamespace() { return mutationData(this).attributeNamespace; }
+        get oldValue() { return mutationData(this).oldValue; }
+        get [Symbol.toStringTag]() { return "MutationRecord"; }
+    }
+    g.MutationRecord = MutationRecord;
+    // Web IDL #invoke-a-callback-function. Convert the sequence in
+    // the callback's Realm and report an exception to its global.
+    function mutationSequence(records) {
+        const sequence = [];
+        for (let i = 0; i < records.length; ++i) moPush(sequence, records[i]);
+        return sequence;
+    }
+    trust.invokeMutation = function (observer, callback, records) {
+        try { messageApply(callback, observer, [mutationSequence(records), observer]); }
+        catch (e) { reportException(e, "MutationObserver callback"); }
+    };
     function moDeliver() {
-        moQueued = false;
+        moAgent.queued = false;
         // HTML #sourcing-out-of-band-text-tracks: the track element parent
         // changes of the mutations this microtask follows.
         processTrackChanges();
-        if (moDisabled) return;
+        if (moAgent.disabled) return;
         // DOM #notify-mutation-observers snapshots the pending observers in
         // creation order and the signalled slots before invoking callbacks.
-        const obs = Array.from(moPending);
-        moPending.clear();
-        const signalSet = takeSlotSignals();
-        if (++moChain > MO_CHAIN_CAP) {
-            moDisabled = true;
+        const obs = [], signals = moAgent.signals;
+        moEach(moPending, observer => moPush(obs, observer));
+        moClear(moPending);
+        // Swap out the signal set before invoking any script. A new
+        // assignment during a callback belongs to a later microtask.
+        if (moSize(signals)) moAgent.signals = new moSet();
+        if (++moAgent.chain > MO_CHAIN_CAP) {
+            moAgent.disabled = true;
             for (const observer of obs) {
                 internalsFor(observer).records = [];
                 moRemoveTransients(observer);
@@ -37521,31 +37601,54 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.records = [];
             moRemoveTransients(o);
             if (!recs.length) continue;
-            try { state.cb.call(o, recs, o); }
-            catch (e) { reportException(e, "MutationObserver callback"); }
+            state.callbackOwner.invokeMutation(o, state.cb, recs);
         }
-        fireSlotChanges(signalSet);
+        if (signals !== moAgent.signals) moEach(signals, slot => {
+            const doc = nodeDocumentForRegistry(slot);
+            const realm = internalsOf(doc).documentRealm;
+            (realm && trustOf(realm) || trust).fireSlotChange(slot);
+        });
         // The chain has ended iff no callback re-queued during this turn; only
         // then is it safe to clear the loop counter.
-        if (!moQueued) moChain = 0;
-    }
-
-    function moIsAncestor(anc, node) {
-        // anc strictly contains node? Direct-target matches are handled by the
-        // `t === target` test; this is only consulted for subtree observers.
-        return !!(node && __dom_contains(nodeIds.get(anc), nodeIds.get(node)));
+        if (!moAgent.queued) moAgent.chain = 0;
     }
 
     // Queue `rec` to every interested observer. `rec.type` is one of
     // "childList" | "attributes" | "characterData"; oldValue is nulled per
     // observer unless one of its matching registrations asked for it (spec).
     function moNotify(rec, parserAncestors = null) {
-        // DOM #queue-a-mutation-record tests inclusive ancestors. Parser
-        // operations retain the ancestor sequence at the native mutation.
-        const ancestors = parserAncestors || [nodeIds.get(rec.target)];
-        if (!parserAncestors)
-            for (let id = __dom_parent(nodeIds.get(rec.target)); id !== null; id = __dom_parent(id))
-                ancestors.push(id);
+        const index = mutationIndex();
+        const isCL = rec.type === "childList", isAttr = rec.type === "attributes";
+        let first = null, firstOld = false, remaining = null;
+        // Parser effects capture the inclusive ancestors at the mutation.
+        // Script mutations read them synchronously, stopping at Document
+        // and ShadowRoot. Matching the same observer twice still yields
+        // one record, with the old value if either registration asks.
+        let id = nodeIds.get(rec.target);
+        for (let depth = 0; id !== null && id !== undefined; ++depth) {
+            const regs = moGet(index, id);
+            if (regs) {
+                for (let j = 0; j < regs.length; ++j) {
+                    const opts = regs[j];
+                    if (depth && !opts.subtree) continue;
+                    if (isCL ? !opts.childList : isAttr ? !opts.attributes : !opts.characterData) continue;
+                    if (isAttr && opts.attributeFilter && (rec.attributeNamespace != null ||
+                        moIndex(opts.attributeFilter, rec.attributeName) < 0)) continue;
+                    const o = moDeref(opts.observer);
+                    if (!o) continue;
+                    const wantOld = isAttr ? opts.attributeOldValue : !isCL && opts.characterDataOldValue;
+                    if (first === null || first === o) {
+                        first = o;
+                        firstOld = firstOld || wantOld;
+                    } else {
+                        if (!remaining) remaining = new moMap();
+                        if (wantOld || !moGet(remaining, o)) moSetEntry(remaining, o, wantOld);
+                    }
+                }
+            }
+            id = parserAncestors ? parserAncestors[depth + 1] : __dom_parent(id);
+        }
+        if (!first) return;
         // Deferred sibling capture: an insert/remove passes `__sib` (the node)
         // instead of pre-read `previousSibling`/`nextSibling`. We resolve them
         // ONCE, lazily, at the first matching observer — so a childList mutation
@@ -37554,54 +37657,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // still synchronous with the mutation (insert: after `__dom_append`;
         // remove: before `__dom_detach`, since moNotify runs inside moChildRemove
         // before the detach), so the snapshot is spec-correct.
-        let queued = false, prevSib = null, nextSib = null;
-        // Resolve the record's type to booleans ONCE — moNotify runs per mutation
-        // and the inner loop is per (observer × registration), so re-comparing
-        // the `rec.type` string each iteration was the bulk of its cost.
-        const isCL = rec.type === "childList", isAttr = rec.type === "attributes";
-        for (let i = 0; i < MO.length; i++) {
-            const o = MO[i].deref();
-            if (!o) { MO.splice(i--, 1); continue; }
-            const state = internalsFor(o), regs = state.targets;
-            let matched = false, wantOld = false;
-            for (let j = 0; j < regs.length; j++) {
-                const opts = regs[j];
-                const target = opts.target.deref();
-                if (!target) { regs.splice(j--, 1); continue; }
-                if (isCL ? !opts.childList : isAttr ? !opts.attributes : !opts.characterData) continue;
-                const distance = ancestors.indexOf(opts.id);
-                if (distance < 0 || (distance !== 0 && !opts.subtree)) continue;
-                // DOM #queue-a-mutation-record step 4.3.2: an attributeFilter
-                // never matches an attribute in a namespace.
-                if (isAttr && opts.attributeFilter && (rec.attributeNamespace != null ||
-                    opts.attributeFilter.indexOf(rec.attributeName) < 0)) continue;
-                matched = true;
-                if ((isAttr && opts.attributeOldValue) ||
-                    (!isCL && !isAttr && opts.characterDataOldValue)) wantOld = true;
-            }
-            if (!matched) continue;
-            if (rec.__sib !== undefined && !queued) {
-                const s = rec.__sib;
-                prevSib = s ? wrap(__dom_prev(nodeIds.get(s))) : null;
-                nextSib = s ? wrap(__dom_next(nodeIds.get(s))) : null;
-            }
-            state.records.push({
-                type: rec.type,
+        const sib = rec.__sib;
+        const prevSib = sib ? (nativeDomTraversal ? relativeNode(sib, 7) : wrap(__dom_prev(nodeIds.get(sib)))) : (rec.previousSibling || null);
+        const nextSib = sib ? (nativeDomTraversal ? relativeNode(sib, 6) : wrap(__dom_next(nodeIds.get(sib)))) : (rec.nextSibling || null);
+        function queue(wantOld, o) {
+            const state = internalsOf(o);
+            const record = createNodeObject(MutationRecord.prototype);
+            mutationRecords.set(record, {
+                __proto__:null, owner:trust, type: rec.type,
                 target: rec.target,
-                addedNodes: rec.addedNodes || MO_EMPTY,
-                removedNodes: rec.removedNodes || MO_EMPTY,
-                previousSibling: rec.__sib !== undefined ? prevSib : (rec.previousSibling || null),
-                nextSibling: rec.__sib !== undefined ? nextSib : (rec.nextSibling || null),
+                addedNodes: rec.addedNodes || null,
+                removedNodes: rec.removedNodes || null,
+                previousSibling: prevSib, nextSibling: nextSib,
                 attributeName: rec.attributeName || null,
                 attributeNamespace: rec.attributeNamespace == null ? null : rec.attributeNamespace,
                 oldValue: wantOld ? (rec.oldValue === undefined ? null : rec.oldValue) : null,
             });
-            moPending.add(o);
-            queued = true;
+            moPush(state.records, record);
+            moAdd(moPending, o);
         }
-        // With no interested observer, this mutation has no notification
-        // step and cannot move a later delivery ahead of other microtasks.
-        if (queued) moEnqueue();
+        queue(firstOld, first);
+        if (remaining) moVisit(remaining, queue);
+        moEnqueue();
     }
 
     // Emission helpers used by the mutation wrappers. Each bails on the
@@ -37627,18 +37704,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } finally {
             scripts = takeDeferredScriptRuns(owner);
         }
-        if (MO.length && moHasChildList) {
-            if (nodes.length) moNotify({ type: "childList", target: fragment, removedNodes: nodes,
+        if (MO.length && moAgent.childList) {
+            if (nodes.length) moNotify({__proto__:null, type: "childList", target: fragment, removedNodes: nodes,
                 previousSibling: null, nextSibling: null });
-            moNotify({ type: "childList", target: parent, addedNodes: nodes, removedNodes: [old],
+            moNotify({__proto__:null, type: "childList", target: parent, addedNodes: nodes, removedNodes: [old],
                 previousSibling: previous, nextSibling: reference });
         }
         finishDeferredInsertion(scripts);
         return old;
     }
     trust.parserObserverKinds = function () {
-        return (moHasChildList ? 1 : 0) | (moHasAttributes ? 2 : 0)
-            | (moHasCharacterData ? 4 : 0) | (ceAgent.active ? 8 : 0);
+        return (moAgent.childList ? 1 : 0) | (moAgent.attributes ? 2 : 0)
+            | (moAgent.characterData ? 4 : 0) | (ceAgent.active ? 8 : 0);
     };
     trust.parserMutation = function (kind, id, ancestors, value, extra, nextId) {
         const target = wrap(id);
@@ -37647,95 +37724,114 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const node = wrap(value);
             if (!node) return;
             if (kind === "remove") moRetainTransient(target, node, ancestors);
-            if (!moHasChildList) return;
-            moNotify({type:"childList", target, addedNodes:kind === "insert" ? [node] : [],
+            if (!moAgent.childList) return;
+            moNotify({__proto__:null, type:"childList", target, addedNodes:kind === "insert" ? [node] : [],
                 removedNodes:kind === "remove" ? [node] : [],
                 previousSibling:wrap(extra), nextSibling:wrap(nextId)}, ancestors);
-        } else if (kind === "data" && moHasCharacterData) {
-            moNotify({type:"characterData", target, oldValue:value}, ancestors);
-        } else if (kind === "attribute" && moHasAttributes) {
-            moNotify({type:"attributes", target, attributeName:value, attributeNamespace:extra,
+        } else if (kind === "data" && moAgent.characterData) {
+            moNotify({__proto__:null, type:"characterData", target, oldValue:value}, ancestors);
+        } else if (kind === "attribute" && moAgent.attributes) {
+            moNotify({__proto__:null, type:"attributes", target, attributeName:value, attributeNamespace:extra,
                 oldValue:null}, ancestors);
         }
     };
     function moChildInsert(parent, node) {        // call AFTER the insert
-        if (!MO.length || !moHasChildList) return;
+        if (!MO.length || !moAgent.childList) return;
         // `__sib: node` defers prev/next-sibling capture into moNotify (resolved
         // only if some observer matches — see there). Was: eager
         // `previousSibling: node.previousSibling, …`, 2 syscalls + 2 wraps on
         // EVERY insert including the detached ones nobody observes.
-        moNotify({ type: "childList", target: parent, addedNodes: [node], __sib: node });
+        moNotify({__proto__:null, type: "childList", target: parent, addedNodes: [node], __sib: node });
     }
     function moChildRemove(parent, node) {        // call BEFORE the detach
         if (!MO.length) return;
         moRetainTransient(parent, node);
-        if (!moHasChildList) return;
-        moNotify({ type: "childList", target: parent, removedNodes: [node], __sib: node });
+        if (!moAgent.childList) return;
+        moNotify({__proto__:null, type: "childList", target: parent, removedNodes: [node], __sib: node });
     }
     function moChildBulk(target, removed, added) { // innerHTML / textContent / insertAdjacentHTML
         if (!MO.length) return;
         for (const node of removed) moRetainTransient(target, node);
-        if (!moHasChildList) return;
+        if (!moAgent.childList) return;
         if (!removed.length && !added.length) return;
-        moNotify({ type: "childList", target, addedNodes: added, removedNodes: removed });
+        moNotify({__proto__:null, type: "childList", target, addedNodes: added, removedNodes: removed });
     }
     // DOM #queue-an-attribute-mutation-record: the attribute's local name and namespace.
     function moAttr(target, name, oldValue, namespace = null) {
         svgReflectedAttributeChanged(target, name, namespace);
-        if (!MO.length || !moHasAttributes) return;
-        moNotify({ type: "attributes", target, attributeName: name, attributeNamespace: namespace, oldValue });
+        if (!MO.length || !moAgent.attributes) return;
+        moNotify({__proto__:null, type: "attributes", target, attributeName: name, attributeNamespace: namespace, oldValue });
     }
     function moCharData(target, oldValue) {
-        if (!MO.length || !moHasCharacterData) return;
-        moNotify({ type: "characterData", target, oldValue });
+        if (!MO.length || !moAgent.characterData) return;
+        moNotify({__proto__:null, type: "characterData", target, oldValue });
     }
 
-    function moRetainTargets(observer) {
-        internalsFor(observer).targets = internalsFor(observer).targets.filter(reg => reg.target.deref() !== undefined);
-        __dom_observer_targets(observer, Array.from(new Set(internalsFor(observer).targets.map(reg => reg.id))));
-    }
-    function moRemoveTransients(observer) {
-        const state = internalsFor(observer);
-        if (!state.targets.some(reg => reg.source)) return;
-        state.targets = state.targets.filter(reg => !reg.source);
-        moRetainTargets(observer);
-    }
-    function moRetainTransient(parent, removed, parserAncestors = null) {
-        const removedId = nodeIds.get(removed);
-        let weakRemoved;
-        for (let i = 0; i < MO.length; i++) {
-            const observer = MO[i].deref();
-            if (!observer) { MO.splice(i--, 1); continue; }
-            const regs = internalsFor(observer).targets;
-            const length = regs.length;
-            let existingSources = null, added = false;
-            for (let j = 0; j < length; j++) {
-                const registration = regs[j], target = registration.target.deref();
-                if (!registration.subtree || !target || !(parserAncestors
-                    ? parserAncestors.includes(registration.id)
-                    : target === parent || moIsAncestor(target, parent))) continue;
-                // DOM #add-transient-registered-observers uses the original
-                // registration even if another detached subtree moved again.
-                const source = registration.source || registration;
-                if (existingSources === null) {
-                    existingSources = new Set();
-                    for (const reg of regs) {
-                        if (reg.id === removedId && reg.source) existingSources.add(reg.source);
-                    }
-                }
-                if (existingSources.has(source)) continue;
-                existingSources.add(source);
-                if (weakRemoved === undefined) weakRemoved = new WeakRef(removed);
-                regs.push(Object.assign({}, source, {target: weakRemoved, id: removedId, source}));
-                added = true;
-            }
-            if (added) {
-                moRetainTargets(observer);
-                // A removal can require cleanup without producing a record.
-                moPending.add(observer);
-                moEnqueue();
+    function moRetainTargets(observer, source = null) {
+        moAgent.index = null;
+        const targets = internalsOf(observer).targets, ids = [], seen = new moSet();
+        let count = 0;
+        for (let i = 0; i < targets.length; ++i) {
+            const reg = targets[i];
+            if (!moDeref(reg.target) || (source === true ? reg.source : reg.source === source)) continue;
+            targets[count++] = reg;
+            if (reg.id !== undefined && !moHas(seen, reg.id)) {
+                moAdd(seen, reg.id);
+                moPush(ids, reg.id);
             }
         }
+        targets.length = count;
+        __dom_observer_targets(observer, ids);
+    }
+    function moRemoveTransients(observer) {
+        const targets = internalsOf(observer).targets;
+        for (let i = 0; i < targets.length; ++i)
+            if (targets[i].source) return moRetainTargets(observer, true);
+    }
+    function moRetainTransient(parent, removed, parserAncestors = null) {
+        const removedId = nodeIds.get(removed), index = mutationIndex();
+        let weakRemoved, sources = null, changed = null;
+        let id = nodeIds.get(parent);
+        for (let depth = 0; id !== null && id !== undefined; ++depth) {
+            const regs = moGet(index, id);
+            if (regs) {
+                for (let j = 0; j < regs.length; ++j) {
+                    const reg = regs[j];
+                    if (!reg.subtree) continue;
+                    const observer = moDeref(reg.observer);
+                    if (!observer) continue;
+                    // DOM #add-transient-registered-observers keeps
+                    // the original source through nested removals.
+                    const source = reg.source || reg;
+                    if (!sources) {
+                        weakRemoved = new moWeak(removed);
+                        sources = new moSet();
+                        changed = new moSet();
+                        const existing = moGet(index, removedId);
+                        if (existing) {
+                            for (let k = 0; k < existing.length; ++k)
+                                if (existing[k].source) moAdd(sources, existing[k].source);
+                        }
+                    }
+                    if (moHas(sources, source)) continue;
+                    moAdd(sources, source);
+                    moPush(internalsOf(observer).targets, {__proto__:null, ...source,
+                        target:weakRemoved, id:removedId, source});
+                    moAdd(changed, observer);
+                    moAdd(moPending, observer);
+                }
+            }
+            id = parserAncestors ? parserAncestors[depth + 1] : __dom_parent(id);
+        }
+        if (changed) {
+            moEach(changed, observer => moRetainTargets(observer));
+            moEnqueue();
+        }
+    }
+    function mutationObserverState(observer) {
+        const state = internalsOf(observer);
+        if (!state.isMutationObserver) throw new ReceiverTypeError("Expected MutationObserver");
+        return state;
     }
     g.MutationObserver = class MutationObserver {
         constructor(cb) {
@@ -37743,28 +37839,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not a function");
             const state = internalsFor(this);
             state.cb = cb;
-            state.creationIndex = moCreationIndex++;
+            state.isMutationObserver = true;
+            state.callbackOwner = foreignListenerOwner(cb) || trust;
+            state.creationIndex = moAgent.creation++;
             state.windowState = activeWindowState();
             state.records = [];
             state.targets = [];
-            state.reference = new WeakRef(this);
-            moFinalizer.register(this, state.reference);
+            state.reference = new moWeak(this);
+            moRegister(moFinalizer, this, state.reference);
         }
-        observe(target, options) {
-            if (!target || typeof nodeIds.get(target) !== "number")
-                throw new TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'");
-            options = options || {};
-            let attributes = options.attributes;
-            let characterData = options.characterData;
-            const childList = !!options.childList;
-            const subtree = !!options.subtree;
-            const attributeOldValue = !!options.attributeOldValue;
-            const characterDataOldValue = !!options.characterDataOldValue;
-            const attributeFilter = options.attributeFilter
-                ? Array.prototype.map.call(options.attributeFilter, String) : null;
-            // Spec defaults: an *OldValue/Filter flag implies its category.
-            if (attributes === undefined) attributes = !!(attributeOldValue || attributeFilter);
-            if (characterData === undefined) characterData = !!characterDataOldValue;
+        observe(target, options = undefined) {
+            const state = mutationObserverState(this);
+            nodeArgument(target, "observe", 1);
+            if (options === undefined || options === null) options = noInternals;
+            else if (typeof options !== "object" && typeof options !== "function")
+                throw new ReceiverTypeError("Expected MutationObserverInit");
+            // Web IDL #js-to-dictionary: read members once, in lexical
+            // order. DOM #dom-mutationobserver-observe defaults depend on
+            // presence, even when an old-value flag is explicitly false.
+            const filter = options.attributeFilter;
+            let attributeFilter = null;
+            if (filter !== undefined) {
+                if (filter === null || typeof filter !== "object" && typeof filter !== "function")
+                    throw new ReceiverTypeError("Expected an attributeFilter sequence");
+                attributeFilter = [];
+                for (const value of filter) moPush(attributeFilter, idlDOMString(value));
+            }
+            const attrOld = options.attributeOldValue, attrs = options.attributes;
+            const data = options.characterData, dataOld = options.characterDataOldValue;
+            const childList = !!options.childList, subtree = !!options.subtree;
+            const attributeOldValue = !!attrOld, characterDataOldValue = !!dataOld;
+            const attributes = attrs === undefined ? attrOld !== undefined || filter !== undefined : !!attrs;
+            const characterData = data === undefined ? dataOld !== undefined : !!data;
             if (!childList && !attributes && !characterData)
                 throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
             if (attributeOldValue && !attributes)
@@ -37775,32 +37881,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.");
             // Re-observing the same node REPLACES its options (spec). Records
             // already queued for this observer survive (not the registration).
-            const reg = { target: new WeakRef(target), id: nodeIds.get(target),
+            const reg = { __proto__:null, observer:state.reference,
+                target: new moWeak(target), id: nodeIds.get(target),
                 childList, attributes, characterData, subtree,
                 attributeOldValue, characterDataOldValue, attributeFilter };
-            let replaced = false;
-            for (let i = 0; i < internalsFor(this).targets.length; i++) {
-                if (!internalsFor(this).targets[i].source && internalsFor(this).targets[i].target.deref() === target) {
-                    const source = internalsFor(this).targets[i];
-                    internalsFor(this).targets[i] = reg;
-                    internalsFor(this).targets = internalsFor(this).targets.filter(entry => entry.source !== source);
-                    replaced = true; break;
+            let replaced = null;
+            for (let i = 0; i < state.targets.length; i++) {
+                if (!state.targets[i].source && moDeref(state.targets[i].target) === target) {
+                    const source = state.targets[i];
+                    state.targets[i] = reg;
+                    replaced = source; break;
                 }
             }
-            if (!replaced) internalsFor(this).targets.push(reg);
-            if (MO.indexOf(internalsFor(this).reference) < 0) MO.push(internalsFor(this).reference);
-            moRetainTargets(this);
+            if (!replaced) moPush(state.targets, reg);
+            if (moIndex(MO, state.reference) < 0) moPush(MO, state.reference);
+            moRetainTargets(this, replaced);
             moRecomputeKinds();
         }
         disconnect() {
-            internalsFor(this).targets = [];
-            internalsFor(this).records = [];
+            const state = mutationObserverState(this);
+            state.targets = [];
+            state.records = [];
             __dom_observer_targets(this, []);
-            const i = MO.indexOf(internalsFor(this).reference);
-            if (i >= 0) MO.splice(i, 1);
+            const i = moIndex(MO, state.reference);
+            if (i >= 0) moSplice(MO, i, 1);
             moRecomputeKinds();
         }
-        takeRecords() { const r = internalsFor(this).records; internalsFor(this).records = []; return r; }
+        takeRecords() {
+            const state = mutationObserverState(this);
+            const records = state.records;
+            state.records = [];
+            return mutationSequence(records);
+        }
     };
     // IntersectionObserver — HONEST viewport intersection (W3C Intersection
     // Observer + CSSOM View). The terminal now threads the real scroll position

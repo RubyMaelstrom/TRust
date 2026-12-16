@@ -22883,11 +22883,11 @@ fn host_dom_observer_targets<'s>(
     // elements only: no accessor/proxy reentrancy while replacing graph edges,
     // and no attacker-controlled sparse-array length can force an unbounded loop.
     let limit = ctx
-        .host_mut::<HostState>()
+        .host::<HostState>()
         .expect("DOM host")
-        .dom
-        .borrow()
-        .node_count();
+        .arenas()
+        .map(|arena| arena.borrow().node_count())
+        .sum();
     let Some(numbers) = ctx.copy_numeric_array(&array, limit) else {
         return Err(ctx.make_error("TypeError", "Invalid observer target ID list"));
     };
@@ -22897,7 +22897,9 @@ fn host_dom_observer_targets<'s>(
         .map(|number| number as usize)
         .collect();
     let state = ctx.host_mut::<HostState>().expect("DOM host");
-    nodes.retain(|node| state.dom.borrow().is_valid(*node));
+    // One observer can observe several same-agent documents, including
+    // a sibling traversable whose arena is currently parked.
+    nodes.retain(|node| arena_holding(state, *node).borrow().is_valid(*node));
     nodes.sort_unstable();
     nodes.dedup();
     retain_dom_owner(ctx, &observer, nodes, DomGcOwnerKind::Observer);
@@ -33458,11 +33460,6 @@ fn host_slot_check<'s>(
     Ok(Value::Bool(signalled))
 }
 
-/// `__dom_slot_signals(take)`: DOM #notify-mutation-observers steps 4–5 take
-/// the signal slots (an id array); without `take`, whether any are waiting.
-/// With several Window Realms, a Realm takes the slots of its own Documents
-/// (and of Documents no navigable owns): its mutation observer microtask
-/// fires their slotchange events with its own wrappers and listeners.
 /// Native editing's projection of an editing host (see
 /// `dom::editing`): `__dom_editable_model(host, anchorNode, anchorOffset,
 /// focusNode, focusOffset)` returns `[text, segment rows, [placeholder,
@@ -33677,6 +33674,10 @@ fn host_track_changes<'s>(
     Ok(array)
 }
 
+/// Collect pending assignments in native signal order. Move them to
+/// the agent's ordered set (DOM #signaling-slot-change), even when a
+/// borrowed operation is running in a different Window. Delivery uses
+/// each slot's own document, after the mutation observer callbacks.
 fn host_slot_signals<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -33686,28 +33687,21 @@ fn host_slot_signals<'s>(
         args.first().map(|value| value.kind()),
         Some(ValueKind::Bool(true))
     );
-    let caller = ctx.host_job_context();
-    let state = ctx.host_mut::<HostState>().expect("DOM host");
-    let handle = state.dom.clone();
-    let slots: Vec<usize> = {
-        let dom = handle.borrow();
-        let pending = dom.signal_slots();
-        if state.window_realms.is_empty() {
-            pending.to_vec()
-        } else {
-            pending
-                .iter()
-                .copied()
-                .filter(|&slot| {
-                    node_window_context(state, &dom, slot).is_none_or(|owner| owner == caller)
-                })
-                .collect()
-        }
-    };
+    let state = ctx.host::<HostState>().expect("DOM host");
     if !take {
-        return Ok(Value::Bool(!slots.is_empty()));
+        return Ok(Value::Bool(
+            state
+                .arenas()
+                .any(|arena| !arena.borrow().signal_slots().is_empty()),
+        ));
     }
-    handle.borrow_mut().remove_signal_slots(&slots);
+    let mut slots = Vec::new();
+    for arena in state.arenas() {
+        let mut dom = arena.borrow_mut();
+        let start = slots.len();
+        slots.extend_from_slice(dom.signal_slots());
+        dom.remove_signal_slots(&slots[start..]);
+    }
     Ok(host_ids_array(ctx, slots))
 }
 
@@ -78000,6 +77994,99 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "childObserverOrder.join(',')"),
             "promise,first:true:true,second"
+        );
+    }
+
+    #[test]
+    fn mutation_records_use_private_snapshots_and_dictionary_presence() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const text = document.createTextNode("old"), target = document.createElement("main");
+            target.append(text);
+            const obs = new MutationObserver(()=>{}), reads = [];
+            obs.observe(target, new Proxy({attributeOldValue:false, characterDataOldValue:false,
+                subtree:true, childList:true}, {get(o,k) {reads.push(k);return o[k]}}));
+            target.id = 'one'; target.id = 'two'; text.data = "new";
+            target.append(document.createElement('i'),document.createElement('b'));
+            const [a,b,c,d] = obs.takeRecords(), l = d.addedNodes;
+            target.replaceChildren();
+            const log = [reads.join(','), a instanceof MutationRecord, a.target===target,
+                b.attributeName, b.oldValue===null, c.type, c.oldValue===null,
+                l instanceof NodeList, l===d.addedNodes, l.length, l[1].localName,
+                d.previousSibling===text, d.nextSibling===null, d.removedNodes===d.removedNodes,
+                a.addedNodes!==a.removedNodes, Object.keys(d).length, Object.hasOwn(d,'type')];
+            obs.disconnect();
+            obs.observe(target,{attributeFilter:new Set(["id"])});
+            target.title="no"; target.id="yes";
+            log.push(obs.takeRecords().length);
+            for (const f of [()=>obs.observe(target,{attributes:false,attributeFilter:[]}),
+                ()=>obs.observe(target,{attributeFilter:"id"}),
+                ()=>MutationObserver.prototype.observe.call({},target,{get childList(){throw Error()}}),
+                ()=>MutationObserver.prototype.takeRecords.call(Object.create(obs)),
+                ()=>Object.getOwnPropertyDescriptor(MutationRecord.prototype,"addedNodes").get.call({}),
+                ()=>new MutationRecord()]) {
+                try {f();log.push("accepted");}catch(e){log.push(e.name)}
+            }
+            return log.join("|");
+        })()"#
+            ),
+            "attributeFilter,attributeOldValue,attributes,characterData,characterDataOldValue,childList,subtree|true|true|id|true|characterData|true|true|true|2|b|true|true|true|true|0|false|1|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"
+        );
+    }
+
+    #[test]
+    fn mutation_observers_share_agent_order_and_respect_document_and_callback_realms() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            globalThis.agentLog=[];
+            const frame=document.createElement("iframe");
+            document.body.append(frame);
+            const other=frame.contentWindow, child=frame.contentDocument;
+            const target=child.createElement("i"); child.body.append(target);
+            const first=new MutationObserver(function(records, self) {
+                const r = records[0];
+                agentLog.push("first",this===self,records instanceof Array,records.length,r.oldValue,
+                    r instanceof other.MutationRecord,r.addedNodes instanceof other.NodeList);
+                self.disconnect();
+                target.setAttribute("x","again");
+            });
+            const later=new other.MutationObserver(function(records) {
+                agentLog.push("later",records instanceof Array,records.length,records[1].oldValue);
+            });
+            later.observe(target,{attributes:true,attributeFilter:["x"],attributeOldValue:true});
+            new other.MutationObserver(()=>agentLog.push("leak")).observe(document,
+                {subtree:true,attributes:true});
+            target.setAttribute("y","ignored");
+            other.MutationObserver.prototype.observe.call(first,child,
+                {subtree:true,attributes:true,attributeOldValue:true});
+            first.observe(target,{attributes:true});
+            target.setAttribute("x","before");
+            later.takeRecords(); first.takeRecords();
+            const slot = (d, name) => {
+                const host=d.createElement("div"),root=host.attachShadow({mode:"open"});
+                root.innerHTML="<slot></slot>";
+                root.addEventListener("slotchange",()=>agentLog.push(name));
+                return host;
+            };
+            const a=slot(document,"a"), b=slot(child,"b"), c=slot(document,"c");
+            a.append("one");
+            Node.prototype.appendChild.call(b,child.createTextNode("two"));
+            c.append("three");
+            target.setAttribute("x","after");
+        "#,
+            "observer order in one agent",
+        )
+        .unwrap();
+        engine.scope(|ctx| ctx.collect_garbage_for_host());
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "agentLog.join('|')"),
+            "first|true|true|1|before|true|true|later|true|2|after|a|b|c"
         );
     }
 
