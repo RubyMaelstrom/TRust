@@ -31,6 +31,7 @@ mod alt_svc;
 mod body_stream;
 mod content_coding;
 pub(crate) mod cookie_store;
+pub(crate) mod cross_origin;
 pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
@@ -3728,6 +3729,18 @@ async fn fetch_redirecting_inner(
             // Fetch #concept-tao-check is independent of the response CORS
             // check, and a failed hop cannot be cleared by a later redirect.
             timing_allowed &= explicit || !cross_origin_response;
+            // Fetch #http-fetch: run the check on each HTTP response,
+            // before redirect processing or giving a body to a consumer.
+            if !cross_origin::permits_subresource(
+                client,
+                &response,
+                mode == "no-cors" && cross_origin_response,
+            ) {
+                return Err(TimedFetchError::network(
+                    "Response blocked by Cross-Origin-Resource-Policy".into(),
+                    navigation_start,
+                ));
+            }
         }
         navigation_tao_values.push(
             response
@@ -11298,11 +11311,7 @@ fn fetch_site(source: &Url, target: &Url) -> FetchSite {
     if a_scheme != b_scheme {
         return FetchSite::CrossSite;
     }
-    let equal_sites = match (&a_host, &b_host) {
-        (Host::Domain(a), Host::Domain(b)) => site_domain(a) == site_domain(b),
-        _ => a_host == b_host,
-    };
-    if equal_sites {
+    if cross_origin::same_site_hosts(&a_host, &b_host) {
         FetchSite::SameSite
     } else {
         FetchSite::CrossSite

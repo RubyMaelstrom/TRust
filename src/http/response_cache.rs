@@ -811,6 +811,25 @@ mod tests {
     }
 
     #[test]
+    fn cross_origin_resource_policy_survives_http_cache_round_trip() {
+        let cache = Arc::new(Cache::default());
+        let mut response = public_response();
+        response.append("cross-origin-resource-policy".into(), "same-origin".into());
+        let mut request = resource(&cache, "/protected");
+        admit(&mut request);
+        store(&request, 200, &response, b"ok", &[], &timing());
+        let mut second = resource(&cache, "/protected");
+        let cached = select(&mut second, None, Some(false)).unwrap();
+        let other = Url::parse("https://other.test").unwrap();
+        assert!(!crate::http::cross_origin::permits_subresource(
+            &other, &cached, true
+        ));
+        assert!(crate::http::cross_origin::permits_subresource(
+            &other, &cached, false
+        ));
+    }
+
+    #[test]
     fn invalidation_rejects_in_flight_old_responses_and_preserves_other_entries() {
         let cache = Arc::new(Cache::default());
         let response = public_response();
