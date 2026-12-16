@@ -43,9 +43,8 @@ enum DescriptorState {
 
 /// Select an image using the current viewport and device pixel ratio.
 ///
-/// HTML intentionally leaves the final choice implementation-defined. TRust
-/// uses the conventional quality-preserving policy: the least dense candidate
-/// at or above the device density, otherwise the densest available candidate.
+/// HTML #select-an-image-source (c4aab9ee4477) selects the least dense
+/// candidate at or above the device density, otherwise the densest available.
 pub fn select(
     dom: &Dom,
     img: NodeId,
@@ -53,43 +52,57 @@ pub fn select(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
+    let base = dom.resource_base_url(img, page_url);
+    select_at_base(
+        dom,
+        img,
+        &base,
+        dom.node_document_encoding(img),
+        viewport,
+        device_pixel_ratio,
+    )
+}
+
+/// The speculative parser resolves each source with the base and encoding
+/// at that token, before later mock elements could change them.
+pub(crate) fn select_at_base(
+    dom: &Dom,
+    img: NodeId,
+    base: &Url,
+    encoding: &'static encoding_rs::Encoding,
+    viewport: Viewport,
+    device_pixel_ratio: f32,
+) -> Option<SelectedImage> {
     if !matches!(dom.tag_name(img), Some("img" | "link")) {
         return None;
     }
-    let base = dom.resource_base_url(img, page_url);
-    let (mut candidates, dimension_source) =
-        update_source_set(dom, img, viewport, device_pixel_ratio);
-    if candidates.is_empty() {
-        return None;
-    }
-
-    // HTML §4.8.4.3.7 removes every later entry with the same normalized
-    // density as an earlier one, preserving source-set order.
-    let mut normalized = Vec::<(Candidate, f32)>::new();
-    for candidate in candidates.drain(..) {
-        let density = candidate.density.unwrap_or(1.0);
-        if normalized.iter().any(|(_, seen)| *seen == density) {
-            continue;
-        }
-        normalized.push((candidate, density));
-    }
+    let (candidates, dimension_source) = update_source_set(dom, img, viewport, device_pixel_ratio);
     let target = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
         device_pixel_ratio
     } else {
         1.0
     };
-    normalized.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let (candidate, density) = normalized
-        .iter()
-        .find(|(_, density)| *density >= target)
-        .or_else(|| normalized.last())?;
-    // HTML #update-the-image-data: encoding-parse-and-serialize the selected
-    // source relative to the element's node document.
-    let encoding = dom.node_document_encoding(img);
-    let source = resolve_url(&base, &candidate.url, encoding)?;
+    // Select in one pass. A strict improvement is required on both
+    // sides of the threshold, so ties always retain the first URL, as
+    // if later duplicate densities were removed before sorting.
+    let mut best = None;
+    for candidate in &candidates {
+        let density = candidate.density.unwrap_or(1.0);
+        if best.is_none_or(|(_, previous)| {
+            if previous < target {
+                density > previous
+            } else {
+                density >= target && density < previous
+            }
+        }) {
+            best = Some((candidate, density));
+        }
+    }
+    let (candidate, density) = best?;
+    let source = resolve_url(base, &candidate.url, encoding)?;
     Some(SelectedImage {
         source,
-        density: *density,
+        density,
         dimension_source,
     })
 }
@@ -127,6 +140,7 @@ fn update_source_set(
 ) -> (Vec<Candidate>, NodeId) {
     if dom.tag_name(img) == Some("img")
         && let Some(parent) = dom.node(img).parent
+        && dom.is_html_element(parent)
         && dom.tag_name(parent) == Some("picture")
     {
         // Only preceding siblings of this particular img participate. Invalid
@@ -135,7 +149,7 @@ fn update_source_set(
             if child == img {
                 break;
             }
-            if dom.tag_name(child) != Some("source") {
+            if !dom.is_html_element(child) || dom.tag_name(child) != Some("source") {
                 continue;
             }
             let Some(srcset) = dom.attr(child, "srcset") else {

@@ -161,6 +161,7 @@ pub(super) fn request_timing(
 pub(super) fn document_request<'s>(
     ctx: &mut Ctx<'s>,
     context: u64,
+    speculative: bool,
     source: &str,
     cors: Option<CredentialsMode>,
     // The element's referrer policy attribute; None (the empty string) uses the
@@ -172,6 +173,10 @@ pub(super) fn document_request<'s>(
     let state = ctx.host_mut::<HostState>().expect("image host");
     let origin = super::request_origin_for_context(state, context, &client);
     let store = state.network.as_ref()?.cache.images();
+    let document = {
+        let dom = state.dom.borrow();
+        super::window_document(state, &dom, context).unwrap_or_else(|| dom.document())
+    };
     let policy = cors.map(|credentials| (RequestMode::Cors, credentials));
     let Some((handle, cache, mut request)) = super::prepare_uncounted_client_request(
         state,
@@ -186,6 +191,7 @@ pub(super) fn document_request<'s>(
         if let Ok(url) = url::Url::parse(source) {
             store.refuse(
                 ImageRequestKey {
+                    document,
                     url: url.to_string(),
                     cors,
                     origin: origin.origin(),
@@ -219,6 +225,7 @@ pub(super) fn document_request<'s>(
         cookies.cross_site_ancestor |= restricted;
     }
     let key = ImageRequestKey {
+        document,
         url: request.url.to_string(),
         cors,
         origin: origin.origin(),
@@ -239,7 +246,7 @@ pub(super) fn document_request<'s>(
             request.service_worker.as_ref(),
         )
     {
-        let (fetch, join) = store.adopt(key, context, async move {
+        let (fetch, join) = store.adopt(key, context, speculative, async move {
             preloaded
                 .await
                 .map(|response| {
@@ -260,7 +267,7 @@ pub(super) fn document_request<'s>(
         };
         return Some((fetch, join, handle));
     }
-    let (fetch, join) = store.fetch(&handle, key, context, request, referrer_policy);
+    let (fetch, join) = store.fetch(&handle, key, context, speculative, request, referrer_policy);
     Some((fetch, join, handle))
 }
 
@@ -421,9 +428,16 @@ pub(super) fn call<'s>(
         }
     });
     let events = state.task_events.clone();
-    let requested = events
-        .is_some()
-        .then(|| document_request(ctx, context, &selected.source, credentials, referrer_policy));
+    let requested = events.is_some().then(|| {
+        document_request(
+            ctx,
+            context,
+            false,
+            &selected.source,
+            credentials,
+            referrer_policy,
+        )
+    });
     let Some((fetch, join, handle)) = requested.flatten() else {
         ctx.invoke(resolve, Value::Undefined, &[Value::Null])?;
         return Ok(promise);

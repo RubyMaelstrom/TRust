@@ -7,6 +7,7 @@
 use crate::dom::custom_registry::CeRegistry as CustomElementRegistryRef;
 use crate::dom::{AdoptError, Dom, NodeData, ScriptKind, SelectorList};
 use crate::http::sandbox::Sandbox;
+use crate::js::{preload_destination, preload_type_matches};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -9307,18 +9308,20 @@ mod desktop {
                 None => crate::img::document_svg_image_target(&source.url)
                     .map_or(source.url.as_str(), |target| target.url()),
             };
-            if url.starts_with("data:")
-                || url.starts_with("blob:")
-                || match marked {
-                    Some((_, credentials)) => store.contains_mode(url, Some(credentials)),
-                    None => store.contains(url),
-                }
-            {
+            if url.starts_with("data:") || url.starts_with("blob:") {
                 continue;
             }
             let (context, cors, referrer_policy) = {
-                let dom = page.dom.clone();
-                let dom = dom.borrow();
+                let dom = page.dom.borrow();
+                let document = if dom.is_valid(source.node) {
+                    dom.owner_document(source.node)
+                        .unwrap_or_else(|| dom.document())
+                } else {
+                    dom.document()
+                };
+                if store.has_consumer(document, url, marked.map(|(_, credentials)| credentials)) {
+                    continue;
+                }
                 let Some(state) = page.engine.host_mut::<HostState>() else {
                     return;
                 };
@@ -9349,10 +9352,9 @@ mod desktop {
             };
             let started = crate::performance::now_ms();
             let url = url.to_owned();
-            let Some((fetch, join, handle)) = page
-                .engine
-                .scope(|cx| image_host::document_request(cx, context, &url, cors, referrer_policy))
-            else {
+            let Some((fetch, join, handle)) = page.engine.scope(|cx| {
+                image_host::document_request(cx, context, false, &url, cors, referrer_policy)
+            }) else {
                 continue;
             };
             let Some(state) = page.engine.host_mut::<HostState>() else {
@@ -27786,76 +27788,6 @@ fn module_integrity(ctx: &mut Ctx<'_>, node: usize, context: u64, url: &url::Url
             .integrity(url)
             .to_owned()
     })
-}
-
-/// HTML #translate-a-preload-destination: the `as` keywords (an enumerated
-/// attribute without missing or invalid value defaults) that are preload
-/// destinations, translated by Fetch #concept-potential-destination-translate.
-fn preload_destination(value: &str) -> Option<&'static str> {
-    [
-        ("fetch", ""),
-        ("font", "font"),
-        ("image", "image"),
-        ("script", "script"),
-        ("style", "style"),
-        ("track", "track"),
-    ]
-    .into_iter()
-    .find_map(|(keyword, destination)| value.eq_ignore_ascii_case(keyword).then_some(destination))
-}
-
-/// HTML #match-preload-type, with MIME Sniffing's MIME type groups.
-fn preload_type_matches(type_: &str, destination: &str) -> bool {
-    if type_.is_empty() || destination.is_empty() {
-        return true;
-    }
-    let Some((kind, subtype)) = type_.split(';').next().and_then(|essence| {
-        let (kind, subtype) = essence.trim().split_once('/')?;
-        (!kind.is_empty() && !subtype.trim().is_empty()).then(|| {
-            (
-                kind.to_ascii_lowercase(),
-                subtype.trim().to_ascii_lowercase(),
-            )
-        })
-    }) else {
-        return false;
-    };
-    let essence = format!("{kind}/{subtype}");
-    match destination {
-        "script" => crate::http::is_javascript_mime_type(&essence),
-        "image" => {
-            matches!(
-                subtype.as_str(),
-                "png"
-                    | "apng"
-                    | "jpeg"
-                    | "pjpeg"
-                    | "gif"
-                    | "webp"
-                    | "avif"
-                    | "bmp"
-                    | "svg+xml"
-                    | "x-icon"
-                    | "vnd.microsoft.icon"
-            ) && kind == "image"
-        }
-        "font" => {
-            kind == "font"
-                || matches!(
-                    essence.as_str(),
-                    "application/font-cff"
-                        | "application/font-off"
-                        | "application/font-sfnt"
-                        | "application/font-ttf"
-                        | "application/font-woff"
-                        | "application/vnd.ms-fontobject"
-                        | "application/vnd.ms-opentype"
-                )
-        }
-        "style" => essence == "text/css",
-        "track" => essence == "text/vtt",
-        _ => false,
-    }
 }
 
 /// HTML #preload: fetch into the page's preload map without delaying the

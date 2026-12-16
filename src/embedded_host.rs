@@ -121,6 +121,10 @@ pub(super) fn call<'s>(
         // The response already passed the navigational request checks.
         // Reuse those bytes for display rather than issuing an image GET.
         let key = crate::page_images::ImageRequestKey {
+            document: dom
+                .borrow()
+                .owner_document(id)
+                .unwrap_or_else(|| dom.borrow().document()),
             url: source.clone(),
             cors: None,
             origin: realm_origin(state, context),

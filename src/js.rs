@@ -2536,6 +2536,76 @@ impl ExternalResource {
     }
 }
 
+/// HTML #translate-a-preload-destination: the `as` keywords (an enumerated
+/// attribute without missing or invalid value defaults) that are preload
+/// destinations, translated by Fetch #concept-potential-destination-translate.
+pub(crate) fn preload_destination(value: &str) -> Option<&'static str> {
+    [
+        ("fetch", ""),
+        ("font", "font"),
+        ("image", "image"),
+        ("script", "script"),
+        ("style", "style"),
+        ("track", "track"),
+    ]
+    .into_iter()
+    .find_map(|(keyword, destination)| value.eq_ignore_ascii_case(keyword).then_some(destination))
+}
+
+/// HTML #match-preload-type, with MIME Sniffing's MIME type groups.
+pub(crate) fn preload_type_matches(type_: &str, destination: &str) -> bool {
+    if type_.is_empty() || destination.is_empty() {
+        return true;
+    }
+    let Some((kind, subtype)) = type_.split(';').next().and_then(|essence| {
+        let (kind, subtype) = essence.trim().split_once('/')?;
+        (!kind.is_empty() && !subtype.trim().is_empty()).then(|| {
+            (
+                kind.to_ascii_lowercase(),
+                subtype.trim().to_ascii_lowercase(),
+            )
+        })
+    }) else {
+        return false;
+    };
+    let essence = format!("{kind}/{subtype}");
+    match destination {
+        "script" => crate::http::is_javascript_mime_type(&essence),
+        "image" => {
+            matches!(
+                subtype.as_str(),
+                "png"
+                    | "apng"
+                    | "jpeg"
+                    | "pjpeg"
+                    | "gif"
+                    | "webp"
+                    | "avif"
+                    | "bmp"
+                    | "svg+xml"
+                    | "x-icon"
+                    | "vnd.microsoft.icon"
+            ) && kind == "image"
+        }
+        "font" => {
+            kind == "font"
+                || matches!(
+                    essence.as_str(),
+                    "application/font-cff"
+                        | "application/font-off"
+                        | "application/font-sfnt"
+                        | "application/font-ttf"
+                        | "application/font-woff"
+                        | "application/vnd.ms-fontobject"
+                        | "application/vnd.ms-opentype"
+                )
+        }
+        "style" => essence == "text/css",
+        "track" => essence == "text/vtt",
+        _ => false,
+    }
+}
+
 /// HTML #link-type-modulepreload and Fetch's script-like destinations. An
 /// unknown `as` keyword is in no state, so the algorithm uses `script`.
 pub(crate) fn modulepreload_destination(value: &str) -> Option<&'static str> {

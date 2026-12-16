@@ -21,6 +21,7 @@ const MAX_INPUT: usize = 64 * 1024;
 pub(crate) struct SpeculativeFetch {
     pub url: Url,
     pub destination: &'static str,
+    pub initiator: &'static str,
     pub credentials: Option<crate::http::CredentialsMode>,
     pub policy: Option<ReferrerPolicy>,
     pub integrity: Option<String>,
@@ -137,6 +138,9 @@ impl DocumentParser {
         let mut base = original.resource_base_url(document, page);
         let mut fixed_base = original.first_base_with(document, "href").is_some();
         let encoding = original.document_encoding(document);
+        let (width, height) = original.viewport_px();
+        let viewport = crate::layout2::Viewport::new(width, height);
+        let density = original.device_pixel_ratio();
         let arena = Rc::new(RefCell::new(Dom::new()));
         let root = arena.borrow().document();
         let sink = Sink {
@@ -223,19 +227,36 @@ impl DocumentParser {
                 }
                 continue;
             }
-            let (source, destination, module) = match tag {
+            let resolve = |source: &str| {
+                if source.trim().is_empty() {
+                    return None;
+                }
+                crate::form_encoding::encoding_parse_dom_url(source, Some(&base), encoding).ok()
+            };
+            let image = || {
+                crate::responsive_image::select_at_base(
+                    &dom, node, &base, encoding, viewport, density,
+                )
+                .and_then(|selected| Url::parse(&selected.source).ok())
+            };
+            let lazy =
+                || attr("loading").is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"));
+            let html = dom.is_html_element(node);
+            let (url, destination, initiator, module) = match tag {
                 "script" if closed.contains(&node) => {
                     let Some(kind @ (ScriptKind::Classic | ScriptKind::Module)) =
                         dom.script_kind(node)
                     else {
                         continue;
                     };
-                    let Some(source) = dom.script_source(node) else {
-                        continue;
-                    };
-                    (source, "script", kind == ScriptKind::Module)
+                    (
+                        dom.script_source(node).and_then(resolve),
+                        "script",
+                        "script",
+                        kind == ScriptKind::Module,
+                    )
                 }
-                "link" if dom.is_html_element(node) && attr("disabled").is_none() => {
+                "link" if html => {
                     let rel = |keyword: &str| {
                         attr("rel").is_some_and(|words| {
                             words
@@ -243,36 +264,70 @@ impl DocumentParser {
                                 .any(|word| word.eq_ignore_ascii_case(keyword))
                         })
                     };
-                    let Some(source) = attr("href") else { continue };
-                    if attr("media")
-                        .is_some_and(|m| !m.is_empty() && !original.media_matches_for(document, m))
-                    {
+                    if attr("media").is_some_and(|m| {
+                        !m.trim().is_empty() && !original.media_matches_for(document, m)
+                    }) {
                         continue;
                     }
+                    let href = || attr("href").and_then(resolve);
                     if rel("stylesheet")
                         && !rel("alternate")
-                        && attr("type").is_none_or(|ty| ty.eq_ignore_ascii_case("text/css"))
+                        && attr("disabled").is_none()
+                        && attr("type")
+                            .is_none_or(|ty| ty.is_empty() || ty.eq_ignore_ascii_case("text/css"))
                     {
-                        (source, "style", false)
+                        (href(), "style", "css", false)
                     } else if rel("modulepreload")
                         && crate::js::modulepreload_destination(attr("as").unwrap_or_default())
                             == Some("script")
                     {
-                        (source, "script", true)
+                        (href(), "script", "link", true)
+                    } else if rel("preload")
+                        && !rel("stylesheet")
+                        && let Some(destination) =
+                            attr("as").and_then(crate::js::preload_destination)
+                        && crate::js::preload_type_matches(attr("type").unwrap_or(""), destination)
+                    {
+                        let url = if destination == "image" {
+                            image()
+                        } else {
+                            href()
+                        };
+                        (url, destination, "link", false)
                     } else {
                         continue;
                     }
                 }
+                "img" if html && !lazy() => {
+                    // A picture already open at the script boundary can
+                    // have earlier sources outside our copied ancestor path.
+                    if dom.node(node).parent.is_some_and(|parent| {
+                        parent < start && dom.tag_name(parent) == Some("picture")
+                    }) {
+                        continue;
+                    }
+                    (image(), "image", "img", false)
+                }
+                "video" if html && !lazy() => {
+                    (attr("poster").and_then(resolve), "image", "video", false)
+                }
+                // SVG 2 #ImageElement, #processingURL-fetch. An empty
+                // unqualified href still takes precedence over xlink:href.
+                "image" if dom.namespace_uri(node) == Some(super::super::SVG_NAMESPACE) => {
+                    let href = attr("href").or_else(|| {
+                        dom.get_attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href")
+                    });
+                    (
+                        href.filter(|h| !h.trim_start().starts_with('#'))
+                            .and_then(resolve),
+                        "image",
+                        "image",
+                        false,
+                    )
+                }
                 _ => continue,
             };
-            if source.trim().is_empty() {
-                continue;
-            }
-            let Ok(url) =
-                crate::form_encoding::encoding_parse_dom_url(source, Some(&base), encoding)
-            else {
-                continue;
-            };
+            let Some(url) = url else { continue };
             if !matches!(url.scheme(), "http" | "https") {
                 continue;
             }
@@ -280,11 +335,25 @@ impl DocumentParser {
                 url,
                 destination,
                 module,
-                credentials: crate::js::element_cors_credentials(attr("crossorigin"), module),
-                policy: attr("referrerpolicy")
-                    .and_then(ReferrerPolicy::parse_attribute)
-                    .or(policy),
-                integrity: attr("integrity").map(str::to_owned),
+                initiator,
+                // HTML #poster-frame always uses no-CORS with the document policy.
+                credentials: if initiator == "video" {
+                    None
+                } else {
+                    crate::js::element_cors_credentials(attr("crossorigin"), module)
+                },
+                policy: if initiator == "video" {
+                    policy
+                } else {
+                    attr("referrerpolicy")
+                        .and_then(ReferrerPolicy::parse_attribute)
+                        .or(policy)
+                },
+                integrity: if matches!(tag, "link" | "script") {
+                    attr("integrity").map(str::to_owned)
+                } else {
+                    None
+                },
                 render_blocking: crate::js::resource_render_blocking(&dom, node, true, usize::MAX),
             });
             if result.len() >= MAX_REQUESTS {
@@ -351,6 +420,59 @@ mod tests {
             let _ = parser.take_effects();
         }
         assert!(dom.borrow().get_by_id("last").is_some());
+    }
+
+    #[test]
+    fn speculative_builder_selects_eager_images_and_link_sources_in_token_order() {
+        let (dom, parser, input, page) = pause(
+            r##"<script src=one></script><img src=first>
+                <base href="/images/"><picture><source srcset="bad" type="image/other">
+                <source media="(min-width: 600px)" srcset="small 1x, good 2x"><br>
+                <img src=wrong crossorigin=anonymous></picture>
+                <link rel=preload as=IMAGE imagesrcset="tiny 320w, wide 800w" imagesizes=400px>
+                <svg><image href="drawing" xlink:href="ignored"/><image href="#local"/></svg>
+                <video crossorigin poster=poster></video>
+                <img loading=LAZY src=lazy><video loading=lazy poster=late></video>
+                <link rel=preload as=font crossorigin href=font>
+                <link rel=preload as=script type="text/css" href=wrong>
+                <link rel=preload as=style media="(min-width: 1400px)" href=big>
+                <link rel=preload as=unsupported href=no>"##,
+        );
+        dom.borrow_mut().set_viewport_px(800., 600.);
+        dom.borrow_mut().set_device_pixel_ratio(2.);
+        let jobs = parser.speculate(&input, &page, &Cell::new(4096));
+        let seen = jobs
+            .iter()
+            .map(|job| {
+                (
+                    job.url.path(),
+                    job.destination,
+                    job.initiator,
+                    job.credentials.is_some(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("/d/first", "image", "img", false),
+                ("/images/good", "image", "img", true),
+                ("/images/wide", "image", "link", false),
+                ("/images/drawing", "image", "image", false),
+                ("/images/poster", "image", "video", false),
+                ("/images/font", "font", "link", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn speculative_builder_does_not_guess_with_an_incomplete_picture_source_set() {
+        let (_, parser, input, page) = pause(
+            r#"<picture><source srcset="before"><script src=one></script><img src=wrong></picture><img src=ok>"#,
+        );
+        let jobs = parser.speculate(&input, &page, &Cell::new(1024));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].url.path(), "/d/ok");
     }
 
     #[test]

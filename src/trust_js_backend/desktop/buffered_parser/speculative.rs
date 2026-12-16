@@ -77,9 +77,13 @@ impl Scanner {
 }
 
 fn start_fetch(ctx: &mut Ctx<'_>, context: u64, client: &Url, job: SpeculativeFetch) -> bool {
+    if job.destination == "image" && job.initiator != "link" {
+        return start_image(ctx, context, job);
+    }
     let SpeculativeFetch {
         url,
         destination,
+        initiator,
         credentials,
         policy,
         integrity,
@@ -144,11 +148,6 @@ fn start_fetch(ctx: &mut Ctx<'_>, context: u64, client: &Url, job: SpeculativeFe
     };
     let traversable = state.traversables.selected;
     let name = url.to_string();
-    let initiator = if destination == "style" {
-        "css"
-    } else {
-        "script"
-    };
     cache.speculate_element(
         &handle,
         request,
@@ -172,5 +171,41 @@ fn start_fetch(ctx: &mut Ctx<'_>, context: u64, client: &Url, job: SpeculativeFe
             }
         }),
     );
+    true
+}
+
+/// HTML #updating-the-image-data and #poster-frame, SVG 2 #processingURL-fetch.
+/// Use the document image store, including its CORS and cookie partitions.
+/// Only the real element can delay load, obtain pixels, or fire events.
+fn start_image(ctx: &mut Ctx<'_>, context: u64, job: SpeculativeFetch) -> bool {
+    let started = crate::performance::now_ms();
+    let name = job.url.to_string();
+    let Some((fetch, join, handle)) =
+        image_host::document_request(ctx, context, true, &name, job.credentials, job.policy)
+    else {
+        return false;
+    };
+    if matches!(join, crate::page_images::ImageJoin::Joined { .. }) {
+        return true;
+    }
+    let Some(state) = ctx.host::<HostState>() else {
+        return false;
+    };
+    let (Some(network), Some(events)) = (state.network.as_ref(), state.task_events.clone()) else {
+        return false;
+    };
+    let traversable = state.traversables.selected;
+    network.cache.spawn(&handle, async move {
+        let result = fetch.await;
+        if let Some(timing) =
+            image_host::request_timing(&name, Some(job.initiator), join, context, &result, started)
+        {
+            let _ = events.send(TrustJsHostTask::ParserResourceTiming {
+                traversable,
+                context: Some(context),
+                timing,
+            });
+        }
+    });
     true
 }

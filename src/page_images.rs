@@ -88,6 +88,10 @@ pub(crate) struct RenderImageSource {
 /// request here is keyed by its client's origin.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ImageRequestKey {
+    /// HTML #the-list-of-available-images (c4aab9ee4477). The list
+    /// belongs to one Document. An entry from a different Document must
+    /// go through ordinary HTTP caching (including validation and no-store).
+    pub(crate) document: crate::dom::NodeId,
     pub(crate) url: String,
     /// `None` is a no-CORS request; otherwise a CORS request's credentials.
     pub(crate) cors: Option<CredentialsMode>,
@@ -182,6 +186,9 @@ pub enum Presentation {
 }
 
 struct Entry {
+    /// Speculation owns no element, so presentation must still join the
+    /// fetch and schedule natural size discovery when an element appears.
+    speculative: bool,
     key: ImageRequestKey,
     fetch: SharedImageFetch,
     owner: u64,
@@ -278,15 +285,17 @@ impl PageImages {
         handle: &tokio::runtime::Handle,
         key: ImageRequestKey,
         owner: u64,
+        speculative: bool,
         request: Request,
         policy: ReferrerPolicy,
     ) -> (SharedImageFetch, ImageJoin) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner
             .entries
-            .get(&key.url)
-            .and_then(|entries| entries.iter().find(|entry| entry.key == key))
+            .get_mut(&key.url)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.key == key))
         {
+            entry.speculative &= speculative;
             return (
                 entry.fetch.clone(),
                 ImageJoin::Joined { owner: entry.owner },
@@ -338,6 +347,7 @@ impl PageImages {
             key,
             fetch: fetch.clone(),
             owner,
+            speculative,
         });
         drop(inner);
         // Drive the fetch now; presentation consumers and the page share it.
@@ -367,6 +377,7 @@ impl PageImages {
                 key: key.clone(),
                 fetch,
                 owner,
+                speculative: false,
             },
         );
         if replacement.is_some() {
@@ -390,14 +401,16 @@ impl PageImages {
         &self,
         key: ImageRequestKey,
         owner: u64,
+        speculative: bool,
         response: impl std::future::Future<Output = ImageOutcome> + Send + 'static,
     ) -> (SharedImageFetch, ImageJoin) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner
             .entries
-            .get(&key.url)
-            .and_then(|entries| entries.iter().find(|entry| entry.key == key))
+            .get_mut(&key.url)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.key == key))
         {
+            entry.speculative &= speculative;
             return (
                 entry.fetch.clone(),
                 ImageJoin::Joined { owner: entry.owner },
@@ -410,6 +423,7 @@ impl PageImages {
             key,
             fetch: fetch.clone(),
             owner,
+            speculative,
         });
         (fetch, ImageJoin::Started)
     }
@@ -432,11 +446,12 @@ impl PageImages {
             .shared();
         inner.publish(&key.url, &fetch);
         let url = key.url.clone();
-        inner
-            .entries
-            .entry(url)
-            .or_default()
-            .push(Entry { key, fetch, owner });
+        inner.entries.entry(url).or_default().push(Entry {
+            key,
+            fetch,
+            owner,
+            speculative: false,
+        });
     }
 
     /// HTML #lazy-loading-attributes: the document will request `url` when the
@@ -448,21 +463,23 @@ impl PageImages {
         }
     }
 
-    /// Whether the document has requested `url` in any mode. The page actor
-    /// then learns the response's natural size from its own request.
-    pub(crate) fn contains(&self, url: &str) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|inner| inner.entries.contains_key(url))
-    }
-
-    /// Whether the document requested `url` with this CORS mode.
-    pub(crate) fn contains_mode(&self, url: &str, cors: Option<CredentialsMode>) -> bool {
+    /// An existing real request reports natural size and paint changes
+    /// to the node document. Marked image consumers require a specific
+    /// CORS mode (CSS Masking 1 #priv-sec).
+    pub(crate) fn has_consumer(
+        &self,
+        document: crate::dom::NodeId,
+        url: &str,
+        required: Option<CredentialsMode>,
+    ) -> bool {
         self.inner.lock().is_ok_and(|inner| {
-            inner
-                .entries
-                .get(url)
-                .is_some_and(|entries| entries.iter().any(|entry| entry.key.cors == cors))
+            inner.entries.get(url).is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    !entry.speculative
+                        && entry.key.document == document
+                        && required.is_none_or(|mode| entry.key.cors == Some(mode))
+                })
+            })
         })
     }
 
@@ -616,6 +633,7 @@ mod tests {
     fn key(url: &str, cors: Option<CredentialsMode>) -> ImageRequestKey {
         let url = Url::parse(url).unwrap();
         ImageRequestKey {
+            document: 0,
             url: url.to_string(),
             cors,
             origin: url.origin(),
@@ -674,6 +692,7 @@ mod tests {
             &tokio::runtime::Handle::current(),
             key(url.as_str(), None),
             0,
+            false,
             Request::get(url.clone()),
             ReferrerPolicy::default(),
         );
@@ -694,6 +713,34 @@ mod tests {
         held.abort();
     }
 
+    #[tokio::test]
+    async fn speculative_images_wait_for_a_real_consumer_and_do_not_cross_documents() {
+        let images = PageImages::default();
+        let url = "https://a.test/once.png";
+        let first = key(url, None);
+        let second = ImageRequestKey {
+            document: 17,
+            ..first.clone()
+        };
+        let failed = || async { Err(ImageFailure::Refused) };
+        let (fetch, join) = images.adopt(first.clone(), 0, true, failed());
+        assert_eq!(join, ImageJoin::Started);
+        assert!(fetch.await.is_err());
+        assert!(!images.has_consumer(0, url, None));
+        let (_, join) = images.adopt(first.clone(), 0, false, failed());
+        assert_eq!(join, ImageJoin::Joined { owner: 0 });
+        assert!(images.has_consumer(0, url, None));
+        assert!(!images.has_consumer(0, url, Some(CredentialsMode::SameOrigin)));
+        // Even a new Document reusing the initial Window gets its own list.
+        assert!(!images.has_consumer(17, url, None));
+        let (_, join) = images.adopt(second, 0, false, failed());
+        assert_eq!(join, ImageJoin::Started);
+        assert!(images.has_consumer(17, url, None));
+        let (_, join) = images.adopt(first, 0, true, failed());
+        assert_eq!(join, ImageJoin::Joined { owner: 0 });
+        assert!(images.has_consumer(0, url, None));
+    }
+
     #[test]
     fn requests_with_different_cors_modes_are_distinct() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -707,6 +754,7 @@ mod tests {
             runtime.handle(),
             key(url, None),
             0,
+            false,
             request(),
             ReferrerPolicy::default(),
         );
@@ -714,6 +762,7 @@ mod tests {
             runtime.handle(),
             key(url, None),
             3,
+            false,
             request(),
             ReferrerPolicy::default(),
         );
@@ -721,6 +770,7 @@ mod tests {
             runtime.handle(),
             key(url, Some(CredentialsMode::SameOrigin)),
             0,
+            false,
             request(),
             ReferrerPolicy::default(),
         );
