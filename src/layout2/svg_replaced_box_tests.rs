@@ -126,6 +126,58 @@ fn svg_by_class(dom: &Dom, class: &str) -> NodeId {
 }
 
 #[test]
+fn nested_svg_document_still_paints_after_a_presentation_relayout() {
+    // HTML #read-xml, SVG 2 #ViewportSpace. An image-size update can
+    // reparse the presentation of a page whose actor has gone idle.
+    let mut live = Dom::parse_document(
+        r#"<!doctype html><body style="margin:0"><iframe id=f style="display:block;width:160px;height:90px;border:0"></iframe>"#,
+    );
+    let frame = live.get_by_id("f").unwrap();
+    live.install_frame_xml_document(
+        frame,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" id="vector"
+        width="110" height="80" viewBox="0 0 22 16"><style>rect{fill:#234567}</style>
+        <rect width="22" height="16"/><script>never()</script></svg>"##,
+        "https://frame.test/chart.svg",
+        "image/svg+xml",
+    );
+    let baked = Dom::parse_document(&live.serialize(DOCUMENT));
+    let settled = Dom::parse_document(&live.serialize_live(DOCUMENT, &Default::default()));
+    for dom in [&live, &baked, &settled] {
+        let svg = dom.get_by_id("vector").unwrap();
+        assert!(super::replaced::is_inline_svg(dom, svg));
+        assert_eq!(dom.attr(svg, "viewBox"), Some("0 0 22 16"));
+        let layout = crate::layout2::lay_out_graphical(
+            dom,
+            &base(),
+            crate::layout2::Viewport::new(440., 320.),
+            &[],
+            &HashMap::new(),
+            &Default::default(),
+        );
+        let rect = layout
+            .paint
+            .primitives
+            .iter()
+            .find_map(|command| match command {
+                DisplayCommand::Image { node, rect, .. } if *node == svg => Some(rect),
+                _ => None,
+            })
+            .expect("nested SVG image");
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (0., 0., 110., 80.)
+        );
+        let markup = String::from_utf8(
+            crate::img::decode_data_url(&layout.paint.image_requests[0].source).unwrap(),
+        )
+        .unwrap();
+        assert!(markup.contains("#234567"), "{markup}");
+        assert!(!markup.contains("<script"));
+    }
+}
+
+#[test]
 fn inline_svg_geometry_and_hit_testing_follow_its_painted_box() {
     // CSSOM View measures the svg's border box; the replaced content paints
     // in its content box; a pointer over its padding or content hits the svg

@@ -22951,7 +22951,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the Document boundary, never at the embedding iframe element.
     function createFrameDocument(frameEl) {
         const id = __dom_frame_document(nodeIds.get(frameEl));
-        const document = documentWrapper(id, Document.prototype);
+        const contentType = __dom_document_content_type(id);
+        const document = documentWrapper(id, isXmlMime(contentType) ? XMLDocument.prototype : Document.prototype);
         cookieDocuments.set(document, [nodeIds.get(frameEl), Number(cfg.hostSettingsContext) || 0, storageOpaque, String(cfg.url)]);
         internalsFor(document).frame = frameEl;
         internalsFor(document).allowShadowRoots = true;
@@ -22966,7 +22967,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         documentReferrers.set(document, frameEl === realmRootFrame
             ? configuredReferrer : frameReferrers.get(frameEl) || "");
         documentContentTypes.set(document, frameEl === realmRootFrame
-            ? cfg.documentContentType || "text/html" : "text/html");
+            ? cfg.documentContentType || contentType : contentType);
         // Sharing an arena does not share identity: the native Document is the root for
         // document-scoped operations, while __frame retains the navigable/viewport owner.
         return rememberWrapper(id, document);

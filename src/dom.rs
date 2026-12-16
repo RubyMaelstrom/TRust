@@ -14491,11 +14491,14 @@ impl Dom {
         }
     }
 
-    fn write_serialized_frame_root_open(&self, root: NodeId, out: &mut String) {
-        // HTML elements cannot be nested in serialized HTML. Preserve the
-        // child Document's root as a presentation-only box with its computed
-        // styles; layout recognizes its independent formatting boundary.
-        out.push_str("<div data-trust-frame-root=\"\"");
+    fn write_serialized_frame_root_open(&self, root: NodeId, out: &mut String) -> &'static str {
+        // Nested HTML roots require a presentation-only box. An SVG root
+        // needs its actual tag and viewport attributes so the HTML parser
+        // re-enters foreign content and layout retains the drawing.
+        let svg =
+            self.tag_name(root) == Some("svg") && self.namespace_uri(root) == Some(SVG_NAMESPACE);
+        out.push_str(if svg { "<svg" } else { "<div" });
+        out.push_str(" data-trust-frame-root=\"\"");
         self.write_top_layer_markers(root, out);
         // Its baked url() values still resolve against the child Document's
         // base (`style_resource_base`), which the flattened copy would lose.
@@ -14508,11 +14511,21 @@ impl Dom {
             ));
             out.push('"');
         }
+        if svg && let NodeData::Element { attrs, .. } = &self.nodes[root].data {
+            let mut paint = self.svg_resource_style(root);
+            // CSS Display 3 #root. The flattened copy is a descendant
+            // but still paints as an independent document element.
+            append_style(&mut paint, "display:block");
+            self.write_attrs_with_extra_style(root, attrs, &mut |_, _| None, &paint, out);
+            out.push('>');
+            return "</svg>";
+        }
         out.push_str(" style=\"");
         let mut style = self.inline_style_attr(root).unwrap_or("").to_string();
         append_style(&mut style, &self.baked_element_style(root, true));
         out.push_str(&escape_attr(&style));
         out.push_str("\">");
+        "</div>"
     }
 
     /// Load `html` as an iframe's nested document (the HTML "navigate an
@@ -16806,7 +16819,7 @@ impl Dom {
                     out.push_str(&escape_attr(&self.serialized_frame_wrapper_style(id)));
                     out.push_str("\">");
                     if let Some(root) = self.frame_root(id) {
-                        self.write_serialized_frame_root_open(root, out);
+                        let close = self.write_serialized_frame_root_open(root, out);
                         for child in self.child_iter(root) {
                             if self.effective_display(child).as_deref() == Some("none") {
                                 continue;
@@ -16825,7 +16838,7 @@ impl Dom {
                                 self.serialize_node_inner(child, None, mode, out);
                             }
                         }
-                        out.push_str("</div>");
+                        out.push_str(close);
                     }
                     out.push_str("</div>");
                     return;
@@ -17008,7 +17021,7 @@ impl Dom {
             out.push_str(&escape_attr(&self.serialized_frame_wrapper_style(id)));
             out.push_str("\">");
             if let Some(root) = self.frame_root(id) {
-                self.write_serialized_frame_root_open(root, out);
+                let close = self.write_serialized_frame_root_open(root, out);
                 for child in self.child_iter(root) {
                     if self.effective_display(child).as_deref() == Some("none") {
                         continue;
@@ -17032,7 +17045,7 @@ impl Dom {
                         self.serialize_live_node(child, None, clickable, false, out);
                     }
                 }
-                out.push_str("</div>");
+                out.push_str(close);
             }
             out.push_str("</div>");
             return;
@@ -17293,7 +17306,19 @@ impl Dom {
         rewrite: &mut dyn FnMut(&str, &str) -> Option<String>,
         out: &mut String,
     ) {
-        self.write_attrs_with_extra_style(id, attrs, rewrite, "", out);
+        // Presentation snapshots drop author style elements. SVG paint
+        // winners are not part of the ordinary box-property list.
+        if self.namespace_uri(id) == Some(SVG_NAMESPACE) {
+            self.write_attrs_with_extra_style(
+                id,
+                attrs,
+                rewrite,
+                &self.svg_resource_style(id),
+                out,
+            );
+        } else {
+            self.write_attrs_with_extra_style(id, attrs, rewrite, "", out);
+        }
     }
 
     /// `write_attrs` with additional declarations that must share its one
