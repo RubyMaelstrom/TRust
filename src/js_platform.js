@@ -32981,6 +32981,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         documentContentTypes.set(g.document, contentType);
         internalsFor(g.document).trustContentType = undefined;
         updateLoc(url);
+        // HTML #try-to-scroll-to-the-fragment. The first same-origin
+        // response reuses this Window, but has a distinct target element.
+        // Consume the new URL's pending fragment once its parser finishes.
+        trust.fragmentApplied = false;
+        trust.scrollFragment = locState.href.includes("#") ? locState.hash.slice(1) : undefined;
         historyRecord(historyObject).length = historyTop.sessionLength();
         historyObject = newDocumentHistory();
         internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();

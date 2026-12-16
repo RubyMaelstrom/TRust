@@ -74483,6 +74483,47 @@ mod tests {
     }
 
     #[test]
+    fn iframe_fragment_target_uses_the_first_response_in_a_reused_window() {
+        let mut engine = configured_engine_before_prelude(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::parse_document(
+                    "<body><p id=parent>outer</p>",
+                ))),
+                Rc::new(RealmClock::new()),
+            ),
+            "https://example.test/page#parent",
+        );
+        eval(
+            &mut engine,
+            r#"
+            globalThis.__http_navigate = url =>
+                [200,"text/html","<body><p id=target>inner</p>","","",url,""];
+            globalThis.__http_navigate_async = undefined;
+        "#,
+            "frame response",
+        )
+        .unwrap();
+        eval_platform_prelude(&mut engine).unwrap();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            __trust.takeScrollFragment();
+            const frame=document.body.appendChild(document.createElement("iframe"));
+            const view=frame.contentWindow;
+            view.kept="initial";
+            frame.src="/child#target";
+            __trust.hydrateFrames();
+            const target=frame.contentDocument.querySelector(":target");
+            return [frame.contentWindow.kept,view.location.hash,target && target.textContent,
+                document.querySelector(":target").textContent].join("|");
+        })()"#
+            ),
+            "initial|#target|inner|outer"
+        );
+    }
+
+    #[test]
     fn fragment_links_update_location_history_and_queue_hashchange() {
         let mut engine = configured_engine(
             HostState::new(
