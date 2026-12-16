@@ -72136,6 +72136,15 @@ mod tests {
                 "true:Uncaught SyntaxError: timer:timer:true:true:false"].join("|"), "reports " + seen.join("|"));
             check(handlerArguments.length === 5 && handlerArguments[0] === "string,string,number,number,handled", "onerror arguments " + handlerArguments.join("|"));
 
+            const thrown = new DOMException("worker detail", "TypeError");
+            const hostile = () => { throw Error("author getter"); };
+            Object.defineProperties(thrown, {name:{get:hostile},message:{get:hostile},stack:{get:hostile}});
+            let report;
+            addEventListener("error", e => { report = e; e.preventDefault(); }, {once:true});
+            reportError(thrown);
+            check(report.error === thrown && report.message === "Uncaught TypeError: worker detail",
+                "DOMException uses internal name and message");
+
             const error = new ErrorEvent("error", {message: "m", filename: "\uD800f", lineno: 2 ** 32 + 3, colno: -1, error: 0});
             check(error.message === "m" && error.filename === "\uFFFDf" && error.lineno === 3 && error.colno === 4294967295
                 && error.error === 0 && new ErrorEvent("e").error === undefined && Reflect.ownKeys(error).every(key => key !== "message"), "ErrorEvent");

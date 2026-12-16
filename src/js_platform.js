@@ -4800,11 +4800,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function errorInformation(exception) {
         const info = {message: "", filename: "", lineno: 0, colno: 0, error: exception};
         let stack;
-        if (isObject(exception) && apply(isPrototypeOf, errorPrototype, [exception])) {
-            const name = dataProperty(exception, "name"), message = dataProperty(exception, "message");
+        // HTML #extract-error, Web IDL #idl-DOMException. The
+        // exception's own name and message are internal slots behind
+        // prototype getters. Keep them even if script shadows the
+        // public properties, changes prototypes or throws across Realms.
+        const slots = isObject(exception) ? apply(weakGet, internals, [exception]) : undefined;
+        const domError = slots && getOwn(slots, "domException")?.value;
+        if (domError || (isObject(exception) && apply(isPrototypeOf, errorPrototype, [exception]))) {
+            const name = domError ? domError.name : dataProperty(exception, "name");
+            const message = domError ? domError.message : dataProperty(exception, "message");
             const label = typeof name === "string" && name ? name : "Error";
             info.message = "Uncaught " + (typeof message === "string" && message ? label + ": " + message : label);
-            stack = dataProperty(exception, "stack");
+            if (!domError) stack = dataProperty(exception, "stack");
             // TRust JS stores the location in the error's internal slot.
             // Use the original accessor directly, never an author getter.
             if (typeof stack !== "string" && builtinErrorStack) {
