@@ -137,6 +137,13 @@ struct ComputationInput {
     /// HTML Rendering #phrasing-content-3 applies a UA outline to
     /// `:focus-visible`, independently of the matched author rules.
     focus_visible: bool,
+    /// CSS Position 4 #top-styling and HTML #flow-content-3.
+    /// The same cascade can have different UA defaults and computed
+    /// positioning before, during and after a top-layer operation.
+    popover: bool,
+    top_layer: bool,
+    modal: bool,
+    fullscreen: bool,
 }
 
 /// HTML Rendering, Phrasing content / Lists / Tables / Form controls / Details
@@ -547,6 +554,10 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             direction: self.ua_direction(id, tag),
             bidi: self.ua_unicode_bidi(id, tag),
             focus_visible: self.style_view().matches_focus_visible(id),
+            popover: self.attr(id, "popover").is_some(),
+            top_layer: self.top_layer_order(id).is_some(),
+            modal: tag == "dialog" && self.is_dialog_modal(id),
+            fullscreen: self.has_fullscreen_flag(id),
         };
         // Cascading/parent preparation may settle a lazy dependency or observe
         // a newly installed font set. It can retire the provisional row. Only
@@ -645,6 +656,42 @@ mod tests {
             Some("list-item 26")
         );
         assert_eq!(value(&dom, "li", "counter-set"), None);
+    }
+
+    #[test]
+    fn top_layer_styles_remain_distinct_after_reusing_a_cascade() {
+        // CSS Position 4 #top-styling and #overlay. Unlike selector
+        // matches the UA-important rule on entering and leaving the top
+        // layer need not change any attribute or author declaration.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html>
+            <style>dialog{position:static;overlay:auto!important}
+              dialog::backdrop{overlay:auto!important}</style>
+            <dialog open id=a></dialog><dialog open id=b></dialog>
+            <div id=c></div><div id=d popover></div>"#,
+        );
+        let a = dom.get_by_id("a").unwrap();
+        let b = dom.get_by_id("b").unwrap();
+        let c = dom.get_by_id("c").unwrap();
+        let d = dom.get_by_id("d").unwrap();
+        let style = |dom: &Dom, id, name: &str| dom.cssom_resolved_value(id, name).unwrap();
+        assert_eq!(style(&dom, a, "position"), "static");
+        assert_eq!(style(&dom, b, "overlay"), "none");
+        assert_eq!(style(&dom, c, "position"), "static");
+        assert_eq!(style(&dom, d, "position"), "fixed");
+        dom.set_dialog_modal(a, true);
+        assert_eq!(style(&dom, b, "position"), "static");
+        assert_eq!(style(&dom, a, "position"), "absolute");
+        assert_eq!(style(&dom, a, "overlay"), "auto");
+        assert_eq!(style(&dom, b, "overlay"), "none");
+        assert_eq!(
+            dom.cssom_pseudo_resolved_value(a, PseudoEl::Backdrop, "overlay")
+                .as_deref(),
+            Some("none")
+        );
+        dom.set_dialog_modal(a, false);
+        assert_eq!(style(&dom, a, "overlay"), "none");
+        assert_eq!(style(&dom, a, "position"), "static");
     }
 
     #[test]

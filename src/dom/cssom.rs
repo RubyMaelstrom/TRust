@@ -1181,6 +1181,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
             "none contents block inline inline-block flow-root list-item flex inline-flex grid inline-grid table inline-table table-caption table-cell table-row table-row-group table-header-group table-footer-group table-column table-column-group -webkit-box -webkit-inline-box",
         ),
         // WHATWG Compatibility #css-keyword-mappings: `-webkit-sticky`.
+        "overlay" => one_of("none auto"),
         "position" => one_of("static relative absolute fixed sticky -webkit-sticky"),
         // CSS Display 4 #visibility.
         "content-visibility" => one_of("visible hidden auto"),

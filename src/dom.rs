@@ -8069,6 +8069,18 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if let Some(value) = self.transition_value(id, name) {
             return Some(value);
         }
+        // CSS Position 4 #overlay. The UA-important default and the
+        // per-element rule outrank animations and author declarations.
+        if name == "overlay" {
+            return Some(
+                if self.top_layer_order(id).is_some() {
+                    "auto"
+                } else {
+                    "none"
+                }
+                .into(),
+            );
+        }
         // HTML Rendering #img-contain-size, #form-controls and
         // #the-marquee-element-2. UA !important overrides both author
         // declarations (even !important) and the animation origin.
@@ -9318,6 +9330,10 @@ impl Dom {
         which: PseudoEl,
         name: &str,
     ) -> Option<String> {
+        // The UA override targets only the originating element.
+        if name == "overlay" {
+            return Some("none".into());
+        }
         if name.starts_with("--") {
             return self.cssom_custom_value(id, Some(which), name);
         }
@@ -22594,6 +22610,7 @@ const PROPS: &[PropDef] = &[
     prop("background-origin", false, true),
     prop("background-clip", false, true),
     prop("background-attachment", false, true),
+    prop("overlay", false, false),
     prop("position", false, true),
     // CSS Transforms 1/2: visual-space values are retained separately from
     // normal-flow positions and survive live-page presentation snapshots.
@@ -22758,6 +22775,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "transform" | "translate" | "rotate" | "scale" => Some("none"),
         "transform-origin" => Some("50% 50%"),
         "transform-box" => Some("view-box"),
+        "overlay" => Some("none"),
         "position" => Some("static"),
         "anchor-name" => Some("none"),
         "text-wrap-mode" => Some("wrap"),
