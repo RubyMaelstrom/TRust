@@ -7383,9 +7383,20 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             // `display` doesn't inherit: `inherit` takes the parent's
             // computed display, `initial`/`unset` the initial value
             // (`inline`), `revert` rolls back to the UA origin.
-            Some(WideKeyword::Inherit) => self
-                .style_parent(id)
-                .and_then(|p| self.effective_display(p)),
+            Some(WideKeyword::Inherit) => self.style_parent(id).and_then(|parent| {
+                // HTML #the-select-element-2 and CSS Cascade 5 §7.2.
+                // Keep the same internal slots across native and base
+                // appearances. Their UA display is contents, even when
+                // the native control omits their boxes from layout.
+                if matches!(
+                    self.tag_name(parent),
+                    Some("select" | "optgroup" | "option")
+                ) && self.namespace_uri(parent) == Some(HTML_NAMESPACE)
+                {
+                    return Some("contents".into());
+                }
+                self.effective_display(parent)
+            }),
             Some(WideKeyword::Initial | WideKeyword::Unset) => Some("inline".to_string()),
             Some(WideKeyword::Revert) => self.ua_hidden_display(id),
             None => Some(v),
@@ -39271,6 +39282,34 @@ mod tests {
                 .open_dialogs(DOCUMENT)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn select_contents_inherit_display_from_the_internal_slot() {
+        let mut dom = Dom::parse_document(
+            "<div style='display:grid' id=d></div>
+             <select style='display:block' id=s>
+              <option style='display:inherit' id=x>x</option>
+              <option style='display:inline' id=y>y</option>
+              <optgroup style='display:inherit' id=g><option style='display:inherit' id=z>z</option></optgroup>
+             </select><select multiple><option style='display:inherit' id=m>m</option></select>",
+        );
+        for id in ["x", "g", "z", "m"] {
+            assert_eq!(
+                dom.computed_display(dom.get_by_id(id).unwrap()).as_deref(),
+                Some("contents"),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            dom.computed_display(dom.get_by_id("y").unwrap()).as_deref(),
+            Some("inline")
+        );
+        let x = dom.get_by_id("x").unwrap();
+        dom.append(dom.get_by_id("d").unwrap(), x);
+        assert_eq!(dom.computed_display(x).as_deref(), Some("grid"));
+        dom.append(dom.get_by_id("s").unwrap(), x);
+        assert_eq!(dom.computed_display(x).as_deref(), Some("contents"));
     }
 
     #[test]
