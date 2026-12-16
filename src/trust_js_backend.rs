@@ -20437,6 +20437,7 @@ host_functions! {
     ("__dom_install_live_collection", 4, host_install_live_collection, [1]),
     ("__dom_child_collection_length", 2, host_child_collection_length, [0]),
     ("__dom_install_query_collection", 6, host_install_query_collection, [1]),
+    ("__dom_install_element_properties", 6, host_install_element_properties, [2]),
     ("__dom_node_identity", 1, host_node_identity, [0]),
     ("__dom_observer_targets", 2, host_dom_observer_targets, []),
     ("__live_range_register", 1, host_live_range_register, []),
@@ -22394,8 +22395,9 @@ fn collection_supported_names(dom: &Dom, members: impl Iterator<Item = usize>) -
         }
         let html = dom.namespace_uri(member) == Some("http://www.w3.org/1999/xhtml");
         for name in [
-            dom.get_attribute(member, "id"),
-            html.then(|| dom.get_attribute(member, "name")).flatten(),
+            dom.get_attribute_ns(member, None, "id"),
+            html.then(|| dom.get_attribute_ns(member, None, "name"))
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -22418,9 +22420,9 @@ fn collection_named_item(
 ) -> Option<usize> {
     members.find(|&member| {
         matches!(dom.node(member).data, NodeData::Element { .. })
-            && (dom.get_attribute(member, "id") == Some(name)
+            && (dom.get_attribute_ns(member, None, "id") == Some(name)
                 || (dom.namespace_uri(member) == Some("http://www.w3.org/1999/xhtml")
-                    && dom.get_attribute(member, "name") == Some(name)))
+                    && dom.get_attribute_ns(member, None, "name") == Some(name)))
     })
 }
 
@@ -22680,6 +22682,133 @@ fn host_install_query_collection<'s>(
         getter,
         (!by_name).then_some((live_query_names as trust_js::embed::IndexedNames, getter)),
     )?;
+    Ok(ctx.make_array(vec![getter, length]))
+}
+
+// HTML #domstringmap. Attribute order is observable, and names never
+// contain a hyphen followed by a lowercase ASCII letter. Membership
+// checks scan the element's own data attributes without constructing a
+// list of JavaScript strings or invoking author code.
+fn dataset_entries(dom: &Dom, element: usize) -> impl Iterator<Item = &str> {
+    let attrs = match &dom.node(element).data {
+        NodeData::Element { attrs, .. } => attrs.as_slice(),
+        _ => &[],
+    };
+    attrs.iter().filter_map(|attr| {
+        if !attr.name.ns.is_empty() {
+            return None;
+        }
+        let key = attr.name.local.strip_prefix("data-")?;
+        (!key.bytes().any(|b| b.is_ascii_uppercase())).then_some(key)
+    })
+}
+
+fn dataset_name(suffix: &str) -> impl Iterator<Item = char> + '_ {
+    let mut chars = suffix.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        if c == '-'
+            && let Some(next) = chars.next_if(char::is_ascii_lowercase)
+        {
+            return Some(next.to_ascii_uppercase());
+        }
+        Some(c)
+    })
+}
+
+fn with_dataset<'s, T: Default>(
+    ctx: &Ctx<'s>,
+    root: &Value<'s>,
+    read: impl FnOnce(&Dom, usize) -> T,
+) -> T {
+    let Some(state) = ctx.host::<HostState>() else {
+        return T::default();
+    };
+    let Some(root) = state.dom_gc.node_identity(root) else {
+        return T::default();
+    };
+    let arena = arena_holding(state, root);
+    let Ok(dom) = arena.try_borrow() else {
+        return T::default();
+    };
+    if dom.is_valid(root) {
+        read(&dom, root)
+    } else {
+        T::default()
+    }
+}
+
+fn dataset_names<'s>(ctx: &Ctx<'s>, root: &Value<'s>) -> Vec<String> {
+    with_dataset(ctx, root, |dom, root| {
+        dataset_entries(dom, root)
+            .map(|name| dataset_name(name).collect())
+            .collect()
+    })
+}
+
+fn dataset_supports<'s>(ctx: &Ctx<'s>, root: &Value<'s>, name: &str) -> bool {
+    with_dataset(ctx, root, |dom, root| {
+        dataset_entries(dom, root).any(|key| dataset_name(key).eq(name.chars()))
+    })
+}
+
+/// Web IDL #legacy-platform-object-set. Use the established live query
+/// cache for reads and the select's CE reaction steps for writes. The
+/// traced capture keeps the select alive when only its options survive.
+fn select_property<'s>(
+    ctx: &mut Ctx<'s>,
+    this: Value<'s>,
+    args: &[Value<'s>],
+    captures: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    if args.len() == 2 {
+        return ctx.invoke(captures[3], captures[2], args);
+    }
+    live_query_collection_get(ctx, this, args, captures)
+}
+
+/// Install before exposing the wrapper. A select is still being
+/// constructed and therefore not yet in the native wrapper registry.
+fn host_install_element_properties<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let [target, element, _, callback, wrap, options, ..] = args else {
+        return Err(ctx.make_error("TypeError", "Incomplete live property binding"));
+    };
+    if matches!(wrap.kind(), ValueKind::Null) {
+        ctx.install_overriding_named_properties(
+            target,
+            *element,
+            dataset_names,
+            dataset_supports,
+            *callback,
+        )?;
+        ctx.enable_live_property_setter(target)?;
+        return Ok(Value::Undefined);
+    }
+    let Some(id) = args[2].as_num_opt().map(|n| n as usize) else {
+        return Err(ctx.make_error("TypeError", "Expected select element ID"));
+    };
+    let key = ctx.string(crate::dom::CollectionQuery::Options.key(id));
+    let getter = ctx.new_native_fn_with_captures(
+        "select item",
+        1,
+        select_property,
+        &[key, *wrap, *element, *callback],
+    );
+    let length =
+        ctx.new_native_fn_with_captures("select length", 0, live_query_collection_length, &[key]);
+    let by_name = matches!(options.kind(), ValueKind::Bool(true));
+    ctx.install_live_readonly_indexed_properties(
+        target,
+        key,
+        live_query_length,
+        getter,
+        by_name.then_some((live_query_names as trust_js::embed::IndexedNames, getter)),
+    )?;
+    ctx.enable_live_property_setter(target)?;
     Ok(ctx.make_array(vec![getter, length]))
 }
 
@@ -54554,7 +54683,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 314, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 315, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -72179,6 +72308,102 @@ mod tests {
                 "fetch-binary-body-ok"
             );
         }
+    }
+
+    #[test]
+    fn dataset_named_setter_applies_web_idl_definitions_and_html_name_conversion() {
+        // HTML #domstringmap, Web IDL #legacy-platform-object-defineownproperty.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const el=document.createElement("div");
+            const d=el.dataset, log=[];
+            el.setAttributeNS("urn:x","data-foreign","ignored");
+            el.setAttributeNS(null,"data-CAP","ignored");
+            d.cssFloat="x";d[9]="digit";d.toString="method";d[""]="empty";d.__proto__="proto";
+            Object.defineProperty(d,"aB",{value:"yes",writable:false,enumerable:false,configurable:false});
+            log.push(el.getAttribute("data-css-float"),el.getAttribute("data-float"),d.foreign,d.CAP,
+                Object.keys(d).join(","),Object.getPrototypeOf(d)===DOMStringMap.prototype,
+                Object.getOwnPropertyDescriptor(d,"aB").writable,
+                Reflect.defineProperty(d,"x",{get(){}}),Reflect.defineProperty(d,"aB",{configurable:true}));
+            const shadow=Object.create(d);
+            shadow.cssFloat="inherited";
+            log.push(shadow.cssFloat,d.cssFloat,Reflect.deleteProperty(d,"cssFloat"),el.hasAttribute("data-css-float"));
+            const replace=String.prototype.replace;
+            String.prototype.replace=()=>{throw Error("dataset must not call replace")};
+            try { d.newID=99; if (d.newID!=="99")throw Error("missing"); }
+            finally { String.prototype.replace=replace; }
+            if (el.getAttribute("data-new-i-d")!=="99")throw Error("name conversion");
+            d.aB={toString(){delete d[9];return "after"}};
+            log.push(el.getAttribute("data-a-b"),d[9]);
+            for (const f of [()=>{d["bad-key"]=1},()=>{d["bad key"]=1},()=>{d["bad-key"]=Symbol()}]) {
+                try{f();log.push("accepted");}catch(e){log.push(e.name);}
+            }
+            const sym=Symbol();
+            d[sym]=42;
+            log.push(d[sym],Reflect.preventExtensions(d),Object.isExtensible(d),
+                typeof globalThis.__dom_install_element_properties);
+            return log.join("|");
+        })()"#
+            ),
+            "x||||cssFloat,9,toString,,__proto__,aB|true|true|false|false|inherited|x|true|false|after||SyntaxError|InvalidCharacterError|TypeError|42|false|true|undefined"
+        );
+    }
+
+    #[test]
+    fn live_option_setters_keep_the_select_reachable_and_index_order_current() {
+        // HTML #dom-htmloptionscollection-setter, #dom-select-item.
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const heldOptions=(()=>{
+                const select=document.createElement("select");
+                const options=select.options;
+                select.innerHTML="<optgroup><option id=old>old</option></optgroup>";
+                const first=document.createElement("option");
+                first.name="first";first.setAttribute("name","first");
+                Object.defineProperty(select,"0",{value:first,writable:false,configurable:false});
+                if(select[0]!==first || options.first!==first || select.first!==undefined ||
+                    select.namedItem("first")!==first || select.length!==1) throw Error("first");
+                Object.defineProperty(options,"3",{value:new Option("tail"),configurable:false});
+                if(select.length!==4 || options[3].text!=="tail")throw Error("gap");
+                return options;
+            })();
+        "#,
+            "retain options",
+        )
+        .unwrap();
+        engine.scope(|cx| cx.collect_garbage_for_host());
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const options=heldOptions, first=options.first, select=first.closest("select");
+            const foreign=document.createElementNS("urn:x","div"), next=new Option("next");
+            foreign.valueOf=()=>1;
+            options.add(next,foreign);
+            if (options[1]!==next) throw Error("before conversion");
+            try { options.add(first,select); throw Error("self"); }
+            catch(e){if(e.name!=="NotFoundError") throw e;}
+            next.remove();
+            const d=Object.getOwnPropertyDescriptor(options,"0");
+            const log=[d.value===first,d.configurable,d.enumerable,d.writable,select.options===options,
+                Reflect.deleteProperty(options,"0"),Reflect.deleteProperty(select,"4"),
+                Reflect.defineProperty(select,"0",{get(){}}),Reflect.defineProperty(options,"0",{set(v){}})];
+            const other={};Reflect.set(select,"0","a",other);
+            log.push(other[0],select[0]===first);
+            options[0]=null;
+            log.push(select.length,options.first,options[2].text);
+            select.remove(1);
+            log.push(options.length,options[1].text);
+            return log.join("|");
+        })()"#
+            ),
+            "true|true|true|true|true|false|true|false|false|a|true|3||tail|2|tail"
+        );
     }
 
     #[test]

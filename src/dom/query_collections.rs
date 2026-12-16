@@ -28,6 +28,9 @@ pub(crate) enum CollectionQuery<'a> {
     /// HTML #dom-document-getelementsbyname, a NodeList with no
     /// supported property names.
     Name(&'a str),
+    /// HTML #concept-select-option-list, shared by the select's
+    /// indexed getter and its HTMLOptionsCollection.
+    Options,
     Class {
         names: &'a str,
         document_root: bool,
@@ -50,6 +53,7 @@ impl<'a> CollectionQuery<'a> {
                 ..
             } => format!("{root}:n{}:{namespace}{qualified}", namespace.len()),
             Self::Name(name) => format!("{root}:a:{name}"),
+            Self::Options => format!("{root}:o:"),
             Self::Class {
                 names,
                 document_root,
@@ -63,6 +67,7 @@ impl<'a> CollectionQuery<'a> {
         let (kind, rest) = rest.split_once(':')?;
         let query = match kind {
             "a" => Self::Name(rest),
+            "o" if rest.is_empty() => Self::Options,
             "t" | "x" => Self::Tag {
                 qualified: rest,
                 html: kind == "t",
@@ -148,6 +153,10 @@ impl Dom {
                 .collect()
             }
             Some((_, CollectionQuery::Name(_))) => Rc::from([]),
+            Some((root, CollectionQuery::Options)) if self.is_valid(root) => {
+                self.select_options(root).into()
+            }
+            Some((_, CollectionQuery::Options)) => Rc::from([]),
             Some((
                 root,
                 CollectionQuery::Class {
@@ -178,6 +187,7 @@ mod tests {
     #[test]
     fn query_collection_keys_round_trip_every_query_shape() {
         for query in [
+            CollectionQuery::Options,
             CollectionQuery::Name("colon: and \u{0}"),
             CollectionQuery::Tag {
                 qualified: "A",

@@ -1430,6 +1430,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const installNativeCollection = g.__dom_install_live_collection;
     const nativeCollectionLength = g.__dom_child_collection_length;
     const installNativeQueryCollection = g.__dom_install_query_collection;
+    const installElementProperties = g.__dom_install_element_properties;
     const __dom_register_wrapper = g.__dom_register_wrapper;
     delete g.__dom_wrapper_cache_enabled;
     delete g.__dom_cached_wrapper;
@@ -1440,6 +1441,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__dom_install_live_collection;
     delete g.__dom_child_collection_length;
     delete g.__dom_install_query_collection;
+    delete g.__dom_install_element_properties;
     delete g.__dom_register_wrapper;
     const W = nativeWrapperCache ? null : new Map();
     // Same-Agent Web IDL Element identity. Register only trusted wrapper
@@ -1614,7 +1616,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const C = classFor(localName, namespace);
         const element = newNodeWrapper(C, id);
         if (C === HTMLFormElement) return formElementProxy(element);
-        if (C === HTMLSelectElement) return selectElementProxy(element);
+        if (C === HTMLSelectElement) installSelectIndices(element, element);
         return element;
     }
     function newElementWrapper(id, localName, namespace, prefix) {
@@ -11678,15 +11680,47 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     })(g);
     const {FontFace,FontFaceSet,FontFaceSetLoadEvent,fontSource,fontTasks} = fontLoading;
 
-    // `element.dataset` is a DOMStringMap (https://html.spec.whatwg.org/#domstringmap).
-    // The interface object MUST exist on the global AND `el.dataset instanceof
-    // DOMStringMap` MUST be true: Facebook/Instagram's async-CSS bootloader does
-    // `e.dataset instanceof window.DOMStringMap ? e.dataset : null`, so a missing
-    // global makes the `instanceof` RHS `undefined` → a TypeError that aborts the
-    // bootstrap. Direct construction throws like the platform ("Illegal
-    // constructor"); the live map is the proxy in the `dataset` getter, whose
-    // target inherits this prototype so the `instanceof` check holds.
-    const DOMStringMap = function () { throw new TypeError("Illegal constructor"); };
+    // HTML #domstringmap, Web IDL #legacy-platform-objects.
+    // Only the data attribute algorithm maps a name to a local name.
+    // For instance cssFloat maps to data-css-float, without a CSS alias.
+    class DOMStringMap {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        get [Symbol.toStringTag]() { return "DOMStringMap"; }
+    }
+    const datasetNames = elementNameCache();
+    let datasetSize = 0;
+    const datasetUpper = /[A-Z]/g;
+    const attributeMatch = Function.prototype.call.bind(RegExp.prototype.exec);
+    const datasetSlice = Function.prototype.call.bind(String.prototype.slice);
+    const datasetLower = Function.prototype.call.bind(String.prototype.toLowerCase);
+    function datasetLocalName(name) {
+        const cached = datasetNames.get(name);
+        if (cached !== undefined) return cached;
+        if (attributeMatch(/-[a-z]/, name))
+            throw new DOMException("Invalid data attribute property", "SyntaxError");
+        let local = "data-", start = 0, match;
+        while ((match = attributeMatch(datasetUpper, name)) !== null) {
+            local += datasetSlice(name, start, match.index) + "-" + datasetLower(match[0]);
+            start = match.index + 1;
+        }
+        local += datasetSlice(name, start);
+        // Reuse hot property names without retaining arbitrary long keys.
+        if (name.length <= 128) {
+            if (++datasetSize > 128) { datasetNames.clear(); datasetSize = 1; }
+            datasetNames.set(name, local);
+        }
+        return local;
+    }
+    function datasetProperty(name, value, remove) {
+        const element = internalsOf(this).datasetElement;
+        if (arguments.length === 2) value = idlDOMString(value);
+        const local = datasetLocalName(name);
+        if (arguments.length === 1) return contentAttribute(elementIdentity(element), local);
+        if (remove) { removeReflectedValue(element, local); return; }
+        if (!validAttributeLocalName(local))
+            throw new DOMException("Invalid data attribute name", "InvalidCharacterError");
+        writeNamespacedAttribute(element, null, null, local, value);
+    }
 
     // CSSOM View #scrolling-events / HTML #update-the-rendering: scroll
     // notifications belong to the rendering update, before animation-frame
@@ -12586,74 +12620,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             setForwardedAttribute(this.style, "cssText", value);
         }
         get dataset() {
-            if (!internalsFor(this).ds) {
-                const el = this;
-                const target = Object.create(DOMStringMap.prototype);
-                // WHATWG HTML §3.2.6.6: supported named properties are the
-                // current data-* attributes, in attribute-list order. A named
-                // property is an OWN enumerable property for Web IDL purposes;
-                // Object.keys/spread/Object.assign therefore must see it. GitLab
-                // enumerates dataset before JSON-parsing its boot data.
-                function pairs() {
-                    const result = [];
-                    const names = el.getAttributeNames();
-                    for (let index = 0; index < names.length; index++) {
-                        const attribute = names[index];
-                        if (!attribute.startsWith("data-") || /[A-Z]/.test(attribute.slice(5))) continue;
-                        const property = attribute.slice(5).replace(/-([a-z])/g,
-                            (_, letter) => letter.toUpperCase());
-                        result.push([property, attribute]);
-                    }
-                    return result;
-                }
-                function attributeFor(property) {
-                    const list = pairs();
-                    for (let index = 0; index < list.length; index++)
-                        if (list[index][0] === property) return list[index][1];
-                    return null;
-                }
-                internalsFor(this).ds = new Proxy(target, {
-                    get(t, p, receiver) {
-                        if (typeof p === "string") {
-                            const attribute = attributeFor(p);
-                            if (attribute !== null) return el.getAttribute(attribute);
-                        }
-                        return Reflect.get(t, p, receiver);
-                    },
-                    set(t, p, v, receiver) {
-                        if (typeof p !== "string") return Reflect.set(t, p, v, receiver);
-                        if (/-[a-z]/.test(p))
-                            throw new DOMException("A dataset property cannot contain a hyphen followed by a lowercase letter.", "SyntaxError");
-                        // Web IDL DOMString uses ToString; concatenation retains
-                        // the required Symbol exception unlike String(Symbol).
-                        el.setAttribute("data-" + kebab(p), "" + v);
-                        return true;
-                    },
-                    deleteProperty(t, p) {
-                        if (typeof p !== "string") return Reflect.deleteProperty(t, p);
-                        const attribute = attributeFor(p);
-                        if (attribute !== null) el.removeAttribute(attribute);
-                        return true;
-                    },
-                    has(t, p) {
-                        return (typeof p === "string" && attributeFor(p) !== null) || Reflect.has(t, p);
-                    },
-                    ownKeys(t) {
-                        return pairs().map((pair) => pair[0]).concat(Reflect.ownKeys(t));
-                    },
-                    getOwnPropertyDescriptor(t, p) {
-                        if (typeof p === "string") {
-                            const attribute = attributeFor(p);
-                            if (attribute !== null) return {
-                                configurable: true, enumerable: true, writable: true,
-                                value: el.getAttribute(attribute),
-                            };
-                        }
-                        return Reflect.getOwnPropertyDescriptor(t, p);
-                    },
-                });
-            }
-            return internalsFor(this).ds;
+            const record = elementState(this);
+            if (record.ds) return record.ds;
+            const map = createNodeObject(DOMStringMap.prototype);
+            internalsFor(map).datasetElement = this;
+            installElementProperties(map, this, elementIdentity(this), datasetProperty, null, false);
+            return record.ds = map;
         }
         get classList() { return elementTokenList(this, "class", "cl"); }
         set classList(value) { elementTokenList(this, "class", "cl").value = value; }
@@ -19697,6 +19669,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!select) throw new TypeError("Illegal invocation");
         return select;
     }
+    // HTML #dom-htmloptionscollection-length. A length-only read
+    // requires no wrappers. Shrinking takes a stable snapshot first.
+    function setOptionsLength(select, value) {
+        const current = selectView(select).liveLength();
+        if (value > current) {
+            if (value <= 100000) appendNewOptions(select, value - current);
+        } else if (value < current) {
+            const options = selectOptionList(select);
+            for (let i = current - 1; i >= value; --i) {
+                const parent = rangeParent(options[i]);
+                if (parent) Node.prototype.removeChild.call(parent, options[i]);
+            }
+        }
+    }
     // HTML #append-new-option-elements.
     function appendNewOptions(select, count) {
         const document = select.ownerDocument;
@@ -19707,83 +19693,46 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #remove-an-option.
     function removeOptionAt(select, index) {
-        const options = selectOptionList(select);
-        if (!options.length || index < 0 || index >= options.length) return;
-        const parent = rangeParent(options[index]);
-        if (parent) Node.prototype.removeChild.call(parent, options[index]);
+        const option = selectView(select).liveGet(index);
+        if (!option) return;
+        const parent = rangeParent(option);
+        if (parent) Node.prototype.removeChild.call(parent, option);
     }
     // HTML #set-the-value-of-a-new-indexed-property for the collection.
     function setOptionAtIndex(select, index, value) {
         if (value === null || value === undefined) { removeOptionAt(select, index); return; }
         if (htmlElementName(value) !== "option") throw new TypeError("The value is not an HTMLOptionElement");
-        const options = selectOptionList(select), delta = index - options.length;
+        const view = selectView(select), delta = index - view.liveLength();
         if (delta > 0) appendNewOptions(select, delta);
         if (delta >= 0) Node.prototype.appendChild.call(select, value);
         else {
-            const old = options[index], parent = rangeParent(old);
+            const old = view.liveGet(index), parent = rangeParent(old);
             Node.prototype.replaceChild.call(parent, value, old);
         }
     }
+    function setSelectIndex(index, value) {
+        setOptionAtIndex(this, index, value);
+    }
+    // Both indexed getters share the native option list. Only the
+    // HTMLOptionsCollection supports named properties (Web IDL §3.9).
+    function installSelectIndices(target, select) {
+        const collection = target !== select;
+        const native = installElementProperties(target, select, nodeIds.get(select),
+            setSelectIndex, wrapKnown, collection);
+        const record = {__proto__: null, root: select, liveGet: native[0], liveLength: native[1]};
+        if (collection) HTML_COLLECTION_DATA.set(target, record);
+        else internalsFor(target).selectView = record;
+    }
+    function selectView(select) {
+        const view = internalsOf(select).selectView;
+        if (!view) throw new ReceiverTypeError("Expected HTMLSelectElement");
+        return view;
+    }
     function makeOptionsCollection(select) {
-        const target = Object.create(HTMLOptionsCollection.prototype);
+        const target = createNodeObject(HTMLOptionsCollection.prototype);
         internalsFor(target).optionsSelect = select;
-        const resolve = () => selectOptionList(select);
-        const indexed = (property) => {
-            const index = nodeListArrayIndex(property);
-            if (index < 0) return undefined;
-            const option = resolve()[index];
-            return option === undefined ? null : option;
-        };
-        const named = (property) => typeof property === "string" && nodeListArrayIndex(property) < 0 &&
-            !Reflect.has(target, property) ? collectionNamedItem(resolve(), property) : null;
-        const proxy = new Proxy(target, {
-            get(t, p, r) {
-                const option = indexed(p);
-                if (option) return option;
-                if (option === null) return undefined;
-                const item = named(p);
-                return item !== null ? item : Reflect.get(t, p, r);
-            },
-            has(t, p) { return !!indexed(p) || named(p) !== null || Reflect.has(t, p); },
-            getOwnPropertyDescriptor(t, p) {
-                const option = indexed(p);
-                if (option) return {value: option, writable: true, enumerable: true, configurable: true};
-                const item = named(p);
-                if (item !== null) return {value: item, writable: false, enumerable: false, configurable: true};
-                return Reflect.getOwnPropertyDescriptor(t, p);
-            },
-            ownKeys(t) {
-                const list = resolve(), keys = [];
-                for (let i = 0; i < list.length; i++) keys.push(String(i));
-                for (const option of list) {
-                    for (const name of [option.getAttribute("id"), option.getAttribute("name")])
-                        if (name && nodeListArrayIndex(name) < 0 && !Reflect.has(t, name) && !keys.includes(name)) keys.push(name);
-                }
-                return keys.concat(Reflect.ownKeys(t));
-            },
-            set(t, p, v, r) {
-                const index = nodeListArrayIndex(p);
-                if (index < 0) return Reflect.set(t, p, v, r);
-                setOptionAtIndex(select, index, v);
-                return true;
-            },
-            defineProperty(t, p, d) {
-                const index = nodeListArrayIndex(p);
-                if (index < 0) return named(p) === null && Reflect.defineProperty(t, p, d);
-                if (!("value" in d)) return false;
-                setOptionAtIndex(select, index, d.value);
-                return true;
-            },
-            deleteProperty(t, p) {
-                const index = nodeListArrayIndex(p);
-                if (index >= 0) return index >= resolve().length;
-                return named(p) !== null ? false : Reflect.deleteProperty(t, p);
-            },
-            preventExtensions() { return false; },
-        });
-        HTML_COLLECTION_DATA.set(target, resolve);
-        HTML_COLLECTION_DATA.set(proxy, resolve);
-        return shareInternals(proxy, target);
+        installSelectIndices(target, select);
+        return target;
     }
     // HTML #concept-select-selected-index / #set-the-selected-index.
     function selectedIndexOf(select) {
@@ -19803,17 +19752,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const slots = internalsFor(this);
             return slots.optionsCollection || (slots.optionsCollection = makeOptionsCollection(this));
         }
-        get length() { return this.options.length; }
-        set length(value) { this.options.length = value; }
+        get length() { return selectView(this).liveLength(); }
+        set length(value) {
+            const select = selectView(this).root;
+            setOptionsLength(select, idlUnsignedLong(value));
+        }
         item(index) {
             requireHTMLInterface(this, ["select"]);
             if (arguments.length < 1) throw new TypeError("item requires an index");
-            return selectOptionList(this)[idlUnsignedLong(index)] || null;
+            return selectView(this).liveGet(idlUnsignedLong(index));
         }
         namedItem(name) {
             requireHTMLInterface(this, ["select"]);
             if (arguments.length < 1) throw new TypeError("namedItem requires a name");
-            return collectionNamedItem(selectOptionList(this), idlDOMString(name));
+            return selectView(this).liveGet(idlDOMString(name));
         }
         add(element, before = null) {
             requireHTMLInterface(this, ["select"]);
@@ -19821,7 +19773,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // HTML #dom-select-remove: the options collection's remove(index)
         // with an argument, ChildNode's remove() without.
-        remove(index) {
+        remove(index = undefined) {
             requireHTMLInterface(this, ["select"]);
             if (arguments.length === 0) return Element.prototype.remove.call(this);
             removeOptionAt(this, idlLong(index));
@@ -19858,49 +19810,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const id = elementIdentity(this);
             trust.focusPage(id);
         }
-    }
-    function selectElementProxy(target) {
-        let proxy;
-        const indexed = (property) => {
-            const index = nodeListArrayIndex(property);
-            if (index < 0) return undefined;
-            const option = selectOptionList(proxy)[index];
-            return option === undefined ? null : option;
-        };
-        proxy = new Proxy(target, {
-            get(t, p, r) { const option = indexed(p); return option ? option : option === null ? undefined : Reflect.get(t, p, r); },
-            has(t, p) { return !!indexed(p) || Reflect.has(t, p); },
-            getOwnPropertyDescriptor(t, p) {
-                const option = indexed(p);
-                return option ? {value: option, writable: true, enumerable: true, configurable: true}
-                    : option === null ? undefined : Reflect.getOwnPropertyDescriptor(t, p);
-            },
-            ownKeys(t) {
-                const keys = [], count = selectOptionList(proxy).length;
-                for (let i = 0; i < count; i++) keys.push(String(i));
-                return keys.concat(Reflect.ownKeys(t));
-            },
-            set(t, p, v, r) {
-                const index = nodeListArrayIndex(p);
-                if (index < 0) return Reflect.set(t, p, v, r);
-                setOptionAtIndex(proxy, index, v);
-                return true;
-            },
-            defineProperty(t, p, d) {
-                const index = nodeListArrayIndex(p);
-                if (index < 0) return Reflect.defineProperty(t, p, d);
-                if (!("value" in d)) return false;
-                setOptionAtIndex(proxy, index, d.value);
-                return true;
-            },
-            deleteProperty(t, p) {
-                const index = nodeListArrayIndex(p);
-                return index >= 0 ? index >= selectOptionList(proxy).length : Reflect.deleteProperty(t, p);
-            },
-            preventExtensions() { return false; },
-        });
-        nodeIds.set(proxy, nodeIds.get(target));
-        return shareInternals(proxy, target);
     }
     for (const name of ["type", "options", "length", "item", "namedItem", "add", "remove", "selectedOptions",
         "selectedIndex", "value", "showPicker"])
@@ -21985,7 +21894,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let validAttributeNameCount = 0;
     function validAttributeLocalName(name) {
         if (validAttributeNames.get(name) !== undefined) return true;
-        if (!VALID_ATTRIBUTE_LOCAL_NAME.test(name)) return false;
+        if (!attributeMatch(VALID_ATTRIBUTE_LOCAL_NAME, name)) return false;
         if (++validAttributeNameCount > ELEMENT_NAME_CACHE_LIMIT) {
             validAttributeNames.clear();
             validAttributeNameCount = 1;
@@ -27688,7 +27597,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
     }
     const HTML_COLLECTION_TOKEN = {};
-    const HTML_COLLECTION_DATA = new WeakMap();
+    const HTML_COLLECTION_DATA = internalsFor(internalSlots).htmlCollectionData ||= privateSlots();
     // TRust JS answers tag/class membership natively, recomputed once per DOM
     // mutation epoch, instead of through the Proxy-based fallback below.
     function nativeQueryCollection(root, classes, query, extra) {
@@ -27740,29 +27649,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #interface-htmlcollection: an indexed getter without a declared
     // iterable, so only @@iterator is %Array.prototype.values%.
     defineIndexedIteration(HTMLCollection);
-    const SELECT_TOKEN = {};
     // HTML #htmloptionscollection: rooted at a select; the collection
     // represents its list of options.
     class HTMLOptionsCollection extends HTMLCollection {
-        constructor(token) {
-            if (token !== SELECT_TOKEN) throw new TypeError("Illegal constructor");
-            super(HTML_COLLECTION_TOKEN);
-        }
-        get length() { return selectOptionList(optionsCollectionSelect(this)).length; }
-        // HTML #dom-htmloptionscollection-length (setter).
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+        get length() { return selectView(optionsCollectionSelect(this)).liveLength(); }
         set length(value) {
             const select = optionsCollectionSelect(this);
-            value = idlUnsignedLong(value);
-            const options = selectOptionList(select), current = options.length;
-            if (value > current) {
-                if (value > 100000) return;
-                appendNewOptions(select, value - current);
-            } else if (value < current) {
-                for (let i = current - 1; i >= value; i--) {
-                    const parent = rangeParent(options[i]);
-                    if (parent) Node.prototype.removeChild.call(parent, options[i]);
-                }
-            }
+            setOptionsLength(select, idlUnsignedLong(value));
         }
         // HTML #dom-htmloptionscollection-add.
         add(element, before = null) {
@@ -27773,17 +27667,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new TypeError("The element is not an HTMLOptionElement or HTMLOptGroupElement");
             let reference = null;
             if (before !== null && before !== undefined) {
-                if (typeof before === "object" && elementIdentity(before) !== undefined) {
-                    if (htmlElementName(before) === "") throw new TypeError("before is not an HTMLElement");
-                    reference = before;
-                } else before = idlLong(before);
+                // Web IDL #js-union: only an HTMLElement selects the
+                // interface member. Other objects use ToNumber.
+                if (htmlElementName(before) !== "") reference = before;
+                else before = idlLong(before);
             }
             if (Node.prototype.contains.call(element, select))
                 throw new DOMException("The element is an ancestor of the select", "HierarchyRequestError");
-            if (reference && !Node.prototype.contains.call(select, reference))
+            if (reference && (reference === select || !Node.prototype.contains.call(select, reference)))
                 throw new DOMException("The reference element is not in the select", "NotFoundError");
             if (reference === element) return;
-            if (reference === null && typeof before === "number") reference = selectOptionList(select)[before] || null;
+            if (reference === null && typeof before === "number") reference = selectView(select).liveGet(before);
             const parent = reference ? rangeParent(reference) : select;
             Node.prototype.insertBefore.call(parent, element, reference);
         }
