@@ -747,6 +747,7 @@ fn relational_argument_observes_text(selector: &Complex) -> bool {
             | StatePseudo::Optional
             | StatePseudo::ReadWrite
             | StatePseudo::ReadOnly
+            | StatePseudo::CuePhase(_)
             | StatePseudo::Lang(_)
             | StatePseudo::Modal
             | StatePseudo::Fullscreen
@@ -911,6 +912,7 @@ fn local_element_tests(compound: &Compound) -> bool {
         popover_open,
         never,
         inert_pseudo_element,
+        cue: _,
         structural: _,
         states,
         scope,
@@ -1590,6 +1592,7 @@ impl SelectorDependencies {
             popover_open: _,
             never: _,
             inert_pseudo_element: _,
+            cue: _,
             structural,
             states,
             scope: _,
@@ -1718,6 +1721,7 @@ impl SelectorDependencies {
                     | StatePseudo::Optional
                     | StatePseudo::ReadWrite
                     | StatePseudo::ReadOnly
+                    | StatePseudo::CuePhase(_)
                     | StatePseudo::Lang(_)
                     | StatePseudo::PlaceholderShown
                     | StatePseudo::Defined

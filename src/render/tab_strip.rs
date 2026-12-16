@@ -959,32 +959,7 @@ fn fit_text(text: &str, style: &crate::text::TextStyle, width: f32) -> crate::te
     }) {
         return shaped;
     }
-    // A single line: break characters would start another.
-    let line: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let full = crate::text::shape(&line, style);
-    let shaped = if full.advance <= width {
-        full
-    } else {
-        const ELLIPSIS: &str = "\u{2026}";
-        let room = width - crate::text::shape(ELLIPSIS, style).advance;
-        let mut clusters: Vec<&crate::text::Cluster> = full.clusters.iter().collect();
-        clusters.sort_by_key(|cluster| cluster.text_range.start);
-        let mut used = 0.0;
-        let mut end = 0;
-        for cluster in clusters {
-            if used + cluster.advance > room {
-                break;
-            }
-            used += cluster.advance;
-            end = cluster.text_range.end;
-        }
-        let mut prefix = line[..end].trim_end().to_owned();
-        prefix.push_str(ELLIPSIS);
-        crate::text::shape(&prefix, style)
-    };
+    let shaped = crate::text::shape_ui_label(text, style, width);
     FITTED.with_borrow_mut(|fitted| {
         if fitted.len() == REMEMBERED {
             fitted.pop_front();

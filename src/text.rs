@@ -2662,6 +2662,36 @@ pub fn shape(text: &str, style: &TextStyle) -> ShapedText {
     })
 }
 
+/// One line of browser UI, shortened at shaped cluster boundaries.
+pub(crate) fn shape_ui_label(text: &str, style: &TextStyle, width: f32) -> ShapedText {
+    // A single line: break characters would start another.
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let full = shape(&line, style);
+    if full.advance <= width {
+        full
+    } else {
+        const ELLIPSIS: &str = "\u{2026}";
+        let room = width - shape(ELLIPSIS, style).advance;
+        let mut clusters: Vec<&Cluster> = full.clusters.iter().collect();
+        clusters.sort_by_key(|cluster| cluster.text_range.start);
+        let mut used = 0.0;
+        let mut end = 0;
+        for cluster in clusters {
+            if used + cluster.advance > room {
+                break;
+            }
+            used += cluster.advance;
+            end = cluster.text_range.end;
+        }
+        let mut prefix = line[..end].trim_end().to_owned();
+        prefix.push_str(ELLIPSIS);
+        shape(&prefix, style)
+    }
+}
+
 /// Prepared source bytes, independent of retained glyph copies and wall time.
 #[cfg(test)]
 pub(crate) fn shaping_work_bytes() -> usize {

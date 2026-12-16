@@ -1010,6 +1010,36 @@ pub(super) fn control<'s>(
     let b = args.get(4).cloned().unwrap_or(Value::Undefined);
     let number = |value: &Value| value.as_num_opt().unwrap_or(0.0);
     let flag = |value: &Value| matches!(value.kind(), ValueKind::Bool(true));
+    if op == "captions" {
+        let Some(node) = node else {
+            return Ok(Value::Undefined);
+        };
+        let dom = host_dom(ctx);
+        if !matches!(dom.borrow().tag_name(node), Some("video" | "audio")) {
+            return Ok(Value::Undefined);
+        }
+        // An external player or a not-yet-loaded element can have a
+        // transcript. Only an attached player can publish active cues.
+        let live = ctx
+            .host::<HostState>()
+            .and_then(|s| s.media.players.get(&id))
+            .is_some_and(|e| e.node == node);
+        let wire = host_arg_string(ctx, args, 3);
+        if wire.len() <= 4 * 1024 * 1024
+            && let Ok(mut data) = serde_json::from_str::<crate::dom::captions::Captions>(&wire)
+        {
+            if !live {
+                data.tracks.clear();
+                data.spoken.clear();
+            }
+            let text =
+                (!matches!(b.kind(), ValueKind::Undefined)).then(|| host_arg_string(ctx, args, 4));
+            if text.as_ref().is_none_or(|s| s.len() <= 1024 * 1024) {
+                dom.borrow_mut().set_captions(node, data, text, wire.len());
+            }
+        }
+        return Ok(Value::Undefined);
+    }
     if op == "close" {
         let removed = ctx.host_mut::<HostState>().and_then(|state| {
             let entry = state.media.players.get(&id)?;

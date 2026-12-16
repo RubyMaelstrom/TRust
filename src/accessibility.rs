@@ -200,6 +200,30 @@ impl SemanticTree {
             })
     }
 
+    /// The terminal's external-player alternative. Use only transcript
+    /// nodes established by the media model, never arbitrary document
+    /// text or the live copy of the currently playing line.
+    pub(crate) fn media_transcript(&self) -> Option<Box<str>> {
+        let mut text = String::new();
+        for node in &self.nodes {
+            if node.role == Role::Text
+                && node.dom_node.is_none()
+                && node.id >= Self::EXTRA_AREA_BASE
+                && !node.name.is_empty()
+            {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.extend(
+                    node.name
+                        .chars()
+                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+                );
+            }
+        }
+        (!text.is_empty()).then(|| text.into_boxed_str())
+    }
+
     fn id(node: NodeId) -> u64 {
         Self::DOM_BASE + node as u64
     }
@@ -466,6 +490,30 @@ impl SemanticTree {
                     || !nodes[parent.index].role.allows_name_from_content());
             let image = node.bounds;
             nodes.push(node);
+            // HTML #timed-text-tracks. A short live region follows the
+            // active lines. A separate, non-live transcript is readable
+            // without chasing the media clock. Neither is a DOM target.
+            if matches!(tag, "video" | "audio")
+                && let Some(captions) = dom.media_captions(id)
+            {
+                for (role, text) in [
+                    (Role::Status, captions.data.spoken.as_str()),
+                    (Role::Text, captions.transcript.as_ref()),
+                ] {
+                    if text.is_empty() && (role == Role::Text || captions.transcript.is_empty()) {
+                        continue;
+                    }
+                    let synthetic = Self::EXTRA_AREA_BASE + nodes.len() as u64;
+                    nodes[next.index].children.push(synthetic);
+                    nodes.push(SemanticNode {
+                        id: synthetic,
+                        role,
+                        name: text.to_owned(),
+                        bounds: image,
+                        ..Default::default()
+                    });
+                }
+            }
             if let Some(areas) = mapped {
                 for area in areas.iter() {
                     let target = area.node;

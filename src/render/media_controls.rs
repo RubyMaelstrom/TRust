@@ -17,6 +17,8 @@ pub(crate) struct MediaControlsAnchor {
     pub rect: CssRect,
     pub state: MediaControlsState,
     pub video: bool,
+    /// None when no captions are available, empty when switched off.
+    pub caption: Option<String>,
 }
 
 impl PagePaint {
@@ -72,7 +74,14 @@ impl PagePaint {
                     continue;
                 }
                 seen.insert(hit.node);
-                append_media_controls(&mut result, hit, media.rect, &media.state, media.video);
+                append_media_controls(
+                    &mut result,
+                    hit,
+                    media.rect,
+                    &media.state,
+                    media.video,
+                    media.caption.as_deref(),
+                );
             }
             if fixed {
                 result.push(Primitive::EndFixed);
@@ -114,12 +123,17 @@ pub(crate) struct MediaControlsLayout {
     pub time: Option<CssRect>,
     pub scrubber: Option<CssRect>,
     pub fullscreen: Option<CssRect>,
+    pub captions: Option<CssRect>,
 }
 
 const CONTROL_BAR_HEIGHT: f32 = 36.;
 const CONTROL_TIME_WIDTH: f32 = 92.;
 
-pub(crate) fn media_controls_layout(rect: CssRect, video: bool) -> MediaControlsLayout {
+pub(crate) fn media_controls_layout(
+    rect: CssRect,
+    video: bool,
+    has_captions: bool,
+) -> MediaControlsLayout {
     let height = if video {
         CONTROL_BAR_HEIGHT.min(rect.height)
     } else {
@@ -133,9 +147,15 @@ pub(crate) fn media_controls_layout(rect: CssRect, video: bool) -> MediaControls
         end -= height;
         square(end)
     });
+    let captions = (has_captions && bar.width >= 3. * height).then(|| {
+        let width = height.max((bar.width * 0.2).min(108.));
+        end -= width;
+        CssRect::new(end, bar.y, width, height)
+    });
+    let extra = captions.map_or(0., |r| r.width);
     let mute = (bar.width >= 3. * height).then(|| square(play.x + height));
     let time = mute
-        .filter(|_| bar.width >= 3. * height + CONTROL_TIME_WIDTH + 40.)
+        .filter(|_| bar.width >= 3. * height + CONTROL_TIME_WIDTH + 40. + extra)
         .map(|mute| CssRect::new(mute.x + height, bar.y, CONTROL_TIME_WIDTH, height));
     let start = time
         .or(mute)
@@ -150,6 +170,7 @@ pub(crate) fn media_controls_layout(rect: CssRect, video: bool) -> MediaControls
         time,
         scrubber,
         fullscreen,
+        captions,
     }
 }
 
@@ -177,11 +198,12 @@ fn append_media_controls(
     anchor: CssRect,
     state: &MediaControlsState,
     video: bool,
+    caption: Option<&str>,
 ) {
     if video && !state.visible {
         return;
     }
-    let layout = media_controls_layout(anchor, video);
+    let layout = media_controls_layout(anchor, video, caption.is_some());
     let white = PaintColor::Rgba(255, 255, 255, 255);
     let dim = PaintColor::Rgba(255, 255, 255, 110);
     commands.push(Primitive::PushClip(PaintShape::Rect(layout.bar)));
@@ -321,6 +343,55 @@ fn append_media_controls(
             rect: CssRect::new(filled.x + filled.width - 5., track.y - 3., 10., 10.),
             color: white,
         });
+    }
+    if let Some(button) = layout.captions {
+        let active = caption.filter(|s| !s.is_empty());
+        let max = if active.is_some() { 2 } else { 1 };
+        commands.push(Primitive::PushClip(PaintShape::Rect(button)));
+        for (index, text) in ["CC", active.unwrap_or_default()]
+            .into_iter()
+            .take(max)
+            .enumerate()
+        {
+            let style = crate::text::TextStyle {
+                size: (if index == 0 { 13f32 } else { 9. }).min(button.height * 0.4),
+                weight: if index == 0 { 700. } else { 500. },
+                ..Default::default()
+            };
+            let color = if active.is_some() {
+                PaintColor::Rgba(115, 227, 255, 255)
+            } else {
+                white
+            };
+            let shaped = crate::text::shape_ui_label(text, &style, (button.width - 2.).max(0.));
+            let y = if max == 1 {
+                0.5
+            } else if index == 0 {
+                0.35
+            } else {
+                0.73
+            };
+            commands.push(Primitive::GlyphRun {
+                origin: CssPoint::new(
+                    button.x + (button.width - shaped.advance) / 2.,
+                    button.y + button.height * y - shaped.line_height / 2.,
+                ),
+                shaped,
+                color,
+                decoration: TextDecorationPaint {
+                    color,
+                    style: DecorationStyle::Solid,
+                    thickness: None,
+                    underline_offset: None,
+                },
+                shadows: vec![],
+                clip: None,
+                node: hit.node,
+                link: None,
+                selection: Default::default(),
+            });
+        }
+        commands.push(Primitive::PopClip);
     }
     if let Some(fullscreen) = layout.fullscreen {
         // Four corners.
@@ -747,7 +818,7 @@ mod tests {
         let scroller = dom.get_by_id("scroller").unwrap();
         let bar = |scene: &Scene| {
             let rect = scene.ordered_focus_hits(&[v])[0].rect;
-            media_controls_layout(rect, true).bar
+            media_controls_layout(rect, true, false).bar
         };
         let before = bar(&scene(&layout.paint, CssPoint::default()));
         assert_eq!(
@@ -894,6 +965,7 @@ mod tests {
                     visible: true,
                 },
                 video: true,
+                caption: None,
             })
         });
         let scene = scene(&page, CssPoint::default());

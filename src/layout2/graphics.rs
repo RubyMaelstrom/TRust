@@ -1482,6 +1482,15 @@ fn paint_once(
                     .unwrap_or(hit.rect),
                 state,
                 video: dom.tag_name(hit.node) == Some("video"),
+                caption: dom.media_captions(hit.node).and_then(|c| {
+                    (!c.data.choices.is_empty()).then(|| {
+                        c.data
+                            .selected
+                            .and_then(|i| c.data.choices.get(i))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                }),
             })
         });
     }
@@ -3215,6 +3224,62 @@ fn paint_fragment_in_scope(
                         },
                         content_clip.clone(),
                     );
+                }
+                // WebVTT #processing-model. Cues belong to the video,
+                // including in pointer-transparent and control-less players.
+                // They neither intercept clicks nor change the CSS box.
+                if !skips_contents
+                    && node != NO_NODE
+                    && builder.dom.tag_name(node) == Some("video")
+                    && let Some(presentation) = builder.dom.media_presentation(node)
+                    && !presentation.show_poster
+                    && let Some(captions) = builder.dom.media_captions(node)
+                    && !captions.data.tracks.is_empty()
+                {
+                    let scope = builder.marquee_scope(node, true);
+                    if let Some(scope) = scope.clone() {
+                        builder.push_marquee_scope(scope);
+                    }
+                    let reserved = if presentation.controls.is_some_and(|ui| ui.visible) {
+                        let bar = crate::render::media_controls::media_controls_layout(
+                            border, true, false,
+                        )
+                        .bar;
+                        (content.y + content.height - bar.y).clamp(0., content.height.max(0.))
+                    } else {
+                        0.
+                    };
+                    builder.commands.push(DisplayCommand::PushClip(
+                        content_clip.clone().unwrap_or(PaintShape::Rect(content)),
+                    ));
+                    builder
+                        .commands
+                        .push(DisplayCommand::PushTransform(Affine2d::translate(
+                            content.x, content.y,
+                        )));
+                    let context = crate::dom::captions::Context {
+                        page: builder.dom,
+                        video: node,
+                        width: content.width,
+                        height: content.height,
+                    };
+                    let mut display = captions.display.borrow_mut();
+                    display.append(
+                        &context,
+                        builder.base,
+                        &captions.data,
+                        reserved,
+                        builder.images,
+                        &mut builder.commands,
+                    );
+                    for (source, _) in &display.images {
+                        builder.image(source.clone());
+                    }
+                    builder.commands.push(DisplayCommand::PopTransform);
+                    builder.commands.push(DisplayCommand::PopClip);
+                    if scope.is_some() {
+                        builder.pop_marquee_scope();
+                    }
                 }
                 // Hit testing follows the element's box, not the object.
                 let server_map = node != NO_NODE

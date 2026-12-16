@@ -1152,6 +1152,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         }
         "writing-mode" => one_of("horizontal-tb vertical-rl vertical-lr sideways-rl sideways-lr"),
         "text-orientation" => one_of("mixed upright sideways"),
+        "text-combine-upright" => one_of("none all"),
         "text-transform" => crate::layout2::TextTransform::from_css(value).is_some(),
         "animation-composition" => split_top_level_commas(value)
             .iter()
@@ -2301,6 +2302,34 @@ fn serialize_attribute(block: &mut cssparser::Parser<'_>) -> Option<String> {
 // grammar even in the text view of rules whose other features need no
 // style match. Leave forgiving lists to their own selector-list parser.
 pub(super) fn valid_attribute_selectors(source: &str) -> bool {
+    // WebVTT defines ::cue and ::cue-region only as pseudo-elements.
+    // In particular, the single-colon CSS 2 alias does not apply.
+    if source.contains(':')
+        && (source.contains('\\')
+            || source
+                .as_bytes()
+                .windows(4)
+                .any(|s| s.eq_ignore_ascii_case(b":cue")))
+    {
+        let mut parser = cssparser::Parser::new(source);
+        let mut colons = 0;
+        while let Ok(token) = parser.next_including_whitespace() {
+            match token {
+                cssparser::Token::Colon => colons += 1,
+                cssparser::Token::Ident(name) | cssparser::Token::Function(name)
+                    if colons > 0
+                        && (name.eq_ignore_ascii_case("cue")
+                            || name.eq_ignore_ascii_case("cue-region")) =>
+                {
+                    if colons != 2 || !selector_parses(source) {
+                        return false;
+                    }
+                    colons = 0;
+                }
+                _ => colons = 0,
+            }
+        }
+    }
     if !source.contains('[') {
         return true;
     }

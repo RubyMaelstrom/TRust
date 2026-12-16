@@ -1093,6 +1093,9 @@ pub struct Doc {
     /// HTTP `text/*`; populated for HTML, where the browser renders and
     /// navigates these instead of `lines`.
     pub rows: Vec<crate::layout2::Row>,
+    /// Plain text from showing captions, subtitles and descriptions.
+    /// The terminal's transcript view leaves the media link in place.
+    pub media_transcript: Option<Box<str>>,
     /// Absolute http(s) URLs of every `<img>` on the page (HTML only), in
     /// document order. This is the complete resource-retention set, not the
     /// initial fetch list: `loading=lazy` images remain here so cache sweeping
@@ -1285,6 +1288,7 @@ impl Doc {
             rows: Vec::new(),
             image_urls: Vec::new(),
             eager_image_urls: Vec::new(),
+            media_transcript: None,
             cookie_restricted_images: Default::default(),
             deferred_images: Vec::new(),
             blobs: None,

@@ -463,6 +463,7 @@ impl Dependencies {
             slider_track_origin: _,
             never: _,
             inert_pseudo_element: _,
+            cue: _,
             scope: _,
             root: _,
             host,
@@ -613,6 +614,7 @@ impl Dependencies {
                 // never-upgraded element undefined).
                 StatePseudo::Defined => (&[super::super::input::DEFINED_DEPENDENCY, "is"], false),
                 StatePseudo::Custom(_) => (&[super::super::input::CUSTOM_STATE_DEPENDENCY], false),
+                StatePseudo::CuePhase(_) => continue,
                 StatePseudo::Lang(_) => (&["lang", "xml:lang"], true),
                 StatePseudo::Dir(_) => {
                     self.direction = true;

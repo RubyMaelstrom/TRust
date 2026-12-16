@@ -14,14 +14,26 @@
 //! layout, or the media error state.
 //! Local WHATWG HTML snapshot e5071a20c8569d8a3ec02ed27dd01b948773f850.
 
+use super::captions::Captions;
 use super::{Dom, NodeId};
 use std::collections::HashMap;
+use std::rc::Rc;
 use url::Url;
 
 #[derive(Default)]
 pub(super) struct MediaFallbacks {
     entries: Vec<Entry>,
     presentations: HashMap<NodeId, MediaPresentation>,
+    captions: HashMap<NodeId, Rc<CaptionState>>,
+}
+
+/// Active text and its transcript are independent of the decoded frame
+/// surface. Seeking leaves the element's layout and natural size intact.
+pub(crate) struct CaptionState {
+    pub data: Captions,
+    pub transcript: Rc<str>,
+    pub display: std::cell::RefCell<crate::layout2::captions::Display>,
+    bytes: usize,
 }
 
 /// What an inline media element shows (see the module documentation).
@@ -61,6 +73,12 @@ struct Entry {
 impl MediaFallbacks {
     pub(super) fn retained_bytes(&self) -> usize {
         self.presentations.capacity() * std::mem::size_of::<(NodeId, MediaPresentation)>()
+            + self.captions.capacity() * std::mem::size_of::<(NodeId, Rc<CaptionState>)>()
+            + self
+                .captions
+                .values()
+                .map(|c| c.bytes + c.transcript.len() + c.display.borrow().retained_bytes())
+                .sum::<usize>()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self
                 .entries
@@ -89,6 +107,54 @@ impl MediaFallbacks {
 }
 
 impl Dom {
+    pub(crate) fn media_captions(&self, media: NodeId) -> Option<Rc<CaptionState>> {
+        self.media_fallbacks.borrow().captions.get(&media).cloned()
+    }
+
+    pub(crate) fn set_captions(
+        &mut self,
+        media: NodeId,
+        data: Captions,
+        text: Option<String>,
+        bytes: usize,
+    ) {
+        let map = &mut self.media_fallbacks.get_mut().captions;
+        let previous = map.get(&media);
+        let transcript = text
+            .map(Rc::<str>::from)
+            .unwrap_or_else(|| previous.map(|c| c.transcript.clone()).unwrap_or_default());
+        if previous.is_some_and(|c| c.data == data && c.transcript == transcript) {
+            return;
+        }
+        let changed_text = previous.is_none_or(|c| c.transcript != transcript);
+        if data == Captions::default() && transcript.is_empty() {
+            if map.remove(&media).is_none() {
+                return;
+            }
+        } else {
+            let mut display = crate::layout2::captions::Display::default();
+            if let Some(old) = map.remove(&media) {
+                display = old.display.take();
+                display.retain(&old.data, &data);
+            }
+            map.insert(
+                media,
+                Rc::new(CaptionState {
+                    data,
+                    transcript,
+                    display: std::cell::RefCell::new(display),
+                    bytes,
+                }),
+            );
+        }
+        if !self.inline_media() && changed_text {
+            self.invalidate_layout_paths([media]);
+            self.image_changed(media);
+        } else {
+            self.replaced_pixels_changed(media);
+        }
+    }
+
     /// The inline presentation of a media element, when its player has one.
     pub(crate) fn media_presentation(&self, media: NodeId) -> Option<MediaPresentation> {
         self.media_fallbacks
@@ -168,6 +234,15 @@ impl Dom {
         from.entries.retain(|entry| {
             !moved.contains(&entry.media) && !entry.ancestors.iter().any(|id| moved.contains(id))
         });
+        if !from.captions.is_empty() {
+            let mut to = into.media_fallbacks.borrow_mut();
+            for &id in moved {
+                if let Some(captions) = from.captions.remove(&id) {
+                    captions.display.take();
+                    to.captions.insert(id, captions);
+                }
+            }
+        }
         let moving: Vec<NodeId> = from
             .presentations
             .keys()

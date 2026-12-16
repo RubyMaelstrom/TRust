@@ -40,6 +40,7 @@
 
 mod boundary;
 mod cache_order;
+pub(crate) mod captions;
 mod clamp;
 pub(crate) mod clip_path;
 mod contract;

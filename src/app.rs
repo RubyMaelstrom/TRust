@@ -3241,6 +3241,24 @@ impl App {
                     self.show_status();
                 }
             }
+            Some("transcript") => {
+                if let Some(text) = self
+                    .browser
+                    .as_ref()
+                    .and_then(|g| g.doc.media_transcript.as_deref())
+                {
+                    let doc = Self::about_doc(
+                        String::from("about:transcript"),
+                        text.to_owned(),
+                        self.last_inner.0 as usize,
+                    );
+                    self.status = String::from("Media transcript");
+                    self.navigate_to(doc);
+                } else {
+                    self.status =
+                        String::from("No showing media track has a transcript on this page");
+                }
+            }
             Some("help" | "?") => self.open_about("help"),
             Some("gemini-help") => self.open_about("gemini"),
             Some("outline") => self.reply_view_action("outline", None),
@@ -3605,6 +3623,18 @@ impl App {
     /// and `sync_browser_wrap` re-wraps from the raw gemtext on resize.
     fn about_doc(url: String, body: String, width: usize) -> Doc {
         let width = width.max(10);
+        if url == "about:transcript" {
+            // Captions are untrusted plain text, including on rewrap.
+            let lines = crate::doc::wrap_plain(&body, width);
+            return Doc::from_lines(
+                Link::External(url),
+                lines,
+                body.into_bytes(),
+                width,
+                false,
+                None,
+            );
+        }
         // RFC 3986 §4: absolute destinations keep their scheme even on an
         // internal page. Bookmarks must resolve like other Gemtext links.
         let lines = gemini::parse_gemtext(body.as_bytes(), width, &|target| {
@@ -12368,6 +12398,27 @@ mod tests {
         assert_eq!(app.vt.screen().contents(), before);
         assert_eq!(app.mode, super::Mode::Command);
         assert!(app.vt.report.as_ref().unwrap().contains("Disconnected"));
+    }
+
+    #[tokio::test]
+    async fn media_caption_transcript_is_searchable_plain_text_at_each_width() {
+        let mut app = super::App::new(None, 23);
+        app.execute_command("help").await;
+        let source = "English\n=> https://example.com/ a lyric\n# The very long second line";
+        app.browser.as_mut().unwrap().doc.media_transcript = Some(source.into());
+        app.execute_command("transcript").await;
+        for width in [60, 20] {
+            app.last_inner.0 = width;
+            app.sync_browser_wrap();
+            let doc = &app.browser.as_ref().unwrap().doc;
+            assert_eq!(doc.raw, source.as_bytes());
+            assert!(
+                doc.lines
+                    .iter()
+                    .all(|line| line.link.is_none() && matches!(line.kind, crate::doc::Kind::Text))
+            );
+            assert!(doc.lines.iter().any(|line| line.text.contains("English")));
+        }
     }
 
     #[tokio::test]

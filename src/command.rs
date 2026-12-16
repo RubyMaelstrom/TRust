@@ -279,6 +279,7 @@ bookmark rename <id> <title>
 bookmark remove <id>      remove (bookmark undo restores it)
 status                    connection and options report
 help                      this page
+transcript                read captions and descriptions in the terminal
 quit                      exit
 ```
 

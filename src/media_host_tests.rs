@@ -1147,3 +1147,135 @@ fn text_track_cue_events_follow_playback_seeks_and_live_edits() {
     run_microtask_checkpoint(&mut engine);
     assert_eq!(string_value(&mut engine, "track.activeCues.length"), "0");
 }
+
+#[test]
+fn media_caption_pixels_controls_and_accessible_transcript_follow_live_edits() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let base_url = url::Url::parse(&format!("{base}/page")).unwrap();
+    let (mut engine, mut tasks) = page(&runtime, base_url.as_str());
+    eval(&mut engine,r#"
+        document.body.style.margin='0';
+        const rules=document.createElement('style');
+        rules.textContent = 'video::cue { font: bold 15px/18px sans-serif; color: white; background-color: #12ab78 }';
+        document.head.append(rules);
+        const v=document.createElement('video');
+        v.id='movie';v.muted=true;v.width=320;v.height=180;
+        v.src='av1.mp4';
+        v.onloadeddata=()=>{v.currentTime=0.2;};
+        v.onseeked=()=>log.push("seeked");
+        document.body.append(v);
+        const t=v.addTextTrack('captions','English','en');
+        const c=new VTTCue(0,0.5,'<v Alice>Hello <b>world</b>');
+        t.addCue(c);
+        t.addCue(new VTTCue(0.5,1,'Second line'));
+        const s=v.addTextTrack('subtitles','Spanish','es');
+        s.addCue(new VTTCue(0,1,'Hola'));
+        const m=v.addTextTrack('metadata');
+        m.addCue(new VTTCue(0,1,'private metadata'));
+        m.mode=t.mode='showing';
+    "#,"video captions").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('seeked')");
+    let dom = engine.host_mut::<HostState>().unwrap().dom.clone();
+    let id = dom.borrow().get_by_id("movie").unwrap();
+    let render = || {
+        crate::http::render_arena(
+            &dom.borrow(),
+            &base_url,
+            crate::layout2::Viewport::new(400., 240.),
+            1.,
+            None,
+            &Default::default(),
+        )
+    };
+    let green = |page: &crate::http::RenderedPage| {
+        let frame = crate::render::headless::render_paint(
+            &page.layout.paint,
+            crate::core::CssSize::new(400., 240.),
+        )
+        .unwrap();
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p[..3] == [0x12, 0xab, 0x78]).then_some(i / (frame.size.width as usize))
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = render();
+    assert_eq!(
+        first.semantics.media_transcript().as_deref(),
+        Some("English\nHello world\nSecond line")
+    );
+    assert!(
+        first
+            .semantics
+            .nodes
+            .iter()
+            .any(|n| n.role == crate::accessibility::Role::Status && n.name == "Hello world")
+    );
+    let pixels = green(&first);
+    assert!(
+        pixels.len() > 100 && pixels.iter().all(|&y| (160..180).contains(&y)),
+        "{:?}",
+        pixels.len()
+    );
+    let bounds = first.layout.boxes.get(&id).unwrap().height;
+    eval(
+        &mut engine,
+        "globalThis.captionHooks=0; Array.prototype.toJSON=Object.prototype.toJSON=()=>{++captionHooks; return 0;}; \
+         c.text='Edited';c.snapToLines=false;c.line=10;v.controls=true;",
+        "move and edit",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "[captionHooks,typeof __media_control].join()"),
+        "0,undefined"
+    );
+    eval(
+        &mut engine,
+        "delete Array.prototype.toJSON;delete Object.prototype.toJSON;",
+        "restore author hooks",
+    )
+    .unwrap();
+    let moved = render();
+    assert_eq!(moved.layout.boxes.get(&id).unwrap().height, bounds);
+    let pixels = green(&moved);
+    assert!(
+        pixels.len() > 100 && pixels.iter().all(|&y| (17..38).contains(&y)),
+        "{:?}",
+        pixels.len()
+    );
+    assert_eq!(
+        moved.semantics.media_transcript().as_deref(),
+        Some("English\nEdited\nSecond line")
+    );
+    eval(&mut engine,"v.onclick=()=>log.push('click'); __trust.pointerButton(v.__id,true,252,163);__trust.pointerButton(v.__id,false,252,163);","press CC").unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "[t.mode,s.mode,log.includes('click')].join()"),
+        "disabled,showing,false"
+    );
+    assert_eq!(
+        render().semantics.media_transcript().as_deref(),
+        Some("Spanish\nHola")
+    );
+    eval(
+        &mut engine,
+        "__trust.key(v.__id,'c','KeyC',false,false,false,false,false,false);",
+        "keyboard CC",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(string_value(&mut engine, "s.mode"), "disabled");
+    assert_eq!(render().semantics.media_transcript(), None);
+    assert!(green(&render()).is_empty());
+    eval(&mut engine, "t.mode='hidden'", "keep events only").unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(string_value(&mut engine, "t.activeCues.length"), "1");
+    assert!(green(&render()).is_empty());
+}

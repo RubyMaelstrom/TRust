@@ -26,6 +26,7 @@ pub(crate) mod architecture_diagnostics;
 pub(crate) mod arena;
 mod autofocus;
 mod base_url;
+pub(crate) mod captions;
 mod child_collections;
 mod class_tokens;
 pub(crate) mod color_scheme;
@@ -1092,6 +1093,8 @@ pub struct Dom {
     /// The native hit target within a range control, independently of the
     /// originating input's hover chain (Selectors 4 #pseudo-element-states).
     slider_hover: Option<(NodeId, PseudoEl)>,
+    // Present only in an isolated tree of WebVTT internal nodes.
+    cue_phases: Option<Box<FxHashMap<NodeId, u8>>>,
     /// Elements whose POPOVER is currently SHOWING (HTML §the popover
     /// attribute — the "popover visibility state"). Written by the
     /// `__dom_popover` syscall as page JS calls `showPopover`/`hidePopover`;
@@ -1524,6 +1527,7 @@ impl Dom {
             scroll_epoch,
             hover_chain,
             slider_hover: _,
+            cue_phases: _,
             popover_open,
             marquee_pauses,
             top_layer,
@@ -2234,6 +2238,7 @@ impl Dom {
             scroll_epoch: 0,
             hover_chain: FxHashSet::default(),
             slider_hover: None,
+            cue_phases: None,
             popover_open: FxHashSet::default(),
             marquee_pauses: FxHashMap::default(),
             top_layer: Vec::new(),
@@ -17383,12 +17388,12 @@ impl<'a> StyleView<'a> {
         id: NodeId,
         parts: &[(Combinator, Compound)],
         mut scope: SelectorContext<'_>,
-        slotted_origin: bool,
+        pseudo_origin: bool,
     ) -> bool {
         let Some(((comb, compound), rest)) = parts.split_last() else {
             return false;
         };
-        if !self.matches_compound_subject(id, compound, scope, slotted_origin) {
+        if !self.matches_compound_subject(id, compound, scope, pseudo_origin) {
             return false;
         }
         if rest.is_empty() {
@@ -17598,7 +17603,7 @@ impl<'a> StyleView<'a> {
         id: NodeId,
         c: &Compound,
         scope: SelectorContext<'_>,
-        slotted_origin: bool,
+        pseudo_origin: bool,
     ) -> bool {
         if c.never {
             return false;
@@ -17628,7 +17633,7 @@ impl<'a> StyleView<'a> {
         // the argument against the assigned element. Its terminal compound
         // still has to match the originating slot. Ordinary element matching
         // and the preceding compounds cannot match this pseudo-element.
-        if c.slotted.is_some() && !slotted_origin {
+        if (c.slotted.is_some() || c.cue.is_some()) && !pseudo_origin {
             return false;
         }
         if c.pseudo.is_some_and(PseudoEl::is_slider) && !self.is_range_control(id) {
@@ -17683,7 +17688,7 @@ impl<'a> StyleView<'a> {
             return false;
         };
         // `:root` is the document root element (`<html>` in HTML).
-        if c.root && tag != "html" {
+        if c.root && tag != "html" && !(self.state.cue_phases.is_some() && tag.is_empty()) {
             return false;
         }
         if !matches!(c.namespace, SelectorNamespace::Any)
@@ -17719,6 +17724,15 @@ impl<'a> StyleView<'a> {
             return false;
         }
         if !c.attrs.is_empty() {
+            // WebVTT #the-cue-pseudo-element: classes and the cue
+            // identifier are selectable but are not content attributes.
+            if self.state.cue_phases.is_some()
+                && c.attrs
+                    .iter()
+                    .any(|a| !matches!(a.name.as_str(), "lang" | "voice"))
+            {
+                return false;
+            }
             // Lowercase, case-sensitive selectors never need a document
             // lookup, e.g. the common [data-*] and [class] queries.
             let html = c
@@ -17771,6 +17785,11 @@ impl<'a> StyleView<'a> {
     /// the arena. `tag` is the element's tag name (the caller already has it).
     fn matches_state(&self, id: NodeId, tag: &str, st: &StatePseudo) -> bool {
         match st {
+            StatePseudo::CuePhase(phase) => self
+                .state
+                .cue_phases
+                .and_then(|phases| phases.get(&id))
+                .is_some_and(|p| p & phase != 0),
             StatePseudo::Focus => self.matches_focus(id),
             StatePseudo::FocusWithin => self.matches_focus_within(id),
             StatePseudo::FocusVisible => self.matches_focus_visible(id),
@@ -18978,6 +18997,8 @@ struct Compound {
     /// pseudo-elements, which never match. They remain pseudo-elements for
     /// specificity and for argument lists that require real selectors.
     inert_pseudo_element: bool,
+    /// The tree on the other side of ::cue() is not part of the page.
+    cue: Option<Box<captions::CueSelector>>,
     /// Structural pseudo-classes (`:empty`, `:nth-child(…)`, `:first-child`,
     /// `:*-of-type`, …) the element must satisfy. All must hold (AND).
     structural: Vec<Structural>,
@@ -19062,6 +19083,7 @@ impl Nth {
 /// Their state writers invalidate dependent style and selector caches.
 #[derive(PartialEq, Eq)]
 enum StatePseudo {
+    CuePhase(u8),
     /// Selectors 4 / HTML focus state, synchronized before focus events fire.
     Focus,
     FocusWithin,
@@ -19159,6 +19181,8 @@ fn parse_state_pseudo(name: &str, arg: Option<&str>) -> Option<StatePseudo> {
         "read-write" => StatePseudo::ReadWrite,
         "read-only" => StatePseudo::ReadOnly,
         "placeholder-shown" => StatePseudo::PlaceholderShown,
+        "past" if arg.is_none() => StatePseudo::CuePhase(1),
+        "future" if arg.is_none() => StatePseudo::CuePhase(2),
         "modal" if arg.is_none() => StatePseudo::Modal,
         "fullscreen" if arg.is_none() => StatePseudo::Fullscreen,
         "defined" if arg.is_none() => StatePseudo::Defined,
@@ -19612,6 +19636,7 @@ impl Compound {
             && self.selects.is_empty()
             && self.has.is_empty()
             && !self.never
+            && !self.inert_pseudo_element
             && !self.hover
             && !self.target
             && !self.popover_open
@@ -20510,6 +20535,17 @@ fn parse_compound(
                         || slider_pseudo_element(&name).is_some())
                         && compound.slotted.is_none())
                 {
+                    if matches!(name.as_str(), "cue" | "cue-region") && !after_pseudo_element {
+                        let anonymous = compound == Compound::default();
+                        compound.cue = Some(Box::new(captions::CueSelector::parse(
+                            arg.as_deref(),
+                            namespaces,
+                            name == "cue-region",
+                            anonymous,
+                        )?));
+                        compound.inert_pseudo_element = true;
+                        continue;
+                    }
                     if unrendered_pseudo_element(&name, arg.is_some()) {
                         // Defined pseudo-elements we do not render (e.g. CSS
                         // Pseudo 4 ::file-selector-button) are still valid: their
@@ -20906,7 +20942,7 @@ pub(crate) fn slider_pseudo_element(name: &str) -> Option<PseudoEl> {
 }
 
 /// Pseudo-elements defined by CSS Pseudo 4, Shadow Parts, Highlight API,
-/// WebVTT and View Transitions that this engine parses but does not render
+/// and View Transitions that this engine parses but does not render
 /// (and ::marker, ::placeholder and ::backdrop after ::slotted()).
 fn unrendered_pseudo_element(name: &str, functional: bool) -> bool {
     if functional {
@@ -20914,7 +20950,6 @@ fn unrendered_pseudo_element(name: &str, functional: bool) -> bool {
             name,
             "part"
                 | "highlight"
-                | "cue"
                 | "picker"
                 | "view-transition-group"
                 | "view-transition-image-pair"
@@ -20938,7 +20973,6 @@ fn unrendered_pseudo_element(name: &str, functional: bool) -> bool {
                 | "target-text"
                 | "spelling-error"
                 | "grammar-error"
-                | "cue"
                 | "details-content"
                 | "view-transition"
         )
@@ -21347,6 +21381,7 @@ const PROPS: &[PropDef] = &[
     prop("color", true, true),
     prop("writing-mode", true, true),
     prop("text-orientation", true, true),
+    prop("text-combine-upright", true, true),
     // WHATWG Compatibility #text-fill-and-stroking. The shorthand expands
     // before cascade; retain its inherited longhands in live snapshots.
     prop("-webkit-text-stroke", true, false),
@@ -21734,6 +21769,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "-webkit-text-stroke-width" => Some("0px"),
         "writing-mode" => Some("horizontal-tb"),
         "text-orientation" => Some("mixed"),
+        "text-combine-upright" => Some("none"),
         // CSS Display 4 #visibility: inherited, initial visible.
         "visibility" | "content-visibility" => Some("visible"),
         // CSS Overflow 3 #overflow-control and CSSOM #resolved-values:
@@ -25322,6 +25358,7 @@ impl Compound {
             popover_open,
             never,
             inert_pseudo_element,
+            cue,
             structural,
             states,
             scope,
@@ -25346,14 +25383,15 @@ impl Compound {
             pseudo,
             pseudos,
         );
-        let mut bytes = [part, part_follows]
-            .into_iter()
-            .flatten()
-            .map(|names| {
-                names.len() * std::mem::size_of::<String>()
-                    + names.iter().map(String::capacity).sum::<usize>()
-            })
-            .sum::<usize>()
+        let mut bytes = cue.as_ref().map_or(0, |q| q.retained_bytes())
+            + [part, part_follows]
+                .into_iter()
+                .flatten()
+                .map(|names| {
+                    names.len() * std::mem::size_of::<String>()
+                        + names.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum::<usize>()
             + source_tag.as_ref().map_or(0, |s| s.len())
             + tag
                 .as_ref()
@@ -28562,7 +28600,7 @@ pub fn set_prefers_reduced_motion(reduce: bool) {
 
 /// `(prefers-reduced-motion: value)`, or the boolean context for `None`,
 /// where `no-preference` is false.
-fn reduced_motion_matches(value: Option<&str>) -> bool {
+pub(crate) fn reduced_motion_matches(value: Option<&str>) -> bool {
     reduced_motion_feature(
         value,
         PREFERS_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed),

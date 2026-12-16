@@ -9,6 +9,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const initialNavigationApply = Reflect.apply, initialNavigationString = String;
     const rememberMediaFailure = g.__media_failed;
     delete g.__media_failed;
+    const __media_control = g.__media_control;
+    delete g.__media_control;
     // These capabilities are bootstrap-only. Author code cannot supply an
     // arbitrary cookie document or storage bucket to the native host.
     const __cookie_get = g.__cookie_get;
@@ -7141,6 +7143,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Browser-reserved shortcuts are intercepted by the frontend. A
         // modified key that actually reaches this document still activates it.
         if (!released && key !== "Escape") notifyPointerActivation();
+        if (inlineMedia && !ctrl && !alt && !meta && !composing && (key === "c" || key === "C") &&
+            t instanceof HTMLMediaElement && exposesControls(t) && mediaState(t).captionCount) {
+            if (!released && !repeat) changeCaptions(t,mediaState(t));
+            return true;
+        }
         trust.keyDispatch = true;
         let prevented = false;
         try {
@@ -12674,6 +12681,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 tracks: [], element, blockedOnParser: false, didPerformTrackSelection: false,
                 pendingTextTracks: [], pendingReady: null, waitingToPlay: false,
                 lastCueTime: null, nextCue: Infinity, armedCue: Infinity,
+                nextBoundary: Infinity, nextStamp: Infinity,
                 // Inline playback state.
                 player: -1, readyState: HAVE_NOTHING, paused: true, seeking: false, ended: false,
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
@@ -12749,6 +12757,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (state.showPoster === value) return;
         state.showPoster = value;
         mediaControl(element, state, "poster", value);
+        publishCaptions(state);
     }
     // Stop the current player, if any (the media element load algorithm's
     // "stop the fetching process", and replacement of the resource).
@@ -12759,6 +12768,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         mediaControl(element, state, "close");
         mediaPlayers.delete(state.player);
         state.player = -1;
+        publishCaptions(state);
         noteMediaAudible(element, state);
     }
     // #take-pending-play-promises
@@ -12875,12 +12885,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let end = bar.x + bar.w;
         let fullscreen = null;
         if (video && bar.w >= 4 * height) { end -= height; fullscreen = square(end); }
+        let captions = null;
+        if (mediaState(element).captionCount && bar.w >= 3 * height) {
+            const w = Math.max(height, Math.min(bar.w * 0.2, 108));
+            end -= w; captions = {x:end,y:bar.y,w,h:height};
+        }
         const mute = bar.w >= 3 * height ? square(play.x + height) : null;
-        const time = mute && bar.w >= 3 * height + 92 + 40 ? {x: mute.x + height, y: bar.y, w: 92, h: height} : null;
+        const time = mute && bar.w >= 3 * height + 92 + 40 + (captions ? captions.w : 0) ? {x: mute.x + height, y: bar.y, w: 92, h: height} : null;
         const last = time || mute || play;
         const start = last.x + last.w + 8;
         const scrubber = end - 10 - start >= 30 ? {x: start, y: bar.y, w: end - 10 - start, h: height} : null;
-        return {bar, play, mute, time, scrubber, fullscreen};
+        return {bar, play, mute, time, scrubber, fullscreen, captions};
     }
     const inPart = (part, x, y) => part !== null && x >= part.x && x < part.x + part.w && y >= part.y && y < part.y + part.h;
     // A primary press at client (x, y) on `target`: operate the controls it
@@ -12904,6 +12919,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             mediaMutedSetter.call(element, !mediaMuted(element, state));
         } else if (inPart(layout.scrubber, x, y) && Number.isFinite(state.duration) && state.readyState >= HAVE_METADATA) {
             seekMedia(element, state, (x - layout.scrubber.x) / layout.scrubber.w * state.duration, false);
+        } else if (inPart(layout.captions, x, y)) {
+            changeCaptions(element,state);
         } else if (inPart(layout.fullscreen, x, y)) {
             const document = element.ownerDocument;
             if (fullscreenElementOf(document) === element)
@@ -13113,6 +13130,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.player = id;
         state.candidate = candidate;
         mediaPlayers.set(id, element);
+        publishCaptions(state, true);
         state.armedCue = Infinity;
         armCueClock(element, state, state.nextCue);
         if (state.cdm >= 0) __eme("attach", state.cdm, id);
@@ -13971,6 +13989,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.media = element;
         state.tracks.push(track);
         const list = textTrackListOf(state);
+        publishCaptions(state, true);
         // #list-of-newly-introduced-cues
         if (record.cues.length && !state.showPoster) timeMarchesOn(element, state);
         queueMediaTask(element, state, function () {
@@ -14004,6 +14023,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const element = trackMedia(record);
         if (element === null) return;
         const state = mediaState(element);
+        publishCaptions(state, true);
         if (!state.textTrackChangePending) {
             state.textTrackChangePending = true;
             const list = textTrackListOf(state);
@@ -14031,6 +14051,206 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (activeSnapshot !== null && activeSnapshot.has(cue)) return activeSnapshot.get(cue);
         return trackSlots.get(cue).active;
     }
+    // W3C WebVTT #processing-model, #the-past-and-future-pseudo-classes.
+    // Walk the same cue objects as getCueAsHTML(), never an HTML parser.
+    // The host receives bounded, flat [depth, type, classes, value, phase]
+    // tuples. No page objects, nodes or event targets cross this boundary.
+    const captionJSON = JSON.stringify, captionRef = WeakRef;
+    // Like the null-prototype records, these internal lists never consult
+    // an author's Array.prototype.toJSON or Object.prototype.toJSON.
+    const captionPrototype = Object.setPrototypeOf;
+    function captionList(array) { return captionPrototype(array, null); }
+    let nextRegionKey = 0;
+    function cuePresentation(record, position, budget) {
+        if (record.text.length > budget.chars) return null;
+        budget.chars -= record.text.length;
+        const root = parseVTTCueText(record.text);
+        const stack = [{node:root, index:0}], parts = [], ends = [];
+        let spoken = "", sequence = 0, lastPast = -1, firstFuture = Infinity;
+        while (stack.length) {
+            const top = stack[stack.length - 1];
+            if (top.index >= top.node.children.length) {
+                if (top.entry !== undefined) ends[top.entry] = sequence;
+                stack.pop();
+                continue;
+            }
+            const node = top.node.children[top.index++];
+            ++sequence;
+            if (node.type === "timestamp") {
+                if (node.value < position) lastPast = sequence;
+                else {
+                    if (node.value > position) firstFuture = Math.min(firstFuture, sequence);
+                    // Equality belongs to neither phase. Ask for the first
+                    // representable playback clock tick strictly after it.
+                    budget.next = Math.min(budget.next, node.value > position ? node.value : position + 0.000001);
+                }
+                continue;
+            }
+            if (--budget.nodes < 0) return null;
+            const depth = Math.min(stack.length - 1, 64);
+            if (node.type === "text") {
+                parts.push([depth,"text","",node.value,0]);
+                spoken += node.value;
+            } else {
+                const entry = parts.length;
+                parts.push([depth,node.type,node.classes.join(" "),node.type === "lang" ? node.language : node.annotation || "", sequence]);
+                stack.push({node,index:0,entry});
+            }
+        }
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i];
+            if (part[1] !== "text")
+                part[4] = (lastPast > ends[i] ? 1 : 0) | (firstFuture < part[4] ? 2 : 0);
+            captionList(part);
+        }
+        record.plain = spoken;
+        return captionList(parts);
+    }
+    function plainCue(record) {
+        if (record.plain !== undefined) return record.plain;
+        if (!record.text.includes("<") && !record.text.includes("&")) return record.text;
+        const stack = [parseVTTCueText(record.text)];
+        let text = "";
+        while (stack.length) {
+            const node = stack.pop();
+            if (node.type === "text") text += node.value;
+            else if (node.children)
+                for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+        }
+        return record.plain = text;
+    }
+    function regionPresentation(region, state) {
+        if (region === null) return null;
+        const r = trackSlots.get(region);
+        if (!r.key) r.key = ++nextRegionKey;
+        if (!r.viewers) r.viewers = new Set();
+        if (!state.captionRef) state.captionRef = new captionRef(state);
+        r.viewers.add(state.captionRef);
+        state.displayRegions.add(r);
+        return {__proto__:null, key:r.key, id:r.id, width:r.width, lines:r.lines,
+            regionAnchorX:r.regionAnchorX, regionAnchorY:r.regionAnchorY, viewportAnchorX:r.viewportAnchorX,
+            viewportAnchorY:r.viewportAnchorY, rollUp:r.scroll === "up"};
+    }
+    function captionRegionChanged(r) {
+        if (!r.viewers) return;
+        for (const ref of r.viewers) {
+            const state = ref.deref();
+            if (state) publishCaptions(state);
+            else r.viewers.delete(ref);
+        }
+    }
+    function captionCueChanged(record, text = false) {
+        if (text) record.plain = undefined;
+        if (!record.track || (!text && !record.active)) return;
+        const track = trackSlots.get(record.track);
+        if (track.mode !== "showing") return;
+        const element = trackMedia(track);
+        if (element) publishCaptions(mediaState(element), text);
+    }
+    function captionTrackChanged(record, transcript = true) {
+        const element = trackMedia(record);
+        if (element) publishCaptions(mediaState(element), transcript);
+    }
+    function isCaptionKind(kind) { return kind === "captions" || kind === "subtitles"; }
+    function captionChoices(element, state) {
+        return mediaTextTracks(element, state).filter(track => isCaptionKind(textTrackField(trackSlots.get(track),"trackKind")));
+    }
+    // HTML #attr-media-controls. Cycle the visible language and Off
+    // through the regular mode setter, leaving unrelated tracks intact.
+    function changeCaptions(element, state) {
+        const choices = captionChoices(element, state);
+        const current = choices.findIndex(t => trackSlots.get(t).mode === "showing");
+        if (!choices.length) return false;
+        for (const track of choices) {
+            const record = trackSlots.get(track);
+            if (track === choices[current + 1]) setTextTrackMode(track, record, "showing");
+            else if (record.mode === "showing") setTextTrackMode(track, record, "disabled");
+        }
+        state.controlsUntil = currentTime() + 3000;
+        updateControls(element, state);
+        return true;
+    }
+    // Coalesce an author's changes to a cue, an entire parsed VTT file,
+    // or several simultaneous tracks into one paint-only invalidation.
+    function publishCaptions(state, transcript = false) {
+        if (!state.textTracks && !state.hasCaptions) return;
+        if (transcript) state.transcriptDirty = true;
+        if (state.captionPending) return;
+        state.captionPending = true;
+        imageMicrotask(function () {
+            state.captionPending = false;
+            const element = state.element;
+            const choices = [], tracks = [], spoken = [], lines = [];
+            const video = htmlElementName(element) === "video";
+            let selected = null, ordinal = 0, remaining = 262144;
+            const budget = {next:Infinity, chars:262144, nodes:8192, cues:128, sheets:131072};
+            if (state.displayRegions) {
+                for (const region of state.displayRegions) region.viewers.delete(state.captionRef);
+                state.displayRegions.clear();
+            } else state.displayRegions = new Set();
+            for (const track of mediaTextTracks(element, state)) {
+                const record = trackSlots.get(track), showing = record.mode === "showing";
+                if (showing) ordinal++;
+                const kind = textTrackField(record,"trackKind");
+                const visual = isCaptionKind(kind);
+                if (!visual && kind !== "descriptions") continue;
+                const language = textTrackField(record,"language").slice(0,256);
+                const label = textTrackField(record,"label").slice(0,256) || language || kind;
+                if (visual && choices.length < 256) {
+                    if (showing && selected === null) selected = choices.length;
+                    choices.push(label);
+                }
+                if (!showing) continue;
+                const cues = [];
+                if (!state.showPoster && state.player >= 0) for (const cue of record.live) {
+                    if (--budget.cues < 0 || budget.nodes <= 0) break;
+                    const c = trackSlots.get(cue);
+                    if (!c.active || !c.vtt) continue;
+                    const nodes = cuePresentation(c,state.position,budget);
+                    if (nodes === null) continue;
+                    if (c.plain) spoken.push(c.plain);
+                    if (video && visual) cues.push({__proto__:null, key:c.added, id:c.id.slice(0,4096),
+                        region:regionPresentation(c.region,state), vertical:c.vertical, snap:c.snapToLines,
+                        line:c.line === "auto" ? null : c.line, lineAlign:c.lineAlign,
+                        position:c.position === "auto" ? null : c.position, positionAlign:c.positionAlign,
+                        size:c.size, align:c.align, nodes});
+                }
+                if (cues.length) {
+                    const styles = [];
+                    if (record.stylesheets) for (const sheet of record.stylesheets) {
+                        if (sheet.length > budget.sheets) continue;
+                        styles.push(sheet); budget.sheets -= sheet.length;
+                    }
+                    tracks.push({__proto__:null,ordinal,language,
+                        styles:captionList(styles),cues:captionList(cues)});
+                }
+                if (state.transcriptDirty && remaining > 0 && record.cues.length) {
+                    lines.push(label);
+                    remaining -= label.length + 1;
+                    for (const cue of sortedCues(record)) {
+                        const c = trackSlots.get(cue);
+                        if (c.text.length > remaining) { lines.push("…"); remaining = 0; break; }
+                        const line = plainCue(c);
+                        if (line) lines.push(line);
+                        remaining -= line.length + 1;
+                        if (remaining <= 0) break;
+                    }
+                }
+            }
+            state.nextStamp = budget.next;
+            armCueClock(element,state,Math.min(state.nextBoundary, budget.next));
+            const has = choices.length > 0 || lines.length > 0 || spoken.length > 0;
+            state.captionCount = choices.length;
+            if (!has && !state.hasCaptions && !state.transcriptDirty) return;
+            state.hasCaptions = has;
+            const text = state.transcriptDirty ? lines.join("\n") : undefined;
+            state.transcriptDirty = false;
+            __media_control(nodeIds.get(element), state.player, "captions",
+                captionJSON({__proto__:null,choices:captionList(choices),selected,
+                    tracks:captionList(tracks),spoken:spoken.join("\n")}), text);
+        });
+    }
+
     function forgetCurrentCues(record) {
         for (const cue of record.live) setCueActive(cue, false);
         record.live = [];
@@ -14038,6 +14258,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function resetTextTrackClock(element, state) {
         state.lastCueTime = null;
+        state.nextBoundary = state.nextStamp = Infinity;
+        publishCaptions(state);
         for (const track of mediaTextTracks(element, state)) forgetCurrentCues(trackSlots.get(track));
         armCueClock(element, state, Infinity);
     }
@@ -14107,7 +14329,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             record.live = active;
             if (before !== events.length) affected.push(track);
         }
-        armCueClock(element, state, next);
+        state.nextBoundary = next;
+        if (events.length || state.nextStamp <= position || !advancing) publishCaptions(state);
+        armCueClock(element, state, Math.min(next, state.nextStamp));
         if (events.length === 0) return;
         if (pause) internalPauseSteps(element, state, true);
         events.sort((a, b) => a.time - b.time || a.track - b.track || a.order - b.order
@@ -14132,6 +14356,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cueRecord.track = null;
         setCueActive(cue, false);
         const media = trackMedia(record);
+        if (record.mode === "showing" && media) publishCaptions(mediaState(media), true);
         if (media !== null) {
             const state = mediaState(media);
             if (!state.showPoster) timeMarchesOn(media, state);
@@ -14190,9 +14415,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const media = trackMedia(record);
             if (media !== null && record.mode !== "disabled") {
                 const state = mediaState(media);
+                if (record.mode === "showing") publishCaptions(state, true);
                 if (!state.showPoster) {
-                    if (record.sorted && state.lastCueTime === state.position && cueRecord.startTime > state.position)
-                        armCueClock(media, state, Math.min(state.nextCue, cueRecord.startTime));
+                    if (record.sorted && state.lastCueTime === state.position && cueRecord.startTime > state.position) {
+                        state.nextBoundary = Math.min(state.nextBoundary, cueRecord.startTime);
+                        armCueClock(media, state, Math.min(state.nextStamp, state.nextBoundary));
+                    }
                     else timeMarchesOn(media, state);
                 }
             }
@@ -14233,6 +14461,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const media = trackMedia(track);
         if (media === null) return;
         const state = mediaState(media);
+        if (track.mode === "showing") publishCaptions(state,true);
         if (!state.showPoster) timeMarchesOn(media, state);
     }
     class TextTrackCue extends EventTarget {
@@ -14242,7 +14471,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         get track() { return trackRecord(this, "TextTrackCue").track; }
         get id() { return trackRecord(this, "TextTrackCue").id; }
-        set id(value) { trackRecord(this, "TextTrackCue").id = `${value}`; }
+        set id(value) { const record = trackRecord(this, "TextTrackCue"); record.id = `${value}`; captionCueChanged(record); }
         get startTime() { return trackRecord(this, "TextTrackCue").startTime; }
         set startTime(value) {
             const record = trackRecord(this, "TextTrackCue");
@@ -14303,15 +14532,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             else if (!trackSlots.has(value) || trackSlots.get(value).kind !== "VTTRegion")
                 throw new TypeError("region must be a VTTRegion");
             record.region = value;
+            captionCueChanged(record);
         }
         get vertical() { return vttRecord(this).vertical; }
-        set vertical(value) { const record = vttRecord(this); value = `${value}`; if (VTT_DIRECTIONS.includes(value)) record.vertical = value; }
+        set vertical(value) { const record = vttRecord(this); value = `${value}`; if (VTT_DIRECTIONS.includes(value)) record.vertical = value; captionCueChanged(record); }
         get snapToLines() { return vttRecord(this).snapToLines; }
-        set snapToLines(value) { vttRecord(this).snapToLines = !!value; }
+        set snapToLines(value) { const record = vttRecord(this); record.snapToLines = !!value; captionCueChanged(record); }
         get line() { return vttRecord(this).line; }
-        set line(value) { const record = vttRecord(this); record.line = lineAndPosition(value, "line"); }
+        set line(value) { const record = vttRecord(this); record.line = lineAndPosition(value, "line"); captionCueChanged(record); }
         get lineAlign() { return vttRecord(this).lineAlign; }
-        set lineAlign(value) { const record = vttRecord(this); value = `${value}`; if (VTT_LINE_ALIGN.includes(value)) record.lineAlign = value; }
+        set lineAlign(value) { const record = vttRecord(this); value = `${value}`; if (VTT_LINE_ALIGN.includes(value)) record.lineAlign = value; captionCueChanged(record); }
         get position() { return vttRecord(this).position; }
         set position(value) {
             const record = vttRecord(this);
@@ -14319,15 +14549,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (value !== "auto" && (value < 0 || value > 100))
                 throw new DOMException("position must be in the range 0 to 100", "IndexSizeError");
             record.position = value;
+            captionCueChanged(record);
         }
         get positionAlign() { return vttRecord(this).positionAlign; }
-        set positionAlign(value) { const record = vttRecord(this); value = `${value}`; if (VTT_POSITION_ALIGN.includes(value)) record.positionAlign = value; }
+        set positionAlign(value) { const record = vttRecord(this); value = `${value}`; if (VTT_POSITION_ALIGN.includes(value)) record.positionAlign = value; captionCueChanged(record); }
         get size() { return vttRecord(this).size; }
-        set size(value) { const record = vttRecord(this); record.size = percentage(value, "size"); }
+        set size(value) { const record = vttRecord(this); record.size = percentage(value, "size"); captionCueChanged(record); }
         get align() { return vttRecord(this).align; }
-        set align(value) { const record = vttRecord(this); value = `${value}`; if (VTT_ALIGN.includes(value)) record.align = value; }
+        set align(value) { const record = vttRecord(this); value = `${value}`; if (VTT_ALIGN.includes(value)) record.align = value; captionCueChanged(record); }
         get text() { return vttRecord(this).text; }
-        set text(value) { vttRecord(this).text = `${value}`; }
+        set text(value) { const record = vttRecord(this); record.text = `${value}`; captionCueChanged(record, true); }
         // #dom-vttcue-getcueashtml for the entry settings object's responsible document.
         getCueAsHTML() {
             const record = vttRecord(this);
@@ -14341,21 +14572,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 regionAnchorY: 100, viewportAnchorX: 0, viewportAnchorY: 100, scroll: ""});
         }
         get id() { return trackRecord(this, "VTTRegion").id; }
-        set id(value) { trackRecord(this, "VTTRegion").id = `${value}`; }
+        set id(value) { const record = trackRecord(this, "VTTRegion"); record.id = `${value}`; captionRegionChanged(record); }
         get width() { return trackRecord(this, "VTTRegion").width; }
-        set width(value) { const record = trackRecord(this, "VTTRegion"); record.width = percentage(value, "width"); }
+        set width(value) { const record = trackRecord(this, "VTTRegion"); record.width = percentage(value, "width"); captionRegionChanged(record); }
         get lines() { return trackRecord(this, "VTTRegion").lines; }
-        set lines(value) { const record = trackRecord(this, "VTTRegion"); record.lines = Number(value) >>> 0; }
+        set lines(value) { const record = trackRecord(this, "VTTRegion"); record.lines = Number(value) >>> 0; captionRegionChanged(record); }
         get regionAnchorX() { return trackRecord(this, "VTTRegion").regionAnchorX; }
-        set regionAnchorX(value) { const record = trackRecord(this, "VTTRegion"); record.regionAnchorX = percentage(value, "regionAnchorX"); }
+        set regionAnchorX(value) { const record = trackRecord(this, "VTTRegion"); record.regionAnchorX = percentage(value, "regionAnchorX"); captionRegionChanged(record); }
         get regionAnchorY() { return trackRecord(this, "VTTRegion").regionAnchorY; }
-        set regionAnchorY(value) { const record = trackRecord(this, "VTTRegion"); record.regionAnchorY = percentage(value, "regionAnchorY"); }
+        set regionAnchorY(value) { const record = trackRecord(this, "VTTRegion"); record.regionAnchorY = percentage(value, "regionAnchorY"); captionRegionChanged(record); }
         get viewportAnchorX() { return trackRecord(this, "VTTRegion").viewportAnchorX; }
-        set viewportAnchorX(value) { const record = trackRecord(this, "VTTRegion"); record.viewportAnchorX = percentage(value, "viewportAnchorX"); }
+        set viewportAnchorX(value) { const record = trackRecord(this, "VTTRegion"); record.viewportAnchorX = percentage(value, "viewportAnchorX"); captionRegionChanged(record); }
         get viewportAnchorY() { return trackRecord(this, "VTTRegion").viewportAnchorY; }
-        set viewportAnchorY(value) { const record = trackRecord(this, "VTTRegion"); record.viewportAnchorY = percentage(value, "viewportAnchorY"); }
+        set viewportAnchorY(value) { const record = trackRecord(this, "VTTRegion"); record.viewportAnchorY = percentage(value, "viewportAnchorY"); captionRegionChanged(record); }
         get scroll() { return trackRecord(this, "VTTRegion").scroll; }
-        set scroll(value) { const record = trackRecord(this, "VTTRegion"); value = `${value}`; if (VTT_SCROLL.includes(value)) record.scroll = value; }
+        set scroll(value) { const record = trackRecord(this, "VTTRegion"); value = `${value}`; if (VTT_SCROLL.includes(value)) record.scroll = value; captionRegionChanged(record); }
     }
 
     // WebVTT #webvtt-cue-text-parsing-rules: a tree of WebVTT Node Objects
@@ -14736,6 +14967,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.cues.length = 0;
         record.sorted = record.visibleCues = null;
         record.stylesheets = [];
+        captionTrackChanged(record);
         const media = trackMedia(record);
         if (media && !mediaState(media).showPoster) timeMarchesOn(media, mediaState(media));
         abortTrackFetchOnChange(element);
@@ -14793,6 +15025,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     record.stylesheets = parsed.stylesheets;
                     record.sorted = record.visibleCues = null;
                     for (const cue of parsed.cues) addParsedCue(track, record, cue);
+                    captionTrackChanged(record);
                     const media = trackMedia(record);
                     if (media && !mediaState(media).showPoster) timeMarchesOn(media, mediaState(media));
                     setTrackReadiness(track, record, "loaded");
@@ -14971,8 +15204,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (seenEOF) break;
             }
             if (cue !== null) { cue.text = buffer; return {cue}; }
-            // A CSS style sheet: its rules are parsed from the buffer; this
-            // user agent renders no cues, so only the block boundary matters.
+            // Only a showing track with active cues needs to parse its
+            // isolated STYLE sheets (WebVTT #obtaining-css-boxes).
             if (stylesheet !== null) return {stylesheet: buffer};
             if (region !== null) {
                 collectRegionSettings(buffer, region);
@@ -15117,6 +15350,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!element || !media) continue;
             const track = trackTextTrack(element);
             const state = mediaState(media), list = textTrackListOf(state);
+            publishCaptions(state, true);
             if (changes[i + 2] === 1) {
                 queueMediaTask(media, state, function () {
                     dispatch(list, createTrustedEvent(TrackEvent, "addtrack", {track}), false);
@@ -26229,7 +26463,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (lower === "muted") sendVolume(element, state);
             updateControls(element, state);
         }
-        if (lower === "src" && localName === "track" && isTrackElement(element)) trackSourceChanged(element);
+        if (localName === "track" && isTrackElement(element)) {
+            if (lower === "src") trackSourceChanged(element);
+            if (lower === "kind" || lower === "srclang" || lower === "label")
+                captionTrackChanged(trackSlots.get(trackTextTrack(element)));
+        }
         if (linkOld !== undefined) linkAttributeChanged(element, lower, linkOld);
     }
     // The removal counterpart of setAttributeSteps; `remove` detaches the
@@ -26279,7 +26517,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         // HTML #lazy-loading-attributes: the Eager state resumes a lazy load.
         if (lower === "loading" && localName === "img") resumeLazyImage(element);
-        if (lower === "src" && localName === "track" && isTrackElement(element)) trackSourceChanged(element);
+        if (localName === "track" && isTrackElement(element)) {
+            if (lower === "src") trackSourceChanged(element);
+            if (lower === "kind" || lower === "srclang" || lower === "label")
+                captionTrackChanged(trackSlots.get(trackTextTrack(element)));
+        }
         // A missing preload attribute is the Metadata state.
         if (lower === "preload" && element instanceof HTMLMediaElement) mediaPreloadChanged(element);
         if ((lower === "controls" || lower === "muted") && element instanceof HTMLMediaElement) {
