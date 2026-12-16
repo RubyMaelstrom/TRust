@@ -5622,12 +5622,46 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         queueFrameElementLoad(frame, generation, document, streamGeneration);
         return true;
     };
+    // HTML #shared-declarative-refresh-steps. A successful header takes
+    // precedence over markup. Start the delay at the later of insertion
+    // and complete loading. Document.open preserves this Document's flag.
+    trust.reserveDeclarativeRefresh = function() {
+        internalsFor(g.document).willRefresh = true;
+    };
+    trust.installDeclarativeRefresh = function(url, delay, header = false) {
+        const doc = g.document, flags = internalsFor(doc);
+        if (flags.willRefresh || flags.destroyed) return;
+        flags.willRefresh = true;
+        if (!header && flags.scriptsSandboxed) return;
+        flags.refreshRequest = {__proto__:null,url,delay};
+        if (pageShowing) scheduleDeclarativeRefresh(doc, true);
+    };
+    function scheduleDeclarativeRefresh(doc, afterLoad = false) {
+        const flags = internalsFor(doc), request = flags.refreshRequest;
+        if (!request || request.started) return;
+        request.started = true;
+        const due = () => {
+            if (flags.refreshRequest !== request) return;
+            flags.refreshRequest = undefined;
+            if (g.document === doc && !documentUnloaded && !flags.destroyed && documentFullyActive(doc))
+                navigateLoc(request.url,false,true);
+        };
+        // A private identifier keeps the wait outside the public timer
+        // number space. Do not wake periodically to poll long delays.
+        if (request.delay) addTimer(due,request.delay,[],false,request,0);
+        // #navigate-fragid mutates Location synchronously. Let the
+        // already-queued container load task observe the original URL.
+        else if (afterLoad || (realmRootFrame && request.url.includes("#") &&
+            withoutHash(request.url) === withoutHash(locState.href))) __queue_dom_task(due);
+        else due();
+    }
     function queueFrameContainerLoad(frame, generation, document, streamGeneration) {
         // The iframe Element is an EventTarget of the containing Document.
         const ownerTrust = realmRootFrame && cfg.parentWindow && trustOf(cfg.parentWindow);
         if (ownerTrust && ownerTrust !== trust)
             ownerTrust.queueFrameElementLoad(nodeIds.get(frame), generation, document, streamGeneration);
         else queueFrameElementLoad(frame, generation, document, streamGeneration);
+        if (frame === realmRootFrame) scheduleDeclarativeRefresh(document);
     }
     function fireFrameLoad(frame, generation) {
         // HTML's document lifecycle first queues the child Window's `load` as
@@ -6076,6 +6110,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(frame).contentRealmWindow = g;
         internalsFor(frame).contentDoc = frameDocument(frame);
         installFrameHistory(frame);
+        const refresh = internalsOf(frame).responseRefresh;
+        if (refresh) {
+            internalsFor(frame).responseRefresh = undefined;
+            if (refresh.generation === generation) {
+                if (refresh.value === false) trust.reserveDeclarativeRefresh();
+                else trust.installDeclarativeRefresh(refresh.value[0], refresh.value[1], true);
+            }
+        }
         if (navigationInput !== null && __dom_buffered_parser_open(nodeIds.get(g.document), false, navigationInput))
             return true;
         processDetailsChanges(nodeIds.get(g.document));
@@ -6260,6 +6302,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // record without them carries text already decoded as UTF-8 (r[2]).
         const body = r[3] instanceof ArrayBuffer || ArrayBuffer.isView(r[3]) ? r[3] : (r[2] || "");
         frameResponsePolicies.set(frame, typeof r[9] === "string" ? r[9] : "");
+        if (r[13] !== null && r[13] !== undefined)
+            internalsFor(frame).responseRefresh = {generation, value:r[13]};
         if (typeof r[11] === "string") frameBasePolicies.set(frame,r[11]);
         loadFrameResource(frame, body, r[1], finalURL, generation, r[6] || "", r[7]);
     }
@@ -6402,6 +6446,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (typeof response[10] === "string") frameResponseOrigins.set(element,{url:target,origin:response[10]});
             else frameResponseOrigins.delete(element);
             frameResponsePolicies.set(element,typeof response[9] === "string" ? response[9] : "");
+            if (response[13] !== null && response[13] !== undefined)
+                internalsFor(element).responseRefresh = {generation, value:response[13]};
             if (typeof response[11] === "string") frameBasePolicies.set(element,response[11]);
             embeddedChildren(element);
             if (/^about:blank(?:[?#]|$)/.test(target))
@@ -6630,6 +6676,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (generation !== documentStreamGeneration) return;
         // Opening a writer keeps this Document and its page showing state.
         if (!pageShowing) showPage();
+        if (!realmRootFrame) scheduleDeclarativeRefresh(g.document);
         return true;
     };
     trust.writerMayCompleteLoad = function () {
@@ -9643,6 +9690,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.hideConnectedNonce(ids[i]);
             if (name === "script") maybeRunScript(element);
             else if (name === "link") maybeLoadStylesheet(element);
+            else if (name === "meta") __dom_meta_refresh(ids[i]);
             else if (name === "option" || name === "selectedcontent") {
                 if (deferredScriptRuns !== null) deferredScriptRuns.push(() => selectPostConnection(element));
                 else selectPostConnection(element);
@@ -52765,6 +52813,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.cancelNavigation = function () {
         if (unloadCounter) return false;
+        const flags = internalsFor(g.document);
+        if (flags.refreshRequest) {
+            const refresh = flags.refreshRequest;
+            flags.refreshRequest = undefined;
+            if (refresh.started && refresh.delay) {
+                topWindowState.timerIds.delete(refresh);
+                timers.q = timers.q.filter(task => task.id !== refresh);
+            }
+        }
         const frame = realmRootFrame && trustOf(cfg.parentWindow)?.frameHasPendingNavigation(realmRootFrame,true);
         const pending = !!(frame || trust.navigation || scriptNavigation || navigationController.pendingLoad());
         navigationController.interrupt();

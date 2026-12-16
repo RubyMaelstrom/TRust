@@ -5179,8 +5179,23 @@ impl Dom {
         }
     }
 
+    /// HTML #attr-meta-http-equiv-refresh applies on insertion into
+    /// a document tree. Neither a shadow tree nor template contents
+    /// qualifies just by sharing a document with the insertion target.
+    pub(crate) fn refresh_meta_content(&self, id: NodeId) -> Option<&str> {
+        (self.tag_name(id) == Some("meta")
+            && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+            && self
+                .attr(id, "http-equiv")
+                .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            && self.owner_document(id) == Some(self.tree_scope(id)))
+        .then(|| self.attr(id, "content"))
+        .flatten()
+        .filter(|content| !content.is_empty())
+    }
+
     /// Resources among the inserted roots' shadow-including inclusive
-    /// descendants in tree order, for HTML's script, link and base steps.
+    /// descendants in tree order, for HTML's resource and metadata steps.
     pub(crate) fn connected_insertion_resources(
         &self,
         roots: impl IntoIterator<Item = NodeId>,
@@ -5204,6 +5219,9 @@ impl Dom {
                 match self.tag_name(id) {
                     Some("script") if active && !self.started_scripts.contains(&id) => out.push(id),
                     Some("link" | "base") if active => out.push(id),
+                    Some("meta") if active && self.refresh_meta_content(id).is_some() => {
+                        out.push(id)
+                    }
                     Some("option" | "selectedcontent")
                         if self
                             .selected_content_owner(id)
@@ -29939,14 +29957,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             }
             // HTML #attr-meta-http-equiv-refresh runs on insertion into the
             // document tree, before a custom element's connection reactions.
-            if dom.tag_name(node) == Some("meta")
-                && dom.namespace_uri(node) == Some(HTML_NAMESPACE)
-                && dom.tree_scope(node) == effects.document
-                && dom
-                    .attr(node, "http-equiv")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("refresh"))
-                && let Some(content) = dom.attr(node, "content").filter(|value| !value.is_empty())
-            {
+            if let Some(content) = dom.refresh_meta_content(node) {
                 effects
                     .items
                     .borrow_mut()

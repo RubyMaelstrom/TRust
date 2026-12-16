@@ -892,7 +892,7 @@ pub(crate) struct ParserRefresh {
 }
 
 impl ParserRefresh {
-    fn take_from_response(response: &mut Response) -> Self {
+    pub(crate) fn take_from_response(response: &mut Response) -> Self {
         // HTML #initialise-the-document-object processes the header with
         // the initial UTF-8 encoding, before HTML encoding detection.
         let directive = response.declarative_refresh.take().or_else(|| {

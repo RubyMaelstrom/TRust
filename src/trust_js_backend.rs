@@ -3893,8 +3893,8 @@ mod desktop {
     use crate::js::{FormSubmission, Outcome, PageCmd, PageEnv, PageEvt, PageHandle, PageHover};
     pub(super) use buffered_parser::{
         BufferedParser, ChildLoadDelay, host_buffered_parser_close, host_buffered_parser_open,
-        host_buffered_parser_reset, host_buffered_parser_write, host_stream_html,
-        retire_child_writer, start_child_load_delay,
+        host_buffered_parser_reset, host_buffered_parser_write, host_meta_refresh,
+        host_stream_html, retire_child_writer, start_child_load_delay,
     };
     use std::collections::HashSet;
 
@@ -20380,6 +20380,7 @@ host_functions! {
     ("__dom_template_document", 1, host_template_document, [0]),
     ("__dom_document_quirks", 1, host_document_quirks, [0]),
     ("__dom_document_encoding", 1, host_document_encoding, [0]),
+    ("__dom_meta_refresh", 1, guarded_meta_refresh, [0]),
     ("__dom_document_base", 3, host_document_base, [0]),
     ("__dom_document_domain", 2, guarded_document_domain, [0]),
     ("__document_decode", 4, host_document_decode, []),
@@ -21721,6 +21722,7 @@ node_access_guards! {
     guarded_modulepreload_link = host_modulepreload_link, [0], Invalidate;
     guarded_title_element = host_title_element, [0], Invalidate;
     guarded_document_title = host_document_title, [0], Invalidate;
+    guarded_meta_refresh = desktop::host_meta_refresh, [0], Invalidate;
 }
 
 /// Detaching a navigable's Document is its container's operation (HTML #destroy-a-child-
@@ -23784,6 +23786,7 @@ fn navigation_result_value<'s>(
     let referrer = details.referrer;
     // HTML #creating-a-policy-container-from-a-fetch-response: the response's
     // `Referrer-Policy` (Referrer Policy #parse-referrer-policy-from-header).
+    let refresh = crate::http::ParserRefresh::take_from_response(&mut details.response);
     let response_policy =
         crate::referrer_policy::ReferrerPolicy::from_headers(&details.response.headers)
             .map_or("", crate::referrer_policy::ReferrerPolicy::as_str);
@@ -23812,6 +23815,19 @@ fn navigation_result_value<'s>(
     let result = trust_js_fetch_result(details.response);
     let result = host_fetch_result_value(ctx, result);
     ctx.member_set(&result, "12", Value::Bool(crossed_origin))?;
+    // HTML #initialise-the-document-object processes Refresh before
+    // any meta directive. Carry the response policy to the new Document.
+    let refresh = if let Some(directive) = refresh.directive {
+        ctx.make_array(vec![
+            ctx.string(directive.url.to_string()),
+            Value::Num(directive.delay.as_secs_f64() * 1000.),
+        ])
+    } else if !refresh.allow_meta {
+        Value::Bool(false)
+    } else {
+        Value::Null
+    };
+    ctx.member_set(&result, "13", refresh)?;
     if !content_policies.is_empty() {
         let policies = serde_json::to_string(&content_policies).expect("base policies serialize");
         ctx.member_set(&result, "11", ctx.string(policies))?;
@@ -44887,6 +44903,58 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_meta_refresh_freezes_the_first_successful_document_tree_target_at_insertion() {
+        // HTML #shared-declarative-refresh-steps. Inert content, shadow
+        // metadata and failed parses cannot claim the Document's flag.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const holder = document.createElement("div");
+            holder.attachShadow({mode:"open"}).innerHTML='<meta http-equiv="refresh" content="0; url=/shadow">';
+            document.body.append(holder);
+            const base = document.createElement("base");
+            base.href="https://example.org/assets/";
+            document.head.append(base);
+            const host = document.createElement("div");
+            host.innerHTML='<meta http-equiv=refresh content="0;url=javascript:void(0)">'+
+                '<meta http-equiv=ReFrEsH content="0;url=next"><meta http-equiv=refresh content="0;url=/ignored">';
+            document.body.append(host);
+            const before = __trust.takeNavigation();
+            base.href="https://example.org/other/";
+            host.remove();
+            __trust.completeDocumentLoad();
+            return [before===null,__trust.navigationReplaces(),__trust.takeNavigation()].join("|");
+        })()"#
+            ),
+            "true|true|https://example.org/assets/next"
+        );
+    }
+
+    #[test]
+    fn dynamic_meta_refresh_after_load_is_cancellable_and_owns_no_public_timeout_id() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            __trust.completeDocumentLoad();
+            const before = setTimeout(()=>{},10000);
+            document.body.insertAdjacentHTML("beforeend",'<meta http-equiv=refresh content="1;url=/next">');
+            const after = setTimeout(()=>{},10000);
+            const due = __trust.nextDeadline();
+            clearTimeout(before);clearTimeout(after);
+            const same = due !== null && due === __trust.nextDeadline();
+            window.stop();
+            return [after===before+1,same,__trust.nextDeadline()===null,__trust.takeNavigation()===null].join("|");
+        })()"#
+            ),
+            "true|true|true|true"
+        );
+    }
+
+    #[test]
     fn detached_document_writers_have_separate_live_parsers_and_no_scripting() {
         let mut engine = platform_engine_with_body();
         eval(
@@ -53284,7 +53352,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 312, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 313, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

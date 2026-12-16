@@ -628,9 +628,7 @@ impl BufferedParser {
                     }
                 }
                 Effect::MetaRefresh(content) => {
-                    if self.child_context.is_none() {
-                        register_meta_refresh(ctx, &content);
-                    }
+                    register_meta_refresh(ctx, self.document, &content);
                 }
                 Effect::Link(node) => {
                     let _ = host_call_trust(ctx, "parserLoadLink", &[Value::Num(node as f64)]);
@@ -1537,6 +1535,16 @@ pub(super) fn run(
             ..ParserProgress::default()
         };
     }
+    if page
+        .engine
+        .host::<HostState>()
+        .and_then(|s| s.parser.refresh.as_ref())
+        .is_some_and(|refresh| refresh.directive.is_some() || !refresh.allow_meta)
+    {
+        page.engine.scope(|ctx| {
+            let _ = host_call_trust(ctx, "reserveDeclarativeRefresh", &[]);
+        });
+    }
     let result = loop {
         let result = drive(page, &parser, receiver, events, input.as_mut(), env);
         let Some(next) = page
@@ -1569,20 +1577,45 @@ pub(super) fn run(
     result
 }
 
-fn register_meta_refresh(ctx: &mut Ctx<'_>, content: &str) {
-    let Some((root, encoding)) = ctx.host::<HostState>().and_then(|state| {
-        let refresh = state.parser.refresh.as_ref()?;
-        if !refresh.allow_meta || refresh.directive.is_some() {
+pub(in crate::trust_js_backend) fn host_meta_refresh<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let (document, content) = {
+        let dom = host_dom(ctx);
+        let dom = dom.borrow();
+        let Some(node) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Undefined);
+        };
+        let Some(content) = dom.refresh_meta_content(node) else {
+            return Ok(Value::Undefined);
+        };
+        (dom.tree_scope(node), content.to_owned())
+    };
+    register_meta_refresh(ctx, document, &content);
+    Ok(Value::Undefined)
+}
+
+fn register_meta_refresh(ctx: &mut Ctx<'_>, root: usize, content: &str) {
+    let Some((context, encoding, frontend)) = ctx.host::<HostState>().and_then(|state| {
+        let dom = state.dom.borrow();
+        let context = node_window_context(state, &dom, root)?;
+        let frontend = root == dom.document() && state.parser.refresh.is_some();
+        if frontend
+            && state
+                .parser
+                .refresh
+                .as_ref()
+                .is_some_and(|r| !r.allow_meta || r.directive.is_some())
+        {
             return None;
         }
-        let dom = state.dom.borrow();
-        let root = dom.document();
-        Some((root, dom.document_encoding(root)))
+        Some((context, dom.document_encoding(root), frontend))
     }) else {
         return;
     };
-    let Some(document_url) = host_call_trust(ctx, "parserRefreshDocumentURL", &[])
-        .ok()
+    let Some(document_url) = call_trust_in_context(ctx, context, "parserRefreshDocumentURL", &[])
         .and_then(|value| ctx.coerce_string(&value).ok())
         .map(|url| url.to_string())
         .and_then(|url| url::Url::parse(&url).ok())
@@ -1591,8 +1624,7 @@ fn register_meta_refresh(ctx: &mut Ctx<'_>, content: &str) {
     };
     // Use the live Document's base at insertion, after any preceding source
     // base element or same-document URL change during a blocking script.
-    let base = host_call_trust(ctx, "resourceBaseURL", &[Value::Num(root as f64)])
-        .ok()
+    let base = call_trust_in_context(ctx, context, "resourceBaseURL", &[Value::Num(root as f64)])
         .and_then(|value| ctx.coerce_string(&value).ok())
         .and_then(|url| url::Url::parse(&url).ok())
         .unwrap_or_else(|| document_url.clone());
@@ -1602,11 +1634,21 @@ fn register_meta_refresh(ctx: &mut Ctx<'_>, content: &str) {
         &base,
         encoding,
     );
-    if let Some(refresh) = ctx
-        .host_mut::<HostState>()
-        .and_then(|state| state.parser.refresh.as_mut())
-    {
-        refresh.directive = directive;
+    let Some(directive) = directive else {
+        return;
+    };
+    if frontend {
+        if let Some(refresh) = ctx
+            .host_mut::<HostState>()
+            .and_then(|state| state.parser.refresh.as_mut())
+        {
+            refresh.directive = Some(directive);
+            let _ = call_trust_in_context(ctx, context, "reserveDeclarativeRefresh", &[]);
+        }
+    } else {
+        let url = ctx.string(directive.url.to_string());
+        let delay = Value::Num(directive.delay.as_secs_f64() * 1000.);
+        let _ = call_trust_in_context(ctx, context, "installDeclarativeRefresh", &[url, delay]);
     }
 }
 
