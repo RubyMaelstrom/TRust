@@ -1107,6 +1107,10 @@ pub(super) fn control<'s>(
         "start" => player.start(),
         "play" => player.play(),
         "pause" => player.pause(),
+        "cue" => player.set_cue_deadline(a.as_num_opt().filter(|t| t.is_finite()).map(|t| {
+            // Never fire just *before* a fractional microsecond boundary.
+            (t * 1_000_000.).ceil() as i64
+        })),
         "seek" => player.seek(seconds_to_micros(number(&a)), flag(&b)),
         "volume" => player.set_volume(number(&a) as f32, flag(&b)),
         "rate" => player.set_rate(number(&a), flag(&b)),
@@ -1232,6 +1236,10 @@ pub(super) fn dispatch(
             Event::Playing => args[1] = string("playing"),
             Event::SeekDone(time) => {
                 args[1] = string("seeked");
+                args[2] = TrustValue::Num(micros_to_seconds(time));
+            }
+            Event::Cue(time) => {
+                args[1] = string("cue");
                 args[2] = TrustValue::Num(micros_to_seconds(time));
             }
             Event::Time(time) => {

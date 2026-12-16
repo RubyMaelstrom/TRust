@@ -94,6 +94,8 @@ pub enum Event {
     /// The current playback position while playing, every 250 ms (HTML
     /// fires `timeupdate` every 15 to 250 ms; Chrome and Firefox use 250).
     Time(Micros),
+    /// A text track boundary. Independent of the timeupdate event throttle.
+    Cue(Micros),
     /// Playback reached the end of the media resource.
     Ended,
     /// Encrypted media waits for a key no session has (EME #wait-for-key).
@@ -130,6 +132,7 @@ pub struct Options {
 }
 
 enum Command {
+    Cue(Option<Micros>),
     Play,
     Pause,
     Seek { time: Micros, fast: bool },
@@ -277,6 +280,13 @@ impl Player {
 
     pub fn seek(&self, time: Micros, fast: bool) {
         self.command(Command::Seek { time, fast });
+    }
+
+    /// HTML #time-marches-on. Only the next cue boundary is armed. The
+    /// playback clock stops with the sinks, including stalls, pauses and
+    /// seeks. No independent timer needs to poll the page or wake it up.
+    pub(crate) fn set_cue_deadline(&self, deadline: Option<Micros>) {
+        self.command(Command::Cue(deadline));
     }
 
     pub fn set_volume(&self, volume: f32, muted: bool) {
@@ -522,6 +532,7 @@ struct Control {
     /// did not state.
     end_seen: Micros,
     last_time_event: std::time::Instant,
+    cue_deadline: Option<Micros>,
     /// The media element's keys (Encrypted Media Extensions).
     keys: Option<super::eme::KeyRing>,
     /// Wakes the control thread when keys arrive.
@@ -599,6 +610,7 @@ impl Control {
             rate: (1.0, true),
             end_seen: 0,
             last_time_event: std::time::Instant::now(),
+            cue_deadline: None,
             keys: None,
             key_waker: waker,
             waiting_for_key: false,
@@ -776,6 +788,7 @@ impl Control {
 
     fn apply(&mut self, command: Command) {
         match command {
+            Command::Cue(deadline) => self.cue_deadline = deadline,
             Command::Play => {
                 self.playing = true;
                 if self.ended {
@@ -1216,6 +1229,10 @@ impl Control {
             return;
         }
         let now = self.shared.clock.now();
+        if self.shared.clock.running() && self.cue_deadline.is_some_and(|at| at <= now) {
+            self.cue_deadline = None;
+            self.emit(Event::Cue(now));
+        }
         let audio_eos = self.audio.as_ref().is_none_or(|a| a.end_of_stream);
         let video_eos = self.video.as_ref().is_none_or(|v| v.end_of_stream);
         let audio_queued = self
@@ -1362,7 +1379,19 @@ impl Control {
             let mut woken = flag.lock().unwrap_or_else(|e| e.into_inner());
             if !*woken {
                 let timeout = if self.playing && !self.ended {
-                    Duration::from_millis(100)
+                    // Aim for the 20ms cue accuracy of HTML #time-marches-on.
+                    // A frozen audio clock must not turn the deadline into
+                    // a spin loop while the output device is catching up.
+                    let mut wait = Duration::from_millis(100);
+                    if let Some(at) = self.cue_deadline
+                        && self.shared.clock.running()
+                        && self.rate.0 > 0.
+                    {
+                        let delta = at.saturating_sub(self.shared.clock.now()) as f64;
+                        let us = (delta / self.rate.0).clamp(2_000., 100_000.) as u64;
+                        wait = Duration::from_micros(us);
+                    }
+                    wait
                 } else {
                     Duration::from_secs(3600)
                 };

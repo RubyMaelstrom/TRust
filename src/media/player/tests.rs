@@ -239,3 +239,28 @@ fn frames_and_ends_from_before_a_seek_do_not_stand_for_it() {
     assert!(sink.seek_ready());
     assert_eq!(surface.current().unwrap().0.pts, 700_000);
 }
+
+#[test]
+fn cue_deadline_waits_for_playback_then_fires_once_and_can_be_replaced() {
+    let (player, events) = open("av1_mp3.mp4");
+    let mut seen = Vec::new();
+    wait_for(&events, &mut seen, Duration::from_secs(10), |e| {
+        *e == Event::ReadyState(ReadyState::EnoughData)
+    });
+    player.set_cue_deadline(Some(0));
+    player.set_cue_deadline(Some(40_000));
+    player.set_cue_deadline(None);
+    player.set_cue_deadline(Some(90_000));
+    player.play();
+    wait_for(&events, &mut seen, Duration::from_secs(10), |e| {
+        *e == Event::Ended
+    });
+    let times: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Cue(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(&times[..], [t] if *t >= 90_000), "{times:?}");
+}

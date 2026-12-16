@@ -1042,3 +1042,108 @@ fn an_element_rerouted_into_web_audio_is_heard_in_the_graph() {
         "InvalidStateError,TypeError|true|0|0|false"
     );
 }
+
+#[test]
+fn text_track_cue_events_follow_playback_seeks_and_live_edits() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(&mut engine, r#"
+        const video = document.createElement('video'), owner = document.createElement('track');
+        video.muted = true;
+        video.src = 'av1_mp3.mp4';
+        owner.kind = 'captions';
+        owner.src = 'data:text/vtt,' + encodeURIComponent('WEBVTT\n\n00:00.060 --> 00:00.135\nHello\n\n00:00.550 --> 00:00.880\nThere');
+        video.append(owner);
+        document.body.append(video);
+        const track = owner.track;
+        track.mode = 'hidden';
+        track.oncuechange = () => log.push('track');
+        owner.oncuechange = () => log.push('element');
+        video.onseeked = () => log.push('seeked');
+    "#, "hidden track").unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "owner.readyState === 2 && video.readyState >= 3",
+    );
+    eval(
+        &mut engine,
+        r#"
+        const a = track.cues[0], b = track.cues[1];
+        a.pauseOnExit = true;
+        for (const cue of [a,b]) {
+            cue.onenter = () => log.push('enter ' + cue.text);
+            cue.onexit = () => log.push('exit ' + cue.text);
+        }
+        video.play();
+    "#,
+        "short cue",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "video.paused && log.includes('exit Hello')",
+    );
+    let events = string_value(&mut engine, "log.join('|')");
+    // If a delayed task observes both boundaries, cuechange fires once.
+    assert!(
+        matches!(
+            events.as_str(),
+            "enter Hello|track|element|exit Hello|track|element"
+                | "enter Hello|exit Hello|track|element"
+        ),
+        "{events}"
+    );
+    eval(
+        &mut engine,
+        "log.length = 0; video.currentTime = 0.63;",
+        "seek",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('seeked')");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[log.join('|'),track.activeCues[0] === b].join()"
+        ),
+        "enter There|track|element|seeked,true"
+    );
+    eval(
+        &mut engine,
+        "log.length = 0; b.startTime = 1; a.endTime = 0.7; track.mode='showing';",
+        "edit",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "log.includes('enter Hello')",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[track.cues[0]===a, track.activeCues[0]===a].join()"
+        ),
+        "true,true"
+    );
+    eval(&mut engine, "owner.remove()", "remove").unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[video.textTracks.length,track.activeCues.length].join()"
+        ),
+        "0,0"
+    );
+    eval(&mut engine, "video.append(owner)", "reattach").unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(string_value(&mut engine, "track.activeCues.length"), "1");
+    eval(&mut engine, "video.load()", "reload").unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(string_value(&mut engine, "track.activeCues.length"), "0");
+}

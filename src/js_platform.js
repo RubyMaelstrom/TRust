@@ -12670,7 +12670,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 preservesPitch: true, defaultStart: 0, showPoster: true, canAutoplay: true,
                 textTrackChangePending: false, textTracks: null, audioTracks: null, videoTracks: null,
                 tracks: [], element, blockedOnParser: false, didPerformTrackSelection: false,
-                pendingTextTracks: [],
+                pendingTextTracks: [], pendingReady: null, waitingToPlay: false,
+                lastCueTime: null, nextCue: Infinity, armedCue: Infinity,
                 // Inline playback state.
                 player: -1, readyState: HAVE_NOTHING, paused: true, seeking: false, ended: false,
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
@@ -12799,7 +12800,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function syncPlaying(element, state) {
         noteMediaAudible(element, state);
         if (state.player < 0) return;
-        mediaControl(element, state, state.paused || state.ended ? "pause" : "play");
+        state.waitingToPlay = !state.paused && !state.ended && !textTracksReady(state);
+        mediaControl(element, state, state.paused || state.ended || state.waitingToPlay ? "pause" : "play");
         updateControls(element, state);
     }
     // The current playback position for script: the player's clock while
@@ -12928,6 +12930,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // which is initialized before any author script can invoke this path.
         imageMicrotask(function () {
             if (state.generation !== generation) return;
+            if (!state.blockedOnParser) populatePendingTextTracks(element, state);
             const src = element.getAttribute("src");
             const firstSource = state.provider === null && src === null
                 ? Array.from(element.children).find(e => e.localName === "source") || null : null;
@@ -13108,6 +13111,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.player = id;
         state.candidate = candidate;
         mediaPlayers.set(id, element);
+        state.armedCue = Infinity;
+        armCueClock(element, state, state.nextCue);
         if (state.cdm >= 0) __eme("attach", state.cdm, id);
         sendVolume(element, state);
         mediaControl(element, state, "rate", state.playbackRate, state.preservesPitch);
@@ -13131,6 +13136,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function loadMediaElement(element) {
         const state = mediaState(element);
         const generation = ++state.generation;
+        state.textTrackChangePending = false;
+        state.pendingTextTracks = [];
+        state.pendingReady = null;
+        state.waitingToPlay = false;
         if (!inlineMedia) rememberMediaFailure(nodeIds.get(element), false);
         state.waitingForSource = false;
         // Pending play promises are settled at once (step 4).
@@ -13143,6 +13152,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             closePlayer(element, state);
             forgetMediaTracks(element, state);
             state.readyState = HAVE_NOTHING;
+            resetTextTrackClock(element, state);
             if (!state.paused) {
                 state.paused = true;
                 rejectPlayPromises(takePlayPromises(state), "AbortError", "The play() request was interrupted by a new load request");
@@ -13181,11 +13191,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     // #internal-pause-steps
-    function internalPauseSteps(element, state) {
+    function internalPauseSteps(element, state, atCue = false) {
         state.canAutoplay = false;
         if (!state.paused) {
+            const time = atCue ? state.position : currentPosition(element, state);
             state.paused = true;
-            notePlayed(state, state.playedFrom === null ? state.position : state.playedFrom, currentPosition(element, state));
+            notePlayed(state, state.playedFrom === null ? time : state.playedFrom, time);
             state.playedFrom = null;
             const promises = takePlayPromises(state);
             queueMediaTask(element, state, function () {
@@ -13195,8 +13206,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             });
             syncPlaying(element, state);
         }
-        // Official playback position := current playback position.
-        state.position = currentPosition(element, state);
+        if (!atCue && !state.showPoster && !state.seeking) timeMarchesOn(element, state, true);
     }
     // #internal-play-steps
     function internalPlaySteps(element, state) {
@@ -13218,6 +13228,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         state.canAutoplay = false;
         resumeDeferredFetch(element, state);
+        armCueClock(element, state, state.nextCue);
         syncPlaying(element, state);
     }
     // #dom-media-seek
@@ -13246,6 +13257,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.ended = true;
         noteMediaAudible(element, state);
         if (Number.isFinite(state.duration)) state.position = state.duration;
+        timeMarchesOn(element, state, true);
         if (!state.paused) notePlayed(state, state.playedFrom === null ? state.position : state.playedFrom, state.position);
         state.playedFrom = null;
         queueMediaTask(element, state, function () {
@@ -13258,11 +13270,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             fireMediaEvent(element, "ended");
         });
     }
+    // HTML #the-text-tracks-are-ready: a frame can be shown while
+    // loading, but cannot advance until parser-selected tracks settle.
+    function textTracksReady(state) {
+        return !state.blockedOnParser && state.pendingTextTracks.length === 0;
+    }
+    function resumeAfterTextTracks(element, state) {
+        if (!textTracksReady(state)) return;
+        if (state.pendingReady !== null) setReadyState(element, state, state.pendingReady);
+        if (state.waitingToPlay) syncPlaying(element, state);
+    }
     // #ready-states: the steps for a ready state change.
     function setReadyState(element, state, next) {
+        if (next > HAVE_CURRENT_DATA && !textTracksReady(state)) {
+            state.pendingReady = next;
+            next = HAVE_CURRENT_DATA;
+        } else state.pendingReady = null;
         const previous = state.readyState;
         if (previous === next) return;
         state.readyState = next;
+        if (next === HAVE_NOTHING) resetTextTrackClock(element, state);
         if (state.network === NETWORK_EMPTY) return;
         if (previous === HAVE_NOTHING && next === HAVE_METADATA) {
             queueFire(element, state, "loadedmetadata");
@@ -13391,10 +13418,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.videoHeight = b;
             if (state.readyState !== HAVE_NOTHING) queueFire(element, state, "resize");
             return;
+        case "cue":
         case "time":
-            if (state.seeking || state.paused) return;
-            state.position = a;
-            timeMarchesOn(element, state);
+            if (kind === "cue") state.armedCue = Infinity;
+            if (state.seeking || state.paused || state.ended || state.showPoster) return;
+            state.position = Math.max(state.position, a);
+            timeMarchesOn(element, state, true);
+            if (kind === "cue") {
+                // A racing seek or edit may have chosen a new deadline.
+                armCueClock(element, state, state.nextCue);
+                return;
+            }
             queueFire(element, state, "timeupdate");
             updateControls(element, state);
             return;
@@ -13402,6 +13436,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!state.seeking) return;
             state.seeking = false;
             state.position = a;
+            state.armedCue = Infinity;
             if (!state.paused) state.playedFrom = a;
             timeMarchesOn(element, state);
             queueFire(element, state, "timeupdate");
@@ -13925,6 +13960,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // starts loaded (#dom-media-addtexttrack).
         trackSlots.set(track, {kind: "TextTrack", trackKind: kind, label, language, id, dispatchType: "",
             readiness: element === null ? "loaded" : "not loaded", mode, cues: [], media: null,
+            live: [], sorted: null, cursor: 0,
             cueList: null, activeCueList: null, element});
         return track;
     }
@@ -13942,12 +13978,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // #text-track-cue-order within one track: start time, then end time
     // (latest first), then the order in which the cues were last added.
     function sortedCues(record) {
-        return record.cues.slice().sort(function (a, b) {
+        if (record.sorted !== null) return record.sorted;
+        const ordered = record.cues.slice().sort(function (a, b) {
             const left = trackSlots.get(a), right = trackSlots.get(b);
             if (left.startTime !== right.startTime) return left.startTime - right.startTime;
             if (left.endTime !== right.endTime) return right.endTime > left.endTime ? 1 : -1;
             return left.added - right.added;
         });
+        let exposeAll = true;
+        for (let i = 0; i < ordered.length; i++) {
+            const c = trackSlots.get(ordered[i]);
+            c.order = i;
+            if (c.endTime < 0) exposeAll = false;
+        }
+        // Cache the filtered view together with its exact source order.
+        // Indexed getters are frequently used to walk an entire transcript.
+        record.visibleCues = exposeAll ? ordered : ordered.filter(cue => trackSlots.get(cue).endTime >= 0);
+        record.sorted = ordered;
+        return ordered;
     }
     // The text track mode change steps (#pending-text-track-change-notification-flag).
     function textTrackModeChanged(track, record) {
@@ -13981,43 +14029,96 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (activeSnapshot !== null && activeSnapshot.has(cue)) return activeSnapshot.get(cue);
         return trackSlots.get(cue).active;
     }
-    // #time-marches-on at the official playback position (cues missed by
-    // a jump are not replayed: timeupdate fires from the player's reports).
-    function timeMarchesOn(element, state) {
-        const position = state.position;
-        const current = [], other = [];
-        const cueOrder = new Map();
+    function forgetCurrentCues(record) {
+        for (const cue of record.live) setCueActive(cue, false);
+        record.live = [];
+        record.cursor = 0;
+    }
+    function resetTextTrackClock(element, state) {
+        state.lastCueTime = null;
+        for (const track of mediaTextTracks(element, state)) forgetCurrentCues(trackSlots.get(track));
+        armCueClock(element, state, Infinity);
+    }
+    function armCueClock(element, state, next) {
+        state.nextCue = next;
+        if (state.player >= 0 && state.armedCue !== next) {
+            state.armedCue = next;
+            mediaControl(element, state, "cue", next);
+        }
+    }
+    // HTML #time-marches-on. Normal playback only visits active cues and
+    // newly crossed start boundaries. A seek or a change to the ordered
+    // list reestablishes the cursor without replaying skipped cues.
+    function timeMarchesOn(element, state, playback = false) {
+        const position = state.position, last = state.lastCueTime;
+        const advancing = playback && last !== null && position >= last;
+        state.lastCueTime = position;
+        if (advancing && position < state.nextCue) return;
         const tracks = mediaTextTracks(element, state);
-        tracks.forEach(function (track) {
-            const record = trackSlots.get(track);
-            if (record.mode === "disabled") return;
-            for (const cue of sortedCues(record)) {
-                cueOrder.set(cue, cueOrder.size);
-                const cueRecord = trackSlots.get(cue);
-                (cueRecord.startTime <= position && cueRecord.endTime > position ? current : other).push(cue);
-            }
-        });
-        if (current.every(cue => trackSlots.get(cue).active) && !other.some(cue => trackSlots.get(cue).active)) return;
+        let next = Infinity, pause = false;
         const events = [], affected = [];
-        const prepare = function (type, cue, time) {
-            const track = trackSlots.get(cue).track;
-            events.push({type, cue, time, order: cueOrder.get(cue)});
-            if (!affected.includes(track)) affected.push(track);
-        };
-        for (const cue of other) {
-            const record = trackSlots.get(cue);
-            if (record.active) prepare("exit", cue, Math.max(record.endTime, record.startTime));
+        for (let i = 0; i < tracks.length; i++) {
+            const track = tracks[i], record = trackSlots.get(track);
+            if (record.mode === "disabled") continue;
+            const cues = sortedCues(record);
+            const active = [];
+            const before = events.length;
+            const prepare = (cue, c, type) => {
+                if (type === "exit" && c.pauseOnExit && advancing) pause = true;
+                events.push({type, cue, track: i, order: c.order,
+                    time: type === "enter" ? c.startTime : Math.max(c.startTime, c.endTime)});
+            };
+            // Active cues first, including on backwards seeks and edits.
+            for (const cue of record.live) {
+                const c = trackSlots.get(cue);
+                if (!c.active) continue;
+                if (c.startTime > position || c.endTime <= position) prepare(cue, c, "exit");
+                else {
+                    active.push(cue);
+                    next = Math.min(next, c.endTime);
+                }
+            }
+            let cursor = advancing ? record.cursor : 0;
+            while (cursor < cues.length) {
+                const cue = cues[cursor], c = trackSlots.get(cue);
+                if (c.startTime > position) {
+                    next = Math.min(next, c.startTime);
+                    break;
+                }
+                cursor++;
+                if (c.active) continue;
+                if (c.endTime > position) {
+                    active.push(cue);
+                    next = Math.min(next, c.endTime);
+                    prepare(cue, c, "enter");
+                } else if (advancing && c.startTime >= last) {
+                    // Both boundaries passed before this media task. A new
+                    // cue inserted by script has already gone through the
+                    // non-playback path and cannot enter this branch.
+                    prepare(cue, c, "enter");
+                    prepare(cue, c, "exit");
+                }
+            }
+            record.cursor = cursor;
+            if (!advancing && active.length > 1)
+                active.sort((a, b) => trackSlots.get(a).order - trackSlots.get(b).order);
+            record.live = active;
+            if (before !== events.length) affected.push(track);
         }
-        for (const cue of current) {
-            const record = trackSlots.get(cue);
-            if (!record.active) prepare("enter", cue, record.startTime);
+        armCueClock(element, state, next);
+        if (events.length === 0) return;
+        if (pause) internalPauseSteps(element, state, true);
+        events.sort((a, b) => a.time - b.time || a.track - b.track || a.order - b.order
+            || (a.type === "enter" ? 0 : 1) - (b.type === "enter" ? 0 : 1));
+        for (const event of events) {
+            queueMediaTask(element, state, () => fireMediaEvent(event.cue, event.type));
+            setCueActive(event.cue, event.type === "enter");
         }
-        events.sort((a, b) => a.time - b.time || a.order - b.order || (a.type === "enter" ? 0 : 1) - (b.type === "enter" ? 0 : 1));
-        for (const event of events) queueMediaTask(element, state, () => fireMediaEvent(event.cue, event.type));
-        affected.sort((a, b) => tracks.indexOf(a) - tracks.indexOf(b));
-        for (const track of affected) queueMediaTask(element, state, () => fireMediaEvent(track, "cuechange"));
-        for (const cue of current) setCueActive(cue, true);
-        for (const cue of other) setCueActive(cue, false);
+        for (const track of affected) queueMediaTask(element, state, function () {
+            fireMediaEvent(track, "cuechange");
+            const owner = trackSlots.get(track).element;
+            if (owner) fireMediaEvent(owner, "cuechange");
+        });
     }
     // A cue left its list (removeCue, or addCue to another track).
     function detachCue(cue, cueRecord) {
@@ -14025,6 +14126,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (track === null) return;
         const record = trackSlots.get(track);
         record.cues.splice(record.cues.indexOf(cue), 1);
+        record.sorted = record.visibleCues = null;
         cueRecord.track = null;
         setCueActive(cue, false);
         const media = trackMedia(record);
@@ -14054,13 +14156,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (record.mode === "disabled") return null;
             // The earliest possible position is the current playback position, 0.
             return record.cueList || (record.cueList = createCueList(
-                () => sortedCues(record).filter(cue => trackSlots.get(cue).endTime >= 0)));
+                () => { sortedCues(record); return record.visibleCues; }));
         }
         get activeCues() {
             const record = trackRecord(this, "TextTrack");
             if (record.mode === "disabled") return null;
             return record.activeCueList || (record.activeCueList = createCueList(
-                () => sortedCues(record).filter(cueWasActive)));
+                () => activeSnapshot === null ? record.live : sortedCues(record).filter(cueWasActive)));
         }
         // #dom-texttrack-addcue: every cue is a WebVTT cue, so the list's
         // rules for updating the text track rendering always match.
@@ -14073,10 +14175,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             cueRecord.track = this;
             cueRecord.added = ++cueAdditions;
             record.cues.push(cue);
+            // Appending a later cue to a live stream preserves the order,
+            // active set and cursor. Only the next wakeup can change.
+            const order = record.sorted;
+            const last = order && order.length ? trackSlots.get(order[order.length - 1]) : null;
+            if (order && cueRecord.endTime >= 0 && (!last || cueRecord.startTime > last.startTime ||
+                (cueRecord.startTime === last.startTime && cueRecord.endTime <= last.endTime))) {
+                cueRecord.order = order.length;
+                order.push(cue);
+                if (record.visibleCues !== order) record.visibleCues.push(cue);
+            } else record.sorted = record.visibleCues = null;
             const media = trackMedia(record);
-            if (media !== null) {
+            if (media !== null && record.mode !== "disabled") {
                 const state = mediaState(media);
-                if (!state.showPoster) timeMarchesOn(media, state);
+                if (!state.showPoster) {
+                    if (record.sorted && state.lastCueTime === state.position && cueRecord.startTime > state.position)
+                        armCueClock(media, state, Math.min(state.nextCue, cueRecord.startTime));
+                    else timeMarchesOn(media, state);
+                }
             }
         }
         removeCue(cue) {
@@ -14110,7 +14226,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A cue's times changed: its media element's text tracks are re-evaluated.
     function cueTimesChanged(cueRecord) {
         if (cueRecord.track === null) return;
-        const media = trackMedia(trackSlots.get(cueRecord.track));
+        const track = trackSlots.get(cueRecord.track);
+        track.sorted = track.visibleCues = null;
+        const media = trackMedia(track);
         if (media === null) return;
         const state = mediaState(media);
         if (!state.showPoster) timeMarchesOn(media, state);
@@ -14526,7 +14644,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function setTextTrackMode(track, record, value) {
         if (record.mode === value) return;
         record.mode = value;
-        if (value === "disabled") for (const cue of record.cues) setCueActive(cue, false);
+        if (value === "disabled") forgetCurrentCues(record);
         textTrackModeChanged(track, record);
         if (record.element) {
             startTrackProcessing(record.element);
@@ -14567,15 +14685,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function populatePendingTextTracks(media, state) {
         for (const track of mediaTextTracks(media, state)) {
             const record = trackSlots.get(track);
-            if (record.mode !== "disabled" && record.readiness === "loading" && !state.pendingTextTracks.includes(track))
-                state.pendingTextTracks.push(track);
+            // "Await a stable state" runs in our microtask checkpoint.
+            // A default selected as the parser pops the media element has
+            // just queued that section. It is part of this pending list.
+            const starting = record.element && trackElementState(record.element).starting;
+            if (record.mode !== "disabled" && (record.readiness === "loading" || starting)
+                && !state.pendingTextTracks.includes(track)) state.pendingTextTracks.push(track);
         }
     }
     function removePendingTextTrack(track) {
         const record = trackSlots.get(track), media = trackMedia(record);
         for (const element of media ? [media] : []) {
-            const pending = mediaState(element).pendingTextTracks, index = pending.indexOf(track);
-            if (index >= 0) pending.splice(index, 1);
+            const state = mediaState(element), pending = state.pendingTextTracks, index = pending.indexOf(track);
+            if (index >= 0) {
+                pending.splice(index, 1);
+                resumeAfterTextTracks(element, state);
+            }
         }
     }
     // The text track readiness state changes (#text-track-readiness-state);
@@ -14604,7 +14729,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.url = null;
         trackURL(element);
         const track = trackTextTrack(element), record = trackSlots.get(track);
-        for (const cue of record.cues.slice()) detachCue(cue, trackSlots.get(cue));
+        forgetCurrentCues(record);
+        for (const cue of record.cues) trackSlots.get(cue).track = null;
+        record.cues.length = 0;
+        record.sorted = record.visibleCues = null;
+        record.stylesheets = [];
+        const media = trackMedia(record);
+        if (media && !mediaState(media).showPoster) timeMarchesOn(media, mediaState(media));
         abortTrackFetchOnChange(element);
         restartTrackProcessing(element);
     }
@@ -14623,7 +14754,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const state = trackElementState(element);
         const track = trackTextTrack(element), record = trackSlots.get(track);
         state.waiting = false;
+        state.starting = true;
         imageMicrotask(function () {
+            state.starting = false;
             setTrackReadiness(track, record, "loading");
             const url = trackURL(element);
             const parent = element.parentNode;
@@ -14653,7 +14786,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (text.length && text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
                     const parsed = parseWebVTTFile(text);
                     if (parsed === null) { fail(); return; }
+                    // One resource task introduces this complete batch. Order
+                    // it once, then publish all active flags before load.
+                    record.stylesheets = parsed.stylesheets;
+                    record.sorted = record.visibleCues = null;
                     for (const cue of parsed.cues) addParsedCue(track, record, cue);
+                    const media = trackMedia(record);
+                    if (media && !mediaState(media).showPoster) timeMarchesOn(media, mediaState(media));
                     setTrackReadiness(track, record, "loaded");
                     dispatch(element, createTrustedEvent(Event, "load"), false);
                     trackProcessingWait(element);
@@ -14735,11 +14874,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cueRecord.track = track;
         cueRecord.added = ++cueAdditions;
         record.cues.push(cue);
-        const media = trackMedia(record);
-        if (media !== null) {
-            const state = mediaState(media);
-            if (!state.showPoster) timeMarchesOn(media, state);
-        }
     }
 
     // ---- WebVTT #file-parsing ------------------------------------------------
@@ -14937,7 +15071,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     }
                     // HTML #rules-for-parsing-floating-point-number-values over
                     // the validated form [-]digits[.digits].
-                    number = Number(linepos);
+                    number = Number(linepos) || 0; // HTML floating-point conversion excludes −0.
                     if (!Number.isFinite(number)) continue;
                 }
                 if (linealign === "start") cue.lineAlign = "start";
@@ -14991,12 +15125,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 });
                 startTrackProcessing(element);
             } else {
+                forgetCurrentCues(trackSlots.get(track));
                 const pending = state.pendingTextTracks, index = pending.indexOf(track);
                 if (index >= 0) pending.splice(index, 1);
+                resumeAfterTextTracks(media, state);
                 queueMediaTask(media, state, function () {
                     dispatch(list, createTrustedEvent(TrackEvent, "removetrack", {track}), false);
                 });
             }
+            if (!state.showPoster) timeMarchesOn(media, state);
         }
     }
     // A media element the HTML parser created: blocked on the parser until
@@ -15019,6 +15156,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             honorUserPreferences(media, state);
             populatePendingTextTracks(media, state);
             state.blockedOnParser = false;
+            resumeAfterTextTracks(media, state);
             // HTML #media-elements: inserted into a document with networkState
             // NETWORK_EMPTY, the element runs its resource selection
             // algorithm; its source children are in place by now.
