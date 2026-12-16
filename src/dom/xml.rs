@@ -32,6 +32,7 @@ impl Dom {
     pub fn parse_xml_document_into(&mut self, source: &str, content_type: &str) -> NodeId {
         let doc = self.create_document(content_type);
         self.populate_xml_document_or_error(doc, source);
+        self.prepare_inert_scripts(doc);
         doc
     }
 
@@ -65,7 +66,7 @@ impl Dom {
     /// Populate `doc`; an XML well-formedness or namespace well-formedness
     /// error leaves only a parsererror element describing it (HTML
     /// #dom-domparser-parsefromstring; #read-xml may report errors inline).
-    fn populate_xml_document_or_error(&mut self, doc: NodeId, source: &str) {
+    pub(super) fn populate_xml_document_or_error(&mut self, doc: NodeId, source: &str) {
         if let Err(error) = self.populate_xml_document(doc, source) {
             let children: Vec<_> = self.child_iter(doc).collect();
             for child in children {

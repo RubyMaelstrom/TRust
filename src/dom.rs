@@ -4709,21 +4709,28 @@ impl Dom {
         }
         let mut dom = parser.one(StrTendril::from(html)).into_inner();
         if !scripting {
-            // HTML #prepare-the-script-element sets "already started"
-            // before the disabled-scripting check. Preserve that state
-            // through adoption and cloning. An empty or non-script data
-            // block, or a script in template contents, did not reach it.
-            let scripts: Vec<_> = dom
-                .nodes
-                .ids()
-                .filter(|&node| {
-                    dom.tag_name(node) == Some("script") && dom.preparable_script(node).is_some()
-                })
-                .collect();
-            dom.started_scripts.extend(scripts);
+            dom.prepare_inert_scripts(dom.document());
         }
         dom.settle_parsed_selections();
         dom
+    }
+
+    // HTML #the-script-element and #prepare-the-script-element. The
+    // XML parser with scripting support disabled does not set a parser
+    // document. The ordinary post-connection and children-changed steps
+    // still mark eligible scripts started before the disabled-scripting
+    // check. Carry that flag through cloning and adoption, as for HTML.
+    // Walk just this new tree, excluding template contents and leaving
+    // empty scripts and non-script data blocks eligible for later edits.
+    fn prepare_inert_scripts(&mut self, document: NodeId) {
+        let mut scripts = Vec::new();
+        self.visit_shadow_including_subtree(document, |node| {
+            if self.tag_name(node) == Some("script") && self.preparable_script(node).is_some() {
+                scripts.push(node);
+            }
+            true
+        });
+        self.started_scripts.extend(scripts);
     }
 
     /// HTML §7.5.5 “Loading text documents”: a no-quirks HTML document with
@@ -13926,7 +13933,8 @@ impl Dom {
         base: &str,
         content_type: &str,
     ) {
-        let document = self.parse_xml_document_into(source, content_type);
+        let document = self.create_document(content_type);
+        self.populate_xml_document_or_error(document, source);
         self.install_frame_root(frame, document, base);
     }
 

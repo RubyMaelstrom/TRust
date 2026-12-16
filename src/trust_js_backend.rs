@@ -46109,6 +46109,32 @@ mod tests {
     }
 
     #[test]
+    fn inert_xml_scripts_cannot_restart_on_import_adoption_or_cloning() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const log=window.scriptLog=[];
+            const parse=(s,type="application/xml")=>new DOMParser().parseFromString(s,type);
+            for (const ns of ["http://www.w3.org/1999/xhtml","http://www.w3.org/2000/svg"]) {
+                const d=parse('<root xmlns:s="'+ns+'"><s:script>scriptLog.push("bad")</s:script></root>');
+                const script=d.documentElement.firstChild;
+                document.body.append(script.cloneNode(true), document.importNode(script,true),document.adoptNode(script));
+                const empty=parse('<script xmlns="'+ns+'"/>').documentElement;
+                document.body.append(empty);
+                empty.textContent='scriptLog.push("ok")';
+            }
+            const foo=parse("<html xmlns='http://www.w3.org/1999/xhtml'><foo--/></html>").documentElement.firstChild;
+            try { foo.innerHTML = 'x</foo--><!--y'; } catch (e) {log.push(e.name);}
+            return log.join();
+        })()"#
+            ),
+            "ok,ok,SyntaxError"
+        );
+    }
+
+    #[test]
     fn xml_documents_parse_fragments_as_xml_and_domparser_disables_scripting() {
         // HTML #fragment-parsing-algorithm-steps: an XML document's innerHTML,
         // outerHTML, insertAdjacentHTML and createContextualFragment use the
