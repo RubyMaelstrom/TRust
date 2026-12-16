@@ -3443,7 +3443,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function createTrustedEvent(C, type, opts) {
         const ev = C === PointerEvent ? createPlatformPointerEvent(type, opts)
             : C === MouseEvent ? createPlatformMouseEvent(type, opts, MouseEvent.prototype)
-            : eventDictionaries.has(C) ? createPlatformEvent(C, type, opts) : new C(type, opts);
+            : eventDictionaries.has(C) ? createPlatformEvent(C, type, opts)
+            : C === MessageEvent ? htmlEventsAPI.platformMessageEvent(type, opts) : new C(type, opts);
         messageApply(trustedEventAdd, trustedEvents, [ev]);
         if (ev instanceof MouseEvent && opts && opts.pageX !== undefined) {
             const state = messageApply(messageWeakGet, pointerEventSlots, [ev]) || pointerCreate(null);
@@ -4346,7 +4347,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return init;
     }
     function eventInit(init) {
-        const base = {};
+        const base = objectCreate(null);
         if (init !== null) {
             base.bubbles = !!init.bubbles;
             base.cancelable = !!init.cancelable;
@@ -4596,7 +4597,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const slots = isObject(value) ? apply(weakGet, internals, [value]) : undefined;
         return !!(slots && slots.errorEvent);
     };
-    g.__html_events_api = {MessageEvent, ErrorEvent, CloseEvent, SecurityPolicyViolationEvent, errorInformation, isErrorEvent};
+    // HTML #posting-messages and #message-ports fire events with the
+    // deserialized value itself. MessageEventInit.data has a default of
+    // null, but that dictionary conversion applies only to author calls.
+    function platformMessageEvent(type, init) {
+        const event = new MessageEvent(type);
+        if (!init) return event;
+        // The platform supplies own data fields and internal port lists.
+        // Do not consult author-defined dictionary members or iterators.
+        const fields = record(event).messageEvent;
+        const data = getOwn(init, "data");
+        if (data) fields.data = data.value;
+        const origin = getOwn(init, "origin"), source = getOwn(init, "source");
+        if (origin) fields.origin = origin.value;
+        if (source) fields.source = source.value;
+        const id = getOwn(init, "lastEventId"), ports = getOwn(init, "ports");
+        if (id) fields.lastEventId = id.value;
+        if (ports) fields.ports = freeze(ports.value);
+        return event;
+    }
+    g.__html_events_api = {platformMessageEvent, MessageEvent, ErrorEvent, CloseEvent, SecurityPolicyViolationEvent, errorInformation, isErrorEvent};
     })(globalThis);
     /*__HTML_EVENTS_END__*/
     const htmlEventsAPI = g.__html_events_api;
@@ -23498,24 +23518,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 for (const port of ports || []) {
                     if (port && typeof port === "object") internalsFor(port).frame = frame || null;
                 }
-                const ev = new MessageEvent("message", {
+                const ev = createTrustedEvent(MessageEvent, "message", {
                     data: message, origin: origin || "", source: receiverSource || source || g,
                     ports: ports || [],
                 });
                 internalsFor(ev).windowTargetSet = true; internalsFor(ev).frameTarget = frame || null;
-                g.dispatchEvent(ev);
+                dispatch(g, ev, false);
             });
         }, 0);
     }
     function postMessageToTop(message, source, ports, origin) {
         __queue_message_task(function () {
             runInFrame(null, function () {
-                const ev = new MessageEvent("message", {
+                const ev = createTrustedEvent(MessageEvent, "message", {
                     data: message, origin: origin || "", source: source || g,
                     ports: ports || [],
                 });
                 internalsFor(ev).windowTargetSet = true; internalsFor(ev).frameTarget = null;
-                g.dispatchEvent(ev);
+                dispatch(g, ev, false);
             });
         }, 0);
     }
@@ -55451,7 +55471,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             get onmessageerror() { return handlerValue(requirePort(this), "messageerror"); }
             set onmessageerror(handler) { setHandler(this, requirePort(this), "messageerror", handler); }
-            postMessage(data, options) {
+            postMessage(data, options = undefined) {
                 const slot = requirePort(this);
                 if (arguments.length === 0) throw new TypeError("MessagePort.postMessage requires a message");
                 const peer = native("peer", slot.id);
@@ -55467,14 +55487,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             get [Symbol.toStringTag]() { return "MessagePort"; }
         }
+        // HTML #message-channels. The two entangled endpoints are
+        // internal slots, shared between Window Realms of this agent.
+        // A prototype, a proxy and an object resembling a channel cannot
+        // supply them (Web IDL #dfn-attribute-getter).
+        const ChannelTypeError = TypeError;
+        function requireMessageChannel(value) {
+            const slot = apply(weakGet, adapter.slots, [value]);
+            if (!slot || !apply(own, slot, ["messageChannel"]))
+                throw new ChannelTypeError("Illegal MessageChannel invocation");
+            return slot.messageChannel;
+        }
         class MessageChannel {
             constructor() {
                 const ids = native("create");
-                this.port1 = new MessagePort(token, ids[0]);
-                this.port2 = new MessagePort(token, ids[1]);
+                apply(weakSet, adapter.slots, [this, {__proto__:null, messageChannel: [
+                    new MessagePort(token, ids[0]), new MessagePort(token, ids[1])
+                ]}]);
             }
+            get port1() { return requireMessageChannel(this)[0]; }
+            get port2() { return requireMessageChannel(this)[1]; }
             get [Symbol.toStringTag]() { return "MessageChannel"; }
         }
+        define(MessagePort, "length", {value: 0});
+        for (const name of ["onmessage", "onmessageerror", "postMessage", "start", "close"])
+            define(MessagePort.prototype, name, {enumerable: true});
+        for (const name of ["port1", "port2"])
+            define(MessageChannel.prototype, name, {enumerable: true});
         g.MessagePort = MessagePort;
         g.MessageChannel = MessageChannel;
 

@@ -54832,6 +54832,56 @@ mod tests {
     }
 
     #[test]
+    fn message_channel_accessors_and_message_event_data_in_both_globals() {
+        // HTML #message-channels, #posting-messages and #message-ports.
+        for worker in [false, true] {
+            let mut engine = if worker {
+                worker_platform_engine()
+            } else {
+                platform_engine()
+            };
+            let answer = string_value(
+                &mut engine,
+                r#"(()=>{
+                const descriptor=Object.getOwnPropertyDescriptor;
+                const p=MessageChannel.prototype, c=new MessageChannel(), tests=[];
+                const check=(ok,label)=>{ if(!ok) tests.push(label); };
+                for (const name of ["port1","port2"]) {
+                    const d=descriptor(p,name), port=c[name];
+                    check(!Object.hasOwn(c,name) && !Reflect.set(c,name,0),"own port");
+                    check(d.enumerable && d.configurable && d.set===undefined &&
+                        d.get.name==='get '+name && d.get.length===0,"descriptor");
+                    check(port===d.get.call(c) && port instanceof MessagePort,"identity");
+                    const inherited=Object.create(c);
+                    for (const value of [null,undefined,p,inherited,{},Object.create(p),new Proxy(c,{}),port]) {
+                        try {d.get.call(value);tests.push("unbranded");}
+                        catch(e){check(e instanceof TypeError,"error type");}
+                    }
+                }
+                check(c.port1!==c.port2 && c.port1.postMessage.length===1 && MessagePort.length===0,"port");
+                check(new MessageEvent("message",{data:undefined}).data===null,"dictionary default");
+                const messages=[];
+                c.port1.onmessage=e=>messages.push(e);
+                c.port2.postMessage(undefined);c.port2.postMessage(null);
+                if (typeof document === "undefined") {
+                    while (__wkr.hasPortTask()) __wkr.runPortTask();
+                } else {
+                    const f=document.createElement("iframe");
+                    document.appendChild(document.createElement("html")).appendChild(f);
+                    const cc=new f.contentWindow.MessageChannel();
+                    check(descriptor(p,"port1").get.call(cc)===cc.port1,"borrowed port");
+                    while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+                }
+                check(messages.length===2 && messages[0].data===undefined &&
+                    messages[1].data===null && messages[0].isTrusted,"posted data");
+                return tests.join("|")||"ok";
+            })()"#,
+            );
+            assert_eq!(answer, "ok", "worker={worker}");
+        }
+    }
+
+    #[test]
     fn window_post_message_sender_origin_clone_and_receiver_realm() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();

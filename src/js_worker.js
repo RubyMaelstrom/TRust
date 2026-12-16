@@ -418,7 +418,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
 
     function trustedScopeEvent(C, type, init) {
-        var ev = new C(type, init);
+        var ev = C === MessageEvent ? htmlEventsAPI.platformMessageEvent(type, init) : new C(type, init);
         scopeEventState(ev).isTrusted = true;
         return ev;
     }
