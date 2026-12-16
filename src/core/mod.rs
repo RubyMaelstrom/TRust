@@ -7140,6 +7140,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn popup_document_write_defers_execution_until_the_stream_closes() {
+        // HTML #document-open-steps, #execute-the-script-element, #the-end.
+        // The auxiliary is opened and written before its frontend exists.
+        let server = crate::http::referer_server::Server::start_async(|path| async move {
+            let body = match path.as_str() {
+                "/parent" => r#"<!doctype html><script>
+                    const log=[];
+                    window.report=(kind,stage,script)=>{
+                        log.push(kind,stage,script.id);
+                        if(kind==="blocking") setTimeout(()=>{
+                            log.push("close");
+                            w.document.close();
+                        },0);
+                        else fetch("/observed/"+log.join("-"));
+                    };
+                    const w=window.open("/superseded");
+                    w.document.open();
+                    w.document.write('<!doctype html><script id="d" defer src="/defer.js"><\/script>'+
+                        '<script id="b" src="/blocking.js"><\/script>');
+                </script>"#,
+                "/defer.js" => r#"opener.report("deferred",document.readyState,document.currentScript)"#,
+                "/blocking.js" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    r#"opener.report("blocking",document.readyState,document.currentScript)"#
+                }
+                _ => "",
+            };
+            let mime = if path.ends_with(".js") {
+                "text/javascript"
+            } else {
+                "text/html;charset=utf-8"
+            };
+            (mime.into(), String::new(), body.as_bytes().to_vec())
+        }).await;
+        let viewport = CssSize::new(800., 600.);
+        let mut main = BrowserController::new(Handle::current(), || {}, viewport);
+        main.set_new_traversables_available(true);
+        main.set_popup_allowance(1);
+        main.handle_action(UserAction::Navigate(format!("{}/parent", server.base)));
+        let NewTraversableRequest::Auxiliary(aux) =
+            observe_browser(&mut main, "popup", |browser| browser.take_new_traversable()).await
+        else {
+            panic!("missing auxiliary");
+        };
+        let mut popup = main.new_in_same_profile(|| {}, viewport);
+        popup.adopt_auxiliary(aux);
+        let observed = observe_browser(&mut main, "deferred script after close", |_| {
+            popup.process_async_events();
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path.starts_with("/observed/"))
+                .map(|(path, _)| path.clone())
+        })
+        .await;
+        assert_eq!(
+            observed,
+            "/observed/blocking-loading-b-close-deferred-interactive-d"
+        );
+        assert!(
+            !server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path == "/superseded")
+        );
+        popup.close();
+        main.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn noopener_windows_share_the_profile_but_not_session_storage_or_agent_keys() {
         // HTML #broadcasting-to-other-browsing-contexts and Storage
         // #storage-sheds. The default headless profile is memory-only.

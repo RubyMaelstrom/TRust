@@ -451,6 +451,33 @@ impl LinkStylesheetRequests {
     }
 }
 
+/// A traversable can have a new top-level Document by the time an
+/// element fetch completes. Its resource counters belong to the old
+/// Document. A child can also reuse the initial about:blank Window.
+/// Keep both identities without retaining either DOM or JavaScript heap.
+#[derive(Clone, Copy)]
+struct ResourceDocument {
+    top: u64,
+    document: usize,
+}
+
+impl ResourceDocument {
+    fn capture(state: &HostState, node: usize) -> Option<Self> {
+        Some(Self {
+            top: state.top_context,
+            document: state.dom.borrow().owner_document(node)?,
+        })
+    }
+
+    fn owns_script(self, state: &HostState, context: u64, node: usize) -> bool {
+        // HTML #execute-the-script-element compares the preparation-time
+        // Document, not connectedness. Detached scripts can still run.
+        let dom = state.dom.borrow();
+        dom.owner_document(node) == Some(self.document)
+            && window_document(state, &dom, context) == Some(self.document)
+    }
+}
+
 /// Send-only work returned by background platform operations. Engine values never enter this
 /// channel: the page thread retains Promise resolvers in [`TrustJsNetwork`] and settles them after
 /// selecting the corresponding HTML task.
@@ -597,6 +624,7 @@ enum TrustJsHostTask {
     },
     ResourceDone {
         context: u64,
+        prepared: ResourceDocument,
         /// The traversable whose count of load-delaying fetches (or of
         /// preloads) this fetch joined: its Document's when the element was
         /// prepared, which the element may have left for another traversable
@@ -5676,6 +5704,13 @@ mod desktop {
 
     /// Run a host task with the traversable it belongs to selected.
     fn dispatch_page_host_task(page: &mut TrustJsPage, task: TrustJsHostTask) {
+        // HTML #event-loop-processing-model. A parser script (or an
+        // earlier task in the same host batch) can open another Window
+        // and start work there. Its initial Document is already active,
+        // even before the opener's first rendering opportunity.
+        if SEVERAL_TRAVERSABLES.with(Cell::get) {
+            adopt_created_traversables(page);
+        }
         if page.traversables.len() > 1 {
             let target = page
                 .engine
@@ -5750,6 +5785,9 @@ mod desktop {
         let mut retirement_check_due = true;
         let mut plans: Vec<TurnPlan> = Vec::with_capacity(1);
 
+        // Windows created by the initial parser or the load handler
+        // can be the only source of further work in the group.
+        adopt_created_traversables(page);
         'event_loop: loop {
             if matches!(
                 interrupt.current_reason(),
@@ -8456,6 +8494,7 @@ mod desktop {
         }
         let host_work = page.engine.host_mut::<HostState>().is_some_and(|state| {
             state.service_workers.keep_native_windows
+                    || !state.traversables.created.is_empty()
                     || state.private_responses.transferring()
                     // A once listener can be the page's last native input
                     // registration. Wait for its pending clipboard reply.
@@ -14463,6 +14502,80 @@ mod desktop {
         }
 
         #[test]
+        fn resource_task_rechecks_the_preparation_document_and_retires_its_lease() {
+            // HTML #execute-the-script-element. Differentiate a detached
+            // script, one adopted into a second Document and a late result
+            // for a replaced Document whose counters no longer exist.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut page = load_page(
+                r#"<!doctype html><script id=a type=text/plain></script>
+                   <script id=b type=text/plain></script><script id=c type=text/plain></script>"#,
+                PageEnv::bare(DEFAULT_URL),
+                tx,
+                &mut rx,
+                Arc::new(trust_js::RuntimeInterrupt::default()),
+            )
+            .unwrap_or_else(|outcome| panic!("resource fixture failed: {outcome:?}"));
+            let scripts = ["a", "b", "c"].map(|id| page.dom.borrow().get_by_id(id).unwrap());
+            let state = page.engine.host_mut::<HostState>().unwrap();
+            let prepared = ResourceDocument::capture(state, scripts[0]).unwrap();
+            let top = prepared.top;
+            assert!(!prepared.owns_script(state, top, usize::MAX));
+            assert!(!prepared.owns_script(state, top + 1, scripts[0]));
+            for node in scripts {
+                state.dom_gc.start_resource(node);
+            }
+            state.pending_resources = 3; // two of ours and an unrelated load
+            evaluate_task(
+                &mut page,
+                r#"
+                const ran=[], first=document.getElementById("a");
+                first.remove();
+                const target=new Document();
+                target.adoptNode(document.getElementById("b"));
+            "#,
+                "detach and adopt",
+            )
+            .unwrap();
+            for node_id in scripts {
+                let prepared = if node_id == scripts[2] {
+                    ResourceDocument {
+                        top: top + 1,
+                        ..prepared
+                    }
+                } else {
+                    prepared
+                };
+                dispatch_page_host_task(
+                    &mut page,
+                    TrustJsHostTask::ResourceDone {
+                        context: top,
+                        prepared,
+                        traversable: TraversableId::default(),
+                        node_id,
+                        name: format!("{DEFAULT_URL}/{node_id}.js"),
+                        kind: TrustJsResourceKind::ClassicScript,
+                        result: Some((200, "text/javascript".into(), Vec::new(), Vec::new())),
+                        text: Some("ran.push(document.currentScript.id)".into()),
+                        script_base: None,
+                        graph: None,
+                        script_options: None,
+                        sheet: None,
+                        timing: None,
+                        external: true,
+                        child_load_delay: None,
+                    },
+                );
+            }
+            let state = page.engine.host::<HostState>().unwrap();
+            assert!(state.dom_gc.pending_resources.borrow().is_empty());
+            assert_eq!(state.pending_resources, 1);
+            let ran = evaluate_task(&mut page, "ran.join(',')", "ran scripts").unwrap();
+            assert_eq!(test_value_string(&mut page.engine, &ran), "a");
+            assert!(page.outcome.errors.is_empty(), "{:?}", page.outcome.errors);
+        }
+
+        #[test]
         fn host_batch_rechecks_an_admitted_key_after_the_host_checkpoint() {
             use tokio::sync::{mpsc, watch};
 
@@ -14605,6 +14718,10 @@ mod desktop {
                     host_tx
                         .send(TrustJsHostTask::ResourceDone {
                             context: 0,
+                            prepared: ResourceDocument {
+                                top: 0,
+                                document: page.dom.borrow().document(),
+                            },
                             traversable: TraversableId::default(),
                             node_id,
                             name,
@@ -27742,13 +27859,17 @@ fn host_create_auxiliary_traversable<'s>(
     state.traversables.next += 1;
     let context = state.next_window_context;
     state.next_window_context = context.saturating_add(1);
-    let host = TraversableHost::new(
+    let mut host = TraversableHost::new(
         dom,
         base,
         state.viewport.get(),
         state.device_pixel_ratio.get(),
         context,
     );
+    // An auxiliary's initial about:blank is already parsed. Scripts
+    // inserted by a new document.open() stream are driven by the event
+    // loop, even before the opener has yielded to its new frontend.
+    host.parser.resident_allowed = true;
     host.screen_position.set(state.screen_position.get());
     state.traversables.parked.push((id, host));
     state.traversables.contexts.insert(context, id);
@@ -28304,7 +28425,6 @@ fn send_resource_completion<'s>(
     external: bool,
     parser_inserted: bool,
 ) -> bool {
-    let calling_context = ctx.host_job_context();
     let text = match (&kind, &result) {
         (TrustJsResourceKind::ClassicScript, Some((_, content_type, body, _))) => {
             let fallback = dom_fallback_encoding(&host_dom(ctx).borrow(), node_id);
@@ -28316,18 +28436,11 @@ fn send_resource_completion<'s>(
         }
         _ => None,
     };
-    let Some((events, traversable, context, child_load_delay)) =
+    let Some((events, traversable, context, prepared, child_load_delay)) =
         ctx.host_mut::<HostState>().and_then(|state| {
             let events = state.task_events.clone()?;
-            let context = if kind.is_stylesheet()
-                || matches!(
-                    kind,
-                    TrustJsResourceKind::ModuleScript | TrustJsResourceKind::ModulePreload { .. }
-                ) {
-                node_window_context(state, &state.dom.borrow(), node_id)?
-            } else {
-                calling_context
-            };
+            let context = node_window_context(state, &state.dom.borrow(), node_id)?;
+            let prepared = ResourceDocument::capture(state, node_id)?;
             if kind.delays_load() {
                 state.pending_resources += 1;
             } else {
@@ -28345,6 +28458,7 @@ fn send_resource_completion<'s>(
                 events,
                 state.traversables.selected,
                 context,
+                prepared,
                 child_load_delay,
             ))
         })
@@ -28376,6 +28490,7 @@ fn send_resource_completion<'s>(
     let send = move |graph| {
         events.send(TrustJsHostTask::ResourceDone {
             context,
+            prepared,
             traversable,
             node_id,
             name,
@@ -28603,9 +28718,10 @@ fn host_modulepreload_link<'s>(
             network.handle.clone(),
             state.task_events.clone()?,
             state.traversables.selected,
+            ResourceDocument::capture(state, node)?,
         ))
     });
-    let Some((cache, handle, events, traversable)) = network else {
+    let Some((cache, handle, events, traversable, prepared)) = network else {
         let result = local
             .then(|| local_module_response(ctx, node, &url))
             .flatten()
@@ -28718,6 +28834,7 @@ fn host_modulepreload_link<'s>(
         });
         let _ = events.send(TrustJsHostTask::ResourceDone {
             context,
+            prepared,
             traversable,
             node_id: node,
             name,
@@ -28776,10 +28893,11 @@ fn spawn_preload_fetch<'s>(
         .as_ref()
         .map(|policy| policy.credentials);
     let context = ctx.host_job_context();
-    let Some((handle, cache, events, traversable)) =
+    let Some((handle, cache, events, traversable, prepared)) =
         ctx.host_mut::<HostState>().and_then(|state| {
             let events = state.task_events.clone()?;
             let network = state.network.as_ref()?;
+            let prepared = ResourceDocument::capture(state, node_id)?;
             state.pending_preloads += 1;
             state.dom_gc.start_resource(node_id);
             Some((
@@ -28787,6 +28905,7 @@ fn spawn_preload_fetch<'s>(
                 network.cache.clone(),
                 events,
                 state.traversables.selected,
+                prepared,
             ))
         })
     else {
@@ -28834,6 +28953,7 @@ fn spawn_preload_fetch<'s>(
         };
         let _ = events.send(TrustJsHostTask::ResourceDone {
             context,
+            prepared,
             traversable,
             node_id,
             name,
@@ -28922,16 +29042,12 @@ fn spawn_resource_fetch<'s>(
         .as_ref()
         .map(|policy| policy.credentials);
     let module = matches!(kind, TrustJsResourceKind::ModuleScript);
-    let calling_context = ctx.host_job_context();
-    let Some((handle, cache, events, traversable, context, child_load_delay)) =
+    let Some((handle, cache, events, traversable, context, prepared, child_load_delay)) =
         ctx.host_mut::<HostState>().and_then(|state| {
             let events = state.task_events.clone()?;
             let network = state.network.as_ref()?;
-            let context = if module || kind.is_stylesheet() {
-                node_window_context(state, &state.dom.borrow(), node_id)?
-            } else {
-                calling_context
-            };
+            let context = node_window_context(state, &state.dom.borrow(), node_id)?;
+            let prepared = ResourceDocument::capture(state, node_id)?;
             state.pending_resources += 1;
             if kind.is_stylesheet() {
                 *state.pending_stylesheets.entry(context).or_default() += 1;
@@ -28943,6 +29059,7 @@ fn spawn_resource_fetch<'s>(
                 events,
                 state.traversables.selected,
                 context,
+                prepared,
                 desktop::start_child_load_delay(state, context, node_id),
             ))
         })
@@ -29209,6 +29326,7 @@ fn spawn_resource_fetch<'s>(
         let result = if kind.is_stylesheet() { None } else { result };
         TrustJsHostTask::ResourceDone {
             context,
+            prepared,
             traversable,
             node_id,
             name,
@@ -29239,6 +29357,7 @@ fn spawn_resource_fetch<'s>(
                 biased;
                 _ = rx => TrustJsHostTask::ResourceDone {
                     context,
+                    prepared,
                     traversable,
                     node_id,
                     name: String::new(),
@@ -33798,6 +33917,8 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
         TrustJsHostTask::ResourceDone {
             context,
             node_id,
+            traversable,
+            prepared,
             name,
             kind,
             result,
@@ -33808,14 +33929,18 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             sheet,
             timing,
             external,
-            child_load_delay,
-            ..
+            child_load_delay: _delay,
         } => {
             let _lease = engine
                 .host_mut::<HostState>()
                 .map(|state| state.dom_gc.resource_lease(node_id));
             let current = if let Some(state) = engine.host_mut::<HostState>() {
                 use crate::dom::render_blocking::Resource;
+                // Releasing the lease is the only work left for a
+                // destroyed traversable or replaced top-level Document.
+                if state.traversables.selected != traversable || state.top_context != prepared.top {
+                    return Ok(());
+                }
                 if matches!(
                     kind,
                     TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
@@ -33848,9 +33973,8 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 if matches!(
                     kind,
                     TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
-                ) && child_load_delay.as_ref().is_some_and(|delay| {
-                    state.dom.borrow().owner_document(node_id) != Some(delay.document())
-                }) {
+                ) && !prepared.owns_script(state, context, node_id)
+                {
                     return Ok(());
                 }
                 kind.stylesheet_request().is_none_or(|request| {
