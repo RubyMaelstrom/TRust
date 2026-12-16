@@ -77998,6 +77998,35 @@ mod tests {
     }
 
     #[test]
+    fn range_text_boundaries_include_cdata_and_surround_replaces_existing_children() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const xml=new Document(),p=document.createElement('p');
+            const t=xml.createCDATASection("1234"), r=document.createRange();
+            p.append(t);
+            const tag=document.createElement("b");
+            tag.textContent="discard";
+            r.setStart(t,1);r.setEnd(t,3);
+            const log=[r instanceof NodeRange,r instanceof AbstractRange,
+                Object.hasOwn(NodeRange.prototype,"startContainer"),
+                !Object.hasOwn(AbstractRange.prototype,"startContainer")];
+            r.surroundContents(tag);
+            log.push(p.textContent,tag.textContent,t.data,p.lastChild.nodeType,r.startContainer===p,r.endOffset);
+            const s=new StaticRange({startContainer:p,startOffset:0,endContainer:p,endOffset:1});
+            log.push(s instanceof NodeRange, s.startContainer===p);
+            r.setStart(t,0);r.collapse(true);r.insertNode(document.createElement("i"));
+            log.push(p.firstChild===t,t.data,p.childNodes[2].data,r.endOffset,s.endOffset);
+            return log.join("|");
+        })()"#
+            ),
+            "true|true|true|true|1234|23|1|3|true|2|true|true|true||1|2|1"
+        );
+    }
+
+    #[test]
     fn mutation_records_use_private_snapshots_and_dictionary_presence() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

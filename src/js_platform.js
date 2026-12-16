@@ -36353,30 +36353,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #concept-node-ensure-pre-insertion-validity, run before any
     // mutation (the range insertion splits a Text node only afterwards).
     function ensurePreInsertValidity(node, parent, child) {
-        if (internalsOf(parent).attrNode || ![1, 9, 11].includes(parent.nodeType))
+        const type = nodeTypeOf(parent);
+        if (type !== 1 && type !== 9 && type !== 11)
             throw new DOMException("The parent cannot have children", "HierarchyRequestError");
         if (internalsOf(node).attrNode)
             throw new DOMException("An Attr cannot be inserted", "HierarchyRequestError");
         preInsertResult(__dom_insert_before(nodeIds.get(parent), nodeIds.get(node),
             child ? nodeIds.get(child) : null, 2), false);
     }
+    const rangeSplitText = Text.prototype.splitText;
+    const rangeRemove = Node.prototype.removeChild, rangeAppend = Node.prototype.appendChild;
     // DOM #concept-range-insert.
     function insertIntoRange(range, node) {
         const state = rangeState(range);
         const start = state.startNode;
-        if (start.nodeType === 7 || start.nodeType === 8 || (start.nodeType === 3 && !rangeParent(start)) ||
+        // DOM #interface-cdatasection: the Text steps also apply to
+        // CDATA boundaries. splitText creates an ordinary Text tail.
+        const type = nodeTypeOf(start), text = type === 3 || type === 4;
+        if (type === 7 || type === 8 || (text && !rangeParent(start)) ||
             rangeSame(start, node))
             throw new DOMException("The node cannot be inserted at the range start", "HierarchyRequestError");
-        let referenceNode = start.nodeType === 3 ? start : (start.childNodes[state.startOffset] || null);
+        let referenceNode = text ? start : (childNodeCollection(start)[state.startOffset] || null);
         const parent = referenceNode === null ? start : rangeParent(referenceNode);
         ensurePreInsertValidity(node, parent, referenceNode);
-        if (start.nodeType === 3) referenceNode = Text.prototype.splitText.call(start, state.startOffset);
-        if (rangeSame(node, referenceNode)) referenceNode = node.nextSibling;
+        if (text) referenceNode = messageApply(rangeSplitText, start, [state.startOffset]);
+        if (rangeSame(node, referenceNode)) referenceNode = traversalNext(node);
         const nodeParent = rangeParent(node);
-        if (nodeParent) Node.prototype.removeChild.call(nodeParent, node);
+        if (nodeParent) messageApply(rangeRemove, nodeParent, [node]);
         let newOffset = referenceNode === null ? rangeLength(parent) : rangeIndex(referenceNode);
-        newOffset += node.nodeType === 11 ? rangeLength(node) : 1;
-        Node.prototype.insertBefore.call(parent, node, referenceNode);
+        newOffset += nodeTypeOf(node) === 11 ? rangeLength(node) : 1;
+        messageApply(treeInsertBefore, parent, [node, referenceNode]);
         if (rangeIsCollapsed(state)) {
             state.endNode = parent; state.endOffset = newOffset;
             rangeChanged(range);
@@ -36497,19 +36503,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         surroundContents(newParent) {
             const state = liveRangeState(this);
             rangeNodeArgument(newParent, "surroundContents", 1);
-            const partial = (node) => rangePartiallyContainsNode(state, node) && node.nodeType !== 3;
+            const partial = (node) => {
+                const type = nodeTypeOf(node);
+                return type !== 3 && type !== 4 && rangePartiallyContainsNode(state, node);
+            };
             for (let node = state.startNode; node; node = rangeParent(node)) if (partial(node)) {
                 throw new DOMException("The range partially contains a non-Text node", "InvalidStateError");
             }
             for (let node = state.endNode; node; node = rangeParent(node)) if (partial(node)) {
                 throw new DOMException("The range partially contains a non-Text node", "InvalidStateError");
             }
-            if (newParent.nodeType === 9 || newParent.nodeType === 10 || newParent.nodeType === 11)
+            const type = nodeTypeOf(newParent);
+            if (type === 9 || type === 10 || type === 11)
                 throw new DOMException("The new parent cannot be a document, doctype or fragment", "InvalidNodeTypeError");
             const fragment = rangeContents(this, true);
-            if (newParent.firstChild) Node.prototype.replaceChildren.call(newParent);
+            if (type === 1 && traversalFirstChild(newParent))
+                messageApply(parentReplaceChildren, newParent, []);
             insertIntoRange(this, newParent);
-            Node.prototype.appendChild.call(newParent, fragment);
+            messageApply(rangeAppend, newParent, [fragment]);
             selectNodeInRange(this, newParent);
         }
         cloneRange() {
