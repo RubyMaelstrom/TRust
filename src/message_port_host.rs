@@ -47,13 +47,99 @@ struct Owner {
     realm: u64,
 }
 
+/// HTML #structuredserializeinternal. A queued graph owns its shared
+/// blocks independently of the sender's wrappers. No JS values or public
+/// identifiers cross threads. Canceling a delivery drops the same owners.
+#[derive(Clone, Default)]
+pub(super) struct SharedBlocks(Option<Arc<SharedRecord>>);
+
+struct SharedRecord {
+    cluster: u64,
+    buffers: Vec<trust_js::embed::SharedBuffer>,
+    bytes: usize,
+}
+
+impl SharedBlocks {
+    pub(super) fn read<'s>(ctx: &mut Ctx<'s>, list: Option<&Value<'s>>) -> Result<Self, Value<'s>> {
+        let Some(list) = list.filter(|list| matches!(list.kind(), super::ValueKind::Obj(_))) else {
+            return Ok(Self::default());
+        };
+        // A private, dense prelude List. No script runs and no lock is
+        // held while collecting the owning references from the wrappers.
+        let len = ctx
+            .member_get(list, "length")?
+            .as_num_opt()
+            .unwrap_or_default() as usize;
+        if len == 0 {
+            return Ok(Self::default());
+        }
+        let cluster = ctx
+            .host_mut::<HostState>()
+            .expect("shared message host")
+            .agent_cluster;
+        let mut buffers = Vec::new();
+        let mut bytes = 0usize;
+        for i in 0..len {
+            let item = ctx.member_get(list, &i.to_string())?;
+            let buffer = ctx
+                .shared_buffer(&item)
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a shared data block"))?;
+            bytes = bytes
+                .saturating_add(buffer.max_byte_length())
+                .saturating_add(std::mem::size_of_val(&buffer));
+            buffers.push(buffer);
+        }
+        Ok(Self(Some(Arc::new(SharedRecord {
+            cluster,
+            buffers,
+            bytes,
+        }))))
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |record| record.bytes)
+    }
+
+    /// #structureddeserialize: a different agent cluster must never
+    /// receive a wrapper. A missing attachment causes messageerror in JS.
+    pub(super) fn receive<'s>(&self, ctx: &mut Ctx<'s>) -> Value<'s> {
+        let Some(record) = self.0.as_ref() else {
+            return Value::Undefined;
+        };
+        if ctx
+            .host_mut::<HostState>()
+            .is_none_or(|s| s.agent_cluster != record.cluster)
+        {
+            return Value::Null;
+        }
+        let values = record
+            .buffers
+            .iter()
+            .map(|b| ctx.make_shared_buffer(b))
+            .collect();
+        ctx.make_array(values)
+    }
+}
+
+#[derive(Clone)]
+struct Packet {
+    wire: String,
+    shared: SharedBlocks,
+}
+
+impl Packet {
+    fn len(&self) -> usize {
+        self.wire.len().saturating_add(self.shared.bytes())
+    }
+}
+
 struct Endpoint {
     owner: Option<Owner>,
     transfer_key: Option<String>,
     wake: Wake,
     peer: Option<u64>,
     enabled: bool,
-    messages: VecDeque<(u64, String)>,
+    messages: VecDeque<(u64, Packet)>,
     /// HTML #broadcasting-to-other-browsing-contexts: a BroadcastChannel's
     /// storage key and channel name. Such an endpoint has no peer, is always
     /// enabled and receives every other same-key channel's messages.
@@ -142,11 +228,11 @@ impl Agent {
                 .ports
                 .values()
                 .map(|port| {
-                    port.messages.capacity() * std::mem::size_of::<(u64, String)>()
+                    port.messages.capacity() * std::mem::size_of::<(u64, Packet)>()
                         + port
                             .messages
                             .iter()
-                            .map(|(_, message)| message.capacity())
+                            .map(|(_, message)| message.wire.capacity() + message.shared.bytes())
                             .sum::<usize>()
                 })
                 .sum::<usize>();
@@ -176,7 +262,7 @@ impl Registry {
                     .iter()
                     .map(|(_, message)| message.len())
                     .sum::<usize>();
-                queued.extend(port.messages.into_iter().map(|(_, message)| message));
+                queued.extend(port.messages.into_iter().map(|(_, message)| message.wire));
                 if let Some(peer) = port.peer.and_then(|peer| self.ports.get_mut(&peer)) {
                     peer.peer = None;
                 }
@@ -194,13 +280,20 @@ impl Registry {
             .map(|(id, _)| id)
     }
 
+    fn take(&mut self, owner: Owner) -> Option<(u64, Packet)> {
+        let id = self.ready(owner)?;
+        let (_, packet) = self.ports.get_mut(&id)?.messages.pop_front()?;
+        self.queued_bytes -= packet.len();
+        Some((id, packet))
+    }
+
     fn operation(
         &mut self,
         owner: Owner,
         wake: Wake,
         op: &str,
         id: u64,
-        payload: String,
+        payload: Packet,
     ) -> Result<serde_json::Value, &'static str> {
         use serde_json::json;
         match op {
@@ -243,7 +336,7 @@ impl Registry {
                         peer: None,
                         enabled: true,
                         messages: VecDeque::new(),
-                        broadcast: Some(payload),
+                        broadcast: Some(payload.wire),
                     },
                 );
                 Ok(json!(id))
@@ -283,20 +376,6 @@ impl Registry {
                 }
                 Ok(json!(true))
             }
-            "take" => {
-                let Some(id) = self.ready(owner) else {
-                    return Ok(serde_json::Value::Null);
-                };
-                let (_, message) = self
-                    .ports
-                    .get_mut(&id)
-                    .unwrap()
-                    .messages
-                    .pop_front()
-                    .unwrap();
-                self.queued_bytes -= message.len();
-                Ok(json!([id, message]))
-            }
             "send" => {
                 let Some(peer) = self.ports.get_mut(&id) else {
                     return Ok(json!(true));
@@ -317,7 +396,7 @@ impl Registry {
                 // Wire transfers carry an unguessable, single-use capability. An author
                 // must not claim another Realm's in-flight endpoint by guessing its ID.
                 let Some((&id, port)) = self.ports.iter_mut().find(|(_, port)| {
-                    port.owner.is_none() && port.transfer_key.as_ref() == Some(&payload)
+                    port.owner.is_none() && port.transfer_key.as_ref() == Some(&payload.wire)
                 }) else {
                     return Ok(json!(false));
                 };
@@ -417,6 +496,26 @@ pub(super) fn call<'s>(
         String::new()
     };
     let realm = ctx.host_job_context();
+    if op == "take" {
+        // Do not stringify and parse a packet just to pass its shell
+        // to the bootstrap. Release the queue lock before allocating.
+        let Some((id, packet)) = ctx.host_mut::<HostState>().and_then(|state| {
+            let agent = &state.message_ports;
+            agent.registry.lock().unwrap().take(Owner {
+                agent: agent.id,
+                realm,
+            })
+        }) else {
+            return Ok(Value::Null);
+        };
+        let shared = packet.shared.receive(ctx);
+        let wire = ctx.string_from_engine_text(packet.wire);
+        return Ok(ctx.make_array(vec![Value::Num(id as f64), wire, shared]));
+    }
+    let payload = Packet {
+        wire: payload,
+        shared: SharedBlocks::read(ctx, args.get(3))?,
+    };
     let result = {
         let Some(state) = ctx.host_mut::<HostState>() else {
             return Ok(ctx.string(String::from("null")));
@@ -444,5 +543,54 @@ pub(super) fn call<'s>(
         // Serialized messages are DOM engine text (see `host_arg_string`).
         Ok(value) => Ok(ctx.string_from_engine_text(value.to_string())),
         Err(message) => Err(ctx.make_error("QuotaExceededError", message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_buffer_clone_dropped_message_releases_attachments() {
+        let agent = Agent::default();
+        let owner = Owner {
+            agent: agent.id,
+            realm: 12,
+        };
+        let empty = Packet {
+            wire: String::new(),
+            shared: SharedBlocks::default(),
+        };
+        let record = Arc::new(SharedRecord {
+            cluster: 7,
+            buffers: vec![trust_js::Engine::new().scope(|cx| {
+                let value = cx
+                    .eval_value("new SharedArrayBuffer(4096)")
+                    .unwrap()
+                    .expect("buffer");
+                cx.shared_buffer(&value).unwrap()
+            })],
+            bytes: 4096,
+        });
+        let weak = Arc::downgrade(&record);
+        let packet = Packet {
+            wire: "a".to_owned(),
+            shared: SharedBlocks(Some(record)),
+        };
+        {
+            let mut registry = agent.registry.lock().unwrap();
+            let ids = registry
+                .operation(owner, Wake::None, "create", 0, empty)
+                .unwrap();
+            let port = ids[1].as_u64().unwrap();
+            registry
+                .operation(owner, Wake::None, "send", port, packet)
+                .unwrap();
+            assert!(weak.upgrade().is_some());
+            assert_eq!(registry.queued_bytes, 4097);
+        }
+        agent.release(Some(owner.realm));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(agent.registry.lock().unwrap().queued_bytes, 0);
     }
 }

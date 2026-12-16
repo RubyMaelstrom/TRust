@@ -40226,7 +40226,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (traceChallengeMessage) traceChallengeMessage("send", wire, sender.origin, receiver.origin,
             sender.frameId, receiver.frameId);
         receiver.enqueue(wire, sender.origin, sender.sourceFor(), ports, targetOrigin, packet.buffers, sender.frameId,
-            {bitmaps: packet.bitmaps, canvases: packet.canvases, streams: packet.streams});
+            {bitmaps: packet.bitmaps, canvases: packet.canvases, streams: packet.streams, shared: packet.shared});
     });
     windowMessageSlots = messaging[0];
     g.postMessage = messaging[1];
@@ -40359,7 +40359,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 try {
                     packet = deserializeMessage({ wire, ports, buffers,
                         bitmaps: transferred && transferred.bitmaps, canvases: transferred && transferred.canvases,
-                        streams: transferred && transferred.streams });
+                        streams: transferred && transferred.streams }, false, transferred && transferred.shared);
                 }
                 catch (_) {
                     if (traceChallengeMessage) traceChallengeMessage("messageerror", wire, origin,
@@ -44325,7 +44325,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new ReceiverTypeError("Expected StructuredSerializeOptions");
         const transfer = options?.transfer;
         if (target === g) return portAPI.clone(value, transfer);
-        return trustOf(target).deserializeMessage(serializeMessage(value, transfer)).data;
+        const packet = serializeMessage(value, transfer);
+        return trustOf(target).deserializeMessage(packet, false, packet.shared).data;
     }}.structuredClone;
     trust.oneShot = false;
     trust.tick = function () {
@@ -55948,7 +55949,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // stream is never exposed to author code. Its port message queue feeds
         // the cross-realm transform's message/messageerror handlers directly.
         const streamPortHandlers = new Map();
-        function native(op, id, payload) { return parse(binding(op, id, payload)); }
+        // The global constructor is removed during Realm creation unless
+        // the settings object has the cross-origin isolated capability.
+        const isolated = typeof g.SharedArrayBuffer === "function";
+        function native(op, id, payload, shared) {
+            const result = binding(op, id, payload, shared);
+            return op === "take" ? result : parse(result);
+        }
         function state(value) {
             const slot = apply(weakGet, adapter.slots, [value]);
             return slot && apply(own, slot, ["messagePort"]) ? slot.messagePort : undefined;
@@ -56034,7 +56041,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const peer = slot.detached ? null : native("peer", slot.id);
                 const packet = serialize(message, undefined, port, peer);
                 if (!peer || packet.doomed) return;
-                native("send", peer, stringify(packet));
+                native("send", peer, stringify(packet), packet.shared);
             },
             listen(port, message, messageerror) {
                 apply(mapSet, streamPortHandlers, [requirePort(port).id, {message, messageerror}]);
@@ -56174,7 +56181,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             // HTML #structuredserializewithtransfer: visit the graph before detaching
             // anything. Exceptions in author getters leave the transfer list untouched.
-            const wire = encode(value, false, indices, bufferIndices, bitmapIndices, streamIndices, canvasIndices, local),
+            const shared = isolated && !local ? [] : null;
+            const wire = encode(value, false, indices, bufferIndices, bitmapIndices, streamIndices, canvasIndices, local, shared),
                 ports = [], buffers = [], bitmaps = [];
             const streams = [], canvases = [];
             let doomed = false;
@@ -56207,14 +56215,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     catch (_) { throw cloneError("ArrayBuffer cannot be transferred"); }
                 }
             }
-            return {__proto__:null, wire, ports, buffers, bitmaps, streams, canvases, doomed};
+            const packet = {__proto__:null, wire, ports, buffers, bitmaps, streams, canvases, doomed};
+            // Attachments are held by the private task, never stringified.
+            if (shared && shared.length) define(packet, "shared", {__proto__:null, value:shared});
+            return packet;
         }
         function mapList(list, convert) {
             const result = [];
             if (list) for (let i = 0; i < list.length; i++) append(result, convert(list[i]));
             return result;
         }
-        function deserialize(packet, local = false) {
+        function deserialize(packet, local = false, shared = undefined) {
             const ports = mapList(packet.ports, key => {
                 const id = native("receive", key);
                 if (!id) throw cloneError("MessagePort transfer is no longer available");
@@ -56226,7 +56237,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // a stream included, is created before the serialized graph.
             const streams = mapList(packet.streams, receiveStream);
             const canvases = mapList(packet.canvases, key => canvasCodec.receive(key));
-            return { data: decode(packet.wire, ports, buffers, bitmaps, streams, canvases, local), ports };
+            return { data: decode(packet.wire, ports, buffers, bitmaps, streams, canvases, local, shared), ports };
         }
         class MessagePort extends adapter.EventTarget {
             constructor(key, id) {
@@ -56256,7 +56267,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const peer = native("peer", slot.id);
                 const packet = serialize(data, optionsTransfer(options), this, peer);
                 if (!peer || packet.doomed) return;
-                native("send", peer, stringify(packet));
+                native("send", peer, stringify(packet), packet.shared);
             }
             start() { native("start", requirePort(this).id); }
             close() {
@@ -56344,8 +56355,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (arguments.length < 1) throw new TypeError("BroadcastChannel.postMessage requires a message");
                 if (!adapter.eligible()) return;
                 if (slot.closed) throw new g.DOMException("The BroadcastChannel is closed", "InvalidStateError");
-                const wire = encode(message, false);
-                native("broadcast-post", slot.id, stringify({ wire, origin: adapter.origin() }));
+                const shared = isolated ? [] : null;
+                const wire = encode(message, false, null, null, null, null, null, false, shared);
+                native("broadcast-post", slot.id, stringify({ wire, origin: adapter.origin() }), shared);
             }
             close() {
                 const slot = requireChannel(this);
@@ -56414,7 +56426,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (channel.closed) return true;
                     const packet = parse(task[1]);
                     let data;
-                    try { data = decode(packet.wire); }
+                    try { data = decode(packet.wire, null, null, null, null, null, false, task[2]); }
                     catch (_) { adapter.deliver(port, "messageerror", { origin: packet.origin }); return true; }
                     adapter.deliver(port, "message", { data, origin: packet.origin });
                     return true;
@@ -56424,7 +56436,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // -writable); no author listener can observe that port.
                 const streamHandlers = apply(mapGet, streamPortHandlers, [task[0]]);
                 let packet;
-                try { packet = deserialize(parse(task[1])); }
+                try { packet = deserialize(parse(task[1]), false, task[2]); }
                 catch (_) {
                     if (streamHandlers) streamHandlers.messageerror();
                     else adapter.deliver(port, "messageerror", {});
@@ -57256,6 +57268,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const ownSlot = (record, name) => record && apply(own, record, [name]) ? record[name] : undefined;
     const codecSlotsMap = __platform_slots("internals", new WeakMap());
     const codecNodeIds = __platform_slots("nodes", new WeakMap());
+    const isolated = typeof G.SharedArrayBuffer === "function";
         // HTML ImageData / Web IDL buffer sources, overload resolution and dictionary conversion.
         // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagedata
         // The shared codec block installs the same interface in Window and Worker realms.
@@ -57441,7 +57454,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // internal slots, before Get or enumeration. Never probe with
             // instanceof, a string tag or the object's public valueOf().
             const brand = __clone_object_brand(v);
-            if (brand === undefined || brand === "SharedArrayBuffer") throw dce("The object");
+            if (brand === undefined) throw dce("The object");
+            if (brand === "SharedArrayBuffer") {
+                if (!isolated || memory.forStorage) throw dce("A shared buffer");
+                if (memory.local) return ["Local", __clone_shared_buffer(v)];
+                if (!memory.shared) throw dce("A shared buffer");
+                append(memory.shared, v);
+                return ["SAB", memory.shared.length - 1];
+            }
             if (brand === "Array") return propertiesOf(v, v.length, memory);
             if (brand && primitiveValue[brand])
                 return ["Box", enc(apply(primitiveValue[brand], v, []), memory)];
@@ -57608,7 +57628,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (apply(own, v, [keys[i]])) append(properties, [keys[i], enc(v[keys[i]], memory)]);
             return length === null ? ["O", properties] : ["A", length, properties];
         }
-        G.__sc_serialize = function (value, forStorage = false, ports, buffers, bitmaps, streams, canvases, local = false) {
+        G.__sc_serialize = function (value, forStorage = false, ports, buffers, bitmaps, streams, canvases, local = false, shared = null) {
             var heap = [], seen = new MapCtor();
             // Transferred streams (HTML #structuredserializewithtransfer memory).
             function transfers(entries, tag) {
@@ -57618,13 +57638,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             transfers(streams, "STT"); transfers(ports, "PT"); transfers(buffers, "BT");
             transfers(bitmaps, "IBT"); transfers(canvases, "OCT");
-            const root = enc(value, {seen, heap, forStorage, local});
+            const root = enc(value, {seen, heap, forStorage, local, shared});
             const graph = [root, heap];
             return local ? graph : wireCodec.stringify(graph);
         };
         // Pass 1: build leaves fully + empty containers (so refs/cycles resolve).
-        function shell(node, ports, buffers, bitmaps, streams, canvases, local) {
+        function shell(node, ports, buffers, bitmaps, streams, canvases, local, shared) {
             switch (node[0]) {
+                case "SAB": {
+                    // Only same-cluster tasks carry a shared block. Give
+                    // each deserialization a distinct target-Realm wrapper.
+                    if (!isolated || !shared || node[1] >= shared.length) throw dce("A shared buffer");
+                    const buffer = __clone_shared_buffer(shared[node[1]]);
+                    if (buffer === undefined) throw dce("A shared buffer");
+                    return buffer;
+                }
                 case "Local":
                     if (!local) throw dce("A local clone record");
                     return node[1];
@@ -57717,10 +57745,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return undefined;
         }
-        G.__sc_deserialize = function (data, ports, buffers, bitmaps, streams, canvases, local = false) {
+        G.__sc_deserialize = function (data, ports, buffers, bitmaps, streams, canvases, local = false, shared = null) {
             const parsed = local ? data : wireCodec.parse(data), root = parsed[0], heap = parsed[1];
             var built = new ArrayCtor(heap.length), i;
-            for (i = 0; i < heap.length; i++) put(built, i, shell(heap[i], ports, buffers, bitmaps, streams, canvases, local));
+            for (i = 0; i < heap.length; i++) put(built, i, shell(heap[i], ports, buffers, bitmaps, streams, canvases, local, shared));
             // Pass 2: typed arrays / DataView (their buffer is an AB leaf, now built).
             for (i = 0; i < heap.length; i++) {
                 var n = heap[i];
@@ -59258,7 +59286,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return parsed ? parsed[0] : null;
         },
         serialize(message, transfer) { return serializeMessage(message, transfer); },
-        deserialize(packet) { return deserializeMessage(packet); },
+        deserialize(packet, shared) { return deserializeMessage(packet, false, shared); },
         optionsTransfer(options) { return portAPI.optionsTransfer(options); },
         stringify(packet) { return portAPI.stringify(packet); },
         reportUnhandled(info) {
@@ -59308,7 +59336,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!slot || !slot.dedicatedWorker) throw new TypeError("Illegal Worker invocation");
             return slot.dedicatedWorker;
         }
-        function deliverToWorker(id, packet) { __worker_post(id, stringify(packet)); }
+        function deliverToWorker(id, packet) { __worker_post(id, stringify(packet), packet.shared); }
         function stopWorker(id) {
             __worker_terminate(id);
             delete workers[id];
@@ -59370,11 +59398,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         adapter.handlers(Worker.prototype, ["error", "message", "messageerror"], workerState);
         define(Worker.prototype, Symbol.toStringTag, {value: "Worker", configurable: true});
         define(g, "Worker", {value: Worker, writable: true, configurable: true});
-        control.workerMessage = function (id, wire) {
+        control.workerMessage = function (id, wire, shared) {
             const worker = workers[id];
             if (!worker) return;
             let packet;
-            try { packet = adapter.deserialize(parse(`${wire}`)); }
+            try { packet = adapter.deserialize(parse(`${wire}`), shared); }
             catch (_) {
                 adapter.fire(worker, adapter.MessageEvent, "messageerror", {origin: ""});
                 return;

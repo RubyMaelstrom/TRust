@@ -653,6 +653,7 @@ enum TrustJsHostTask {
     Worker {
         id: usize,
         event: crate::js::WorkerOut,
+        shared: message_port_host::SharedBlocks,
     },
     WorkerExited {
         id: usize,
@@ -1041,7 +1042,7 @@ enum TrustJsWorkerCtl {
         kind: &'static str,
         init: serde_json::Value,
     },
-    Message(String),
+    Message(String, message_port_host::SharedBlocks),
     HostTask(Box<TrustJsHostTask>),
     PortReady(Arc<std::sync::atomic::AtomicBool>),
     Terminate,
@@ -10516,9 +10517,14 @@ mod desktop {
             }
             PageCmd::Worker { id, event } => {
                 prepare_unbounded_task(interrupt);
-                if let Err(error) =
-                    dispatch_host_task(&mut page.engine, TrustJsHostTask::Worker { id, event })
-                {
+                if let Err(error) = dispatch_host_task(
+                    &mut page.engine,
+                    TrustJsHostTask::Worker {
+                        id,
+                        event,
+                        shared: Default::default(),
+                    },
+                ) {
                     page.outcome.errors.push(error);
                 }
                 checkpoint(page, "Worker task");
@@ -20587,8 +20593,9 @@ macro_rules! host_functions {
 }
 
 host_functions! {
-    ("__message_port_binding", 3, message_port_host::call, []),
+    ("__message_port_binding", 4, message_port_host::call, []),
     ("__clone_object_brand", 1, host_clone_object_brand, []),
+    ("__clone_shared_buffer", 1, host_clone_shared_buffer, []),
     ("__clone_stack_frames", 1, host_clone_stack_frames, []),
     ("__image_data_slots", 1, host_image_data_slots, []),
     ("__image_binding", 2, image_host::call, [1]),
@@ -20790,9 +20797,9 @@ host_functions! {
     ("__ws_send", 3, host_ws_send, []),
     ("__ws_close", 3, host_ws_close, []),
     ("__worker_spawn", 3, host_worker_spawn, []),
-    ("__worker_post", 2, host_worker_post, []),
+    ("__worker_post", 3, host_worker_post, []),
     ("__worker_terminate", 1, host_worker_terminate, []),
-    ("__worker_self_post", 1, host_worker_self_post, []),
+    ("__worker_self_post", 2, host_worker_self_post, []),
     ("__worker_self_close", 0, host_worker_self_close, []),
     ("__dom_computed", 2, guarded_computed_style, [0]),
     ("__dom_rendered_text", 1, guarded_rendered_text, [0]),
@@ -20980,6 +20987,19 @@ fn host_clone_object_brand<'s>(
         _ => return Ok(Value::Undefined),
     };
     Ok(ctx.str(name))
+}
+
+/// Create a new Realm-local wrapper over the same shared data block.
+/// The isolated-capability check is in the private serialization code.
+fn host_clone_shared_buffer<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    Ok(args
+        .first()
+        .and_then(|v| ctx.shared_buffer(v))
+        .map_or(Value::Undefined, |b| ctx.make_shared_buffer(&b)))
 }
 
 /// HTML #structuredserializeinternal / #structureddeserialize [[Stack]].
@@ -28972,7 +28992,13 @@ fn host_worker_spawn<'s>(
         shared,
         service: None,
         client,
-        agent_cluster: state.agent_cluster,
+        // HTML #obtain-a-dedicated/shared-worker-agent. A SharedWorker
+        // is top level and gets a new cluster, even for the same origin.
+        agent_cluster: if shared {
+            next_agent_cluster_id()
+        } else {
+            state.agent_cluster
+        },
         port_registry: state.message_ports.registry.clone(),
         port_wake: message_port_host::Wake::Worker(Arc::downgrade(&ctl)),
         task_sender: TrustJsTaskSender::Worker(Arc::downgrade(&ctl)),
@@ -29066,6 +29092,7 @@ fn host_worker_post<'s>(
         .and_then(Value::as_num_opt)
         .and_then(|id| (id.is_finite() && id >= 0.0 && id.fract() == 0.0).then_some(id as usize));
     let message = host_arg_string(ctx, args, 1);
+    let shared = message_port_host::SharedBlocks::read(ctx, args.get(2))?;
     let sent = ctx
         .host_mut::<HostState>()
         .and_then(|state| state.workers.as_mut())
@@ -29074,7 +29101,7 @@ fn host_worker_post<'s>(
             worker
                 .ctl
                 .sender
-                .send(TrustJsWorkerCtl::Message(message))
+                .send(TrustJsWorkerCtl::Message(message, shared))
                 .is_ok()
         });
     Ok(Value::Bool(sent))
@@ -29107,6 +29134,7 @@ fn host_worker_self_post<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let message = host_arg_string(ctx, args, 0);
+    let shared = message_port_host::SharedBlocks::read(ctx, args.get(1))?;
     if let Some(worker) = ctx
         .host_mut::<HostState>()
         .and_then(|state| state.worker_self.as_ref())
@@ -29114,6 +29142,7 @@ fn host_worker_self_post<'s>(
         let _ = worker.events.send(TrustJsHostTask::Worker {
             id: worker.id,
             event: crate::js::WorkerOut::Message(message),
+            shared,
         });
     }
     Ok(Value::Undefined)
@@ -29404,9 +29433,10 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
     engine.define_global("__font_load", 4, font_loading_host::load);
     engine.define_global("__font_install", 3, font_loading_host::install);
     engine.define_global("__geometry_bind", 2, geometry_host::bind);
-    engine.define_global("__message_port_binding", 3, message_port_host::call);
+    engine.define_global("__message_port_binding", 4, message_port_host::call);
     engine.op_state().register_gc::<HostState>();
     engine.define_global("__clone_object_brand", 1, host_clone_object_brand);
+    engine.define_global("__clone_shared_buffer", 1, host_clone_shared_buffer);
     engine.define_global("__clone_stack_frames", 1, host_clone_stack_frames);
     engine.define_global("__image_data_slots", 1, host_image_data_slots);
     engine.define_global("__image_binding", 2, image_host::call);
@@ -29454,10 +29484,10 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
         ("__ws_open", 2, host_ws_open as NativeFn),
         ("__ws_send", 3, host_ws_send as NativeFn),
         ("__ws_close", 3, host_ws_close as NativeFn),
-        ("__worker_self_post", 1, host_worker_self_post as NativeFn),
+        ("__worker_self_post", 2, host_worker_self_post as NativeFn),
         ("__worker_self_close", 0, host_worker_self_close as NativeFn),
         ("__worker_spawn", 3, host_worker_spawn as NativeFn),
-        ("__worker_post", 2, host_worker_post as NativeFn),
+        ("__worker_post", 3, host_worker_post as NativeFn),
         ("__worker_terminate", 1, host_worker_terminate as NativeFn),
         ("__storage_manager", 2, host_storage_manager as NativeFn),
         // The origin's Indexed Database and Cache Storage bottles in the
@@ -29780,6 +29810,7 @@ fn send_trust_js_worker_error(events: &TrustJsTaskSender, id: usize, message: im
     let _ = events.send(TrustJsHostTask::Worker {
         id,
         event: crate::js::WorkerOut::Error(message.into()),
+        shared: Default::default(),
     });
 }
 
@@ -30072,6 +30103,7 @@ fn trust_js_worker_report_buffered_errors(
                     let _ = events.send(TrustJsHostTask::Worker {
                         id,
                         event: crate::js::WorkerOut::Console(lines),
+                        shared: Default::default(),
                     });
                 }
             }
@@ -30663,9 +30695,10 @@ fn run_trust_js_worker(
                         }
                         result
                     }
-                    WorkerTask::Command(TrustJsWorkerCtl::Message(message)) => {
+                    WorkerTask::Command(TrustJsWorkerCtl::Message(message, shared)) => {
                         let message = cx.string_from_engine_text(message);
-                        trust_js_worker_internal_call(cx, "message", &[message])
+                        let blocks = shared.receive(cx);
+                        trust_js_worker_internal_call(cx, "message", &[message, blocks])
                     }
                     WorkerTask::Port => trust_js_worker_internal_call(cx, "runPortTask", &[]),
                     WorkerTask::Bitmap => trust_js_worker_internal_call(cx, "runBitmapTask", &[]),
@@ -32399,17 +32432,22 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
         TrustJsHostTask::WebSocket { id, event } => {
             dispatch_websocket_task(engine, id, event)?;
         }
-        TrustJsHostTask::Worker { id, event } => {
+        TrustJsHostTask::Worker { id, event, shared } => {
             let (name, payload) = match event {
                 crate::js::WorkerOut::Message(message) => ("workerMessage", message),
                 crate::js::WorkerOut::Error(message) => ("workerError", message),
                 crate::js::WorkerOut::Console(lines) => ("workerConsole", lines),
             };
-            dispatch_trust_js_worker_task(engine, id, name, TrustValue::Str(payload))?;
+            dispatch_trust_js_worker_task(engine, id, name, TrustValue::Str(payload), shared)?;
         }
         TrustJsHostTask::WorkerExited { id } => {
-            let result =
-                dispatch_trust_js_worker_task(engine, id, "workerExited", TrustValue::Undefined);
+            let result = dispatch_trust_js_worker_task(
+                engine,
+                id,
+                "workerExited",
+                TrustValue::Undefined,
+                Default::default(),
+            );
             if let Some(workers) = engine
                 .host_mut::<HostState>()
                 .and_then(|state| state.workers.as_mut())
@@ -32435,6 +32473,7 @@ fn dispatch_trust_js_worker_task(
     id: usize,
     name: &str,
     payload: TrustValue,
+    shared: message_port_host::SharedBlocks,
 ) -> Result<(), String> {
     let context = engine
         .host_mut::<HostState>()
@@ -32446,7 +32485,8 @@ fn dispatch_trust_js_worker_task(
     };
     let run = move |cx: &mut Ctx<'_>| {
         let payload = payload.value(cx);
-        match host_call_trust_interruptible(cx, name, &[Value::Num(id as f64), payload]) {
+        let blocks = shared.receive(cx);
+        match host_call_trust_interruptible(cx, name, &[Value::Num(id as f64), payload, blocks]) {
             // Web IDL #call-a-user-objects-operation, HTML #clean-up-after-running-script:
             // return from the listener to the task boundary before testing whether
             // this error was handled. Its Promise jobs can cancel the event.
@@ -55554,7 +55594,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 320, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 321, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -63388,6 +63428,7 @@ mod tests {
                 TrustJsHostTask::Worker {
                     id: worker_id,
                     event: crate::js::WorkerOut::Error("stale".into()),
+                    shared: Default::default(),
                 },
             )
             .unwrap();
@@ -64790,6 +64831,7 @@ mod tests {
             if let TrustJsHostTask::Worker {
                 id: 7,
                 event: crate::js::WorkerOut::Console(lines),
+                ..
             } = task
             {
                 console.extend(lines.split('\u{1e}').map(String::from));
@@ -65114,7 +65156,10 @@ mod tests {
         for index in 0..1024 {
             inbox
                 .sender
-                .send(TrustJsWorkerCtl::Message(index.to_string()))
+                .send(TrustJsWorkerCtl::Message(
+                    index.to_string(),
+                    Default::default(),
+                ))
                 .unwrap();
             inbox.wake_ports();
         }
@@ -65122,7 +65167,7 @@ mod tests {
         let mut wakes = 0;
         while let Ok(command) = receiver.try_recv() {
             match command {
-                TrustJsWorkerCtl::Message(message) => {
+                TrustJsWorkerCtl::Message(message, _) => {
                     assert_eq!(message, messages.to_string());
                     messages += 1;
                 }
@@ -65975,6 +66020,118 @@ mod tests {
             task_tx,
         );
         (runtime, configured_engine(state, page.as_str()), task_rx)
+    }
+
+    #[test]
+    fn shared_buffer_clone_requires_isolation_and_rejects_storage_and_transfer() {
+        // HTML #structuredserializeinternal. Supply the actual internal
+        // slots from another engine even when the constructor is hidden.
+        let block = trust_js::Engine::new().scope(|cx| {
+            let buffer = cx
+                .eval_value("new SharedArrayBuffer(16)")
+                .unwrap()
+                .expect("shared");
+            cx.shared_buffer(&buffer).unwrap()
+        });
+        for (mut engine, isolated) in [
+            (platform_engine(), false),
+            (worker_platform_engine(), false),
+            (isolated_platform_engine(), true),
+            (
+                worker_platform_engine_configured(true, ", crossOriginIsolated: true"),
+                true,
+            ),
+        ] {
+            engine.scope(|cx| {
+                let root = cx.global_this();
+                let buffer = cx.make_shared_buffer(&block);
+                cx.member_set(&root, "external", buffer).unwrap();
+            });
+            let result = string_value(
+                &mut engine,
+                r#"(()=>{
+                const failures=[];
+                function reject(fn) {
+                    try {fn();failures.push("no error");}
+                    catch(e){if(!(e instanceof DOMException) || e.name!=="DataCloneError")failures.push(e.message);}
+                }
+                const host = globalThis.__trust || globalThis.__wkr;
+                const view = new Uint8Array(external);
+                reject(()=>host.messageCodec.serialize(view,true));
+                reject(()=>structuredClone(null,{transfer:[external]}));
+                if (!crossOriginIsolated) {
+                    reject(()=>structuredClone(external));
+                    reject(()=>structuredClone(view));
+                    reject(()=>new MessageChannel().port1.postMessage(external));
+                } else {
+                    const growing = new SharedArrayBuffer(4,{maxByteLength:16});
+                    const bytes = new Uint8Array(growing);
+                    const copy = structuredClone([external,growing,bytes,bytes,new DataView(growing)]);
+                    copy[1].grow(12);
+                    copy[2][8]=123;
+                    if(copy[0]===external || copy[0].growable || copy[1]===growing ||
+                       copy[2]!==copy[3] || copy[2].buffer!==copy[1] || bytes[8]!==123 ||
+                       copy[4].byteLength!==12) failures.push("shared graph");
+                }
+                return failures.join() || "ok";
+            })()"#,
+            );
+            assert_eq!(result, "ok", "isolated {isolated}");
+        }
+    }
+
+    #[test]
+    fn shared_buffer_clone_over_ports_and_workers_respects_agent_clusters() {
+        let (runtime, mut engine, mut tasks) = worker_test_environment_with_isolation(true);
+        eval(&mut engine, r#"
+            const seen = [], errors = [], source = new SharedArrayBuffer(4,{maxByteLength:16});
+            const view = new Uint8Array(source);
+            view[0] = 9;
+            function receive(name,e) {
+                const b=e.data;
+                if (b[0]===source || b[0]!==b[1].buffer || !(b[0] instanceof SharedArrayBuffer) ||
+                    b[1][0]!==9 || b[0].maxByteLength!==16) errors.push(name);
+                seen.push(name);
+            }
+            const c=new MessageChannel(), sender=new BroadcastChannel("share"), listener=new BroadcastChannel("share");
+            c.port2.onmessage=e=>receive("port",e);
+            listener.onmessage=e=>receive("broadcast",e);
+            onmessage=e=>receive("window",e);
+            const payload=[source,view];
+            c.port1.postMessage(payload);
+            sender.postMessage(payload);
+            postMessage(payload,"*");
+            const worker = new Worker(URL.createObjectURL(new Blob([`
+                onmessage=e=>{
+                    const [b,v]=e.data;
+                    b.grow(12);
+                    v[8]=42;
+                    postMessage(e.data);
+                };
+                onmessageerror=()=>postMessage("bad");
+            `],{type:"text/javascript"})));
+            worker.onmessage=e=>receive("worker",e);
+            worker.onerror=e=>errors.push(e.message);
+            worker.postMessage(payload);
+            const shared=new SharedWorker(URL.createObjectURL(new Blob([`
+                onconnect=e=>{
+                    const port=e.ports[0];
+                    port.onmessageerror=()=>port.postMessage("rejected");
+                    port.onmessage=()=>port.postMessage("unexpected");
+                };
+            `],{type:"text/javascript"})));
+            shared.port.onmessage=e=>seen.push(e.data);
+            shared.port.postMessage(payload);
+        "#, "shared block delivery").unwrap();
+        let log = pump_page_with_workers(
+            &runtime,
+            &mut engine,
+            &mut tasks,
+            "seen.length === 5 || errors.length>0",
+            "[seen.sort().join(),errors.join(),source.byteLength,view[8]].join('|')",
+            Duration::from_secs(20),
+        );
+        assert_eq!(log, "broadcast,port,rejected,window,worker||12|42");
     }
 
     #[test]

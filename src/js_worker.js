@@ -70,9 +70,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return true;
         },
-        message: function (s) {
+        message: function (s, shared) {
             var packet;
-            try { packet = portAPI.deserialize(workerJsonParse(s)); }
+            try { packet = portAPI.deserialize(workerJsonParse(s), false, shared); }
             catch (e) {
                 if (!cfg.shared) fireScope("messageerror", trustedScopeEvent(MessageEvent, "messageerror", {}));
                 return;
@@ -725,7 +725,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         handlers(proto, types, check) { installTargetHandlers(proto, types, check); },
         parseURL(url) { var parsed = __url_parse(url, lp[0]); return parsed ? parsed[0] : null; },
         serialize(message, transfer) { return portAPI.serialize(message, transfer); },
-        deserialize(packet) { return portAPI.deserialize(packet); },
+        deserialize(packet, shared) { return portAPI.deserialize(packet, false, shared); },
         optionsTransfer(options) { return portAPI.optionsTransfer(options); },
         stringify(packet) { return portAPI.stringify(packet); },
         // #report-an-exception for this global with omitError set.
@@ -790,7 +790,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     if (!cfg.shared && !cfg.service) g.postMessage = {postMessage(message) {
         workerReceiver(this);
         if (arguments.length === 0) throw new TypeError("postMessage requires a message");
-        __worker_self_post(portAPI.stringify(portAPI.serialize(message, portAPI.optionsTransfer(arguments[1]))));
+        const packet = portAPI.serialize(message, portAPI.optionsTransfer(arguments[1]));
+        __worker_self_post(portAPI.stringify(packet), packet.shared);
     }}.postMessage;
     if (!cfg.service) g.close = {close() { workerReceiver(this); workerClosing = true; __worker_self_close(); }}.close;
     {

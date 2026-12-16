@@ -2415,6 +2415,15 @@ mod tests {
             let args = [cx.str(op), id.value(cx), cx.str(payload)];
             let value = message_port_host::call(cx, Value::Undefined, &args)
                 .unwrap_or_else(|_| panic!("MessagePort {op} failed"));
+            if op == "take" {
+                // A delivered packet carries optional shared blocks beside
+                // the wire string. This test transfers an ordinary message.
+                let id = cx.member_get(&value, "0").unwrap().as_num_opt().unwrap() as u64;
+                let wire = cx.member_get(&value, "1").unwrap();
+                let shared = cx.member_get(&value, "2").unwrap();
+                assert!(matches!(shared.kind(), ValueKind::Undefined));
+                return serde_json::json!([id, wire.as_text().unwrap()]);
+            }
             serde_json::from_str(&value.as_text().unwrap()).unwrap()
         })
     }

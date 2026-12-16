@@ -2,6 +2,7 @@
 
 pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__clone_object_brand", 1),
+    ("__clone_shared_buffer", 1),
     ("__clone_stack_frames", 1),
     ("__image_data_slots", 1),
     ("__image_binding", 2),
@@ -9,7 +10,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__wasm_module_binding", 1),
     ("__window_message_binding", 2),
     ("__trace_challenge_message", 6),
-    ("__message_port_binding", 3),
+    ("__message_port_binding", 4),
     ("__window_screen_coordinate", 1),
     ("__bind_window_proxy", 2),
     ("__bind_location", 2),
@@ -291,9 +292,9 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__ws_send", 3),
     ("__ws_close", 3),
     ("__worker_spawn", 3),
-    ("__worker_post", 2),
+    ("__worker_post", 3),
     ("__worker_terminate", 1),
-    ("__worker_self_post", 1),
+    ("__worker_self_post", 2),
     ("__worker_self_close", 0),
     ("__wasm_validate", 1),
     ("__wasm_compile", 1),
