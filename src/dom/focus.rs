@@ -61,6 +61,10 @@ impl Dom {
             return false;
         };
         if !(self.has_tabindex(node)
+            // HTML #table-fa, #dialog-focusing-steps. A dialog can
+            // take programmatic focus itself when no delegate exists.
+            // Keep the default sequential navigation order unchanged.
+            || (tag == "dialog" && self.namespace_uri(node)==Some("http://www.w3.org/1999/xhtml"))
             || self.default_focusable(node, tag)
             || self.nodes[node]
                 .parent

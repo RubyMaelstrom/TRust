@@ -56136,6 +56136,36 @@ mod tests {
     }
 
     #[test]
+    fn empty_dialog_can_receive_focus_and_restore_it_after_blur() {
+        let mut engine = top_layer_engine(
+            "<body><button id=outside>out</button><dialog id=d>text</dialog></body>",
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            const outside=document.querySelector('button'), d=document.querySelector('dialog');
+            outside.focus();
+            d.focus();
+            const log=[document.activeElement===outside,d.tabIndex];
+            d.showModal();
+            log.push(document.activeElement===d);
+            d.blur();
+            log.push(document.activeElement===document.body);
+            d.close();
+            log.push(document.activeElement===outside);
+            d.show();
+            log.push(document.activeElement===d);
+            d.close();
+            log.push(document.activeElement===outside);
+            log.join('|');
+        "#
+            ),
+            "true|-1|true|true|true|true|true"
+        );
+    }
+
+    #[test]
     fn modal_dialog_makes_the_document_inert_and_restores_focus() {
         // HTML #modal-dialogs-and-inert-subtrees: while a modal dialog blocks
         // its Document, nodes outside it are inert and unfocusable, and the
