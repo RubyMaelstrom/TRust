@@ -212,6 +212,15 @@ impl BufferedParser {
         }
         self.tree.end();
         self.apply_effects(ctx);
+        if self.child_context.is_some()
+            && !self.script_created
+            && let Some(state) = ctx.host_mut::<HostState>()
+        {
+            state
+                .service_workers
+                .prefetched_frames
+                .finish_parsing(self.document);
+        }
         if !self.aborted.get() {
             if self.child_context.is_none()
                 && let Some(state) = ctx.host_mut::<HostState>()
@@ -631,6 +640,16 @@ impl BufferedParser {
                     }
                 }
                 Effect::Frame(node) => {
+                    if self.child_context.is_some()
+                        && !self.script_created
+                        && self.insertion_depth.get() == 0
+                        && let Some(state) = ctx.host_mut::<HostState>()
+                    {
+                        state
+                            .service_workers
+                            .prefetched_frames
+                            .parser_child(&state.dom.borrow(), node);
+                    }
                     let _ = host_call_trust(ctx, "parserFrameInserted", &[Value::Num(node as f64)]);
                 }
                 Effect::Image(node) => {
@@ -898,6 +917,12 @@ fn document_parser(ctx: &Ctx<'_>, doc: Option<f64>) -> Option<Rc<BufferedParser>
 }
 
 fn retire_writer(state: &mut HostState, previous: &Rc<BufferedParser>) {
+    if previous.child_context.is_some() && !previous.script_created {
+        state
+            .service_workers
+            .prefetched_frames
+            .finish_parsing(previous.document);
+    }
     previous.abort();
     discard_resident_scripts(state, previous);
     state
@@ -1229,6 +1254,36 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     if let Some(identity) = args.get(2).and_then(Value::as_obj).map(|o| o.addr()) {
         return open_inactive_stream(ctx, args, &args[2], identity);
+    }
+    if let Some(source) = args.get(2).and_then(Value::as_text) {
+        // Navigation EOF is implicit. document.close() must not end this
+        // parser. Only execution of its blocking scripts defines an
+        // insertion point for document.write().
+        let state = ctx.host_mut::<HostState>().expect("DOM host");
+        let owner = {
+            let dom = state.dom.borrow();
+            host_arg_node(&dom, args, 0).and_then(|document| {
+                let frame = dom.node(document).parent?;
+                let context = *state.frame_contexts.get(&frame)?;
+                (dom.frame_document(frame) == Some(document)).then_some((context, document))
+            })
+        };
+        let Some(key) = owner else {
+            return Ok(Value::Bool(false));
+        };
+        let parser = Rc::new(BufferedParser::new(
+            state.dom.clone(),
+            Some(key),
+            &source,
+            false,
+            true,
+            None,
+        ));
+        parser.close_requested.set(true);
+        if let Some(old) = state.parser.child_writers.insert(key, parser) {
+            retire_writer(state, &old);
+        }
+        return Ok(Value::Bool(true));
     }
     let Some(owner) = parser_owner(ctx, args.first().and_then(Value::as_num_opt)) else {
         return Ok(Value::Bool(false));
@@ -1732,7 +1787,16 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
             let mut boundary = Boundary::InputNeeded;
             if let Err(error) =
                 run_in_context_realm(&mut page.engine, context, "writer parser", |ctx| {
-                    boundary = parser.step(ctx, &parser.input);
+                    // HTML #read-html: consume the available chunk up to
+                    // a script or EOF. A link admission isn't a task
+                    // boundary. Bound unusually resource-heavy turns so
+                    // input and repaint work can still make progress.
+                    for _ in 0..256 {
+                        boundary = parser.step(ctx, &parser.input);
+                        if !matches!(boundary, Boundary::Effects) || parser.stopped() {
+                            break;
+                        }
+                    }
                     Ok(())
                 })
             {

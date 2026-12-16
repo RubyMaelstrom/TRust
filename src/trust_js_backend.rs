@@ -1440,6 +1440,9 @@ struct HostState {
     next_image_payload: u64,
     /// Presentation images the document requested for its rendering, in flight.
     pending_document_images: usize,
+    /// Only a page actor drives suspended child parser turns. A standalone
+    /// embedding can supply a resource queue without such an event loop.
+    drives_parsers: bool,
     task_events: Option<TrustJsTaskSender>,
     /// The players of this document's media elements (`media_host`).
     media: media_host::MediaHost,
@@ -1821,6 +1824,7 @@ impl HostState {
             element_image_payloads: HashMap::new(),
             next_image_payload: 1,
             pending_document_images: 0,
+            drives_parsers: false,
             task_events: None,
             media: media_host::MediaHost::default(),
             webaudio: webaudio_host::WebAudioHost::default(),
@@ -2492,6 +2496,7 @@ impl RetainedMemory for HostState {
             storage_subscriptions: _,
             service_workers: _,
             service_scope: _,
+            drives_parsers: _,
             dom,
             dom_gc,
             clock,
@@ -6650,6 +6655,7 @@ mod desktop {
         interrupt.set_deadline(None);
         let clock = Rc::new(RealmClock::new());
         let mut state = HostState::new(dom.clone(), clock.clone());
+        state.drives_parsers = true;
         #[cfg(test)]
         {
             state.test_hooks.cross_origin_isolated = env.test_cross_origin_isolated;
@@ -19508,6 +19514,60 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_navigation_exposes_only_the_parser_prefix_across_nested_writes() {
+            // HTML #read-html, #parsing-main-incdata, #document-write-steps.
+            // Both nested scripts run at their own insertion points, before
+            // parsing the original tail or firing any readiness events.
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const frame=document.createElement("iframe");
+                frame.onload=()=>{
+                    const doc=frame.contentDocument;
+                    const trace=frame.contentWindow.trace;
+                    document.querySelector("output").textContent=[
+                        trace.join(":"),doc.querySelector("em").textContent,
+                        doc.querySelector("strong").textContent, doc.readyState,
+                        doc.getElementById("tail").textContent
+                    ].join("|");
+                };
+                const start="<scr"+"ipt>", end="</scr"+"ipt>";
+                const source= start+"trace.push('nested'); document.write('<em>a</em>');"+end+
+                    start+"trace.push(document.querySelector('em').textContent); document.write('<strong>b</strong>');"+end;
+                frame.srcdoc="<!doctype html><body><div>"+start+
+                    "window.trace=[document.readyState,!!document.getElementById('tail')];"+
+                    "document.write("+JSON.stringify(source).replaceAll("<","\\u003c")+");"+
+                    "trace.push(document.querySelector('strong').textContent,!!document.getElementById('tail'));"+
+                    "document.addEventListener('DOMContentLoaded',()=>trace.push(document.readyState));"+
+                    end+"</div><p id=tail>end</p>";
+                document.body.append(frame);
+            </script>"#;
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_string(), env);
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains("|end</output>") =>
+                        {
+                            return html;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("no iframe completion")
+            })
+            .await
+            .unwrap();
+            assert!(
+                result.contains(
+                    ">loading:false:nested:a:b:false:interactive|a|b|complete|end</output>"
+                ),
+                "{result}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn iframe_image_document_preserves_type_url_and_navigation_bytes_for_its_img() {
             // HTML #read-media. Serve the bytes once, then close the
             // listener. Decoding must succeed without a second request.
@@ -27657,12 +27717,12 @@ fn host_load_injected_stylesheet<'s>(
     };
     let prepared = if use_parsed_sheet {
         let dom = host_dom(ctx);
-        let dom = dom.borrow();
+        let mut dom = dom.borrow_mut();
         ctx.host_mut::<HostState>().and_then(|state| {
             state
                 .service_workers
                 .prefetched_frames
-                .take_prepared_stylesheet(&dom, node_id, &href)
+                .take_prepared_stylesheet(&mut dom, node_id, &href)
         })
     } else {
         None
@@ -37384,6 +37444,13 @@ fn host_load_frame<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let html = host_arg_string(ctx, args, 1);
+    // HTML #read-html. A browsing context's initial about:blank stays
+    // synchronous. For navigation HTML, let the live child parser run
+    // only once its Window has been created or reused.
+    let stream = matches!(args.get(6).map(Value::kind), Some(ValueKind::Bool(true)))
+        && ctx
+            .host::<HostState>()
+            .is_some_and(|state| state.drives_parsers);
     let base = host_arg_string(ctx, args, 2);
     // HTML #documentEncoding: the encoding the markup was decoded with.
     let encoding = host_arg_encoding(ctx, args, 4);
@@ -37420,6 +37487,8 @@ fn host_load_frame<'s>(
             Some(ValueKind::Bool(true))
         ) {
             dom.install_frame_text_document(frame, &html, &base);
+        } else if stream {
+            dom.install_frame_parser_document(frame, &base);
         } else {
             dom.install_live_frame_document(frame, &html, &base);
         }
@@ -37440,10 +37509,11 @@ fn host_load_frame<'s>(
             state
                 .service_workers
                 .prefetched_frames
-                .loaded(&mut dom, frame, &html);
+                .loaded(&mut dom, frame, &html, stream);
         }
+        return Ok(Value::Bool(stream));
     }
-    Ok(Value::Undefined)
+    Ok(Value::Bool(false))
 }
 
 fn host_media_failed<'s>(

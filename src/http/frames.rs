@@ -933,6 +933,17 @@ struct ActorDocument {
     resumed: Option<ResumedDocument>,
     sheets: Option<Arc<FrameStyleSheets>>,
     prepared_sheets: HashMap<usize, (String, bool)>,
+    parsing: Option<ParsingFrame>,
+}
+
+/// When the child is tokenized by the live parser, assign prepared
+/// resources to their actual elements at insertion. Only the navigation
+/// parser can claim them, never a replacement stream or an author edit.
+struct ParsingFrame {
+    document: usize,
+    next_child: usize,
+    sheets: Option<Arc<FrameStyleSheets>>,
+    links: HashMap<String, Option<usize>>,
 }
 
 pub(crate) struct ResumedDocument {
@@ -995,6 +1006,7 @@ impl ActorFrames {
                         resumed,
                         sheets: record.sheets.lock().unwrap().clone(),
                         prepared_sheets: HashMap::new(),
+                        parsing: None,
                     },
                 )
             })
@@ -1018,7 +1030,13 @@ impl ActorFrames {
         }
     }
 
-    pub(crate) fn loaded(&mut self, dom: &mut crate::dom::Dom, frame: usize, markup: &str) {
+    pub(crate) fn loaded(
+        &mut self,
+        dom: &mut crate::dom::Dom,
+        frame: usize,
+        markup: &str,
+        streaming: bool,
+    ) {
         let Some((path, attributes)) = self.bindings.get(&frame).cloned() else {
             return;
         };
@@ -1034,6 +1052,31 @@ impl ActorFrames {
             return;
         }
         if let Some(document) = dom.frame_document(frame) {
+            if streaming {
+                let sheets = record.sheets.take();
+                let mut links = HashMap::new();
+                if let Some(resources) = &sheets {
+                    // Install the document's imported sheets before the
+                    // first link. The link nodes themselves do not exist yet.
+                    dom.attach_document_sheets(document, &resources.sheets);
+                    for (index, sheet) in resources.sheets.iter().enumerate() {
+                        if sheet.link_href.is_some() {
+                            links.insert(sheet.url.clone(), Some(index));
+                        }
+                    }
+                    for url in &resources.failed {
+                        links.entry(url.clone()).or_insert(None);
+                    }
+                }
+                record.parsing = Some(ParsingFrame {
+                    document,
+                    next_child: 0,
+                    sheets,
+                    links,
+                });
+                record.markup.clear();
+                return;
+            }
             if let Some(sheets) = record.sheets.take() {
                 // Live documents preserve the literal href. Match it to the
                 // parser's link, then use the encoding-parsed URL for the
@@ -1050,14 +1093,75 @@ impl ActorFrames {
         }
     }
 
+    /// As in bind(), a child at a particular ordinal belongs to its own
+    /// reserved navigation client, even when a sibling has the same URL.
+    pub(crate) fn parser_child(&mut self, dom: &crate::dom::Dom, node: usize) {
+        if self.records.is_empty() {
+            return;
+        }
+        let Some(parent) = dom.frame_owner(node) else {
+            return;
+        };
+        let Some((path, _)) = self.bindings.get(&parent) else {
+            return;
+        };
+        let Some(state) = self
+            .records
+            .get_mut(path)
+            .and_then(|record| record.parsing.as_mut())
+        else {
+            return;
+        };
+        if dom.owner_document(node) != Some(state.document) {
+            return;
+        }
+        let mut child = path.clone();
+        child.push(state.next_child);
+        state.next_child += 1;
+        if self.records.contains_key(&child) {
+            self.bindings
+                .insert(node, (child, Attributes::of(dom, node)));
+        }
+    }
+
+    pub(crate) fn finish_parsing(&mut self, document: usize) {
+        for record in self.records.values_mut() {
+            if record
+                .parsing
+                .as_ref()
+                .is_some_and(|p| p.document == document)
+            {
+                record.parsing = None;
+                return;
+            }
+        }
+    }
+
     pub(crate) fn take_prepared_stylesheet(
         &mut self,
-        dom: &crate::dom::Dom,
+        dom: &mut crate::dom::Dom,
         node: usize,
         url: &str,
     ) -> Option<bool> {
         let (path, _) = self.bindings.get(&dom.frame_owner(node)?)?;
-        let (prepared_url, obtained) = self.records.get_mut(path)?.prepared_sheets.remove(&node)?;
+        let record = self.records.get_mut(path)?;
+        if let Some(parsing) = &mut record.parsing {
+            if dom.owner_document(node) != Some(parsing.document)
+                || dom.parsed_link_sheet(node) != Some(false)
+            {
+                return None;
+            }
+            let Some(index) = parsing.links.remove(url)? else {
+                return Some(false);
+            };
+            let sheet = &parsing.sheets.as_ref()?.sheets[index];
+            if sheet.link_href.as_deref() != dom.attr(node, "href") {
+                return None;
+            }
+            dom.attach_prepared_link(node, sheet);
+            return Some(true);
+        }
+        let (prepared_url, obtained) = record.prepared_sheets.remove(&node)?;
         (prepared_url == url).then_some(obtained)
     }
 

@@ -5873,9 +5873,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (reuseInitialWindow) {
             for (const root of replacedRoots) destroyFrameNavigablesIn(root);
         }
-        __dom_load_frame(nodeIds.get(frame), String(markup == null ? "" : markup), base,
+        const source = String(markup == null ? "" : markup);
+        const stream = __dom_load_frame(nodeIds.get(frame), source, base,
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
-            frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl));
+            frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl),
+            !resuming && contentType === "text/html" && source.length !== 0);
+        const navigationInput = stream ? source : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
             syncWrapperSubtreeRetention(nodeIds.get(replacedRoots[i]));
@@ -5889,7 +5892,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     frameResponsePolicies.delete(frame);
                     internalsFor(frame).contentRealmWindow = initialWindow;
                     internalsFor(frame).contentDoc = initialWindow.document;
-                    trustOf(initialWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument);
+                    trustOf(initialWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument, navigationInput);
                     return;
                 }
             } catch (e) {
@@ -5906,8 +5909,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const childWindow = createFrameWindowRealm(frame, frameUrl, contentType, navigationTiming);
         if (childWindow) {
             if (scriptSource) trustOf(childWindow).adoptResponseOrigin(scriptSource);
-            trustOf(childWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument);
+            trustOf(childWindow).finishParsedFrameLoad(nodeIds.get(frame), generation, mediaDocument, navigationInput);
             return;
+        }
+        // If creation of the child Realm failed, retain its readable
+        // document without trying to run a parser in a nonexistent Realm.
+        if (stream) {
+            __dom_load_frame(nodeIds.get(frame), source, base, false, encoding, "previous");
+            internalsFor(frame).contentDoc = null;
         }
         finishParsedFrameLoad(frame, generation, mediaDocument);
     }
@@ -6056,7 +6065,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             maybeFinishLoad();
         }, startParserImages);
     }
-    trust.finishParsedFrameLoad = function (frameId, generation, mediaDocument = null) {
+    trust.finishParsedFrameLoad = function (frameId, generation, mediaDocument = null, navigationInput = null) {
         frameId = Number(frameId);
         const frame = realmRootFrame && nodeIds.get(realmRootFrame) === frameId
             ? realmRootFrame : wrap(frameId);
@@ -6064,6 +6073,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(frame).contentRealmWindow = g;
         internalsFor(frame).contentDoc = frameDocument(frame);
         installFrameHistory(frame);
+        if (navigationInput !== null && __dom_buffered_parser_open(nodeIds.get(g.document), false, navigationInput))
+            return true;
         processDetailsChanges(nodeIds.get(g.document));
         finishParsedFrameLoad(frame, Number(generation), mediaDocument);
         return true;
@@ -6578,6 +6589,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trust.queueInitialFrameNavigations();
         if (cfg.resumedDocument && !documentStreamGeneration) return;
         trust.fire(g.document, "DOMContentLoaded", true);
+        if (realmRootFrame && trust.takeScrollFragment) trust.takeScrollFragment();
     };
     trust.completeDocumentLoad = function () {
         // An aborted parser never reaches HTML #the-end, whose steps fire load.

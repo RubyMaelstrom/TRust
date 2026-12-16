@@ -12954,9 +12954,7 @@ impl Dom {
                 continue;
             }
             for id in hits {
-                let linked = self.linked_sheet(sheet, Some(id));
-                self.external_sheets.insert(id, linked);
-                self.touch_style_at(id);
+                self.attach_prepared_link(id, sheet);
             }
         }
         if imported {
@@ -12972,6 +12970,12 @@ impl Dom {
                 self.touch_style_at(id);
             }
         }
+    }
+
+    pub(crate) fn attach_prepared_link(&mut self, id: NodeId, sheet: &crate::http::PageSheet) {
+        let linked = self.linked_sheet(sheet, Some(id));
+        self.external_sheets.insert(id, linked);
+        self.touch_style_at(id);
     }
 
     /// A `<link>` sheet's record, with its cascade text spliced from the
@@ -13892,6 +13896,17 @@ impl Dom {
         content_type: &str,
     ) {
         let document = self.parse_xml_document_into(source, content_type);
+        self.install_frame_root(frame, document, base);
+    }
+
+    /// HTML #read-html initializes the active child Document before
+    /// feeding its navigation input. Populate it in the child's Realm.
+    pub(crate) fn install_frame_parser_document(&mut self, frame: NodeId, base: &str) {
+        let document = self.create_document("text/html");
+        self.install_frame_root(frame, document, base);
+    }
+
+    fn install_frame_root(&mut self, frame: NodeId, document: NodeId, base: &str) {
         self.set_window_document_registry(document);
         for c in self.children(frame) {
             if matches!(self.nodes[c].data, NodeData::Document) {
