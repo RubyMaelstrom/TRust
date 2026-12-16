@@ -175,6 +175,7 @@ impl HtmlParser {
         let sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
+            integration_points: Default::default(),
             dom,
             allow_declarative_shadow_roots,
             filter: None,
@@ -225,6 +226,7 @@ impl HtmlParser {
         let sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
+            integration_points: Default::default(),
             dom,
             allow_declarative_shadow_roots: true,
             filter: filter.map(|c| sanitizer::ParserFilter::new(c, true)),
@@ -475,6 +477,53 @@ mod tests {
                 return boundary;
             }
         }
+    }
+
+    #[test]
+    fn foster_insertion_cannot_add_text_or_a_second_root_to_a_document() {
+        for remainder in ["text", "<b>"] {
+            let arena = Rc::new(RefCell::new(Dom::new()));
+            let parser = HtmlParser::new(arena.clone());
+            let input = BufferQueue::default();
+            input.push_back(StrTendril::from("<table id=t><tr><script>move()</script>"));
+            assert!(matches!(
+                consume_until_boundary(&parser, &input),
+                Boundary::Script(_)
+            ));
+            let (doc, table) = {
+                let mut dom = arena.borrow_mut();
+                let doc = dom.document();
+                let table = dom.get_by_id("t").unwrap();
+                let root = dom.document_element().unwrap();
+                dom.detach(root);
+                dom.append(doc, table);
+                (doc, table)
+            };
+            input.push_back(StrTendril::from(remainder));
+            let _ = consume_until_boundary(&parser, &input);
+            parser.end();
+            assert_eq!(arena.borrow().children(doc), vec![table]);
+        }
+    }
+
+    #[test]
+    fn mathml_annotation_html_integration_uses_the_token_even_after_encoding_changes() {
+        let arena = Rc::new(RefCell::new(Dom::new()));
+        let parser = HtmlParser::new(arena.clone());
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from(
+            "<math><annotation-xml id=a encoding='aPPlication/xhtmL+xMl'>",
+        ));
+        let _ = consume_until_boundary(&parser, &input);
+        let annotation = arena.borrow().get_by_id("a").unwrap();
+        arena.borrow_mut().set_attr(annotation, "encoding", "xml");
+        input.push_back(StrTendril::from("\0<div id=d></div>"));
+        let _ = consume_until_boundary(&parser, &input);
+        parser.end();
+        let dom = arena.borrow();
+        let div = dom.get_by_id("d").unwrap();
+        assert!(dom.is_html_element(div));
+        assert_eq!(dom.children(annotation), vec![div]);
     }
 
     #[test]

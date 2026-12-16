@@ -724,6 +724,7 @@ mod tests {
             let sink = super::super::Sink {
                 current_line: Default::default(),
                 patches: Default::default(),
+                integration_points: Default::default(),
                 dom: std::cell::RefCell::new(Dom::new()),
                 allow_declarative_shadow_roots: false,
                 live_effects: None,

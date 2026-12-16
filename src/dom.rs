@@ -4692,6 +4692,7 @@ impl Dom {
         let sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
+            integration_points: Default::default(),
             dom: RefCell::new(Dom::with_identity_source(ids)),
             filter: sanitizer.map(|c| sanitizer::ParserFilter::new(c, false)),
             allow_declarative_shadow_roots,
@@ -4734,6 +4735,7 @@ impl Dom {
         let sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
+            integration_points: Default::default(),
             dom: RefCell::new(Dom::new()),
             allow_declarative_shadow_roots: false,
             filter: None,
@@ -14656,6 +14658,7 @@ impl Dom {
         let mut sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
+            integration_points: Default::default(),
             filter: None,
             dom: RefCell::new(Dom::new()),
             // HTML #dom-element-innerhtml / fragment parsing defaults to
@@ -29575,6 +29578,9 @@ struct Sink<A = RefCell<Dom>> {
     current_line: Cell<u64>,
     dom: A,
     patches: RefCell<Vec<template_patch::Patch>>,
+    // HTML #html-integration-point uses the start tag's encoding,
+    // independent of later DOM mutations. Discard this with the parser.
+    integration_points: RefCell<FxHashSet<NodeId>>,
     allow_declarative_shadow_roots: bool,
     filter: Option<Box<sanitizer::ParserFilter>>,
     live_effects: Option<html_parser::LiveEffects>,
@@ -29766,6 +29772,23 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         reference: Option<NodeId>,
         child: NodeOrText<NodeId>,
     ) {
+        // HTML #insert-an-element-at-the-adjusted-insertion-location
+        // and #insert-a-character. A script can make the table itself
+        // the document element, so a foster parent may be a Document.
+        if matches!(dom.nodes[parent].data, NodeData::Document) {
+            match &child {
+                NodeOrText::AppendText(_) => return,
+                NodeOrText::AppendNode(node)
+                    if dom.tag_name(*node).is_some()
+                        && dom
+                            .child_iter(parent)
+                            .any(|child| dom.tag_name(child).is_some()) =>
+                {
+                    return;
+                }
+                _ => (),
+            }
+        }
         match child {
             NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
                 self.flush_pending_text_record();
@@ -30070,6 +30093,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             .map_or_else(|| self.document(&self.arena().borrow()), |f| f.temp)
     }
 
+    fn is_mathml_annotation_xml_integration_point(&self, target: &NodeId) -> bool {
+        self.integration_points.borrow().contains(target)
+    }
+
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> Ref<'a, QualName> {
         Ref::map(self.arena().borrow(), |d| match &d.nodes[*target].data {
             NodeData::Element { name, .. } => name,
@@ -30115,6 +30142,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             attrs,
             template_contents: contents,
         });
+        if flags.mathml_annotation_xml_integration_point {
+            self.integration_points.borrow_mut().insert(node);
+        }
         if flags.had_duplicate_attributes && dom.tag_name(node) == Some("script") {
             dom.update_control_state(node, |state| state.duplicate_attributes = true);
         }
@@ -31572,6 +31602,21 @@ mod tests {
         assert_eq!(dom.epoch(), 1, "private parser work is coalesced");
         assert!(dom.take_dirty());
         assert!(dom.take_dirty_targets().is_none());
+    }
+
+    #[test]
+    fn parser_special_elements_and_implied_body_keep_the_correct_scope_flags() {
+        let dom = Dom::parse_document("<!DOCTYPE html><li id=outer><search id=s><li id=inner>");
+        assert_eq!(
+            dom.node(dom.get_by_id("inner").unwrap()).parent,
+            dom.get_by_id("s")
+        );
+        let dom = Dom::parse_document("<template>x</template><p><frameset id=f>");
+        assert!(dom.get_by_id("f").is_some());
+        let mut dom = Dom::parse_document("<select id=s></select>");
+        let nodes = dom.parse_fragment_in(dom.get_by_id("s"), "<input><option>");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(dom.tag_name(nodes[0]), Some("option"));
     }
 
     #[test]

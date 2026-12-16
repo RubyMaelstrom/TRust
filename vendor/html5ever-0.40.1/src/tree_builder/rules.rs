@@ -368,6 +368,8 @@ where
             InsertionMode::AfterHead => {
                 let anything_else = |token: Token| {
                     self.insert_phantom(local_name!("body"));
+                    // HTML #the-after-head-insertion-mode, "anything else".
+                    self.frameset_ok.set(true);
                     ProcessResult::Reprocess(InsertionMode::InBody, token)
                 };
 
@@ -832,6 +834,8 @@ where
                         )
                     {
                         self.unexpected(&tag);
+                        // HTML #parsing-main-inbody: ignore in a select fragment.
+                        return ProcessResult::Done;
                     }
 
                     if self.in_scope_named(default_scope, local_name!("select")) {
