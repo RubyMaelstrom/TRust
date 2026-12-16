@@ -232,7 +232,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // duck-typing probes such as testharness's is_node() can tell them apart.
     function requireNodeReceiver(object) {
         if (nodeIds.get(object) === undefined && !internalsOf(object).attrNode)
-            throw new TypeError("Illegal invocation");
+            throw new ReceiverTypeError("Illegal invocation");
     }
     // HTML #document.title on setting: the SVG document element's first SVG
     // title child (created as its first child), else the title element
@@ -1426,6 +1426,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const nativeWrapperCacheState = g.__dom_wrapper_cache_state;
     const nativeDomTraversal = g.__dom_traversal_enabled();
     const nativeDomRelative = g.__dom_relative;
+    const nativeDomPosition = g.__dom_position;
     const installNativeCollection = g.__dom_install_live_collection;
     const nativeCollectionLength = g.__dom_child_collection_length;
     const installNativeQueryCollection = g.__dom_install_query_collection;
@@ -1435,6 +1436,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__dom_wrapper_cache_state;
     delete g.__dom_traversal_enabled;
     delete g.__dom_relative;
+    delete g.__dom_position;
     delete g.__dom_install_live_collection;
     delete g.__dom_child_collection_length;
     delete g.__dom_install_query_collection;
@@ -10061,26 +10063,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get parentNode() { return nodeTreeParent(this); }
         get parentElement() { if (nativeDomTraversal) return relativeNode(this, 1); const p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
         get childNodes() { return childNodeCollection(this); }
-        get children() { return childElementCollection(this); }
         get firstChild() { if (nativeDomTraversal) return relativeNode(this, 2); const c = __dom_children(nodeIds.get(this)); return c.length ? wrap(c[0]) : null; }
         get lastChild() { if (nativeDomTraversal) return relativeNode(this, 3); const c = __dom_children(nodeIds.get(this)); return c.length ? wrap(c[c.length - 1]) : null; }
-        get firstElementChild() { if (nativeDomTraversal) return relativeNode(this, 4); return this.children[0] || null; }
-        get lastElementChild() { if (nativeDomTraversal) return relativeNode(this, 5); const c = this.children; return c[c.length - 1] || null; }
-        get childElementCount() { if (nativeDomTraversal) return nativeDomRelative(this, 10); return this.children.length; }
         get nextSibling() { if (nativeDomTraversal) return relativeNode(this, 6); return this.nodeType === 9 ? null : wrap(__dom_next(nodeIds.get(this))); }
         get previousSibling() { if (nativeDomTraversal) return relativeNode(this, 7); return this.nodeType === 9 ? null : wrap(__dom_prev(nodeIds.get(this))); }
-        get nextElementSibling() { if (nativeDomTraversal) return relativeNode(this, 8); let s = this.nextSibling; while (s && s.nodeType !== 1) s = s.nextSibling; return s; }
-        get previousElementSibling() { if (nativeDomTraversal) return relativeNode(this, 9); let s = this.previousSibling; while (s && s.nodeType !== 1) s = s.previousSibling; return s; }
         get textContent() {
-            const t = this.nodeType;
+            const t = nodeTypeOf(this);
             if (t === 2) return attrValue(attrState(this));
             return t === 9 || t === 10 ? null : __dom_text(nodeIds.get(this));
         }
         set textContent(v) {
-            v = v === null || v === undefined ? "" : String(v);
-            const t = this.nodeType;
+            const t = nodeTypeOf(this);
+            v = v === null || v === undefined ? "" : idlDOMString(v);
             if (t === 2) { setAttrValue(attrState(this), v); return; }
-            if (rangeCharacterData(this)) { this.data = v; return; }
+            if (characterDataType(t)) { replaceCharacterData(this, 0, Infinity, v); return; }
             if (t !== 1 && t !== 11) return;
             rangesReplaceChildren(this);
             if (!MO.length) {
@@ -10137,8 +10133,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return t === 3 || t === 4 || t === 7 || t === 8 ? __dom_text(nodeIds.get(this)) || "" : null;
         }
         set nodeValue(v) {
-            if (internalsOf(this).attrNode) setAttrValue(attrState(this), v == null ? "" : String(v));
-            else if (rangeCharacterData(this)) this.data = v == null ? "" : String(v);
+            const t = nodeTypeOf(this);
+            v = v === null || v === undefined ? "" : idlDOMString(v);
+            if (t === 2) setAttrValue(attrState(this), v);
+            else if (characterDataType(t)) replaceCharacterData(this, 0, Infinity, v);
         }
         // NOTE: `data` is deliberately NOT here. Per the DOM spec it is a
         // CharacterData-only IDL attribute (Text/Comment/ProcessingInstruction),
@@ -10170,18 +10168,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return document && typeof document === "object" ? document : wrap(document);
         }
-        get isConnected() {
-            return !!__dom_is_connected(nodeIds.get(this));
-        }
+        get isConnected() { return nativeDomRelative(this, 12); }
         getRootNode(options = {}) {
+            requireNodeReceiver(this);
+            if (options !== null && typeof options !== "object" && typeof options !== "function")
+                throw new ReceiverTypeError("Expected a GetRootNodeOptions dictionary");
+            const composed = options && options.composed;
             let root = rootOfNode(this);
-            if (options && options.composed)
+            if (composed)
                 while (internalsFor(root).host) root = rootOfNode(internalsFor(root).host);
             return root;
         }
         // Document.adoptNode is defined on Document, below.  Keeping the
         // operation there preserves the DOM's target-document semantics.
         appendChild(c) {
+            requireNodeReceiver(this);
             insertionArgument(this, c, null, "appendChild");
             if (__dom_node_type(nodeIds.get(c)) === 11) {
                 preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(c), null, 2), false);
@@ -10201,6 +10202,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return c;
         }
         insertBefore(c, ref) {
+            requireNodeReceiver(this);
             if (arguments.length < 2) throw new TypeError("Failed to execute 'insertBefore' on 'Node': 2 arguments required.");
             if (ref === undefined) ref = null;
             if (ref !== null) nodeArgument(ref, "insertBefore", 2);
@@ -10227,6 +10229,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return c;
         }
         removeChild(c) {
+            requireNodeReceiver(this);
             nodeArgument(c, "removeChild", 1);
             // DOM §4.2.3 pre-remove: validate before mutation-observer or custom-element side
             // effects. A node belonging to some other parent is not silently detached.
@@ -10234,6 +10237,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return removeChildSteps(this, c);
         }
         replaceChild(n, old) {
+            requireNodeReceiver(this);
             if (arguments.length < 2) throw new TypeError("Failed to execute 'replaceChild' on 'Node': 2 arguments required.");
             nodeArgument(old, "replaceChild", 2);
             insertionArgument(this, n, old, "replaceChild");
@@ -10308,68 +10312,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (reactions) ceFlush(reactions);
             return old;
         }
-        // DOM #dom-childnode-remove: remove this from its parent, if any. The
-        // node is then that parent's child, so pre-remove validation holds.
-        remove() { const parent = rangeParent(this); if (parent) removeChildSteps(parent, this); }
-        // DOM #dom-parentnode-append / -prepend: pre-insert the result of
-        // converting the nodes into a node, so the whole set is validated
-        // before anything is inserted.
-        append(...ns) { this.appendChild(convertNodesIntoNode(ns, nodeDocumentOf(this))); }
-        prepend(...ns) { this.insertBefore(convertNodesIntoNode(ns, nodeDocumentOf(this)), this.firstChild); }
-        // The ChildNode mixin: lit's svg templates go through
-        // replaceWith in the Template constructor.
-        // DOM #dom-childnode-before / -after / -replacewith: the viable
-        // sibling is the nearest one not among the nodes being inserted.
-        before(...ns) {
-            const parent = this.parentNode;
-            if (!parent) return;
-            let viable = this.previousSibling;
-            while (viable && ns.includes(viable)) viable = viable.previousSibling;
-            const node = convertNodesIntoNode(ns, nodeDocumentOf(this));
-            parent.insertBefore(node, viable === null ? parent.firstChild : viable.nextSibling);
-        }
-        after(...ns) {
-            const parent = this.parentNode;
-            if (!parent) return;
-            let viable = this.nextSibling;
-            while (viable && ns.includes(viable)) viable = viable.nextSibling;
-            parent.insertBefore(convertNodesIntoNode(ns, nodeDocumentOf(this)), viable);
-        }
-        replaceWith(...ns) {
-            const parent = this.parentNode;
-            if (!parent) return;
-            let viable = this.nextSibling;
-            while (viable && ns.includes(viable)) viable = viable.nextSibling;
-            const node = convertNodesIntoNode(ns, nodeDocumentOf(this));
-            if (this.parentNode === parent) parent.replaceChild(node, this);
-            else parent.insertBefore(node, viable);
-        }
-        // DOM #dom-parentnode-replacechildren: validate excluding every
-        // child, then #concept-node-replace-all, which queues one record.
-        replaceChildren(...ns) {
-            const node = convertNodesIntoNode(ns, nodeDocumentOf(this));
-            preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(node), null, 4), false);
-            const removed = Array.from(this.childNodes), fragment = node.nodeType === 11;
-            const added = fragment ? Array.from(node.childNodes) : [node];
-            const oldParent = fragment ? null : rangeParent(node);
-            // Adopting a node from another parent removes it with a record.
-            if (oldParent && !removed.includes(node) && MO.length) moChildRemove(oldParent, node);
-            const owner = deferScriptRuns();
-            let scripts;
-            try {
-                // #concept-node-replace-all removes and inserts with
-                // suppressObservers set; its own record follows.
-                for (const child of removed) removeChildSteps(this, child, true);
-                for (const child of added) insertOneNode(this, child, null, true);
-            } finally { scripts = takeDeferredScriptRuns(owner); }
-            if (MO.length && moHasChildList) {
-                if (fragment && added.length) moNotify({ type: "childList", target: node,
-                    removedNodes: added, previousSibling: null, nextSibling: null });
-                if (added.length || removed.length) moNotify({ type: "childList", target: this,
-                    addedNodes: added, removedNodes: removed, previousSibling: null, nextSibling: null });
-            }
-            finishDeferredInsertion(scripts);
-        }
         cloneNode(deep = false) {
             requireNodeReceiver(this);
             const attr = internalsOf(this).attrNode;
@@ -10406,8 +10348,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             slotNoteNativeSignals();
             return clone;
         }
-        contains(o) { while (o) { if (o === this) return true; o = o.parentNode; } return false; }
-        isSameNode(o) { return o === this; }
+        contains(o) {
+            requireNodeReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("One argument required");
+            if (o === null || o === undefined) return false;
+            if (this === o) return true;
+            nodeArgument(o, "contains", 1);
+            return __dom_contains(nodeIds.get(this), nodeIds.get(o));
+        }
+        isSameNode(o) {
+            requireNodeReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("One argument required");
+            if (o === null || o === undefined) return false;
+            nodeArgument(o, "isSameNode", 1);
+            return o === this;
+        }
         // DOM #concept-node-equals: the same interfaces, the type's own fields
         // (an element's namespace, prefix, local name and attribute count; an
         // Attr's namespace, local name and value; a processing instruction's
@@ -10415,47 +10370,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // of B's (order does not matter), and equal children pairwise.
         // react-helmet dedupes head tags with `newTag.isEqualNode(oldTag)`.
         isEqualNode(o) {
-            if (arguments.length < 1) throw new TypeError("1 argument required");
+            requireNodeReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("One argument required");
             if (o === null || o === undefined) return false;
-            if (!(o instanceof Node) && nodeIds.get(o) === undefined && !internalsOf(o).attrNode)
-                throw new TypeError("Failed to execute 'isEqualNode': parameter 1 is not of type 'Node'");
+            nodeArgument(o, "isEqualNode", 1);
             return nodesEqual(this, o);
         }
-        hasChildNodes() { return __dom_children(nodeIds.get(this)).length > 0; }
-        // DOM §4.4: the position of `other` relative to this node, as a
-        // bitmask. Was a stub returning 0 — which means "same node", so any
-        // caller branching on the bits (ordered insertion, focus traversal)
-        // got nonsense for every pair. Chains use parentNode (the node tree;
-        // the spec does not compose shadows here). Disconnected pairs get the
-        // spec's implementation-specific-but-CONSISTENT order (arena ids are
-        // stable for the page's life).
+        hasChildNodes() { return nativeDomRelative(this, 13); }
+        // DOM #dom-node-comparedocumentposition. An Attr has no arena
+        // position. Other comparisons need no ancestor wrappers.
         compareDocumentPosition(other) {
-            if (!(other instanceof Node)) throw new TypeError("Failed to execute 'compareDocumentPosition': parameter 1 is not of type 'Node'");
+            requireNodeReceiver(this);
+            nodeArgument(other, "compareDocumentPosition", 1);
             if (other === this) return 0;
-            const attrThis = internalsOf(this).attrNode, attrOther = internalsOf(other).attrNode;
-            if (attrThis || attrOther) return compareAttrPosition(this, other, attrThis, attrOther);
-            const chain = (n) => { const c = [n]; let p = n.parentNode; while (p) { c.push(p); p = p.parentNode; } return c; };
-            const a = chain(this), b = chain(other);
-            if (a[a.length - 1] !== b[b.length - 1]) {
-                return 1 /* DISCONNECTED */ + 32 /* IMPLEMENTATION_SPECIFIC */
-                    + (nodeIds.get(other) > nodeIds.get(this) ? 4 /* FOLLOWING */ : 2 /* PRECEDING */);
-            }
-            if (b.indexOf(this) >= 0) return 16 + 4;  // other is CONTAINED_BY this (and follows)
-            if (a.indexOf(other) >= 0) return 8 + 2;  // other CONTAINS this (and precedes)
-            // Walk down from the shared root to the deepest common ancestor;
-            // the divergent children's sibling order decides.
-            let i = a.length - 1, j = b.length - 1;
-            while (i > 0 && j > 0 && a[i - 1] === b[j - 1]) { i--; j--; }
-            const kids = a[i].childNodes;
-            for (let k = 0; k < kids.length; k++) {
-                if (kids[k] === a[i - 1]) return 4;   // our branch first → other FOLLOWING
-                if (kids[k] === b[j - 1]) return 2;   // their branch first → other PRECEDING
-            }
-            return 1 + 32 + 4; // unreachable (both branches are children of a[i])
+            const selfId = nodeIds.get(this), otherId = nodeIds.get(other);
+            if (selfId !== undefined && otherId !== undefined) return nativeDomPosition(selfId, otherId);
+            return compareAttrPosition(this, other, internalsOf(this).attrNode, internalsOf(other).attrNode);
         }
         // DOM #dom-node-normalize, for each descendant exclusive Text node
         // (not a CDATASection) in tree order.
         normalize() {
+            requireNodeReceiver(this);
             const texts = [];
             for (let node = this.firstChild, next; node; node = next) {
                 if (node.nodeType === 3) texts.push(node);
@@ -10493,6 +10428,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // DOM #dom-node-lookupprefix.
         lookupPrefix(namespace) {
+            requireNodeReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("One argument required");
             namespace = namespace === null || namespace === undefined ? null : domString(namespace);
             if (namespace === null || namespace === "") return null;
             const element = namespaceLookupElement(this);
@@ -10500,11 +10437,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // DOM #dom-node-lookupnamespaceuri.
         lookupNamespaceURI(prefix) {
+            requireNodeReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("One argument required");
             prefix = prefix === null || prefix === undefined ? null : domString(prefix);
             return locateNamespace(this, prefix === "" ? null : prefix);
         }
         // DOM #dom-node-isdefaultnamespace.
         isDefaultNamespace(namespace) {
+            requireNodeReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("One argument required");
             namespace = namespace === null || namespace === undefined ? null : domString(namespace);
             return locateNamespace(this, null) === (namespace === "" ? null : namespace);
         }
@@ -10579,8 +10520,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return !!(attrA && attrB) && attrA.namespace === attrB.namespace &&
                 attrA.localName === attrB.localName && attrValue(attrA) === attrValue(attrB);
         }
-        const type = a.nodeType;
-        if (type !== b.nodeType) return false;
+        const type = nodeTypeOf(a);
+        if (type !== nodeTypeOf(b)) return false;
         if (type === 1) {
             if (a.namespaceURI !== b.namespaceURI || a.prefix !== b.prefix || a.localName !== b.localName)
                 return false;
@@ -10592,7 +10533,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } else if (type === 3 || type === 4 || type === 8) {
             if (__dom_text(nodeIds.get(a)) !== __dom_text(nodeIds.get(b))) return false;
         } else if (type === 7) {
-            if (a.target !== b.target || __dom_text(nodeIds.get(a)) !== __dom_text(nodeIds.get(b))) return false;
+            if (__dom_pi_target(nodeIds.get(a)) !== __dom_pi_target(nodeIds.get(b)) || __dom_text(nodeIds.get(a)) !== __dom_text(nodeIds.get(b))) return false;
         } else if (type === 10) {
             const infoA = doctypeInfo(a), infoB = doctypeInfo(b);
             if (infoA[0] !== infoB[0] || infoA[1] !== infoB[1] || infoA[2] !== infoB[2]) return false;
@@ -12182,8 +12123,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Keeping these off Node is observable (`"querySelectorAll" in text`
         // is false) and prevents code that tests for ParentNode from treating
         // an inserted text node as an element.
-        querySelector(s) { return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(s), true)); }
-        querySelectorAll(s) { return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(s), false)); }
         getElementsByTagName(t) {
             if (!arguments.length) throw new TypeError("getElementsByTagName requires a name");
             return tagNameCollection(this, domString(t));
@@ -21855,44 +21794,69 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     installFrameSurface(HTMLIFrameElement, "iframe");
     installFrameSurface(HTMLFrameElement, "frame");
 
-    // CharacterData: the shared text-bearing interface for Text and Comment.
-    // `data` is [LegacyNullToEmptyString] — null becomes "" (but undefined
-    // stringifies to "undefined"); `length` is the data's UTF-16 length.
+    // DOM #interface-characterdata. Complete Web IDL conversions in
+    // order before reading the current data. A conversion may itself
+    // mutate this node. Never invoke a shadowing data/replaceData member.
+    function characterDataType(type) {
+        return type === 3 || type === 4 || type === 7 || type === 8;
+    }
+    function requireCharacterData(node) {
+        if (!characterDataType(nodeTypeOf(node))) throw new ReceiverTypeError("Expected CharacterData");
+    }
+    function requireTextReceiver(node) {
+        const type = nodeTypeOf(node);
+        if (type !== 3 && type !== 4) throw new ReceiverTypeError("Expected Text");
+    }
+    function characterDataValue(node) { return __dom_text(nodeIds.get(node)) || ""; }
+    // DOM #concept-cd-replace. An internal null offset means append.
+    function replaceCharacterData(node, offset, count, data) {
+        const old = characterDataValue(node);
+        if (offset === null) offset = old.length;
+        if (offset > old.length) throw new DOMException("Offset exceeds data length", "IndexSizeError");
+        count = Math.min(count, old.length - offset);
+        __dom_set_text(nodeIds.get(node), offset === 0 && count === old.length ? data :
+            old.slice(0, offset) + data + old.slice(offset + count));
+        if (internalsOf(node).piAttributes !== undefined) internalsFor(node).piAttributes = undefined;
+        rangesReplaceData(node, offset, count, data.length);
+        moCharData(node, old);
+        scriptChildrenChanged(rangeParent(node));
+    }
     class CharacterData extends Node {
         constructor() { throw new ReceiverTypeError("Illegal constructor"); }
-        get data() { return __dom_text(nodeIds.get(this)) || ""; }
-        // The single choke point for text/comment data changes: `data`,
-        // `nodeValue`, `appendData`/`insertData`/`deleteData`/`replaceData`, and
-        // Node's `textContent` (on a text node) all route here, so the
-        // characterData MutationRecord is emitted from this one setter.
-        set data(v) { this.replaceData(0, this.length, v === null ? "" : String(v)); }
-        get length() { return this.data.length; }
-        // offset/count are WebIDL `unsigned long` — ToUint32 (`>>> 0`) maps a
-        // negative like `-2**32 + 2` to 2; `offset > length` is an
-        // IndexSizeError; count is clamped to the remaining length.
+        get data() { requireCharacterData(this); return characterDataValue(this); }
+        set data(v) {
+            requireCharacterData(this);
+            replaceCharacterData(this, 0, Infinity, v === null ? "" : idlDOMString(v));
+        }
+        get length() { requireCharacterData(this); return characterDataValue(this).length; }
         substringData(offset, count) {
-            if (arguments.length < 2) throw new TypeError("2 arguments required");
-            const d = this.data, o = offset >>> 0;
-            if (o > d.length) throw new DOMException("offset out of bounds", "IndexSizeError");
-            return d.slice(o, o + Math.min(count >>> 0, d.length - o));
+            requireCharacterData(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("2 arguments required");
+            offset >>>= 0;
+            count >>>= 0;
+            const data = characterDataValue(this);
+            if (offset > data.length) throw new DOMException("Offset exceeds data length", "IndexSizeError");
+            return data.slice(offset, offset + count);
         }
         appendData(s) {
-            if (arguments.length < 1) throw new TypeError("1 argument required");
-            this.replaceData(this.length, 0, String(s));
+            requireCharacterData(this);
+            if (!arguments.length) throw new ReceiverTypeError("1 argument required");
+            replaceCharacterData(this, null, 0, idlDOMString(s));
         }
-        insertData(offset, s) { this.replaceData(offset, 0, s); }
-        deleteData(offset, count) { this.replaceData(offset, count, ""); }
+        insertData(offset, s) {
+            requireCharacterData(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("2 arguments required");
+            replaceCharacterData(this, offset >>> 0, 0, idlDOMString(s));
+        }
+        deleteData(offset, count) {
+            requireCharacterData(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("2 arguments required");
+            replaceCharacterData(this, offset >>> 0, count >>> 0, "");
+        }
         replaceData(offset, count, s) {
-            if (arguments.length < 3) throw new TypeError("3 arguments required");
-            const d = this.data, o = offset >>> 0;
-            if (o > d.length) throw new DOMException("offset out of bounds", "IndexSizeError");
-            const c = Math.min(count >>> 0, d.length - o);
-            s = String(s);
-            __dom_set_text(nodeIds.get(this), d.slice(0, o) + s + d.slice(o + c));
-            if (internalsOf(this).piAttributes !== undefined) internalsFor(this).piAttributes = undefined;
-            rangesReplaceData(this, o, c, s.length);
-            moCharData(this, d);
-            scriptChildrenChanged(rangeParent(this));
+            requireCharacterData(this);
+            if (arguments.length < 3) throw new ReceiverTypeError("3 arguments required");
+            replaceCharacterData(this, offset >>> 0, count >>> 0, idlDOMString(s));
         }
     }
     class Text extends CharacterData {
@@ -21904,12 +21868,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         splitText(offset) {
             // DOM §4.10: split at a UTF-16 boundary, retaining the original
             // node for the prefix and inserting the new node after it.
+            requireTextReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("1 argument required");
             offset = offset >>> 0;
-            if (offset > this.length) throw new DOMException("Offset exceeds text length", "IndexSizeError");
-            const tail = this.ownerDocument.createTextNode(this.data.slice(offset));
-            const parent = this.parentNode;
+            const old = characterDataValue(this);
+            if (offset > old.length) throw new DOMException("Offset exceeds text length", "IndexSizeError");
+            const document = nodeDocumentForRegistry(this);
+            const tail = wrapForDocument(document, __dom_create_text(old.slice(offset), nodeIds.get(document)));
+            const parent = nodeTreeParent(this);
             if (parent) {
-                parent.insertBefore(tail, this.nextSibling);
+                messageApply(treeInsertBefore, parent, [tail, traversalNext(this)]);
                 const index = rangeIndex(this);
                 updateLiveRanges((node, position) => {
                     if (rangeSame(node,this) && position > offset) return [tail, position - offset];
@@ -21917,14 +21885,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     return [node, position];
                 });
             }
-            this.deleteData(offset, this.length - offset);
+            replaceCharacterData(this, offset, old.length - offset, "");
             return tail;
         }
         get assignedSlot() {
+            requireTextReceiver(this);
             const slot = assignedSlotInternal(this);
             if (!slot) return null;
             const root = rootOfNode(slot);
-            return root instanceof ShadowRoot && internalsFor(root).mode === "closed" ? null : slot;
+            return internalsOf(root).mode === "closed" ? null : slot;
         }
         get [Symbol.toStringTag]() { return "Text"; }
     }
@@ -22553,11 +22522,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             slotNoteNativeSignals();
             return clone;
         }
-        // DOM Standard ParentNode methods. Document used to inherit these
-        // from Node; keep its own implementation now that CharacterData no
-        // longer exposes selector methods.
-        querySelector(s) { documentReceiver(this); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(s), true)); }
-        querySelectorAll(s) { documentReceiver(this); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(s), false)); }
         getElementsByTagName(t) {
             documentReceiver(this);
             if (!arguments.length) throw new TypeError("getElementsByTagName requires a name");
@@ -23923,10 +23887,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return constructedNode(proto, __dom_create_fragment(nodeIds.get(g.document)));
         }
         get [Symbol.toStringTag]() { return "DocumentFragment"; }
-        querySelector(s) { if (nodeTypeOf(this) !== 11) throw new ReceiverTypeError("Illegal invocation"); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(s), true)); }
-        querySelectorAll(s) { if (nodeTypeOf(this) !== 11) throw new ReceiverTypeError("Illegal invocation"); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(s), false)); }
-
-
     }
     class Comment extends CharacterData {
         constructor(data = "") {
@@ -27082,9 +27042,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
             }
         }
-        if (!node1 || !node2) return 1 + 32 + 2;
+        if (!node1 || !node2) {
+            // Detached Attrs have no arena ID. Give them a stable
+            // relative order shared across all Windows of this Agent.
+            if (node1 || node2) return 1 + 32 + (node1 ? 2 : 4);
+            const agent = internalsFor(internalSlots);
+            agent.attrOrder ||= 0;
+            attrThis.order ??= ++agent.attrOrder;
+            attrOther.order ??= ++agent.attrOrder;
+            return 1 + 32 + (attrThis.order < attrOther.order ? 4 : 2);
+        }
         if (node1 === node2) return attrThis ? 8 + 2 : 16 + 4;
-        const relation = Node.prototype.compareDocumentPosition.call(node2, node1);
+        const relation = nativeDomPosition(nodeIds.get(node2), nodeIds.get(node1));
         if (relation & 1) return relation;
         if ((relation & 8) && attrOther) return 2;
         if ((relation & 16) && attrThis) return 4;
@@ -27116,16 +27085,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         preInsertResult(false, false);
     }
-    function nodeDocumentOf(node) { return node.nodeType === 9 ? node : node.ownerDocument; }
+    const treeInsertBefore = Node.prototype.insertBefore;
+    const treeCreateText = Document.prototype.createTextNode;
+    const treeCreateFragment = Document.prototype.createDocumentFragment;
+    function nodeDocumentOf(node) {
+        return isDocumentReceiver(node) ? node : nodeDocumentForRegistry(node);
+    }
+    // Web IDL variadic (Node or DOMString) conversion precedes every
+    // DOM step, including checking for a parent or finding a sibling.
+    function convertNodeArguments(values) {
+        for (let i = 0; i < values.length; ++i) {
+            const value = values[i];
+            if (typeof value !== "string" && nodeIds.get(value) === undefined && !internalsOf(value).attrNode)
+                values[i] = idlDOMString(value);
+        }
+    }
     // DOM #converting-nodes-into-a-node: strings become Text nodes of
     // `document`; several nodes become one DocumentFragment.
     function convertNodesIntoNode(values, document) {
-        const nodes = values.map(value => value !== null && typeof value === "object" &&
-            (nodeIds.get(value) !== undefined || internalsOf(value).attrNode)
-            ? value : Document.prototype.createTextNode.call(document, domString(value)));
-        if (nodes.length === 1) return nodes[0];
-        const fragment = Document.prototype.createDocumentFragment.call(document);
-        for (const node of nodes) fragment.appendChild(node);
+        for (let i = 0; i < values.length; ++i)
+            if (typeof values[i] === "string") values[i] = messageApply(treeCreateText, document, [values[i]]);
+        if (values.length === 1) return values[0];
+        const fragment = messageApply(treeCreateFragment, document, []);
+        for (let i = 0; i < values.length; ++i) messageApply(documentAppend, fragment, [values[i]]);
         return fragment;
     }
     // DOM #concept-node-insert for a DocumentFragment: its children are
@@ -27198,39 +27180,138 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         Reflect.apply(elementRemoveAttributeNS, element, [state.namespace, state.localName]);
         return attr;
     }
-    // WHATWG DOM puts the element-traversal accessors on the ParentNode mixin
-    // (Document/DocumentFragment/Element/ShadowRoot) and NonDocumentTypeChildNode
-    // (Element/CharacterData) — NOT on Node. We author them once on `class Node`
-    // above for brevity, then relocate to the spec interfaces here. This is not
-    // cosmetic: libraries feature-detect and CAPTURE the native accessors as OWN
-    // properties of those exact prototypes. ShadyDOM (loaded by YouTube/Polymer
-    // in shady mode) wires `__shady_native_firstElementChild` via
-    // `Object.getOwnPropertyDescriptor(Element.prototype, "firstElementChild")`;
-    // with the getter only on Node.prototype that descriptor is undefined, the
-    // capture silently no-ops, and a non-shadow element's shady `firstElementChild`
-    // returns undefined. YouTube's renderer-stamper reuses existing children by
-    // scanning `firstElementChild`, so it then re-creates instead of reusing and
-    // the masthead end buttons (any stamped list) render doubled. Relocating to
-    // the spec interfaces restores the capture, hence the reuse path.
-    {
-        const PARENT_NODE = ["children", "firstElementChild", "lastElementChild", "childElementCount"];
-        const CHILD_NODE = ["nextElementSibling", "previousElementSibling"];
-        const move = (proto, names) => {
-            for (const n of names) {
-                const d = Object.getOwnPropertyDescriptor(Node.prototype, n);
-                if (d) Object.defineProperty(proto, n, d);
+    // DOM #interface-parentnode and #interface-childnode. Web IDL
+    // creates distinct member functions for each including interface.
+    // Validate the actual receiver before any argument conversions.
+    function requireElementReceiver(element) {
+        if (elementIdentity(element) === undefined) throw new ReceiverTypeError("Expected Element");
+    }
+    function requireFragmentReceiver(fragment) {
+        if (nodeTypeOf(fragment) !== 11) throw new ReceiverTypeError("Expected DocumentFragment");
+    }
+    function requireDoctypeReceiver(node) {
+        if (nodeTypeOf(node) !== 10) throw new ReceiverTypeError("Expected DocumentType");
+    }
+    function installTreeMembers(prototype, members, omitSiblings = false) {
+        for (const name of Object.getOwnPropertyNames(members.prototype)) {
+            if (name === "constructor" || (omitSiblings &&
+                (name === "nextElementSibling" || name === "previousElementSibling"))) continue;
+            const descriptor = Object.getOwnPropertyDescriptor(members.prototype, name);
+            descriptor.enumerable = true;
+            Object.defineProperty(prototype, name, descriptor);
+        }
+    }
+    function installParentNode(prototype, validate) {
+        installTreeMembers(prototype, class {
+            get children() { validate(this); return childElementCollection(this); }
+            get firstElementChild() { validate(this); if (nativeDomTraversal) return relativeNode(this, 4); return this.children[0] || null; }
+            get lastElementChild() { validate(this); if (nativeDomTraversal) return relativeNode(this, 5); const c = this.children; return c[c.length - 1] || null; }
+            get childElementCount() { validate(this); if (nativeDomTraversal) return nativeDomRelative(this, 10); return this.children.length; }
+            // DOM #dom-parentnode-append / -prepend: pre-insert the result of
+            // converting the nodes into a node, so the whole set is validated
+            // before anything is inserted.
+            append(...ns) {
+                validate(this);
+                convertNodeArguments(ns);
+                messageApply(documentAppend, this, [convertNodesIntoNode(ns, nodeDocumentOf(this))]);
             }
-        };
-        for (const p of [Element.prototype, Document.prototype, DocumentFragment.prototype]) move(p, PARENT_NODE);
-        for (const p of [Element.prototype, CharacterData.prototype]) move(p, CHILD_NODE);
-        for (const n of [...PARENT_NODE, ...CHILD_NODE]) delete Node.prototype[n];
+            prepend(...ns) {
+                validate(this);
+                convertNodeArguments(ns);
+                messageApply(treeInsertBefore, this, [convertNodesIntoNode(ns, nodeDocumentOf(this)), traversalFirstChild(this)]);
+            }
+            // DOM #dom-parentnode-replacechildren: validate excluding every
+            // child, then #concept-node-replace-all, which queues one record.
+            replaceChildren(...ns) {
+                validate(this);
+                convertNodeArguments(ns);
+                const node = convertNodesIntoNode(ns, nodeDocumentOf(this));
+                preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(node), null, 4), false);
+                const removed = Array.from(childNodeCollection(this)), fragment = nodeTypeOf(node) === 11;
+                const added = fragment ? Array.from(childNodeCollection(node)) : [node];
+                const oldParent = fragment ? null : rangeParent(node);
+                // Adopting a node from another parent removes it with a record.
+                if (oldParent && !removed.includes(node) && MO.length) moChildRemove(oldParent, node);
+                const owner = deferScriptRuns();
+                let scripts;
+                try {
+                    // #concept-node-replace-all removes and inserts with
+                    // suppressObservers set; its own record follows.
+                    for (const child of removed) removeChildSteps(this, child, true);
+                    for (const child of added) insertOneNode(this, child, null, true);
+                } finally { scripts = takeDeferredScriptRuns(owner); }
+                if (MO.length && moHasChildList) {
+                    if (fragment && added.length) moNotify({ type: "childList", target: node,
+                        removedNodes: added, previousSibling: null, nextSibling: null });
+                    if (added.length || removed.length) moNotify({ type: "childList", target: this,
+                        addedNodes: added, removedNodes: removed, previousSibling: null, nextSibling: null });
+                }
+                finishDeferredInsertion(scripts);
+            }
+            moveBefore(node, child) {
+                validate(this);
+                moveBeforeSteps(this, node, child, arguments.length);
+            }
+            querySelector(selector) {
+                validate(this);
+                if (!arguments.length) throw new ReceiverTypeError("Missing selector");
+                return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(selector), true));
+            }
+            querySelectorAll(selector) {
+                validate(this);
+                if (!arguments.length) throw new ReceiverTypeError("Missing selector");
+                return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(selector), false));
+            }
+        });
     }
-    // DOM #interface-parentnode: [CEReactions] undefined moveBefore(Node
-    // node, Node? child), an operation of each interface including ParentNode.
-    for (const proto of [Element.prototype, Document.prototype, DocumentFragment.prototype]) {
-        const { moveBefore } = { moveBefore(node, child) { moveBeforeSteps(this, node, child, arguments.length); } };
-        Object.defineProperty(proto, "moveBefore", { value: moveBefore, writable: true, enumerable: true, configurable: true });
+    installParentNode(Element.prototype, requireElementReceiver);
+    installParentNode(Document.prototype, documentReceiver);
+    installParentNode(DocumentFragment.prototype, requireFragmentReceiver);
+
+    function installChildNode(prototype, validate, omitSiblings = false) {
+        installTreeMembers(prototype, class {
+            // DOM #dom-childnode-remove: remove this from its parent, if any. The
+            // node is then that parent's child, so pre-remove validation holds.
+            remove() { validate(this); const parent = rangeParent(this); if (parent) removeChildSteps(parent, this); }
+            // DOM #dom-childnode-before / -after / -replacewith: the viable
+            // sibling is the nearest one not among the nodes being inserted.
+            before(...ns) {
+                validate(this);
+                convertNodeArguments(ns);
+                const parent = nodeTreeParent(this);
+                if (!parent) return;
+                let viable = traversalPrevious(this);
+                while (viable && ns.includes(viable)) viable = traversalPrevious(viable);
+                const node = convertNodesIntoNode(ns, nodeDocumentOf(this));
+                messageApply(treeInsertBefore, parent, [node, viable === null ? traversalFirstChild(parent) : traversalNext(viable)]);
+            }
+            after(...ns) {
+                validate(this);
+                convertNodeArguments(ns);
+                const parent = nodeTreeParent(this);
+                if (!parent) return;
+                let viable = traversalNext(this);
+                while (viable && ns.includes(viable)) viable = traversalNext(viable);
+                messageApply(treeInsertBefore, parent, [convertNodesIntoNode(ns, nodeDocumentOf(this)), viable]);
+            }
+            replaceWith(...ns) {
+                validate(this);
+                convertNodeArguments(ns);
+                const parent = nodeTreeParent(this);
+                if (!parent) return;
+                let viable = traversalNext(this);
+                while (viable && ns.includes(viable)) viable = traversalNext(viable);
+                const node = convertNodesIntoNode(ns, nodeDocumentOf(this));
+                if (nodeTreeParent(this) === parent) messageApply(documentReplace, parent, [node, this]);
+                else messageApply(treeInsertBefore, parent, [node, viable]);
+            }
+            get nextElementSibling() { validate(this); if (nativeDomTraversal) return relativeNode(this, 8); let s = this.nextSibling; while (s && s.nodeType !== 1) s = s.nextSibling; return s; }
+            get previousElementSibling() { validate(this); if (nativeDomTraversal) return relativeNode(this, 9); let s = this.previousSibling; while (s && s.nodeType !== 1) s = s.previousSibling; return s; }
+        }, omitSiblings);
     }
+    installChildNode(Element.prototype, requireElementReceiver);
+    installChildNode(CharacterData.prototype, requireCharacterData);
+    installChildNode(DocumentType.prototype, requireDoctypeReceiver, true);
     // Web IDL #es-attributes: the customElementRegistry attributes of
     // Element and DocumentOrShadowRoot are enumerable.
     for (const proto of [Element.prototype, Document.prototype, ShadowRoot.prototype])
@@ -42493,11 +42574,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #dom-text-wholetext: the data of the contiguous Text nodes.
     Object.defineProperty(Text.prototype, "wholeText", {configurable: true, enumerable: true,
         get: Object.getOwnPropertyDescriptor({ get wholeText() {
-            if (nodeIds.get(this) === undefined || this.nodeType !== 3 && this.nodeType !== 4) throw new TypeError("Illegal invocation");
+            requireTextReceiver(this);
             let first = this;
-            for (let p = traversalPrevious(first); p && (p.nodeType === 3 || p.nodeType === 4); p = traversalPrevious(p)) first = p;
+            for (let p = traversalPrevious(first); p && (nodeTypeOf(p) === 3 || nodeTypeOf(p) === 4); p = traversalPrevious(p)) first = p;
             let text = "";
-            for (let n = first; n && (n.nodeType === 3 || n.nodeType === 4); n = traversalNext(n)) text += n.data;
+            for (let n = first; n && (nodeTypeOf(n) === 3 || nodeTypeOf(n) === 4); n = traversalNext(n))
+                text += characterDataValue(n);
             return text;
         } }, "wholeText").get});
     // DOM #dom-nonelementparentnode-getelementbyid on DocumentFragment.
@@ -64692,11 +64774,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // dataset, tabIndex, focus(), blur()) and the ElementCSSInlineStyle
     // mixin (CSSOM #elementcssinlinestyle: style), which HTMLElement,
     // SVGElement and MathMLElement include; an Element of another namespace
-    // has none of them. From Node: the ChildNode mixin (DOM
-    // #interface-childnode), included by DocumentType, Element and
-    // CharacterData, and ParentNode's mutation methods (DOM
-    // #interface-parentnode), included by Document, DocumentFragment and
-    // Element; an Attr has neither. Each including interface gets its own
+    // has none of them. Each including interface gets its own
     // function objects (Web IDL #es-operations, #es-attributes).
     (function () {
         const getOwn = Object.getOwnPropertyDescriptor, define = Object.defineProperty;
@@ -64732,8 +64810,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             [HTMLElement]);
         relocate(Element, ["dataset", "tabIndex", "focus", "blur", "style"],
             [HTMLElement, SVGElement, MathMLElement]);
-        relocate(Node, ["before", "after", "replaceWith", "remove"], [Element, CharacterData, DocumentType]);
-        relocate(Node, ["prepend", "append", "replaceChildren"], [Element, Document, DocumentFragment]);
         // Web IDL #interface-prototype-object: each interface prototype lists
         // its [Unscopable] members, its mixins' included (DOM: ParentNode's
         // and ChildNode's mutation methods, and Element's slot).

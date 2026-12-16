@@ -81,6 +81,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_epoch", 0),
     ("__dom_install_readonly_indexed", 3),
     ("__dom_contains", 2),
+    ("__dom_position", 2),
     ("__dom_set_hover", 2),
     ("__dom_focus", 2),
     ("__dom_fragment_target", 2),

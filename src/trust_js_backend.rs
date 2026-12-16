@@ -20486,6 +20486,7 @@ host_functions! {
     ("__dom_epoch", 0, host_dom_epoch, []),
     ("__dom_install_readonly_indexed", 3, host_install_readonly_indexed, []),
     ("__dom_contains", 2, host_contains, [0, 1]),
+    ("__dom_position", 2, host_dom_position, [0, 1]),
     ("__dom_set_hover", 2, guarded_set_hover, [0]),
     ("__dom_focus", 2, guarded_focus, [0, 1]),
     ("__dom_fragment_target", 2, host_fragment_target, [1]),
@@ -22197,6 +22198,7 @@ fn host_dom_relative<'s>(
             return Ok(match edge {
                 10 => Value::Num(0.0),
                 11 => Value::Num(-1.0),
+                12 | 13 => Value::Bool(false),
                 _ => Value::Null,
             });
         }
@@ -22208,6 +22210,18 @@ fn host_dom_relative<'s>(
         return Err(ctx.make_error("TypeError", "Node receiver is no longer live"));
     }
     let node = dom.node(id);
+    // DOM #dom-node-isconnected and #dom-node-haschildnodes. Check
+    // the node's actual light tree, without constructing child wrappers
+    // or an array of all child IDs.
+    if edge == 12 {
+        return Ok(Value::Bool(dom.is_dom_connected(id)));
+    }
+    if edge == 13 {
+        return Ok(Value::Bool(
+            dom.child_iter(id)
+                .any(|child| !matches!(dom.node(child).data, NodeData::Document)),
+        ));
+    }
     if edge == 11 {
         // Internal Range index: only preceding light-tree siblings matter.
         // DOM #concept-tree-index. Never allocate all of the parent's IDs.
@@ -32971,6 +32985,83 @@ fn host_install_readonly_indexed<'s>(
     Ok(Value::Bool(true))
 }
 
+/// DOM #dom-node-comparedocumentposition, after Attr handling. Walk
+/// the light tree in constant space. Native ownership of a frame's
+/// document never connects that document to its embedder's DOM tree.
+fn host_dom_position<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let dom = dom.borrow();
+    let (Some(mut a), Some(mut b)) = (host_arg_node(&dom, args, 0), host_arg_node(&dom, args, 1))
+    else {
+        drop(dom);
+        return Err(ctx.make_error("TypeError", "Expected two live nodes"));
+    };
+    if a == b {
+        return Ok(Value::Num(0.0));
+    }
+    const DISCONNECTED: u8 = 1;
+    const PRECEDING: u8 = 2;
+    const FOLLOWING: u8 = 4;
+    const CONTAINS: u8 = 8;
+    const CONTAINED_BY: u8 = 16;
+    const IMPLEMENTATION_SPECIFIC: u8 = 32;
+    let parent = |id| {
+        let node = dom.node(id);
+        if matches!(node.data, NodeData::Document) {
+            None
+        } else {
+            node.parent
+        }
+    };
+    let root = |mut id| {
+        let mut depth = 0usize;
+        while let Some(p) = parent(id) {
+            id = p;
+            depth += 1;
+        }
+        (id, depth)
+    };
+    let (ar, ad) = root(a);
+    let (br, bd) = root(b);
+    if ar != br {
+        // A root's arena ID gives all its descendants the same
+        // implementation-specific order against any other tree.
+        let order = if ar < br { FOLLOWING } else { PRECEDING };
+        return Ok(Value::Num(
+            (DISCONNECTED | IMPLEMENTATION_SPECIFIC | order) as f64,
+        ));
+    }
+    for _ in bd..ad {
+        a = dom.node(a).parent.expect("node below common root");
+    }
+    for _ in ad..bd {
+        b = dom.node(b).parent.expect("node below common root");
+    }
+    if a == b {
+        return Ok(Value::Num(if ad < bd {
+            CONTAINED_BY | FOLLOWING
+        } else {
+            CONTAINS | PRECEDING
+        } as f64));
+    }
+    while dom.node(a).parent != dom.node(b).parent {
+        a = dom.node(a).parent.expect("divergent branch");
+        b = dom.node(b).parent.expect("divergent branch");
+    }
+    // Only the order of the two divergent children matters.
+    while let Some(next) = dom.node(a).next_sibling {
+        if next == b {
+            return Ok(Value::Num(FOLLOWING as f64));
+        }
+        a = next;
+    }
+    Ok(Value::Num(PRECEDING as f64))
+}
+
 fn host_contains<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -32979,7 +33070,7 @@ fn host_contains<'s>(
     let dom = host_dom(ctx);
     let dom = dom.borrow();
     let contains = match (host_arg_node(&dom, args, 0), host_arg_node(&dom, args, 1)) {
-        (Some(ancestor), Some(node)) => {
+        (Some(ancestor), Some(node)) if !matches!(dom.node(node).data, NodeData::Document) => {
             let mut current = dom.node(node).parent;
             loop {
                 match current {
@@ -46252,6 +46343,123 @@ mod tests {
     }
 
     #[test]
+    fn node_mixin_members_check_the_including_interface_before_conversion() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const el=document.createElement("div"), text=new Text("x");
+            const fragment=document.createDocumentFragment();
+            const type=document.implementation.createDocumentType("html","","");
+            const invalid=Object.create(Node.prototype);
+            const failures=[], poison={toString(){failures.push("poison"); return "x"}};
+            function rejects(call,name){
+                try { call(); failures.push(name); }
+                catch(e) { if (!(e instanceof TypeError)) failures.push(name+":"+e.name); }
+            }
+            for (const [C,bad,methods,attrs] of [
+                [Element,fragment,["append","replaceChildren","querySelector","querySelectorAll"],["children","firstElementChild"]],
+                [Document,el,["append","prepend","moveBefore"],["lastElementChild","childElementCount"]],
+                [DocumentFragment,document,["append","prepend","replaceChildren"],["children"]],
+                [Element,text,["before","after","replaceWith","remove"],["previousElementSibling"]],
+                [CharacterData,el,["before","replaceWith","remove","appendData"],["data","length","nextElementSibling"]],
+                [Text,new Comment(),["splitText"],["assignedSlot","wholeText"]],
+                [DocumentType,text,["before","after","replaceWith","remove"],[]],
+                [Node,invalid,["lookupPrefix","normalize","contains","hasChildNodes","isEqualNode","isSameNode",
+                    "appendChild","removeChild","compareDocumentPosition","getRootNode"],["nodeValue","isConnected","textContent"]]
+            ]) {
+                for(const method of methods) rejects(()=>C.prototype[method].call(bad,poison),method);
+                for(const attr of attrs){
+                    const d=Object.getOwnPropertyDescriptor(C.prototype,attr);
+                    rejects(()=>d.get.call(bad),attr);
+                    if(d.set) rejects(()=>d.set.call(bad,poison),attr+"=");
+                }
+            }
+            for(const name of ["contains","isSameNode","isEqualNode","compareDocumentPosition"]){
+                rejects(()=>el[name](),name+"()");
+                rejects(()=>el[name](invalid),name+"(fake)");
+            }
+            if(Element.prototype.querySelector===Document.prototype.querySelector) failures.push("same");
+            rejects(()=>text.before(Symbol()),"detached");
+            text.before({toString(){el.appendChild(text);return "before"}});
+            if(el.textContent!=="beforex") failures.push("before");
+            const root=el.getRootNode({get composed(){fragment.append(el);return false}});
+            if(root!==fragment) failures.push("root");
+            return failures.join("|")||"ok";
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn node_position_and_containment_respect_light_trees_and_cross_realm_identity() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const frame=document.createElement("iframe");
+            frame.srcdoc="<div><i></i><b></b></div>";
+            document.body.append(frame); __trust.hydrateFrames();
+            const doc=frame.contentDocument, el=doc.querySelector("div"), a=el.firstChild,b=el.lastChild;
+            const shadow=el.attachShadow({mode:"open"});
+            shadow.append("text");
+            const attr=doc.createAttribute("x"), other=document.createAttribute("x");
+            const pos=(x,y)=>Node.prototype.compareDocumentPosition.call(x,y);
+            const contains=(x,y)=>Node.prototype.contains.call(x,y);
+            if(frame.hasChildNodes() || frame.contains(doc) || document.contains(a) || el.contains(shadow.firstChild))
+                return "crossed tree boundary";
+            if(attr.hasChildNodes() || attr.isConnected || !attr.contains(attr) || attr.contains(null) ||
+                attr.contains(el) || el.contains(attr)) return "attribute";
+            if ((pos(other,attr)^pos(attr,other))!==6 || (pos(attr,el)^pos(el,attr))!==6 ||
+                (pos(frame,a)^pos(a,frame))!==6 || (pos(frame,a)&33)!==33) return "disconnected";
+            Object.defineProperty(a,"parentNode",{get(){throw "parent"}});
+            Object.defineProperty(el,"childNodes",{get(){throw "children"}});
+            return [contains(el,a),contains(a,el),el.hasChildNodes(),a.isConnected,
+                pos(el,a),pos(b,el),pos(a,b),pos(b,a),pos(a,a)].join("|");
+        })()"#
+            ),
+            "true|false|true|true|20|10|4|2|0"
+        );
+    }
+
+    #[test]
+    fn character_data_converts_before_reading_the_live_data_and_ignores_shadow_properties() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const text=new Text("abc"), log=[];
+            const data=Object.getOwnPropertyDescriptor(CharacterData.prototype,"data");
+            text.replaceData({valueOf(){log.push(1);return 1;}},
+                {valueOf(){log.push(2);return 1;}},
+                {toString(){log.push(3);text.data="xyz";return "!"}});
+            log.push(text.data);
+            text.appendData({toString(){text.data="long";return "er"}});
+            log.push(text.data);
+            for (const fn of [()=>text.insertData(1),()=>text.deleteData(0),()=>text.splitText(),
+                ()=>text.replaceData(999,0,Symbol()),()=>{text.nodeValue=Symbol()}]) {
+                try { fn();log.push("accepted"); }
+                catch(e){ log.push(e.name); }
+            }
+            Object.defineProperties(text,{nodeType:{value:1},data:{value:"shadow"},
+                replaceData:{value:null},length:{value:0}});
+            text.appendData("!");
+            const tail=text.splitText(4);
+            log.push(data.get.call(text),tail.data);
+            text.textContent="ok";
+            log.push(data.get.call(text));
+            return log.join("|");
+        })()"#
+            ),
+            "1|2|3|x!z|longer|TypeError|TypeError|TypeError|TypeError|TypeError|long|er!|ok"
+        );
+    }
+
+    #[test]
     fn document_bindings_require_private_slots_before_argument_conversion() {
         let mut engine = platform_engine_with_body();
         // Web IDL #dfn-attribute-getter and #dfn-create-operation-function.
@@ -54042,7 +54250,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 313, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 314, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
