@@ -1648,6 +1648,7 @@ struct HostState {
     /// Worker cluster, or a private fallback before Window bootstrap.
     agent_cluster: u64,
     agent_group: crate::agent_cluster::Group,
+    opener_policy: crate::http::opener::Value,
     window_clusters: HashMap<u64, crate::agent_cluster::Cluster>,
     /// The host settings context of the selected traversable's top-level
     /// Window: 0 for the Agent's first, whose Window is the default Realm.
@@ -1687,6 +1688,7 @@ struct Traversables {
 /// A top-level traversable a page created (HTML
 /// #creating-a-new-auxiliary-browsing-context), until the page actor adopts it.
 struct CreatedTraversable {
+    opener_policy: crate::http::opener::Policy,
     popup_sandbox: Sandbox,
     id: TraversableId,
     /// The traversable of the Document that created it, whose frontend
@@ -1702,6 +1704,7 @@ struct CreatedTraversable {
 /// to learn. Shared state (realms, network, workers, storage, platform
 /// slots) stays in HostState for every traversable.
 struct TraversableHost {
+    opener_policy: crate::http::opener::Value,
     dom: Rc<RefCell<Dom>>,
     animation_sample: f64,
     base: url::Url,
@@ -1744,6 +1747,7 @@ impl TraversableHost {
         top_context: u64,
     ) -> Self {
         Self {
+            opener_policy: Default::default(),
             dom,
             animation_sample: 0.,
             base,
@@ -1785,6 +1789,7 @@ impl TraversableHost {
         }
         swap!(
             dom,
+            opener_policy,
             animation_sample,
             base,
             viewport,
@@ -1967,6 +1972,7 @@ impl HostState {
             wasm_module_slots: None,
             agent_cluster: next_agent_cluster_id(),
             agent_group: Default::default(),
+            opener_policy: Default::default(),
             window_clusters: Default::default(),
             top_context: 0,
             traversables: Traversables::default(),
@@ -2685,6 +2691,7 @@ impl RetainedMemory for HostState {
             agent_cluster: _,
             agent_group,
             window_clusters,
+            opener_policy: _,
             top_context: _,
             traversables,
             test_hooks: _,
@@ -5105,6 +5112,9 @@ mod desktop {
                 device_pixel_ratio,
                 context,
             );
+            if let Some(snapshot) = &env.navigation_history {
+                fresh.opener_policy = snapshot.opener().value;
+            }
             fresh.screen_position.set(env.screen_position);
             // The previous Document's presentation state goes with it.
             fresh.swap_with(state);
@@ -5386,6 +5396,7 @@ mod desktop {
             });
             select_traversable(page, previous);
             let auxiliary = crate::js::AuxiliaryTraversable {
+                opener_policy: created.opener_policy,
                 agent_group: page
                     .engine
                     .host_mut::<HostState>()
@@ -6980,7 +6991,8 @@ mod desktop {
                     )
                 });
         if let Some(history) = &env.navigation_history {
-            state.agent_group = history.agent_group.clone();
+            state.agent_group = history.group().clone();
+            state.opener_policy = history.opener().value;
         }
         let sandbox = env.sandbox();
         if sandbox.contains(Sandbox::ORIGIN) {
@@ -12426,6 +12438,10 @@ mod desktop {
             let dom = page.dom.borrow();
             let policies = dom.content_policies(dom.document()).to_vec();
             source.script_document = Some(Arc::new(crate::http::ScriptDocument {
+                opener_policy: page
+                    .engine
+                    .host::<HostState>()
+                    .map_or_else(Default::default, |state| state.opener_policy),
                 embedder_policy: page
                     .engine
                     .host::<HostState>()
@@ -28065,6 +28081,13 @@ fn host_create_auxiliary_traversable<'s>(
     };
     let inherited_opaque = state.sandboxed_origins.contains(&creator_context);
     let origin = realm_origin(state, creator_context);
+    let opener_policy = if creator_context == state.top_context
+        || origin == realm_origin(state, state.top_context)
+    {
+        state.opener_policy
+    } else {
+        crate::http::opener::Value::UnsafeNone
+    };
     let policy = environment_referrer_policy(state, creator_context);
     let creator = state.traversable_of_context(creator_context);
     let ids = state.dom.borrow_mut().share_identities();
@@ -28106,6 +28129,8 @@ fn host_create_auxiliary_traversable<'s>(
     // inserted by a new document.open() stream are driven by the event
     // loop, even before the opener has yielded to its new frontend.
     host.parser.resident_allowed = true;
+    host.opener_policy = opener_policy;
+    let opener_policy = opener_policy.bind(origin.clone());
     host.screen_position.set(state.screen_position.get());
     state.traversables.parked.push((id, host));
     state.traversables.contexts.insert(context, id);
@@ -28125,6 +28150,7 @@ fn host_create_auxiliary_traversable<'s>(
     let storage_shed = crate::js::new_storage_shed();
     crate::js::clone_storage_shed(&state.storage, shed, storage_shed);
     state.traversables.created.push(CreatedTraversable {
+        opener_policy,
         popup_sandbox,
         id,
         creator,

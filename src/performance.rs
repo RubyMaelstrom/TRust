@@ -86,6 +86,9 @@ pub struct FetchTiming {
     pub content_encoding: String,
     pub navigation_redirect_count: u16,
     pub navigation_cross_origin_redirect: bool,
+    /// Browser-only per-hop metadata, independent of the visibility of
+    /// redirects in Resource Timing. Absent off the navigation path.
+    pub(crate) opener_redirects: Option<Box<[crate::http::opener::Policy]>>,
     pub resource_timing_allowed: bool,
     pub resource_body_exposed: bool,
     pub resource_response_status: u16,

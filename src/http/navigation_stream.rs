@@ -314,6 +314,9 @@ pub(crate) fn start_page(
     window: tokio::sync::watch::Receiver<crate::core::WindowEnvironment>,
     history: crate::history::Load,
 ) -> Response {
+    if let Some(snapshot) = history.as_ref() {
+        snapshot.select_group(&response);
+    }
     let pending_timing = response
         .timing
         .as_deref_mut()

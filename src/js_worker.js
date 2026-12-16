@@ -929,10 +929,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const workerOrigin = lp[8] || "null";
     defineScopeAttribute("origin", "replaceable", () => workerOrigin);
     // HTML #dom-crossoriginisolated: the settings object's cross-origin
-    // isolated capability. TRust does not yet isolate agent clusters with
-    // COOP/COEP, so the host never sets cfg.crossOriginIsolated outside
-    // tests. HTML's realm creation steps delete SharedArrayBuffer from the
-    // globals of an agent cluster that is not cross-origin isolated.
+    // isolated capability. Production COOP/COEP uses HTML's logical
+    // isolation mode. Concrete isolation is available in tests alone.
+    // Realm creation deletes SharedArrayBuffer without that capability.
     const crossOriginIsolatedCapability = cfg.crossOriginIsolated === true;
     defineScopeAttribute("crossOriginIsolated", "readonly", () => crossOriginIsolatedCapability);
     if (!crossOriginIsolatedCapability) delete g.SharedArrayBuffer;

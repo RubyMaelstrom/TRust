@@ -35,6 +35,7 @@ pub(crate) mod cross_origin;
 pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
+pub(crate) mod opener;
 pub(crate) mod response_cache;
 pub(crate) mod sandbox;
 pub(crate) mod script_policy;
@@ -3595,6 +3596,11 @@ async fn fetch_redirecting_inner(
     );
     let mut timing_allowed = client.is_some();
     let mut cross_origin_response = false;
+    let mut opener_redirects = Vec::new();
+    let top_level = mode == "navigate"
+        && request
+            .fetch_metadata
+            .is_some_and(|m| m.destination == "document");
     for redirect_count in 0..=MAX_REDIRECTS {
         request.web.omit_no_cors_credentials = request.web.embedder_policy.omits_credentials(
             client.as_ref(),
@@ -3782,6 +3788,16 @@ async fn fetch_redirecting_inner(
                 .map(|value| value.trim().to_string())
                 .collect(),
         );
+        if top_level
+            && sandbox::Sandbox::headers(&response.headers).bits() != 0
+            && opener::Value::obtain(&response.headers, potentially_trustworthy(&response.url))
+                != opener::Value::UnsafeNone
+        {
+            return Err(TimedFetchError::network(
+                "Sandboxed response cannot set Cross-Origin-Opener-Policy".into(),
+                navigation_start,
+            ));
+        }
         let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
         if !redirect
             || request.redirect == RedirectMode::Manual
@@ -3851,6 +3867,9 @@ async fn fetch_redirecting_inner(
                 let origin = response.url.origin().ascii_serialization();
                 let all_same_origin = url_list.iter().all(|url| same_origin(url, &response.url));
                 timing.navigation_cross_origin_redirect = url_list.len() > 1 && !all_same_origin;
+                if !opener_redirects.is_empty() {
+                    timing.opener_redirects = Some(opener_redirects.into_boxed_slice());
+                }
                 let navigation_tao = can_use_navigation_tao
                     && navigation_tao_values
                         .iter()
@@ -4018,6 +4037,9 @@ async fn fetch_redirecting_inner(
                 "CORS redirect URL includes credentials".into(),
                 navigation_start,
             ));
+        }
+        if top_level {
+            opener_redirects.push(opener::Policy::for_response(&response));
         }
         if !same_origin(&request.url, &target) {
             // Fetch §4.5 step 13 removes CORS non-wildcard request headers,
@@ -8227,6 +8249,14 @@ async fn execute_js_with_presentation(
     if media != "text/html" && !xml {
         return response;
     }
+    let group = if history
+        .as_ref()
+        .is_some_and(|history| history.select_group(&response))
+    {
+        None
+    } else {
+        group
+    };
     // A Document owns its environment independently of the optional JS actor.
     // Retain an initiating blob store (blob navigations), or the group's store.
     let blobs = response.blobs.clone().unwrap_or_else(|| {
@@ -10769,9 +10799,9 @@ async fn css_only_with_sheets(
             |client| client.secure_context(),
         );
         history
-            .agent_group
+            .group()
             .obtain(origin, secure && requests_origin_cluster, false);
-        frames.remember_clusters(&history.agent_group, secure);
+        frames.remember_clusters(history.group(), secure);
     }
     if let (Some(options), Some(owner)) = (deferred, response.service_client.as_ref()) {
         let mut env = crate::js::PageEnv::bare(response.url.as_str());
@@ -11511,6 +11541,7 @@ pub(crate) fn blank_response(url: &Url) -> Response {
 /// of the replaced Document's content policies.
 #[derive(Debug)]
 pub(crate) struct ScriptDocument {
+    pub(crate) opener_policy: opener::Value,
     pub(crate) embedder_policy: cross_origin::EmbedderPolicy,
     pub(crate) html: String,
     pub(crate) policies: Vec<embedding::ContentPolicy>,
@@ -11531,6 +11562,7 @@ impl ScriptDocument {
             policy,
         );
         self.embedder_policy.inherit_into(&mut response);
+        self.opener_policy.inherit_into(&mut response);
         for p in &self.policies {
             let header = if p.report_only {
                 "content-security-policy-report-only"

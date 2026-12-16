@@ -43,16 +43,28 @@ struct Keys {
 }
 
 #[derive(Default, Clone, Debug)]
-pub(crate) struct Group(Arc<Mutex<Keys>>);
+pub(crate) struct Group {
+    keys: Arc<Mutex<Keys>>,
+    /// HTML #cross-origin-isolation-mode. A logical group partitions
+    /// by origin without granting crossOriginIsolated or its gated APIs.
+    logical: bool,
+}
 
 impl Group {
+    pub(crate) fn new(logical: bool) -> Self {
+        Self {
+            logical,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn obtain(&self, origin: Origin, request: bool, isolated: bool) -> Cluster {
-        let mut keys = self.0.lock().unwrap();
+        let mut keys = self.keys.lock().unwrap();
         if let Some(cluster) = keys.historical.get(&origin) {
             return *cluster;
         }
         let site = match &origin {
-            Origin::Tuple(scheme, host, _) if !isolated && !request => {
+            Origin::Tuple(scheme, host, _) if !self.logical && !isolated && !request => {
                 let registrable = match host {
                     Host::Domain(domain) => {
                         Host::Domain(crate::site_storage::registrable_or_host(domain).to_owned())
@@ -75,7 +87,7 @@ impl Group {
         cluster
     }
     pub(crate) fn storage(&self) -> usize {
-        let keys = self.0.lock().unwrap();
+        let keys = self.keys.lock().unwrap();
         keys.historical.capacity() * std::mem::size_of::<(Origin, Cluster)>()
             + keys.sites.capacity() * std::mem::size_of::<((String, Host), u64)>()
     }

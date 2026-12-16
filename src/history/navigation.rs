@@ -8,6 +8,7 @@
 //! child share their top-level slot. Nothing from another origin is included
 //! in the new Window's bootstrap, even when Fetch followed a redirect.
 
+use crate::http::opener;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use url::Url;
@@ -68,6 +69,8 @@ pub(crate) struct Cursor {
     /// HTML #browsing-context-group. A new page actor in the same
     /// traversable retains the previous documents' agent cluster keys.
     pub(crate) agent_group: crate::agent_cluster::Group,
+    pub(crate) opener: opener::Policy,
+    pub(crate) initial_blank: bool,
     pub(crate) current: Slot,
     pub(crate) pending: Load,
     proposal: Option<(String, Option<String>)>,
@@ -75,7 +78,10 @@ pub(crate) struct Cursor {
 
 #[derive(Debug)]
 pub(crate) struct Snapshot {
-    pub(crate) agent_group: crate::agent_cluster::Group,
+    agent_group: crate::agent_cluster::Group,
+    opener: opener::Policy,
+    initial_blank: bool,
+    selection: std::sync::OnceLock<opener::Selection>,
     mode: Mode,
     previous: Slot,
     entries: Vec<Slot>,
@@ -154,6 +160,9 @@ impl Cursor {
             return;
         }
         self.current = Some(Arc::new(entry));
+        // An initial about:blank has no Navigation API entries. It
+        // can start publishing them after document.open() replaces its URL.
+        self.initial_blank = false;
         self.proposal = update.destination.map(|target| (target, update.state));
     }
 
@@ -237,6 +246,9 @@ impl Cursor {
         *selected = Some(next);
         let snapshot = Arc::new(Snapshot {
             agent_group: self.agent_group.clone(),
+            opener: self.opener.clone(),
+            initial_blank: self.initial_blank,
+            selection: Default::default(),
             mode,
             previous,
             entries,
@@ -248,6 +260,13 @@ impl Cursor {
 
     pub(crate) fn complete(&mut self, url: Option<&Url>, crossed: bool) -> Slot {
         let pending = self.pending.take();
+        if url.is_some()
+            && let Some(snapshot) = pending.as_deref()
+        {
+            self.agent_group = snapshot.group().clone();
+            self.opener = snapshot.opener().clone();
+            self.initial_blank = false;
+        }
         self.proposal = None;
         let next = url.and_then(|url| {
             pending
@@ -260,6 +279,42 @@ impl Cursor {
 }
 
 impl Snapshot {
+    /// The receiving actor and the frontend must make the same
+    /// decision. Canceled loads and no-content responses never publish
+    /// a new policy or lose the active Document's group.
+    pub(crate) fn select_group(&self, response: &crate::http::Response) -> bool {
+        if matches!(response.status, 204 | 205) {
+            return false;
+        }
+        self.selection
+            .get_or_init(|| {
+                let redirects = response
+                    .timing
+                    .as_ref()
+                    .and_then(|t| t.opener_redirects.as_deref())
+                    .unwrap_or_default();
+                opener::Selection::new(
+                    &self.opener,
+                    self.initial_blank,
+                    redirects,
+                    opener::Policy::for_response(response),
+                )
+            })
+            .replacement
+            .is_some()
+    }
+
+    pub(crate) fn group(&self) -> &crate::agent_cluster::Group {
+        self.selection
+            .get()
+            .and_then(|s| s.replacement.as_ref())
+            .unwrap_or(&self.agent_group)
+    }
+
+    pub(crate) fn opener(&self) -> &opener::Policy {
+        self.selection.get().map_or(&self.opener, |s| &s.policy)
+    }
+
     pub(crate) fn blank(&self, url: &Url) -> Option<&crate::http::BlankDocument> {
         let entry = self.entries[self.position].as_ref()?;
         (crate::http::about_blank(url) && entry.url == url.as_str())
@@ -479,6 +534,48 @@ mod tests {
         cursor
             .prepare(mode, Some(url), back, forward, |entry| entry, None)
             .unwrap()
+    }
+
+    #[test]
+    fn cross_origin_opener_policy_is_committed_only_with_the_document() {
+        let url = address("page");
+        let mut cursor = Cursor::default();
+        let key = cursor.agent_group.obtain(url.origin(), false, false);
+        assert!(!key.origin_keyed);
+        let mut response = crate::http::blank_response(&url);
+        response.headers.extend([
+            ("Cross-Origin-Opener-Policy".into(), "same-origin".into()),
+            (
+                "Cross-Origin-Embedder-Policy".into(),
+                "credentialless".into(),
+            ),
+        ]);
+        let canceled = plan(&mut cursor, Mode::Push, &url, &[], &[]);
+        assert!(canceled.select_group(&response));
+        let ignored = plan(&mut cursor, Mode::Push, &url, &[], &[]);
+        response.status = 204;
+        assert!(!ignored.select_group(&response));
+        assert_eq!(
+            cursor.agent_group.obtain(url.origin(), false, false).id,
+            key.id
+        );
+        let committed = plan(&mut cursor, Mode::Push, &url, &[], &[]);
+        response.status = 200;
+        assert!(committed.select_group(&response));
+        let expected = committed.group().obtain(url.origin(), false, false);
+        assert!(expected.origin_keyed);
+        assert_ne!(key.id, expected.id);
+        cursor.complete(Some(&url), false);
+        assert_eq!(
+            cursor.agent_group.obtain(url.origin(), false, false).id,
+            expected.id
+        );
+        let reload = plan(&mut cursor, Mode::Reload, &url, &[], &[]);
+        assert!(!reload.select_group(&response));
+        assert_eq!(
+            reload.group().obtain(url.origin(), false, false).id,
+            expected.id
+        );
     }
 
     #[test]

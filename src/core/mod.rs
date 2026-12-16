@@ -5513,6 +5513,7 @@ impl BrowserController {
     /// sessionStorage its opener's copy gave it.
     pub fn adopt_auxiliary(&mut self, auxiliary: crate::js::AuxiliaryTraversable) {
         let crate::js::AuxiliaryTraversable {
+            opener_policy,
             agent_group,
             handle,
             mut events,
@@ -5528,6 +5529,8 @@ impl BrowserController {
         crate::js::forget_storage_shed_in(&self.storage, self.storage_shed);
         self.storage_shed = storage_shed;
         self.navigation.agent_group = agent_group;
+        self.navigation.opener = opener_policy;
+        self.navigation.initial_blank = true;
         self.popup_sandbox = popup_sandbox;
         self.window_environment.send_modify(|env| {
             env.traversable.storage_shed = storage_shed;
@@ -6015,6 +6018,14 @@ async fn fetch_protocol_interactive(
             )
             .await?
         };
+        // HTML #create-navigation-params-by-fetching. A sandboxed
+        // auxiliary cannot navigate to a restrictive opener policy.
+        if window_environment.borrow().traversable.popup_sandbox.bits() != 0
+            && http::opener::Policy::for_response(&response).value
+                != http::opener::Value::UnsafeNone
+        {
+            return Err("Sandboxed popup cannot set Cross-Origin-Opener-Policy".into());
+        }
         if let Some(timing) = response.timing.as_mut() {
             timing.navigation_type = intent.timing_type();
         }
@@ -7182,6 +7193,58 @@ mod tests {
         popup.close();
         main.close();
         (result, address)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_origin_opener_policy_selects_the_popup_group_before_running_script() {
+        // HTML #check-if-popup-coop-values-require-a-browsing-context-group-switch.
+        // A group switch must take place before even the first parser
+        // script. Origin isolation here is logical, without the capability.
+        for (active, response, expected) in [
+            ("", "same-origin", "true-undefined-false-false-undefined"),
+            (
+                "same-origin",
+                "same-origin",
+                "false-number-false-false-undefined",
+            ),
+            (
+                "same-origin-allow-popups",
+                "",
+                "false-number-false-false-undefined",
+            ),
+            (
+                "noopener-allow-popups",
+                "noopener-allow-popups",
+                "true-undefined-false-false-undefined",
+            ),
+            ("", "isolated", "true-undefined-true-false-undefined"),
+        ] {
+            let server = crate::http::referer_server::Server::start(move |path| {
+                let (policy,html)=match path {
+                    "/opener" => (active, r#"<!doctype html><script>
+                        const w=open("/first","child");
+                        w.marker=1;
+                    </script>"#),
+                    "/first" => (response,r#"<!doctype html><script>
+                        fetch("/observed/"+[opener===null,typeof marker,originAgentCluster,
+                            crossOriginIsolated,typeof SharedArrayBuffer].join("-"));
+                    </script>"#),
+                    _ => ("",""),
+                };
+                let fields=match policy {
+                    ""=>String::new(),
+                    "isolated"=>"Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n".into(),
+                    _=>format!("Cross-Origin-Opener-Policy: {policy}\r\n"),
+                };
+                ("text/html;charset=utf-8".into(),fields,html.as_bytes().to_vec())
+            }).await;
+            let (result, _) = observe_popup_result(&server, "opener policy").await;
+            assert_eq!(
+                result,
+                format!("/observed/{expected}"),
+                "from {active} to {response}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

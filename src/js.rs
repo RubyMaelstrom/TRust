@@ -261,7 +261,8 @@ pub struct PageEnv {
     /// How the frontend presents the page's top-level traversable as the
     /// document is created: its initial visibility state and system focus.
     pub(crate) traversable: TraversableState,
-    /// Test-only realm isolation; production has no COOP/COEP implementation.
+    /// Test-only concrete isolation. Production supports logical isolation
+    /// and keeps capability-gated shared memory disabled.
     #[cfg(test)]
     pub(crate) test_cross_origin_isolated: bool,
 }
@@ -1092,6 +1093,7 @@ pub struct NewTraversable {
 /// the opener and keeps `handle.link()` while it shares the group.
 #[derive(Debug)]
 pub struct AuxiliaryTraversable {
+    pub(crate) opener_policy: crate::http::opener::Policy,
     pub(crate) agent_group: crate::agent_cluster::Group,
     /// HTML #popup-sandboxing-flag-set, retained across navigations.
     pub popup_sandbox: Sandbox,
