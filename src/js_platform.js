@@ -176,7 +176,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__invoke_callback;
     const listenerRealm = g.__listener_realm;
     delete g.__listener_realm;
-    const bindHTMLConstructor = g.__html_constructor;
+    const bindInterfaceConstructor = g.__html_constructor;
     delete g.__html_constructor;
     let windowMessageSlots;
     const messageApply = Reflect.apply;
@@ -230,7 +230,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // interface. Prototype objects (Document.prototype, …) are not nodes, so
     // duck-typing probes such as testharness's is_node() can tell them apart.
     function requireNodeReceiver(object) {
-        if (nodeIds.get(object) === undefined) throw new TypeError("Illegal invocation");
+        if (nodeIds.get(object) === undefined && !internalsOf(object).attrNode)
+            throw new TypeError("Illegal invocation");
     }
     // HTML #document.title on setting: the SVG document element's first SVG
     // title child (created as its first child), else the title element
@@ -1588,7 +1589,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function constructElementWrapper(id, localName, namespace) {
         const C = classFor(localName, namespace);
-        return namespace === MATHML_NS ? newNodeWrapper(C, id) : new C(id);
+        const element = newNodeWrapper(C, id);
+        if (C === HTMLFormElement) return formElementProxy(element);
+        if (C === HTMLSelectElement) return selectElementProxy(element);
+        return element;
     }
     function newElementWrapper(id, localName, namespace, prefix) {
         const wrapper = seedElementName(
@@ -1600,13 +1604,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         elementSlots.set(wrapper, id);
         return rememberWrapper(id, wrapper);
     }
-    // The wrapper of an existing Text, Comment or DocumentFragment node, as
-    // `new Interface(id, NODE_WRAPPER_TOKEN)` creates it: with that token the
-    // interface constructors (and CharacterData's) only pass the id on, so
-    // Node's constructor runs with the interface as new.target.
+    // Web IDL #internally-create-a-new-object-implementing-the-interface.
+    // Existing nodes bypass the public constructor. The arena id never
+    // passes through new.target, an author-modifiable superclass, or a
+    // global binding. The same path handles elements and character data.
     const reflectConstruct = Reflect.construct;
+    const createNodeObject = Object.create;
+    function nodeWithPrototype(prototype, id) {
+        const node = createNodeObject(prototype);
+        nodeIds.set(node, id);
+        return node;
+    }
     function newNodeWrapper(Interface, id) {
-        return reflectConstruct(Node, [id], Interface);
+        return nodeWithPrototype(Interface.prototype, id);
     }
     // A wrapper for a node the platform has just created: it has no wrapper
     // yet and cannot be a navigable container of this Realm (see wrapKnown).
@@ -1647,7 +1657,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             elementSlots.set(w, id);
         } else if (t === 11) {
             const info = __dom_shadow_info(id);
-            w = info ? new ShadowRoot(id, NODE_WRAPPER_TOKEN) : newNodeWrapper(DocumentFragment, id);
+            w = newNodeWrapper(info ? ShadowRoot : DocumentFragment, id);
             // Parsed roots already exist before any wrapper. Recognize them
             // even when first reached through child.parentNode/getRootNode.
             rememberWrapper(id, w, knownConnected);
@@ -1667,17 +1677,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (owner !== null && owner !== undefined) {
                     const frame = realmRootFrame && nodeIds.get(realmRootFrame) === owner ? realmRootFrame : wrap(owner);
                     const current = internalsOf(frame).contentDoc;
-                    w = current && nodeIds.get(current) === id ? current : new FrameDocument(frame);
+                    w = current && nodeIds.get(current) === id ? current : createFrameDocument(frame);
                     return rememberWrapper(id, w, knownConnected);
                 }
             }
-            w = t === 9 ? (__dom_document_content_type(id) === "text/html" ? new Document(id) : new XMLDocument(id, XML_DOCUMENT_TOKEN))
+            w = t === 9 ? (__dom_document_content_type(id) === "text/html" ? documentWrapper(id, Document.prototype) : documentWrapper(id, XMLDocument.prototype))
                 : t === 3 ? newNodeWrapper(Text, id)
                 : t === 4 ? newNodeWrapper(CDATASection, id)
                 : t === 7 ? newNodeWrapper(ProcessingInstruction,id)
                 : t === 8 ? newNodeWrapper(Comment, id)
-                : t === 10 ? new DocumentType(id, DOCUMENT_TYPE_TOKEN)
-                : new Node(id);
+                : t === 10 ? newNodeWrapper(DocumentType, id)
+                : newNodeWrapper(Node, id);
             // HTML #appropriate-template-contents-owner-document creates the
             // inert Document with DOM's default URL, about:blank.
             if (t === 9 && __dom_template_document(id)) documentURLs.set(w, "about:blank");
@@ -1687,17 +1697,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function wrap(id) {
         return wrapKnown(id, undefined);
     }
-    const DOCUMENT_TYPE_TOKEN = {};
-    // Wrappers of existing arena nodes pass their ID with this token. Without
-    // it, the Text, Comment and DocumentFragment constructors create a node.
-    const NODE_WRAPPER_TOKEN = {};
-    // DOM #dom-text-text, #dom-comment-comment and
-    // #dom-documentfragment-documentfragment: the new node's node document is
-    // the current global object's associated Document. Interfaces without a
-    // constructor that inherit one stay illegal to construct.
-    function constructedNodeId(create, newTarget, illegal) {
-        if (illegal.includes(newTarget)) throw new TypeError("Illegal constructor");
-        return create(nodeIds.get(g.document));
+    // Constructor argument conversion precedes Get(newTarget, "prototype").
+    // An invalid prototype falls back to the interface in newTarget's Realm.
+    function constructedNodePrototype(newTarget, name) {
+        const proto = newTarget.prototype;
+        if (proto !== null && (typeof proto === "object" || typeof proto === "function")) return proto;
+        return (foreignListenerOwner(newTarget) || trust).nodeInterfacePrototype(name);
+    }
+    function constructedNode(prototype, id) {
+        return rememberWrapper(id, nodeWithPrototype(prototype, id));
     }
     function doctypeInfo(node) {
         const info = __dom_doctype(nodeIds.get(node));
@@ -5827,7 +5835,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trust.attachChildWindow(childWindow, frame);
         return childWindow;
     }
+    // HTML #the-iframe-element and #concept-bcc-content-window: DOM
+    // connectedness includes detached documents without a browsing context.
+    function inNavigableTree(node) { return __dom_is_connected(nodeIds.get(node), true); }
     function createInitialFrameWindow(frame, fireElementLoad) {
+        if (frame && !inNavigableTree(frame)) return null;
         if (!frame || internalsOf(frame).contentRealmWindow || internalsFor(frame).trustInitialAboutBlank)
             return frame && internalsOf(frame).contentRealmWindow || null;
 
@@ -6189,7 +6201,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A queued attribute task may outlive removal of its iframe. The
         // removed navigable is destroyed by the DOM removal steps and must not
         // be resurrected by that stale task.
-        if (!frame || !frame.isConnected) return;
+        if (!frame || !inNavigableTree(frame)) return;
         const ln = frame.localName;
         if (ln !== "iframe" && ln !== "frame" && !(embeddedTag(frame) && frameNavigationURLs.get(frame)?.location)) return;
         const navigationURL = frameNavigationURLs.get(frame);
@@ -6429,7 +6441,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function queueEmbedded(element, force = false) {
         const tag = htmlElementName(element);
-        if ((tag !== "object" && tag !== "embed") || !element.isConnected) return;
+        if ((tag !== "object" && tag !== "embed") || !inNavigableTree(element)) return;
         const id = nodeIds.get(element);
         const enabled = embeddedEligible(element);
         let state = embeddedRecords.get(element);
@@ -6604,7 +6616,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (info?.location) frameNavigationURLs.set(frame,{canceled:true});
     };
     function queueFrameNavigation(frame, locationRequest = null, changedName = null) {
-        if (!frame || !frame.isConnected) return false;
+        if (!frame || !inNavigableTree(frame)) return false;
         // HTML #the-iframe-element. An explicit attribute set (even to
         // the same URL) or removal initiates a new navigation. A later
         // discovery sweep or a getter alone must not repeat that load.
@@ -6675,7 +6687,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return true;
     }
     function queueFrameNavigationsIn(root) {
-        if (!root || !root.isConnected) return 0;
+        if (!root || !inNavigableTree(root)) return 0;
         let frames;
         try { frames = root.querySelectorAll("iframe, frame, object, embed"); } catch (e) { return 0; }
         ftrace("queueFrameNavigationsIn root=" + (root && root.localName || "doc") + " frames=" + frames.length);
@@ -9993,17 +10005,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const name = internalsOf(node).trustLN;
         return name !== undefined ? name : node.localName;
     }
-    // Node's superclass is EventTarget (DOM #interface-node). The class is
-    // declared without `extends` and linked to EventTarget right after it,
-    // which gives the same constructor and prototype chains: EventTarget's
-    // constructor has no steps beyond creating the object from new.target,
-    // which a base-class constructor does itself. Every wrapper is created
-    // through this constructor, and an explicit derived constructor's
-    // super() call costs the engine several times a whole base construction.
-    class Node {
-        constructor(id) {
-            nodeIds.set(this, id);
-        }
+    // DOM #interface-node. Neither Node nor its abstract subclasses
+    // expose a constructor. The platform allocates their wrappers above.
+    class Node extends EventTarget {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         // An Attr has no arena node (DOM #interface-attr): nodeType 2.
         // DOM #dom-node-nodetype and #dom-node-nodename are Node's alone
         // (Web IDL: no inheriting interface redefines them). A node's type
@@ -10338,16 +10343,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             finishDeferredInsertion(scripts);
         }
-        cloneNode(deep) {
+        cloneNode(deep = false) {
+            requireNodeReceiver(this);
             const attr = internalsOf(this).attrNode;
             if (attr) return createAttrNode(attr.document, null, attr.namespace, attr.prefix, attr.localName, attrValue(attr));
-            const clone = wrap(__dom_clone(nodeIds.get(this), !!deep));
-            processDetailsChanges(nodeIds.get(clone));
-            if (nodeTypeOf(this) === 9) {
+            const id = __dom_clone(nodeIds.get(this), !!deep);
+            const isDocument = nodeTypeOf(this) === 9;
+            const clone = isDocument ? rememberWrapper(id, documentWrapper(id,
+                internalsOf(this).xmlDocument ? XMLDocument.prototype : Document.prototype)) : wrap(id);
+            processDetailsChanges(id);
+            if (isDocument) {
                 // DOM #concept-node-clone: a Document copy keeps its URL
                 // and snapshots the base even when the copy has no children.
                 documentURLs.set(clone, documentURLs.get(this) || cfg.url);
-                internalsFor(clone).baseURLOverride = baseForDocument(this);
+                const copy = internalsFor(clone);
+                copy.baseURLOverride = baseForDocument(this);
+                // HTML #the-document-object also copies the about base
+                // URL. A relative base in the clone uses this fallback,
+                // independently of the DOM base URL override.
+                copy.fallbackBaseURL = fallbackBaseURL(this);
+                copy.originDomain = internalsOf(this).originDomain;
             }
             // Cloning creates a fresh script element rather than a
             // parser-inserted one, so its force-async flag starts true.
@@ -10467,8 +10482,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // them solely there means a polyfill that augments EventTarget.prototype
         // (ShadyDOM's `__shady_*` accessors) is visible on every node too.
     }
-    Object.setPrototypeOf(Node, EventTarget);
-    Object.setPrototypeOf(Node.prototype, EventTarget.prototype);
     // An element's attributes as [namespace, prefix, localName, value] in
     // attribute-list order (DOM #concept-element-attribute).
     function elementAttributeList(element) {
@@ -12132,6 +12145,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return createDOMRect();
     }
     class Element extends Node {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         // DOM Standard ParentNode: selector methods are exposed on Element,
         // Document, and DocumentFragment—not on CharacterData/Text nodes.
         // Keeping these off Node is observable (`"querySelectorAll" in text`
@@ -19753,7 +19767,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class HTMLSelectElement extends HTMLElement {
         // The element supports indexed properties: its options (HTML
         // #the-select-element, Web IDL #legacy-platform-objects).
-        constructor(...args) { super(...args); return selectElementProxy(this); }
         get type() { requireHTMLInterface(this, ["select"]); return this.hasAttribute("multiple") ? "select-multiple" : "select-one"; }
         // [SameObject] HTMLOptionsCollection.
         get options() {
@@ -19900,18 +19913,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         Object.defineProperty(HTMLOptionElement.prototype, name, {enumerable: true});
     // HTML #common-input-element-apis: live values and numeric constraints
     // are arena-owned, shared with rendering and native editing.
-    const inputElementBrand = new WeakSet();
     class HTMLInputElement extends HTMLElement {
-        constructor(id) { super(id); inputElementBrand.add(this); }
         // HTML #dom-input-accept / #reflect: this is an unmodified reflected
         // DOMString, not a parsed or normalized MIME filter. Even a missing
         // attribute must return "", never undefined.
         get accept() {
-            if (!inputElementBrand.has(this)) throw new TypeError("Illegal invocation");
+            if (!isElementOf(this, HTML_NS, "input")) throw new ReceiverTypeError("Illegal invocation");
             return this.getAttribute("accept") || "";
         }
         set accept(v) {
-            if (!inputElementBrand.has(this)) throw new TypeError("Illegal invocation");
+            if (!isElementOf(this, HTML_NS, "input")) throw new ReceiverTypeError("Illegal invocation");
             if (typeof v === "symbol") throw new TypeError("Cannot convert a Symbol to a DOMString");
             this.setAttribute("accept", String(v));
         }
@@ -20263,7 +20274,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     class HTMLFormElement extends HTMLElement {
-        constructor(...args) { super(...args); return formElementProxy(this); }
         // HTML #dom-form-reset. The lock belongs to the receiver, including
         // disconnected forms. A canceled or throwing listener cannot strand it.
         reset() {
@@ -21353,10 +21363,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     // SVG 2 types.html#InterfaceSVGElement: an element in the SVG namespace
     // implements its element's interface, SVGElement for any other name.
+    const svgWrappers = Object.create(null);
     function svgInterfaceName(local) {
         const name = Object.prototype.hasOwnProperty.call(SVG_ELEMENT_INTERFACES, local)
             ? SVG_ELEMENT_INTERFACES[local] : "SVGElement";
-        return g[name] ? name : "SVGElement";
+        return svgWrappers[name] ? name : "SVGElement";
     }
     // Interface classes by namespace, then local name.
     const ELEM_CLASS = new Map();
@@ -21373,7 +21384,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             C = htmlWrappers[name] || HTMLElement;
         } else if (namespace === SVG_NS) {
             const name = svgInterfaceName(local);
-            C = name === "SVGElement" ? SVGElement : g[name] || SVGElement;
+            C = svgWrappers[name] || SVGElement;
         } else if (namespace === MATHML_NS) {
             C = localKey === "a" ? MathMLAnchorElement : MathMLElement;
         } else {
@@ -21659,7 +21670,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const weakSetAdd = WeakSet.prototype.add, weakSetHas = WeakSet.prototype.has;
     const ProxyConstructor = Proxy, createObject = Object.create;
     function hasChildDocument(frame) {
-        return frame.isConnected && (!embeddedTag(frame) || __dom_frame_document(nodeIds.get(frame)) !== null);
+        return inNavigableTree(frame) && (!embeddedTag(frame) || __dom_frame_document(nodeIds.get(frame)) !== null);
     }
     function containerDocument(frame) {
         if (!hasChildDocument(frame)) return null;
@@ -21821,6 +21832,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // `data` is [LegacyNullToEmptyString] — null becomes "" (but undefined
     // stringifies to "undefined"); `length` is the data's UTF-16 length.
     class CharacterData extends Node {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get data() { return __dom_text(nodeIds.get(this)) || ""; }
         // The single choke point for text/comment data changes: `data`,
         // `nodeValue`, `appendData`/`insertData`/`deleteData`/`replaceData`, and
@@ -21857,11 +21869,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     class Text extends CharacterData {
-        constructor(data = "", token = undefined) {
-            if (token === NODE_WRAPPER_TOKEN) { super(data); return; }
-            const id = constructedNodeId(document => __dom_create_text(`${data}`, document), new.target, [CDATASection]);
-            super(id);
-            rememberWrapper(id, this);
+        constructor(data = "") {
+            data = idlDOMString(data);
+            const proto = constructedNodePrototype(new.target, "Text");
+            return constructedNode(proto, __dom_create_text(data, nodeIds.get(g.document)));
         }
         splitText(offset) {
             // DOM §4.10: split at a UTF-16 boundary, retaining the original
@@ -22078,6 +22089,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (target === null) throw new TypeError("Document has no active Location");
         target.href = value;
     }
+    Object.defineProperty(setDocumentLocation, "name", {value: "set location", configurable: true});
     function documentEncodingName(document) {
         const id = nodeIds.get(document);
         if (id === undefined || __dom_node_type(id) !== 9) throw new TypeError("Illegal invocation");
@@ -22128,21 +22140,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (id === undefined) throw new TypeError("Illegal Document invocation");
         return wrap(__dom_doc_element(id, which));
     }
+    const defineDocumentProperty = Object.defineProperty;
+    function documentWrapper(id, prototype) {
+        const document = nodeWithPrototype(prototype, id);
+        const state = internalsFor(document);
+        state.markupSteps = documentMarkup;
+        state.documentRealm = g;
+        state.originDomain = activeDomain;
+        state.nodeType = 9;
+        state.xmlDocument = prototype === XMLDocument.prototype;
+        defineDocumentProperty(document, "location", {
+            __proto__: null, get: getDocumentLocation, set: setDocumentLocation,
+            enumerable: true, configurable: false,
+        });
+        __dom_document_named_items(id, document, documentNamedGetter);
+        return document;
+    }
     class Document extends Node {
-        constructor(id) {
-            super(id === undefined ? __dom_create_document("application/xml") : id);
-            internalsFor(this).markupSteps = documentMarkup;
-            internalsFor(this).documentRealm = g;
-            internalsFor(this).originDomain = activeDomain;
-            Object.defineProperty(this, "location", {
-                get: getDocumentLocation, set: setDocumentLocation,
-                enumerable: true, configurable: false,
-            });
-            __dom_document_named_items(nodeIds.get(this), this, documentNamedGetter);
-            if (id === undefined) {
-                rememberWrapper(nodeIds.get(this), this);
-                documentURLs.set(this, "about:blank");
-            }
+        constructor() {
+            const proto = constructedNodePrototype(new.target, "Document");
+            const id = __dom_create_document("application/xml");
+            const document = documentWrapper(id, proto);
+            documentURLs.set(document, "about:blank");
+            return rememberWrapper(id, document);
         }
         get [Symbol.toStringTag]() { return "Document"; }
         // HTML #dom-document-all: [SameObject] HTMLAllCollection, one per
@@ -22537,27 +22557,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // nodes share the native presentation arena for layout, but the public
     // Document inherits the ordinary DOM interfaces and ends its DOM tree at
     // the Document boundary, never at the embedding iframe element.
+    function createFrameDocument(frameEl) {
+        const id = __dom_frame_document(nodeIds.get(frameEl));
+        const document = documentWrapper(id, FrameDocument.prototype);
+        cookieDocuments.set(document, [nodeIds.get(frameEl), Number(cfg.hostSettingsContext) || 0, !!cfg.cookieOpaque, String(cfg.url)]);
+        internalsFor(document).frame = frameEl;
+        // HTML #current-document-readiness belongs to this Document,
+        // including after its navigable replaces it with another one.
+        internalsFor(document).documentReadiness = internalsFor(frameEl).trustReadyState || "complete";
+        const url = frameEl === realmRootFrame ? String(cfg.url) : frameURLFor(frameEl);
+        documentURLs.set(document, url);
+        const inheritedBase = frameEl === realmRootFrame ? cfg.aboutBaseURL : frameAboutBaseURLs.get(frameEl);
+        internalsFor(document).fallbackBaseURL = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(url) && inheritedBase
+            ? inheritedBase : url;
+        documentReferrers.set(document, frameEl === realmRootFrame
+            ? configuredReferrer : frameReferrers.get(frameEl) || "");
+        documentContentTypes.set(document, frameEl === realmRootFrame
+            ? cfg.documentContentType || "text/html" : "text/html");
+        // Sharing an arena does not share identity: the native Document is the root for
+        // document-scoped operations, while __frame retains the navigable/viewport owner.
+        return rememberWrapper(id, document);
+    }
     class FrameDocument extends Document {
-        constructor(frameEl) {
-            super(__dom_frame_document(nodeIds.get(frameEl)));
-            cookieDocuments.set(this, [nodeIds.get(frameEl), Number(cfg.hostSettingsContext) || 0, !!cfg.cookieOpaque, String(cfg.url)]);
-            internalsFor(this).frame = frameEl;
-            // HTML #current-document-readiness belongs to this Document,
-            // including after its navigable replaces it with another one.
-            internalsFor(this).documentReadiness = internalsFor(frameEl).trustReadyState || "complete";
-            const url = frameEl === realmRootFrame ? String(cfg.url) : frameURLFor(frameEl);
-            documentURLs.set(this, url);
-            const inheritedBase = frameEl === realmRootFrame ? cfg.aboutBaseURL : frameAboutBaseURLs.get(frameEl);
-            internalsFor(this).fallbackBaseURL = /^about:(?:blank|srcdoc)(?:[?#]|$)/.test(url) && inheritedBase
-                ? inheritedBase : url;
-            documentReferrers.set(this, frameEl === realmRootFrame
-                ? configuredReferrer : frameReferrers.get(frameEl) || "");
-            documentContentTypes.set(this, frameEl === realmRootFrame
-                ? cfg.documentContentType || "text/html" : "text/html");
-            // Sharing an arena does not share identity: this native Document is the root for
-            // document-scoped operations, while __frame retains the navigable/viewport owner.
-            return rememberWrapper(nodeIds.get(this), this);
-        }
         get defaultView() {
             if (internalsFor(this).destroyed) return null;
             return trust.__activeFrame === internalsOf(this).frame ? g : containerWindow(internalsOf(this).frame);
@@ -22623,6 +22644,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         dispatchEvent(ev) { return dispatchEventSteps(this, ev, arguments.length); }
         hasFocus() { return documentHasFocus(this); }
     }
+    Object.defineProperty(FrameDocument.prototype, "constructor", {
+        value: Document, configurable: true, writable: true,
+    });
     // HTML #dom-document-defaultview: the WindowProxy belongs to the
     // browsing context even after the active Window is replaced.
     const frameView = Object.getOwnPropertyDescriptor(FrameDocument.prototype, "defaultView").get;
@@ -22650,7 +22674,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
     }
     function frameDocument(frame) {
-        return internalsOf(frame).contentDoc || (internalsFor(frame).contentDoc = new FrameDocument(frame));
+        return internalsOf(frame).contentDoc || (internalsFor(frame).contentDoc = createFrameDocument(frame));
     }
 
     // CSSOM View §5 `elementFromPoint()` / `elementsFromPoint()`. The native
@@ -23875,11 +23899,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
 
     class DocumentFragment extends Node {
-        constructor(id = undefined, token = undefined) {
-            if (token === NODE_WRAPPER_TOKEN) { super(id); return; }
-            const created = constructedNodeId(document => __dom_create_fragment(document), new.target, [ShadowRoot]);
-            super(created);
-            rememberWrapper(created, this);
+        constructor() {
+            const proto = constructedNodePrototype(new.target, "DocumentFragment");
+            return constructedNode(proto, __dom_create_fragment(nodeIds.get(g.document)));
         }
         get [Symbol.toStringTag]() { return "DocumentFragment"; }
         querySelector(s) { return wrapQueryResult(__dom_query(nodeIds.get(this), String(s), true)); }
@@ -23888,11 +23910,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     }
     class Comment extends CharacterData {
-        constructor(data = "", token = undefined) {
-            if (token === NODE_WRAPPER_TOKEN) { super(data); return; }
-            const id = constructedNodeId(document => __dom_create_comment(`${data}`, document), new.target, []);
-            super(id);
-            rememberWrapper(id, this);
+        constructor(data = "") {
+            data = idlDOMString(data);
+            const proto = constructedNodePrototype(new.target, "Comment");
+            return constructedNode(proto, __dom_create_comment(data, nodeIds.get(g.document)));
         }
         get [Symbol.toStringTag]() { return "Comment"; }
     }
@@ -24193,16 +24214,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // threw and every client-routed link went dead. DOMPurify/jQuery.parseHTML
     // (body-level fragments) still work — the document parser wraps a stray
     // fragment into `<html><head></head><body>…`.
-    const XML_DOCUMENT_TOKEN = {};
     class XMLDocument extends Document {
-        constructor(id, token) {
-            if (token !== XML_DOCUMENT_TOKEN) throw new TypeError("Illegal constructor");
-            super(id);
-        }
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get [Symbol.toStringTag]() { return "XMLDocument"; }
     }
     class DOMParser {
-        constructor() { internalsFor(this).domParserGlobal = g; }
         parseFromString(str, type) {
             // The relevant global of this DOMParser, not the method's Realm.
             const global = internalsOf(this).domParserGlobal;
@@ -24216,7 +24232,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // that of this's relevant global object's associated Document.
             const s = trustedInputs.string(input,"TrustedHTML","DOMParser parseFromString");
             const id = __dom_parse_document(s, t);
-            const doc = rememberWrapper(id, new Document(id), false);
+            const doc = rememberWrapper(id, documentWrapper(id, Document.prototype), false);
             documentURLs.set(doc, global.document.URL);
             processDetailsChanges(id);
             return doc;
@@ -24246,6 +24262,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Parsing #dfn-xml-serialization) of root given require well-formed false.
     class XMLSerializer {
         serializeToString(root) {
+            if (!internalsOf(this).xmlSerializer) throw new ReceiverTypeError("Illegal invocation");
             if (arguments.length < 1) throw new TypeError("1 argument required");
             if (root !== null && typeof root === "object" && internalsOf(root).attrNode) return "";
             const id = nodeIds.get(root);
@@ -24254,6 +24271,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     class ShadowRoot extends DocumentFragment {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get [Symbol.toStringTag]() { return "ShadowRoot"; }
         get host() { return internalsFor(this).host || null; }
         get mode() { return internalsFor(this).mode || "open"; }
@@ -26549,13 +26567,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // @@toStringTag on Element reports the concrete interface selected for an
     // expanded name (e.g. SVGRectElement versus HTMLUnknownElement).
     class SVGElement extends Element {
-        // SVG 2 interfaces have no constructor operation (Web IDL
-        // #interface-object: "Illegal constructor"); the platform creates
-        // element wrappers with their node id.
-        constructor(...args) {
-            if (typeof args[0] !== "number") throw new TypeError("Illegal constructor");
-            super(args[0]);
-        }
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
     }
     // MathML Core #linking-a. The anchor includes HyperlinkElementUtils
     // and supplies href of its own, without HTML's href stringifier.
@@ -26596,6 +26608,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
     });
     class CDATASection extends Text {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get [Symbol.toStringTag]() { return "CDATASection"; }
     }
     // DOM #interface-processinginstruction. Populate the private ordered
@@ -26662,9 +26675,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class ProcessingInstruction extends CharacterData {
         constructor(target, data = "") {
             if (!arguments.length) throw new TypeError("Missing processing instruction target");
-            const id = processingInstructionId(nodeIds.get(g.document),target,data);
-            super(id);
-            rememberWrapper(id,this);
+            target = idlDOMString(target);
+            data = idlDOMString(data);
+            const proto = constructedNodePrototype(new.target, "ProcessingInstruction");
+            return constructedNode(proto, processingInstructionId(nodeIds.get(g.document), target, data));
         }
         get target() { return __dom_pi_target(piId(this)); }
         get sheet() { piId(this); return elementSheet(this); }
@@ -26691,10 +26705,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #interface-documenttype: a doctype's name, public ID and system ID
     // live in the arena node; wrappers are created only by wrap().
     class DocumentType extends Node {
-        constructor(id, token) {
-            if (token !== DOCUMENT_TYPE_TOKEN) throw new TypeError("Illegal constructor");
-            super(id);
-        }
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get name() { return doctypeInfo(this)[0]; }
         get publicId() { return doctypeInfo(this)[1]; }
         get systemId() { return doctypeInfo(this)[2]; }
@@ -27835,6 +27846,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.EventTarget = EventTarget; g.Window = Window; g.CharacterData = CharacterData;
     g.CDATASection = CDATASection; g.ProcessingInstruction = ProcessingInstruction;
     g.DocumentType = DocumentType; g.Attr = Attr;
+    const nodeConstructors = {Document, Text, Comment, DocumentFragment, ProcessingInstruction, DOMParser, XMLSerializer};
+    trust.nodeInterfacePrototype = name => nodeConstructors[name].prototype;
     g.Node = Node; g.Element = Element; g.HTMLElement = HTMLElement;
     g.Text = Text; g.Document = Document;
     // HTML (the Window object, "for historical reasons"): a writable, configurable,
@@ -27862,8 +27875,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.ShadowRoot = ShadowRoot;
     g.TreeWalker = TreeWalker;
     g.NodeIterator = NodeIterator;
-    g.DOMParser = DOMParser;
-    g.XMLSerializer = XMLSerializer;
+    // Both constructors have no arguments. The native entry supplies
+    // new.target before allocation, so Get(prototype) occurs exactly once.
+    g.DOMParser = bindInterfaceConstructor("DOMParser", DOMParser.prototype, (name, target) => {
+        const parser = createNodeObject(constructedNodePrototype(target, name));
+        internalsFor(parser).domParserGlobal = g;
+        return parser;
+    });
+    g.XMLSerializer = bindInterfaceConstructor("XMLSerializer", XMLSerializer.prototype, (name, target) => {
+        const serializer = createNodeObject(constructedNodePrototype(target, name));
+        internalsFor(serializer).xmlSerializer = true;
+        return serializer;
+    });
     // ---- DOM #xpath: XPathEvaluatorBase, XPathExpression, XPathResult ----
     // The interfaces of the DOM Standard's XPath section with the semantics
     // of DOM Level 3 XPath (W3C Note 2004) and XPath 1.0, evaluated by the
@@ -28165,7 +28188,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const wrapper = g[name];
         if (typeof wrapper !== "function") continue;
         htmlWrappers[name] = wrapper;
-        const ctor = bindHTMLConstructor(name, wrapper.prototype, htmlElementConstructorSteps);
+        const ctor = bindInterfaceConstructor(name, wrapper.prototype, htmlElementConstructorSteps);
         const parent = Object.getPrototypeOf(wrapper);
         Object.setPrototypeOf(ctor, parent === HTMLMediaElement ? htmlInterfaces.HTMLMediaElement :
             parent === HTMLElement ? htmlInterfaces.HTMLElement : parent);
@@ -29204,6 +29227,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const svgSetAttribute = Element.prototype.setAttribute;
     function svgInterface(name, Base) {
         const C = {[name]: class extends Base {}}[name];
+        svgWrappers[name] = C;
         Object.defineProperty(g, name, {value: C, writable: true, configurable: true});
         return C;
     }
@@ -32807,7 +32831,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             messageWindowState.domain = activeDomain;
             trust.refreshAncestorWindows();
         }
-        internalsFor(realmRootFrame).contentDoc = new FrameDocument(realmRootFrame);
+        internalsFor(realmRootFrame).contentDoc = createFrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
         trust.downloadsBlocked = sandboxedDownloads();
         trust.activeParserWasAborted = false;
@@ -43302,7 +43326,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const {markup,parsed} = safe ? {markup:idlDOMString(html),parsed:htmlSanitizer(options,true,true)}
             : trustedInputs.parser(html,options,"Document parseHTMLUnsafe",false,true);
         const id = __dom_parse_document(markup, "text/html", undefined, true, parsed.config);
-        const document = rememberWrapper(id, new Document(id), false);
+        const document = rememberWrapper(id, documentWrapper(id, Document.prototype), false);
         internalsFor(document).allowShadowRoots = true;
         documentURLs.set(document, "about:blank");
         slotNoteNativeSignals();

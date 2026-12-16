@@ -21223,9 +21223,9 @@ fn host_window_message_binding<'s>(
     Ok(ctx.make_array(vec![slots, post]))
 }
 
-/// HTML #html-element-constructors. A native interface constructor
-/// gets NewTarget before any ordinary object allocation or prototype
-/// lookup. Its JS algorithm and name are immutable engine-traced captures.
+/// Web IDL #interface-object, HTML #html-element-constructors. The zero-
+/// argument interface constructors get NewTarget before ordinary object
+/// allocation or prototype lookup. Their JS steps and name are traced.
 fn host_html_constructor<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -32868,9 +32868,18 @@ fn host_is_connected<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
-    Ok(Value::Bool(
-        host_arg_node(&dom, args, 0).is_some_and(|id| dom.is_dom_connected(id)),
-    ))
+    // HTML #the-iframe-element, post-connection steps. A Document
+    // made by DOMParser is a DOM root but has no browsing context.
+    let navigable = matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
+    Ok(Value::Bool(host_arg_node(&dom, args, 0).is_some_and(
+        |id| {
+            if navigable {
+                dom.is_connected(id)
+            } else {
+                dom.is_dom_connected(id)
+            }
+        },
+    )))
 }
 
 /// Batch the current connectedness of deferred static-NodeList results. The
@@ -46218,6 +46227,71 @@ mod tests {
              1|href||2|href|true|href,null,v,http://www.w3.org/1999/xlink;\
              href,v,null,http://www.w3.org/1999/xlink;href,null,w,null"
         );
+    }
+
+    #[test]
+    fn public_node_constructors_do_not_accept_native_ids_and_preserve_the_interface() {
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const failures=[];
+            for (const C of [Node, Element, CharacterData, XMLDocument, ShadowRoot, DocumentType, SVGElement, SVGRectElement, CDATASection]) {
+                try { new C(0); failures.push(C.name); }
+                catch (e) { if (!(e instanceof TypeError)) failures.push(e.name); }
+            }
+            const extra=new Document(0);
+            if (extra===document || extra.location!==null || extra.firstChild || extra.URL!=='about:blank' ||
+                extra.contentType!=='application/xml' || HTMLDocument!==Document) failures.push("Document");
+            const xml=document.implementation.createDocument(null,"a",null);
+            if (!(xml.cloneNode(true) instanceof XMLDocument) || extra.cloneNode() instanceof XMLDocument)
+                failures.push("clone");
+            const fake=Object.create(XMLSerializer.prototype);
+            try { fake.serializeToString(extra); failures.push("serializer"); }
+            catch (e) {if (!(e instanceof TypeError)) failures.push(e.name);}
+            class Fresh extends Text {}
+            if (!(new Fresh("ok") instanceof Fresh)) failures.push("Text");
+            const f=document.createElement("iframe"), old=SVGRectElement;
+            document.appendChild(document.createElement('html')).appendChild(f);
+            let reads=0;
+            const target=new Proxy(f.contentWindow.Function(),{get(t,k,r){
+                if(k==="prototype"){reads++;return 0;}return Reflect.get(t,k,r);
+            }});
+            for(const name of ["DOMParser","XMLSerializer","Text","Comment","DocumentFragment","Document","ProcessingInstruction"]) {
+                const node=Reflect.construct(window[name], ["x"], target);
+                if (Object.getPrototypeOf(node)!==f.contentWindow[name].prototype) failures.push(name);
+            }
+            if(reads!==7) failures.push("prototype reads "+reads);
+            window.SVGRectElement=function(){ failures.push("global constructor"); };
+            const rect=document.createElementNS("http://www.w3.org/2000/svg","rect");
+            if (!(rect instanceof old)) failures.push("SVG interface");
+            return failures.join("|") || "ok";
+        })()"#,
+        );
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn connected_frames_require_a_browsing_context_before_navigation() {
+        // HTML #the-iframe-element only runs its post-connection steps with
+        // a browsing context. The frame becomes active on a later insertion.
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const doc=document.implementation.createHTMLDocument();
+            const f=doc.body.appendChild(doc.createElement("iframe"));
+            const checks=[f.isConnected, f.contentWindow===null, f.contentDocument===null];
+            f.srcdoc="<p>child</p>";
+            Object.defineProperty(f,'isConnected',{value:true});
+            while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+            checks.push(f.contentWindow===null, f.contentDocument===null);
+            document.appendChild(document.createElement("html")).appendChild(f);
+            checks.push(!!f.contentWindow);
+            return checks.join(",");
+        })()"#,
+        );
+        assert_eq!(result, "true,true,true,true,true,true");
     }
 
     #[test]
