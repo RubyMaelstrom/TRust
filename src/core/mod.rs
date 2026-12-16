@@ -7215,6 +7215,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn popup_text_documents_remain_reachable_and_never_interpret_markup() {
+        // HTML #read-text, DOM #concept-document-type. Text that looks
+        // like markup must not even start speculative resource requests.
+        for mime in [
+            "text/plain",
+            "text/javascript",
+            "application/demo+json",
+            "text/css",
+            "text/vtt",
+        ] {
+            let server = crate::http::referer_server::Server::start(move |path| {
+                let (content_type, body) = match path {
+                    "/opener" => ("text/html", r#"<!doctype html><script>
+                        const w = open("/text", "source");
+                        w.onload = () => {
+                            const d = w.document;
+                            let cdata;
+                            try { d.createCDATASection("a") } catch(e) { cdata = e.name; }
+                            fetch("/observed/" + [
+                                w.name, w.closed, d.contentType, d.compatMode, d.doctype === null,
+                                d.body.children.length, d.body.firstChild.localName,
+                                d.body.textContent.startsWith("\nA\n\uFFFD&copy;</pre>"),
+                                d.body.textContent.endsWith("</script" + ">"),
+                                d.baseURI === w.location.href,
+                                d.createElement("DIV").localName, d.createAttribute("Aa").name, cdata
+                            ].join("-"));
+                        };
+                    </script>"#),
+                    "/text" => (mime, concat!("\nA\r\n\0&copy;</pre><base href=/trap/>",
+                        "<meta http-equiv=refresh content='0;url=next'>",
+                        "<link rel=stylesheet href=sheet><img src=photo><script src=script></script>")),
+                    _ => ("text/plain", ""),
+                };
+                (
+                    format!("{content_type};charset=utf-8"),
+                    "Cross-Origin-Opener-Policy: same-origin\r\n".into(),
+                    body.as_bytes().to_vec(),
+                )
+            }).await;
+            let (result, url) = observe_popup_result(&server, mime).await;
+            assert_eq!(
+                result,
+                format!(
+                    "/observed/source-false-{mime}-CSS1Compat-true-1-pre-true-true-true-div-aa-NotSupportedError"
+                )
+            );
+            assert_eq!(url, format!("{}/text", server.base));
+            let log = server.log.lock().unwrap();
+            assert!(
+                log.iter()
+                    .all(|(path, _)| matches!(path.as_str(), "/opener" | "/text")
+                        || path.starts_with("/observed/")),
+                "{log:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_origin_opener_policy_blocked_popup_disconnects_without_running_response() {
         let server = crate::http::referer_server::Server::start(|path| {
             let (html, fields) = match path {

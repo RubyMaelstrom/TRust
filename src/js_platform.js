@@ -22793,7 +22793,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             t = domString(t);
             const converted = convertElementCreationOptions(options);
             const contentType = documentContentType(this, state);
-            const isHTML = contentType === "text/html";
+            // DOM #concept-document-type. Text and media documents have an
+            // HTML tree even though their public content types differ.
+            const isHTML = !isXmlMime(contentType);
             const localName = createdElementLocalName(t, isHTML);
             const namespace = isHTML || contentType === "application/xhtml+xml" ? HTML_NS : null;
             // DOM #dom-document-createelement step 4.
@@ -22839,7 +22841,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const state = documentState(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
             data = domString(data);
-            if (documentContentType(this, state) === "text/html")
+            if (!isXmlMime(documentContentType(this, state)))
                 throw new DOMException("HTML documents cannot contain CDATA sections.", "NotSupportedError");
             if (data.includes("]]>"))
                 throw new DOMException("CDATA section data cannot contain \"]]>\".", "InvalidCharacterError");
@@ -22860,7 +22862,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             localName = domString(localName);
             if (!VALID_ATTRIBUTE_LOCAL_NAME.test(localName))
                 throw new DOMException("The name is not a valid attribute local name.", "InvalidCharacterError");
-            if (documentContentType(this, state) === "text/html") localName = asciiLower(localName);
+            if (!isXmlMime(documentContentType(this, state))) localName = asciiLower(localName);
             return createAttrNode(this, null, null, null, localName, "");
         }
         // DOM #dom-document-createattributens.
@@ -33068,6 +33070,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     windowAttributes.document = realmRootFrame ? frameDocument(realmRootFrame) : wrap(topDocumentId);
     if (!realmRootFrame) {
         documentURLs.set(windowAttributes.document, cfg.url);
+        if (cfg.documentContentType)
+            documentContentTypes.set(windowAttributes.document, cfg.documentContentType);
         // HTML #initialise-the-document-object / initial about:blank.
         internalsFor(windowAttributes.document).allowShadowRoots = true;
         if (cfg.aboutBaseURL) internalsFor(windowAttributes.document).fallbackBaseURL = cfg.aboutBaseURL;

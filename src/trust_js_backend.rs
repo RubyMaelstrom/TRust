@@ -5234,6 +5234,12 @@ mod desktop {
                 id.0,
                 env.requests_origin_cluster,
             );
+            if crate::http::is_text_document_type(&env.content_type) {
+                config.push_str(&format!(
+                    "globalThis.__trust_cfg.documentContentType = {};",
+                    json_string(&env.content_type)
+                ));
+            }
             if let Some(blank) = env
                 .navigation_history
                 .as_ref()
@@ -7305,6 +7311,8 @@ mod desktop {
             Dom::empty_page(&env.content_type, ids)
         } else if crate::js::is_xml_mime_type(&env.content_type) {
             Dom::parse_xml_page_in_group(html, &env.content_type, ids)
+        } else if crate::http::is_text_document_type(&env.content_type) {
+            Dom::parse_text_document(&dom_text_in(html), ids)
         } else {
             Dom::parse_group_document_with_scripting(
                 html,
@@ -7412,8 +7420,10 @@ mod desktop {
             .engine
             .host::<HostState>()
             .and_then(|state| service_worker_host::fetch::for_context(state, state.top_context));
-        crate::http::prefetch_page_scripts(html, env, service_worker, report);
         let html_document = env.content_type.eq_ignore_ascii_case("text/html");
+        if html_document {
+            crate::http::prefetch_page_scripts(html, env, service_worker, report);
+        }
         let mut tasks = ParserTasks::new(host_rx, events, page, html_document);
         let mut deferred = Vec::new();
         // HTML #active-parser: the Document has one until "the end" (or until

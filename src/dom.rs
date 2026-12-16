@@ -4882,17 +4882,24 @@ impl Dom {
     /// LF before switching states so a leading newline in the resource survives.
     /// The tokenizer handles CR/CRLF and NUL normally, without interpreting
     /// markup, character references, or script in the resource.
-    fn parse_text_document(text: &str) -> Self {
+    pub(crate) fn parse_text_document(
+        text: &str,
+        ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
         let sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
             integration_points: Default::default(),
-            dom: RefCell::new(Dom::new()),
+            dom: RefCell::new(Dom::with_identity_source(ids)),
             allow_declarative_shadow_roots: false,
             filter: None,
             live_effects: None,
         };
-        let mut parser = html5ever::parse_document(sink, ParseOpts::default());
+        // Keep the tree builder in no-quirks mode without adding a
+        // synthetic DocumentType node to the document.
+        let mut opts = ParseOpts::default();
+        opts.tree_builder.drop_doctype = true;
+        let mut parser = html5ever::parse_document(sink, opts);
         parser.process(StrTendril::from("<!doctype html><pre>\n"));
         parser.tokenizer.set_plaintext_state();
         parser.process(StrTendril::from(text));
@@ -14597,7 +14604,7 @@ impl Dom {
         text: &str,
         base: &str,
     ) -> Option<NodeId> {
-        let doc = Dom::parse_text_document(text);
+        let doc = Dom::parse_text_document(text, None);
         self.install_parsed_frame_document(frame, &doc, base, true)
     }
 

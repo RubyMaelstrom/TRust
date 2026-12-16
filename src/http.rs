@@ -7611,6 +7611,16 @@ fn decode_nested_document_body(
     )
 }
 
+/// HTML #loading-a-document. These MIME types use an HTML Document
+/// with a PLAINTEXT tokenizer, never the HTML markup or XML parser.
+pub(crate) fn is_text_document_type(essence: &str) -> bool {
+    matches!(
+        essence,
+        "text/plain" | "text/css" | "text/vtt" | "application/json" | "text/json"
+    ) || essence.ends_with("+json")
+        || javascript_mime_essence_matches(essence)
+}
+
 /// Whether a MIME type is a JavaScript MIME type (MIME Sniffing §4.2).
 /// Parameters do not participate in the essence match.
 pub(crate) fn is_javascript_mime_type(content_type: &str) -> bool {
@@ -8269,7 +8279,8 @@ async fn execute_js_with_presentation(
     // HTML #read-xml. Keep a document's XML namespace, encoding,
     // parser and script boundary together throughout navigation.
     let xml = crate::js::is_xml_mime_type(&media);
-    if media != "text/html" && !xml {
+    let text_document = is_text_document_type(&media);
+    if media != "text/html" && !xml && !text_document {
         return response;
     }
     let group = if history
@@ -8280,6 +8291,12 @@ async fn execute_js_with_presentation(
     } else {
         group
     };
+    // The ordinary plain-text viewer needs no JavaScript engine. A
+    // Window in the same group can inspect this document or listen
+    // to its load event, even though the source is never executable.
+    if text_document && group.is_none() {
+        return response;
+    }
     // A Document owns its environment independently of the optional JS actor.
     // Retain an initiating blob store (blob navigations), or the group's store.
     let blobs = response.blobs.clone().unwrap_or_else(|| {
@@ -8354,6 +8371,14 @@ async fn execute_js_with_presentation(
         CompleteNavigationPlan::discover(&response, &decoded, vp, device_pixel_ratio)
     });
     let (html, document_encoding) = (decoded.text, decoded.encoding);
+    // Keep PLAINTEXT out of *every* markup consumer (including speculative
+    // preload, base, referrer, Refresh and CSP discovery). Move its string
+    // directly into the group load once those phases are complete.
+    let (html, text_source) = if text_document {
+        (String::new(), Some(html))
+    } else {
+        (html, None)
+    };
     // HTML #parsing-main-incdata, #insertion-point and #document-write-steps.
     // Resolving a response's encoding before parsing (including file URLs
     // and cached responses) does not expose the tokens following a script.
@@ -8804,7 +8829,7 @@ async fn execute_js_with_presentation(
         return response;
     }
     let (handle, mut events) = match (&group, parser_refresh) {
-        (Some(link), _) => crate::js::spawn_page_in(link, html, env),
+        (Some(link), _) => crate::js::spawn_page_in(link, text_source.unwrap_or(html), env),
         (None, Some(refresh)) => {
             crate::trust_js_backend::spawn_buffered_navigation(html, env, refresh)
         }
@@ -8841,12 +8866,15 @@ async fn execute_js_with_presentation(
         // while the failed actor and its remaining work are released.
         drop(handle);
         drop(events);
+        if text_document {
+            return response;
+        }
         return css_only_with_sheets(response, css_presentation, sheets, None, None).await;
     };
     // Keep source bytes for diagnostics/history. Presentation uses `rendered`
     // directly, so neither frontend reparses this body. Tests and an explicit
     // TRUST_DUMP_RAW run retain the actor serialization for inspection.
-    if !out.is_empty() {
+    if !text_document && !out.is_empty() {
         response.body = out.into_bytes();
         response.content_type = String::from("text/html; charset=utf-8");
     }
