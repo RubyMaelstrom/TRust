@@ -1739,7 +1739,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function relativeNode(node, edge) {
         const value = nativeDomRelative(node, edge);
-        return typeof value === "number" ? wrap(value) : value;
+        return typeof value === "number" ? wrapForDocument(nodeDocumentForRegistry(node), value) : value;
     }
     // DOM's tree parent is an internal relationship; an author can override
     // a Node instance's public parentNode accessor without changing the tree.
@@ -9822,7 +9822,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function insertOneNode(parent, node, ref, silent) {
         const oldParent = rangeParent(node), oldIndex = oldParent ? adoptedRangeIndex(node) : 0;
         // DOM #concept-node-adopt removes the node from its old parent first.
-        if (oldParent && liveNodeIterators.size) nodeIteratorsPreRemove(node);
+        if (oldParent && moSize(liveNodeIterators)) nodeIteratorsPreRemove(node);
         if (oldParent && MO.length) moAdoptRemove(parent, node, ref, oldParent, silent);
         const frames = oldParent !== null && removalDestroysNavigables(node);
         const adopted = preInsertResult(ref === null
@@ -9916,7 +9916,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Steps 7–12, at the node's old position.
         const oldParent = rangeParent(node);
         const oldIndex = liveRangesExist() ? rangeIndex(node) : 0;
-        if (liveNodeIterators.size) nodeIteratorsPreRemove(node);
+        if (moSize(liveNodeIterators)) nodeIteratorsPreRemove(node);
         const recording = MO.length && moAgent.childList;
         const oldPrevious = recording ? wrap(__dom_prev(nodeId)) : null;
         const oldNext = recording ? wrap(__dom_next(nodeId)) : null;
@@ -10274,7 +10274,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const oldParent = rangeParent(n), oldIndex = oldParent ? rangeIndex(n) : 0;
             // DOM #concept-node-remove step 8 for the adopted node, then the
             // replaced child, once the replacement is known to be valid.
-            if (liveNodeIterators.size) {
+            if (moSize(liveNodeIterators)) {
                 preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(n), nodeIds.get(old), 3), true);
                 if (oldParent) nodeIteratorsPreRemove(n);
                 if (old !== n) nodeIteratorsPreRemove(old);
@@ -12516,7 +12516,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
             if (__dom_insert_adjacent(nodeIds.get(this), "beforebegin", v, true) === false) throw notWellFormedMarkup();
-            if (liveNodeIterators.size) nodeIteratorsPreRemove(this);
+            if (moSize(liveNodeIterators)) nodeIteratorsPreRemove(this);
             const prev = this.previousSibling, next = this.nextSibling;
             const before = MO.length ? new Set(__dom_children(nodeIds.get(parent))) : null;
             const index = rangeIndex(this);
@@ -23893,9 +23893,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const traversalNext = (node) => messageApply(nodeNextSibling, node, []);
     const traversalPrevious = (node) => messageApply(nodePreviousSibling, node, []);
     const traversalParent = (node) => rangeParent(node);
-    function traversalState(traverser) {
+    function traversalState(traverser, iterator = false) {
         const state = internalsOf(traverser).traversal;
-        if (!state) throw new TypeError("Illegal invocation");
+        if (!state || iterator !== !!state.reference) throw new ReceiverTypeError("Illegal invocation");
         return state;
     }
     // Web IDL: `optional unsigned long whatToShow = 0xFFFFFFFF, optional
@@ -23915,25 +23915,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!((state.whatToShow >>> n) & 1)) return 3;
         if (state.filter === null) return 1;
         state.active = true;
-        let result;
         try {
-            // Web IDL #call-a-user-objects-operation.
-            const filter = state.filter;
-            if (typeof filter === "function") result = messageApply(filter, undefined, [node]);
-            else {
-                const acceptNode = filter.acceptNode;
-                if (typeof acceptNode !== "function") throw new TypeError("The filter's acceptNode is not callable");
-                result = messageApply(acceptNode, filter, [node]);
-            }
+            return state.owner.invokeNodeFilter(state.filter, node);
         } finally {
             state.active = false;
         }
-        return idlUnsignedShort(result);
     }
+    function nodeFilterOwner(filter) {
+        if (!filter) return null;
+        const global = listenerRealm(filter, true);
+        return global && global !== g ? trustOf(global) || trust : trust;
+    }
+    // Web IDL #call-a-user-objects-operation. Property lookup, the
+    // invocation and conversion to unsigned short all run with the
+    // filter active in the callback object's associated Realm.
+    trust.invokeNodeFilter = function (filter, node) {
+        if (internalsOf(g.document).destroyed)
+            throw new ReceiverTypeError("The filter's browsing context was destroyed");
+        if (typeof filter === "function")
+            return idlUnsignedShort(messageApply(filter, undefined, [node]));
+        const acceptNode = filter.acceptNode;
+        if (typeof acceptNode !== "function") throw new ReceiverTypeError("The filter's acceptNode is not callable");
+        return idlUnsignedShort(messageApply(acceptNode, filter, [node]));
+    };
     function createNodeIterator(root, whatToShow, filter) {
         const iterator = Object.create(NodeIterator.prototype);
         internalsFor(iterator).traversal = {
-            root, whatToShow, filter, active: false,
+            __proto__:null, root, whatToShow, filter, owner:nodeFilterOwner(filter), active: false,
             reference: [root, true], candidate: null,
         };
         trackNodeIterator(iterator);
@@ -23941,7 +23949,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function createTreeWalker(root, whatToShow, filter) {
         const walker = Object.create(TreeWalker.prototype);
-        internalsFor(walker).traversal = { root, whatToShow, filter, active: false, current: root };
+        internalsFor(walker).traversal = { __proto__:null, root, whatToShow, filter, owner:nodeFilterOwner(filter), active: false, current: root };
         return walker;
     }
     // The node following `node` in tree order within `root`'s inclusive
@@ -23969,12 +23977,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // DOM #nodeiterator-pre-removing-steps for the live iterators whose root
     // shares the removed node's document.
-    const liveNodeIterators = new Set();
-    const nodeIteratorFinalizer = new FinalizationRegistry((reference) => liveNodeIterators.delete(reference));
+    // A removal and the iterator it affects need not belong to
+    // the same Window. The shared registry never owns its iterators.
+    const iteratorAgent = internalsFor(internalSlots).nodeIterators ||= {
+        __proto__:null, Weak:WeakRef, live:new Set(),
+    };
+    const liveNodeIterators = iteratorAgent.live;
+    const nodeIteratorFinalizer = iteratorAgent.finalizer ||=
+        new FinalizationRegistry(reference => moDelete(liveNodeIterators, reference));
     function trackNodeIterator(iterator) {
-        const reference = new WeakRef(iterator);
-        liveNodeIterators.add(reference);
-        nodeIteratorFinalizer.register(iterator, reference);
+        const reference = new iteratorAgent.Weak(iterator);
+        moAdd(liveNodeIterators, reference);
+        moRegister(nodeIteratorFinalizer, iterator, reference);
     }
     function adjustNodePointer(pointer, root, removed) {
         if (!rangeContains(removed, pointer[0]) || rangeContains(removed, root)) return pointer;
@@ -23986,24 +24000,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return [previous ? lastInclusiveDescendant(previous) : traversalParent(removed), false];
     }
     function nodeIteratorsPreRemove(node) {
-        if (!liveNodeIterators.size) return;
-        const document = node.nodeType === 9 ? node : node.ownerDocument;
-        for (const reference of Array.from(liveNodeIterators)) {
-            const iterator = reference.deref();
-            if (!iterator) { liveNodeIterators.delete(reference); continue; }
+        if (!moSize(liveNodeIterators)) return;
+        const document = nodeDocumentOf(node);
+        moEach(liveNodeIterators, reference => {
+            const iterator = moDeref(reference);
+            if (!iterator) { moDelete(liveNodeIterators, reference); return; }
             const state = internalsOf(iterator).traversal;
             const root = state.root;
-            if ((root.nodeType === 9 ? root : root.ownerDocument) !== document) continue;
+            if (nodeDocumentOf(root) !== document) return;
             state.reference = adjustNodePointer(state.reference, root, node);
             if (state.candidate) state.candidate = adjustNodePointer(state.candidate, root, node);
-        }
+        });
     }
     // DOM #concept-nodeiterator-traverse. The candidate reference lets the
     // pre-remove steps adjust the in-progress position while the filter
     // runs; a traversal re-entered from the filter (which throws as soon as
     // it filters) leaves the outer traversal's candidate alone.
     function traverseNodeIterator(iterator, next) {
-        const state = traversalState(iterator);
+        const state = traversalState(iterator, true);
         const nested = state.active;
         let candidate = state.reference;
         if (!nested) state.candidate = candidate;
@@ -24039,14 +24053,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     class NodeIterator {
         constructor(token = undefined) { if (token !== TRAVERSAL_TOKEN) throw new TypeError("Illegal constructor"); }
-        get root() { return traversalState(this).root; }
-        get referenceNode() { return traversalState(this).reference[0]; }
-        get pointerBeforeReferenceNode() { return traversalState(this).reference[1]; }
-        get whatToShow() { return traversalState(this).whatToShow; }
-        get filter() { return traversalState(this).filter; }
+        get root() { return traversalState(this, true).root; }
+        get referenceNode() { return traversalState(this, true).reference[0]; }
+        get pointerBeforeReferenceNode() { return traversalState(this, true).reference[1]; }
+        get whatToShow() { return traversalState(this, true).whatToShow; }
+        get filter() { return traversalState(this, true).filter; }
         nextNode() { return traverseNodeIterator(this, true); }
         previousNode() { return traverseNodeIterator(this, false); }
-        detach() { traversalState(this); }
+        detach() { traversalState(this, true); }
     }
     // DOM #concept-traverse-children.
     function traverseChildren(walker, first) {
@@ -24141,8 +24155,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             let node = state.current;
             let result = 1;
             for (;;) {
-                while (result !== 2 && traversalFirstChild(node)) {
-                    node = traversalFirstChild(node);
+                while (result !== 2) {
+                    const child = traversalFirstChild(node);
+                    if (!child) break;
+                    node = child;
                     result = filterNode(state, node);
                     if (result === 1) { state.current = node; return node; }
                 }
@@ -27198,7 +27214,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function mixinRelative(node, edge, receiver) {
         const result = nativeDomRelative(node, edge, receiver);
-        return typeof result === "number" ? wrap(result) : result;
+        return typeof result === "number" ? wrapForDocument(nodeDocumentForRegistry(node), result) : result;
     }
     function installParentNode(prototype, validate, receiver) {
         installTreeMembers(prototype, class {
@@ -36063,7 +36079,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function rangesRemove(node, parent, index) {
         if (!parent) return;
         // DOM #concept-node-remove step 8, while the node is still a child.
-        if (liveNodeIterators.size && typeof index !== "number") nodeIteratorsPreRemove(node);
+        if (moSize(liveNodeIterators) && typeof index !== "number") nodeIteratorsPreRemove(node);
         const ranges = snapshotLiveRanges(node, parent, true);
         if (!ranges) return;
         removeFromRanges(ranges, node, parent, typeof index === "number" ? index : rangeIndex(index));
@@ -36086,7 +36102,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             rangeSame(container,parent) && position > index ? position + count : position], ranges);
     }
     function rangesReplaceChildren(parent) {
-        if (liveNodeIterators.size)
+        if (moSize(liveNodeIterators))
             for (let child = traversalFirstChild(parent), next; child; child = next) {
                 next = traversalNext(child);
                 nodeIteratorsPreRemove(child);

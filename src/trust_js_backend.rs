@@ -21348,6 +21348,11 @@ fn host_listener_realm<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
+    // Web IDL callback interfaces may be non-callable objects. Their
+    // associated global governs the Get and Call, including errors.
+    if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true))) {
+        return Ok(ctx.callback_object_global(&args[0]));
+    }
     // DOM #concept-event-listener-inner-invoke. A revoked callback
     // proxy must still be registerable. Invocation will report its error.
     let global = args
@@ -78088,6 +78093,50 @@ mod tests {
         })()"#
             ),
             "true|true|true|true|1234|23|1|3|true|2|true|true|true||1|2|1"
+        );
+    }
+
+    #[test]
+    fn traversal_callbacks_convert_in_the_filter_realm_and_iterators_follow_cross_frame_removal() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const results=[], frame=document.createElement("iframe");
+            document.body.append(frame);
+            const win=frame.contentWindow, doc=win.document;
+            doc.body.innerHTML="<p><i></i></p><strong></strong>";
+            const body=doc.body;
+            const walker=document.createTreeWalker(body,NodeFilter.SHOW_ELEMENT);
+            const p=walker.nextNode(), first=p.firstElementChild;
+            results.push(p instanceof win.Node,first instanceof win.HTMLElement);
+            const it=document.createNodeIterator(body);
+            it.nextNode();it.nextNode();it.nextNode();
+            p.remove();
+            results.push(it.referenceNode===body,it.nextNode()===body.firstChild);
+            const bad=win.Proxy.revocable({},{}), callable=win.Proxy.revocable(()=>1,{});
+            bad.revoke();callable.revoke();
+            for (const filter of [new win.Object(),bad.proxy,callable.proxy]) {
+                try {document.createTreeWalker(body,1,filter).firstChild();results.push(false)}
+                catch(e){results.push(e instanceof win.TypeError)}
+            }
+            let nested;
+            const probe=document.createNodeIterator(body,1,()=>({valueOf(){
+                try{probe.nextNode()}catch(e){nested=e.name}return 1;
+            }}));
+            results.push(probe.nextNode()===body,nested);
+            for (const [proto,other] of [[TreeWalker.prototype,it],[NodeIterator.prototype,walker]]) {
+                try{Object.getOwnPropertyDescriptor(proto,'root').get.call(other);results.push(false)}
+                catch(e){results.push(e instanceof TypeError)}
+            }
+            const foreign=document.createNodeIterator(document.body,1,win.Function("return 1"));
+            frame.remove();
+            try{foreign.nextNode();results.push(false)}catch(e){results.push(e.name)}
+            return results.join('|');
+        })()"#
+            ),
+            "true|true|true|true|true|true|true|true|InvalidStateError|true|true|TypeError"
         );
     }
 
