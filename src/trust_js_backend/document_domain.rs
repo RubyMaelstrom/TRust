@@ -64,9 +64,8 @@ impl Domains {
 }
 
 fn sandbox_policy(dom: &Dom, document: usize) -> bool {
-    dom.content_policies(document)
-        .iter()
-        .any(|p| p.header && !p.report_only && p.directive_tokens("sandbox").is_some())
+    dom.document_sandbox(document)
+        .contains(crate::http::sandbox::Sandbox::NAVIGATION)
 }
 
 /// Snapshot the container and ancestor flags when a Document is created.
@@ -79,11 +78,11 @@ pub(super) fn attach(
     inherits: bool,
 ) {
     let dom = state.dom.borrow();
-    let sandboxed = state.domains.0.get(&parent).is_some_and(|d| d.sandboxed)
-        || window_document(state, &dom, parent).is_some_and(|doc| sandbox_policy(&dom, doc))
-        || frame.is_some_and(|id| {
-            dom.tag_name(id) == Some("iframe") && dom.attr(id, "sandbox").is_some()
-        });
+    let sandboxed = frame.is_some_and(|id| {
+        dom.frame_document(id)
+            .map_or_else(|| dom.frame_sandbox(id), |doc| dom.document_sandbox(doc))
+            .contains(crate::http::sandbox::Sandbox::NAVIGATION)
+    });
     state.domains.attach(context, parent, inherits, sandboxed);
 }
 

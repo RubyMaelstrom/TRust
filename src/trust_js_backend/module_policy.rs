@@ -125,7 +125,7 @@ impl Fetch {
             options,
             policies: (!lists.is_empty()).then(|| {
                 Arc::new(Policies {
-                    origin: super::realm_origin(state, context),
+                    origin: super::policy_self_origin(state, context),
                     context,
                     lists,
                     events: state.task_events.clone(),

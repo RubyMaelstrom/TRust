@@ -932,7 +932,7 @@ fn can_block_script(dom: &Dom, document: usize, node: usize) -> bool {
         && dom.attr(node, "disabled").is_none()
         && dom
             .attr(node, "media")
-            .is_none_or(|media| media.is_empty() || dom.media_matches(media))
+            .is_none_or(|media| media.is_empty() || dom.media_matches_for(node, media))
         && !dom.attr(node, "rel").is_some_and(|rel| {
             rel.split_ascii_whitespace()
                 .any(|word| word.eq_ignore_ascii_case("alternate"))

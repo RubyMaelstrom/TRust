@@ -736,6 +736,12 @@ impl Profile {
             .unwrap()
             .clone()
             .ok_or_else(|| Error::type_error("Missing service-worker script"))?;
+        // CSP #sandbox-initialization and Service Workers
+        // #setup-serviceworkerglobalscope. Fail before allocating an
+        // agent or publishing it in the running-worker map.
+        if crate::http::sandbox::Sandbox::blocks_worker(&version.root.content_policies()) {
+            return Err(Error::type_error("Service worker blocked by CSP sandbox"));
+        }
         let storage = self
             .storage
             .upgrade()
@@ -1354,14 +1360,20 @@ fn initial_navigation<'s>(
         .get(&node)
         .cloned();
     let inherited = url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc");
+    // Use the effective flags captured for this navigation. The
+    // container may have changed while waiting for the response.
     let sandboxed = state.sandboxed_origins.contains(&parent) || {
+        use crate::http::sandbox::Sandbox;
         let dom = state.dom.borrow();
-        dom.tag_name(node) == Some("iframe")
-            && dom.attr(node, "sandbox").is_some_and(|flags| {
-                !flags
-                    .split_ascii_whitespace()
-                    .any(|flag| flag.eq_ignore_ascii_case("allow-same-origin"))
-            })
+        let flags = input["sandbox"]
+            .as_u64()
+            .map(|bits| Sandbox::from_bits(bits as u16))
+            .unwrap_or_else(|| dom.frame_sandbox(node));
+        let installed = !input["check"].as_bool().unwrap_or(false)
+            && dom
+                .frame_document(node)
+                .is_some_and(|doc| dom.document_sandbox(doc).contains(Sandbox::ORIGIN));
+        installed || flags.contains(Sandbox::ORIGIN)
     };
     let inherited_origin = inherited.then(|| realm_origin(state, parent));
     let next_origin = reserved

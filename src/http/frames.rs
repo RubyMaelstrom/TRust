@@ -5,6 +5,7 @@
 //! The records below also survive promotion to the page actor: discovering a
 //! child script must not cause another navigation or service-worker fetch.
 
+use super::sandbox::Sandbox;
 use super::*;
 use crate::js::DocumentClient;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -68,13 +69,12 @@ impl Attributes {
         }
     }
 
-    fn sandboxed(&self) -> bool {
-        self.tag == "iframe"
-            && self.sandbox.as_ref().is_some_and(|flags| {
-                !flags
-                    .split_ascii_whitespace()
-                    .any(|flag| flag.eq_ignore_ascii_case("allow-same-origin"))
-            })
+    fn restrictions(&self) -> Sandbox {
+        if self.tag == "iframe" {
+            Sandbox::attribute(self.sandbox.as_deref())
+        } else {
+            Sandbox::default()
+        }
     }
 }
 
@@ -97,7 +97,7 @@ struct FrameDocument {
     // separate flag distinguishes it from a local srcdoc/data navigation.
     network: bool,
     response: Mutex<Option<FetchResponseDetails>>,
-    sandboxed: bool,
+    restrictions: Sandbox,
     restricted: bool,
 }
 
@@ -236,7 +236,7 @@ impl FrameDocuments {
                             navigation_start: None,
                             initial_blank,
                             response: Mutex::default(),
-                            sandboxed: false,
+                            restrictions: Sandbox::default(),
                             restricted: false,
                         }),
                     )
@@ -258,8 +258,13 @@ fn scan(
     page: &Url,
     ancestors: &[String],
     encoding: &'static encoding_rs::Encoding,
+    restrictions: Sandbox,
 ) -> Vec<Source> {
-    let dom = crate::dom::Dom::parse_document(html);
+    let dom = crate::dom::Dom::parse_group_document_with_scripting(
+        html,
+        None,
+        !restrictions.contains(Sandbox::SCRIPTS),
+    );
     frame_nodes(&dom, dom.document())
         .into_iter()
         .enumerate()
@@ -372,7 +377,7 @@ struct Pending {
     encoding: &'static encoding_rs::Encoding,
     policy: crate::referrer_policy::ReferrerPolicy,
     owner: Option<DocumentClient>,
-    sandboxed: bool,
+    restrictions: Sandbox,
     restricted: bool,
     top_client: Url,
 }
@@ -420,7 +425,7 @@ pub(super) async fn prefetch_frame_documents(
         encoding,
         policy,
         owner: owner.cloned(),
-        sandboxed: false,
+        restrictions: Sandbox::default(),
         restricted: false,
         top_client: client_url(owner, page),
     }]);
@@ -431,6 +436,7 @@ pub(super) async fn prefetch_frame_documents(
             page,
             &parent.ancestors,
             parent.encoding,
+            parent.restrictions,
         );
         let fetched = futures::stream::iter(sources.into_iter().map(|source| {
             let parent = &parent;
@@ -447,7 +453,7 @@ pub(super) async fn prefetch_frame_documents(
                 ancestors.push(strip_fragment(record.url.as_str()).into());
             }
             let mut origins = parent.origins.clone();
-            let origin = if record.sandboxed {
+            let origin = if record.restrictions.contains(Sandbox::ORIGIN) {
                 url::Origin::new_opaque()
             } else if record.url.scheme() == "about" {
                 origins.last().unwrap().clone()
@@ -471,7 +477,7 @@ pub(super) async fn prefetch_frame_documents(
                     .navigation_client
                     .clone()
                     .or_else(|| record.initial.clone()),
-                sandboxed: record.sandboxed,
+                restrictions: record.restrictions,
                 restricted: record.restricted,
                 top_client: parent.top_client.clone(),
             });
@@ -490,7 +496,8 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
         attributes,
         url: requested,
     } = source;
-    let sandboxed = parent.sandboxed || attributes.sandboxed();
+    let restrictions = parent.restrictions.union(attributes.restrictions());
+    let sandboxed = restrictions.contains(Sandbox::ORIGIN);
     let parent_origin = parent
         .owner
         .as_ref()
@@ -545,7 +552,7 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
         initial_blank: true,
         network: false,
         response: Mutex::default(),
-        sandboxed,
+        restrictions,
         restricted: cookies.cross_site_ancestor,
     };
     let navigation_start = crate::performance::now_ms();
@@ -603,6 +610,10 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                 let current = record.initial.as_ref().map(|owner| owner.client());
                 settle_no_content_navigation(response, current.as_ref());
                 let media = response.content_type.split(';').next().unwrap_or("").trim();
+                // HTML #create-navigation-params-by-fetching. The
+                // response can tighten, never relax, the creation flags.
+                let final_flags = restrictions.union(Sandbox::headers(&response.headers));
+                let sandboxed = final_flags.contains(Sandbox::ORIGIN);
                 let destination = if sandboxed {
                     url::Origin::new_opaque()
                 } else {
@@ -620,6 +631,7 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                     // response Document after fetching. The initial blank
                     // above has a separate, earlier creation transition.
                     record.navigation_start = Some(navigation_start);
+                    record.restrictions = final_flags;
                     record.initial_blank = false;
                     record.created = crate::performance::now_ms();
                     let response_origin = response
@@ -649,6 +661,7 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
     }
     // HTML #determining-the-origin creates a new opaque origin for every
     // sandboxed Document, independently of the initial blank's token.
+    let sandboxed = record.restrictions.contains(Sandbox::ORIGIN);
     let sandboxed_origin = sandboxed.then(url::Origin::new_opaque);
     if record.navigation_client.is_none() && record.url.as_str() != "about:blank" {
         let origin = if sandboxed {
@@ -701,7 +714,8 @@ fn commit(record: &FrameDocument) -> Option<DocumentClient> {
     }
     let owner = match (&record.initial, &record.navigation_client) {
         (Some(initial), Some(navigation))
-            if !record.sandboxed && initial.client().origin() == navigation.client().origin() =>
+            if !record.restrictions.contains(Sandbox::ORIGIN)
+                && initial.client().origin() == navigation.client().origin() =>
         {
             initial
                 .client()
@@ -800,24 +814,9 @@ pub(super) fn install_page_frames_with_clients(
     let root = dom.document();
     let root_origin = owner.map_or_else(|| page.origin(), |owner| owner.client().origin());
     let base = base_with_doc_base(&dom.serialize(root), page);
-    let mut queue = VecDeque::from([(
-        root,
-        Vec::new(),
-        owner.cloned(),
-        base,
-        root_origin,
-        false,
-        false,
-    )]);
-    while let Some((
-        document,
-        path,
-        parent,
-        parent_base,
-        parent_origin,
-        parent_sandboxed,
-        parent_restricted,
-    )) = queue.pop_front()
+    let mut queue = VecDeque::from([(root, Vec::new(), owner.cloned(), base, root_origin, false)]);
+    while let Some((document, path, parent, parent_base, parent_origin, parent_restricted)) =
+        queue.pop_front()
     {
         let nodes = frame_nodes(dom, document);
         for (ordinal, node) in nodes.into_iter().enumerate() {
@@ -825,7 +824,8 @@ pub(super) fn install_page_frames_with_clients(
             path.push(ordinal);
             let record = fetched.records.get(&path);
             let attributes = Attributes::of(dom, node);
-            let sandboxed = parent_sandboxed || attributes.sandboxed();
+            let flags = record.map_or_else(|| dom.frame_sandbox(node), |r| r.restrictions);
+            let sandboxed = flags.contains(Sandbox::ORIGIN);
             let markup = record
                 .map(|record| record.markup.clone())
                 .or_else(|| attributes.srcdoc.clone())
@@ -839,7 +839,12 @@ pub(super) fn install_page_frames_with_clients(
                 |record| record.base.clone(),
             );
             if dom
-                .install_frame_document(node, &markup, fallback_base.as_str())
+                .install_frame_with_scripting(
+                    node,
+                    &markup,
+                    fallback_base.as_str(),
+                    !flags.contains(Sandbox::SCRIPTS),
+                )
                 .is_none()
             {
                 continue;
@@ -847,6 +852,7 @@ pub(super) fn install_page_frames_with_clients(
             let Some(child_document) = dom.frame_document(node) else {
                 continue;
             };
+            dom.set_document_sandbox(child_document, flags);
             dom.set_document_encoding(
                 child_document,
                 record.map_or(encoding_rs::UTF_8, |record| record.encoding),
@@ -906,15 +912,7 @@ pub(super) fn install_page_frames_with_clients(
                 parent.adopt_child((1u64 << 63) | node as u64, child);
                 origin = child.client().origin();
             }
-            queue.push_back((
-                child_document,
-                path,
-                child,
-                base,
-                origin,
-                sandboxed,
-                restricted,
-            ));
+            queue.push_back((child_document, path, child, base, origin, restricted));
         }
     }
 }
@@ -951,6 +949,8 @@ struct ParsingFrame {
 }
 
 pub(crate) struct ResumedDocument {
+    pub restrictions: Sandbox,
+    pub content_policies: Vec<embedding::ContentPolicy>,
     pub owner: Option<DocumentClient>,
     pub url: Url,
     pub base: Url,
@@ -980,6 +980,13 @@ impl ActorFrames {
             .map(|(path, record)| {
                 let response = record.response.lock().unwrap().take();
                 let resumed = resume.then(|| ResumedDocument {
+                    restrictions: record.restrictions,
+                    content_policies: response
+                        .as_ref()
+                        .filter(|_| !record.initial_blank)
+                        .map_or_else(Vec::new, |details| {
+                            embedding::ContentPolicy::headers(&details.response.headers)
+                        }),
                     owner: commit(record),
                     url: record.url.clone(),
                     base: record.fallback_base.clone(),

@@ -129,6 +129,7 @@ pub(crate) struct Captions {
 }
 
 pub(crate) struct Rules {
+    scripting: bool,
     file_start: usize,
     items: Vec<StyleRule>,
 }
@@ -165,6 +166,7 @@ impl Rules {
             .collect();
         Self {
             items,
+            scripting: page.scripting_enabled_for(video),
             file_start: usize::MAX,
         }
     }
@@ -178,6 +180,7 @@ impl Rules {
         if track.styles.is_empty() {
             return Self {
                 items,
+                scripting: self.scripting,
                 file_start: usize::MAX,
             };
         }
@@ -199,6 +202,7 @@ impl Rules {
                 &mut Vec::new(),
                 None,
                 MediaEnvironment {
+                    scripting: self.scripting,
                     viewport,
                     density,
                     quirks: false,
@@ -221,7 +225,11 @@ impl Rules {
                     })
             }));
         }
-        Self { items, file_start }
+        Self {
+            items,
+            file_start,
+            scripting: self.scripting,
+        }
     }
 
     fn declarations(&self, page: &Dom, video: NodeId, target: Target<'_>) -> cssom::Declarations {

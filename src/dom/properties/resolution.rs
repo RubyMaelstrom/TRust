@@ -11,6 +11,7 @@ pub(in crate::dom) struct State {
     pub javascript: FxHashMap<NodeId, Registry>,
     pub document_names: RefCell<FxHashMap<NodeId, crate::dom::document_names::Names>>,
     pub document_bases: FxHashMap<NodeId, url::Url>,
+    pub sandbox: FxHashMap<NodeId, crate::http::sandbox::Sandbox>,
     pub content_policies: FxHashMap<NodeId, Vec<crate::http::embedding::ContentPolicy>>,
     pub frozen_bases: FxHashMap<NodeId, (NodeId, url::Url)>,
     pub microdata_urls: FxHashMap<NodeId, String>,
@@ -94,6 +95,7 @@ impl State {
             document_bases,
             frozen_bases,
             content_policies,
+            sandbox,
             microdata_urls,
             embedded_images,
             document_cookie_restrictions,
@@ -124,6 +126,7 @@ impl State {
             document_bases,
             frozen_bases,
             content_policies,
+            sandbox,
             microdata_urls,
             embedded_images,
             document_cookie_restrictions,
@@ -228,6 +231,8 @@ impl State {
                 .values()
                 .map(|(source, _)| source.capacity())
                 .sum::<usize>()
+            + self.sandbox.capacity()
+                * std::mem::size_of::<(NodeId, crate::http::sandbox::Sandbox)>()
             + self.content_policies.capacity()
                 * std::mem::size_of::<(NodeId, Vec<crate::http::embedding::ContentPolicy>)>()
             + self

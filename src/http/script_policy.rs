@@ -261,16 +261,20 @@ impl ContentPolicy {
         &self,
         directive: &str,
     ) -> Option<std::str::SplitAsciiWhitespace<'_>> {
-        self.text
-            .split(';')
-            .filter(|d| d.is_ascii())
-            .find_map(|item| {
-                let mut words = item.split_ascii_whitespace();
-                words
-                    .next()?
-                    .eq_ignore_ascii_case(directive)
-                    .then_some(words)
-            })
+        Self::tokens_in(&self.text, directive)
+    }
+
+    pub(super) fn tokens_in<'a>(
+        policy: &'a str,
+        directive: &str,
+    ) -> Option<std::str::SplitAsciiWhitespace<'a>> {
+        policy.split(';').filter(|d| d.is_ascii()).find_map(|item| {
+            let mut words = item.split_ascii_whitespace();
+            words
+                .next()?
+                .eq_ignore_ascii_case(directive)
+                .then_some(words)
+        })
     }
 
     /// CSP3 #can-compile-strings. Unlike an inline script element, a

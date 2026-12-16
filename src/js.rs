@@ -259,11 +259,15 @@ pub struct PageEnv {
     pub(crate) test_cross_origin_isolated: bool,
 }
 
+pub use crate::http::sandbox::Sandbox;
+
 /// The frontend's presentation of a top-level traversable, which its pages
 /// observe: HTML #page-visibility's system visibility state, HTML
 /// #system-focus, and Page Lifecycle #discarding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TraversableState {
+    /// HTML #popup-sandboxing-flag-set, retained across navigations.
+    pub popup_sandbox: Sandbox,
     /// The traversable cannot be seen: a background tab, or an occluded or
     /// minimized window.
     pub hidden: bool,
@@ -291,6 +295,7 @@ impl TraversableState {
     /// A traversable that can be seen and has the keyboard, as a single-page
     /// frontend's always does.
     pub const SHOWN: Self = Self {
+        popup_sandbox: Sandbox::NONE,
         hidden: false,
         focused: true,
         was_discarded: false,
@@ -301,6 +306,12 @@ impl TraversableState {
 }
 
 impl PageEnv {
+    pub(crate) fn sandbox(&self) -> Sandbox {
+        self.traversable
+            .popup_sandbox
+            .union(Sandbox::policies(&self.content_policies))
+    }
+
     pub(crate) fn navigation_bootstrap(
         &self,
         url: &url::Url,
@@ -1042,6 +1053,8 @@ impl FormSubmission {
 /// is being requested"), or a hyperlink the user asked to follow in one.
 #[derive(Debug)]
 pub struct NewTraversable {
+    /// HTML #popup-sandboxing-flag-set, retained across navigations.
+    pub popup_sandbox: Sandbox,
     pub url: String,
     /// The navigation's source Document's request context (`None`: none).
     pub initiator: Option<Box<crate::http::NavigationInitiator>>,
@@ -1065,6 +1078,8 @@ pub struct NewTraversable {
 /// the opener and keeps `handle.link()` while it shares the group.
 #[derive(Debug)]
 pub struct AuxiliaryTraversable {
+    /// HTML #popup-sandboxing-flag-set, retained across navigations.
+    pub popup_sandbox: Sandbox,
     pub handle: PageHandle,
     pub events: tokio::sync::mpsc::Receiver<PageEvt>,
     /// Its target name (`window.name`); empty for `_blank`.
@@ -2608,7 +2623,7 @@ pub(crate) fn resource_render_blocking(
         && (dom.attr(node, "disabled").is_some()
             || dom
                 .attr(node, "media")
-                .is_some_and(|media| !media.is_empty() && !dom.media_matches(media)))
+                .is_some_and(|media| !media.is_empty() && !dom.media_matches_for(node, media)))
     {
         return false;
     }

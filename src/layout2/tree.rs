@@ -549,17 +549,6 @@ impl Built {
     }
 }
 
-/// Elements whose subtree never renders as page content (an inline `<svg>`
-/// is instead a replaced box painted from `Dom::svg_image_data`); what
-/// remains here has no terminal rendering. HTML Rendering
-/// #hidden-elements hides `head`, `title`, `style`, `script` and the other
-/// metadata elements with an ordinary UA `display: none` rule instead, so an
-/// author's `display` brings them back (`title { display: block }` shows a
-/// heading written as a body `<title>`, as in Gecko and Blink). A scripting
-/// UA hides `noscript` with `!important`; a template's contents are not its
-/// children.
-const SKIP: &[&str] = &["noscript", "template"];
-
 /// How an `embed` or `object` element renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Embedded {
@@ -650,7 +639,10 @@ impl Builder<'_> {
         let Some(tag) = self.dom.tag_name(id) else {
             return Built::Skip;
         };
-        if SKIP.contains(&tag) {
+        // HTML #hidden-elements handles noscript conditionally and
+        // metadata through ordinary display rules. Template contents
+        // belong to a separate, inert fragment.
+        if tag == "template" {
             return Built::Skip;
         }
         let disp = display_of(self.dom, id);

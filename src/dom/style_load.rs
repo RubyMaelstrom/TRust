@@ -121,7 +121,7 @@ impl Dom {
     pub(crate) fn instruction_blocks_script(&self, node: NodeId) -> bool {
         self.style_instruction(node).is_some_and(|pi| {
             !pi.alternate
-                && (pi.media.trim().is_empty() || self.media_matches(&pi.media))
+                && (pi.media.trim().is_empty() || self.media_matches_for(node, &pi.media))
                 && (pi.title.is_empty()
                     || self
                         .style_load

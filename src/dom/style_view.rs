@@ -265,6 +265,8 @@ impl<'a> NodesRef<'a> {
 pub(super) struct ViewState<'a> {
     /// The arena's Document (`Dom::document`).
     pub(super) document: NodeId,
+    pub(super) document_links: &'a FxHashMap<NodeId, (NodeId, bool)>,
+    pub(super) sandbox: &'a FxHashMap<NodeId, crate::http::sandbox::Sandbox>,
     pub(super) shadow_hosts: &'a FxHashMap<NodeId, NodeId>,
     pub(super) shadow_roots: &'a FxHashMap<NodeId, NodeId>,
     pub(super) shadow_data: &'a FxHashMap<NodeId, shadow::ShadowRootData>,
@@ -316,6 +318,8 @@ impl Dom {
             nodes: NodesRef(&self.nodes),
             state: ViewState {
                 document: self.document,
+                document_links: &self.ce_registries.document_links,
+                sandbox: &self.properties.sandbox,
                 shadow_hosts: &self.shadow_hosts,
                 shadow_roots: &self.shadow_roots,
                 shadow_data: &self.shadow_data,
@@ -347,6 +351,33 @@ impl Dom {
 }
 
 impl StyleView<'_> {
+    /// HTML #concept-n-script and #hidden-elements. Use the active
+    /// Document's flags, even when a parallel style worker computes
+    /// display or the embedding element has since changed.
+    pub(super) fn scripting_enabled_for(&self, node: NodeId) -> bool {
+        let Some(document) = self.nodes.owner_document_of(node) else {
+            return false;
+        };
+        if self
+            .state
+            .sandbox
+            .get(&document)
+            .is_some_and(|flags| flags.contains(crate::http::sandbox::Sandbox::SCRIPTS))
+        {
+            return false;
+        }
+        document == self.state.document
+            || self
+                .state
+                .document_links
+                .get(&document)
+                .is_some_and(|link| link.1)
+            || self
+                .nodes
+                .parent(document)
+                .is_some_and(|parent| self.is_child_viewport(parent))
+    }
+
     /// Selectors 4 #match-against-element for every rule of `id`'s tree
     /// scope that the rule hash admits: the matching rule indices, ascending.
     /// `may_match_ancestors` may reject a candidate only when some key it

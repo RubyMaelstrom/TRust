@@ -6,6 +6,7 @@
 
 use crate::dom::custom_registry::CeRegistry as CustomElementRegistryRef;
 use crate::dom::{AdoptError, Dom, NodeData, ScriptKind, SelectorList};
+use crate::http::sandbox::Sandbox;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -1638,6 +1639,7 @@ struct Traversables {
 /// A top-level traversable a page created (HTML
 /// #creating-a-new-auxiliary-browsing-context), until the page actor adopts it.
 struct CreatedTraversable {
+    popup_sandbox: Sandbox,
     id: TraversableId,
     /// The traversable of the Document that created it, whose frontend
     /// presents it.
@@ -4931,13 +4933,15 @@ mod desktop {
             let top = state.top_context;
             realm_origin(state, top)
         });
-        let reset_target_name = previous_origin.is_some_and(|origin| {
-            origin
-                != env.service_client.as_ref().map_or_else(
-                    || response_url.origin(),
-                    |document| document.client().origin(),
-                )
-        });
+        let sandbox = env.sandbox();
+        let reset_target_name = sandbox.contains(Sandbox::ORIGIN)
+            || previous_origin.is_some_and(|origin| {
+                origin
+                    != env.service_client.as_ref().map_or_else(
+                        || response_url.origin(),
+                        |document| document.client().origin(),
+                    )
+            });
         let Some(context) = page.engine.host_mut::<HostState>().map(|state| {
             let context = state.next_window_context;
             state.next_window_context = context.saturating_add(1);
@@ -4960,6 +4964,14 @@ mod desktop {
             state.referrer_policies.insert(context, referrer_policy);
             if let Some(history) = env.navigation_bootstrap(&response_url) {
                 state.restored_history.insert(context, history);
+            }
+            if sandbox.contains(Sandbox::ORIGIN) {
+                let origin = url::Origin::new_opaque();
+                if let Some(client) = &env.service_client {
+                    client.client().set_document_origin(origin.clone());
+                }
+                state.sandboxed_origins.insert(context);
+                state.realm_origins.insert(context, origin);
             }
             if let Some(client) = &env.service_client {
                 state
@@ -5005,6 +5017,7 @@ mod desktop {
                 MainWindowTraces::from_environment(),
                 env.traversable,
                 env.service_client.as_ref(),
+                sandbox,
             ),
             agent_time(page),
             id.0,
@@ -5162,6 +5175,7 @@ mod desktop {
             });
             select_traversable(page, previous);
             let auxiliary = crate::js::AuxiliaryTraversable {
+                popup_sandbox: created.popup_sandbox,
                 handle: PageHandle::from_trust_js_parts(cmd_tx, interaction_tx, hover_tx, link),
                 events: event_rx,
                 name: created.name,
@@ -6708,6 +6722,15 @@ mod desktop {
                         Some("iframe" | "frame" | "object" | "embed")
                     )
                 });
+        let sandbox = env.sandbox();
+        if sandbox.contains(Sandbox::ORIGIN) {
+            let origin = url::Origin::new_opaque();
+            if let Some(client) = &env.service_client {
+                client.client().set_document_origin(origin.clone());
+            }
+            state.sandboxed_origins.insert(0);
+            state.realm_origins.insert(0, origin);
+        }
         if let Some(client) = &env.service_client {
             state.realm_origins.insert(0, client.client().origin());
             state
@@ -6791,6 +6814,7 @@ mod desktop {
             MainWindowTraces::from_environment(),
             env.traversable,
             env.service_client.as_ref(),
+            sandbox,
         );
         if env.resume_static {
             config.push_str("globalThis.__trust_cfg.resumedDocument = true;\n");
@@ -6989,7 +7013,11 @@ mod desktop {
         } else if crate::js::is_xml_mime_type(&env.content_type) {
             Dom::parse_xml_page_in_group(html, &env.content_type, ids)
         } else {
-            Dom::parse_document_in_group(html, ids)
+            Dom::parse_group_document_with_scripting(
+                html,
+                ids,
+                !env.sandbox().contains(Sandbox::SCRIPTS),
+            )
         }));
         {
             let mut dom = dom.borrow_mut();
@@ -6999,6 +7027,7 @@ mod desktop {
             let document = dom.document();
             dom.set_document_encoding(document, env.document_encoding);
             dom.add_content_policies(document, env.content_policies.clone());
+            dom.set_document_sandbox(document, env.sandbox());
             // Graphical frontends play media inline; the terminal offers an
             // external player instead.
             dom.set_inline_media(!env.terminal_presentation);
@@ -11994,8 +12023,9 @@ mod desktop {
             return Vec::new();
         };
         // [URL, referrer policy, source settings context, target name,
-        // noopener, foreground, form, submitter, auxiliary traversable]; the
-        // last only for a form submitted to a traversable of this group.
+        // noopener, foreground, form, submitter, auxiliary traversable,
+        // popup sandbox flags]. The auxiliary id is for a form submitted
+        // to a traversable of this group.
         let Ok(requests) = serde_json::from_str::<Vec<Vec<serde_json::Value>>>(&json) else {
             return Vec::new();
         };
@@ -12065,6 +12095,7 @@ mod desktop {
                 .and_then(|entry| url::Url::parse(&entry.origin).ok())
                 .is_some_and(|origin| !crate::site_storage::same_site(&origin, &top_level));
             opened.push(crate::js::NewTraversable {
+                popup_sandbox: Sandbox::from_bits(number(9) as u16).for_popup(),
                 url,
                 initiator,
                 name,
@@ -20530,6 +20561,7 @@ host_functions! {
     ("__dom_window_names_epoch", 0, host_window_names_epoch, []),
     ("__dom_frame_owner", 1, host_frame_owner, [0]),
     ("__dom_frame_document", 1, host_frame_document, [0]),
+    ("__dom_sandbox_flags", 1, guarded_sandbox_flags, [0]),
     ("__dom_is_connected", 1, host_is_connected, [0]),
     ("__dom_connected_many", 1, host_connected_many, [0]),
     ("__dom_epoch", 0, host_dom_epoch, []),
@@ -21642,6 +21674,31 @@ fn apply_request_referrer(
     crate::http::replace_referrer(request, referrer.as_ref(), policy);
 }
 
+/// CSP3 #parse-response-csp and #csp-list-self-origin. The policy
+/// matches the response URL's origin even when sandboxing assigns the
+/// environment a fresh opaque origin. Inherited local policies follow
+/// the creator's list. This must never be used for origin access checks.
+fn policy_self_origin(state: &mut HostState, context: u64) -> url::Origin {
+    let mut owner = context;
+    for _ in 0..=state.window_parents.len() {
+        let Some(url) = state.window_request_urls.get(&owner) else {
+            break;
+        };
+        let origin = url.origin();
+        if origin.is_tuple() {
+            return origin;
+        }
+        if !matches!(url.scheme(), "about" | "data" | "blob") {
+            break;
+        }
+        let Some(parent) = state.window_parents.get(&owner) else {
+            break;
+        };
+        owner = *parent;
+    }
+    realm_origin(state, context)
+}
+
 fn realm_origin_ref(state: &mut HostState, context: u64) -> &url::Origin {
     if !state.realm_origins.contains_key(&context) {
         let origin = service_worker_host::client_for_context(state, context)
@@ -21892,6 +21949,7 @@ node_access_guards! {
     guarded_media_attach = media_host::attach, [0], Invalidate;
     guarded_embedded = embedded_host::call, [0], Throw;
     guarded_load_frame = host_load_frame, [0], Invalidate;
+    guarded_sandbox_flags = host_sandbox_flags, [0], Throw;
     guarded_resume_frame = host_resume_frame, [0], Invalidate;
     guarded_parsed_style_resources = host_parsed_style_resources, [0], Invalidate;
     guarded_create_window_realm = host_create_window_realm, [1], Invalidate;
@@ -23518,7 +23576,7 @@ fn request_web_options<'s>(
                 return None;
             }
             Some(Arc::new(crate::http::script_policy::RequestPolicy {
-                origin: realm_origin(state, context),
+                origin: policy_self_origin(state, context),
                 lists,
                 connection: Some(crate::http::script_policy::Connection {
                     initial: args.first()?.as_text()?.to_string(),
@@ -24039,12 +24097,10 @@ fn navigation_result_value<'s>(
                 let Some(context) = node_window_context(state, &dom, container) else {
                     return Ok(Value::Null);
                 };
-                let sandboxed = dom.tag_name(container) == Some("iframe")
-                    && dom.attr(container, "sandbox").is_some_and(|tokens| {
-                        !tokens
-                            .split_ascii_whitespace()
-                            .any(|s| s.eq_ignore_ascii_case("allow-same-origin"))
-                    });
+                let sandboxed = dom
+                    .frame_sandbox(container)
+                    .union(Sandbox::headers(&details.response.headers))
+                    .contains(Sandbox::ORIGIN);
                 (context, sandboxed)
             };
             let mut ancestors = Vec::new();
@@ -24081,6 +24137,7 @@ fn navigation_result_value<'s>(
     {
         crate::http::settle_aborted_navigation(&mut details.response, None);
         if allows_download
+            && !Sandbox::headers(&details.response.headers).contains(Sandbox::DOWNLOADS)
             && let Some(state) = ctx.host_mut::<HostState>()
             && !state.download.busy()
             && node.is_some_and(|node| state.dom.borrow().is_connected(node))
@@ -24149,6 +24206,7 @@ fn navigation_result_value<'s>(
     };
     let content_policies =
         crate::http::embedding::ContentPolicy::headers(&details.response.headers);
+    let response_flags = Sandbox::policies(&content_policies);
     let crossed_origin = details.url_list.len() > 1
         && details
             .url_list
@@ -24173,6 +24231,7 @@ fn navigation_result_value<'s>(
     if !content_policies.is_empty() {
         let policies = serde_json::to_string(&content_policies).expect("base policies serialize");
         ctx.member_set(&result, "11", ctx.string(policies))?;
+        ctx.member_set(&result, "14", Value::Num(f64::from(response_flags.bits())))?;
     }
     ctx.member_set(&result, "5", ctx.string(final_url))?;
     ctx.member_set(&result, "6", ctx.string(referrer))?;
@@ -25350,13 +25409,19 @@ fn main_window_config(
     traces: MainWindowTraces,
     traversable: crate::js::TraversableState,
     service_client: Option<&crate::service_worker::DocumentClient>,
+    sandbox: Sandbox,
 ) -> String {
     let origin =
         service_client.map_or_else(|| response_url.origin(), |client| client.client().origin());
     format!(
-        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
+        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
         json_string(response_url.as_str()),
-        json_string(&origin.ascii_serialization()),
+        json_string(&if sandbox.contains(Sandbox::ORIGIN) {
+            "null".to_string()
+        } else {
+            origin.ascii_serialization()
+        }),
+        sandbox.contains(Sandbox::ORIGIN),
         json_string(referrer),
         json_string(crate::http::user_agent()),
         json_string(crate::http::navigator_compatibility_mode().as_str()),
@@ -25642,25 +25707,17 @@ fn host_create_window_realm<'s>(
     } else {
         parsed_url.clone()
     };
-    // HTML “determine the creation sandboxing flags”: the embedding
-    // Document's active flags are unioned with the iframe's current flags.
-    // Changing its ancestor's sandbox attribute cannot unsandbox a live
-    // Document, nor does a non-sandboxed data: parent's opaque origin force
-    // every subsequent network child to be opaque.
-    let inherited_sandbox_origin = ctx
-        .host::<HostState>()
-        .is_some_and(|state| state.sandboxed_origins.contains(&creator_context));
-    let own_sandbox_origin = {
+    // HTML #determining-the-origin. The Document has been installed
+    // with its navigation snapshot and the response's CSP flags.
+    let cookie_opaque = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
-        dom.tag_name(frame_id) == Some("iframe")
-            && dom.attr(frame_id, "sandbox").is_some_and(|flags| {
-                !flags
-                    .split_ascii_whitespace()
-                    .any(|flag| flag.eq_ignore_ascii_case("allow-same-origin"))
-            })
+        let flags = dom.frame_document(frame_id).map_or_else(
+            || dom.frame_sandbox(frame_id),
+            |doc| dom.document_sandbox(doc),
+        );
+        flags.contains(Sandbox::ORIGIN)
     };
-    let cookie_opaque = inherited_sandbox_origin || own_sandbox_origin;
     let source_config = args.get(3).cloned().unwrap_or(Value::Undefined);
     let parent_window = args.get(4).cloned().unwrap_or(Value::Undefined);
     let top_window = args.get(5).cloned().unwrap_or(Value::Undefined);
@@ -26056,6 +26113,15 @@ fn host_create_auxiliary_traversable<'s>(
     let Some(state) = ctx.host_mut::<HostState>() else {
         return Err(ctx.make_error("InvalidStateError", "missing browser host state"));
     };
+    let (popup_sandbox, policies) = {
+        let dom = state.dom.borrow();
+        let document = window_document(state, &dom, creator_context).unwrap_or(dom.document());
+        (
+            dom.document_sandbox(document).for_popup(),
+            dom.inherited_content_policies(document),
+        )
+    };
+    let inherited_opaque = state.sandboxed_origins.contains(&creator_context);
     let origin = realm_origin(state, creator_context);
     let policy = environment_referrer_policy(state, creator_context);
     let creator = state.traversable_of_context(creator_context);
@@ -26075,6 +26141,11 @@ fn host_create_auxiliary_traversable<'s>(
         dom.set_viewport_px(viewport.width, viewport.height);
         dom.set_device_pixel_ratio(state.device_pixel_ratio.get());
         dom.set_doc_url(Some(base.clone()));
+        // #creating-a-new-browsing-context: the initial blank inherits
+        // the creator's policy container. The popup sandboxing flag set
+        // is populated only AFTER this initial Document is created.
+        let document = dom.document();
+        dom.add_content_policies(document, policies);
         dom.set_inline_media(creator_dom.inline_media());
     }
     state.traversables.next = state.traversables.next.max(1);
@@ -26098,6 +26169,9 @@ fn host_create_auxiliary_traversable<'s>(
         .window_request_urls
         .insert(context, creator_url.clone());
     state.realm_origins.insert(context, origin);
+    if inherited_opaque {
+        state.sandboxed_origins.insert(context);
+    }
     state.referrer_policies.insert(context, policy);
     document_domain::attach(state, context, creator_context, None, true);
     // HTML #copy-session-storage: Storage's legacy-clone of the opener
@@ -26105,6 +26179,7 @@ fn host_create_auxiliary_traversable<'s>(
     let storage_shed = crate::js::new_storage_shed();
     crate::js::clone_storage_shed(&state.storage, shed, storage_shed);
     state.traversables.created.push(CreatedTraversable {
+        popup_sandbox,
         id,
         creator,
         name: name.clone(),
@@ -26178,6 +26253,7 @@ fn host_create_auxiliary_traversable<'s>(
         realm_ctx.member_set(&config, "targetName", realm_ctx.string(name.clone()))?;
         realm_ctx.member_set(&config, "isPopup", Value::Bool(popup))?;
         realm_ctx.member_set(&config, "initialAboutBlank", Value::Bool(true))?;
+        realm_ctx.member_set(&config, "inheritedOpaque", Value::Bool(inherited_opaque))?;
         let global = realm_ctx.global_this();
         #[cfg(test)]
         let config_for_tests = config;
@@ -26744,7 +26820,7 @@ fn host_preload_link<'s>(
         };
         if dom
             .attr(node_id, "media")
-            .is_some_and(|media| !media.trim().is_empty() && !dom.media_matches(media))
+            .is_some_and(|media| !media.trim().is_empty() && !dom.media_matches_for(node_id, media))
         {
             return Ok(Value::Undefined);
         }
@@ -27780,7 +27856,7 @@ fn host_connect_policy<'s>(
     let Some(state) = ctx.host_mut::<HostState>() else {
         return Ok(Value::Null);
     };
-    let origin = realm_origin(state, context);
+    let origin = policy_self_origin(state, context);
     let violations: Vec<_> = policies
         .iter()
         .filter(|p| !p.permits_connection(&url, &origin, false))
@@ -27866,6 +27942,9 @@ fn host_script_policy<'s>(
         let Some(node) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Bool(false));
         };
+        if dom.document_sandbox(node).contains(Sandbox::SCRIPTS) {
+            return Ok(Value::Bool(false));
+        }
         if dom.content_policies(node).is_empty() {
             return Ok(Value::Bool(true));
         }
@@ -27916,7 +27995,7 @@ fn host_script_policy<'s>(
         let Some(context) = node_window_context(state, &handle.borrow(), node) else {
             return Ok(Value::Bool(false));
         };
-        let origin = realm_origin(state, context);
+        let origin = policy_self_origin(state, context);
         let Ok(url) = url::Url::parse(&target).or_else(|_| state.base.join(&target)) else {
             return Ok(Value::Bool(true));
         };
@@ -28018,7 +28097,7 @@ fn attach_script_policy(
     let Some(context) = node_window_context(state, &dom, node) else {
         return;
     };
-    let origin = realm_origin(state, context);
+    let origin = policy_self_origin(state, context);
     request.web.request_policy = Some(std::sync::Arc::new(RequestPolicy {
         origin,
         lists,
@@ -30056,7 +30135,8 @@ fn run_trust_js_worker(
             content_policies: service.version.root.content_policies(),
             referrer_policy: service.version.root.referrer_policy(),
         })
-        .or_else(|| fetch_trust_js_worker_script(&launch, &handle, &cache));
+        .or_else(|| fetch_trust_js_worker_script(&launch, &handle, &cache))
+        .filter(|script| !Sandbox::blocks_worker(&script.content_policies));
     let Some(script) = script else {
         send_trust_js_worker_error(
             &events,
@@ -33132,6 +33212,22 @@ fn host_frame_owner<'s>(
     Ok(host_id_value(
         host_arg_node(&dom, args, 0).and_then(|id| dom.frame_owner(id)),
     ))
+}
+
+/// HTML #snapshotting-creation-sandboxing-flags. Query a Document's
+/// active flags or capture the restrictions of a container and its owner
+/// at navigation start. Only the private Window bootstrap receives this.
+fn host_sandbox_flags<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let arena = host_dom(ctx);
+    let dom = arena.borrow();
+    let Some(node) = host_arg_node(&dom, args, 0) else {
+        return Ok(Value::Undefined);
+    };
+    Ok(Value::Num(f64::from(dom.frame_sandbox(node).bits())))
 }
 
 fn host_frame_document<'s>(
@@ -37463,11 +37559,19 @@ fn host_match_media<'s>(
     };
     let dom = host_dom(ctx);
     let dom = dom.borrow();
-    let matches = match (size(1), size(3)) {
-        (Some(viewport), Some(screen)) => dom.media_matches_on_screen(&query, viewport, screen),
-        (Some((width, height)), None) => dom.media_matches_at(&query, width, height),
-        (None, _) => dom.media_matches(&query),
-    };
+    let context = ctx.host_job_context();
+    let document = ctx
+        .host_mut::<HostState>()
+        .and_then(|s| window_document(s, &dom, context))
+        .unwrap_or(dom.document());
+    let viewport = size(1).unwrap_or_else(|| dom.viewport_px());
+    let matches = dom.media_matches_for_device(
+        document,
+        &query,
+        viewport,
+        size(3).unwrap_or(viewport),
+        dom.device_pixel_ratio(),
+    );
     Ok(Value::Bool(matches))
 }
 
@@ -38236,6 +38340,14 @@ fn host_resume_frame<'s>(
         ctx.string(resumed.policy.as_str().into()),
         ctx.string(origin.ascii_serialization()),
         timing,
+        Value::Num(f64::from(resumed.restrictions.bits())),
+        if resumed.content_policies.is_empty() {
+            Value::Null
+        } else {
+            ctx.string(
+                serde_json::to_string(&resumed.content_policies).expect("policies serialize"),
+            )
+        },
     ]))
 }
 
@@ -38309,6 +38421,21 @@ fn host_load_frame<'s>(
         } else {
             None
         };
+        let policies = match args.get(5).map(|v| v.kind()) {
+            _ if previous.is_some() => previous.unwrap_or_default(),
+            Some(ValueKind::Bool(true)) => dom.inherited_content_policies(frame),
+            _ => args
+                .get(5)
+                .and_then(Value::as_text)
+                .and_then(|json| serde_json::from_str(json.as_ref()).ok())
+                .unwrap_or_default(),
+        };
+        let creation = args
+            .get(7)
+            .and_then(Value::as_num_opt)
+            .map(|bits| Sandbox::from_bits(bits as u16).union(dom.document_sandbox(frame)))
+            .unwrap_or_else(|| dom.frame_sandbox(frame));
+        let flags = creation.union(Sandbox::policies(&policies));
         if stream {
             dom.install_frame_parser_document(
                 frame,
@@ -38322,20 +38449,14 @@ fn host_load_frame<'s>(
             Some(ValueKind::Bool(true))
         ) {
             dom.install_frame_text_document(frame, &html, &base);
+        } else if flags.contains(Sandbox::SCRIPTS) {
+            dom.install_live_frame_with_scripting(frame, &html, &base, false);
         } else {
             dom.install_live_frame_document(frame, &html, &base);
         }
         if let Some(document) = dom.frame_document(frame) {
             dom.set_document_encoding(document, encoding);
-            let policies = match args.get(5).map(|v| v.kind()) {
-                _ if previous.is_some() => previous.unwrap_or_default(),
-                Some(ValueKind::Bool(true)) => dom.inherited_content_policies(frame),
-                _ => args
-                    .get(5)
-                    .and_then(Value::as_text)
-                    .and_then(|json| serde_json::from_str(json.as_ref()).ok())
-                    .unwrap_or_default(),
-            };
+            dom.set_document_sandbox(document, flags);
             dom.add_content_policies(document, policies);
         }
         if let Some(state) = ctx.host_mut::<HostState>() {
@@ -48788,6 +48909,54 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_navigation_uses_the_author_incumbent_through_window_and_location() {
+        // #location-object-navigate and #allowed-to-navigate. Neither
+        // .location's accessor nor an intermediate WindowProxy is the
+        // script caller. The top can itself have no restrictions.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"
+            __trust.setSessionHistory(0, 1, 0);
+            function frame(flags) {
+                const element = document.createElement("iframe");
+                element.setAttribute("sandbox", "allow-scripts allow-same-origin " + flags);
+                document.body.append(element);
+                return element;
+            }
+            const child = frame("allow-top-navigation-by-user-activation");
+            const sibling = frame("allow-top-navigation");
+            const response = child.contentWindow.eval(`
+                (function() {
+                    function attempt(f) {
+                        try { f(); return "allowed" } catch (e) { return e.name }
+                    }
+                    top.close();
+                    return [
+                        top.closed,
+                        attempt(() => { top.location = "#1" }),
+                        attempt(() => { top.location.href = "#2" }),
+                        attempt(() => top.location.assign("#3")),
+                        attempt(() => top.location.replace("#4")),
+                        attempt(() => open("#5", "_top")),
+                        attempt(() => { top[1].location.href = "#6" }),
+                        attempt(() => { top[1].location = "#7" }),
+                        attempt(() => { location.hash = "own" }),
+                        location.hash
+                    ].join(",");
+                })()
+            `);
+            const before = location.hash;
+            sibling.contentWindow.eval('top.location.href = "#permitted"');
+            [response,before,location.hash].join("|")
+        "##
+            ),
+            "false,SecurityError,SecurityError,SecurityError,SecurityError,SecurityError,SecurityError,SecurityError,allowed,#own||#permitted"
+        );
+    }
+
+    #[test]
     fn window_close_closes_only_a_script_closable_familiar_top_level_traversable() {
         // HTML #dom-window-close (local whatwg/html e5071a20): only a
         // top-level traversable closes, once (#is-closing), when it is
@@ -50967,6 +51136,7 @@ mod tests {
                 MainWindowTraces::default(),
                 crate::js::TraversableState::SHOWN,
                 None,
+                Sandbox::default(),
             )
             .contains("fullscreenSupported: false")
         );
@@ -55068,7 +55238,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 315, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 316, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

@@ -35,6 +35,7 @@ pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
 pub(crate) mod response_cache;
+pub(crate) mod sandbox;
 pub(crate) mod script_policy;
 #[cfg(test)]
 use frames::install_page_frames;
@@ -892,6 +893,17 @@ pub(crate) struct ParserRefresh {
 }
 
 impl ParserRefresh {
+    fn take_for_traversable(
+        response: &mut Response,
+        traversable: crate::js::TraversableState,
+    ) -> Self {
+        let mut refresh = Self::take_from_response(response);
+        refresh.allow_meta &= !traversable
+            .popup_sandbox
+            .contains(sandbox::Sandbox::SCRIPTS);
+        refresh
+    }
+
     pub(crate) fn take_from_response(response: &mut Response) -> Self {
         // HTML #initialise-the-document-object processes the header with
         // the initial UTF-8 encoding, before HTML encoding detection.
@@ -7983,15 +7995,33 @@ async fn execute_js_with_presentation(
     // traversable has its own actor and document driver.
     // XML start tags are case-sensitive, may carry a prefix and can be
     // empty. Keep XHTML on its XML parser even without a script token.
-    let parse_live =
-        media == "application/xhtml+xml" || contains_start_tag_prefix(&html, b"script");
+    // A response sandbox also affects noscript parsing and a document's
+    // origin, even if it contains no author script. Use the same document
+    // initialization as for the streaming path.
+    let parse_live = media == "application/xhtml+xml"
+        || contains_start_tag_prefix(&html, b"script")
+        || traversable.popup_sandbox.bits() != 0
+        || sandbox::Sandbox::headers(&response.headers).bits() != 0;
     let buffered_parser =
         group.is_none() && parse_live && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
     let parser_refresh = if buffered_parser {
-        Some(ParserRefresh::take_from_response(&mut response))
+        Some(ParserRefresh::take_for_traversable(
+            &mut response,
+            traversable,
+        ))
     } else {
         if response.declarative_refresh.is_none() {
-            response.declarative_refresh = detect_declarative_refresh(&response, &html);
+            response.declarative_refresh = detect_declarative_refresh(
+                &response,
+                if traversable
+                    .popup_sandbox
+                    .contains(sandbox::Sandbox::SCRIPTS)
+                {
+                    ""
+                } else {
+                    &html
+                },
+            );
         }
         None
     };
@@ -10491,28 +10521,9 @@ pub(crate) fn resolve_declarative_refresh(
     (url.scheme() != "javascript").then_some(DeclarativeRefresh { delay, url })
 }
 
-/// The subset of CSP needed for the automatic-features sandbox flag on a
-/// top-level navigation. Per HTML #forced-sandboxing-flag-set, use the last
-/// enforced policy that has a sandbox directive. CSP #parse-serialized-policy
-/// uses the first occurrence of a given directive within one policy.
 fn sandbox_blocks_automatic_features(headers: &[(String, String)]) -> bool {
-    headers
-        .iter()
-        .rev()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
-        .flat_map(|(_, serialized)| serialized.rsplit(','))
-        .find_map(|policy| {
-            policy
-                .split(';')
-                .filter(|directive| directive.is_ascii())
-                .find_map(|directive| {
-                    let mut tokens = directive.split_ascii_whitespace();
-                    let name = tokens.next()?;
-                    name.eq_ignore_ascii_case("sandbox")
-                        .then(|| !tokens.any(|token| token == "allow-scripts"))
-                })
-        })
-        .unwrap_or(false)
+    use sandbox::Sandbox;
+    Sandbox::headers(headers).contains(Sandbox::SCRIPTS)
 }
 
 /// Process the first successful `Refresh` header or `<meta http-equiv>`
@@ -10537,6 +10548,11 @@ fn detect_declarative_refresh(response: &Response, html: &str) -> Option<Declara
         }
     }
 
+    // #shared-declarative-refresh-steps applies the sandbox restriction
+    // specifically to metadata, after processing HTTP Refresh.
+    if sandbox_blocks_automatic_features(&response.headers) {
+        return None;
+    }
     let lower = html.to_ascii_lowercase();
     if !lower.contains("http-equiv") || !lower.contains("refresh") {
         return None;

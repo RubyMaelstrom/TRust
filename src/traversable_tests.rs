@@ -118,6 +118,7 @@ async fn a_page_loaded_in_the_background_starts_hidden_without_an_event() {
     let (html, _) = run_page(
         html,
         TraversableState {
+            popup_sandbox: Default::default(),
             hidden: true,
             focused: false,
             was_discarded: true,
@@ -526,6 +527,7 @@ async fn run_group(
                         name,
                         popup,
                         storage_shed,
+                        ..
                     } = *auxiliary;
                     opened.push(Opened {
                         _handle: handle,
@@ -1224,6 +1226,93 @@ async fn without_new_traversables_a_new_target_chooses_the_current_navigable() {
     .await;
     assert_eq!(navigated(&events), ["https://tabs.example/blank"]);
     assert!(opened(&events).is_empty());
+}
+
+#[tokio::test]
+async fn popup_sandbox_is_snapshotted_for_both_popup_paths_and_survives_navigation() {
+    // #the-rules-for-choosing-a-navigable and #determining-the-creation-sandboxing-flags.
+    // Exercise a real group, then replace its initial blank. Each request to
+    // create a traversable has a distinct user activation.
+    let html = r#"<button id=b>auxiliary</button><button id=n>new</button>
+        <button id=c>navigate</button><script>
+        let popup;
+        document.getElementById('b').onclick = () => { popup = open('', 'aux'); };
+        document.getElementById('n').onclick = () => { open('/other', '_blank', 'noopener'); };
+        document.getElementById('c').onclick = () => { popup.location.href = '/allowed'; };
+        setInterval(() => {}, 1000);
+        </script>"#;
+    for escape in [false, true] {
+        let flags = if escape {
+            "allow-scripts allow-popups allow-same-origin allow-popups-to-escape-sandbox"
+        } else {
+            "allow-scripts allow-popups allow-same-origin"
+        };
+        let mut env = PageEnv::bare(URL);
+        env.terminal_presentation = false;
+        env.traversable = TraversableState {
+            popup_sandbox: Sandbox::attribute(Some(flags)),
+            ..TABS
+        };
+        let (page, mut events) = crate::js::spawn_page(html.into(), env);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        tokio::time::timeout_at(deadline, async {
+            events.recv().await.unwrap();
+            let click = |id| page.try_send_user(PageCmd::Click(node(html, id))).unwrap();
+            click("b");
+            let mut auxiliary = loop {
+                if let PageEvt::OpenAuxiliary(aux) = events.recv().await.unwrap() {
+                    break *aux;
+                }
+            };
+            let flags = auxiliary.popup_sandbox;
+            assert_eq!(flags.contains(Sandbox::NAVIGATION), !escape);
+            click("n");
+            loop {
+                if let PageEvt::OpenTraversable(request) = events.recv().await.unwrap() {
+                    assert_eq!(request.popup_sandbox, flags);
+                    break;
+                }
+            }
+            // Even after its opener has lost activation, the one
+            // permitted sandboxed navigator can target this popup.
+            click("c");
+            loop {
+                if let PageEvt::Replace(url, _) = auxiliary.events.recv().await.unwrap() {
+                    assert_eq!(url, "https://tabs.example/allowed");
+                    break;
+                }
+            }
+            let link = auxiliary.handle.link().clone();
+            let mut env = PageEnv::bare("https://tabs.example/allowed");
+            env.terminal_presentation = false;
+            env.traversable = TraversableState {
+                popup_sandbox: flags,
+                ..TABS
+            };
+            env.cache = link.cache();
+            let next = r#"<output id=o></output><script>
+                let result = "allowed";
+                try { document.domain = document.domain; } catch(e) { result = e.name; }
+                document.getElementById("o").textContent = result;
+                setInterval(() => {}, 1000);
+            </script>"#;
+            let (_handle, mut updates) = crate::js::spawn_page_in(&link, next.into(), env);
+            loop {
+                if let PageEvt::Updated { html, .. } = updates.recv().await.unwrap()
+                    && html.contains("<output")
+                    && !output(&html).is_empty()
+                {
+                    assert_eq!(
+                        output(&html),
+                        if escape { "allowed" } else { "SecurityError" }
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("sandboxed popup did not finish");
+    }
 }
 
 #[tokio::test]

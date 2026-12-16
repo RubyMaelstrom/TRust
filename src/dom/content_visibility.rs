@@ -446,21 +446,10 @@ impl Dom {
         {
             return Some(subjects.clone());
         }
-        let media = MediaEnvironment {
-            viewport: self.viewport_px,
-            density: self.device_pixel_ratio,
-            quirks: false,
-        };
         let mut subjects = HiddenSubjects::default();
         let mut parsed = self.parsed_sheets.borrow_mut();
         let mut add_sheet = |scope, css: &str| {
-            if let Some(sheet) = parsed.hidden_subjects(
-                css,
-                MediaEnvironment {
-                    quirks: self.in_quirks_mode(scope),
-                    ..media
-                },
-            ) {
+            if let Some(sheet) = parsed.hidden_subjects(css, self.sheet_environment(scope)) {
                 subjects.add(sheet);
                 true
             } else {

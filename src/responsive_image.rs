@@ -146,10 +146,11 @@ fn update_source_set(
                 continue;
             }
             if dom.attr(child, "media").is_some_and(|media| {
-                !dom.media_matches_at_density(
+                !dom.media_matches_for_device(
+                    child,
                     media,
-                    viewport.width,
-                    viewport.height,
+                    (viewport.width, viewport.height),
+                    (viewport.width, viewport.height),
                     device_pixel_ratio,
                 )
             }) {
@@ -458,10 +459,11 @@ fn parse_sizes(
             let _ = index;
             return size;
         }
-        if dom.media_matches_at_density(
+        if dom.media_matches_for_device(
+            element,
             condition,
-            viewport.width,
-            viewport.height,
+            (viewport.width, viewport.height),
+            (viewport.width, viewport.height),
             device_pixel_ratio,
         ) {
             return size;

@@ -344,7 +344,7 @@ pub(crate) fn start_page(
         );
     }
     response.images = Some(cache.images());
-    let refresh = ParserRefresh::take_from_response(&mut response);
+    let refresh = ParserRefresh::take_for_traversable(&mut response, traversable);
     crate::img::begin_document_svg_navigation();
     crate::font_system::install_page_fonts(Vec::new());
     let env = crate::js::PageEnv {

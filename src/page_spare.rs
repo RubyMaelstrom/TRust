@@ -286,6 +286,7 @@ fn bootstrap_spare_realm(
         MainWindowTraces::default(),
         crate::js::TraversableState::SHOWN,
         None,
+        crate::http::sandbox::Sandbox::default(),
     );
 
     // As in `host_create_window_realm`, creation and bootstrap are one

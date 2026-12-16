@@ -866,6 +866,9 @@ pub struct BrowserController {
     occluded: bool,
     /// The frontend keeps this traversable out of view (a background tab).
     tab_hidden: bool,
+    /// HTML #popup-sandboxing-flag-set belongs to this top-level
+    /// browsing context, independent of its active Document.
+    popup_sandbox: crate::js::Sandbox,
     /// The user muted this traversable (`TraversableState::audio_muted`);
     /// it stays muted across its navigations.
     audio_muted: bool,
@@ -1071,6 +1074,7 @@ impl BrowserController {
             animation_frames_only: false,
             occluded: false,
             tab_hidden: false,
+            popup_sandbox: crate::js::Sandbox::NONE,
             audio_muted: false,
             live_traversable: None,
             restore_discarded: false,
@@ -1643,6 +1647,7 @@ impl BrowserController {
                     }
                     self.pending_new_traversables
                         .push_back(NewTraversableRequest::Navigate(crate::js::NewTraversable {
+                            popup_sandbox: Default::default(),
                             url: url.to_string(),
                             initiator: Some(Box::new(initiator)),
                             name: String::new(),
@@ -1673,6 +1678,7 @@ impl BrowserController {
     /// while shown in the focused window.
     fn traversable_state(&self) -> crate::js::TraversableState {
         crate::js::TraversableState {
+            popup_sandbox: self.popup_sandbox,
             hidden: self.system_hidden(),
             focused: self.interaction.focused && !self.system_hidden(),
             was_discarded: false,
@@ -5415,6 +5421,7 @@ impl BrowserController {
             handle,
             mut events,
             storage_shed,
+            popup_sandbox,
             ..
         } = auxiliary;
         if let Some(task) = self.task.take() {
@@ -5424,8 +5431,11 @@ impl BrowserController {
         self.drop_live_page();
         crate::js::forget_storage_shed(self.storage_shed);
         self.storage_shed = storage_shed;
-        self.window_environment
-            .send_modify(|env| env.traversable.storage_shed = storage_shed);
+        self.popup_sandbox = popup_sandbox;
+        self.window_environment.send_modify(|env| {
+            env.traversable.storage_shed = storage_shed;
+            env.traversable.popup_sandbox = popup_sandbox;
+        });
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let url = url::Url::parse("about:blank").expect("about:blank parses");
@@ -5485,11 +5495,15 @@ impl BrowserController {
     /// checks.
     pub fn open_new_traversable(&mut self, request: crate::js::NewTraversable) {
         let crate::js::NewTraversable {
+            popup_sandbox,
             url,
             initiator,
             submission,
             ..
         } = request;
+        self.popup_sandbox = popup_sandbox;
+        self.window_environment
+            .send_modify(|env| env.traversable.popup_sandbox = popup_sandbox);
         let initiator = initiator.map(|initiator| *initiator);
         match submission {
             Some(submission) => self.begin_form_navigation(submission, initiator),
@@ -8146,6 +8160,7 @@ mod tests {
         }
         let request = |url: String, submission: Option<crate::js::FormSubmission>| {
             Box::new(crate::js::NewTraversable {
+                popup_sandbox: Default::default(),
                 url,
                 initiator: Some(Box::new(http::NavigationInitiator::document(
                     &page,

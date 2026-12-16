@@ -77,6 +77,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_window_names_epoch", 0),
     ("__dom_frame_owner", 1),
     ("__dom_frame_document", 1),
+    ("__dom_sandbox_flags", 1),
     ("__dom_is_connected", 1),
     ("__dom_connected_many", 1),
     ("__dom_epoch", 0),

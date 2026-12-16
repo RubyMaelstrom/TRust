@@ -307,6 +307,7 @@ mod tests {
                     &mut fonts,
                     Some(&base),
                     MediaEnvironment {
+                        scripting: true,
                         viewport: (800., 600.),
                         density,
                         quirks: false,
@@ -485,6 +486,7 @@ mod tests {
                     &mut Vec::new(),
                     None,
                     MediaEnvironment {
+                        scripting: true,
                         viewport: (800., 600.),
                         density: 1.,
                         quirks: false,

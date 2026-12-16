@@ -74,9 +74,32 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let visualViewportObject = null;
     const setLayoutViewport = g.__dom_set_viewport;
     delete g.__dom_set_viewport;
+    // HTML #active-sandboxing-flag-set. The host parses directives once
+    // for each snapshot (http/sandbox.rs). The scripts bit also governs
+    // automatic features; all sandboxes restrict document.domain.
+    const SANDBOX_NAVIGATION = 1, SANDBOX_AUXILIARY = 2,
+        SANDBOX_TOP = 4, SANDBOX_TOP_WITH_ACTIVATION = 8,
+        SANDBOX_ORIGIN = 16, SANDBOX_FORMS = 32, SANDBOX_POINTER_LOCK = 64,
+        SANDBOX_SCRIPTS = 128, SANDBOX_MODALS = 512,
+        SANDBOX_DOWNLOADS = 4096, SANDBOX_PROTOCOLS = 8192;
+    let activeSandbox = 0;
+    function setDocumentSandbox(document) {
+        const flags = activeSandbox = __dom_sandbox_flags(nodeIds.get(document)) || 0;
+        const state = internalsFor(document);
+        state.sandbox = flags;
+        state.scriptsSandboxed = !!(flags & SANDBOX_SCRIPTS);
+        trust.downloadsBlocked = !!(flags & SANDBOX_DOWNLOADS);
+        trust.navigationSandbox = {__proto__:null,
+            navigation: !!(flags & SANDBOX_NAVIGATION),
+            topLevelNavigationWithUserActivation: !!(flags & SANDBOX_TOP_WITH_ACTIVATION),
+            topLevelNavigationWithoutUserActivation: !!(flags & SANDBOX_TOP),
+        };
+    }
     const storageContextId = Number(cfg.hostSettingsContext) || 0;
     const storageShed = Number(cfg.storageShed) || 0;
-    const storageOpaque = !!cfg.cookieOpaque;
+    // A popup's initial about:blank can inherit the same opaque
+    // identity as its creator. Storage and cookies are still denied.
+    const storageOpaque = !!cfg.cookieOpaque || !!cfg.inheritedOpaque;
     // Client-Side Storage Partitioning (Privacy CG; `CookieContext::
     // storage_partition`): an environment with a cross-site ancestor keys
     // every storage API (localStorage, sessionStorage, Indexed Database,
@@ -2220,7 +2243,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             enterTermination(-1);
             unloadCounter--;
         }
-        return !promptShown && event !== null
+        return !(activeSandbox & SANDBOX_MODALS) && !promptShown && event !== null
             && currentTime() >= topWindowState.lastActivation
             && (!notCanceled || event.returnValue !== "");
     }
@@ -3099,6 +3122,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         internalsFor(frame).historyNavigation = undefined;
         internalsFor(frame).pendingIframePolicy = undefined;
+        internalsFor(frame).pendingSandbox = undefined;
         internalsFor(frame).initialFrameURL = undefined;
         frameBlobOrigins.delete(frame);
         let descendants = [];
@@ -5980,7 +6004,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // navigable is navigated (Permissions Policy container policy).
         snapshotFullscreenContainerPolicy(frame, frameUrl);
         const windowState = windowStateForFrame(frame);
-        const owner = internalsFor(frame).historyOwner ||= {};
+        const owner = internalsFor(frame).historyOwner ||= {__proto__:null};
         owner.parent=historyOwner;
         owner.load = (entry,commit) => queueFrameNavigation(frame, [entry.url, "traverse",
             nodeIds.get(frame), entry.base || nodeBaseHref(frame), frame.ownerDocument.URL,
@@ -6075,6 +6099,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             frameResponseOrigins.set(frame, {url:restored[0], origin:restored[6]});
             frameResponsePolicies.set(frame, restored[5]);
+            internalsFor(frame).historyNavigation = {__proto__:null, sandbox:restored[8]};
+            if (restored[9]) frameBasePolicies.set(frame, restored[9]);
             const generation = beginFrameLoad(frame);
             loadFrameMarkup(frame, restored[1], restored[2], restored[0], generation,
                 restored[4], "text/html", restored[7], restored[3], true);
@@ -6146,14 +6172,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ftrace("loadFrameMarkup url=" + frameUrl + " markup=" + String(markup == null ? "" : markup).length);
         const initialWindow = internalsFor(frame).trustInitialAboutBlank
             ? internalsOf(frame).contentRealmWindow : null;
+        const sandbox = internalsOf(frame).historyNavigation?.sandbox ?? __dom_sandbox_flags(nodeIds.get(frame));
         let reuseInitialWindow = false;
-        if (initialWindow && trustOf(initialWindow)) {
+        if (initialWindow && !(sandbox & SANDBOX_ORIGIN) && trustOf(initialWindow)) {
             // HTML compares the initial Document's actual origin with the
             // response's origin. A new sandboxed Document has a fresh opaque
             // origin even when its URL matches its parent's URL.
             const initial = windowMessageState(initialWindow);
             const input = initialNavigationCreate(null);
             input.frame = nodeIds.get(frame); input.url = initialNavigationString(frameUrl); input.check = true;
+            input.sandbox = sandbox;
             const checked = initialNavigationParse(initialNavigationNative("initialNavigation", initial.settingsContext, initialNavigationStringify(input)));
             reuseInitialWindow = !initialNavigationApply(initialNavigationHasOwn, checked, ["error"]) &&
                 !!(checked.value && checked.value.allowed);
@@ -6200,7 +6228,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const stream = __dom_load_frame(nodeIds.get(frame), source, base,
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
             frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl),
-            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && source.length !== 0);
+            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && source.length !== 0, sandbox);
         const navigationInput = stream ? source : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
@@ -6238,7 +6266,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // If creation of the child Realm failed, retain its readable
         // document without trying to run a parser in a nonexistent Realm.
         if (stream) {
-            __dom_load_frame(nodeIds.get(frame), source, base, isXmlMime(contentType) ? contentType : false, encoding, "previous");
+            __dom_load_frame(nodeIds.get(frame), source, base, isXmlMime(contentType) ? contentType : false,
+                encoding, "previous", false, sandbox);
             internalsFor(frame).contentDoc = null;
         }
         finishParsedFrameLoad(frame, generation, mediaDocument);
@@ -6431,7 +6460,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const locationNavigation = !!navigationURL?.location;
         const slot = internalsFor(frame);
         const policy = slot.pendingIframePolicy ?? iframeReferrerPolicy(frame);
-        slot.pendingIframePolicy = undefined;
+        const sandbox = slot.pendingSandbox ?? __dom_sandbox_flags(nodeIds.get(frame));
+        slot.pendingIframePolicy = slot.pendingSandbox = undefined;
         const changed = !!slot.frameAttributeChanged;
         slot.frameAttributeChanged = false;
         // srcdoc takes priority over src (spec).
@@ -6446,7 +6476,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const srcdoc = locationNavigation ? restored?.srcdoc ?? null : frame.getAttribute("srcdoc");
         if (srcdoc !== null) {
             if (!locationNavigation && !changed && slot.loadedSrcdoc === srcdoc) return;
-            slot.historyNavigation = {mode, iframePolicy:policy, data:navigationURL?.navigationData};
+            slot.historyNavigation = {mode, iframePolicy:policy, sandbox, data:navigationURL?.navigationData};
             slot.trustNavigationToken = null;
             if (!locationNavigation) slot.loadedSrcdoc = srcdoc;
             internalsFor(frame).loadedSrc = undefined;
@@ -6476,7 +6506,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const url = parsed[0];
         if (!changed && !locationNavigation && slot.loadedSrc === url) return;
         slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode,
-            iframePolicy:policy, data:navigationURL?.navigationData};
+            iframePolicy:policy, sandbox, data:navigationURL?.navigationData};
         slot.trustNavigationToken = null;
         // HTML #navigate-to-a-javascript:-url. Attribute navigation
         // already runs on a queued task. Use the actual child Realm, never
@@ -6542,9 +6572,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const sourceURL = locationNavigation ? navigationURL.sourceURL : frame.ownerDocument.URL;
         const sourceContext = locationNavigation ? navigationURL.sourceContext : undefined;
         const sourcePolicy = locationNavigation ? navigationURL.sourcePolicy : policy;
-        const sandbox=frame.getAttribute("sandbox");
-        const allowsDownload=!trust.downloadsBlocked && !navigationURL?.navigationData?.downloadsBlocked &&
-            (sandbox===null || /(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox));
+        const allowsDownload = !trust.downloadsBlocked && !navigationURL?.navigationData?.downloadsBlocked &&
+            !(sandbox & SANDBOX_DOWNLOADS);
         if (parallel && navigateDocumentAsync) {
             // A later navigation of this frame supersedes the response.
             const token = {__proto__:null, traversal:mode==="traverse"};
@@ -6588,6 +6617,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const finalURL = r[5] || url;
         const request=internalsOf(frame).historyNavigation;
         if (request && r[12]) request.crossOriginRedirect=true;
+        if (request && r[14]) request.sandbox |= r[14];
         if(typeof r[10]==="string")frameResponseOrigins.set(frame,{url:finalURL,origin:r[10]});
         else frameResponseOrigins.delete(frame);
         // The response bytes (r[3]) are decoded per the document's rules; a
@@ -6741,6 +6771,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (response[13] !== null && response[13] !== undefined)
                 internalsFor(element).responseRefresh = {generation, value:response[13]};
             if (typeof response[11] === "string") frameBasePolicies.set(element,response[11]);
+            if (response[14]) internalsFor(element).historyNavigation = {__proto__:null, sandbox:
+                __dom_sandbox_flags(nodeIds.get(element)) | response[14]};
             embeddedChildren(element);
             if (/^about:blank(?:[?#]|$)/.test(target))
                 loadFrameMarkup(element,"",nodeBaseHref(element),target,generation);
@@ -6858,8 +6890,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #target-snapshot-params-iframe-referrer-policy. Revisiting
         // the frame during a discovery sweep cannot change this snapshot.
         const slot = internalsFor(frame);
-        if (locationRequest || changedName !== null || !slot.trustNavigationQueued)
+        if (locationRequest || changedName !== null || !slot.trustNavigationQueued) {
             slot.pendingIframePolicy = iframeReferrerPolicy(frame);
+            slot.pendingSandbox = __dom_sandbox_flags(nodeIds.get(frame));
+        }
         if (locationRequest || !internalsFor(frame).trustNavigationQueued || !previous || previous.source !== source) {
             const initial = slot.initialFrameURL;
             slot.initialFrameURL = undefined;
@@ -7966,10 +8000,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!target.isConnected) error = "WrongDocumentError";
             else if (pointerLockState.blocked || (!pointerRelock && !hasTransientActivation()))
                 error = "NotAllowedError";
-            for (let frame = frameOwnerForNode(target); !error && frame; frame = frameOwnerForNode(frame)) {
-                const sandbox = frame.getAttribute("sandbox");
-                if (sandbox !== null && !sandbox.split(/\s+/).includes("allow-pointer-lock")) error = "SecurityError";
-            }
+            if (!error && internalsOf(record.document).sandbox & SANDBOX_POINTER_LOCK) error = "SecurityError";
             if (!error && pointerLockState.queue.length >= 64) error = "NotSupportedError";
             if (error) { pointerLockFailure(record, error); return; }
             pointerLockState.queue.push(record);
@@ -8865,6 +8896,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function submitForm(form, submitter, fromSubmitMethod, plan = true, user = false) {
         const slots = internalsFor(form);
         if (formCannotNavigate(form) || slots.constructingEntryList) return {handled: true};
+        if (internalsOf(nodeDocumentOf(form)).sandbox & SANDBOX_FORMS) return {handled: true, prevented: true};
         if (!fromSubmitMethod) {
             if (slots.firingSubmissionEvents) return {handled: true};
             slots.firingSubmissionEvents = true;
@@ -8944,10 +8976,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 newTraversableRequests.push([parsed[0], "", trust.resourceClientContext(nodeIds.get(form)),
                     targetName, noopener || !record, true,
                     nodeIds.get(form), submitter && submitter !== form ? nodeIds.get(submitter) : -1,
-                    record ? record.id : -1]);
+                    record ? record.id : -1, internalsOf(form.ownerDocument).sandbox]);
                 return {handled: true};
             }
             if (namedTraversable && namedTraversable.record && !namedTraversable.frame) {
+                if (!traversalAllowed(navigationController.snapshot(),
+                    namedTraversable.record.trust.navigationSnapshot().owner)) return {handled:true};
                 // Another top-level traversable of the group, by name: its
                 // frontend runs the submission (`[..., its id]`).
                 newTraversableRequests.push([parsed[0], "", trust.resourceClientContext(nodeIds.get(form)),
@@ -8955,7 +8989,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     submitter && submitter !== form ? nodeIds.get(submitter) : -1, namedTraversable.record.id]);
                 return {handled: true};
             }
-            const frame=named ? frameNamed(form.ownerDocument,target) : null;
+            const frame=named ? namedTraversable?.frame || frameNamed(form.ownerDocument,target) : null;
             const control=frame ? trustOf(internalsOf(frame).contentRealmWindow)
                 : keyword==="_top" ? topTrust()
                 : keyword==="_parent" && cfg.parentWindow ? trustOf(cfg.parentWindow) : trust;
@@ -13169,7 +13203,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // #eligible-for-autoplay
     function eligibleForAutoplay(element, state) {
-        return state.canAutoplay && state.paused && element.hasAttribute("autoplay");
+        return state.canAutoplay && state.paused && element.hasAttribute("autoplay") &&
+            !(internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_SCRIPTS);
     }
     // #allowed-to-play: like Firefox, audible playback needs the document's
     // sticky activation; muted (or silent) media may always play.
@@ -22604,7 +22639,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function createFrameDocument(frameEl) {
         const id = __dom_frame_document(nodeIds.get(frameEl));
         const document = documentWrapper(id, Document.prototype);
-        cookieDocuments.set(document, [nodeIds.get(frameEl), Number(cfg.hostSettingsContext) || 0, !!cfg.cookieOpaque, String(cfg.url)]);
+        cookieDocuments.set(document, [nodeIds.get(frameEl), Number(cfg.hostSettingsContext) || 0, storageOpaque, String(cfg.url)]);
         internalsFor(document).frame = frameEl;
         internalsFor(document).allowShadowRoots = true;
         // HTML #current-document-readiness belongs to this Document,
@@ -23219,7 +23254,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // (HTML #the-rules-for-choosing-a-navigable, "a new top-level
     // traversable is being requested"), and hyperlinks the user asked to
     // follow in one, for the host: [URL, referrer policy, source settings
-    // context, target name, noopener, foreground, form, submitter].
+    // context, target name, noopener, foreground, form, submitter,
+    // auxiliary id, popup sandbox flags]. Snapshot before navigation
+    // can detach the initiating Document or replace its Realm.
     const newTraversableRequests = [];
     trust.takeNewTraversables = function () {
         const requests = newTraversableRequests.splice(0);
@@ -23240,6 +23277,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // "current", as a user agent configured to choose currentNavigable.
     const newTraversablesSupported = cfg.newTraversables === true;
     function newTraversableChoice(element) {
+        if (internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_AUXILIARY) return "blocked";
         const state = windowStateForNode(element.ownerDocument || element);
         if (!hasTransientActivation(state)) {
             trust.logs.push("[warn] TRust blocked a popup: no user activation");
@@ -23256,16 +23294,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const control = child && trustOf(child);
         return !!(control && control !== trust && control.unloading());
     }
-    // HTML #parse-a-sandboxing-directive. These flags are a property of the
-    // loaded Document. Removing sandbox does not change the active flags.
-    function sandboxedDownloads() {
-        if (!realmRootFrame) return false;
-        const sandbox = contentAttribute(nodeIds.get(realmRootFrame), "sandbox");
-        if (sandbox !== null && !/(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox)) return true;
-        const parent = cfg.parentWindow && trustOf(cfg.parentWindow);
-        return !!(parent && parent.downloadsBlocked);
-    }
-    trust.downloadsBlocked = sandboxedDownloads();
     function followHyperlink(anchor, newTab = null, suffix = "",user=false,returnURL=false) {
         const raw = anchor.namespaceURI===SVG_NS ? svgLinkURL(anchor) : reflectedValue(anchor, "href");
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
@@ -23354,7 +23382,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return null;
             }
             newTraversableRequests.push([url, hyperlinkReferrerPolicy(anchor),
-                trust.resourceClientContext(nodeIds.get(anchor)), targetName, true, true, -1, -1]);
+                trust.resourceClientContext(nodeIds.get(anchor)), targetName, true, true, -1, -1, -1, activeSandbox]);
             return null;
         }
         if (destination && destination.traversable) {
@@ -28617,7 +28645,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // p [ReflectPositive], f [ReflectPositiveWithFallback], S
     // [ReflectSetter] (the getter steps are defined separately below).
     // HTML #attr-iframe-sandbox: the sandboxing flags TRust enforces.
-    const IFRAME_SANDBOX_SUPPORTED = ["allow-downloads", "allow-pointer-lock", "allow-same-origin"];
+    const IFRAME_SANDBOX_SUPPORTED = ["allow-downloads", "allow-forms", "allow-modals", "allow-pointer-lock",
+        "allow-popups", "allow-popups-to-escape-sandbox", "allow-same-origin", "allow-scripts",
+        "allow-top-navigation", "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols"];
     const REFLECTED_ATTRIBUTES = [
         ["HTMLElement","title",0,"s"], ["HTMLElement","lang",0,"s"], ["HTMLElement","inert",0,"b"],
         ["HTMLElement","htmlCustomElementRegistry","customelementregistry","s"],
@@ -32570,7 +32600,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (cfg.aboutBaseURL) internalsFor(windowAttributes.document).fallbackBaseURL = cfg.aboutBaseURL;
     }
     defineWindowAttribute("document", "unforgeable", () => windowAttributes.document);
-    cookieDocuments.set(g.document, [realmRootFrame ? nodeIds.get(realmRootFrame) : topDocumentId, Number(cfg.hostSettingsContext) || 0, !!cfg.cookieOpaque, String(cfg.url)]);
+    cookieDocuments.set(g.document, [realmRootFrame ? nodeIds.get(realmRootFrame) : topDocumentId, Number(cfg.hostSettingsContext) || 0, storageOpaque, String(cfg.url)]);
     pointerDefine(Element.prototype, "requestPointerLock", {
         value:requestPointerLock, writable:true, enumerable:true, configurable:true,
     });
@@ -32704,6 +32734,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.navigationSourceURL=result.url;
         });
     }
+    const windowOpenNavigation = {__proto__:null};
     const navigateLoc = (u, hashOnly, replace, source = g, incumbent = source, referrerPolicy = "", details = null) => {
         // HTML #dom-location-href / #dom-location-assign / #dom-location-replace:
         // encoding-parse relative to the ENTRY settings object's API base URL,
@@ -32715,6 +32746,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #navigate: while the navigable's Document is unloading (its
         // beforeunload, pagehide or unload handlers run), nothing navigates.
         if (unloadCounter > 0) return;
+        // HTML #navigate / #allowed-to-navigate. Entry settings above
+        // resolve the URL. The incumbent supplies activation and flags.
+        let snapshot;
+        if (incumbent !== g) {
+            const initiator = incumbentNavigable(incumbent);
+            snapshot = initiator && trustOf(initiator.window).navigationSnapshot();
+            if (!snapshot || !traversalAllowed(snapshot, historyOwner)) {
+                if (!details || details === windowOpenNavigation)
+                    throw new DOMException("Navigation blocked by sandboxing", "SecurityError");
+                return;
+            }
+        }
         if (p[1]==="javascript:") {
             queueScriptNavigation(p[0],incumbent);
             return;
@@ -32726,7 +32769,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const same = !details?.formData && p[0].includes("#") && withoutHash(old)===withoutHash(p[0]);
         // #location-object-navigate. Hyperlinks and navigation.navigate()
         // have their own history handling, including before load.
-        const loading = !pageShowing && !hasTransientActivation(topWindowState);
+        const loading = !pageShowing && !(snapshot ? snapshot.activated : hasTransientActivation(topWindowState));
         replace = !!replace || (!details?.forcePush && old===p[0]) || isInitialDocument() ||
             (!details && loading);
         const normal = op => {
@@ -32874,7 +32917,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (parent===target) return !!parent.parent || !(source.activated ?
                 source.flags.topLevelNavigationWithUserActivation :
                 source.flags.topLevelNavigationWithoutUserActivation);
-        return false;
+        return !target.parent && target.permitted === source.owner.navigatorToken;
     }
     trust.queueHistoryDelta=function(delta,source) {
         const destination=sessionPosition+delta;
@@ -33012,6 +33055,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // existing Location object's URL state.
         const input = initialNavigationCreate(null);
         input.frame = frameId; input.url = initialNavigationString(url); input.policy = responsePolicy;
+        input.sandbox = internalsOf(realmRootFrame).historyNavigation?.sandbox;
         const committed = initialNavigationParse(initialNavigationNative("initialNavigation", storageContextId, initialNavigationStringify(input)));
         if (initialNavigationApply(initialNavigationHasOwn, committed, ["error"]) || !committed.value || !committed.value.updated)
             return false;
@@ -33033,7 +33077,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(realmRootFrame).contentDoc = createFrameDocument(realmRootFrame);
         windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
         snapshotAncestorPolicy();
-        trust.downloadsBlocked = sandboxedDownloads();
+        setDocumentSandbox(g.document);
         trust.activeParserWasAborted = false;
         documentStreamGeneration = 0;
         documentReferrers.set(g.document, referrer);
@@ -33047,7 +33091,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trust.scrollFragment = locState.href.includes("#") ? locState.hash.slice(1) : undefined;
         historyRecord(historyObject).length = historyTop.sessionLength();
         historyObject = newDocumentHistory();
-        internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();
         internalsFor(g.document).ttInputs = trustedInputs;
         // HTML #initialise-the-document-object, #dom-window-customElements.
         // This navigation reuses the Window, but the new Document gets its
@@ -35146,7 +35189,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     const historyTop = (cfg.topWindow && trustOf(cfg.topWindow)) || trust;
     const historyOwner = realmRootFrame
-        ? (internalsFor(realmRootFrame).historyOwner ||= {}) : {};
+        ? (internalsFor(realmRootFrame).historyOwner ||= {__proto__:null}) : {__proto__:null};
+    // #one-permitted-sandboxed-navigator refers to a browsing context.
+    // Carry only an identity token across navigations, so a popup need
+    // not keep the opener's prior Window, listeners or history alive.
+    if (traversableRecord) {
+        historyOwner.navigatorToken = traversableRecord.navigatorToken ||= Symbol();
+        historyOwner.permitted = traversableRecord.permitted;
+    } else historyOwner.navigatorToken ||= Symbol();
+    trust.navigationSnapshot = () => navigationController.snapshot();
+    trust.permitNavigator = token => {
+        if (traversableRecord) historyOwner.permitted = traversableRecord.permitted = token;
+    };
     function isInitialDocument() {
         return realmRootFrame ? !!internalsOf(realmRootFrame).trustInitialAboutBlank : initialAboutBlank;
     }
@@ -35498,40 +35552,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.close = makeCallbackAPI(function (source, receiver, args, incumbent) {
         trustOf(targetWindow(receiver, "close")).closeWindow(incumbent);
     }, "close", 0);
-    // The top-level Document's active sandboxing flag set, which a top-level
-    // Document only gets from a CSP `sandbox` directive (HTML
-    // #determining-the-creation-sandboxing-flags). TRust enforces no CSP, so
-    // the set is empty.
-    const topLevelSandboxingFlags = Object.freeze({
-        navigation: false, topLevelNavigationWithUserActivation: false,
-        topLevelNavigationWithoutUserActivation: false,
-    });
-    // HTML #parse-a-sandboxing-directive. The inherited set and the
-    // container's tokens are sampled at Document creation, never at traversal.
-    trust.navigationSandbox=(()=>{
-        if (!realmRootFrame) return topLevelSandboxingFlags;
-        const parent=trustOf(cfg.parentWindow).navigationSandbox;
-        const value=contentAttribute(nodeIds.get(realmRootFrame),"sandbox");
-        if (value===null) return parent;
-        const tokens=asciiLower(value).split(/[\t\n\f\r ]+/);
-        const top=tokens.includes("allow-top-navigation");
-        return {__proto__:null,navigation:true,
-            topLevelNavigationWithUserActivation:parent.topLevelNavigationWithUserActivation ||
-                (!top && !tokens.includes("allow-top-navigation-by-user-activation")),
-            topLevelNavigationWithoutUserActivation:parent.topLevelNavigationWithoutUserActivation || !top};
-    })();
     function windowCloseSteps(incumbent) {
         // 1-2. thisTraversable is this's navigable; a child navigable (or
         // none, once destroyed) is not a top-level traversable.
         if (cfg.parentWindow || navigableRecord.closed) return;
         // 3.
         if (navigableRecord.closing) return;
-        // 5. HTML #snapshotting-source-snapshot-params of thisTraversable's
-        // active document.
-        const sourceSnapshotParams = {
-            hasTransientActivation: hasTransientActivation(topWindowState),
-            sandboxingFlags: topLevelSandboxingFlags,
-        };
         // 6. HTML #script-closable: created by web content (window.open, a
         // named target), or with a session history of one entry. Until the
         // frontend has reported the session history, only the first is known.
@@ -35541,7 +35567,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         const source = incumbentNavigable(incumbent);
         if (!source || !familiarWithThisTraversable(source)) return;
-        if (!allowedBySandboxingToNavigateThis(source, sourceSnapshotParams)) return;
+        // #dom-window-close snapshots the incumbent's Document, even
+        // when it is a child of the unconfined top-level traversable.
+        if (!traversalAllowed(trustOf(source.window).navigationSnapshot(), historyOwner)) return;
         navigableRecord.closing = true;
         __queue_dom_task(definitelyCloseThisTraversable);
     }
@@ -35589,25 +35617,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // 4. A top-level B has no ancestor browsing context.
         return false;
-    }
-    // HTML #allowed-to-navigate, with source the incumbent's navigable and
-    // target thisTraversable, a top-level traversable.
-    function allowedBySandboxingToNavigateThis(source, sourceSnapshotParams) {
-        const flags = sourceSnapshotParams.sandboxingFlags;
-        // 1. source is target. (2. A top-level target has no ancestor.)
-        if (source.window === g) return true;
-        // 3. target is an ancestor of source, and a top-level traversable.
-        if (topOfWindowState(source).window === g) {
-            if (sourceSnapshotParams.hasTransientActivation && flags.topLevelNavigationWithUserActivation)
-                return false;
-            if (!sourceSnapshotParams.hasTransientActivation && flags.topLevelNavigationWithoutUserActivation)
-                return false;
-            return true;
-        }
-        // 4. target is a top-level traversable: TRust enforces no sandboxing
-        // flags on a top-level Document, so no one permitted sandboxed
-        // navigator is needed.
-        return !flags.navigation;
     }
     // HTML #definitely-close-a-top-level-traversable: the frontend checks if
     // unloading is canceled, unloads the traversable's Documents and
@@ -35955,6 +35964,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const created = __traversable_create(cfg, g, name, !!popup,
             trust.now ? trust.now() : 0, documentBaseURL(realmRootFrame));
         const control = created && trustOf(created);
+        if (control && activeSandbox & SANDBOX_NAVIGATION) control.permitNavigator(historyOwner.navigatorToken);
         return control && typeof control.traversableRecord === "function" ? control.traversableRecord() : null;
     }
     // HTML #concept-window-open-features-tokenize.
@@ -36074,7 +36084,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const requestURL = urlRecord ? urlRecord[0] : "about:blank";
                     if (urlRecord && urlRecord[1] === "blob:" && blobURLAPI) blobURLAPI.hold(requestURL);
                     newTraversableRequests.push([requestURL, referrerPolicy,
-                        activeWindowState().hostSettingsContext, targetName, true, true, -1, -1]);
+                        activeWindowState().hostSettingsContext, targetName, true, true, -1, -1, -1, activeSandbox]);
                     return null;
                 }
                 const record = createAuxiliaryTraversable(targetName, popupWindowRequested(tokenized));
@@ -36132,23 +36142,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     control.navigateFromDocument(url, g, referrerPolicy);
                 return;
             }
-            case "frame":
-                try {
-                    chosen.frame.removeAttribute("srcdoc");
-                    chosen.frame.setAttribute("src", url);
-                } catch (e) {
-                    trust.errors.push("window.open: " + ((e && e.message) || e));
-                }
+            case "frame": {
+                const child = trustOf(internalsOf(chosen.frame).contentRealmWindow);
+                if (child) child.navigateFromDocument(url, g, referrerPolicy);
                 return;
+            }
             default:
-                chosen.record.trust.navigateTopLevel(url, false, g, referrerPolicy);
+                chosen.record.trust.navigateFromDocument(url, g, referrerPolicy);
         }
     }
     // HTML #navigate for this Window's navigable, from another Document of
     // the group (`source`).
     trust.navigateFromDocument = function (url, source, referrerPolicy) {
         if (navigableRecord.closed) return;
-        navigateLoc(url, false, false, source, source, referrerPolicy || "",{});
+        navigateLoc(url, false, false, source, source, referrerPolicy || "", windowOpenNavigation);
     };
     // HTML #dom-open: the window open steps. TRust's frontends without
     // tabs choose the current navigable for a new top-level traversable.
@@ -41120,18 +41127,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         candidates.push([element, owner]);
     };
-    // HTML #sandboxed-automatic-features-browsing-context-flag: a sandbox
-    // attribute without allow-scripts (#parse-a-sandboxing-directive) on
-    // this navigable's container or an ancestor navigable's.
-    trust.sandboxedAutomaticFeatures = function () {
-        if (!realmRootFrame) return false;
-        const sandbox = contentAttribute(nodeIds.get(realmRootFrame), "sandbox");
-        if (sandbox !== null && !sandbox.replace(/[A-Z]/g, (c) => c.toLowerCase())
-                .split(/[\t\n\f\r ]+/).includes("allow-scripts"))
-            return true;
-        const parent = cfg.parentWindow && trustOf(cfg.parentWindow);
-        return !!parent && parent.sandboxedAutomaticFeatures();
-    };
+    trust.sandboxedAutomaticFeatures = () => !!(activeSandbox & SANDBOX_SCRIPTS);
     // The steps run when an element with the autofocus attribute is
     // inserted into a document (step 1, the user's indication, is not
     // modeled).
@@ -65363,6 +65359,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     initializeScopedWindowGlobals();
-    internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();
+    setDocumentSandbox(g.document);
     if (!cfg.resumedDocument) processDetailsChanges(nodeIds.get(g.document));
 })();

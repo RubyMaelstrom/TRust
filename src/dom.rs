@@ -4212,7 +4212,17 @@ impl Dom {
     /// unrecognized features (e.g. `prefers-*`, `hover`, `pointer`) don't match
     /// (the conservative default the old stub had for every query).
     pub fn media_matches(&self, query: &str) -> bool {
-        media_query_matches_with_density(query, self.viewport_px, self.device_pixel_ratio)
+        self.media_matches_for(self.document(), query)
+    }
+
+    pub(crate) fn media_matches_for(&self, node: NodeId, query: &str) -> bool {
+        self.media_matches_for_device(
+            node,
+            query,
+            self.viewport_px,
+            self.viewport_px,
+            self.device_pixel_ratio,
+        )
     }
 
     /// Evaluate against an explicit CSS viewport. Environment-sensitive
@@ -4229,12 +4239,30 @@ impl Dom {
         viewport: (f32, f32),
         screen: (f32, f32),
     ) -> bool {
+        self.media_matches_for_device(
+            self.document(),
+            query,
+            viewport,
+            screen,
+            self.device_pixel_ratio,
+        )
+    }
+
+    pub(crate) fn media_matches_for_device(
+        &self,
+        node: NodeId,
+        query: &str,
+        viewport: (f32, f32),
+        screen: (f32, f32),
+        density: f32,
+    ) -> bool {
         let clamp = |(width, height): (f32, f32)| (width.max(0.0), height.max(0.0));
         media_query_matches_on_screen(
             query,
             clamp(viewport),
             clamp(screen),
-            self.device_pixel_ratio,
+            density,
+            self.scripting_enabled_for(node),
         )
     }
 
@@ -4245,9 +4273,11 @@ impl Dom {
         height: f32,
         device_pixel_ratio: f32,
     ) -> bool {
-        media_query_matches_with_density(
+        self.media_matches_for_device(
+            self.document(),
             query,
-            (width.max(0.0), height.max(0.0)),
+            (width, height),
+            (width, height),
             device_pixel_ratio,
         )
     }
@@ -4659,10 +4689,9 @@ impl Dom {
     fn renders_as_box(&self, c: NodeId) -> bool {
         match self.tag_name(c) {
             None => false, // text / comment — not a box for the spine test
-            Some(
-                "script" | "style" | "link" | "meta" | "title" | "base" | "head" | "template"
-                | "noscript",
-            ) => false,
+            Some("script" | "style" | "link" | "meta" | "title" | "base" | "head" | "template") => {
+                false
+            }
             Some(_) => !self.is_hidden(c),
         }
     }
@@ -4679,10 +4708,18 @@ impl Dom {
         html: &str,
         ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Self {
+        Self::parse_group_document_with_scripting(html, ids, true)
+    }
+
+    pub(crate) fn parse_group_document_with_scripting(
+        html: &str,
+        ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        scripting: bool,
+    ) -> Self {
         Self::parse_html_document_from(
             &trust_js::embed::text_to_engine(html),
             true,
-            true,
+            scripting,
             ids,
             None,
         )
@@ -4965,24 +5002,54 @@ impl Dom {
         self.nodes.get(id).map(|node| node.owner_document)
     }
 
+    /// HTML #active-sandboxing-flag-set. A Document retains the
+    /// restrictions of its creation, even if the container later changes.
+    pub(crate) fn document_sandbox(&self, node: NodeId) -> crate::http::sandbox::Sandbox {
+        if self.properties.sandbox.is_empty() {
+            return Default::default();
+        }
+        self.owner_document(node)
+            .and_then(|doc| self.properties.sandbox.get(&doc).copied())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn frame_sandbox(&self, frame: NodeId) -> crate::http::sandbox::Sandbox {
+        use crate::http::sandbox::Sandbox;
+        let inherited = self.document_sandbox(frame);
+        if self.tag_name(frame) == Some("iframe") {
+            inherited.union(Sandbox::attribute(
+                self.get_attribute_ns(frame, None, "sandbox"),
+            ))
+        } else {
+            inherited
+        }
+    }
+
+    pub(crate) fn set_document_sandbox(
+        &mut self,
+        document: NodeId,
+        flags: crate::http::sandbox::Sandbox,
+    ) {
+        let previous = if flags.bits() != 0 {
+            self.properties.sandbox.insert(document, flags)
+        } else {
+            self.properties.sandbox.remove(&document)
+        };
+        // Media Queries 5 #scripting. Include style indices built during
+        // parsing, before the document was installed into its navigable.
+        let scripts = crate::http::sandbox::Sandbox::SCRIPTS;
+        if previous.unwrap_or_default().contains(scripts) != flags.contains(scripts) {
+            self.touch_style_at(document);
+        }
+    }
+
     /// HTML #concept-n-script: scripting is enabled for a node only when its
     /// node document has a browsing context, which here is the top-level
     /// Document or the active Document of a child navigable (installed as
     /// the arena child of its container). DOMParser, createDocument and
     /// createHTMLDocument documents have none (#concept-n-noscript).
     pub(crate) fn scripting_enabled_for(&self, id: NodeId) -> bool {
-        let Some(document) = self.owner_document(id) else {
-            return false;
-        };
-        document == self.document()
-            || self
-                .ce_registries
-                .document_links
-                .get(&document)
-                .is_some_and(|link| link.1)
-            || self.nodes[document]
-                .parent
-                .is_some_and(|container| self.is_child_viewport(container))
+        self.style_view().scripting_enabled_for(id)
     }
 
     /// Whether `id`'s node document is in quirks mode (DOM #concept-document-quirks).
@@ -7366,13 +7433,14 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     }
 
     fn computed_display_uncached(&self, id: NodeId) -> Option<String> {
-        if matches!(self.tag_name(id), Some("input" | "noscript"))
-            && self.namespace_uri(id) == Some(HTML_NAMESPACE)
-            && (self.tag_name(id) == Some("noscript")
-                || self
-                    .attr(id, "type")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("hidden")))
-        {
+        let hidden = match self.tag_name(id) {
+            Some("noscript") => self.style_view().scripting_enabled_for(id),
+            Some("input") => self
+                .attr(id, "type")
+                .is_some_and(|value| value.eq_ignore_ascii_case("hidden")),
+            _ => false,
+        };
+        if hidden && self.namespace_uri(id) == Some(HTML_NAMESPACE) {
             return Some("none".into());
         }
         // HTML Rendering #embedded-content-rendering-rules: an audio element
@@ -7383,6 +7451,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             && self.tag_name(id) == Some("audio")
             && self.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml")
             && self.attr(id, "controls").is_none()
+            && self.style_view().scripting_enabled_for(id)
         {
             return Some("none".to_string());
         }
@@ -12448,15 +12517,19 @@ impl Dom {
         idx
     }
 
+    fn sheet_environment(&self, node: NodeId) -> MediaEnvironment {
+        MediaEnvironment {
+            viewport: self.viewport_px,
+            density: self.device_pixel_ratio,
+            quirks: self.in_quirks_mode(node),
+            scripting: self.scripting_enabled_for(node),
+        }
+    }
+
     fn build_style_index(&self, previous: Option<StyleIndex>) -> StyleIndex {
         let mut index = StyleIndex::default();
         let mut font_faces: FxHashMap<NodeId, Vec<crate::http::CssFontFace>> = FxHashMap::default();
         let mut order = 0;
-        let media = MediaEnvironment {
-            viewport: self.viewport_px,
-            density: self.device_pixel_ratio,
-            quirks: false,
-        };
         // Cascade layers are scoped like the rules themselves ("scoped to
         // their origin and context" — css-cascade-5): one registry per tree
         // scope, shared across every sheet of that scope so `@layer` names
@@ -12504,10 +12577,7 @@ impl Dom {
                 index.properties.entry(document).or_default(),
                 font_faces.entry(scope).or_default(),
                 base.as_ref(),
-                MediaEnvironment {
-                    quirks: self.in_quirks_mode(id),
-                    ..media
-                },
+                self.sheet_environment(id),
                 layer_regs.entry(scope).or_default(),
             );
             if let Some(base) = base
@@ -12565,10 +12635,7 @@ impl Dom {
                     index.properties.entry(document).or_default(),
                     font_faces.entry(*scope).or_default(),
                     base.as_ref(),
-                    MediaEnvironment {
-                        quirks: self.in_quirks_mode(*scope),
-                        ..media
-                    },
+                    self.sheet_environment(*scope),
                     layer_regs.entry(*scope).or_default(),
                 );
                 if let Some(base) = base {
@@ -12997,7 +13064,7 @@ impl Dom {
                 .map_or((pi.disabled, &pi.media), |sheet| {
                     (sheet.disabled, &sheet.media)
                 });
-            return !disabled && (media.trim().is_empty() || self.media_matches(media));
+            return !disabled && (media.trim().is_empty() || self.media_matches_for(id, media));
         }
         if self.stream_style_open(id) {
             return false;
@@ -13020,13 +13087,13 @@ impl Dom {
         if let Some(sheet) = self.cssom_sheets.get(&id) {
             return eligible
                 && !sheet.disabled
-                && (sheet.media.trim().is_empty() || self.media_matches(&sheet.media));
+                && (sheet.media.trim().is_empty() || self.media_matches_for(id, &sheet.media));
         }
         eligible
             && self.attr(id, "disabled").is_none()
             && self
                 .attr(id, "media")
-                .is_none_or(|media| media.trim().is_empty() || self.media_matches(media))
+                .is_none_or(|media| media.trim().is_empty() || self.media_matches_for(id, media))
     }
 
     /// Raw hrefs of external stylesheets, document order, so the fetch
@@ -14028,7 +14095,27 @@ impl Dom {
         html: &str,
         base: &str,
     ) -> Option<NodeId> {
-        let doc = Dom::parse_document(html);
+        let flags = self.frame_sandbox(frame);
+        let result = self.install_frame_with_scripting(
+            frame,
+            html,
+            base,
+            !flags.contains(crate::http::sandbox::Sandbox::SCRIPTS),
+        );
+        if let Some(document) = self.frame_document(frame) {
+            self.set_document_sandbox(document, flags);
+        }
+        result
+    }
+
+    pub(crate) fn install_frame_with_scripting(
+        &mut self,
+        frame: NodeId,
+        html: &str,
+        base: &str,
+        scripting: bool,
+    ) -> Option<NodeId> {
+        let doc = Dom::parse_group_document_with_scripting(html, None, scripting);
         self.install_parsed_frame_document(frame, &doc, base, true)
     }
 
@@ -14040,8 +14127,18 @@ impl Dom {
         html: &str,
         base: &str,
     ) -> Option<NodeId> {
+        self.install_live_frame_with_scripting(frame, html, base, true)
+    }
+
+    pub(crate) fn install_live_frame_with_scripting(
+        &mut self,
+        frame: NodeId,
+        html: &str,
+        base: &str,
+        scripting: bool,
+    ) -> Option<NodeId> {
         // host_load_frame supplies a DOMString, already in storage form.
-        let doc = Dom::parse_html_document(html, true);
+        let doc = Dom::parse_html_document_with(html, true, scripting);
         self.install_parsed_frame_document(frame, &doc, base, false)
     }
 
@@ -15212,10 +15309,8 @@ impl Dom {
     }
 
     /// Serialize a subtree to HTML (for the app to re-parse and lay
-    /// out). `<script>` has done its job by now and `<noscript>` means
-    /// "JS didn't run" — when this serializer is called, it did — so both
-    /// are dropped, as are the source doctypes and `<template>` (inert by
-    /// definition). The cascaded `display` is baked onto each element so
+    /// out). Drop scripts, inert templates and source doctypes. A
+    /// visible noscript must remain ordinary markup on re-parsing. The cascaded `display` is baked onto each element so
     /// the re-parsed layout arena flows it the way the engine computed.
     ///
     /// A whole document starts with a doctype that makes the re-parse
@@ -15716,7 +15811,7 @@ impl Dom {
                 let tag = name.local.as_ref();
                 // Never-rendered resources stay referencable when hidden
                 // (`svg_references`).
-                if matches!(tag, "script" | "noscript" | "template")
+                if matches!(tag, "script" | "template")
                     || (tag != "style"
                         && !svg_references::referencable_when_hidden(tag)
                         && self.is_hidden(id))
@@ -16223,9 +16318,7 @@ impl Dom {
                     }
                     return;
                 }
-                if !js_serialization
-                    && (matches!(tag, "script" | "noscript" | "style") || self.is_hidden(id))
-                {
+                if !js_serialization && (matches!(tag, "script" | "style") || self.is_hidden(id)) {
                     return;
                 }
                 // An iframe/frame is a replaced viewport for a distinct child
@@ -16300,17 +16393,20 @@ impl Dom {
                 // name of an HTML, MathML or SVG element and the qualified
                 // name of any other.
                 let qualified;
-                let tagname: &str = if spec_markup
-                    && name.ns != ns!(html)
-                    && name.ns != ns!(svg)
-                    && name.ns != ns!(mathml)
-                    && let Some(prefix) = &name.prefix
-                {
-                    qualified = format!("{prefix}:{tag}");
-                    &qualified
-                } else {
-                    tag
-                };
+                let tagname: &str =
+                    if !js_serialization && tag == "noscript" && name.ns == ns!(html) {
+                        "span"
+                    } else if spec_markup
+                        && name.ns != ns!(html)
+                        && name.ns != ns!(svg)
+                        && name.ns != ns!(mathml)
+                        && let Some(prefix) = &name.prefix
+                    {
+                        qualified = format!("{prefix}:{tag}");
+                        &qualified
+                    } else {
+                        tag
+                    };
                 out.push('<');
                 out.push_str(tagname);
                 if spec_markup {
@@ -16422,7 +16518,7 @@ impl Dom {
             );
         };
         let tag: &str = &name.local;
-        if matches!(tag, "script" | "noscript" | "template" | "style") || self.is_hidden(id) {
+        if matches!(tag, "script" | "template" | "style") || self.is_hidden(id) {
             return;
         }
         // Retain the iframe's replaced viewport and the nested document BODY as
@@ -16495,6 +16591,13 @@ impl Dom {
             }
             return;
         }
+        // The flattened presentation document may have scripting enabled.
+        // Keep the visible fallback markup out of the RAWTEXT parser state.
+        let tag = if tag == "noscript" && name.ns == ns!(html) {
+            "span"
+        } else {
+            tag
+        };
         // The terminal can start a semantic drag with D even when a
         // draggable source leaves all event handling to its ancestors.
         let is_click = clickable.contains(&id)
@@ -22396,9 +22499,9 @@ fn ua_display(tag: &str) -> &'static str {
         }
         // HTML Rendering #hidden-elements (noembed holds the content for
         // user agents without embed support; TRust gives every embed a box).
-        "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "noscript"
-        | "template" | "source" | "track" | "datalist" | "noframes" | "noembed" | "param"
-        | "basefont" | "area" | "rp" => "none",
+        "head" | "title" | "meta" | "link" | "style" | "script" | "base" | "template"
+        | "source" | "track" | "datalist" | "noframes" | "noembed" | "param" | "basefont"
+        | "area" | "rp" => "none",
         // HTML Rendering #frames-and-framesets: a frameset's cols/rows grid
         // (see `html_presentational_hints`); its frames fill their cells.
         "frameset" => "grid",
@@ -27986,11 +28089,26 @@ fn qualify_layer(prefix: &str, name: &str) -> String {
 /// (fail-open).
 #[derive(Clone, Copy, PartialEq)]
 struct MediaEnvironment {
+    // Media Queries 5 #scripting participates in the parsed sheet
+    // cache key. Equal CSS in two navigables can select different rules.
+    scripting: bool,
     viewport: (f32, f32),
     density: f32,
     /// The sheet's Document is in quirks mode, so declarations also accept
     /// CSS Values 4 #deprecated-quirky-length.
     quirks: bool,
+}
+
+impl MediaEnvironment {
+    fn matches(self, query: &str) -> bool {
+        media_query_matches_on_screen(
+            query,
+            self.viewport,
+            self.viewport,
+            self.density,
+            self.scripting,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28116,7 +28234,7 @@ fn parse_sheet(
             let mut qualified_layer = None;
             let mut container = None;
             if name.eq_ignore_ascii_case("media") {
-                if !media_query_matches_with_density(prelude, media.viewport, media.density) {
+                if !media.matches(prelude) {
                     continue;
                 }
             } else if name.eq_ignore_ascii_case("supports") {
@@ -28439,8 +28557,7 @@ fn parse_style_rule(
             let mut parser = cssparser::Parser::new(nsel);
             let name = at_keyword(&mut parser);
             let prelude = &nsel[parser.position().byte_index()..];
-            if (name.eq_ignore_ascii_case("media")
-                && media_query_matches_with_density(prelude, media.viewport, media.density))
+            if (name.eq_ignore_ascii_case("media") && media.matches(prelude))
                 || (name.eq_ignore_ascii_case("supports") && supports_condition(prelude))
             {
                 parse_style_rule(resolved, nblock, order, out, media, layer, base, namespaces);
@@ -28855,8 +28972,9 @@ fn media_query_matches(query: &str, vp: (f32, f32)) -> bool {
     media_query_matches_with_density(query, vp, 1.0)
 }
 
+#[cfg(test)]
 fn media_query_matches_with_density(query: &str, vp: (f32, f32), density: f32) -> bool {
-    media_query_matches_on_screen(query, vp, vp, density)
+    media_query_matches_on_screen(query, vp, vp, density, true)
 }
 
 /// Evaluate a media query list whose Document's viewport differs from the
@@ -28868,21 +28986,34 @@ fn media_query_matches_on_screen(
     vp: (f32, f32),
     screen: (f32, f32),
     density: f32,
+    scripting: bool,
 ) -> bool {
     let density = if density.is_finite() && density > 0.0 {
         density
     } else {
         1.0
     };
-    query
-        .split(',')
-        .any(|q| media_query_one(&q.trim().to_ascii_lowercase(), vp, screen, density))
+    query.split(',').any(|q| {
+        media_query_one(
+            &q.trim().to_ascii_lowercase(),
+            vp,
+            screen,
+            density,
+            scripting,
+        )
+    })
 }
 
 /// One comma-separated media query (already lowercased). A leading
 /// `not`/`only` is a prefix on the whole query (not an `and`-joined part);
 /// the rest is a media type and/or `and`-joined `(feature: value)` conditions.
-fn media_query_one(q: &str, vp: (f32, f32), screen: (f32, f32), density: f32) -> bool {
+fn media_query_one(
+    q: &str,
+    vp: (f32, f32),
+    screen: (f32, f32),
+    density: f32,
+    scripting: bool,
+) -> bool {
     let mut q = q.trim();
     let mut negate = false;
     if let Some(rest) = q.strip_prefix("not ") {
@@ -28901,7 +29032,7 @@ fn media_query_one(q: &str, vp: (f32, f32), screen: (f32, f32), density: f32) ->
             continue;
         }
         if let Some(inner) = part.strip_prefix('(') {
-            if !media_feature_matches(inner.trim_end_matches(')'), vp, screen, density) {
+            if !media_feature_matches(inner.trim_end_matches(')'), vp, screen, density, scripting) {
                 matches = false;
             }
         } else {
@@ -28922,15 +29053,20 @@ fn media_query_one(q: &str, vp: (f32, f32), screen: (f32, f32), density: f32) ->
 ///
 /// The environment answers reflect what the terminal actually is: a
 /// hover-dispatching (MQ4 §7.1: `hover`), mouse-driven (`pointer: fine`)
-/// interactive browser (`display-mode: browser`, `scripting: enabled` — the
-/// evaluator only runs on the JS pipeline) on a color output device
+/// interactive browser (`display-mode: browser`) on a color output device
 /// (`color: 8` — the terminal is truecolor even though the render style is
 /// monochromatic), a CHARACTER GRID (`grid: 1` — the tty case the feature
 /// was specified for), at 1 device pixel per CSS pixel (`resolution:
 /// 1dppx`). The preferences: `prefers-reduced-motion` (see
 /// [`set_prefers_reduced_motion`]) and `prefers-color-scheme: dark` (the
 /// terminal aesthetic).
-fn media_feature_matches(inner: &str, vp: (f32, f32), screen: (f32, f32), density: f32) -> bool {
+fn media_feature_matches(
+    inner: &str,
+    vp: (f32, f32),
+    screen: (f32, f32),
+    density: f32,
+    scripting: bool,
+) -> bool {
     let (vw, vh) = vp;
     let (sw, sh) = screen;
     let Some((name, value)) = inner.split_once(':') else {
@@ -28947,7 +29083,8 @@ fn media_feature_matches(inner: &str, vp: (f32, f32), screen: (f32, f32), densit
             "device-height" => sh != 0.0,
             "aspect-ratio" | "orientation" => vw != 0.0 && vh != 0.0,
             "color" | "color-gamut" | "hover" | "any-hover" | "pointer" | "any-pointer"
-            | "update" | "scripting" | "resolution" | "grid" => true,
+            | "update" | "resolution" | "grid" => true,
+            "scripting" => scripting,
             "prefers-reduced-motion" => reduced_motion_matches(None),
             "monochrome" => false,
             _ => false,
@@ -28997,7 +29134,7 @@ fn media_feature_matches(inner: &str, vp: (f32, f32), screen: (f32, f32), densit
         "color-gamut" => value == "srgb",
         "display-mode" => value == "browser",
         "update" => value == "fast",
-        "scripting" => value == "enabled",
+        "scripting" => value == if scripting { "enabled" } else { "none" },
         "grid" => matches!(value, "1"),
         "resolution" => media_dppx(value) == Some(density),
         "min-resolution" => media_dppx(value).is_some_and(|n| n <= density),
@@ -32023,6 +32160,71 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_scripting_controls_noscript_and_media_in_each_document() {
+        // HTML #hidden-elements and Media Queries 5 #scripting. Both
+        // frames use byte-identical media-dependent sheets.
+        let mut dom = Dom::parse_document(
+            "<!doctype html><iframe id=x sandbox=allow-same-origin></iframe><iframe id=y></iframe>",
+        );
+        let markup = r#"<!doctype html><style>
+          noscript { display: block !important }
+          @media (scripting) { strong { display: none } }
+          @media (scripting: none) { strong { display: flex } }
+          </style><style media="(scripting: none)">em { display: block }</style>
+          <body><noscript><span>fallback</span></noscript><strong>strong</strong><em>em</em>"#;
+        let x = dom.get_by_id("x").unwrap();
+        let y = dom.get_by_id("y").unwrap();
+        for frame in [x, y] {
+            dom.install_frame_document(frame, markup, "https://example.org/")
+                .unwrap();
+        }
+        // The attribute affects the NEXT navigation.
+        dom.remove_attr(x, "sandbox");
+        dom.set_attr(y, "sandbox", "");
+        for (frame, scripting) in [(x, false), (y, true)] {
+            let document = dom.frame_document(frame).unwrap();
+            let element = |tag: &str| {
+                dom.descendants(document)
+                    .into_iter()
+                    .find(|&node| dom.tag_name(node) == Some(tag))
+                    .unwrap()
+            };
+            let fallback = element("noscript");
+            assert_eq!(dom.scripting_enabled_for(fallback), scripting);
+            assert_eq!(
+                dom.media_matches_for(document, "(scripting: none)"),
+                !scripting
+            );
+            assert_eq!(
+                dom.media_matches_for(document, "(scripting: enabled)"),
+                scripting
+            );
+            assert!(!dom.media_matches_for(document, "(scripting: initial-only)"));
+            assert_eq!(
+                dom.effective_display(fallback).as_deref(),
+                Some(if scripting { "none" } else { "block" })
+            );
+            assert_eq!(
+                dom.effective_display(element("strong")).as_deref(),
+                Some(if scripting { "none" } else { "flex" })
+            );
+            assert_eq!(
+                dom.effective_display(element("em")).as_deref(),
+                Some(if scripting { "inline" } else { "block" })
+            );
+            assert!(dom.serialize_js(fallback).starts_with("<noscript>"));
+            for html in [
+                dom.serialize(fallback),
+                dom.serialize_live(fallback, &Default::default()),
+            ] {
+                assert_eq!(html.contains("fallback"), !scripting, "{html}");
+                assert!(!html.contains("noscript"), "{html}");
+            }
+        }
+        assert!(dom.media_matches("(scripting)"));
+    }
+
+    #[test]
     fn serializer_drops_script_noscript_template_style_and_comments() {
         let dom = Dom::parse_document(
             "<body><script>evil()</script><noscript>no js!</noscript>\
@@ -35016,7 +35218,7 @@ mod tests {
         // CSSOM View #web-exposed-screen-area: a child navigable's `device-*`
         // features match its screen, not its own viewport.
         let (frame, screen) = ((300.0, 200.0), (1280.0, 720.0));
-        let matches = |query| media_query_matches_on_screen(query, frame, screen, 1.0);
+        let matches = |query| media_query_matches_on_screen(query, frame, screen, 1.0, true);
         assert!(matches("(width: 300px) and (device-width: 1280px)"));
         assert!(matches("(device-height >= 700px) and (height < 300px)"));
         assert!(!matches("(max-device-width: 400px)"));

@@ -482,7 +482,7 @@ impl SemanticTree {
             next.text = !role.allows_name_from_content()
                 && !matches!(
                     tag,
-                    "select" | "textarea" | "script" | "style" | "title" | "noscript" | "template"
+                    "select" | "textarea" | "script" | "style" | "title" | "template"
                 )
                 && (!parent.presentational || focusable)
                 && (role != Role::Generic

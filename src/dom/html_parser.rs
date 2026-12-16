@@ -282,7 +282,11 @@ impl DocumentParser {
     /// owner Document, even when the native arena also contains the frame's
     /// ancestors (local HTML c4aab9ee and DOM e4f4f4f0).
     pub(crate) fn for_document(dom: Rc<RefCell<Dom>>, document: NodeId) -> Self {
-        Self::document_stream(dom, document, true, true)
+        let scripting = !dom
+            .borrow()
+            .document_sandbox(document)
+            .contains(crate::http::sandbox::Sandbox::SCRIPTS);
+        Self::document_stream(dom, document, scripting, true)
     }
 
     pub(crate) fn document_stream(
