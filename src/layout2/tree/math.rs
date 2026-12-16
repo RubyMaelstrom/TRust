@@ -14,6 +14,7 @@ fn anonymous(content: Content) -> SharedBox {
         marker: None,
         marker_image: None,
         marker_inside: false,
+        legend: None,
         oof: Vec::new(),
     })
 }
@@ -53,6 +54,7 @@ impl Builder<'_> {
                 marker: None,
                 marker_image: None,
                 marker_inside: false,
+                legend: None,
                 oof,
             }
         } else {
@@ -76,6 +78,7 @@ impl Builder<'_> {
                             marker: None,
                             marker_image: None,
                             marker_inside: false,
+                            legend: None,
                             oof: Vec::new(),
                         }))
                     }
@@ -91,6 +94,7 @@ impl Builder<'_> {
                 marker: None,
                 marker_image: None,
                 marker_inside: false,
+                legend: None,
                 oof,
             }
         };

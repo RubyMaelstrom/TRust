@@ -16,6 +16,8 @@
 //! would flush at "if it had a non-zero bottom border" (the spec's own
 //! definition).
 
+mod fieldset;
+
 use url::Url;
 
 use crate::doc::Form;
@@ -248,6 +250,7 @@ pub(super) fn positioned_complete(fragment: &Frag) -> bool {
 /// (§9.9/Appendix E, css-position-3 §2.2, css-transforms-1 §3).
 #[derive(Clone, Debug)]
 pub(crate) struct PaintFlags {
+    pub legend_gap: Option<Box<fieldset::LegendGap>>,
     pub position: Pos,
     pub overflow: [super::overflow::Overflow; 2],
     /// CSS Lists 3: an outside marker follows the list item's border box,
@@ -326,6 +329,7 @@ impl Default for PaintFlags {
             float: false,
             border_collapsed: false,
             collapsed_borders: None,
+            legend_gap: None,
             column_rules: None,
         }
     }
@@ -374,6 +378,7 @@ pub(super) fn paint_flags(s: &BoxStyle, item: bool) -> PaintFlags {
         // Set on collapsed tables and their cells by table layout.
         border_collapsed: false,
         collapsed_borders: None,
+        legend_gap: None,
         // Set on multi-column containers once their columns are laid.
         column_rules: None,
     }
@@ -573,10 +578,9 @@ pub(crate) struct Flow<'a> {
     pub vp: Vp,
     /// Only full canonical transactions prepare the persistent cache's inputs.
     pub reuse: bool,
-    /// The intrinsic-size memo: (element, is-min-mode) → content px. Pass-
-    /// wide, so nested flex towers query each subtree once per mode.
-    pub imemo:
-        std::cell::RefCell<std::collections::HashMap<(NodeId, bool), super::memo::Intrinsic>>,
+    /// The intrinsic-size memo: (element, is-min-mode, vertical inline
+    /// axis) → content px. Pass-wide for nested intrinsic constraints.
+    pub imemo: std::cell::RefCell<super::intrinsic::IntrinsicMemo>,
     /// Grid container → its USED track sizes in px `(columns, rows)`, recorded
     /// by `grid_content` as it lays each grid. This is the CSSOM "resolved
     /// value" `getComputedStyle` must report for `grid-template-columns`/`-rows`
@@ -1033,7 +1037,6 @@ impl Flow<'_> {
                 }
             }
         }
-        let content_x = x_border + h.bp_l;
         let box_top = cur.preview();
 
         // Definite heights (content-box px). A percentage against an
@@ -1070,6 +1073,27 @@ impl Flow<'_> {
         let max_h = self
             .height_value(&s.max_height, b, bt, bb, cb_h, cb_w)
             .unwrap_or(f32::INFINITY);
+
+        let legend = self.lay_legend(
+            b,
+            h.content_w,
+            spec_h.map(|v| v.clamp(min_h, max_h.max(min_h))),
+            cb_w,
+            &inl,
+        );
+        let spill = legend.as_ref().map_or(0., |legend| legend.spill(TOP));
+        if let Some(legend) = &legend {
+            let left = legend.spill(LEFT);
+            let right = legend.spill(RIGHT);
+            h.bp_l += left;
+            h.bp_r += right;
+            h.content_w = (h.content_w - left - right).max(0.);
+        }
+        let content_x = x_border + h.bp_l;
+        let bt = bt + spill;
+        let spec_h = spec_h.map(|value| (value - spill).max(0.));
+        let min_h = (min_h - spill).max(0.);
+        let max_h = (max_h - spill).max(0.);
 
         // The definite content height children/replaced content resolve
         // percentages against (clamped — §10.5 wants the used basis).
@@ -1857,6 +1881,16 @@ impl Flow<'_> {
         );
         frag.flow.baseline = math_baseline;
         frag.paint.column_rules = column_rules;
+        if let Some(legend) = legend {
+            frag.content_offset[1] += spill;
+            frag.content_size = Some([h.content_w, (frag_h - bt - bb).max(0.)]);
+            if !s.border_box
+                && let Some(css) = &mut frag.css_size
+            {
+                css[0] += legend.spill(LEFT) + legend.spill(RIGHT);
+            }
+            legend.attach(&mut frag, &mut cur.anchors);
+        }
         frag
     }
 
@@ -2702,7 +2736,9 @@ impl Flow<'_> {
         if matches!(
             value,
             Len::MinContent | Len::MaxContent | Len::FitContent | Len::FitContentLimit(_)
-        ) && let Some(height) = b.contained_intrinsic_height()
+        ) && let Some(height) = b
+            .contained_intrinsic_height()
+            .or_else(|| self.vertical_inline_value(value, b, cb_h, bt + bb))
         {
             return Some(height);
         }
@@ -4545,6 +4581,15 @@ impl Flow<'_> {
                     })
             })
             .or_else(|| b.contained_intrinsic_height());
+        let legend = self.lay_legend(b, content_w, def_h, pct_basis, &inl);
+        let spill = legend.as_ref().map_or(0., |legend| legend.spill(TOP));
+        let left = legend.as_ref().map_or(0., |legend| legend.spill(LEFT));
+        let right = legend.as_ref().map_or(0., |legend| legend.spill(RIGHT));
+        let bp_l = bp_l + left;
+        let bp_r = bp_r + right;
+        let bt = bt + spill;
+        content_w = (content_w - left - right).max(0.);
+        let def_h = def_h.map(|height| (height - spill).max(0.));
         let mut cur = Cursor {
             y: bt,
             ..Default::default()
@@ -4898,41 +4943,42 @@ impl Flow<'_> {
             content_h,
             &mut anchors,
         );
-        (
-            Frag {
-                flow: super::clamp::FlowInfo {
-                    baseline,
-                    independent: true,
-                    clamp_container: s.line_clamp.is_some(),
-                    ..Default::default()
-                },
-                node: b.node,
-                x: 0.0,
-                y: 0.0,
-                w: bp_l + content_w + bp_r,
-                h: bt + content_h + bb,
-                border: s.border,
-                css_size: Some(if s.border_box {
-                    [bp_l + content_w + bp_r, bt + content_h + bb]
-                } else {
-                    [content_w, content_h]
-                }),
-                content_size: Some([content_w, content_h]),
-                content_offset: [bp_l, bt],
-                // `item = true`: only flex/grid items and out-of-flow boxes
-                // lay through here, and for the (always-positioned)
-                // out-of-flow ones the item bit can't change the result.
-                paint: PaintFlags {
-                    border_collapsed: collapsed_table(b),
-                    column_rules,
-                    ..paint_flags(s, true)
-                },
-                clip: None,
-                kind: FragKind::Block,
-                children,
+        let mut frag = Frag {
+            flow: super::clamp::FlowInfo {
+                baseline,
+                independent: true,
+                clamp_container: s.line_clamp.is_some(),
+                ..Default::default()
             },
-            anchors,
-        )
+            node: b.node,
+            x: 0.0,
+            y: 0.0,
+            w: bp_l + content_w + bp_r,
+            h: bt + content_h + bb,
+            border: s.border,
+            css_size: Some(if s.border_box {
+                [bp_l + content_w + bp_r, bt + content_h + bb]
+            } else {
+                [content_w + left + right, content_h + spill]
+            }),
+            content_size: Some([content_w, content_h]),
+            content_offset: [bp_l, bt],
+            // `item = true`: only flex/grid items and out-of-flow boxes
+            // lay through here, and for the (always-positioned)
+            // out-of-flow ones the item bit can't change the result.
+            paint: PaintFlags {
+                border_collapsed: collapsed_table(b),
+                column_rules,
+                ..paint_flags(s, true)
+            },
+            clip: None,
+            kind: FragKind::Block,
+            children,
+        };
+        if let Some(legend) = legend {
+            legend.attach(&mut frag, &mut anchors);
+        }
+        (frag, anchors)
     }
 
     /// A replaced flex item's single line at an IMPOSED content width:
@@ -5391,7 +5437,33 @@ impl Flow<'_> {
         // placeholders in place and compact any top-layer removals in the
         // same pass, so each later sibling is moved at most once.
         let content = f.content_box();
+        let mut legend_first = f.paint.legend_gap.is_some();
         f.children.retain_mut(|child| {
+            if std::mem::take(&mut legend_first) {
+                // The anonymous content clip does not contain its
+                // sibling, the rendered legend (HTML Rendering).
+                self.resolve_oof(
+                    child,
+                    child_abs,
+                    child_fixed,
+                    icb,
+                    anchors,
+                    fixed_out,
+                    top_layer_out,
+                    own_clip,
+                    if establishes_abs_cb {
+                        own_clip
+                    } else {
+                        abs_clip
+                    },
+                    if f.paint.cb_fixed {
+                        own_clip
+                    } else {
+                        fixed_clip
+                    },
+                );
+                return true;
+            }
             let child_own_clip = if let FragKind::Oof(b, placeholder) = &child.kind {
                 let (x0, y0) = (child.x, child.y);
                 let flex = placeholder

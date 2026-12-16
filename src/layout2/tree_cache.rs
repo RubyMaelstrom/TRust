@@ -165,6 +165,7 @@ pub(super) fn box_bytes_with(b: &BoxNode, child: &mut dyn FnMut(&SharedBox) -> u
         + super::memo::box_style_bytes(&b.style)
         + b.marker.as_ref().map_or(0, String::capacity)
         + b.marker_image.as_ref().map_or(0, String::capacity)
+        + b.legend.as_ref().map_or(0, &mut *child)
         + b.oof.capacity() * std::mem::size_of::<(usize, SharedBox)>()
         + b.oof.iter().map(|(_, b)| child(b)).sum::<usize>()
         + match &b.content {

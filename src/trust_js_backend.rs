@@ -38086,16 +38086,20 @@ fn host_resolved_grid_tracks<'s>(
     )
 }
 
-fn host_resolved_box_size<'s>(
-    ctx: &mut Ctx<'s>,
-    args: &[Value<'s>],
-    width: bool,
-) -> Option<String> {
+fn host_resolved_box_size<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>], name: &str) -> Option<String> {
     let cache = ensure_host_geom_cache(ctx, "computed-box-size");
-    let id = {
+    let (id, width) = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
-        host_arg_node(&dom, args, 0)?
+        let id = host_arg_node(&dom, args, 0)?;
+        // CSS Logical 1 #logical-property-group and CSSOM #resolved-values:
+        // map the pair in this element's own writing mode after layout.
+        let width = match name {
+            "inline-size" => !dom.inline_axis(id).0,
+            "block-size" => dom.inline_axis(id).0,
+            _ => name == "width",
+        };
+        (id, width)
     };
     let cached = cache.borrow();
     let rect = cached.boxes.get(&id)?;
@@ -38156,8 +38160,10 @@ fn host_computed_style<'s>(
             return Ok(Value::Null);
         }
     }
-    if (name == "width" || name == "height")
-        && let Some(value) = host_resolved_box_size(ctx, args, name == "width")
+    if matches!(
+        name.as_str(),
+        "width" | "height" | "inline-size" | "block-size"
+    ) && let Some(value) = host_resolved_box_size(ctx, args, &name)
     {
         return Ok(ctx.string_from_engine_text(value));
     }
@@ -42877,6 +42883,123 @@ mod tests {
         })()"#
             ),
             "ok"
+        );
+    }
+
+    #[test]
+    fn resolved_logical_box_sizes_follow_each_elements_writing_mode() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<!doctype html><style>
+            section {width:200px;height:100px}
+            div {block-size:50%;inline-size:25%}
+            </style><section><div></div></section>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const el = document.querySelector('div'), s = getComputedStyle(el);
+                    const sizes = () => [s.blockSize, s.inlineSize, s.height, s.width].join('/');
+                    const horizontal = sizes();
+                    el.style.writingMode='vertical-rl';
+                    const vertical = sizes();
+                    el.style.display='none';
+                    return [horizontal,vertical,s.blockSize,s.inlineSize].join(' ');
+                })()"#
+            ),
+            "50px/50px/50px/50px 100px/25px/25px/100px 50% 25%"
+        );
+    }
+
+    #[test]
+    fn fieldset_scrolls_its_content_and_leaves_the_legend_at_the_border() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<!doctype html><style>
+            body,fieldset,legend {padding:0; margin:0}
+            fieldset {overflow:scroll; height:100px; border:10px solid; width:100px}
+            legend {height:40px; width:50px}
+            div {height:400px}
+            </style><fieldset><legend>Title</legend><div></div></fieldset>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const el = document.querySelector('fieldset');
+                    const title = el.firstElementChild, content = el.lastElementChild;
+                    const top = e => e.getBoundingClientRect().top;
+                    const result = [top(title),top(content),el.scrollHeight];
+                    el.scrollTop = 999;
+                    result.push(el.scrollTop,top(title),top(content));
+                    title.style.display='none';
+                    el.scrollTop = 999;
+                    result.push(el.scrollHeight,el.scrollTop,top(content));
+                    return result.join(',');
+                })()"#
+            ),
+            "0,40,400,330,0,-290,400,300,-290"
+        );
+    }
+
+    #[test]
+    fn rounded_border_hit_region_tracks_transforms_and_excludes_its_cut_corners() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<!doctype html><style>
+            html,body {margin:0}
+            section {width:120px;height:100px;border-radius:50%;transform:translateX(50px)}
+            div {width:5px;height:5px}
+            fieldset {margin:0;padding:0;border:10px solid;width:80px;height:80px;border-radius:60px}
+            </style><section><div></div></section><fieldset></fieldset>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const hit = (x,y) => document.elementFromPoint(x,y).localName;
+                    const names = [hit(60,10),hit(110,10),hit(52,2),hit(10,110),hit(50,110)];
+                    const section = document.querySelector('section');
+                    names.push(document.elementsFromPoint(52,2).includes(section));
+                    section.style.borderRadius='0';
+                    names.push(hit(60,10));
+                    return names.join(',');
+                })()"#
+            ),
+            "body,section,div,body,fieldset,false,section"
+        );
+    }
+
+    #[test]
+    fn vertical_intrinsic_inline_size_includes_legend_and_block_margins() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            r#"<!doctype html><style>
+            fieldset {writing-mode:vertical-lr;height:0;width:0}
+            legend {height:80px;margin-block:0;margin-inline:20px;padding:0}
+            div {width:100px;height:100px}
+            </style><fieldset><legend></legend><div></div></fieldset>"#,
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                    const el = document.querySelector('fieldset'), s = getComputedStyle(el);
+                    const result = [s.inlineSize, s.height];
+                    el.firstElementChild.remove();
+                    el.style.writingMode='vertical-rl';
+                    result.push(s.inlineSize,s.height,s.width);
+                    el.style.minInlineSize='5px';
+                    result.push(s.height);
+                    return result.join(',');
+                })()"#
+            ),
+            "120px,120px,100px,100px,0px,5px"
         );
     }
 

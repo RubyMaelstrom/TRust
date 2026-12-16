@@ -318,13 +318,7 @@ impl ScrollTree {
             let bounds = if viewport {
                 fragment.content_box()
             } else {
-                let [top, right, bottom, left] = fragment.border;
-                CssRect::new(
-                    fragment.x + left,
-                    fragment.y + top,
-                    (fragment.w - left - right).max(0.),
-                    (fragment.h - top - bottom).max(0.),
-                )
+                fragment.scroll_padding_box()
             };
             content = self.link(
                 border,
@@ -447,7 +441,26 @@ impl ScrollTree {
             child.root = fragment.children.first().map_or(NO_NODE, |f| f.node);
             child.viewport_source = viewport_overflow_source_for(dom, child.root);
         }
-        for fragment in &fragment.children {
+        if fragment.paint.legend_gap.is_some()
+            && let Some(legend) = fragment.children.first()
+        {
+            let outer = Space {
+                containing_block: fragment.node,
+                ..border
+            };
+            let mut legend_context = Context {
+                normal: outer,
+                ..child
+            };
+            if fragment.paint.cb_abs {
+                legend_context.absolute = outer;
+            }
+            if fragment.paint.cb_fixed {
+                legend_context.fixed = outer;
+            }
+            self.walk(dom, legend, legend_context, constraints);
+        }
+        for fragment in fragment.scroll_children() {
             self.walk(dom, fragment, child, constraints);
         }
     }

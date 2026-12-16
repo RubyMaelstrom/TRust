@@ -1264,7 +1264,8 @@ fn is_carousel(dom: &TerminalPaintModel, f: &Frag, cw: f32) -> bool {
     if !dom.is_hscroll_container(f.node) {
         return false;
     }
-    let pad_right = f.x + f.w - f.border[RIGHT];
+    let port = f.scroll_padding_box();
+    let pad_right = port.x + port.width;
     content_right_px(f, cw) > pad_right + 0.5
 }
 
@@ -1278,7 +1279,7 @@ fn is_carousel(dom: &TerminalPaintModel, f: &Frag, cw: f32) -> bool {
 /// (CSS Overflow L3 §2 scrollable overflow), not only a row of overflowing
 /// child boxes.
 fn content_right_px(f: &Frag, _cw: f32) -> f32 {
-    f.children
+    f.scroll_children()
         .iter()
         .map(|c| match &c.kind {
             FragKind::Line(line) => {
@@ -1315,11 +1316,16 @@ fn paint_carousel(
     alpha: &HashMap<String, bool>,
     composites: &mut Composites,
 ) {
-    let pad_x = f.x + f.border[LEFT];
-    let pad_w = (f.w - f.border[LEFT] - f.border[RIGHT]).max(0.0);
+    let port = f.scroll_padding_box();
+    let (pad_x, pad_w) = (port.x, port.width);
+    let band_y = if f.paint.legend_gap.is_some() {
+        port.y
+    } else {
+        f.y
+    };
     // Band geometry in the CURRENT frame (0,0 at the document level; a parent
     // region's origin when this strip is a shelf nested inside that region).
-    let start_row = ((f.y - oy) / ch).round().max(0.0) as usize;
+    let start_row = ((band_y - oy) / ch).round().max(0.0) as usize;
     let band_left = ((pad_x - ox) / cw).round().max(0.0) as usize;
     let scrollport = (pad_w / cw).round().max(1.0) as usize; // the visible band
     // The strip's scrollable extent (widest child right edge — a LINE box
@@ -1327,6 +1333,7 @@ fn paint_carousel(
     // scrolls its long lines, not only wide child boxes), strip-relative.
     let content_right = content_right_px(f, cw);
     let strip_w = (((content_right - pad_x) / cw).round().max(1.0)) as usize;
+    let legend = take_static_legend(f);
     // Snapping: only when the container declares an inline-axis scroll-snap-type
     // (x / inline / both). Its snap positions come from the cards' own
     // scroll-snap-align.
@@ -1356,10 +1363,11 @@ fn paint_carousel(
     // rows (the document, or the parent region's buffer).
     let strip_cols = ((content_right - ox) / cw).round().max(1.0) as usize;
     let mut ops = Vec::new();
-    let line_rows = line_row_map(dom, f, ox, f.y, cw, ch, strip_cols);
-    build_sc(dom, f, &mut ops, cw, ch, ox, f.y, links, &line_rows);
+    let line_rows = line_row_map(dom, f, ox, band_y, cw, ch, strip_cols);
+    build_sc(dom, f, &mut ops, cw, ch, ox, band_y, links, &line_rows);
     let strip = composite(ops, strip_cols, alpha, composites);
     f.children.clear();
+    f.children.extend(legend);
     let end = start_row + strip.len();
     splices.push((start_row, strip));
     let live_node = dom.live_node(f.node);
@@ -1464,13 +1472,20 @@ fn is_scroll_region(dom: &TerminalPaintModel, f: &Frag) -> bool {
     // Scrollable overflow: a descendant border box reaches past the padding
     // box's bottom edge (CSSOM View: the scrolling area's bottom is the
     // bottom-most of the padding edge and the descendants' margin edges).
-    let pad_bottom = f.y + f.h - f.border[BOTTOM];
+    let port = f.scroll_padding_box();
+    let pad_bottom = port.y + port.height;
     let content_bottom = f
-        .children
+        .scroll_children()
         .iter()
         .map(Frag::max_bottom)
         .fold(f32::MIN, f32::max);
     content_bottom > pad_bottom + 0.5
+}
+
+/// Leave the legend in the main paint pass. Only the anonymous
+/// content box is extracted into the terminal's region or carousel.
+fn take_static_legend(f: &mut Frag) -> Option<Frag> {
+    (f.paint.legend_gap.is_some() && !f.children.is_empty()).then(|| f.children.remove(0))
 }
 
 /// Paint one scroll region's subtree into its buffer at the scrollport width,
@@ -1493,10 +1508,9 @@ fn paint_region(
     alpha: &HashMap<String, bool>,
     composites: &mut Composites,
 ) -> Region {
-    let pad_x = f.x + f.border[LEFT];
-    let pad_y = f.y + f.border[TOP];
-    let pad_w = (f.w - f.border[LEFT] - f.border[RIGHT]).max(0.0);
-    let pad_h = (f.h - f.border[TOP] - f.border[BOTTOM]).max(0.0);
+    let port = f.scroll_padding_box();
+    let (pad_x, pad_y, pad_w, pad_h) = (port.x, port.y, port.width, port.height);
+    let legend = take_static_legend(f);
     // Band geometry in the CURRENT frame (the parent buffer, or the document).
     let start_row = ((pad_y - oy) / ch).round().max(0.0) as usize;
     let left = ((pad_x - ox) / cw).round().max(0.0) as usize;
@@ -1543,6 +1557,7 @@ fn paint_region(
     let content_h = buffer.len(); // scrollHeight
     // Empty the frag: the main pass now leaves `height` blank rows for the band.
     f.children.clear();
+    f.children.extend(legend);
     // The page's own scrollTop signal is canonical CSS-pixel DOM state. This
     // terminal adapter converts it to rows here, then clamps it to
     // [0, scrollHeight − clientHeight] (CSSOM View). Its `data-trust-node`

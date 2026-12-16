@@ -1303,6 +1303,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
         border_collapsed,
         collapsed_borders,
         column_rules,
+        legend_gap,
     } = a;
     *position == b.position
         && *overflow == b.overflow
@@ -1329,6 +1330,7 @@ fn paint_flags_eq(a: &super::super::flow::PaintFlags, b: &super::super::flow::Pa
             _ => false,
         }
         && opt_arc_eq(column_rules, &b.column_rules)
+        && *legend_gap == b.legend_gap
 }
 
 /// Every node a fragment's paint can name: the roots of all its Dom reads.

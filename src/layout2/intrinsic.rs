@@ -16,7 +16,7 @@
 //! Results are CONTENT-box px, memoized per (element, mode); anonymous
 //! boxes are cheap composites of memoized elements.
 
-use crate::layout2::{NO_NODE, Units};
+use crate::layout2::{NO_NODE, NodeId, Units};
 
 use super::flow::Flow;
 use super::inline::{AtomBoxSize, Ifc, compressible_control, media_label, media_source};
@@ -35,7 +35,141 @@ pub(crate) enum IMode {
     Max,
 }
 
+pub(super) type IntrinsicMemo =
+    std::collections::HashMap<(NodeId, bool, bool), super::memo::Intrinsic>;
+
 impl Flow<'_> {
+    /// CSS Writing Modes 4 #dimension-mapping and CSS Sizing 3 §5.
+    /// In vertical flow a block's intrinsic inline size constrains its
+    /// physical height. Probe text along the inline axis, and keep these
+    /// results distinct from the column widths used by intrinsic_w.
+    pub(super) fn vertical_inline_value(
+        &self,
+        value: &Len,
+        b: &BoxNode,
+        basis: Option<f32>,
+        edges: f32,
+    ) -> Option<f32> {
+        b.style.vertical?;
+        if !(matches!(&b.content, Content::Blocks(_)) || self.vertical_text(b)) {
+            return None;
+        }
+        let size = |mode| self.vertical_inline_intrinsic(b, mode, &InlineStyle::root());
+        match value {
+            Len::MinContent => Some(size(IMode::Min)),
+            Len::MaxContent => Some(size(IMode::Max)),
+            Len::FitContent | Len::FitContentLimit(_) => {
+                let s = &b.style;
+                let limit = match value {
+                    Len::FitContentLimit(l) => l
+                        .resolve(basis)
+                        .map(|v| v - if s.border_box { edges } else { 0. }),
+                    _ => basis.map(|v| {
+                        v - edges
+                            - s.margin[0].resolve(basis).unwrap_or(0.)
+                            - s.margin[2].resolve(basis).unwrap_or(0.)
+                    }),
+                };
+                let max = size(IMode::Max);
+                Some(limit.map_or(max, |v| v.min(max).max(size(IMode::Min))))
+            }
+            _ => None,
+        }
+    }
+
+    fn vertical_inline_intrinsic(&self, b: &BoxNode, mode: IMode, parent: &InlineStyle) -> f32 {
+        if let Some(height) = b.contained_intrinsic_height() {
+            return height;
+        }
+        let key = (b.node, mode == IMode::Min, true);
+        if b.node != NO_NODE
+            && let Some(hit) = self.imemo.borrow().get(&key)
+        {
+            self.dom
+                .layout_cache
+                .borrow_mut()
+                .replay_inputs(&hit.inputs);
+            return hit.value;
+        }
+        let inputs = super::memo::ReadScope::new(self.dom, self.reuse && b.node != NO_NODE);
+        let here = InlineStyle::for_box(self.dom, b.node, &b.style, parent, self.base);
+        let contribution = |child: &BoxNode| {
+            let s = &child.style;
+            if s.position.out_of_flow() {
+                return 0.;
+            }
+            // #cyclic-percentage-contribution. A percentage in the
+            // preferred/maximum size is indefinite. Resolve a cyclic
+            // minimum, padding and margins against zero.
+            let margins = [0, 2]
+                .map(|i| s.margin[i].resolve(Some(0.)).unwrap_or(0.))
+                .iter()
+                .sum::<f32>();
+            let edges = [0, 2]
+                .map(|i| s.border[i] + s.padding[i].resolve(Some(0.)).unwrap_or(0.).max(0.))
+                .iter()
+                .sum::<f32>();
+            let content = |v: f32| (v - if s.border_box { edges } else { 0. }).max(0.);
+            let resolve = |l: &Len, basis| match l {
+                Len::MinContent => Some(self.vertical_inline_intrinsic(child, IMode::Min, &here)),
+                Len::MaxContent => Some(self.vertical_inline_intrinsic(child, IMode::Max, &here)),
+                _ => l.resolve(basis).map(content),
+            };
+            let min = resolve(&s.min_height, Some(0.)).unwrap_or(0.);
+            let max = resolve(&s.max_height, None)
+                .unwrap_or(f32::INFINITY)
+                .max(min);
+            let inner = resolve(&s.height, None)
+                .unwrap_or_else(|| self.vertical_inline_intrinsic(child, mode, &here));
+            inner.clamp(min, max) + edges + margins
+        };
+        let mut value = match &b.content {
+            Content::Blocks(kids) => kids
+                .iter()
+                .map(|child| contribution(child))
+                .fold(0.0f32, f32::max),
+            Content::Inlines(inls) if self.vertical_text(b) => {
+                let cap = if mode == IMode::Min {
+                    0.01
+                } else {
+                    PROBE_MAX_PX
+                };
+                let mut ifc = Ifc::new(
+                    self.dom,
+                    self.base,
+                    self.images,
+                    self.forms,
+                    self.vp,
+                    cap,
+                    None,
+                    Align2::Left,
+                    self.indent_px(super::style::TextSource::of(&here), 0.),
+                    None,
+                    &[],
+                );
+                ifc.mark_sideways();
+                ifc.mark_measuring(mode == IMode::Min);
+                ifc.run(inls, &here);
+                ifc.finish()
+                    .0
+                    .iter()
+                    .map(|line| line.width)
+                    .fold(0.0f32, f32::max)
+            }
+            _ => 0.,
+        };
+        if let Some(legend) = &b.legend {
+            value = value.max(contribution(legend));
+        }
+        let inputs = inputs.finish();
+        if b.node != NO_NODE {
+            self.imemo
+                .borrow_mut()
+                .insert(key, super::memo::Intrinsic { value, inputs });
+        }
+        value
+    }
+
     /// CSS Sizing 3/4 #sizing-values. Intrinsic keywords name content-box
     /// sizes; the argument of fit-content() resolves like a specified size,
     /// including box-sizing, before applying its min/max-content bounds.
@@ -161,7 +295,10 @@ impl Flow<'_> {
         if independent
             && b.node != NO_NODE
             && height.is_none()
-            && let Some(hit) = self.imemo.borrow().get(&(b.node, mode == IMode::Min))
+            && let Some(hit) = self
+                .imemo
+                .borrow()
+                .get(&(b.node, mode == IMode::Min, false))
         {
             self.dom
                 .layout_cache
@@ -180,7 +317,7 @@ impl Flow<'_> {
             if height.is_none() {
                 self.imemo
                     .borrow_mut()
-                    .insert((b.node, mode == IMode::Min), value);
+                    .insert((b.node, mode == IMode::Min, false), value);
             }
             return width;
         }
@@ -204,7 +341,7 @@ impl Flow<'_> {
         if independent && b.node != NO_NODE && height.is_none() {
             self.imemo
                 .borrow_mut()
-                .insert((b.node, mode == IMode::Min), value);
+                .insert((b.node, mode == IMode::Min, false), value);
         }
         v
     }
@@ -236,7 +373,7 @@ impl Flow<'_> {
         {
             return 0.0;
         }
-        match &b.content {
+        let width = match &b.content {
             Content::Math(m) => self.math_width(b, m, &here),
             Content::RubyColumn(levels) => self.ruby_width(levels, &here),
             Content::Blocks(kids) => kids
@@ -368,6 +505,13 @@ impl Flow<'_> {
                 }
             }
             Content::Table(tb) => self.table_intrinsic(tb, b, mode, &here),
+        };
+        // HTML #the-fieldset-and-legend-elements: the rendered legend
+        // and the anonymous content box contribute independently.
+        if let Some(legend) = &b.legend {
+            width.max(self.contribution(legend, mode, &here, basis))
+        } else {
+            width
         }
     }
 

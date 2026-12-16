@@ -77,7 +77,8 @@ fn collect_in<'f, 's>(
                     && Some(ancestor.node) != page.overflow_source
             })
         });
-        let [x_view, y_view] = scrolls.map(|scroll| scroll.map_or(page.viewport, padding_box));
+        let [x_view, y_view] =
+            scrolls.map(|scroll| scroll.map_or(page.viewport, Frag::scroll_padding_box));
         let viewport = CssRect::new(x_view.x, y_view.y, x_view.width, y_view.height);
         let parent = ancestors
             .iter()
@@ -96,7 +97,7 @@ fn collect_in<'f, 's>(
             // height. Use its scrollable content edges for a sticky child;
             // using the scrollport here makes headers unstick after only
             // one screen. Insets still resolve against `viewport` above.
-            let padding = padding_box(parent);
+            let padding = parent.scroll_padding_box();
             let left = area.left as f32 + (cb.x - padding.x).max(0.);
             let top = area.top as f32 + (cb.y - padding.y).max(0.);
             let right = (area.left + area.width) as f32
@@ -196,22 +197,17 @@ fn collect_in<'f, 's>(
             );
         }
     } else {
+        if fragment.paint.legend_gap.is_some()
+            && let Some(legend) = fragment.children.first()
+        {
+            collect_in(dom, legend, vp, page, ancestors, result, scrolling);
+        }
         ancestors.push(fragment);
-        for child in &fragment.children {
+        for child in fragment.scroll_children() {
             collect_in(dom, child, vp, page, ancestors, result, scrolling);
         }
         ancestors.pop();
     }
-}
-
-fn padding_box(fragment: &Frag) -> CssRect {
-    let [top, right, bottom, left] = fragment.border;
-    CssRect::new(
-        fragment.x + left,
-        fragment.y + top,
-        (fragment.w - left - right).max(0.),
-        (fragment.h - top - bottom).max(0.),
-    )
 }
 
 #[cfg(test)]

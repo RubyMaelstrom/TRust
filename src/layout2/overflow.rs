@@ -11,13 +11,7 @@ use std::collections::HashMap;
 /// visible area of descendants, never the layout size or scroll range.
 /// The same rectangle is used for flow, painting and pointer clipping.
 pub(super) fn clip_edge(dom: &Dom, f: &Frag, axes: [Overflow; 2]) -> CssRect {
-    let [top, right, bottom, left] = f.border;
-    let padding = CssRect::new(
-        f.x + left,
-        f.y + top,
-        (f.w - left - right).max(0.),
-        (f.h - top - bottom).max(0.),
-    );
+    let padding = f.scroll_padding_box();
     let Some(value) = dom.computed_value_resolved(f.node, "overflow-clip-margin") else {
         return padding;
     };
@@ -30,6 +24,7 @@ pub(super) fn clip_edge(dom: &Dom, f: &Frag, axes: [Overflow; 2]) -> CssRect {
     let scrolling = axes.iter().any(|axis| axis.scrollable());
     let bounds = match origin {
         "border-box" if scrolling => return padding,
+        "border-box" if f.paint.legend_gap.is_some() => padding,
         "border-box" => CssRect::new(f.x, f.y, f.w, f.h),
         "content-box" => f.content_box(),
         _ => padding,
@@ -335,26 +330,14 @@ impl ScrollAreas {
             return Edge::point(0., 0.);
         }
         let frame = f.node != NO_NODE && dom.is_child_viewport(f.node);
-        let [top, right, bottom, left] = f.border;
         let content = f.content_box();
-        let (x, y, end) = if frame {
-            (
-                content.x,
-                content.y,
-                Edge::rect(
-                    content.x,
-                    content.y,
-                    content.x + content.width,
-                    content.y + content.height,
-                ),
-            )
+        let viewport = if frame {
+            content
         } else {
-            (
-                f.x + left,
-                f.y + top,
-                Edge::rect(f.x + left, f.y + top, f.x + f.w - right, f.y + f.h - bottom),
-            )
+            f.scroll_padding_box()
         };
+        let (x, y) = (viewport.x, viewport.y);
+        let end = Edge::rect(x, y, x + viewport.width, y + viewport.height);
         if self.text_controls
             && let FragKind::Line(line) = &f.kind
             && !line.sideways
@@ -368,7 +351,15 @@ impl ScrollAreas {
         let mut area = end;
         let mut flow_end = Edge::point(content.x, content.y);
         let mut pending = Vec::new();
-        for child in &f.children {
+        // The rendered legend is a sibling of the scrolling box. Its
+        // overflow contributes to the parent even with overflow:hidden.
+        let legend = f
+            .paint
+            .legend_gap
+            .as_ref()
+            .and_then(|_| f.children.first())
+            .map(|child| self.walk(dom, child, viewport_source, false, &mut pending));
+        for child in f.scroll_children() {
             let edge = self.walk(dom, child, viewport_source, false, &mut pending);
             area.union(edge);
             if !child.paint.position.out_of_flow() && (edge.0 != 0. || edge.1 != 0.) {
@@ -437,6 +428,9 @@ impl ScrollAreas {
                 area.1 = end.1;
                 area.3 = end.3;
             }
+        }
+        if let Some(edge) = legend {
+            area.union(edge);
         }
         // A child's border box also contributes independently of its clipped
         // scrollable overflow. The box's own scrolling area excludes borders.

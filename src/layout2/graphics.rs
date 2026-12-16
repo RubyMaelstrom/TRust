@@ -512,6 +512,20 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// CSS Backgrounds 3 #corner-clipping. The border shape limits
+    /// pointer hits on the box itself. Keep overflow-visible descendants
+    /// independent, and share the clip with both hit-test paths.
+    fn push_box_hit(&mut self, hit: HitRegion, shape: PaintShape) {
+        let rounded = matches!(shape, PaintShape::RoundedRect { .. });
+        if rounded {
+            self.commands.push(DisplayCommand::PushClip(shape));
+        }
+        self.commands.push(DisplayCommand::HitRegion(hit));
+        if rounded {
+            self.commands.push(DisplayCommand::PopClip);
+        }
+    }
+
     // HTML #image-map-processing-model. Areas have no CSS boxes of
     // their own. Put their hit regions in the image's transform and clip
     // stacks in reverse tree order. The earliest matching one wins even
@@ -898,7 +912,7 @@ impl<'a> Builder<'a> {
             let viewport = if nested_viewport {
                 fragment.content_box()
             } else {
-                padding_box(fragment)
+                fragment.scroll_padding_box()
             };
             if tag == Some("textarea") {
                 if let Some((_, piece)) = super::control_piece(fragment, node) {
@@ -1092,7 +1106,7 @@ impl<'a> Builder<'a> {
 
     fn collect_marquees(&mut self, fragment: &Frag) {
         if fragment.node != NO_NODE && self.dom.tag_name(fragment.node) == Some("marquee") {
-            let viewport = padding_box(fragment);
+            let viewport = fragment.scroll_padding_box();
             let content = marquee_content_bounds(fragment).unwrap_or(viewport);
             let behavior = match self
                 .dom
@@ -2425,6 +2439,8 @@ fn paint_fragment_in_scope(
         }
     }
     if let Some(style) = style.filter(|_| fragment.w > 0.0 && fragment.h > 0.0) {
+        let hit_rect = rect;
+        let rect = fragment.decoration_box();
         let radii = border_radii(builder.dom, style, rect);
         let shape = rounded_shape(rect, radii);
         paint_box_shadows(builder, style, rect, radii, fragment.border, false);
@@ -2545,14 +2561,17 @@ fn paint_fragment_in_scope(
                 None
             };
             builder.note_media_hit(node);
-            builder.commands.push(DisplayCommand::HitRegion(HitRegion {
-                rect,
-                node,
-                scroll_target: builder.hit_scroll_target(clip_node),
-                actor: interaction_actor(builder.dom, node),
-                link,
-                cursor: style.value(builder.dom, "cursor"),
-            }));
+            builder.push_box_hit(
+                HitRegion {
+                    rect: hit_rect,
+                    node,
+                    scroll_target: builder.hit_scroll_target(clip_node),
+                    actor: interaction_actor(builder.dom, node),
+                    link,
+                    cursor: style.value(builder.dom, "cursor"),
+                },
+                shape,
+            );
         }
     }
     if let FragKind::Line(line) = &fragment.kind {
@@ -3334,7 +3353,7 @@ fn paint_fragment_in_scope(
                 };
                 if style_node == NO_NODE || builder.dom.point_hit_testable(style_node) {
                     builder.note_media_hit(node);
-                    builder.push_marquee_content(
+                    builder.push_clipped_marquee_content(
                         node,
                         DisplayCommand::HitRegion(HitRegion {
                             rect,
@@ -3344,6 +3363,7 @@ fn paint_fragment_in_scope(
                             link: piece.item.link.clone(),
                             cursor: cursor_value(builder.dom, style_node),
                         }),
+                        content_clip.clone(),
                     );
                     if !skips_contents
                         && node != NO_NODE
@@ -3480,7 +3500,7 @@ fn paint_atomic_box(
         paint_native_control_surface(&control, radii, builder);
     }
     paint_background_color(builder, &control, style, &shape, None);
-    paint_background_images(&control, shape, builder, None);
+    paint_background_images(&control, shape.clone(), builder, None);
     paint_box_shadows(builder, style, rect, radii, control.border, true);
     paint_borders(&control, radii, builder);
     if native && !builder.content_skipped(node, true) {
@@ -3488,14 +3508,17 @@ fn paint_atomic_box(
         paint_select_indicator(&control, builder);
     }
     if builder.dom.point_hit_testable(node) {
-        builder.commands.push(DisplayCommand::HitRegion(HitRegion {
-            rect,
-            node,
-            scroll_target: builder.hit_scroll_target(node),
-            actor: interaction_actor(builder.dom, node),
-            link,
-            cursor: cursor_value(builder.dom, node),
-        }));
+        builder.push_box_hit(
+            HitRegion {
+                rect,
+                node,
+                scroll_target: builder.hit_scroll_target(node),
+                actor: interaction_actor(builder.dom, node),
+                link,
+                cursor: cursor_value(builder.dom, node),
+            },
+            shape,
+        );
     }
     paint_outline_box(
         builder,
@@ -4898,7 +4921,7 @@ fn paint_background_images_for_style(
     {
         return;
     }
-    let border_box = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
+    let border_box = fragment.decoration_box();
     let padding_box = padding_box_with_style(fragment);
     let content_box =
         content_box_with_style(builder.dom, fragment, padding_box, builder.viewport());
@@ -5574,7 +5597,7 @@ fn paint_background_layer(
     clip: &str,
     paint: impl FnOnce(&mut Builder<'_>, PaintShape) -> bool,
 ) {
-    let rect = CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h);
+    let rect = fragment.decoration_box();
     if !background_clip_has_border_area(clip) {
         if background_clip_has_text(clip) {
             let shape = background_text_shape(fragment, builder.dom);
@@ -5760,11 +5783,12 @@ fn background_box(value: &str, border: CssRect, padding: CssRect, content: CssRe
 
 fn padding_box_with_style(fragment: &Frag) -> CssRect {
     let [top, right, bottom, left] = fragment.border;
+    let rect = fragment.decoration_box();
     CssRect::new(
-        fragment.x + left,
-        fragment.y + top,
-        (fragment.w - left - right).max(0.0),
-        (fragment.h - top - bottom).max(0.0),
+        rect.x + left,
+        rect.y + top,
+        (rect.width - left - right).max(0.0),
+        (rect.height - top - bottom).max(0.0),
     )
 }
 
@@ -6382,6 +6406,21 @@ fn paint_borders(fragment: &Frag, radii: CornerRadii, builder: &mut Builder<'_>)
     paint_border_strokes(fragment, style, radii, None, builder);
 }
 
+/// HTML Rendering #the-fieldset-and-legend-elements. Clip the border
+/// alone. Punch the opening in one winding path so translucent edges and
+/// corners are drawn once, including when inline margins are negative.
+fn push_legend_clip(builder: &mut Builder<'_>, fragment: &Frag, area: CssRect) -> bool {
+    let Some(opening) = fragment.legend_opening(area) else {
+        return false;
+    };
+    let mut path = rounded_contour(area, CornerRadii::default(), false);
+    path.extend(rounded_contour(opening, CornerRadii::default(), true));
+    builder
+        .commands
+        .push(DisplayCommand::PushClip(PaintShape::Path(path)));
+    true
+}
+
 fn paint_border_strokes(
     fragment: &Frag,
     style: PaintStyle,
@@ -6413,10 +6452,12 @@ fn paint_border_strokes(
         },
         |color| [color; 4],
     );
+    let rect = fragment.decoration_box();
+    let clipped = push_legend_clip(builder, fragment, rect);
     paint_border_edges(
         builder,
         BorderEdges {
-            rect: CssRect::new(fragment.x, fragment.y, fragment.w, fragment.h),
+            rect,
             radii,
             widths: fragment.border,
             styles,
@@ -6424,6 +6465,9 @@ fn paint_border_strokes(
         },
         false,
     );
+    if clipped {
+        builder.commands.push(DisplayCommand::PopClip);
+    }
 }
 
 /// css-multicol-1 #column-gaps-and-rules: each rule in the middle of its
@@ -8855,11 +8899,12 @@ fn paint_border_image(fragment: &Frag, style: PaintStyle, builder: &mut Builder<
         }),
         None => [0.0; 4],
     };
+    let rect = fragment.decoration_box();
     let area = CssRect::new(
-        fragment.x - outsets[3],
-        fragment.y - outsets[0],
-        fragment.w + outsets[1] + outsets[3],
-        fragment.h + outsets[0] + outsets[2],
+        rect.x - outsets[3],
+        rect.y - outsets[0],
+        rect.width + outsets[1] + outsets[3],
+        rect.height + outsets[0] + outsets[2],
     );
     // #border-image-slice: an image without natural dimensions, such as a
     // gradient, is sized to the border image area (its default object size).
@@ -8973,6 +9018,7 @@ fn paint_border_image(fragment: &Frag, style: PaintStyle, builder: &mut Builder<
     let (v1, v2) = (st, ih - sb);
     let node = style.node();
     let ratio = builder.dom.device_pixel_ratio().max(f32::EPSILON);
+    let legend_clip = push_legend_clip(builder, fragment, area);
     let draw = |builder: &mut Builder<'_>,
                 source: CssRect,
                 region: CssRect,
@@ -9150,6 +9196,9 @@ fn paint_border_image(fragment: &Frag, style: PaintStyle, builder: &mut Builder<
             (mid_w * across, mid_h * down),
             (horizontal, vertical),
         );
+    }
+    if legend_clip {
+        builder.commands.push(DisplayCommand::PopClip);
     }
     true
 }
@@ -9371,16 +9420,6 @@ fn paint_extent(root: &Frag, fixed: &[Frag], top_layer: &[TopFrag], flow_bottom:
         bounds.1,
         (bounds.2 - bounds.0).max(1.0),
         (bounds.3 - bounds.1).max(1.0),
-    )
-}
-
-fn padding_box(fragment: &Frag) -> CssRect {
-    let [top, right, bottom, left] = fragment.border;
-    CssRect::new(
-        fragment.x + left,
-        fragment.y + top,
-        (fragment.w - left - right).max(0.0),
-        (fragment.h - top - bottom).max(0.0),
     )
 }
 
@@ -9824,6 +9863,47 @@ mod tests {
             let at = (y * 800 + x) * 4;
             [pixels[at], pixels[at + 1], pixels[at + 2]]
         }
+    }
+
+    #[test]
+    fn fieldset_paints_a_static_opening_and_centers_the_start_border() {
+        let pixel = render_pixels(
+            r#"<!doctype html><style>
+            html,body {margin:0; background:white}
+            fieldset,legend {margin:0; padding:0}
+            fieldset {width:100px; height:70px; border:0; border-top:10px solid red; background:lime}
+            legend {width:40px; height:20px; position:relative; left:30px; transform:translateX(5px)}
+            </style><fieldset><legend></legend></fieldset>"#,
+        );
+        assert_eq!(pixel(50, 2), [255; 3]);
+        assert_eq!(pixel(20, 8), [0, 255, 0]);
+        assert_eq!(pixel(50, 8), [255, 0, 0]);
+        assert_eq!(pixel(50, 17), [0, 255, 0]);
+    }
+
+    #[test]
+    fn fieldset_clips_side_borders_and_images_in_the_legend_gap() {
+        let pixel = render_pixels(
+            r#"<!doctype html><style>
+            html,body {margin:0; background:white}
+            fieldset,legend {margin:0; padding:0}
+            fieldset {width:100px; height:70px; border:0; border-left:20px solid red}
+            legend {width:20px; height:20px; margin-left:-20px; transform:rotate(45deg)}
+            </style><fieldset><legend></legend></fieldset>"#,
+        );
+        assert_eq!(pixel(10, 15), [255; 3]);
+        assert_eq!(pixel(10, 25), [255, 0, 0]);
+        let pixel = render_pixels(
+            r#"<!doctype html><style>
+            html,body {margin:0; background:white}
+            fieldset,legend {margin:0; padding:0}
+            fieldset {width:100px; height:80px; border:10px solid black;
+              border-image:linear-gradient(red,red) 10}
+            legend {width:40px; height:5px}
+            </style><fieldset><legend></legend></fieldset>"#,
+        );
+        assert_eq!(pixel(16, 2), [255; 3]);
+        assert_eq!(pixel(60, 2), [255, 0, 0]);
     }
 
     fn render_form_fixture(html: &str) -> (Dom, crate::layout2::GraphicalLayout) {

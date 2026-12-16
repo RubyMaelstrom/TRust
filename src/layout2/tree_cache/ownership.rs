@@ -145,6 +145,9 @@ impl Ownership {
                         + table.cells.capacity() * size_of::<crate::layout2::tree::TableCell>()
                 }
             };
+        if let Some(legend) = &b.legend {
+            self.shared_box(legend, &mut children);
+        }
         for (_, child) in &b.oof {
             self.shared_box(child, &mut children);
         }
@@ -220,6 +223,7 @@ mod tests {
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: vec![],
         })
     }

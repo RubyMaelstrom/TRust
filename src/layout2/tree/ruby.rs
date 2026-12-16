@@ -13,6 +13,7 @@ fn box_node(node: NodeId, style: BoxStyle, content: Content) -> SharedBox {
         marker: None,
         marker_image: None,
         marker_inside: false,
+        legend: None,
         oof: Vec::new(),
     })
 }

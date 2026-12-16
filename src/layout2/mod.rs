@@ -15431,6 +15431,60 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn fieldset_lays_legend_first_against_original_size_and_gives_content_the_remainder() {
+        for display in ["block", "inline-block", "flex", "grid"] {
+            let (dom, boxes) = measure(
+                &format!(
+                    r#"<!doctype html>
+                <style>body{{margin:0}}fieldset{{display:{display};padding:0;margin:0;border:10px solid;width:240px;height:100px}}
+                legend{{width:120px;height:80%;padding:0;margin:auto}}div{{width:100%;height:100%}}</style>
+                <fieldset id=outer><div id=child></div><legend id=legend></legend></fieldset>"#
+                ),
+                60,
+                50,
+            );
+            let outer = rect(&dom, &boxes, "outer");
+            let legend = rect(&dom, &boxes, "legend");
+            let child = rect(&dom, &boxes, "child");
+            assert_eq!(outer.height, 120., "{display} outer");
+            assert_eq!(
+                (
+                    legend.left - outer.left,
+                    legend.top - outer.top,
+                    legend.width,
+                    legend.height
+                ),
+                (70., 0., 120., 80.),
+                "{display} legend"
+            );
+            assert_eq!(
+                (child.top - outer.top, child.height),
+                (80., 30.),
+                "{display} contents"
+            );
+        }
+    }
+
+    #[test]
+    fn fieldset_skips_out_of_flow_legends_and_hoists_the_first_eligible_child_box() {
+        let (dom, boxes) = measure(
+            r#"<!doctype html><style>
+            body{margin:0}fieldset{border:10px solid;padding:12px;margin:0;width:200px}
+            legend{padding:0;width:40px;height:6px}
+        </style><fieldset id=f>
+            <legend style="position:absolute"></legend>
+            <legend style="display:none"></legend>
+            <div style="display:contents"><legend id=l align=right>x</legend></div>
+            <legend id=second></legend></fieldset>"#,
+            50,
+            30,
+        );
+        let legend = rect(&dom, &boxes, "l");
+        assert_eq!((legend.left, legend.top), (182., 2.));
+        assert_eq!(rect(&dom, &boxes, "second").top, 22.);
+    }
+
+    #[test]
     fn fieldset_and_button_used_display_does_not_alter_computed_display() {
         // HTML #the-fieldset-and-legend-elements and #button-layout.
         // Internal table roles generate ordinary flow roots here.

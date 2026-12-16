@@ -141,6 +141,10 @@ pub(crate) type SharedBox = Arc<BoxNode>;
 /// One box in the tree.
 #[derive(Clone, Debug)]
 pub(crate) struct BoxNode {
+    /// HTML #the-fieldset-and-legend-elements. This child participates
+    /// in intrinsic sizing and overlays the block-start border. The
+    /// regular content list represents the anonymous content box.
+    pub legend: Option<SharedBox>,
     /// The generating element (`NO_NODE` for anonymous boxes).
     pub node: NodeId,
     pub style: BoxStyle,
@@ -280,6 +284,7 @@ mod table_contract_tests {
             reuse: false,
             items_parent: false,
             children_are_items: false,
+            excluded_legend: None,
         };
         let root = builder.table(dom.get_by_id("table").unwrap());
         let Content::Table(table) = &root.content else {
@@ -437,6 +442,7 @@ pub(super) fn build_document(
         reuse,
         items_parent: false,
         children_are_items: false,
+        excluded_legend: None,
     };
     match b.element(root) {
         Built::Block(bx) => Some(bx),
@@ -447,6 +453,7 @@ pub(super) fn build_document(
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: Vec::new(),
         })),
         _ => None,
@@ -477,6 +484,7 @@ pub(crate) fn build_at(
         reuse: false,
         items_parent: false,
         children_are_items: false,
+        excluded_legend: None,
     };
     match b.element(boundary) {
         Built::Block(bx) => Some(Arc::unwrap_or_clone(bx)),
@@ -492,6 +500,7 @@ pub(crate) fn build_at(
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: Vec::new(),
         }),
         _ => None,
@@ -605,10 +614,16 @@ struct Builder<'a> {
     items_parent: bool,
     /// The next `children` call builds a flex or grid container's items.
     children_are_items: bool,
+    /// Removed from the fieldset's anonymous content box while that
+    /// box and its generated children are being assembled.
+    excluded_legend: Option<NodeId>,
 }
 
 impl Builder<'_> {
     fn element(&mut self, id: NodeId) -> Built {
+        if self.excluded_legend == Some(id) {
+            return Built::Skip;
+        }
         // CSS Containment 2 #cv-notes makes a top-layer element in hidden
         // contents generate no boxes at all, even for explicit CSSOM reads.
         if self.dom.in_top_layer(id) && self.dom.inside_hidden_contents(id) {
@@ -760,6 +775,7 @@ impl Builder<'_> {
                     marker: None,
                     marker_image: None,
                     marker_inside: false,
+                    legend: None,
                     oof: Vec::new(),
                 },
                 _ => match blockify(disp) {
@@ -782,6 +798,7 @@ impl Builder<'_> {
                     marker: None,
                     marker_image: None,
                     marker_inside: false,
+                    legend: None,
                     oof: Vec::new(),
                 },
                 _ => match blockify(disp) {
@@ -1025,6 +1042,7 @@ impl Builder<'_> {
                 marker: None,
                 marker_image: None,
                 marker_inside: false,
+                legend: None,
                 oof: Vec::new(),
             })),
             Built::Hoist(_) | Built::Skip => None,
@@ -1036,6 +1054,7 @@ impl Builder<'_> {
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: Vec::new(),
         };
         if Pos::of(self.dom, id).out_of_flow() {
@@ -1245,6 +1264,7 @@ impl Builder<'_> {
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: Vec::new(),
         })
     }
@@ -1300,6 +1320,7 @@ impl Builder<'_> {
                     marker: None,
                     marker_image: None,
                     marker_inside: false,
+                    legend: None,
                     oof: Vec::new(),
                 }))
             }
@@ -1310,6 +1331,7 @@ impl Builder<'_> {
                 marker: None,
                 marker_image: None,
                 marker_inside: false,
+                legend: None,
                 oof: Vec::new(),
             }))),
             _ => Built::Inline(Inline::Atom(atom)),
@@ -1330,8 +1352,28 @@ impl Builder<'_> {
         } else {
             (None, None, false)
         };
+        let legend = if tag == "fieldset" && self.dom.is_html_element(id) {
+            self.fieldset_legend(id)
+                .map(|node| self.rendered_legend(node))
+        } else {
+            None
+        };
         self.children_are_items = matches!(disp, Disp::Flex | Disp::Grid);
-        let kids = self.children(id);
+        let kids = if let Some(child) = &legend {
+            let previous = self.excluded_legend.replace(child.node);
+            let old_reuse = self.reuse;
+            // A cached contents/slot projection can still include the
+            // chosen legend and must not be reused across the split.
+            if self.dom.node(child.node).parent != Some(id) {
+                self.reuse = false;
+            }
+            let kids = self.children(id);
+            self.reuse = old_reuse;
+            self.excluded_legend = previous;
+            kids
+        } else {
+            self.children(id)
+        };
         if list {
             self.lists.pop();
         }
@@ -1348,6 +1390,7 @@ impl Builder<'_> {
                 marker,
                 marker_image,
                 marker_inside: inside,
+                legend,
                 oof,
             };
         }
@@ -1359,6 +1402,7 @@ impl Builder<'_> {
             marker_image,
             inside,
         );
+        node.legend = legend;
         if self.dom.has_first_letter_style(id) {
             self.first_letter(id, &mut node.content);
         }
@@ -1381,6 +1425,7 @@ impl Builder<'_> {
                     marker: None,
                     marker_image: None,
                     marker_inside: false,
+                    legend: None,
                     oof: Vec::new(),
                 }))
             } else {
@@ -1422,6 +1467,7 @@ impl Builder<'_> {
                     marker: None,
                     marker_image: None,
                     marker_inside: false,
+                    legend: None,
                     oof: Vec::new(),
                 }));
             } else {
@@ -1453,6 +1499,7 @@ impl Builder<'_> {
                         marker: None,
                         marker_image: None,
                         marker_inside: false,
+                        legend: None,
                         oof: Vec::new(),
                     }));
                 }
@@ -1465,6 +1512,7 @@ impl Builder<'_> {
                         marker: None,
                         marker_image: None,
                         marker_inside: false,
+                        legend: None,
                         oof: Vec::new(),
                     }));
                 }
@@ -1609,14 +1657,12 @@ impl Builder<'_> {
         built
     }
 
-    fn children_inner(&mut self, id: NodeId) -> Vec<Built> {
-        let disclosure = self.dom.tag_name(id) == Some("details")
-            && self.dom.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml");
+    fn child_nodes(&self, id: NodeId) -> Vec<NodeId> {
         // CSS Shadow 1 #flattening precedes CSS Display 3 #box-generation:
         // assigned nodes remain children when contents removes a slot's box.
         // Keep nested slots as nodes so authored display can create a box
         // (or suppress their subtree). Do not flatten away their styles.
-        let child_ids = if let Some(shadow) = self.dom.shadow_root(id) {
+        if let Some(shadow) = self.dom.shadow_root(id) {
             self.dom.children(shadow)
         } else if self.dom.tag_name(id) == Some("slot") {
             let assigned = self.dom.slot_assigned_nodes(id);
@@ -1627,7 +1673,68 @@ impl Builder<'_> {
             }
         } else {
             self.dom.children(id)
+        }
+    }
+
+    /// CSS Shadow 1 #flattening and CSS Display 3 #box-generation. A
+    /// non-box-generating slot or display:contents ancestor can promote
+    /// a legend to be a direct child box of its fieldset.
+    fn fieldset_legend(&self, id: NodeId) -> Option<NodeId> {
+        let mut pending = self.child_nodes(id);
+        pending.reverse();
+        while let Some(node) = pending.pop() {
+            let Some(tag) = self.dom.tag_name(node) else {
+                continue;
+            };
+            if self.dom.is_hidden(node) {
+                continue;
+            }
+            let display = self.dom.effective_display(node);
+            match display.as_deref() {
+                None | Some("none") => continue,
+                Some("contents") => {
+                    pending.extend(self.child_nodes(node).into_iter().rev());
+                }
+                _ if tag == "legend"
+                    && self.dom.is_html_element(node)
+                    && !Pos::of(self.dom, node).out_of_flow()
+                    && self
+                        .dom
+                        .computed_value_resolved(node, "float")
+                        .is_none_or(|f| f == "none") =>
+                {
+                    return Some(node);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn rendered_legend(&mut self, id: NodeId) -> SharedBox {
+        // HTML #the-fieldset-and-legend-elements. Blockify for layout
+        // only. An internal table/ruby role becomes a block container.
+        let mut legend = match self.dom.effective_display(id).as_deref() {
+            Some("flex" | "inline-flex") => self.container(id, Disp::Flex),
+            Some("grid" | "inline-grid") => self.container(id, Disp::Grid),
+            Some("table" | "inline-table") => self.table(id),
+            Some("list-item") => self.container(id, Disp::ListItem),
+            _ => self.container(id, Disp::Block),
         };
+        if legend.style.vertical.is_some() {
+            if legend.style.height.is_auto() {
+                legend.style.height = super::value::Len::FitContent;
+            }
+        } else if legend.style.width.is_auto() {
+            legend.style.width = super::value::Len::FitContent;
+        }
+        Arc::new(legend)
+    }
+
+    fn children_inner(&mut self, id: NodeId) -> Vec<Built> {
+        let disclosure = self.dom.tag_name(id) == Some("details")
+            && self.dom.namespace_uri(id) == Some("http://www.w3.org/1999/xhtml");
+        let child_ids = self.child_nodes(id);
         let mut out = if disclosure {
             self.disclosure_children(id, child_ids)
         } else if !self.items_parent && self.dom.establishes_anonymous_table(id) {
@@ -1718,6 +1825,7 @@ impl Builder<'_> {
                 marker: None,
                 marker_image: None,
                 marker_inside: false,
+                legend: None,
                 oof: Vec::new(),
             };
             if b.style.position.out_of_flow() {
@@ -1739,6 +1847,7 @@ impl Builder<'_> {
                 marker: None,
                 marker_image: None,
                 marker_inside: false,
+                legend: None,
                 oof: Vec::new(),
             }))));
         }
@@ -1781,6 +1890,7 @@ impl Builder<'_> {
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: Vec::new(),
         }))))
     }
@@ -1928,6 +2038,7 @@ impl Builder<'_> {
                 marker,
                 marker_image,
                 marker_inside,
+                legend: None,
                 oof: Vec::new(),
             };
         }
@@ -1942,6 +2053,7 @@ impl Builder<'_> {
                     marker: None,
                     marker_image: None,
                     marker_inside: false,
+                    legend: None,
                     oof: Vec::new(),
                 }));
             } else {
@@ -1966,6 +2078,7 @@ impl Builder<'_> {
             marker,
             marker_image,
             marker_inside,
+            legend: None,
             oof: Vec::new(),
         }
     }
@@ -2101,6 +2214,7 @@ impl Builder<'_> {
             marker: None,
             marker_image: None,
             marker_inside: false,
+            legend: None,
             oof: Vec::new(),
         }
     }
@@ -2178,6 +2292,9 @@ impl Builder<'_> {
     /// 2 §17.2.1). Bootstrap 3's input groups float their `display:
     /// table-cell` text field.
     fn table_child_display(&self, node: NodeId) -> Option<String> {
+        if self.excluded_legend == Some(node) {
+            return None;
+        }
         let floats = || {
             self.dom
                 .computed_value(node, "float")
