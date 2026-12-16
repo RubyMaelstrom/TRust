@@ -5227,10 +5227,9 @@ impl Flow<'_> {
                 y1: content.y + content.height,
             });
         }
-        let x0 = f.x + f.border[LEFT];
-        let y0 = f.y + f.border[TOP];
-        let x1 = (f.x + f.w - f.border[RIGHT]).max(x0);
-        let y1 = (f.y + f.h - f.border[BOTTOM]).max(y0);
+        let edge = super::overflow::clip_edge(self.dom, f, axes);
+        let (x0, y0) = (edge.x, edge.y);
+        let (x1, y1) = (x0 + edge.width, y0 + edge.height);
         Some(Clip {
             x0: if cx { x0 } else { f32::NEG_INFINITY },
             x1: if cx { x1 } else { f32::INFINITY },

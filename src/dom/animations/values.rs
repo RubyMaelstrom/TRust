@@ -14,6 +14,8 @@ use color::{ColorSpaceTag as Space, DynamicColor, HueDirection};
 /// The animation type of a supported property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::dom) enum Kind {
+    /// CSS Overflow 3 #overflow-clip-margin: continuous for matching boxes.
+    ClipMargin,
     /// `<color>`.
     Color,
     /// SVG 2 `<paint>`: interpolable when both endpoints are colors.
@@ -46,6 +48,7 @@ pub(in crate::dom) enum Kind {
 impl Kind {
     pub(in crate::dom) fn of(property: &str) -> Self {
         match property {
+            "overflow-clip-margin" => Self::ClipMargin,
             "color"
             | "background-color"
             | "border-top-color"
@@ -626,6 +629,7 @@ fn mix_filter_list(
 /// A computed keyframe or underlying value, parsed for interpolation.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::dom) enum Value {
+    ClipMargin(&'static str, Linear),
     Color(Color),
     Shadows(Vec<Shadow>),
     Filters(Vec<Filter>),
@@ -643,6 +647,10 @@ impl Value {
     pub(in crate::dom) fn parse(dom: &Dom, id: NodeId, kind: Kind, text: &str, vp: Vp) -> Self {
         let trimmed = text.trim();
         let parsed = match kind {
+            Kind::ClipMargin => {
+                let (edge, length) = crate::dom::clip_margin_parts(trimmed);
+                Linear::parse(dom, id, length, vp).map(|v| Self::ClipMargin(edge, v))
+            }
             Kind::Color | Kind::Paint => Color::parse(dom, id, trimmed).map(Self::Color),
             Kind::Shadow { spread } => {
                 parse_shadows(dom, id, trimmed, spread, vp).map(Self::Shadows)
@@ -708,6 +716,11 @@ impl Value {
                 .map(|filter| filter.css())
                 .collect::<Vec<_>>()
                 .join(" "),
+            Self::ClipMargin(edge, length) => match *edge {
+                "padding-box" => length.css(),
+                _ if length.px == 0. && length.pct == 0. => edge.to_string(),
+                _ => format!("{edge} {}", length.css()),
+            },
             Self::Length(length) => length.css(),
             Self::Positions(layers) => layers
                 .iter()
@@ -875,6 +888,9 @@ fn mix_value_range(
         (Value::Filters(a), Value::Filters(b)) => {
             Value::Filters(mix_filter_list(a, b, t, current, clamp)?)
         }
+        (Value::ClipMargin(a, x), Value::ClipMargin(b, y)) if a == b => {
+            Value::ClipMargin(a, x.mix(*y, t))
+        }
         (Value::Length(a), Value::Length(b)) => {
             let mut value = a.mix(*b, t);
             // CSS Values 4 #combining-range: clamp to the property's range.
@@ -991,6 +1007,9 @@ pub(super) fn compose(base: &Value, effect: &Value, operation: super::Compositio
     };
     match (base, effect) {
         (Value::Number(a), Value::Number(b)) => Value::Number(a + b),
+        (Value::ClipMargin(a, x), Value::ClipMargin(b, y)) if a == b => {
+            Value::ClipMargin(a, linear(*x, *y))
+        }
         (Value::Length(a), Value::Length(b)) => Value::Length(linear(*a, *b)),
         (Value::Positions(a), Value::Positions(b)) => {
             let length = lcm(a.len(), b.len());
@@ -1187,6 +1206,25 @@ mod tests {
         assert_eq!(
             mix(&dom, text, "0 0 2px", "0 0 6px", 0.5),
             "currentcolor 0px 0px 4px"
+        );
+    }
+
+    #[test]
+    fn overflow_clip_margin_interpolates_offsets_only_on_matching_edges() {
+        let dom = dom();
+        let kind = Kind::of("overflow-clip-margin");
+        assert_eq!(
+            mix(&dom, kind, "content-box -10px", "content-box 30px", 0.5),
+            "content-box 10px"
+        );
+        assert_eq!(
+            mix(&dom, kind, "content-box -10px", "content-box 10px", 0.5),
+            "content-box"
+        );
+        assert_eq!(mix(&dom, kind, "10px", "border-box 30px", 0.49), "10px");
+        assert_eq!(
+            mix(&dom, kind, "10px", "border-box 30px", 0.5),
+            "border-box 30px"
         );
     }
 

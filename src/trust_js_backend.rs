@@ -78906,6 +78906,33 @@ mod tests {
     }
 
     #[test]
+    fn intersection_observer_clips_margin_but_keeps_the_root_padding_area() {
+        // Intersection Observer #calculate-intersection-rect-algo applies
+        // the ancestor clip. #update-intersection-observations-algo step 11
+        // still compares targetRect and rootBounds for isIntersecting.
+        let mut engine = platform_engine_with_body();
+        let result = string_value(
+            &mut engine,
+            r#"
+            document.body.innerHTML='<div id="port" style="position:absolute;left:80px;top:80px;overflow:clip;overflow-clip-margin:20px;width:60px;height:60px"><div id="target" style="position:relative;left:-20px;top:-20px;width:100px;height:100px"></div></div>';
+            const target=document.getElementById('target'), port=document.getElementById('port');
+            const obs=new IntersectionObserver(()=>{}, {threshold:0.75});
+            const root=new IntersectionObserver(()=>{}, {root:port});
+            obs.observe(target);root.observe(target);
+            __trust.updateIntersections();
+            const first=obs.takeRecords()[0], rooted=root.takeRecords()[0];
+            port.style.overflowClipMargin='0px';
+            __trust.updateIntersections();
+            const last=obs.takeRecords()[0];
+            [first.intersectionRect.width,first.intersectionRatio,
+             rooted.rootBounds.width,rooted.intersectionRect.width,
+             last.intersectionRect.width,last.intersectionRatio,last.isIntersecting].join('/');
+        "#,
+        );
+        assert_eq!(result, "100/1/60/60/60/0.36/true");
+    }
+
+    #[test]
     fn intersection_observer_samples_transformed_scrollports_for_both_roots() {
         // Intersection Observer #calculate-intersection-rect-algo: clip in
         // the scrollport's own coordinate space. Only the clipped rectangle

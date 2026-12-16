@@ -62,13 +62,25 @@ pub(super) struct ScrollLink {
     viewport: bool,
     pub size: [f32; 2],
     clip_origin: CssPoint,
+    /// Ancestor clipping is independent of the scrollport's size
+    /// and of the padding area used as an explicit observer root.
+    clip: CssRect,
     clip_axes: [bool; 2],
     transform: Affine2d,
+}
+
+impl ScrollLink {
+    /// A textarea's inline content and a nested viewport have their own
+    /// clip. For ordinary scroll containers keep the precise paint clip.
+    pub(super) fn viewport_clip(&self) -> Option<CssRect> {
+        (!self.viewport && self.clip_axes == [true, true]).then_some(self.clip)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Scrollport {
     bounds: CssRect,
+    clip: CssRect,
     overflow: [Overflow; 2],
     viewport: bool,
 }
@@ -152,6 +164,7 @@ impl Scrollport {
     fn empty(viewport: bool) -> Self {
         Self {
             bounds: CssRect::default(),
+            clip: CssRect::default(),
             overflow: [Overflow::Visible; 2],
             viewport,
         }
@@ -248,6 +261,7 @@ impl ScrollTree {
             viewport: port.viewport,
             size: [port.bounds.width, port.bounds.height],
             clip_origin: CssPoint::new(port.bounds.x, port.bounds.y),
+            clip: port.clip,
             clip_axes: port.overflow.map(|value| value != Overflow::Visible),
             transform,
         });
@@ -317,6 +331,11 @@ impl ScrollTree {
                 fragment.node,
                 Scrollport {
                     bounds,
+                    clip: if viewport {
+                        bounds
+                    } else {
+                        super::overflow::clip_edge(dom, fragment, overflow)
+                    },
                     overflow: if viewport {
                         [Overflow::Auto; 2]
                     } else {
@@ -331,17 +350,11 @@ impl ScrollTree {
             self.nodes
                 .insert(fragment.node, NodeSpaces { border, content });
             if context.track_content_visibility && dom.auto_content_visibility(fragment.node) {
-                let [top, right, bottom, left] = fragment.border;
-                let padding_box = CssRect::new(
-                    fragment.x + left,
-                    fragment.y + top,
-                    (fragment.w - left - right).max(0.),
-                    (fragment.h - top - bottom).max(0.),
-                );
-                self.auto_clip_edges.push((
-                    fragment.node,
-                    super::transform::bounds(transform, padding_box),
-                ));
+                // CSS Containment 2 #relevant-to-the-user uses the
+                // paint containment box's overflow clip edge.
+                let edge = super::overflow::clip_edge(dom, fragment, overflow);
+                self.auto_clip_edges
+                    .push((fragment.node, super::transform::bounds(transform, edge)));
             }
         }
         if let FragKind::Line(line) = &fragment.kind {
@@ -557,15 +570,7 @@ impl ScrollTree {
             let transform = self.clip_to_viewport(dom, link, scroll, origin);
             let [_, b, c, _, _, _] = transform.0;
             if polygon.is_none() && b == 0. && c == 0. {
-                let port = super::transform::bounds(
-                    transform,
-                    CssRect::new(
-                        link.clip_origin.x,
-                        link.clip_origin.y,
-                        link.size[0],
-                        link.size[1],
-                    ),
-                );
+                let port = super::transform::bounds(transform, link.clip);
                 let [clip_x, clip_y] = link.clip_axes;
                 rect = overlap(
                     rect,
@@ -581,14 +586,14 @@ impl ScrollTree {
             let inverse = transform.inverse()?;
             let polygon = polygon.get_or_insert_with(|| IntersectionPolygon::new(rect));
             if link.clip_axes[0] {
-                let left = link.clip_origin.x;
-                let right = left + link.size[0];
+                let left = link.clip.x;
+                let right = left + link.clip.width;
                 polygon.clip(|point| inverse.map_point(point).x - left);
                 polygon.clip(|point| right - inverse.map_point(point).x);
             }
             if link.clip_axes[1] {
-                let top = link.clip_origin.y;
-                let bottom = top + link.size[1];
+                let top = link.clip.y;
+                let bottom = top + link.clip.height;
                 polygon.clip(|point| inverse.map_point(point).y - top);
                 polygon.clip(|point| bottom - inverse.map_point(point).y);
             }

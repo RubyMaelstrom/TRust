@@ -103,6 +103,7 @@ fn grammar(property: &str) -> Option<(&'static [Production], bool)> {
         | "aspect-ratio" => (&[NON_NEGATIVE], false),
         // CSS Fonts 4 #font-weight-absolute-values: <number [1,1000]>.
         "font-weight" => (&[FONT_WEIGHT], false),
+        "overflow-clip-margin" => (&[LENGTH], false),
         // CSS Text 3 #tab-size-property.
         "tab-size" => (&[NON_NEGATIVE, NON_NEGATIVE_LENGTH], false),
         // CSS Inline 3 #line-height-property.
@@ -354,6 +355,12 @@ pub(in crate::dom) fn computed(
         property: Some(property),
         independent: false,
     };
+    if property == "overflow-clip-margin" {
+        if wide_keyword(value).is_some() {
+            return Ok(None);
+        }
+        return clip_margin(value, Some(&ctx)).map(Some).ok_or(());
+    }
     if is_contain_intrinsic_longhand(property) {
         if wide_keyword(value).is_some() {
             return Ok(None);
@@ -375,6 +382,68 @@ pub(in crate::dom) fn computed(
         return Ok(Some(if auto { format!("auto {size}") } else { size }));
     }
     rewrite(property, value, &ctx, false, Format::Computed)
+}
+
+/// CSS Overflow 3 #overflow-clip-margin, CSSOM #serialize-a-css-value.
+/// The visual box precedes the length. Omit an initial component only
+/// if the remaining token still describes the same value.
+pub(in crate::dom) fn specified_clip_margin(value: &str) -> Option<String> {
+    clip_margin(value, None)
+}
+
+fn clip_margin(value: &str, context: Option<&Context<'_>>) -> Option<String> {
+    let mut parser = Parser::new(value);
+    let mut edge = None;
+    let mut length = None;
+    while !parser.is_exhausted() {
+        parser.skip_whitespace();
+        if let Ok(id) = parser.try_parse(|p| p.expect_ident_cloned()) {
+            if edge.is_some() {
+                return None;
+            }
+            edge = Some(match id.to_ascii_lowercase().as_str() {
+                "padding-box" => "padding-box",
+                "border-box" => "border-box",
+                "content-box" => "content-box",
+                _ => return None,
+            });
+            continue;
+        }
+        if length.is_some() {
+            return None;
+        }
+        let start = parser.position();
+        let validation = Context::validation();
+        let value = LENGTH
+            .resolve(&mut parser, context.unwrap_or(&validation))
+            .ok()??;
+        let token = parser.slice_from(start).trim();
+        length = Some(if context.is_some() {
+            LENGTH.text(value, Format::Resolved)?
+        } else if token.contains('(') {
+            // At specified-value time keep font and viewport units.
+            // Absolute sums have a single term, but retain calc().
+            if matrix::absolute_units(token) && value.is_finite() {
+                format!("calc({})", LENGTH.text(value, Format::Resolved)?)
+            } else {
+                token.to_owned()
+            }
+        } else if value == 0.0 && token.parse::<f64>().is_ok_and(|n| n == 0.0) {
+            "0px".into()
+        } else {
+            token.to_owned()
+        });
+    }
+    if edge.is_none() && length.is_none() {
+        return None;
+    }
+    let edge = edge.filter(|s| *s != "padding-box");
+    let length = length.as_deref().unwrap_or("0px");
+    Some(match edge {
+        None => length.to_owned(),
+        Some(edge) if length == "0px" => edge.to_owned(),
+        Some(edge) => format!("{edge} {length}"),
+    })
 }
 
 /// CSSOM #resolved-values: a computed value's numbers in their canonical
@@ -531,6 +600,47 @@ pub(in crate::dom) fn has_math_function(text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::dom::cssom::supports;
+
+    #[test]
+    fn overflow_clip_margin_validates_lengths_and_canonicalizes_origin() {
+        for invalid in [
+            "50%",
+            "content-box border-box",
+            "margin-box",
+            "10px 5px",
+            "calc(50% + 10px)",
+            "3",
+        ] {
+            assert!(!supports("overflow-clip-margin", invalid), "{invalid}");
+        }
+        let dom = crate::dom::Dom::parse_document(
+            r#"<!doctype html>
+          <div id=a style="overflow-clip-margin: -3px content-box"></div>
+          <div id=b style="font-size:20px;overflow-clip-margin:padding-box calc(1em - 2px)"></div>
+          <div id=c style="overflow-clip-margin: 0 border-box"></div>
+          <div id=d style="overflow-clip-margin: 7px;overflow-clip-margin: 2%"></div>
+          <input type=image id=e style="overflow-clip-margin: 5px !important">
+          <input type=text id=f style="overflow-clip-margin: content-box !important">
+          <input type=checkbox id=g style="overflow-clip-margin: 3px">
+        "#,
+        );
+        for (id, expected) in [
+            ("a", "content-box -3px"),
+            ("b", "18px"),
+            ("c", "border-box"),
+            ("d", "7px"),
+            ("e", "content-box"),
+            ("f", "0px"),
+            ("g", "3px"),
+        ] {
+            assert_eq!(
+                dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), "overflow-clip-margin")
+                    .as_deref(),
+                Some(expected),
+                "{id}"
+            );
+        }
+    }
 
     #[test]
     fn math_functions_type_check_against_numeric_productions() {

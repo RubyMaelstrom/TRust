@@ -26,6 +26,18 @@ pub(crate) fn non_negative_integer(value: &str) -> Option<u32> {
     input::parse_non_negative_integer(value).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// CSS Overflow 3 #overflow-clip-margin. The specified and computed
+/// serializers put a non-default visual box first and omit zero offsets.
+pub(crate) fn clip_margin_parts(value: &str) -> (&'static str, &str) {
+    for edge in ["content-box", "border-box", "padding-box"] {
+        if let Some(length) = value.strip_prefix(edge) {
+            let length = length.trim_start();
+            return (edge, if length.is_empty() { "0px" } else { length });
+        }
+    }
+    ("padding-box", value)
+}
+
 pub(crate) use properties::{resolved_color, select_css_image, select_image_set_option};
 
 #[cfg(feature = "architecture-diagnostics")]
@@ -22327,6 +22339,7 @@ const PROPS: &[PropDef] = &[
     prop("overflow", false, true),
     prop("overflow-x", false, true),
     prop("overflow-y", false, true),
+    prop("overflow-clip-margin", false, true),
     // CSS Scroll Anchoring #propdef-overflow-anchor. Descendant scroll
     // containers establish their own anchor selection scope.
     prop("overflow-anchor", false, true),
@@ -22535,6 +22548,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         // string. A non-clipping box can have a large scrolling area; scripts
         // must be able to distinguish it from an actual scroll container.
         "overflow" | "overflow-x" | "overflow-y" => Some("visible"),
+        "overflow-clip-margin" => Some("0px"),
         // CSS UI 4 #pointer-events-control / SVG 2 #PointerEventsProp:
         // inherited, initial auto (also for SVG's extended value grammar).
         "pointer-events" => Some("auto"),
@@ -27225,6 +27239,9 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
         return None;
     }
     let value = match k.as_str() {
+        "overflow-clip-margin" if wide_keyword(&value).is_none() => {
+            properties::numeric::specified_clip_margin(&value)?
+        }
         // CSS Display 3 #the-display-properties: a supported multi-keyword
         // value is its legacy single keyword.
         "display" if wide_keyword(&value).is_none() => {

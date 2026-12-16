@@ -67,7 +67,7 @@ pub(crate) fn transform_list_matrix(text: &str) -> Option<([f64; 16], bool)> {
 
 /// Every dimension must be an absolute length or an angle: nothing else can
 /// be resolved without an element (Geometry 1 #dommatrix-parse step 2).
-fn absolute_units(text: &str) -> bool {
+pub(super) fn absolute_units(text: &str) -> bool {
     fn scan<'i>(p: &mut Parser<'i>, depth: usize) -> ParseResult<()> {
         if depth > MAX_DEPTH {
             return Err(cssparser::ParseError::custom(()));

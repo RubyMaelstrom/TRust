@@ -807,7 +807,21 @@ impl<'a> Builder<'a> {
                 .rounded_overflow_clips
                 .get(&id)
                 .cloned()
-                .or_else(|| container.map(|container| PaintShape::Rect(container.viewport)))
+                .or_else(|| {
+                    container.map(|container| {
+                        // The scrollport continues to size the scrolling
+                        // area even when overflow-clip-margin clips earlier.
+                        let viewport = container.viewport;
+                        let bounds = link.viewport_clip().map_or(viewport, |clip| {
+                            let x = clip.x.max(viewport.x);
+                            let y = clip.y.max(viewport.y);
+                            let end_x = (clip.x + clip.width).min(viewport.x + viewport.width);
+                            let end_y = (clip.y + clip.height).min(viewport.y + viewport.height);
+                            CssRect::new(x, y, (end_x - x).max(0.), (end_y - y).max(0.))
+                        });
+                        PaintShape::Rect(bounds)
+                    })
+                })
                 .or_else(|| {
                     self.overflow_clips
                         .get(&id)
@@ -4113,23 +4127,23 @@ fn paint_outline_box(
 /// expanded by `outset`, which grow less where a corner is small for its
 /// box, and stay zero (square) where they are zero.
 fn outset_radii(radii: CornerRadii, edge: CssRect, outset: f32) -> CornerRadii {
+    expanded_radii(radii, edge, [(outset, outset); 4])
+}
+
+fn expanded_radii(radii: CornerRadii, edge: CssRect, offsets: [(f32, f32); 4]) -> CornerRadii {
     CornerRadii {
-        corners: radii.corners.map(|(x, y)| {
-            if outset <= 0. {
-                return ((x + outset).max(0.), (y + outset).max(0.));
-            }
-            let ratio = |radius: f32, length: f32| {
-                if length > 0. { radius / length } else { 0. }
-            };
+        corners: std::array::from_fn(|i| {
+            let (x, y) = radii.corners[i];
+            let ratio = |radius: f32, length: f32| if length > 0. { radius / length } else { 0. };
             let coverage = 2. * ratio(x, edge.width).min(ratio(y, edge.height));
-            let adjust = |radius: f32| {
-                if radius > outset || coverage > 1. {
-                    return radius + outset;
+            let adjust = |radius: f32, outset: f32| {
+                if outset <= 0. || radius > outset || coverage > 1. {
+                    return (radius + outset).max(0.);
                 }
                 let ratio = radius / outset;
                 radius + outset * (1. - (1. - ratio).powi(3) * (1. - coverage.powi(3)))
             };
-            (adjust(x), adjust(y))
+            (adjust(x, offsets[i].0), adjust(y, offsets[i].1))
         }),
     }
 }
@@ -7794,17 +7808,17 @@ fn rectangular_overflow_clip(dom: &Dom, fragment: &Frag) -> Option<Clip> {
     if !x && !y {
         return None;
     }
-    let padding = padding_box(fragment);
+    let clip = super::overflow::clip_edge(dom, fragment, fragment.paint.overflow);
     Some(Clip {
-        x0: if x { padding.x } else { f32::NEG_INFINITY },
+        x0: if x { clip.x } else { f32::NEG_INFINITY },
         x1: if x {
-            padding.x + padding.width
+            clip.x + clip.width
         } else {
             f32::INFINITY
         },
-        y0: if y { padding.y } else { f32::NEG_INFINITY },
+        y0: if y { clip.y } else { f32::NEG_INFINITY },
         y1: if y {
-            padding.y + padding.height
+            clip.y + clip.height
         } else {
             f32::INFINITY
         },
@@ -7831,10 +7845,23 @@ fn rounded_overflow_clip(dom: &Dom, fragment: &Frag) -> Option<PaintShape> {
     if !radii.corners.iter().any(|&(x, y)| x > 0. && y > 0.) {
         return None;
     }
-    // CSS Backgrounds 3 §4.2/§4.3: overflow rounds the padding edge,
-    // unlike a replaced element's own content-edge clip.
-    let padding = padding_box(fragment);
-    Some(rounded_shape(padding, inset_radii(radii, border, padding)))
+    // CSS Overflow 3 #corner-clipping uses the cumulative offset
+    // from each border edge, including asymmetric borders and padding.
+    let clip = super::overflow::clip_edge(dom, fragment, fragment.paint.overflow);
+    let [left, top, right, bottom] = [
+        border.x - clip.x,
+        border.y - clip.y,
+        clip.x + clip.width - border.x - border.width,
+        clip.y + clip.height - border.y - border.height,
+    ];
+    Some(rounded_shape(
+        clip,
+        expanded_radii(
+            radii,
+            border,
+            [(left, top), (right, top), (right, bottom), (left, bottom)],
+        ),
+    ))
 }
 
 fn border_radii(dom: &Dom, style: PaintStyle, rect: CssRect) -> CornerRadii {
@@ -10544,6 +10571,39 @@ mod tests {
             images,
         );
         (dom, layout)
+    }
+
+    #[test]
+    fn overflow_clip_margin_uses_the_visual_box_and_respects_scrollports() {
+        let html = r#"<!doctype html><style>
+        body{margin:0;background:white}
+        div {width:40px;height:20px;overflow:clip; margin:20px; padding:5px;border:5px solid transparent}
+        p {position:relative;z-index:1;margin:-20px;width:80px;height:80px;background:red}
+        #a {overflow-clip-margin:10px}
+        #b {overflow-clip-margin: content-box -3px}
+        #c {overflow:hidden;overflow-clip-margin:10px border-box}
+        #d {overflow:hidden;overflow-clip-margin:content-box}
+        </style>
+        <div id=a><p></p></div><div id=b><p></p></div><div id=c><p></p></div><div id=d><p></p></div>"#;
+        let pixel = render_pixels(html);
+        let red = [255, 0, 0];
+        let white = [255, 255, 255];
+        assert_eq!(pixel(14, 36), white);
+        assert_eq!(pixel(15, 36), red);
+        assert_eq!(pixel(84, 36), red);
+        assert_eq!(pixel(85, 36), white);
+        assert_eq!(pixel(32, 100), white);
+        assert_eq!(pixel(33, 100), red);
+        assert_eq!(pixel(66, 100), red);
+        assert_eq!(pixel(67, 100), white);
+        assert_eq!(pixel(24, 160), white);
+        assert_eq!(pixel(25, 160), red);
+        assert_eq!(pixel(74, 160), red);
+        assert_eq!(pixel(75, 160), white);
+        assert_eq!(pixel(29, 220), white);
+        assert_eq!(pixel(30, 220), red);
+        assert_eq!(pixel(69, 220), red);
+        assert_eq!(pixel(70, 220), white);
     }
 
     #[test]

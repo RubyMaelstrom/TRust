@@ -351,6 +351,15 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
         "grid-row" | "grid-column" => all(value, |p| slash_list(p, 2, grid_line)),
         "grid-area" => all(value, |p| slash_list(p, 4, grid_line)),
         "grid-template-areas" => lower == "none" || crate::layout2::valid_grid_areas(value),
+        "overflow-clip-margin" => all(value, |p| {
+            any_order(
+                p,
+                &mut [
+                    &mut |p: &mut Parser| keyword(p, &["padding-box", "border-box", "content-box"]),
+                    &mut |p: &mut Parser| component(p, Kind::Length, None),
+                ],
+            )
+        }),
         "content-visibility" => matches!(lower.as_str(), "visible" | "hidden" | "auto"),
         "contain" => {
             one_of(&["none", "strict", "content"])

@@ -7,6 +7,50 @@ use super::{Dom, ItemKind, NO_NODE, NodeId, PxRect};
 use crate::render::CssRect;
 use std::collections::HashMap;
 
+/// CSS Overflow 3 #overflow-clip-margin. The clipping edge changes the
+/// visible area of descendants, never the layout size or scroll range.
+/// The same rectangle is used for flow, painting and pointer clipping.
+pub(super) fn clip_edge(dom: &Dom, f: &Frag, axes: [Overflow; 2]) -> CssRect {
+    let [top, right, bottom, left] = f.border;
+    let padding = CssRect::new(
+        f.x + left,
+        f.y + top,
+        (f.w - left - right).max(0.),
+        (f.h - top - bottom).max(0.),
+    );
+    let Some(value) = dom.computed_value_resolved(f.node, "overflow-clip-margin") else {
+        return padding;
+    };
+    let (origin, length) = crate::dom::clip_margin_parts(&value);
+    let px = length
+        .strip_suffix("px")
+        .and_then(|n| n.parse::<f32>().ok())
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.);
+    let scrolling = axes.iter().any(|axis| axis.scrollable());
+    let bounds = match origin {
+        "border-box" if scrolling => return padding,
+        "border-box" => CssRect::new(f.x, f.y, f.w, f.h),
+        "content-box" => f.content_box(),
+        _ => padding,
+    };
+    expanded_edge(bounds, px, scrolling.then_some(padding))
+}
+
+fn expanded_edge(rect: CssRect, offset: f32, limit: Option<CssRect>) -> CssRect {
+    let mut left = rect.x - offset;
+    let mut top = rect.y - offset;
+    let mut right = rect.x + rect.width + offset;
+    let mut bottom = rect.y + rect.height + offset;
+    if let Some(limit) = limit {
+        left = left.max(limit.x);
+        top = top.max(limit.y);
+        right = right.min(limit.x + limit.width);
+        bottom = bottom.min(limit.y + limit.height);
+    }
+    CssRect::new(left, top, (right - left).max(0.), (bottom - top).max(0.))
+}
+
 /// Computed overflow eligibility, independent of whether a frontend offers a
 /// scrollbar. In particular, hidden is programmatically scrollable; clip is
 /// not. CSS Overflow 3 #overflow-control (CSSWG snapshot 81c27f686901).
