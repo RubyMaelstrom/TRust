@@ -20518,6 +20518,8 @@ host_functions! {
     ("__window_message_binding", 2, host_window_message_binding, []),
     ("__trace_challenge_message", 6, challenge_message_trace::call, []),
     ("__window_screen_coordinate", 1, host_window_screen_coordinate, []),
+    ("__bind_window_proxy", 2, host_bind_window_proxy, []),
+    ("__bind_location", 2, host_bind_location, []),
     ("__callback_api", 3, host_callback_api, []),
     ("__listener_realm", 1, host_listener_realm, []),
     ("__html_constructor", 3, host_html_constructor, []),
@@ -21421,6 +21423,34 @@ fn host_listener_realm<'s>(
 /// String timers capture the active ScriptOrModule before entering any
 /// self-hosted frames. Its metadata contains only native immutable data.
 struct TimerOrigin(Option<(String, Option<trust_js::embed::ScriptMetadata>)>);
+
+/// HTML #creating-a-new-browsing-context and #the-windowproxy-exotic-object.
+/// Install this Realm's public global this and, on a navigation, retarget
+/// the same identity before the new Document can run author code. The
+/// prelude passes only private state, never a property read from a page.
+fn host_bind_window_proxy<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let previous = args.first().copied().unwrap_or(Value::Null);
+    let select = args.get(1).copied().unwrap_or(Value::Undefined);
+    ctx.bind_global_forwarder(previous, select)
+        .ok_or_else(|| ctx.make_error("TypeError", "Cannot initialize the WindowProxy"))
+}
+
+/// HTML #location-internal-methods. The identity is tied to this
+/// Window. A retained Location always checks the current observer.
+fn host_bind_location<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let target = args.first().copied().unwrap_or(Value::Null);
+    let select = args.get(1).copied().unwrap_or(Value::Undefined);
+    ctx.bind_object_forwarder(target, select)
+        .ok_or_else(|| ctx.make_error("TypeError", "Cannot initialize the Location"))
+}
 
 /// Capture Web IDL callback context at the native API boundary, BEFORE the receiver Realm's
 /// self-hosted implementation is entered. In particular, otherWindow.setTimeout(boundNative)
@@ -55271,7 +55301,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 316, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 318, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -74790,6 +74820,120 @@ mod tests {
     }
 
     #[test]
+    fn window_proxy_is_the_public_global_and_owns_only_the_frame_indices() {
+        // HTML #windowproxy-getownproperty, #windowproxy-defineownproperty,
+        // #windowproxy-delete, #windowproxy-ownpropertykeys. Web IDL
+        // #named-properties-object-getownproperty handles names separately.
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine, r#"
+            function check(ok, label){ if (!ok) throw Error(label); }
+            const f=document.createElement("iframe"), item=document.createElement("span");
+            item.id="0";
+            document.body.append(item,f);
+            const child=f.contentWindow, named=Object.getPrototypeOf(Window.prototype);
+            check(window[0]===child && named[0]===item && !Object.hasOwn(named,"1"), "indices and names");
+            const desc=Object.getOwnPropertyDescriptor(window,"0");
+            check(desc.value===child && desc.enumerable && !desc.writable && desc.configurable, "descriptor");
+            check(Reflect.ownKeys(window)[0]==="0" && Object.keys(window)[0]==="0", "keys");
+            check(!Reflect.deleteProperty(window,0) && Reflect.deleteProperty(window,1), "delete");
+            check(!Reflect.set(window,0,null) && !Reflect.set(window,1,null), "assign");
+            check(!Reflect.defineProperty(window,1,{value:"x"}) && !Reflect.defineProperty(window,0,{value:"x"}), "define");
+            check(Reflect.set(window,"01",42) && window["01"]===42 && delete window["01"], "non-index");
+            check(Reflect.set(window,4294967295,42) && delete window[4294967295], "max");
+            const properties = ["window","self","frames","globalThis"];
+            const previous = child.eval;
+            for (const key of properties) {
+                check(child[key]===child && previous(key)===child,"global alias "+key);
+            }
+            check(previous("this")===child && previous("(()=>this)()")===child &&
+                child.Function("return this")()===child && previous("document.defaultView")===child,"this");
+            check(child.eval("location")===child.location && child.document.location===child.location,"Location");
+            child.eval("Object.defineProperty(this,'fixed',{value:1})");
+            check(!Object.getOwnPropertyDescriptor(child,"fixed").configurable, "unforgeable");
+            // #initialise-the-document-object reuses the initial blank
+            // Window once on the first same-origin navigation.
+            f.srcdoc="<body>first document"; __trust.hydrateFrames();
+            check(child.fixed===1 && f.contentWindow===child,"initial reuse");
+            f.srcdoc="<body>new document"; __trust.hydrateFrames();
+            check(f.contentWindow===child && child.fixed===undefined && child.eval("this")===child &&
+                previous("this")===child && child.document.defaultView===child, "replacement");
+            f.remove();
+            check(!Object.hasOwn(window,0) && Reflect.deleteProperty(window,0) && window[0]===item, "retire");
+            check(child.closed && child===child.window && child.frameElement===null,"removed");
+        "#,"WindowProxy lifetime").unwrap();
+    }
+
+    #[test]
+    fn window_proxy_is_the_receiver_of_global_accessors_across_replacement() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const f = document.createElement("iframe");
+            document.body.append(f);
+            f.srcdoc="<body>initial"; __trust.hydrateFrames();
+            const w = f.contentWindow;
+            const run = w.eval(`
+                let assigned;
+                const d = document, n = navigator, url = location;
+                Object.defineProperty(Window.prototype, "viaProto", {
+                    get() { return this }, set(v) { assigned = this }
+                });
+                Object.defineProperty(window, "ownGetter", {get() { return this }});
+                () => {
+                    viaProto = 1;
+                    newGlobal = 4;
+                    if (assigned !== window || viaProto !== window || ownGetter !== window)
+                        throw Error("global accessor receiver");
+                    if (document!==d || navigator!==n || location!==url)
+                        throw Error("associated document and platform globals");
+                    if (d!==window.document && (d.defaultView!==null || d.location!==null))
+                        throw Error("retired Document");
+                    return newGlobal;
+                }
+            `);
+            if (run()!==4 || w.newGlobal!==4 || !delete w.newGlobal) throw Error("initial bindings");
+            f.srcdoc="<body>replacement"; __trust.hydrateFrames();
+            if (run()!==4 || "newGlobal" in w || "ownGetter" in w) throw Error("old bindings");
+            "#,
+            "Window receiver",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn window_proxy_indices_follow_container_insertion_and_names_follow_tree_order() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            function check(ok, label) { if (!ok) throw Error(label); }
+            const a = document.createElement("iframe"), b = document.createElement("iframe"),
+                  c = document.createElement("iframe");
+            a.name = b.name = "sibling";
+            document.body.append(a);
+            const first = a.contentWindow;
+            document.body.prepend(b);
+            const second = b.contentWindow;
+            check(length===2 && window[0]===first && frames[1]===second, "prepend");
+            check(window.sibling===second, "first in tree");
+            document.body.insertBefore(c,a);
+            const third = c.contentWindow;
+            check(second.parent[0]===first && window[1]===second && window[2]===third, "insert");
+            a.srcdoc="<p>new</p>"; __trust.hydrateFrames();
+            check(Object.getOwnPropertyDescriptor(window,"0").value===first, "navigate");
+            a.remove();
+            check(length===2 && window[0]===second && window[1]===third && first.closed, "delete");
+            document.body.prepend(a);
+            check(window.sibling===a.contentWindow && frames[2]===a.contentWindow, "reinsert");
+            check(first!==window[2] && Reflect.ownKeys(window).slice(0,3).join()==="0,1,2", "keys");
+            "#,
+            "indexed Window properties",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn iframe_window_proxy_follows_the_active_document_and_origin_until_removal() {
         // HTML #windowproxy, #cross-origin-objects, #destroy-a-child-navigable.
         let mut engine = platform_engine();
@@ -77467,7 +77611,7 @@ mod tests {
         }
         eval(
             &mut engine,
-            "captureFrame.remove(); captureFrame = null; while (__trust.hasPlatformTask()) __trust.runPlatformTask(); /parent-match/.test('parent-match');",
+            "captureFrame.contentWindow.lastMarker = 42; captureFrame.remove(); captureFrame = null; while (__trust.hasPlatformTask()) __trust.runPlatformTask(); /parent-match/.test('parent-match');",
             "native callback iframe removal",
         )
         .unwrap();
@@ -77479,12 +77623,30 @@ mod tests {
             engine.collect_garbage_at_idle();
         }
         assert!(!retired[0].is_cleared(), "borrowed function lost its Realm");
-        for window in &retired[1..] {
+        // #the-windowproxy-exotic-object and ECMA-262 #sec-liveness.
+        // The borrowed function's Realm has the same public global
+        // receiver as the final Window. Its identity is observable without
+        // dereferencing a WeakRef, even after the container is gone.
+        let last = retired.len() - 1;
+        for (index, window) in retired.iter().enumerate().take(last).skip(1) {
             assert!(
                 window.is_cleared(),
-                "unreachable retired Window remained rooted"
+                "unreachable intermediate Window {index} remained rooted"
             );
         }
+        assert!(!retired[last].is_cleared());
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            (() => {
+                const current = borrowedPost.constructor("return this")();
+                return [current.lastMarker, current.closed, current === current.window].join();
+            })()
+        "#
+            ),
+            "42,true,true"
+        );
         assert_eq!(
             string_value(
                 &mut engine,
@@ -77503,8 +77665,8 @@ mod tests {
             engine.collect_garbage_at_idle();
         }
         assert!(
-            retired[0].is_cleared(),
-            "released borrowed function rooted its Realm"
+            retired.iter().all(|window| window.is_cleared()),
+            "released borrowed function rooted an earlier or final Window"
         );
         assert_eq!(string_value(&mut engine, "__trust.takeErrors()"), "");
     }

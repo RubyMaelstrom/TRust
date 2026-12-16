@@ -51,10 +51,15 @@
     body.appendChild(opaque);
     __trust.hydrateFrames(); drain();
     assert(opaque.contentDocument === null, 'data navigation retains the same-origin boundary');
-    // Host-side fixture inspection, not an author-visible cross-origin access.
+    let denied = false;
+    try { void opaque.contentWindow.location.href; } catch (error) { denied = error.name === 'SecurityError'; }
+    assert(denied, 'opaque Location is protected');
+    // Test-only host access. Inspect the committed state in its own
+    // Realm; even a retained Location enforces origin checks on reads.
     const child = opaque.__contentRealmWindow;
-    assert(child.location.href === opaque.src && child.location.origin === 'null', 'opaque text document URL/origin');
-    assert(child.document.contentType === 'text/plain' && child.document.body.textContent === expected, 'data text document');
+    const state = child.eval('[location.href,location.origin,document.contentType,document.body.textContent]');
+    assert(state[0] === opaque.src && state[1] === 'null', 'opaque text document URL/origin');
+    assert(state[2] === 'text/plain' && state[3] === expected, 'data text document');
     const outer = document.createElement('iframe');
     outer.srcdoc = '<body><script>' +
         'window.innerTextFrame = document.createElement("iframe");' +

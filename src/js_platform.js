@@ -3,6 +3,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 (function () {
     "use strict";
     const g = globalThis;
+    // HTML #the-windowproxy-exotic-object. Keep the ordinary Window
+    // private. Installation is the final step of the Realm bootstrap.
+    let publicWindow = g, publicBinding;
+    // Most Window getters receive their own public receiver. A retained
+    // getter from a retired Window must instead resolve the current target.
+    function isOwnWindow(value) {
+        return value === g || value === publicWindow && publicBinding.window === g;
+    }
     const initialNavigationNative = g.__service_worker;
     const initialNavigationStringify = JSON.stringify, initialNavigationParse = JSON.parse;
     const initialNavigationCreate = Object.create, initialNavigationHasOwn = Object.prototype.hasOwnProperty;
@@ -126,7 +134,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (write) windowWriters[name] = write;
         const accessors = {
             ["get " + name]() {
-                if (this === g || this === undefined || this === null) return read();
+                if (this === g || this === publicWindow && publicBinding.window === g || this === undefined || this === null) return read();
                 const target = targetWindow(this, name);
                 const value = trustOf(target).windowReaders[name]();
                 return value && (name === "window" || name === "frames" || name === "self" ||
@@ -352,15 +360,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const childTrust = childWindow && trustOf(childWindow);
         if (childTrust && childTrust !== trust) {
             childTrust.oneShot = trust.oneShot;
-            // Every Window a navigable hosts shares its record, as a
-            // WindowProxy would: a reference kept across navigation still
-            // observes the navigable being destroyed.
+            // Keep the same closed flag across navigations. A fresh
+            // insertion creates both a new navigable and a new proxy.
             const container = internalsFor(frame);
             container.navigableRecord ||= {__proto__:null, closed:false};
-            // A retained method of an old Window may retain its closed
-            // flag, never a later Window of the same browsing context.
-            const record = container.childProxyRecord ||= {__proto__:null, parent:g};
-            record.window = childWindow;
             childTrust.adoptNavigableRecord(container.navigableRecord);
             childTrust.setTimerThrottleFrom(timerThrottleFrom);
             childWindowTrusts.add(childTrust);
@@ -2041,6 +2044,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let frameElementState = realmRootFrame;
     const frameNavigableNames = new WeakMap();
     let navigableNamesRevision = 0;
+    // HTML #windowproxy-getownproperty orders numeric properties by
+    // insertion of the *container*. An object's response can create its
+    // navigable much later. Borrowed DOM methods share the same counter.
+    const frameInsertions = internalsFor(internalSlots).frameInsertions ||= {__proto__:null, next:0};
+    function noteFrameInsertion(element) {
+        const slot = internalsFor(element);
+        if (!slot.frameInsertion) {
+            slot.frameInsertion = ++frameInsertions.next;
+            navigableNamesRevision++;
+        }
+    }
     let topNavigableName = "";
     function navigableName(frame, value, write = false) {
         if (!frame) {
@@ -3095,8 +3109,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // Replacing the active Document destroys every child navigable owned
         // by that Document before the old subtree is unlinked.
-        if (internalsOf(frame).contentDoc) destroyFrameNavigablesIn(internalsOf(frame).contentDoc);
-        if (internalsOf(frame).contentDoc) detachListenerTarget(internalsOf(frame).contentDoc);
+        const previous = internalsOf(frame).contentDoc;
+        if (previous) {
+            destroyFrameNavigablesIn(previous);
+            detachListenerTarget(previous);
+            // HTML #destroy-a-document clears the browsing context.
+            // References to this Document can outlive its active Window.
+            internalsFor(previous).destroyed = true;
+        }
         const old = frameWindowStates.get(frame), next = createWindowState(frame);
         retireWindowState(frame, old, response, next);
         installFrameWindowState(frame, next);
@@ -3150,6 +3170,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (internalsFor(frame).navigableRecord) internalsFor(frame).navigableRecord.closed = true;
         internalsFor(frame).navigableRecord = undefined;
         internalsFor(frame).childProxyRecord = undefined;
+        if (!embeddedTag(frame)) internalsFor(frame).frameInsertion = undefined;
         const discardedWindow = internalsOf(frame).contentRealmWindow;
         trust.detachChildWindow(discardedWindow);
         if (internalsOf(frame).contentDoc) internalsFor(internalsOf(frame).contentDoc).destroyed = true;
@@ -3432,7 +3453,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Web IDL #dfn-create-operation-function. Nullish receivers use
     // the operation's global, which implements EventTarget.
     function eventTargetReceiver(value) {
-        if (value === g || value === null || value === undefined) return g;
+        if (isOwnWindow(value) || value === null || value === undefined) return g;
         if (nodeIds.get(value) !== undefined) return value;
         const slots = internalsOf(value);
         if (eventTargetOwners.get(value) || slots.attrNode) return value;
@@ -3727,7 +3748,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Project Window entries only on return to the calling Realm, just as
     // UIEvent.view and Document.defaultView do.
     function eventTargetFor(caller,target) {
-        if (!target || !caller || caller===g || !windowMessageSlots || !windowMessageState(target)) return target;
+        if (target===g) return publicWindow;
+        if (!target || !caller || !windowMessageSlots || !windowMessageState(target)) return target;
         const owner=trustOf(caller);
         return owner ? owner.windowProxyFor(target) : target;
     }
@@ -3800,7 +3822,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     Object.defineProperty(UIEvent.prototype,"view",{configurable:true,enumerable:true,
         get: makeCallbackAPI((caller, self) => {
             const view = eventMembers(self, UIEvent).view;
-            if (!view || !caller || caller === view) return view;
+            if (view===g) return publicWindow;
+            if (!view || !caller) return view;
             const owner = trustOf(caller);
             return owner ? owner.windowProxyFor(view) : view;
         }, "get view", 0)});
@@ -5207,7 +5230,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             isWindowObject(currentTarget);
         const owner = listenerOwner(callback);
         if (owner && !owner.listenerActive()) return;
-        const receiver = owner && currentTarget === g ? owner.windowProxyFor(currentTarget) : currentTarget;
+        const receiver = currentTarget === g ? publicWindow : currentTarget;
         const returnValue = special
             ? invokeCallback(callback, receiver, [event.message, event.filename, event.lineno, event.colno, event.error], g)
             : invokeCallback(callback, receiver, [event], g);
@@ -5299,7 +5322,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #integration-with-idl / #crossoriginproperties. Only
     // explicitly permitted getters and operations may cross origins.
     function targetWindow(value, accessible = "") {
-        if (value === g || value === null || value === undefined) return g;
+        if (isOwnWindow(value) || value === null || value === undefined) return g;
         const state = windowMessageState(value);
         if (!state) throw new ReceiverTypeError("Expected Window");
         if (!sameOriginDomain(state, messageWindowState) &&
@@ -5354,7 +5377,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const previous = changeCurrent ? listener.swapCurrentEvent(ev) : undefined;
         if (passive) eventSlots.eventPassive = true;
         try {
-            const receiver = owner && cur === g ? owner.windowProxyFor(cur) : cur;
+            const receiver = cur === g ? publicWindow : cur;
             if (frame === trust.__activeFrame) {
                 if (typeof callback === "function" && !owner) invokeCallback(callback, receiver, [ev], source);
                 else listener.callListener(callback, receiver, ev, source);
@@ -6081,6 +6104,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     function createInitialFrameWindow(frame, fireElementLoad, initialURL = null) {
         if (frame && !inNavigableTree(frame)) return null;
+        if (frame) noteFrameInsertion(frame);
         if (!frame || internalsOf(frame).contentRealmWindow || internalsFor(frame).trustInitialAboutBlank)
             return frame && internalsOf(frame).contentRealmWindow || null;
 
@@ -6682,6 +6706,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         destroyFrameNavigable(element);
     }
     function discardEmbedded(element) {
+        internalsFor(element).frameInsertion = undefined;
         const old = embeddedRecords.get(element);
         embeddedRecords.delete(element);
         embeddedElements.delete(element);
@@ -6699,6 +6724,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function queueEmbedded(element, force = false) {
         const tag = htmlElementName(element);
         if ((tag !== "object" && tag !== "embed") || !inNavigableTree(element)) return;
+        noteFrameInsertion(element);
         const id = nodeIds.get(element);
         const enabled = embeddedEligible(element);
         let state = embeddedRecords.get(element);
@@ -7000,7 +7026,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const generation = documentStreamGeneration;
         trust.setDocumentReadiness("complete");
         if (generation !== documentStreamGeneration) return;
-        trust.fire(g.window, "load", false);
+        trust.fire(g, "load", false);
         if (generation !== documentStreamGeneration) return;
         // Opening a writer keeps this Document and its page showing state.
         if (!pageShowing) showPage();
@@ -21674,7 +21700,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // This Realm's own WindowProxy facades for cross-origin child navigables.
     // Pristine intrinsics: a raw Window of another origin must never reach a
     // method that author code could have replaced.
-    const ownWindowFacades = new WeakSet();
     const weakSetAdd = WeakSet.prototype.add, weakSetHas = WeakSet.prototype.has;
     const ProxyConstructor = Proxy, createObject = Object.create;
     function hasChildDocument(frame) {
@@ -21703,12 +21728,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     function containerWindow(element) {
-        // WindowProxy identity belongs to the observer. A child delivering
-        // postMessage must give its parent the parent's view of the source.
-        if (element === realmRootFrame && cfg.parentWindow) {
-            const parent = trustOf(cfg.parentWindow);
-            if (parent && parent !== trust) return parent.containerWindow(element);
-        }
         return messageApply(containerWindowGetter, element, []);
     }
     trust.containerWindow = containerWindow;
@@ -21716,8 +21735,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!hasChildDocument(this)) return null;
         ensureFrameProcessed(this);
         const slot = internalsOf(this);
-        if (slot.childProxyRecord) return childWindowProxy(slot.childProxyRecord);
-        if (slot.contentRealmWindow) return windowForRealm(slot.contentRealmWindow);
+        if (slot.childProxyRecord) return slot.childProxyRecord.view;
+        if (slot.contentRealmWindow) return windowProxyFor(slot.contentRealmWindow);
         // Only the single-Realm fallback (no native Window) needs a facade.
         if (!frameContentSameOrigin(this)) return null;
         if (!internalsOf(this).contentWin) {
@@ -21785,7 +21804,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // must keep the child's Document, Location, and scoped
             // scheduling APIs active for the whole call.
             const facade = internalsOf(this).contentWin;
-            messageApply(weakSetAdd, ownWindowFacades, [facade]);
             messageApply(messageWeakSet, windowMessageSlots, [facade, {
                 resolve() { return windowMessageState(internalsOf(frame).contentRealmWindow); }
             }]);
@@ -21825,7 +21843,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // [LegacyUnforgeable], without a setter to assign through).
             for (const key of ["self", "window"])
                 Object.defineProperty(proxy, key, {value: proxy, writable: true, enumerable: true, configurable: true});
-            messageApply(weakSetAdd, ownWindowFacades, [proxy]);
             messageApply(messageWeakSet, windowMessageSlots, [proxy, {
                 resolve() { return windowMessageState(internalsOf(frame).contentRealmWindow); }
             }]);
@@ -22115,7 +22132,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 !internalsOf(this).frame.isConnected || internalsOf(this).frame.ownerDocument.location === null) return null;
             return trust.__activeFrame === internalsOf(this).frame ? g.location : containerWindow(internalsOf(this).frame).location;
         }
-        return nodeIds.get(this) === topDocumentId ? g.location : null;
+        return nodeIds.get(this) === topDocumentId && !internalsOf(this).destroyed ? g.location : null;
     }
     trust.locationOfDocument = doc => messageApply(documentLocation, doc, []);
     const getDocumentLocation = makeCallbackAPI((caller, self) => {
@@ -22674,8 +22691,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.viewForDocument = function (document) {
         const state = internalsOf(document);
         if (state.destroyed) return null;
-        if (state.frame) return trust.__activeFrame === state.frame ? g : containerWindow(state.frame);
-        return nodeIds.get(document) === topDocumentId ? g : null;
+        if (state.frame) return trust.__activeFrame === state.frame ? publicWindow : containerWindow(state.frame);
+        return nodeIds.get(document) === topDocumentId ? publicWindow : null;
     };
     Object.defineProperty(Document.prototype, "defaultView", {configurable:true, enumerable:true,
         get: makeCallbackAPI((entry, self) => {
@@ -32567,8 +32584,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     // HTML #the-window-object: `window` is [LegacyUnforgeable], `self`
     // [Replaceable]; both return the WindowProxy.
-    defineWindowAttribute("window", "unforgeable", () => g);
-    defineWindowAttribute("self", "replaceable", () => g);
+    defineWindowAttribute("window", "unforgeable", () => publicWindow);
+    defineWindowAttribute("self", "replaceable", () => publicWindow);
     // HTML #dom-window-closed: a destroyed navigable, or a top-level
     // traversable that window.close() is closing.
     defineWindowAttribute("closed", "readonly", () => trust.navigableClosed());
@@ -33272,7 +33289,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const locationReflect = {defineProperty:Reflect.defineProperty, deleteProperty:Reflect.deleteProperty,
         getPrototypeOf:Reflect.getPrototypeOf};
     const locationDefaultHas = Set.prototype.has.bind(locationDefaultKeys);
-    const loc = new ProxyConstructor(locationTarget, {
+    const localLocation = new ProxyConstructor(locationTarget, {
+        __proto__:null,
         defineProperty(target,key,descriptor) {
             return !locationDefaultHas(key) && locationReflect.defineProperty(target,key,descriptor);
         },
@@ -33282,6 +33300,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setPrototypeOf(target,prototype) { return locationReflect.getPrototypeOf(target) === prototype; },
         isExtensible() { return true; },
         preventExtensions() { return false; },
+    });
+    // HTML #location-internal-methods. This Window's Location never
+    // follows a navigation. Recheck origin-domain for every operation
+    // through a retained reference, including expandos and descriptors.
+    const loc = __bind_location(locationTarget, function selectLocation(observer) {
+        if (observer === g || sameOriginDomain(windowMessageState(observer), messageWindowState))
+            return localLocation;
+        const owner = trustOf(observer);
+        if (!owner) throw crossOriginSecurityError();
+        return owner.crossOriginLocation(g);
     });
     internalsFor(loc).locationObject = g;
     windowAttributes.location = loc;
@@ -33518,7 +33546,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // origins still follow every DOM/navigable revision independently.
     let namedEpoch = -1, namedTreeEpoch = -1, namedRevision = -1, namedDocument;
     let namedRecords = [];
-    let namedElements = new Map(), namedFrames = new Map(), windowFrames = [];
+    let namedElements = new Map(), namedFrames = new Map(), treeFrames = [], windowFrames = [];
+    let namesActive = false, indexedRevision = -1;
+    const frameSort = Array.prototype.sort;
+    function insertionOrder(element) { return internalsOf(element).frameInsertion || 0; }
+    function indexedFrames(frames) {
+        // Most documents append their frames. Share the tree-order list
+        // unless a pair is out of order, then sort a private copy once.
+        if (frames.length > 1) {
+            let last = insertionOrder(frames[0]);
+            for (let i=1; i<frames.length; i++) {
+                const order = insertionOrder(frames[i]);
+                if (order < last)
+                    return messageApply(frameSort, copyList(frames), [(a,b) => insertionOrder(a)-insertionOrder(b)]);
+                last = order;
+            }
+        }
+        return frames;
+    }
     const namedCollections = new Map();
     // The index describes one Document. HTML §7.5.1's Window reuse installs a
     // new Document in this Realm; drop the old one's index rather than retain
@@ -33527,11 +33572,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         namedEpoch = namedTreeEpoch = namedRevision = -1;
         namedDocument = undefined;
         namedRecords = [];
-        namedElements = new Map(); namedFrames = new Map(); windowFrames = [];
+        namedElements = new Map(); namedFrames = new Map(); treeFrames = windowFrames = [];
+        namesActive = false; indexedRevision = -1;
     }
     function refreshWindowNames() {
         const epoch = __dom_epoch(), doc = g.document;
-        if (epoch === namedEpoch && namedRevision === navigableNamesRevision && namedDocument === doc) return;
+        // HTML #document-tree-child-navigables. Retained functions
+        // can still resolve the old Document's elements after navigation,
+        // but that Document no longer has child navigables.
+        const active = !navigableRecord.closed && (!publicBinding || publicBinding.window === g) &&
+            !internalsOf(doc).destroyed;
+        if (epoch === namedEpoch && namedRevision === navigableNamesRevision &&
+            namedDocument === doc && active === namesActive) return;
         const treeEpoch = __dom_window_names_epoch();
         const records = treeEpoch === namedTreeEpoch && namedDocument === doc ? namedRecords :
             doc ? __dom_window_named_items(nodeIds.get(doc)) : [];
@@ -33545,7 +33597,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         namedRevision = navigableNamesRevision; namedDocument = doc;
         if (changed) {
             namedRecords = records;
-            namedElements = new Map(); windowFrames = [];
+            namedElements = new Map(); treeFrames = [];
             const connected = !!doc && __dom_is_connected(nodeIds.get(doc));
             for (let i = 0; i < records.length; i += 4) {
                 // Supported names are native element identities. HTML's
@@ -33553,7 +33605,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // read; rebuilding the index must not materialize every
                 // named element after an unrelated subtree replacement.
                 const node = records[i];
-                if (records[i + 1]) windowFrames.push(wrapKnown(node, connected));
+                if (records[i + 1]) listAppend(treeFrames, wrapKnown(node, connected));
                 const id = records[i + 2], name = records[i + 3];
                 if (id) {
                     let list = namedElements.get(id);
@@ -33570,8 +33622,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Target names/origins can change without changing element records.
         // Preserve first-child precedence on every document/navigable revision.
         namedFrames = new Map();
+        if (changed || active !== namesActive || indexedRevision !== frameInsertions.next) {
+            windowFrames = active ? indexedFrames(treeFrames) : [];
+            indexedRevision = frameInsertions.next;
+            namesActive = active;
+        }
+        if (!active || treeFrames.length === 0) return;
         const seenNames = new Set();
-        for (const element of windowFrames) {
+        for (let i = 0; i < treeFrames.length; i++) {
+            const element = treeFrames[i];
             const name = navigableName(element);
             if (name && !seenNames.has(name)) {
                 seenNames.add(name);
@@ -33591,20 +33650,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return (namedElements.get(name) || []).map(wrap);
         });
     }
-    // HTML #windowproxy-getownproperty: an array index names the document's
-    // document-tree child navigable at that position, whose WindowProxy is a
-    // read-only, non-enumerable value. A Realm's global is an ordinary object
-    // here, so like named access these resolve on the named properties
-    // object, ahead of every prototype.
+    // HTML #windowproxy-getownproperty. Only array-index keys and
+    // [[OwnPropertyKeys]] use this view. All other same-origin methods
+    // target the ordinary Window without entering a JavaScript trap.
     function windowIndexedDescriptor(property) {
-        if (typeof property !== "string" || !/^(?:0|[1-9][0-9]*)$/.test(property)) return undefined;
-        const index = Number(property);
-        if (index >= 4294967295) return undefined;
         refreshWindowNames();
-        const frame = windowFrames[index];
-        const value = frame && containerWindow(frame);
-        return value ? {value, writable:false, enumerable:false, configurable:true} : undefined;
+        const index = +property;
+        if (index >= windowFrames.length) return undefined;
+        const element = windowFrames[index];
+        const value = element && containerWindow(element);
+        return value ? {__proto__:null,value, writable:false, enumerable:true, configurable:true} : undefined;
     }
+    const proxyGet = Reflect.get, proxyHas = Reflect.has, proxyKeys = Reflect.ownKeys;
+    const indexedWindow = new ProxyConstructor(g, {
+        __proto__:null,
+        get(_, key, receiver) {
+            const entry = windowIndexedDescriptor(key);
+            return entry ? entry.value : proxyGet(g, key, receiver);
+        },
+        has(_, key) { return windowIndexedDescriptor(key) !== undefined || proxyHas(g, key); },
+        set() { return false; },
+        defineProperty() { return false; },
+        deleteProperty(_, key) { return windowIndexedDescriptor(key) === undefined; },
+        getOwnPropertyDescriptor(_, key) { return windowIndexedDescriptor(key); },
+        ownKeys() {
+            refreshWindowNames();
+            const keys = [], names = proxyKeys(g);
+            for (let i=0; i<windowFrames.length; ++i) listAppend(keys, ""+i);
+            for (let i=0; i<names.length; ++i) listAppend(keys, names[i]);
+            return keys;
+        },
+    });
     const namedTarget = Object.create(EventTarget.prototype);
     Object.defineProperty(namedTarget, Symbol.toStringTag, {value:'WindowProperties', configurable:true});
     let windowProperties;
@@ -33637,14 +33713,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     windowProperties = new Proxy(namedTarget, {
         get(target, property, receiver) {
-            const descriptor = windowIndexedDescriptor(property) || windowNamedDescriptor(property);
+            const descriptor = windowNamedDescriptor(property);
             return descriptor ? descriptor.value : Reflect.get(target, property, receiver);
         },
         has(target, property) {
-            return !!(windowIndexedDescriptor(property) || windowNamedDescriptor(property)) || Reflect.has(target, property);
+            return !!(windowNamedDescriptor(property)) || Reflect.has(target, property);
         },
         getOwnPropertyDescriptor(target, property) {
-            return windowIndexedDescriptor(property) || windowNamedDescriptor(property) ||
+            return windowNamedDescriptor(property) ||
                 Reflect.getOwnPropertyDescriptor(target, property);
         },
         defineProperty() { return false; }, deleteProperty() { return false; },
@@ -33812,7 +33888,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         function associatedNavigator(receiver) {
             if(receiver==null)receiver=g;
-            if(receiver===g)return nav;
+            if(receiver===g || !worker && receiver===publicWindow && publicBinding.window===g)return nav;
             // A same-Agent iframe exposes a stable WindowProxy. Resolve that
             // identity without invoking any author properties or getters.
             if(!worker && typeof windowMessageState==='function') {
@@ -34947,7 +35023,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         apply(set, slots, [g, {screen, dimension: windowViewportDimension, outer: screenDimension}]);
         function windowRecord(receiver) {
             if (receiver === null || receiver === undefined) receiver = g;
-            if (receiver === g) return read(g);
+            if (isOwnWindow(receiver)) return read(g);
             const state = windowMessageState(receiver);
             if (!state) throw new TypeErrorCtor("Illegal Window invocation");
             // HTML #integration-with-idl: borrowed Window accessors must
@@ -35413,7 +35489,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Existing cascade/value support remains in computedStyleFor.
         getComputedStyle(el, pseudoElt) {
             const receiver = this == null ? g : this;
-            if (receiver !== g) {
+            if (!isOwnWindow(receiver)) {
                 const state = windowMessageState(receiver), own = windowMessageState(g);
                 if (!state) throw new computedStyleTypeError('Illegal Window invocation');
                 if (!own || !sameOriginDomain(state, own))
@@ -35772,117 +35848,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.scroll = {scroll() { return publicWindowScroll(arguments, false); }}.scroll;
     g.scrollTo = {scrollTo() { return publicWindowScroll(arguments, false); }}.scrollTo;
     g.scrollBy = {scrollBy() { return publicWindowScroll(arguments, true); }}.scrollBy;
-    // HTML #windowproxy. Keep the browsing context's identity across
-    // navigations. Each operation consults the *active* Window and origin.
-    // Scripts in same-origin ancestors share the embedding Window's view,
-    // including for nested frames and MessageEvent.source. Another origin
-    // gets a separate view with that observer's access checks.
-    const traversableProxies = new WeakMap();
-    const proxyGet = Reflect.get, proxyHas = Reflect.has, proxyDelete = Reflect.deleteProperty;
-    const proxyDefine = Reflect.defineProperty, proxyDescriptor = Reflect.getOwnPropertyDescriptor;
-    const proxyKeys = Reflect.ownKeys, proxyPrototype = Reflect.getPrototypeOf;
-    const proxyConstruct = Reflect.construct, ProxyMethods = WeakMap;
-    function childWindowProxy(record) {
-        if (record.window === g) return g;
-        if (record.parent !== g) {
-            if (windowMessageState(record.parent).domain !== activeDomain) return traversableWindowProxy(record);
-            return trustOf(record.parent).childWindowProxy(record);
-        }
-        return record.view ||= traversableWindowProxy(record);
-    }
-    trust.childWindowProxy = childWindowProxy;
-    function traversableWindowProxy(record) {
-        if (!record) return null;
-        if (record.window === g) return g;
-        let proxy = messageApply(messageWeakGet, traversableProxies, [record]);
-        if (proxy) return proxy;
-        const current = () => windowForRealm(record.window);
-        // Methods read through the proxy run with their Window as `this`.
-        // Child Realms already bind the Window operations that need it.
-        // Keep constructors, postMessage and author functions untouched.
-        let callables;
-        function scoped(target, value) {
-            if (record.parent || typeof value !== "function" || target !== record.window) return value;
-            callables ||= new ProxyMethods();
-            let wrapped = messageApply(messageWeakGet, callables, [value]);
-            if (wrapped) return wrapped;
-            wrapped = new ProxyConstructor(value, {
-                apply(fn, thisArg, args) {
-                    return messageApply(fn, thisArg === proxy ? current() : thisArg, args);
-                },
-                construct(fn, args, newTarget) {
-                    return proxyConstruct(fn, args, newTarget === wrapped ? fn : newTarget);
-                },
-            });
-            messageApply(messageWeakSet, callables, [value, wrapped]);
-            return wrapped;
-        }
-        proxy = new ProxyConstructor(createObject(null), {
-            get(_, key, receiver) {
-                const target = current();
-                const value = proxyGet(target, key, receiver === proxy ? target : receiver);
-                if (value === target) return proxy;
-                if (key === "location" && target === record.window && value === windowMessageState(target).location)
-                    return locationForRealm(target);
-                // A Window it hands out (self, opener, top, …) is this
-                // Realm's WindowProxy of that Window.
-                const state = value !== null && typeof value === "object" ? windowMessageState(value) : null;
-                if (state) return windowProxyFor(state.window);
-                return scoped(target, value);
-            },
-            set(_, key, value, receiver) {
-                const target = current();
-                return setForwardedAttribute(target, key, value, receiver === proxy ? target : receiver);
-            },
-            has(_, key) { return proxyHas(current(), key); },
-            deleteProperty(_, key) { return proxyDelete(current(), key); },
-            defineProperty(_, key, descriptor) {
-                // WindowProxy #windowproxy-defineownproperty: never a
-                // non-configurable property of the proxy itself.
-                return proxyDefine(current(), key, descriptor) && descriptor.configurable !== false;
-            },
-            getOwnPropertyDescriptor(_, key) {
-                const descriptor = proxyDescriptor(current(), key);
-                // WindowProxy #windowproxy-getownproperty reports every
-                // property configurable.
-                if (descriptor) descriptor.configurable = true;
-                return descriptor;
-            },
-            ownKeys() { return proxyKeys(current()); },
-            getPrototypeOf() { return proxyPrototype(current()); },
-            setPrototypeOf(_, prototype) { return prototype === proxyPrototype(current()); },
-            isExtensible() { return true; },
-            preventExtensions() { return false; },
-        });
-        messageApply(messageWeakSet, traversableProxies, [record, proxy]);
-        messageApply(weakSetAdd, ownWindowFacades, [proxy]);
-        messageApply(messageWeakSet, windowMessageSlots, [proxy, {
-            resolve() { return windowMessageState(record.window); }
-        }]);
-        return proxy;
-    }
+    // HTML #windowproxy. Identity belongs to the browsing context.
+    // Only the internal method's destination depends on the caller.
     function windowProxyFor(window) {
         if (!window) return null;
+        if (window === g) return publicWindow;
         const state = windowMessageState(window);
-        if (state) window = state.window;
-        if (window === g) return g;
-        const control = trustOf(window);
-        const child = control && control.nestedRecord?.();
-        if (child && child.window) return childWindowProxy(child);
-        const record = control && typeof control.traversableRecord === "function"
-            ? control.traversableRecord() : null;
-        if (!record) return windowForRealm(window);
-        const top = topTrust();
-        const own = top && typeof top.traversableRecord === "function" ? top.traversableRecord() : null;
-        return record === own && state?.domain === activeDomain ? windowForRealm(window) :
-            traversableWindowProxy(record);
+        return state ? state.publicWindow || window : window;
     }
     trust.traversableRecord = function () { return traversableRecord; };
-    trust.nestedRecord = () => {
-        if (!realmRootFrame) return null;
-        const slot = internalsOf(realmRootFrame);
-        return slot.navigableRecord === navigableRecord ? slot.childProxyRecord : null;
-    };
     trust.windowProxyFor = windowProxyFor;
     // Whether a browsing context's Window is no longer active: its navigable
     // was destroyed or its traversable closed.
@@ -36118,11 +36092,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (noopener && keyword !== "_self" && keyword !== "_parent" && keyword !== "_top") return null;
         // 18. The target's active WindowProxy.
         switch (chosen.kind) {
-            case "self": return g;
+            case "self": return publicWindow;
             case "parent": return g.parent;
             case "top": return g.top;
             case "frame": return containerWindow(chosen.frame);
-            default: return traversableWindowProxy(chosen.record);
+            default: return chosen.record.view;
         }
     }
     // A frame of `document` (or of its descendants' Documents) whose
@@ -40232,7 +40206,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             " source-frame=" + sender.frameId + " receiver-frame=" + receiver.frameId + " event=" + messageKind);
         if (traceChallengeMessage) traceChallengeMessage("send", wire, sender.origin, receiver.origin,
             sender.frameId, receiver.frameId);
-        receiver.enqueue(wire, sender.origin, sender.sourceFor(receiver.window), ports, targetOrigin, packet.buffers, sender.frameId,
+        receiver.enqueue(wire, sender.origin, sender.sourceFor(), ports, targetOrigin, packet.buffers, sender.frameId,
             {bitmaps: packet.bitmaps, canvases: packet.canvases, streams: packet.streams});
     });
     windowMessageSlots = messaging[0];
@@ -40248,7 +40222,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     else activeDomain.origin = cfg.cookieOpaque ? "null" : messageOrigin;
     internalsFor(g.document).originDomain = activeDomain;
     const messageWindowState = {
-        window: g,
+        __proto__: null, window: g,
         // Borrowed Window event handler accessors use the receiver's map
         // and listener list, including its active logical navigable.
         readHandler: getEventHandlerAttribute,
@@ -40324,7 +40298,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
         indexedChild(index) {
             refreshWindowNames();
-            const frame = windowFrames[index];
+            const frame = index < windowFrames.length ? windowFrames[index] : null;
             return frame ? containerWindow(frame) : undefined;
         },
         childCount() { refreshWindowNames(); return windowFrames.length; },
@@ -40343,11 +40317,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             : inheritedMessageState ? inheritedMessageState.originKey
             : messageOrigin === "null" ? Symbol() : messageOrigin,
         postMessage: messaging[1],
-        sourceFor(receiver) {
+        sourceFor() {
             // HTML #window-post-message-steps exposes the sender's WindowProxy
             // for sibling recipients too, preserving identity with the
             // embedder's named/indexed access instead of leaking the raw Realm.
-            return realmRootFrame && receiver !== g ? containerWindow(realmRootFrame) : g;
+            return publicWindow;
         },
         serialize(value, transfer) { return serializeMessage(value, transfer); },
         enqueue(wire, origin, source, ports, targetOrigin, buffers, sourceFrameId, transferred) {
@@ -40442,14 +40416,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // What this Realm may hold for a Window global: itself when same origin,
     // otherwise its cross-origin view. Facades and non-Windows pass through.
-    function windowForRealm(window) {
-        const state = window ? windowMessageState(window) : null;
-        if (!state || messageApply(weakSetHas, ownWindowFacades, [window])) return window;
-        // Another Realm's facade stands for its child's Window; resolve it, so
-        // this Realm never holds a forwarder into a Window of another origin.
-        const real = state.window;
-        return sameOriginDomain(state, messageWindowState) ? real : crossOriginWindowView(real);
-    }
     function crossOriginFallback(key) {
         if (key === "then" || key === Symbol.toStringTag || key === Symbol.hasInstance ||
             key === Symbol.isConcatSpreadable) return undefined;
@@ -40465,67 +40431,50 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #location-internal-methods. A Location is tied to a Window
     // (not to its navigable). Every operation, including on a previously
     // obtained reference, observes the two *current* domain components.
-    const locationViews = new WeakMap();
     function locationForRealm(target) {
-        if (target === g) return loc;
+        return target === g ? loc : windowMessageState(target).location;
+    }
+    trust.locationForRealm = locationForRealm;
+    const locationViews = new WeakMap();
+    trust.crossOriginLocation = function (target) {
         let view = messageApply(messageWeakGet, locationViews, [target]);
         if (view) return view;
-        const state = windowMessageState(target);
-        const allowed = () => sameOriginDomain(state, messageWindowState);
-        const real = state.location;
-        const methods = {replace: locationNavigationAPI(true, false)};
-        // HTML #CrossOriginGetOwnPropertyHelper memoizes operation functions
-        // and accessors for this (current settings, object settings) pair.
-        const hrefDescriptor = {get:undefined,
-            set: setLocationHref,
+        // #CrossOriginGetOwnPropertyHelper memoizes operations and
+        // accessors for the (observer, Location) pair.
+        const replace = locationNavigationAPI(true, false);
+        const href = {__proto__:null,get:undefined, set:setLocationHref,
             enumerable:false, configurable:true};
         view = new ProxyConstructor(createObject(null), {
-            get(_, key, receiver) {
-                if (allowed()) return proxyGet(real, key, receiver);
-                if (key === "replace") return methods.replace;
+            __proto__:null,
+            get(_, key) {
+                if (key === "replace") return replace;
                 return crossOriginFallback(key);
             },
             set(_, key, value, receiver) {
-                if (allowed()) return setForwardedAttribute(real, key, value, receiver);
                 if (key !== "href") throw crossOriginSecurityError();
-                messageApply(hrefDescriptor.set, receiver, [value]);
+                messageApply(href.set, receiver, [value]);
                 return true;
             },
             has(_, key) {
-                if (allowed()) return proxyHas(real, key);
-                if (key === "href" || key === "replace") return true;
-                crossOriginFallback(key);
+                if (key !== "href" && key !== "replace") crossOriginFallback(key);
                 return true;
             },
             getOwnPropertyDescriptor(_, key) {
-                if (allowed()) {
-                    const descriptor = proxyDescriptor(real, key);
-                    if (descriptor) descriptor.configurable = true;
-                    return descriptor;
-                }
-                if (key === "replace") return {value:methods.replace, writable:false, enumerable:false, configurable:true};
-                if (key === "href") return hrefDescriptor;
+                if (key === "replace") return {__proto__:null,value:replace,writable:false,enumerable:false,configurable:true};
+                if (key === "href") return href;
                 return crossOriginFallbackDescriptor(key);
             },
-            defineProperty(_, key, descriptor) {
-                if (!allowed()) throw crossOriginSecurityError();
-                return descriptor.configurable !== false && proxyDefine(real, key, descriptor);
-            },
-            deleteProperty(_, key) {
-                if (!allowed()) throw crossOriginSecurityError();
-                return proxyDelete(real, key);
-            },
-            ownKeys() { return allowed() ? proxyKeys(real) : ["href", "replace", ...crossOriginFallbackKeys]; },
-            getPrototypeOf() { return allowed() ? proxyPrototype(real) : null; },
-            setPrototypeOf(_, prototype) { return prototype === (allowed() ? proxyPrototype(real) : null); },
+            defineProperty() { throw crossOriginSecurityError(); },
+            deleteProperty() { throw crossOriginSecurityError(); },
+            ownKeys() { return ["href", "replace", ...crossOriginFallbackKeys]; },
+            getPrototypeOf() { return null; },
+            setPrototypeOf(_, prototype) { return prototype === null; },
             isExtensible() { return true; },
             preventExtensions() { return false; },
         });
-        internalsFor(view).locationObject = target;
         messageApply(messageWeakSet, locationViews, [target, view]);
         return view;
-    }
-    trust.locationForRealm = locationForRealm;
+    };
     function crossOriginWindowView(target) {
         let view = messageApply(messageWeakGet, crossOriginViews, [target]);
         if (view) return view;
@@ -40637,6 +40586,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         messageApply(weakSetAdd, crossOriginViewBrands, [view]);
         return view;
     }
+    trust.crossOriginWindowView = crossOriginWindowView;
+    function selectWindowView(observer, indexed) {
+        if (observer !== g && !sameOriginDomain(windowMessageState(observer), messageWindowState)) {
+            const owner = trustOf(observer);
+            if (!owner) throw crossOriginSecurityError();
+            return owner.crossOriginWindowView(g);
+        }
+        return indexed ? indexedWindow : g;
+    }
+    function installWindowProxy() {
+        const record = realmRootFrame
+            ? internalsFor(realmRootFrame).childProxyRecord ||= {__proto__:null}
+            : traversableRecord;
+        // The host validates this private identity and initializes both
+        // the global environment binding and the globalThis property.
+        publicWindow = __bind_window_proxy(record.view, selectWindowView);
+        publicBinding = record;
+        record.window = g;
+        record.view = messageWindowState.publicWindow = publicWindow;
+        messageApply(messageWeakSet, windowMessageSlots, [publicWindow, messageWindowState]);
+        windowAttributes.frames = publicWindow;
+        if (!cfg.parentWindow) windowAttributes.parent = publicWindow;
+        if (!cfg.topWindow) windowAttributes.top = publicWindow;
+    }
+
     trust.adoptResponseOrigin = function (source) {
         if (cfg.cookieOpaque || messageWindowState.origin !== source.origin) return;
         activeDomain = messageWindowState.domain = source.domain;
@@ -40699,7 +40673,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // two mouse boundary handlers and Document.onreadystatechange.
     function handlerRealm(proto, object, accepts, lenient) {
         if (proto === g) {
-            if (object === g || object === undefined || object === null) return messageWindowState;
+            if (isOwnWindow(object) || object === undefined || object === null) return messageWindowState;
             const state = windowMessageState(object);
             if (state) {
                 if (!sameOriginDomain(state, messageWindowState))
@@ -43456,6 +43430,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             codeForEval:value=>data(value,S), checkCompilation, required:ttAdapter.required};
     })();
     /*__TRUSTED_TYPES_END__*/
+    const windowPolicyFactory = g.trustedTypes;
+    defineWindowAttribute("trustedTypes", "readonly", () => windowPolicyFactory);
     trust.codeForEval=trustedInputs.codeForEval;
     trust.checkCompilation=trustedInputs.checkCompilation;
     trustedInputs.fragmentReaction = fragmentReaction;
@@ -44031,7 +44007,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the receiver's task queue, policy and timer IDs, never the initiating
     // script whose fetch options are captured by the native entry.
     function timerOwner(receiver) {
-        if (receiver===undefined || receiver===null || receiver===g) return trust;
+        if (receiver===undefined || receiver===null || isOwnWindow(receiver)) return trust;
         const state=windowMessageState(receiver);
         if (!state) throw new TypeError("Illegal Window invocation");
         if (!sameOriginDomain(state,windowMessageState(g)))
@@ -44123,7 +44099,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (owner && owner !== trust) return owner.beginTimerTask(task);
         task.__previousNesting = timers.activeNesting;
         timers.activeNesting = task.nesting;
-        task.__trustTimerThis = g;
+        task.__trustTimerThis = publicWindow;
         task.__frameToken = (task.frame || null) === trust.__activeFrame
             ? null : enterFrame(task.frame || null);
         return task.fn;
@@ -44165,7 +44141,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let error;
         let failed = false;
         try {
-            invokeCallback(handler, g, task.args || [], task.__trustCallbackSource);
+            invokeCallback(handler, publicWindow, task.args || [], task.__trustCallbackSource);
         } catch (e) {
             error = e;
             failed = true;
@@ -65367,4 +65343,5 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     initializeScopedWindowGlobals();
     setDocumentSandbox(g.document);
     if (!cfg.resumedDocument) processDetailsChanges(nodeIds.get(g.document));
+    installWindowProxy();
 })();
