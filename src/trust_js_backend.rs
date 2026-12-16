@@ -7577,6 +7577,16 @@ mod desktop {
             });
         }
         if let Some(obtained) = sheet {
+            if !obtained && !page.dom.borrow().content_policies(node).is_empty() {
+                page.engine.scope(|ctx| {
+                    let _ = host_load_injected_stylesheet(
+                        ctx,
+                        Value::Undefined,
+                        &[Value::Num(node as f64), Value::Bool(true)],
+                    );
+                });
+                return;
+            }
             page.engine.scope(|cx| {
                 // An earlier parser script can already have prepared a
                 // different live request for this link.
@@ -16763,6 +16773,83 @@ mod desktop {
             let log = server.log.lock().unwrap();
             assert_eq!(log.len(), 1, "{log:?}");
             assert_eq!(log[0].0, "/ok.png");
+        }
+
+        #[tokio::test]
+        async fn stylesheet_policy_authorizes_each_import_separately_from_the_link_nonce() {
+            let server = crate::http::referer_server::Server::start(|path| {
+                let css = match path {
+                    "/root.css" => {
+                        "@import '/child.css'; @import '/denied.css';output{font-weight:600}"
+                    }
+                    "/child.css" => "output{color:rgb(12, 34, 56)}",
+                    _ => "output{color:red!important}",
+                };
+                ("text/css".into(), String::new(), css.as_bytes().to_vec())
+            })
+            .await;
+            let base = server.base.replace("127.0.0.1", "localhost");
+            let html = r#"<!doctype html><head><script>
+                const violations = [];
+                const update = () => {
+                    const output = document.querySelector('output');
+                    if (output) output.textContent = violations.slice().sort().join() + "|" +
+                        getComputedStyle(output).color + "|" + document.styleSheets.length;
+                };
+                addEventListener("securitypolicyviolation", e => {
+                    if (e.effectiveDirective !== "style-src-elem") throw Error(e.effectiveDirective);
+                    violations.push(e.blockedURI.split("/").pop());
+                    update();
+                });
+                </script>
+                <link rel=stylesheet nonce="good" href="/root.css">
+                <link rel=stylesheet href="/link.css">
+                <link rel=stylesheet href="data:text/css,output%7Bcolor:red%7D">
+                <body><button>keep</button><output>initial</output><script>update();onload=update;</script>"#;
+            let mut env = PageEnv::bare(&format!("{base}/doc"));
+            env.net = Some(tokio::runtime::Handle::current());
+            env.content_policies = crate::http::embedding::ContentPolicy::headers(&[(
+                "content-security-policy".into(),
+                format!("style-src 'none';style-src-elem 'nonce-good' {base}/child.css"),
+            )]);
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let mut latest = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Some(
+                            PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome },
+                        ) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            latest = html;
+                            if latest
+                                .contains(">data,denied.css,link.css|rgb(12, 34, 56)|1</output>")
+                            {
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("missing policy completion {latest}"),
+                    }
+                }
+            })
+            .await;
+            assert!(result.is_ok(), "{latest}");
+            let log = server.log.lock().unwrap();
+            assert_eq!(
+                log.iter()
+                    .map(|(path, _)| path.as_str())
+                    .collect::<Vec<_>>(),
+                ["/root.css", "/child.css"]
+            );
         }
 
         #[tokio::test]
@@ -28047,6 +28134,15 @@ fn style_client(ctx: &mut Ctx<'_>, node: usize, client: url::Url) -> crate::http
         return client;
     };
     let context = node_window_context(state, &dom, node).unwrap_or(state.top_context);
+    let client = if dom.content_policies(node).is_empty() {
+        client
+    } else {
+        client.with_style_policy(
+            policy_self_origin(state, context),
+            dom.content_policies(node).to_vec(),
+            resource_reporter(state, context),
+        )
+    };
     client.with_blobs(
         state.blobs.clone(),
         blob_storage_key(realm_origin_ref(state, context)),
@@ -28646,7 +28742,7 @@ fn resource_policy(
     url: &str,
     nonce: &str,
 ) -> Option<Arc<crate::http::script_policy::RequestPolicy>> {
-    use crate::http::script_policy::{Directive, Reporter, RequestPolicy};
+    use crate::http::script_policy::{Directive, RequestPolicy};
     let directive = Directive::for_destination(destination)?;
     let state = ctx.host_mut::<HostState>()?;
     let dom = state.dom.clone();
@@ -28657,17 +28753,27 @@ fn resource_policy(
         return None;
     }
     let origin = policy_self_origin(state, context);
-    let report = state.task_events.clone().map(|events| -> Reporter {
-        Box::new(move |url, directive, policy| {
-            let _ = events.send(TrustJsHostTask::ResourceViolation {
-                context,
-                url: url.to_owned(),
-                directive: directive.name(),
-                policy: policy.clone(),
-            });
-        })
-    });
+    let report = resource_reporter(state, context);
     RequestPolicy::resource(origin, policies, directive, nonce, url, report).map(Arc::new)
+}
+
+fn resource_reporter(
+    state: &HostState,
+    context: u64,
+) -> Option<crate::http::script_policy::Reporter> {
+    state
+        .task_events
+        .clone()
+        .map(|events| -> crate::http::script_policy::Reporter {
+            Arc::new(move |url, directive, policy| {
+                let _ = events.send(TrustJsHostTask::ResourceViolation {
+                    context,
+                    url: url.to_owned(),
+                    directive: directive.name(),
+                    policy: policy.clone(),
+                });
+            })
+        })
 }
 
 /// Fetch #main-fetch, CSP3 #connect-src-pre-request and WebSockets
@@ -29335,6 +29441,21 @@ fn load_stylesheet(ctx: &mut Ctx<'_>, node_id: usize, href: String, parser_inser
             );
         }
     }
+    let guard = {
+        let dom = host_dom(ctx);
+        let dom = dom.borrow();
+        let context = ctx
+            .host::<HostState>()
+            .and_then(|state| node_window_context(state, &dom, node_id))
+            .unwrap_or_else(|| ctx.host_job_context());
+        resource_policy(ctx, context, "style", &href, dom.script_nonce(node_id))
+    };
+    if let Some(check) = &guard
+        && url::Url::parse(&href).is_ok_and(|url| !check.permits(&url, false))
+    {
+        queue_resource_error(ctx, node_id, TrustJsResourceKind::Stylesheet(request), href);
+        return;
+    }
     let prepared = if parser_inserted && !host_dom(ctx).borrow().is_style_pi(node_id) {
         let dom = host_dom(ctx);
         let mut dom = dom.borrow_mut();
@@ -29377,6 +29498,7 @@ fn load_stylesheet(ctx: &mut Ctx<'_>, node_id: usize, href: String, parser_inser
         {
             let client = element_request_client_url(ctx, node_id);
             let mut request = crate::http::Request::subresource(url, &client, "style", None);
+            request.web.request_policy = guard;
             let context = ctx
                 .host::<HostState>()
                 .and_then(|state| node_window_context(state, &state.dom.borrow(), node_id))
@@ -29401,7 +29523,8 @@ fn load_stylesheet(ctx: &mut Ctx<'_>, node_id: usize, href: String, parser_inser
     }
     let request = prepare_element_request(ctx, node_id, &href, "style", false);
     match request {
-        Some(request) => {
+        Some(mut request) => {
+            request.web.request_policy = guard;
             if !spawn_resource_fetch(ctx, node_id, kind, request, parser_inserted) {
                 queue_resource_error(ctx, node_id, kind, href);
             }

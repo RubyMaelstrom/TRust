@@ -7899,6 +7899,33 @@ fn contains_start_tag_prefix(html: &str, tag: &[u8]) -> bool {
     })
 }
 
+/// The static path fetches a document's CSS before it has built its
+/// presentation tree. CSP needs the policy container at *insertion*
+/// (including meta pragmas with character references in their value).
+/// Use the parser for a response header or a possible pragma. A false
+/// positive costs a parser pass but cannot authorize an early fetch.
+fn has_policy_header(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("content-security-policy")
+            || name.eq_ignore_ascii_case("content-security-policy-report-only")
+    })
+}
+
+fn may_have_policy_pragma(html: &str) -> bool {
+    contains_start_tag_prefix(html, b"meta")
+        && html.split(['h', 'H']).skip(1).any(|part| {
+            part.as_bytes()
+                .get(..9)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"ttp-equiv"))
+        })
+        && (html.contains('&')
+            || html.split('-').any(|part| {
+                part.as_bytes()
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"security"))
+            }))
+}
+
 pub(crate) struct CompleteNavigationPlan {
     decoded: crate::document_encoding::DecodedDocument,
     resources: Vec<crate::js::ExternalResource>,
@@ -7914,9 +7941,11 @@ impl CompleteNavigationPlan {
         body: &[u8],
         window: crate::core::WindowEnvironment,
     ) -> Option<Self> {
-        if response.headers.iter().any(|(name, _)| {
-            name.eq_ignore_ascii_case("refresh") || name.eq_ignore_ascii_case("link")
-        }) || std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_some()
+        if has_policy_header(&response.headers)
+            || response.headers.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case("refresh") || name.eq_ignore_ascii_case("link")
+            })
+            || std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_some()
         {
             return None;
         }
@@ -8125,7 +8154,9 @@ async fn execute_js_with_presentation(
     // A response sandbox also affects noscript parsing and a document's
     // origin, even if it contains no author script. Use the same document
     // initialization as for the streaming path.
+    let policy_sensitive = has_policy_header(&response.headers) || may_have_policy_pragma(&html);
     let parse_live = media == "application/xhtml+xml"
+        || policy_sensitive
         || contains_start_tag_prefix(&html, b"script")
         || traversable.popup_sandbox.bits() != 0
         || sandbox::Sandbox::headers(&response.headers).bits() != 0;
@@ -8257,7 +8288,7 @@ async fn execute_js_with_presentation(
     // are fetched by the page's parser scheduler: waiting for every script
     // here erases async readiness and incorrectly makes async parser-blocking.
     use crate::js::ExternalResourceKind as Kind;
-    let jobs: Vec<_> = if buffered_parser {
+    let jobs: Vec<_> = if buffered_parser || policy_sensitive {
         Vec::new()
     } else {
         crate::js::external_resources_at(
@@ -8476,7 +8507,7 @@ async fn execute_js_with_presentation(
             }
         }
     }
-    if !prefetched && !buffered_parser {
+    if !prefetched && !buffered_parser && !policy_sensitive {
         let inline = fetch_inline_style_imports_for_client(
             &html,
             &response.url,
@@ -9154,11 +9185,20 @@ pub(crate) async fn fetched_stylesheet(
     }
 }
 
+/// CSS Cascade 4 #fetch-an-import: an imported request uses the
+/// document policy independently, without inheriting a link nonce.
+struct StylePolicy {
+    origin: url::Origin,
+    policies: Vec<embedding::ContentPolicy>,
+    reporter: Option<script_policy::Reporter>,
+}
+
 /// An import is a no-CORS request from the owning Document, even if
 /// the importer is itself cross-origin or has a data: URL. A blob URL
 /// additionally needs that Document's non-storage partition key.
 #[derive(Clone)]
 pub(crate) struct StyleClient {
+    policy: Option<std::sync::Arc<StylePolicy>>,
     url: Url,
     quirks: bool,
     blobs: Option<(crate::js::BlobMap, String)>,
@@ -9169,8 +9209,36 @@ impl StyleClient {
         Self {
             url,
             quirks,
+            policy: None,
             blobs: None,
         }
+    }
+
+    pub(crate) fn with_style_policy(
+        mut self,
+        origin: url::Origin,
+        policies: Vec<embedding::ContentPolicy>,
+        reporter: Option<script_policy::Reporter>,
+    ) -> Self {
+        self.policy = Some(std::sync::Arc::new(StylePolicy {
+            origin,
+            policies,
+            reporter,
+        }));
+        self
+    }
+
+    fn request_policy(&self, url: &Url) -> Option<std::sync::Arc<script_policy::RequestPolicy>> {
+        let policy = self.policy.as_ref()?;
+        script_policy::RequestPolicy::resource(
+            policy.origin.clone(),
+            &policy.policies,
+            script_policy::Directive::Style,
+            "",
+            url.as_str(),
+            policy.reporter.clone(),
+        )
+        .map(std::sync::Arc::new)
     }
 
     pub(crate) fn with_blobs(mut self, store: crate::js::BlobMap, key: String) -> Self {
@@ -9328,6 +9396,13 @@ async fn load_import(
         encoding,
         referrer,
     } = item;
+    let guard = client.request_policy(&url);
+    if guard
+        .as_ref()
+        .is_some_and(|guard| !guard.permits(&url, false))
+    {
+        return Err(url);
+    }
     let response = match url.scheme() {
         "data" => data_stylesheet_response(&url),
         "blob" => client.blobs.as_ref().and_then(|(store, key)| {
@@ -9342,6 +9417,7 @@ async fn load_import(
         }),
         "http" | "https" | "file" if subresource_allowed(&client.url, &url) => {
             let mut request = Request::subresource(url.clone(), &client.url, "style", None);
+            request.web.request_policy = guard;
             referrer.apply(&mut request);
             fetch(&request).await.ok()
         }
@@ -13360,6 +13436,24 @@ mod tests {
             r.content_type = "text/plain".into();
             assert_eq!(r.filter_link_stylesheet(&page, true).is_some(), expected);
         }
+    }
+
+    #[test]
+    fn stylesheet_policy_pragmas_require_the_ordered_parser_even_without_scripts() {
+        assert!(!may_have_policy_pragma("<title>http-equiv</title>"));
+        assert!(!may_have_policy_pragma(
+            "<meta charset='utf-8'><p>security</p>"
+        ));
+        assert!(may_have_policy_pragma(
+            "<Meta HTTP-EQUIV=CONTENT-SECURITY-POLICY content='default-src *'>"
+        ));
+        assert!(may_have_policy_pragma(
+            "<meta data-x='<' HTTP-Equiv='Content-Securit&#121;-Policy' content='style-src *'>"
+        ));
+        assert!(has_policy_header(&[(
+            "Content-Security-Policy-Report-Only".into(),
+            "style-src *".into()
+        )]));
     }
 
     #[test]

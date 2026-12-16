@@ -124,6 +124,13 @@ impl FrameDocuments {
     pub(super) fn scripted(&self) -> bool {
         self.records.values().any(|record| {
             record.markup.to_ascii_lowercase().contains("<script")
+                || may_have_policy_pragma(&record.markup)
+                || record
+                    .response
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|details| has_policy_header(&details.response.headers))
                 || record
                     .navigation_client
                     .as_ref()

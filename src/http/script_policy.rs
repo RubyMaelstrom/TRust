@@ -74,7 +74,7 @@ impl Directive {
     }
 }
 
-pub(crate) type Reporter = Box<dyn Fn(&str, Directive, &ContentPolicy) + Send + Sync>;
+pub(crate) type Reporter = std::sync::Arc<dyn Fn(&str, Directive, &ContentPolicy) + Send + Sync>;
 
 pub(crate) struct Resource {
     directive: Directive,
@@ -527,7 +527,7 @@ mod tests {
             Directive::Image,
             "good",
             initial.as_str(),
-            Some(Box::new(move |url, directive, policy| {
+            Some(Arc::new(move |url, directive, policy| {
                 out.lock()
                     .unwrap()
                     .push((url.to_owned(), directive.name(), policy.report_only))
