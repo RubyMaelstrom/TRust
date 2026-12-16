@@ -66043,6 +66043,56 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_switch_reflection_activation_and_form_state() {
+        // HTML #attr-input-switch, #checkbox-state-(type=checkbox),
+        // #selector-indeterminate and the legacy activation steps.
+        platform_fixture_in_window(
+            "checkbox switch",
+            r#"
+            const root = document.appendChild(document.createElement("html"));
+            const form = root.appendChild(document.createElement("form"));
+            const input = form.appendChild(document.createElement("input"));
+            const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"switch");
+            check(desc.enumerable && desc.configurable && !input.switch, "reflected descriptor");
+            throws(()=>desc.get.call(form),"TypeError","receiver");
+            input.setAttributeNS("urn:test","switch","x");
+            check(!input.switch, "namespace");
+            input.switch = {toString(){throw Error("unexpected conversion")}};
+            check(input.type==="text" && input.getAttributeNS(null,"switch")==="","boolean");
+            input.type="checkbox";
+            input.indeterminate=true;
+            const copy=input.cloneNode();
+            check(copy.switch && copy.indeterminate && !copy.matches(":indeterminate"),"clone");
+            input.switch=0;
+            check(input.indeterminate && input.matches(":indeterminate"),"underlying flag");
+            input.setAttributeNS(null,"switch","false");
+            check(input.switch && !form.matches(":has(:indeterminate)"),"switch presence");
+            input.name="choice";input.required=true;
+            check(input.validity.valueMissing && !new FormData(form).has("choice"),"off state");
+            const log=[];
+            for(const type of ["click","input","change"]) input.addEventListener(type,e=>{
+                log.push(type);
+                check(input.checked && !input.indeterminate,"pre-activation "+type);
+            });
+            input.addEventListener("click", e=>e.preventDefault(),{once:true});
+            input.click();
+            check(!input.checked && input.indeterminate && log.join()==="click","cancel");
+            log.length=0;
+            const label=form.appendChild(document.createElement("label"));
+            input.id="check"; label.htmlFor="check"; label.click();
+            check(input.checked && !input.indeterminate && log.join()==="click,input,change","label toggle");
+            check(input.matches(":checked") && !input.validity.valueMissing &&
+                new FormData(form).get("choice")==="on","submission");
+            input.indeterminate=true;
+            form.reset();
+            check(!input.checked && input.switch && input.indeterminate,"reset");
+            input.type="text";input.switch=false;input.type="checkbox";
+            check(input.matches(":indeterminate"),"type change");
+        "#,
+        );
+    }
+
+    #[test]
     fn shared_buffer_clone_requires_isolation_and_rejects_storage_and_transfer() {
         // HTML #structuredserializeinternal. Supply the actual internal
         // slots from another engine even when the constructor is hidden.

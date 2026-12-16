@@ -6048,6 +6048,37 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_switch_updates_indeterminate_relational_selectors() {
+        let mut dom = Dom::parse_document(
+            "<!doctype html><style>input:indeterminate{width:91px}
+             main:has(> input:indeterminate) + #status{color:green}
+             main:has(> input:checked) + #status{height:28px}</style>
+             <main><input type=checkbox checked id=box></main><div id=status></div>",
+        );
+        let id = dom.get_by_id("box").unwrap();
+        dom.set_indeterminate(id, true);
+        for switched in [false, true, false] {
+            if switched {
+                dom.set_attr(id, "switch", "false");
+            } else {
+                dom.remove_attr(id, "switch");
+            }
+            assert!(dom.indeterminate(id) && dom.checkedness(id));
+            assert_eq!(
+                value_of(&dom, "box", "width").as_deref() == Some("91px"),
+                !switched
+            );
+            assert_eq!(
+                value_of(&dom, "status", "color").as_deref() == Some("green"),
+                !switched
+            );
+            assert_eq!(value_of(&dom, "status", "height").as_deref(), Some("28px"));
+            assert_matches_full_scan(&dom);
+            assert_style_values_match_cold(&mut dom);
+        }
+    }
+
+    #[test]
     fn indeterminate_rules_keep_radio_free_child_list_changes_local() {
         // Twitch's checkbox styles: `:indeterminate + label`.
         let mut dom = Dom::parse_document(

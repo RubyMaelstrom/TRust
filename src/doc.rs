@@ -521,12 +521,23 @@ impl EmailControl {
     }
 }
 
+/// HTML #checkbox-state-(type=checkbox). Presentation is independent
+/// of the checkedness used by activation, validation and submission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckboxAppearance {
+    #[default]
+    Plain,
+    Mixed,
+    Switch,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
     pub value: String,
     /// Checkbox / radio state.
     pub checked: bool,
+    pub checkbox_appearance: CheckboxAppearance,
     /// Markup state restored by the HTML reset algorithm.
     pub default_value: String,
     pub default_checked: bool,
@@ -634,7 +645,11 @@ impl Field {
             // HTML Rendering #the-input-element-as-a-file-upload-control: a
             // button to open the picker and the selected files' names.
             FieldKind::File(_) => format!("{FILE_BUTTON_LABEL} {}", self.label),
-            FieldKind::Checkbox => (if self.checked { "☑" } else { "☐" }).to_string(),
+            FieldKind::Checkbox => match self.checkbox_appearance {
+                CheckboxAppearance::Switch => String::new(),
+                CheckboxAppearance::Mixed => String::from("⊟"),
+                CheckboxAppearance::Plain => (if self.checked { "☑" } else { "☐" }).to_string(),
+            },
             FieldKind::Radio => (if self.checked { "◉" } else { "○" }).to_string(),
             FieldKind::Select(options) => self.select_label(options).to_string(),
             FieldKind::Password if self.value.is_empty() => self.label.clone(),
@@ -679,7 +694,24 @@ impl Field {
             FieldKind::File(_) => format!("[ {FILE_BUTTON_LABEL} ] {}", self.label),
             FieldKind::Checkbox => {
                 // The name is this control's visible label here.
-                format!("[{}] {name}", if self.checked { "x" } else { " " })
+                let state = match self.checkbox_appearance {
+                    CheckboxAppearance::Switch => {
+                        if self.checked {
+                            "on "
+                        } else {
+                            "off"
+                        }
+                    }
+                    CheckboxAppearance::Mixed => "-",
+                    CheckboxAppearance::Plain => {
+                        if self.checked {
+                            "x"
+                        } else {
+                            " "
+                        }
+                    }
+                };
+                format!("[{state}] {name}")
             }
             FieldKind::Radio => {
                 let shown = if self.value.is_empty() {
@@ -1441,6 +1473,7 @@ mod tests {
             name: name.into(),
             value: value.into(),
             checked: false,
+            checkbox_appearance: CheckboxAppearance::Plain,
             default_value: value.into(),
             default_checked: false,
             label: String::new(),

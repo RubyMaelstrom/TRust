@@ -596,6 +596,15 @@ impl Dependencies {
                     // this explicit until the form-owner graph owns this edge.
                     // A nonradio input's name cannot change a radio group;
                     // authored [name] selectors still have their own routes.
+                    // Switching a checkbox between two-state and mixed
+                    // presentation only changes this input's match. Reuse
+                    // the selector path, including any :has() ancestors.
+                    if tag
+                        .as_deref()
+                        .is_none_or(|tag| tag == "*" || tag == "input")
+                    {
+                        self.add("switch", false, &Some("input".into()), path, broad);
+                    }
                     self.indeterminate_group = true;
                     for name in ["checked", "type", "value", "form", "id"] {
                         self.add(name, false, &None, &[], true);

@@ -12376,6 +12376,7 @@ fn walk_forms_arena(
                     value,
                     checked: false,
                     default_checked: false,
+                    checkbox_appearance: Default::default(),
                     label: contenteditable_placeholder(dom, child),
                     kind: FieldKind::Textarea,
                     number: None,
@@ -12689,6 +12690,7 @@ fn field_from_arena(
                 value,
                 checked: false,
                 default_checked: false,
+                checkbox_appearance: Default::default(),
                 label,
                 kind: FieldKind::Textarea,
                 number: None,
@@ -12718,6 +12720,7 @@ fn field_from_arena(
                 value,
                 checked: false,
                 default_checked: false,
+                checkbox_appearance: Default::default(),
                 label,
                 kind: FieldKind::Select(options),
                 number: None,
@@ -12768,6 +12771,15 @@ fn field_from_arena(
         value,
         checked,
         default_checked,
+        checkbox_appearance: if kind != FieldKind::Checkbox {
+            Default::default()
+        } else if dom.attr(id, "switch").is_some() {
+            crate::doc::CheckboxAppearance::Switch
+        } else if dom.indeterminate(id) {
+            crate::doc::CheckboxAppearance::Mixed
+        } else {
+            crate::doc::CheckboxAppearance::Plain
+        },
         label,
         kind,
         number,

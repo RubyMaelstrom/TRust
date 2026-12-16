@@ -7699,6 +7699,16 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 }
 
 impl Dom {
+    /// Physical inline axis and whether it runs toward smaller coordinates.
+    /// Use the same mapping for native widgets and logical CSS properties.
+    pub(crate) fn inline_axis(&self, id: NodeId) -> (bool, bool) {
+        let sides = ComputeView(self).flow_relative_sides(id, None);
+        (
+            !sides.horizontal,
+            matches!(sides.inline[0], "right" | "bottom"),
+        )
+    }
+
     /// The cascaded value of any tracked property (the layout reads
     /// margin/padding/text-align through this), or `None` when unset.
     /// Author cascade only (no UA defaults, no inheritance) — the
@@ -18262,14 +18272,16 @@ impl<'a> StyleView<'a> {
                 "option" => self.option_selectedness(id),
                 _ => false,
             },
-            // HTML #selector-indeterminate: a checkbox whose indeterminate
-            // IDL attribute is true, a radio button whose group has no
+            // HTML #selector-indeterminate: an indeterminate checkbox
+            // without switch, a radio button whose group has no
             // checked button, and a progress bar without a value.
             StatePseudo::Indeterminate if self.nodes.namespace_uri(id) != Some(HTML_NAMESPACE) => {
                 false
             }
             StatePseudo::Indeterminate => match tag {
-                "input" if self.input_type(id) == "checkbox" => self.indeterminate(id),
+                "input" if self.input_type(id) == "checkbox" => {
+                    self.indeterminate(id) && self.attr(id, "switch").is_none()
+                }
                 "input" => self.input_type(id) == "radio" && !self.radio_group_has_checked(id),
                 "progress" => self.attr(id, "value").is_none(),
                 _ => false,
@@ -19574,10 +19586,8 @@ enum StatePseudo {
     /// `:checked` — a checkbox/radio with checkedness set, or a selected
     /// `<option>`.
     Checked,
-    /// `:indeterminate` — a radio group with no checked radio, or a
-    /// `<progress>` with no `value`. (A checkbox's `indeterminate` is a
-    /// JS-only property the arena doesn't model yet, so it can't match
-    /// there until the prelude mirrors it.)
+    /// `:indeterminate` — a mixed non-switch checkbox, a radio group
+    /// with no checked radio, or a `<progress>` with no `value`.
     Indeterminate,
     /// `:disabled` / `:enabled` — HTML's "actually disabled" definition,
     /// including the disabled-`<fieldset>` descendant rule.

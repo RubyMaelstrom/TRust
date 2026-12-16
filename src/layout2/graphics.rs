@@ -3609,10 +3609,11 @@ fn paint_native_control_surface(fragment: &Frag, radii: CornerRadii, builder: &m
     }
 }
 
-/// The native widget of a checkbox or radio button input.
+/// The native widget of a checkbox, switch or radio button input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckableWidget {
     Checkbox,
+    Switch,
     Radio,
 }
 
@@ -3624,6 +3625,7 @@ fn checkable_control(dom: &Dom, node: NodeId) -> Option<Option<CheckableWidget>>
         return None;
     }
     let widget = match dom.input_type(node).as_str() {
+        "checkbox" if dom.attr(node, "switch").is_some() => CheckableWidget::Switch,
         "checkbox" => CheckableWidget::Checkbox,
         "radio" => CheckableWidget::Radio,
         _ => return None,
@@ -3635,8 +3637,8 @@ fn checkable_control(dom: &Dom, node: NodeId) -> Option<Option<CheckableWidget>>
     Some((!disabled("appearance") && !disabled("-webkit-appearance")).then_some(widget))
 }
 
-/// Paint a checkbox or radio widget as the largest square centered in the
-/// control's content box, like Gecko and Blink. Colors follow the element's
+/// Fit the checkbox or radio into a centered square, or a switch along
+/// the control's inline axis. Colors follow the element's
 /// color scheme; a checked widget uses its accent color (CSS UI 4
 /// #widget-accent) with a contrasting mark. Checkedness is the state that
 /// `:checked` matches.
@@ -3678,7 +3680,8 @@ fn paint_checkable_widget(
         side,
     );
     let scheme = dom.color_scheme(style_node);
-    let checked = dom.checkedness(style_node);
+    let mixed = widget == CheckableWidget::Checkbox && dom.indeterminate(style_node);
+    let checked = mixed || dom.checkedness(style_node);
     let disabled = dom.actually_disabled(style_node, "input");
     let accent = dom
         .computed_value_resolved(style_node, "accent-color")
@@ -3708,6 +3711,61 @@ fn paint_checkable_widget(
     };
     let mut commands = Vec::new();
     match widget {
+        CheckableWidget::Switch => {
+            // HTML #the-input-element-as-a-checkbox-and-radio-button-widgets.
+            // Retain distinct thumb positions even in a square CSS box.
+            let (vertical, reversed) = dom.inline_axis(style_node);
+            let length = if vertical { height } else { width };
+            let diameter = side.min(length * 0.6);
+            let radius = diameter / 2.;
+            let track = CssRect::new(
+                border_box.x
+                    + left
+                    + if vertical {
+                        (width - diameter) / 2.
+                    } else {
+                        0.
+                    },
+                border_box.y
+                    + top
+                    + if vertical {
+                        0.
+                    } else {
+                        (height - diameter) / 2.
+                    },
+                if vertical { diameter } else { length },
+                if vertical { length } else { diameter },
+            );
+            let fill = if checked {
+                accent
+            } else {
+                scheme_color(scheme, "buttonborder")
+            };
+            commands.push(DisplayCommand::Fill {
+                shape: rounded_shape(
+                    track,
+                    CornerRadii {
+                        corners: [(radius, radius); 4],
+                    },
+                ),
+                brush: PaintBrush::Solid(faded(fill)),
+            });
+            let offset = if checked ^ reversed {
+                length - diameter
+            } else {
+                0.
+            };
+            let thumb = CssRect::new(
+                track.x + if vertical { 0. } else { offset },
+                track.y + if vertical { offset } else { 0. },
+                diameter,
+                diameter,
+            );
+            commands.push(DisplayCommand::Fill {
+                shape: circle_shape(inset(thumb, diameter * 0.115)),
+                brush: PaintBrush::Solid(faded(contrasting_mark(fill))),
+            });
+        }
         CheckableWidget::Checkbox => {
             let radius = 2.0 * unit;
             let radii = CornerRadii {
@@ -3730,11 +3788,18 @@ fn paint_checkable_widget(
                 mark.cap = LineCap::Round;
                 mark.join = LineJoin::Round;
                 commands.push(DisplayCommand::Stroke {
-                    shape: PaintShape::Path(vec![
-                        PathElement::MoveTo(point(0.24, 0.52)),
-                        PathElement::LineTo(point(0.42, 0.70)),
-                        PathElement::LineTo(point(0.77, 0.31)),
-                    ]),
+                    shape: PaintShape::Path(if mixed {
+                        vec![
+                            PathElement::MoveTo(point(0.24, 0.50)),
+                            PathElement::LineTo(point(0.76, 0.50)),
+                        ]
+                    } else {
+                        vec![
+                            PathElement::MoveTo(point(0.24, 0.52)),
+                            PathElement::LineTo(point(0.42, 0.70)),
+                            PathElement::LineTo(point(0.77, 0.31)),
+                        ]
+                    }),
                     brush: PaintBrush::Solid(faded(contrasting_mark(accent))),
                     style: mark,
                 });
@@ -9879,6 +9944,64 @@ mod tests {
         assert!(white(111, 11), "outside the radio's circle");
         // appearance: none paints nothing for the widget.
         assert!((160..188).all(|x| white(x, 24)), "no native widget");
+    }
+
+    #[test]
+    fn checkbox_switch_paints_thumb_at_inline_end_with_author_size_and_accent() {
+        let pixel = render_form_pixels(
+            r#"<!doctype html><style>
+            input{position:absolute;margin:0;padding:0;border:none;left:10px;top:10px;
+            width:60px;height:24px;accent-color:#0044aa}
+            .v{width:24px;height:60px;writing-mode:vertical-rl}
+            </style><body style="margin:0;background:white">
+            <input type=checkbox switch checked>
+            <input type=checkbox switch checked dir=rtl style="top:50px">
+            <input type=checkbox switch checked class=v style="left:100px">
+            <input type=checkbox switch checked class=v dir=rtl style="left:150px">
+            <input type=checkbox switch checked class=v style="left:200px;writing-mode:sideways-lr">
+            <input type=checkbox switch checked style="left:260px;appearance:none">
+            <input type=checkbox data-trust-indeterminate style="left:350px;width:24px">
+            <input type=checkbox switch data-trust-indeterminate style="left:400px">"#,
+        );
+        let light = |x, y| pixel(x, y).iter().all(|&c| c > 230);
+        for (thumb, end) in [
+            ((58, 22), (22, 22)),
+            ((22, 62), (58, 62)),
+            ((112, 58), (112, 22)),
+            ((162, 22), (162, 58)),
+            ((212, 22), (212, 58)),
+        ] {
+            assert!(light(thumb.0, thumb.1), "thumb {thumb:?}");
+            let [r, g, b] = pixel(end.0, end.1);
+            assert!(b > 145 && r < 20 && g < 90, "track {end:?}: {r},{g},{b}");
+        }
+        assert!((260..320).all(|x| light(x, 22)), "appearance none");
+        assert!(light(362, 22) && !light(362, 16), "mixed check mark");
+        assert!(
+            light(412, 22) && !light(448, 22),
+            "off regardless of mixed state"
+        );
+    }
+
+    #[test]
+    fn checkbox_switch_natural_sizes_follow_inline_axis_and_keep_form_semantics() {
+        let (dom, layout) = render_form_fixture(
+            "<!doctype html><form><input type=checkbox switch name=off id=x style='font-size:18px'>
+             <input type=checkbox switch checked name=on id=y style='font-size:18px;writing-mode:vertical-lr'></form>",
+        );
+        for (id, size) in [("x", (36., 18.)), ("y", (18., 36.))] {
+            let rect = layout.boxes[&dom.get_by_id(id).unwrap()];
+            assert_eq!((rect.width, rect.height), size, "{id}");
+        }
+        let (forms, _) = crate::http::extract_forms_arena(
+            &dom,
+            &Url::parse("https://example.test/").unwrap(),
+            None,
+        );
+        let form = &forms[0];
+        assert_eq!(form.encode(None), "on=on");
+        assert_eq!(form.fields[0].row_label(), "[off] off");
+        assert_eq!(form.fields[1].row_label(), "[on ] on");
     }
 
     #[test]

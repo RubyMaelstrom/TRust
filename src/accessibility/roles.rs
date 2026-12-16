@@ -308,7 +308,12 @@ impl Role {
             if dom.tag_name(id) == Some("input")
                 && matches!(dom.input_type(id).as_str(), "checkbox" | "radio")
             {
-                let mixed = self == Checkbox && dom.indeterminate(id);
+                // HTML #concept-input-indeterminate: only non-switch
+                // checkboxes may expose mixed, even with an explicit role.
+                let mixed = matches!(self, Checkbox | MenuItemCheckbox)
+                    && dom.indeterminate(id)
+                    && dom.input_type(id) == "checkbox"
+                    && dom.attr(id, "switch").is_none();
                 return (
                     Some(field.map_or_else(|| dom.checkedness(id), |f| f.checked)),
                     mixed,

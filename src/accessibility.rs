@@ -937,6 +937,27 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_switch_accessibility_has_only_on_and_off_states() {
+        let mut dom = Dom::parse_document(
+            "<input type=checkbox switch id=x aria-label=Setting aria-checked=mixed>",
+        );
+        let id = dom.get_by_id("x").unwrap();
+        dom.set_indeterminate(id, true);
+        for checked in [false, true] {
+            dom.set_checkedness(id, checked, Some(true));
+            let tree = render_tree(&dom, None);
+            let node = named(&tree, "Setting");
+            assert_eq!(node.role, Role::Switch);
+            assert_eq!(node.checked, Some(checked));
+            assert!(!node.mixed);
+        }
+        dom.set_attr(id, "role", "checkbox");
+        assert!(!named(&render_tree(&dom, None), "Setting").mixed);
+        dom.remove_attr(id, "switch");
+        assert!(named(&render_tree(&dom, None), "Setting").mixed);
+    }
+
+    #[test]
     fn accessibility_exposes_native_and_aria_states_and_respects_disabled_controls() {
         let dom = Dom::parse_document(
             r#"<main aria-label=Main headingoffset=2><nav aria-label=Links>Content</nav>

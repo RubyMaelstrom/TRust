@@ -5686,6 +5686,15 @@ fn control_labels(
     // that of the slider widget, independent of the value's digits.
     let widget_size = if color {
         Some([50., 26.])
+    } else if f.checkbox_appearance == crate::doc::CheckboxAppearance::Switch {
+        // HTML leaves the switch's natural dimensions to the UA. Keep
+        // travel along the inline axis, independent of checkedness.
+        let thickness = inline_style.font_size.max(1.0);
+        Some(if box_style.vertical.is_some() {
+            [thickness, 2.0 * thickness]
+        } else {
+            [2.0 * thickness, thickness]
+        })
     } else {
         matches!(f.kind, FieldKind::Range(_)).then(|| {
             let em = inline_style.font_size.max(1.0);
