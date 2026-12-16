@@ -25779,6 +25779,9 @@ fn eval_test_bootstrap(
         TrustValue::read(cx, config)
     });
     eval(engine, &crate::js::private_bootstrap(source), label)?;
+    if worker && !engine.scope(install_worker_invariants) {
+        return Err("Unable to install WorkerGlobalScope prototype invariants".into());
+    }
     engine.scope(|cx| {
         let config = config.value(cx);
         expose_platform_internals_for_tests(cx, worker, config)
@@ -29736,6 +29739,20 @@ fn eval_trust_js_worker_setup(
     })
 }
 
+/// Web IDL #interface-prototype-object and #platform-object-setprototypeof.
+/// Only the global and the prototype objects of its interface and
+/// ancestors are immutable-prototype exotic objects. Own properties,
+/// extensibility, and the constructors' prototypes remain ordinary.
+fn install_worker_invariants(cx: &mut Ctx<'_>) -> bool {
+    let global = cx.global_this();
+    let kind = cx.prototype_of(&global);
+    let scope = cx.prototype_of(&kind);
+    let target = cx.prototype_of(&scope);
+    [global, kind, scope, target]
+        .iter()
+        .all(|object| cx.set_host_object_invariants(object, true, false))
+}
+
 fn eval_trust_js_worker_platform_setup(engine: &mut trust_js::Engine) -> Result<bool, String> {
     let snapshot = worker_prelude_snapshot()?;
     const LABEL: &str = "worker platform prelude";
@@ -29747,6 +29764,9 @@ fn eval_trust_js_worker_platform_setup(engine: &mut trust_js::Engine) -> Result<
         Ok(Err(EvalError::Throw(error))) => Err(describe_throw(cx, error, LABEL)),
         Ok(Err(EvalError::Interrupted(_))) => Ok(false),
         Ok(Ok(_)) => {
+            if !install_worker_invariants(cx) {
+                return Err("Unable to install WorkerGlobalScope prototype invariants".into());
+            }
             #[cfg(test)]
             expose_platform_internals_for_tests(cx, true, Value::Undefined);
             Ok(true)
@@ -42945,7 +42965,7 @@ mod tests {
                 string_value(
                     &mut engine,
                     "[typeof SharedArrayBuffer, crossOriginIsolated, \
-                      typeof Object.getOwnPropertyDescriptor(globalThis, 'crossOriginIsolated').get, \
+                      typeof Object.getOwnPropertyDescriptor(typeof document==='undefined' ? WorkerGlobalScope.prototype : globalThis, 'crossOriginIsolated').get, \
                       'SharedArrayBuffer' in globalThis].join()"
                 ),
                 "undefined,false,function,false"
@@ -48770,6 +48790,62 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn worker_global_members_follow_interface_inheritance_and_validate_before_conversion() {
+        for extra in [",name:'dedicated'", ",shared:true,name:'shared'"] {
+            let mut engine = worker_platform_engine_configured(false, extra);
+            eval(&mut engine,r#"
+                function check(value, label){ if (!value) throw Error(label); }
+                function illegal(run,label) {
+                    try { run(); } catch(e) { if (e instanceof TypeError) return; throw e }
+                    throw Error(label);
+                }
+                const shared = name === "shared";
+                const kind = shared ? SharedWorkerGlobalScope : DedicatedWorkerGlobalScope;
+                const base = WorkerGlobalScope.prototype;
+                check(Object.getPrototypeOf(self)===kind.prototype && Object.getPrototypeOf(kind.prototype)===base,"prototype chain");
+                for (const value of [self,kind.prototype,base,EventTarget.prototype]) {
+                    check(Object.isExtensible(value),"extensible");
+                    check(Reflect.setPrototypeOf(value, Object.getPrototypeOf(value)) &&
+                          !Reflect.setPrototypeOf(value, null), "immutable prototype");
+                }
+                for (const key of ["self","location","navigator","performance","origin","isSecureContext",
+                        "crossOriginIsolated","crypto","indexedDB","trustedTypes","fonts","onerror"]) {
+                    const d = Object.getOwnPropertyDescriptor(base,key);
+                    check(d.enumerable && d.configurable && !Object.hasOwn(self,key), key);
+                    check(d.get.call(null)===self[key] && d.get.call(undefined)===self[key],key+" null");
+                    illegal(()=>d.get.call(base),key+" prototype");
+                    if (d.set) illegal(()=>d.set.call({},1),key+" setter");
+                }
+                let converted=false;
+                const arg={toString(){ converted=true;return "1"; }};
+                for(const key of ["reportError","importScripts","setTimeout","clearTimeout","setInterval",
+                        "clearInterval","queueMicrotask","structuredClone","atob","btoa"]) {
+                    const op = base[key];
+                    check(Object.hasOwn(base,key) && !Object.hasOwn(self,key) && !("prototype" in op),key);
+                    illegal(()=>op.call({},arg),key+" receiver");
+                }
+                check(!converted,"convert only after the receiver check");
+                check(!Object.hasOwn(self,"addEventListener") && self.addEventListener===EventTarget.prototype.addEventListener,"EventTarget");
+                const direct = shared ? ["name","close","onconnect"] :
+                    ["name","close","onmessage","onmessageerror","postMessage","requestAnimationFrame","cancelAnimationFrame"];
+                for (const key of direct) {
+                    const d=Object.getOwnPropertyDescriptor(self,key);
+                    check(d && !Object.hasOwn(kind.prototype,key),key+" own");
+                    if (d.get) illegal(()=>d.get.call(kind.prototype),key+" getter");
+                    if (d.set) illegal(()=>d.set.call({},null),key+" setter");
+                    if (d.value) illegal(()=>d.value.call({},arg),key+" call");
+                }
+                const original=origin; self.origin=17;
+                check(Object.hasOwn(self,"origin") && origin===17 && delete self.origin && origin===original, "replaceable origin");
+                illegal(()=>queueMicrotask(null),"callback");
+                illegal(()=>structuredClone(),"clone arity");
+                check(structuredClone.call(undefined,42)===42,"nullish operation");
+                check(WorkerLocation.length===0 && location===self.location,"WorkerLocation");
+            "#,"worker global IDL").unwrap();
         }
     }
 
@@ -64520,7 +64596,7 @@ mod tests {
             string_value(
                 &mut worker,
                 r#"['self', 'name', 'performance', 'isSecureContext'].map(name => {
-                    const d = Object.getOwnPropertyDescriptor(self, name);
+                    const d = Object.getOwnPropertyDescriptor(name === 'name' ? self : WorkerGlobalScope.prototype, name);
                     return [name, 'get' in d, d.set ? d.set.name : '-'].join(':');
                 }).join()"#
             ),
@@ -74598,7 +74674,7 @@ mod tests {
             assert_eq!(
                 string_value(
                     &mut engine,
-                    "(() => { const d = Object.getOwnPropertyDescriptor(self, 'origin'); \
+                    "(() => { const d = Object.getOwnPropertyDescriptor(WorkerGlobalScope.prototype, 'origin'); \
                      const before = self.origin; self.origin = 1; \
                      return [before, d.enumerable, d.configurable, typeof d.set, self.origin].join(); })()"
                 ),

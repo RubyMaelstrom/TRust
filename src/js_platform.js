@@ -11902,7 +11902,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         Object.defineProperty(WorkerGlobalScope.prototype,"fonts", {
             configurable:true,enumerable:true,get() {
-                if (this !== g) throw new TypeError("Illegal invocation");
+                if (this != null && this !== g) throw new TypeError("Illegal invocation");
                 return fontSource(g);
             },
         });
@@ -19539,6 +19539,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let frameCallbacks = [], frameIdentifier = 0, frameDeadline = null;
         if (!adapter.shared) {
             const requestAnimationFrame = {requestAnimationFrame(callback) {
+                if (this != null && this !== g) throw new TypeError("Illegal DedicatedWorkerGlobalScope invocation");
                 if (arguments.length < 1) throw new TypeError("requestAnimationFrame requires a callback");
                 if (typeof callback !== "function") throw new TypeError("requestAnimationFrame callback must be callable");
                 frameIdentifier++;
@@ -19547,6 +19548,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return frameIdentifier;
             }}.requestAnimationFrame;
             const cancelAnimationFrame = {cancelAnimationFrame(handle) {
+                if (this != null && this !== g) throw new TypeError("Illegal DedicatedWorkerGlobalScope invocation");
                 if (arguments.length < 1) throw new TypeError("cancelAnimationFrame requires a handle");
                 handle = handle >>> 0;
                 const kept = [];
@@ -61209,7 +61211,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const start = startValue === undefined ? undefined : markOrTime(startValue);
         return { detail, duration, end, start };
     }
-    function detailClone(state, value) { return value === undefined || value === null ? null : state.clone(value); }
+    // User Timing #mark-method / #measure-method. Invoke the captured
+    // operation in its own Realm with a nullish receiver. The private
+    // timeline record does not implement WindowOrWorkerGlobalScope.
+    function detailClone(state, value) {
+        return value === undefined || value === null ? null : apply(state.clone, undefined, [value]);
+    }
     function markState(state, name, options) {
         if (!state.worker && legacyHas(name)) throw new DOMExceptionCtor('Reserved timing name', 'SyntaxError');
         if (options.startTime !== undefined && options.startTime < 0) throw new TypeErrorCtor('Negative mark timestamp');

@@ -92,7 +92,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 data: packet.data, origin: "", ports: Object.freeze(packet.ports)
             }));
         },
-        installPorts: function (api) { portAPI = api; scopeAbortAPI = g.__abort_api; },
+        installBindings(api) {
+            portAPI = api;
+            scopeAbortAPI = g.__abort_api;
+            if (!cfg.worklet) installSharedWorkerMembers();
+        },
         // The shared platform features' FIFO and, alternating with it, the
         // database tasks the host's Indexed Database coordinator queued here.
         hasPlatformTask: function () {
@@ -502,6 +506,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return ev;
     }
 
+    // Web IDL #interface-prototype-object / #dfn-create-a-platform-object.
+    // Only the final interface of a worker is [Global]. WorkerGlobalScope
+    // contributes ordinary inherited members, including its mixins. The
+    // AudioWorklet bootstrap removes its temporary worker bindings later.
+    function WorkerGlobalScope() { throw new ScopeTypeError("Illegal constructor"); }
+    const workerBase = cfg.worklet ? g : WorkerGlobalScope.prototype;
+    function workerReceiver(value) {
+        if (value != null && value !== g) throw new ScopeTypeError("Illegal WorkerGlobalScope invocation");
+        return g;
+    }
+    const commonHandlers = ["error", "languagechange", "offline", "online", "rejectionhandled", "unhandledrejection"];
     // Event-handler IDL attributes participate in the same listener list, at
     // the point where a non-null callback is assigned. This preserves the DOM
     // event listener registration order relative to addEventListener().
@@ -509,18 +524,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // onmessage/onmessageerror (HTML #shared-workers-and-the-sharedworkerglobalscope-interface).
     // WorkerGlobalScope adds onerror, onlanguagechange, onoffline, ononline,
     // onrejectionhandled and onunhandledrejection (HTML #the-workerglobalscope-common-interface).
-    (cfg.service ? ["install", "activate", "fetch", "message", "messageerror", "cookiechange"] : cfg.shared ? ["connect"] : ["message", "messageerror"]).concat(["error", "languagechange", "offline", "online",
-        "rejectionhandled", "unhandledrejection"]).forEach(function (type) {
+    (cfg.service ? ["install", "activate", "fetch", "message", "messageerror", "cookiechange"] : cfg.shared ? ["connect"] : ["message", "messageerror"]).concat(commonHandlers).forEach(function (type) {
         // HTML #event-handler-attributes: [LegacyTreatNonObjectAsNull]
         // EventHandler; activation appends one listener that keeps its place.
         // The handler's listener is added and removed with the platform's
         // own operations: author code that replaces addEventListener never
         // observes or intercepts an event handler's activation.
         var callback = null, listener = null;
-        Object.defineProperty(g, "on" + type, {
-            configurable: true, enumerable: true,
-            get: function () { return callback; },
-            set: function (value) {
+        const name = "on" + type;
+        const accessors = {
+            get [name]() { workerReceiver(this); return callback; },
+            set [name](value) {
+                workerReceiver(this);
                 callback = (typeof value === "object" && value !== null) || typeof value === "function" ? value : null;
                 if (callback === null) {
                     if (listener) internalsApply(removeListener, g, [type,listener]);
@@ -530,7 +545,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     internalsApply(addListener, g, [type,listener]);
                 }
             }
-        });
+        };
+        scopeDefine(commonHandlers.includes(type) ? workerBase : g, name, workerSlotOwn(accessors, name));
     });
     // HTML #the-event-handler-processing-algorithm: an ErrorEvent "error" at
     // the global calls onerror with (message, source, lineno, colno, error),
@@ -539,8 +555,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (typeof callback !== "function") return;
         var special = event.type === "error" && htmlEventsAPI.isErrorEvent(event);
         var returnValue = special
-            ? callback.call(g, event.message, event.filename, event.lineno, event.colno, event.error)
-            : callback.call(g, event);
+            ? internalsApply(callback, g, [event.message, event.filename, event.lineno, event.colno, event.error])
+            : internalsApply(callback, g, [event]);
         if (special ? returnValue === true : returnValue === false) event.preventDefault();
     }
     // HTML #report-an-exception for a worker global. An unhandled report of a
@@ -575,8 +591,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     WK.reportException = reportException;
     // HTML #dom-reporterror.
-    Object.defineProperty(g, "reportError", {writable: true, enumerable: true, configurable: true,
+    scopeDefine(workerBase, "reportError", {writable: true, enumerable: true, configurable: true,
         value: {reportError(e) {
+            workerReceiver(this);
             if (arguments.length < 1) throw new TypeError("reportError requires 1 argument");
             reportException(e);
         }}.reportError});
@@ -715,28 +732,48 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         console(line) { if (WK.consoleLines.length < 100) WK.consoleLines.push("worker: " + line); },
     };
 
-    // Web IDL #js-attributes and #Replaceable for an attribute of the [Global]
-    // worker scope: an own enumerable, configurable accessor whose getter is
-    // a non-constructor builtin named "get <name>"; a [Replaceable] one's
-    // setter creates an own data property on the receiver instead.
-    function defineScopeAttribute(name, kind, read) {
-        var receiver = function (value) {
-            if (value !== undefined && value !== null && value !== g)
-                throw new TypeError("Illegal WorkerGlobalScope invocation");
-            return g;
-        };
-        var accessors = {
-            ["get " + name]() { receiver(this); return read(); },
+    // Web IDL #js-attributes and #Replaceable. A replaceable attribute
+    // creates an own data property on the receiving global.
+    function defineScopeAttribute(name, kind, read, target = workerBase) {
+        const accessors = {
+            ["get " + name]() { workerReceiver(this); return read(); },
             ["set " + name](value) {
-                Object.defineProperty(receiver(this), name,
-                    { value: value, writable: true, enumerable: true, configurable: true });
+                scopeDefine(workerReceiver(this), name,
+                    {__proto__:null, value, writable:true, enumerable:true, configurable:true});
             },
         };
-        Object.defineProperty(g, name, {
+        scopeDefine(target, name, {
             get: accessors["get " + name],
             set: kind === "replaceable" ? accessors["set " + name] : undefined,
             enumerable: true, configurable: true,
         });
+    }
+
+    // The shared blocks install their global entries before this final
+    // step. Web IDL #Global places members of the inherited interface
+    // on its prototype. Keep the original brand-checked getter where
+    // the shared implementation supplies one.
+    function installSharedWorkerMembers() {
+        for (const name of ["navigator","trustedTypes","crypto","caches","indexedDB"]) {
+            const descriptor = workerSlotOwn(g,name);
+            if (!descriptor) continue;
+            delete g[name];
+            if (name === "navigator" || name === "trustedTypes")
+                scopeDefine(workerBase,name,descriptor);
+            else defineScopeAttribute(name,"readonly",() => internalsApply(descriptor.get,g,[]));
+        }
+        // Web IDL #dfn-create-operation-function rejects the returned
+        // Promise on receiver errors. Do not consult a replaced Promise.
+        const reject = Promise.reject, promise = Promise;
+        for (const name of ["fetch","createImageBitmap"]) {
+            const operation = g[name];
+            delete g[name];
+            workerBase[name] = {[name](input) {
+                if (this != null && this !== g)
+                    return internalsApply(reject,promise,[new ScopeTypeError("Illegal WorkerGlobalScope invocation")]);
+                return internalsApply(operation,g,arguments);
+            }}[name];
+        }
     }
 
     // --- self / postMessage / close / on* (DedicatedWorkerGlobalScope) ---
@@ -744,22 +781,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // globalscope-name / #dom-sharedworkerglobalscope-name ([Replaceable]).
     defineScopeAttribute("self", "readonly", function () { return g; });
     var workerName = cfg.name || "";
-    if (!cfg.service) defineScopeAttribute("name", "replaceable", function () { return workerName; });
+    if (!cfg.service) defineScopeAttribute("name", "replaceable", function () { return workerName; }, g);
     if (!cfg.shared && !cfg.service) g.postMessage = {postMessage(message) {
+        workerReceiver(this);
         if (arguments.length === 0) throw new TypeError("postMessage requires a message");
         __worker_self_post(portAPI.stringify(portAPI.serialize(message, portAPI.optionsTransfer(arguments[1]))));
     }}.postMessage;
-    if (!cfg.service) g.close = {close() { workerClosing = true; __worker_self_close(); }}.close;
+    if (!cfg.service) g.close = {close() { workerReceiver(this); workerClosing = true; __worker_self_close(); }}.close;
     {
         // HTML #the-workerglobalscope-common-interface, #dedicated-workers-and-the-
         // dedicatedworkerglobalscope-interface and #shared-workers-and-the-
         // sharedworkerglobalscope-interface: a worker's global is a
         // DedicatedWorkerGlobalScope or a SharedWorkerGlobalScope, both
         // inheriting WorkerGlobalScope. Scripts (and testharness.js) use these
-        // interfaces to tell the worker kinds apart. Their members stay own
-        // properties of the global; only the interface chain is installed.
-        const illegal = function () { throw new TypeError("Illegal constructor"); };
-        const WorkerGlobalScope = function WorkerGlobalScope() { illegal(); };
+        // interfaces to tell the worker kinds apart.
+        const illegal = function () { throw new ScopeTypeError("Illegal constructor"); };
         const kind = cfg.service ? "ServiceWorkerGlobalScope" : cfg.shared ? "SharedWorkerGlobalScope" : "DedicatedWorkerGlobalScope";
         const KindGlobalScope = { [kind]: function () { illegal(); } }[kind];
         Object.setPrototypeOf(WorkerGlobalScope, g.EventTarget);
@@ -777,22 +813,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // --- timers / microtasks / performance ---
     // HTML #timers and #microtask-queuing: distinct non-constructor operations
     // with Web IDL lengths (the shortest overload's required arguments).
-    function workerTimerReceiver(receiver) {
-        if (receiver!=null && receiver!==g) throw new TypeError("Illegal WorkerGlobalScope invocation");
-    }
     function scheduleWorkerTimer(receiver,args,repeat) {
-        workerTimerReceiver(receiver);
+        workerReceiver(receiver);
         if (!args.length) throw new TypeError("Missing timer handler");
         return addTimer(args[0],args[1],Array.prototype.slice.call(args,2),repeat);
     }
-    g.setTimeout = __callback_api((_,self,args)=>scheduleWorkerTimer(self,args,false),"setTimeout",1,false,true);
-    g.setInterval = __callback_api((_,self,args)=>scheduleWorkerTimer(self,args,true),"setInterval",1,false,true);
-    g.clearTimeout = {clearTimeout(id=0){workerTimerReceiver(this);removeTimer(id);}}.clearTimeout;
-    g.clearInterval = {clearInterval(id=0){workerTimerReceiver(this);removeTimer(id);}}.clearInterval;
+    workerBase.setTimeout = __callback_api((_,self,args)=>scheduleWorkerTimer(self,args,false),"setTimeout",1,false,true);
+    workerBase.setInterval = __callback_api((_,self,args)=>scheduleWorkerTimer(self,args,true),"setInterval",1,false,true);
+    workerBase.clearTimeout = {clearTimeout(id=0){workerReceiver(this);removeTimer(id);}}.clearTimeout;
+    workerBase.clearInterval = {clearInterval(id=0){workerReceiver(this);removeTimer(id);}}.clearInterval;
     // Captured intrinsics keep the microtask queue independent of later
     // writes to globalThis.Promise, as in a Window.
     const microtaskPromise = Promise.resolve(), microtaskThen = Promise.prototype.then;
-    g.queueMicrotask = {queueMicrotask(fn) { internalsApply(microtaskThen, microtaskPromise, [function () { try { fn(); } catch (e) { reportException(e); } }]); }}.queueMicrotask;
+    workerBase.queueMicrotask = {queueMicrotask(fn) {
+        workerReceiver(this);
+        if (typeof fn !== "function") throw new ScopeTypeError("Expected a microtask callback");
+        internalsApply(microtaskThen, microtaskPromise, [function () {
+            try { fn(); } catch (e) { reportException(e); }
+        }]);
+    }}.queueMicrotask;
     // HR-Time #now-method / #dfn-coarsen-time: use the shared native monotonic
     // clock, independently of Date's integral milliseconds or author overrides.
     // HTML #run-a-worker records the origin before the worker prelude runs.
@@ -830,11 +869,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #worker-locations: WorkerGlobalScope's [SameObject] location is a
     // WorkerLocation whose members reflect the worker's URL; none is writable.
-    const workerLocationToken = {};
     class WorkerLocation {
-        constructor(token) { if (token !== workerLocationToken) throw new TypeError("Illegal constructor"); }
+        constructor() { throw new ScopeTypeError("Illegal constructor"); }
     }
-    const workerLocation = Reflect.construct(WorkerLocation, [workerLocationToken]);
+    const workerLocation = internalsCreate(WorkerLocation.prototype);
     const workerLocationFields = [["href", 0], ["origin", 8], ["protocol", 1], ["host", 2], ["hostname", 3],
         ["port", 4], ["pathname", 5], ["search", 6], ["hash", 7]];
     workerLocationFields.forEach(function (field) {
@@ -853,7 +891,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }}.toString});
     Object.defineProperty(WorkerLocation.prototype, Symbol.toStringTag, {value: "WorkerLocation", configurable: true});
     Object.defineProperty(g, "WorkerLocation", {value: WorkerLocation, writable: true, configurable: true});
-    Object.defineProperty(g, "location", {get: {location() { return workerLocation; }}.location, enumerable: true, configurable: true});
+    defineScopeAttribute("location", "readonly", () => workerLocation);
     // The shared Indexed Database and Cache Storage blocks' view of this
     // worker: its storage key (the origin, opaque for a data: URL), its events
     // with IndexedDB's event parents and its storage codec; its database
@@ -882,31 +920,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-origin and Web IDL #Replaceable. A worker's origin is opaque
     // for a data: URL and otherwise its owner's (HTML #run-a-worker), which a
     // same-origin or blob: script URL carries.
-    (function () {
-        var origin = lp[8] || "null";
-        var descriptor = {
-            configurable: true, enumerable: true,
-            get: function () { return origin; },
-            set: function (value) {
-                Object.defineProperty(g, "origin", { value: value, writable: true, enumerable: true, configurable: true });
-            },
-        };
-        Object.defineProperty(descriptor.get, "name", { value: "get origin", configurable: true });
-        Object.defineProperty(descriptor.set, "name", { value: "set origin", configurable: true });
-        Object.defineProperty(g, "origin", descriptor);
-    })();
+    const workerOrigin = lp[8] || "null";
+    defineScopeAttribute("origin", "replaceable", () => workerOrigin);
     // HTML #dom-crossoriginisolated: the settings object's cross-origin
     // isolated capability. TRust does not yet isolate agent clusters with
     // COOP/COEP, so the host never sets cfg.crossOriginIsolated outside
     // tests. HTML's realm creation steps delete SharedArrayBuffer from the
     // globals of an agent cluster that is not cross-origin isolated.
     const crossOriginIsolatedCapability = cfg.crossOriginIsolated === true;
-    Object.defineProperty(g, "crossOriginIsolated", {
-        configurable: true, enumerable: true,
-        get: Object.getOwnPropertyDescriptor({
-            get crossOriginIsolated() { return crossOriginIsolatedCapability; },
-        }, "crossOriginIsolated").get,
-    });
+    defineScopeAttribute("crossOriginIsolated", "readonly", () => crossOriginIsolatedCapability);
     if (!crossOriginIsolatedCapability) delete g.SharedArrayBuffer;
 
     // --- navigator (WorkerNavigator), the same honest values as the page ---
@@ -1054,7 +1076,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if(this!=null&&this!==g)throw new cookieScopeTypeError("Illegal WorkerGlobalScope invocation");
                 return read();
             }};
-            Object.defineProperty(Object.getPrototypeOf(g),"cookieStore",{
+            scopeDefine(g,"cookieStore",{
                 configurable:true,enumerable:true,get:workerSlotOwn(descriptor,"cookieStore").get
             });
         },
@@ -1075,7 +1097,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     // --- atob / btoa ---
     var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    g.btoa = function (s) {
+    workerBase.btoa = {btoa(s) {
+        workerReceiver(this);
+        if (!arguments.length) throw new ScopeTypeError("One argument required");
         s = String(s); var out = "", i = 0;
         while (i < s.length) {
             var c1 = s.charCodeAt(i++), c2 = s.charCodeAt(i++), c3 = s.charCodeAt(i++);
@@ -1084,8 +1108,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             out += B64.charAt(e1) + B64.charAt(e2) + (e3 === 64 ? "=" : B64.charAt(e3)) + (e4 === 64 ? "=" : B64.charAt(e4));
         }
         return out;
-    };
-    g.atob = function (s) {
+    }}.btoa;
+    workerBase.atob = {atob(s) {
+        workerReceiver(this);
+        if (!arguments.length) throw new ScopeTypeError("One argument required");
         // Strict forgiving-base64 (Infra §4.5), matching the page realm.
         s = String(s).replace(/[\t\n\f\r ]+/g, "");
         if (s.length % 4 === 0) s = s.replace(/={1,2}$/, "");
@@ -1098,7 +1124,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (bits >= 8) { bits -= 8; out += String.fromCharCode((acc >> bits) & 0xFF); }
         }
         return out;
-    };
+    }}.atob;
 
     // --- TextEncoder / TextDecoder ---
     // worker_prelude() replaces the marker below with the Window prelude's
@@ -1109,7 +1135,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // interfaces come from the shared platform blocks worker_prelude() appends.
 
     // --- structuredClone (in-realm, via the shared codec) ---
-    g.structuredClone = function (v, options) { return portAPI.deserialize(portAPI.serialize(v, options && options.transfer)).data; };
+    workerBase.structuredClone = {structuredClone(value, options = undefined) {
+        workerReceiver(this);
+        if (!arguments.length) throw new ScopeTypeError("One argument required");
+        if (options != null && typeof options !== "object" && typeof options !== "function")
+            throw new ScopeTypeError("Expected StructuredSerializeOptions");
+        return portAPI.deserialize(portAPI.serialize(value, options?.transfer)).data;
+    }}.structuredClone;
 
     // --- URLSearchParams / URL ---
     // worker_prelude() replaces the marker below with the Window prelude's
@@ -1134,7 +1166,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // its declarations join the global scope and an exception propagates.
     const importException = g.DOMException, importParse = JSON.parse, importEncode = JSON.stringify;
     const importCreate = Object.create;
-    g.importScripts = function () {
+    workerBase.importScripts = {importScripts() {
+        workerReceiver(this);
         const urls = importCreate(null), records = importCreate(null), count = arguments.length;
         let i;
         for (i = 0; i < count; i++) urls[i] = trustedInputs.urlValue(arguments[i]);
@@ -1173,7 +1206,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw error;
             }
         }
-    };
+    }}.importScripts;
 
     // The shared rejection block's view of this worker: its events, its
     // platform task queue and its developer console.

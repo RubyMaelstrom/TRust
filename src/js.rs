@@ -1941,7 +1941,7 @@ pub(crate) fn worker_prelude() -> &'static str {
                  __html_events_ports(__port_api.state); delete globalThis.__html_events_ports;\n\
                  delete globalThis.__crypto_key_api; delete globalThis.__sc_crypto_codec;\n\
                  (function (control) {{\n\
-                 \x20   control.installPorts(__port_api);\n\
+                 \x20   control.installBindings(__port_api);\n\
                  \x20   control.privateResponseEnded = __fetch_api.privateResponseEnded;\n\
                  \x20   control.messageCodec = {{ serialize: __sc_serialize, deserialize: __sc_deserialize }};\n\
                  }})(Reflect.apply(WeakMap.prototype.get, __platform_slots(\"controls\", new WeakMap()), [globalThis]));\n\

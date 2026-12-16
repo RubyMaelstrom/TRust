@@ -548,6 +548,9 @@ fn service_worker_clients_query_claim_and_keep_document_snapshots() {
         r#"
         self.addEventListener('activate', event=>event.waitUntil((async()=>{{
             const all=await clients.matchAll({{includeUncontrolled:true,type:'all'}});
+            for(const name of ["clients","registration","serviceWorker","skipWaiting","cookieStore"]) {{
+                if(!Object.hasOwn(self,name) || Object.hasOwn(ServiceWorkerGlobalScope.prototype,name)) throw new Error(name);
+            }}
             const log=[clients===self.clients,all.length,Object.isFrozen(all),all.every(c=>c instanceof WindowClient&&c instanceof Client&&c.type==='window'&&c.frameType==='top-level')];
             const again=await clients.get(all[0].id);
             log.push(again!==all[0],again.id===all[0].id,again.ancestorOrigins===again.ancestorOrigins,Object.isFrozen(again.ancestorOrigins));

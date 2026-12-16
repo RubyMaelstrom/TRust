@@ -11,7 +11,8 @@ const done = (transaction) => new Promise((resolve, reject) => {
     transaction.onabort = () => reject(transaction.error);
 });
 check(typeof indexedDB === "object" && indexedDB instanceof IDBFactory, "indexedDB is an IDBFactory");
-const factoryDescriptor = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+const factoryDescriptor = Object.getOwnPropertyDescriptor(
+    typeof document === "undefined" ? WorkerGlobalScope.prototype : globalThis, "indexedDB");
 check(typeof factoryDescriptor.get === "function" && factoryDescriptor.set === undefined && indexedDB === indexedDB,
     "[SameObject] readonly attribute indexedDB");
 for (const name of ["IDBRequest", "IDBOpenDBRequest", "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex",

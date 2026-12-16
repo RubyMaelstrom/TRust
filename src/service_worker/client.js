@@ -503,13 +503,14 @@
         delete g.URL.createObjectURL;
         delete g.URL.revokeObjectURL;
         const scope=native("scope",create(null));
-        const proto=Object.getPrototypeOf(g);
+        // Web IDL #Global. Members of ServiceWorkerGlobalScope are
+        // own properties, unlike those of WorkerGlobalScope.
         const registrationObject=registration(scope.registration), serviceObject=worker(scope.worker);
         const clients=create(Clients.prototype);remember(clients,record("Clients"));
-        define(proto,"clients",{get(){if(this!=null&&this!==g)throw new TypeErrorCtor("Illegal invocation");return clients;},enumerable:true,configurable:true});
-        define(proto,"registration",{get(){if(this!=null&&this!==g)throw new TypeErrorCtor("Illegal invocation");return registrationObject;},enumerable:true,configurable:true});
-        define(proto,"serviceWorker",{get(){if(this!=null&&this!==g)throw new TypeErrorCtor("Illegal invocation");return serviceObject;},enumerable:true,configurable:true});
-        define(proto,"skipWaiting",{value:{skipWaiting(){
+        define(g,"clients",{get(){if(this!=null&&this!==g)throw new TypeErrorCtor("Illegal invocation");return clients;},enumerable:true,configurable:true});
+        define(g,"registration",{get(){if(this!=null&&this!==g)throw new TypeErrorCtor("Illegal invocation");return registrationObject;},enumerable:true,configurable:true});
+        define(g,"serviceWorker",{get(){if(this!=null&&this!==g)throw new TypeErrorCtor("Illegal invocation");return serviceObject;},enumerable:true,configurable:true});
+        define(g,"skipWaiting",{value:{skipWaiting(){
             if(this!=null&&this!==g)return rejected(new TypeErrorCtor("Illegal invocation"));
             return request("skipWaiting",create(null),()=>undefined);
         }}.skipWaiting,writable:true,enumerable:true,configurable:true});

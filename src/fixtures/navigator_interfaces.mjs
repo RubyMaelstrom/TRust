@@ -34,7 +34,7 @@
     check(Object.isFrozen(nav.languages) && nav.languages===nav.languages && nav.language===nav.languages[0],'stable frozen languages');
     throws('TypeError',function(){'use strict';nav.userAgent='changed';});
     throws('TypeError',function(){'use strict';globalThis.navigator={};});
-    const globalDescriptor=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+    const globalDescriptor=Object.getOwnPropertyDescriptor(worker ? WorkerGlobalScope.prototype : globalThis,'navigator');
     check(globalDescriptor.get.call(null)===nav && globalDescriptor.get.call(undefined)===nav,'global getter null-this substitution');
     throws('TypeError',()=>globalDescriptor.get.call({}));
     check(typeof globalThis.__navigator_binding==='undefined','private binding consumed');
