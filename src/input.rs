@@ -165,12 +165,14 @@ impl NumericType {
                 String::new()
             };
         }
+        // HTML #time-state-(type=time) has a periodic domain. Reduce
+        // any finite millisecond offset before integer conversion.
+        if self == Self::Time {
+            return format_time(n);
+        }
         // Guard integer arithmetic, keeping the entire ECMAScript Date range.
         if n.abs() > 8.64e15 {
             return String::new();
-        }
-        if self == Self::Time {
-            return format_time(n);
         }
         let days = (n / DAY).floor() as i64;
         let (mut y, m, d) = civil_from_days(days);
@@ -688,6 +690,20 @@ mod tests {
             NumericInput::new(NumericType::Number, None, None, Some("3e-15"), Some("2"));
         assert!(!from_value.mismatch(17.));
         assert!(from_value.mismatch(18.));
+    }
+
+    #[test]
+    fn time_of_day_wraps_before_clipping_calendar_values() {
+        for (value, expected) in [
+            (2.734_333_707_189_448e26, "10:54:10.944"),
+            (-3_600_000., "23:00"),
+            (-1., "23:59:59.999"),
+            (DAY, "00:00"),
+            (f64::INFINITY, ""),
+        ] {
+            assert_eq!(NumericType::Time.format(value), expected);
+        }
+        assert!(NumericType::Date.format(2.734_333_707_189_448e26).is_empty());
     }
 
     #[test]
