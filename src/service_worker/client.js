@@ -439,7 +439,14 @@
         },
         clientInfo(){return stringify(adapter.clientInfo());},
         clientChanged(){if(adapter.window)native("clientState",adapter.clientInfo());},
-        initialNavigation(snapshot){
+        initialNavigation(snapshot,url){
+            if (snapshot === null) {
+                // The auxiliary's first response has a reserved top-level
+                // client. Bind it to the existing Window's container.
+                initial.url=url;
+                initial.window=adapter.clientInfo();
+                snapshot=native("init",initial);
+            }
             // HTML reuses the initial Window/ESO and its container object.
             // Expose the committed controller before its new document scripts;
             // a native notice queues any controllerchange event separately.

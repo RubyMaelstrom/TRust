@@ -457,15 +457,16 @@ impl LinkStylesheetRequests {
 /// Keep both identities without retaining either DOM or JavaScript heap.
 #[derive(Clone, Copy)]
 struct ResourceDocument {
-    top: u64,
+    top: usize,
     document: usize,
 }
 
 impl ResourceDocument {
     fn capture(state: &HostState, node: usize) -> Option<Self> {
+        let dom = state.dom.borrow();
         Some(Self {
-            top: state.top_context,
-            document: state.dom.borrow().owner_document(node)?,
+            top: dom.document(),
+            document: dom.owner_document(node)?,
         })
     }
 
@@ -2003,6 +2004,10 @@ impl HostState {
     /// (HTML #destroy-a-document: its fetches, ports, databases, audio,
     /// blob URLs and dedicated workers go with it).
     fn release_window_settings(&mut self, context: u64) {
+        self.release_document_settings(context, false);
+    }
+
+    fn release_document_settings(&mut self, context: u64, reuse_window: bool) {
         script_order::retire(self, context);
         desktop::retire_child_writer(self, context);
         self.parser.child_paints.remove(&context);
@@ -2021,13 +2026,20 @@ impl HostState {
             self.service_workers.prefetched_frames.removed(*frame);
         }
         self.import_maps.remove(&context);
-        self.window_realms.remove(&context);
+        if !reuse_window {
+            self.window_realms.remove(&context);
+            self.traversables.contexts.remove(&context);
+            self.forget_realm_origin(context);
+        } else {
+            self.domains.forget(context);
+            self.early_imports.borrow_mut().remove(&context);
+            self.link_stylesheet_requests.abort(context);
+        }
         self.pending_stylesheets.remove(&context);
         if context == 0 {
             self.traversables.default_realm = None;
             self.service_workers.prefetched_frames = Default::default();
         }
-        self.traversables.contexts.remove(&context);
         self.message_ports.release(Some(context));
         self.retire_window_websockets(context);
         self.indexed_db.release(Some(context));
@@ -2042,7 +2054,6 @@ impl HostState {
         self.storage_subscriptions.remove(&context);
         self.service_workers.remove(context);
         self.private_responses.abort(context);
-        self.forget_realm_origin(context);
         if let Some(network) = self.network.as_mut() {
             network.cache.remove_module_scripts(context);
             network
@@ -4925,6 +4936,40 @@ mod desktop {
         }
     }
 
+    /// HTML #initialise-the-document-object. An auxiliary can keep
+    /// its first Window exactly once, even if the opener has populated
+    /// that Window and registered event listeners before this response.
+    fn reuse_initial_window(page: &mut TrustJsPage, env: &PageEnv) -> bool {
+        if env.sandbox().contains(Sandbox::ORIGIN)
+            || page.traversables[page.selected].realm.is_none()
+            || !trust_bool(page, "isInitialDocument")
+        {
+            return false;
+        }
+        let Some(state) = page.engine.host_mut::<HostState>() else {
+            return false;
+        };
+        let Ok(url) = url::Url::parse(&env.url) else {
+            return false;
+        };
+        let current = state.top_context;
+        let blank = env.navigation_history.as_ref().and_then(|h| h.blank(&url));
+        let origin = env.service_client.as_ref().map_or_else(
+            || blank.map_or_else(|| url.origin(), |b| b.origin.clone()),
+            |owner| owner.client().origin(),
+        );
+        if realm_origin(state, current) != origin {
+            return false;
+        }
+        let source = blank
+            .filter(|b| b.source_agent == state.blob_agent)
+            .and_then(|b| state.domains.source(b.source_id));
+        source.as_ref().map_or_else(
+            || !state.domains.relaxed(current),
+            |source| state.domains.same_domain(current, source),
+        )
+    }
+
     /// HTML #navigate's end for a traversable of the group whose frontend
     /// fetched its next Document (`GroupCmd::Load`; HTML keeps a navigable
     /// in its browsing context group): its previous Document unloads (unless
@@ -4969,7 +5014,23 @@ mod desktop {
             let _ = call_trust(page, "unloadTree", &[], "unload");
             checkpoint(page, "unload");
         }
-        destroy_active_document(page, false);
+        let reuse = reuse_initial_window(page, &env);
+        if reuse {
+            let context = page.engine.host_job_context();
+            page.engine.scope(|cx| abort_document(cx, context));
+            let _ = call_trust(
+                page,
+                "retireInitialDocument",
+                &[],
+                "retire initial Document",
+            );
+            checkpoint(page, "retire initial Document");
+            if let Some(state) = page.engine.host_mut::<HostState>() {
+                state.release_document_settings(context, true);
+            }
+        } else {
+            destroy_active_document(page, false);
+        }
         // The traversable's mute carries over to its new Document.
         if let Some(state) = page.engine.host_mut::<HostState>() {
             state.set_traversable_muted(id, env.traversable.audio_muted);
@@ -4997,6 +5058,9 @@ mod desktop {
             }
             // Its script-created nodes join the joint DOM/JavaScript heap.
             dom.enable_gc_allocation_leases();
+            if reuse {
+                dom.retain_initial_document(&mut page.dom.borrow_mut());
+            }
         }
         // HTML #resetBCName: another origin's Document clears the target
         // name of a top-level traversable that is not an auxiliary browsing
@@ -5015,8 +5079,13 @@ mod desktop {
                     )
             });
         let Some(context) = page.engine.host_mut::<HostState>().map(|state| {
-            let context = state.next_window_context;
-            state.next_window_context = context.saturating_add(1);
+            let context = if reuse {
+                state.top_context
+            } else {
+                let context = state.next_window_context;
+                state.next_window_context = context.saturating_add(1);
+                context
+            };
             let mut fresh = TraversableHost::new(
                 dom.clone(),
                 base.clone(),
@@ -5082,51 +5151,83 @@ mod desktop {
         fresh.swap_with(page);
         drop(fresh);
 
-        // The new Document's Window, in its own Realm of this Agent.
-        if let Some(entry) = page.realm_entry.take() {
-            page.engine.leave_realm(entry);
-        }
-        let mut config = format!(
-            "{}globalThis.__trust_cfg.hostSettingsContext = {context}; globalThis.__trust_cfg.agentTimeOffset = {}; globalThis.__trust_cfg.traversableId = {}; globalThis.__trust_cfg.resetTargetName = {reset_target_name}; globalThis.__trust_cfg.requestsOriginCluster = {};",
-            main_window_config(
-                &response_url,
-                &env.referrer,
-                viewport,
-                device_pixel_ratio,
-                crate::performance::document_timing_data(
-                    env.navigation_timing.as_deref(),
-                    response_url.as_str(),
-                    None,
-                    document_creation_time,
-                    false,
-                ),
-                env.last_modified,
-                env.fullscreen_supported,
-                !env.terminal_presentation,
-                MainWindowTraces::from_environment(),
-                env.traversable,
-                env.service_client.as_ref(),
-                sandbox,
-            ),
-            agent_time(page),
-            id.0,
-            env.requests_origin_cluster,
+        let timing = crate::performance::document_timing_data(
+            env.navigation_timing.as_deref(),
+            response_url.as_str(),
+            None,
+            document_creation_time,
+            false,
         );
-        if let Some(blank) = env
-            .navigation_history
-            .as_ref()
-            .and_then(|h| h.blank(&response_url))
-        {
-            append_blank_settings(&mut config, blank);
-        }
-        match create_top_level_realm(&mut page.engine, context, &config) {
-            Ok((realm, entry)) => {
-                page.traversables[index].realm = Some(realm);
-                page.realm_entry = Some(entry);
-            }
-            Err(error) => {
-                page.outcome.errors.push(error);
+        if reuse {
+            // No eval or author-accessible global scratch state in a
+            // populated Realm. The private platform entry receives data.
+            let blank = env
+                .navigation_history
+                .as_ref()
+                .and_then(|h| h.blank(&response_url));
+            let input = serde_json::json!({
+                "document": page.dom.borrow().document(),
+                "url":response_url.as_str(),
+                "referrer":env.referrer,
+                "contentType":env.content_type,
+                "lastModified":env.last_modified,
+                "hidden":env.traversable.hidden,
+                "aboutBaseURL":blank.map(|b|b.base.as_str()),
+                "blankSourceId":blank.map(|b|b.source_id),
+                "navigationTiming":timing
+            });
+            if !call_trust(
+                page,
+                "replaceInitialTopDocument",
+                &[TrustValue::from_text(input.to_string())],
+                "reuse initial Window",
+            )
+            .is_some_and(|result| result.truthy())
+            {
+                page.traversables[index].channels = None;
                 return;
+            }
+        } else {
+            // The new Document's Window, in its own Realm of this Agent.
+            if let Some(entry) = page.realm_entry.take() {
+                page.engine.leave_realm(entry);
+            }
+            let mut config = format!(
+                "{}globalThis.__trust_cfg.hostSettingsContext = {context}; globalThis.__trust_cfg.agentTimeOffset = {}; globalThis.__trust_cfg.traversableId = {}; globalThis.__trust_cfg.resetTargetName = {reset_target_name}; globalThis.__trust_cfg.requestsOriginCluster = {};",
+                main_window_config(
+                    &response_url,
+                    &env.referrer,
+                    viewport,
+                    device_pixel_ratio,
+                    timing,
+                    env.last_modified,
+                    env.fullscreen_supported,
+                    !env.terminal_presentation,
+                    MainWindowTraces::from_environment(),
+                    env.traversable,
+                    env.service_client.as_ref(),
+                    sandbox,
+                ),
+                agent_time(page),
+                id.0,
+                env.requests_origin_cluster,
+            );
+            if let Some(blank) = env
+                .navigation_history
+                .as_ref()
+                .and_then(|h| h.blank(&response_url))
+            {
+                append_blank_settings(&mut config, blank);
+            }
+            match create_top_level_realm(&mut page.engine, context, &config) {
+                Ok((realm, entry)) => {
+                    page.traversables[index].realm = Some(realm);
+                    page.realm_entry = Some(entry);
+                }
+                Err(error) => {
+                    page.outcome.errors.push(error);
+                    return;
+                }
             }
         }
         page.traversables[index].initial_viewport_revision =
@@ -14598,7 +14699,7 @@ mod desktop {
             let scripts = ["a", "b", "c"].map(|id| page.dom.borrow().get_by_id(id).unwrap());
             let state = page.engine.host_mut::<HostState>().unwrap();
             let prepared = ResourceDocument::capture(state, scripts[0]).unwrap();
-            let top = prepared.top;
+            let top = state.top_context;
             assert!(!prepared.owns_script(state, top, usize::MAX));
             assert!(!prepared.owns_script(state, top + 1, scripts[0]));
             for node in scripts {
@@ -14619,7 +14720,7 @@ mod desktop {
             for node_id in scripts {
                 let prepared = if node_id == scripts[2] {
                     ResourceDocument {
-                        top: top + 1,
+                        top: prepared.top + 1,
                         ..prepared
                     }
                 } else {
@@ -14798,7 +14899,7 @@ mod desktop {
                         .send(TrustJsHostTask::ResourceDone {
                             context: 0,
                             prepared: ResourceDocument {
-                                top: 0,
+                                top: page.dom.borrow().document(),
                                 document: page.dom.borrow().document(),
                             },
                             traversable: TraversableId::default(),
@@ -34025,7 +34126,9 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 use crate::dom::render_blocking::Resource;
                 // Releasing the lease is the only work left for a
                 // destroyed traversable or replaced top-level Document.
-                if state.traversables.selected != traversable || state.top_context != prepared.top {
+                if state.traversables.selected != traversable
+                    || state.dom.borrow().document() != prepared.top
+                {
                     return Ok(());
                 }
                 if matches!(

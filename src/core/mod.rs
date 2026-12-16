@@ -7151,6 +7151,118 @@ mod tests {
         );
     }
 
+    async fn observe_popup_result(
+        server: &crate::http::referer_server::Server,
+        expected: &str,
+    ) -> (String, String) {
+        let viewport = CssSize::new(800., 600.);
+        let mut main = BrowserController::new(Handle::current(), || {}, viewport);
+        main.set_new_traversables_available(true);
+        main.set_popup_allowance(1);
+        main.handle_action(UserAction::Navigate(format!("{}/opener", server.base)));
+        let NewTraversableRequest::Auxiliary(aux) =
+            observe_browser(&mut main, "popup", |browser| browser.take_new_traversable()).await
+        else {
+            panic!("missing auxiliary");
+        };
+        let mut popup = main.new_in_same_profile(|| {}, viewport);
+        popup.adopt_auxiliary(aux);
+        let result = observe_browser(&mut main, expected, |_| {
+            popup.process_async_events();
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path.starts_with("/observed/"))
+                .map(|(path, _)| path.clone())
+        })
+        .await;
+        let address = popup.snapshot().address;
+        popup.close();
+        main.close();
+        (result, address)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initial_popup_window_survives_only_the_first_same_origin_response() {
+        // HTML #initialise-the-document-object and #destroy-a-document.
+        // Both the Window listener and a global property survive once.
+        // The initial Document and its descendants can still be inspected.
+        let server = crate::http::referer_server::Server::start(|path| {
+            let html = match path {
+                "/opener" => r#"<!doctype html><body><script>
+                    const w = open("/first");
+                    const initial = w.document, h = w.history, l = w.location;
+                    const registry = w.customElements;
+                    const input = initial.createElement("input");
+                    input.value = "old";
+                    initial.body.append(input);
+                    w.marker = 42;
+                    const trace = [];
+                    w.addEventListener("load", () => {
+                        try {
+                            trace.push(w.marker, w.document !== initial, initial.defaultView === null,
+                                initial.body.firstChild === input, input.ownerDocument === initial,
+                                input.value, w.history !== h, w.location === l, w.customElements !== registry,
+                                w.document.URL.endsWith("/first"), w.history.length, w.document.readyState);
+                            w.location = "/second";
+                        } catch (e) { fetch("/observed/error-" + e.name); }
+                    });
+                    window.next = value => {
+                        trace.push(value);
+                        fetch("/observed/" + trace.join("-"));
+                    };
+                </script>"#,
+                "/first" => "<!doctype html><body>first",
+                "/second" => "<!doctype html><script>opener.next(typeof marker)</script>",
+                _ => "",
+            };
+            ("text/html;charset=utf-8".into(), String::new(), html.as_bytes().to_vec())
+        }).await;
+        let (result, _) = observe_popup_result(&server, "second popup document").await;
+        assert_eq!(
+            result,
+            "/observed/42-true-true-true-true-old-true-true-true-true-1-complete-undefined"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initial_popup_window_sandbox_response_uses_a_new_global() {
+        // HTML #initialise-the-document-object. Matching URLs are
+        // insufficient when the active origin is made opaque by CSP.
+        let server = crate::http::referer_server::Server::start(|path| {
+            let (options, html) = match path {
+                "/opener" => (
+                    "",
+                    r#"<!doctype html><script>
+                    const w = open("/other");
+                    w.marker = true;
+                    let loaded = false;
+                    w.addEventListener("load", () => loaded = true);
+                    onmessage = e => fetch("/observed/" +
+                        [loaded, e.source === w, e.origin, e.data].join("-"));
+                </script>"#,
+                ),
+                "/other" => (
+                    "Content-Security-Policy: sandbox allow-scripts\r\n",
+                    r#"<!doctype html><script>
+                       onload = () => opener.postMessage(typeof marker, "*");
+                    </script>"#,
+                ),
+                _ => ("", ""),
+            };
+            (
+                "text/html;charset=utf-8".into(),
+                options.into(),
+                html.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        let (result, _) = observe_popup_result(&server, "opaque origin").await;
+        assert_eq!(result, "/observed/false-true-null-undefined");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn about_blank_popup_navigation_inherits_the_initiators_base_and_origin() {
         // HTML #navigate, #determining-the-origin, #document-base-url.
@@ -7190,33 +7302,9 @@ mod tests {
             )
         })
         .await;
-        let viewport = CssSize::new(800., 600.);
-        let mut main = BrowserController::new(Handle::current(), || {}, viewport);
-        main.set_new_traversables_available(true);
-        main.set_popup_allowance(1);
-        main.handle_action(UserAction::Navigate(format!("{}/opener", server.base)));
-        let NewTraversableRequest::Auxiliary(aux) =
-            observe_browser(&mut main, "popup", |browser| browser.take_new_traversable()).await
-        else {
-            panic!("missing auxiliary");
-        };
-        let mut popup = main.new_in_same_profile(|| {}, viewport);
-        popup.adopt_auxiliary(aux);
-        let result = observe_browser(&mut main, "about:blank navigation", |_| {
-            popup.process_async_events();
-            server
-                .log
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(path, _)| path.starts_with("/observed/"))
-                .map(|(path, _)| path.clone())
-        })
-        .await;
+        let (result, address) = observe_popup_result(&server, "about:blank navigation").await;
         assert_eq!(result, "/observed/true-true-true-true-true-1");
-        assert_eq!(popup.snapshot().address, "about:blank?next#part");
-        popup.close();
-        main.close();
+        assert_eq!(address, "about:blank?next#part");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7225,7 +7313,7 @@ mod tests {
         // The auxiliary is opened and written before its frontend exists.
         let server = crate::http::referer_server::Server::start_async(|path| async move {
             let body = match path.as_str() {
-                "/parent" => r#"<!doctype html><script>
+                "/opener" => r#"<!doctype html><script>
                     const log=[];
                     window.report=(kind,stage,script)=>{
                         log.push(kind,stage,script.id);
@@ -7254,29 +7342,7 @@ mod tests {
             };
             (mime.into(), String::new(), body.as_bytes().to_vec())
         }).await;
-        let viewport = CssSize::new(800., 600.);
-        let mut main = BrowserController::new(Handle::current(), || {}, viewport);
-        main.set_new_traversables_available(true);
-        main.set_popup_allowance(1);
-        main.handle_action(UserAction::Navigate(format!("{}/parent", server.base)));
-        let NewTraversableRequest::Auxiliary(aux) =
-            observe_browser(&mut main, "popup", |browser| browser.take_new_traversable()).await
-        else {
-            panic!("missing auxiliary");
-        };
-        let mut popup = main.new_in_same_profile(|| {}, viewport);
-        popup.adopt_auxiliary(aux);
-        let observed = observe_browser(&mut main, "deferred script after close", |_| {
-            popup.process_async_events();
-            server
-                .log
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(path, _)| path.starts_with("/observed/"))
-                .map(|(path, _)| path.clone())
-        })
-        .await;
+        let (observed, _) = observe_popup_result(&server, "deferred script after close").await;
         assert_eq!(
             observed,
             "/observed/blocking-loading-b-close-deferred-interactive-d"
@@ -7289,8 +7355,6 @@ mod tests {
                 .iter()
                 .any(|(path, _)| path == "/superseded")
         );
-        popup.close();
-        main.close();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

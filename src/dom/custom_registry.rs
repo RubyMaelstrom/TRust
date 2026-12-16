@@ -116,6 +116,18 @@ impl State {
         }
     }
 
+    /// The initial Document and its template contents keep their
+    /// registries when a single Window acquires a second Document.
+    pub(super) fn move_documents(&mut self, into: &mut State) {
+        into.documents.extend(self.documents.drain());
+        into.document_links.extend(self.document_links.drain());
+        into.template_documents
+            .extend(self.template_documents.drain());
+        into.inert_documents.extend(self.inert_documents.drain());
+        into.explicit_shadows |= self.explicit_shadows;
+        into.scoped_documents |= self.scoped_documents;
+    }
+
     /// Drop the associations of retired identities. An inert template
     /// document lives while a node it owns (or its wrapper) does; once it is
     /// gone, its Document gets a new one when another template needs it,

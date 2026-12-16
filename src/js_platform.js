@@ -196,7 +196,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The arena id of this Realm's top-level traversable's Document: 0 for
     // the engine's first traversable, another for each traversable a page
     // opened (`__traversable_create`), whose Documents have their own arena.
-    const topDocumentId = __dom_top_document();
+    let topDocumentId = __dom_top_document();
     const internalSlots = __platform_slots("internals", privateSlots());
     // URL metadata belongs to the Document even through a borrowed
     // cross-realm getter or a Window that has since changed documents.
@@ -2288,6 +2288,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         unloadDocument();
     };
+    trust.isInitialDocument = isInitialDocument;
+    trust.retireInitialDocument = function () {
+        if (!initialAboutBlank) return;
+        const previous = g.document;
+        destroyFrameNavigablesIn(previous);
+        linkedStylesheetWaits.delete(previous);
+        internalsFor(previous).destroyed = true;
+        internalsFor(previous).documentReadiness = trust.readyState;
+        // #destroy-a-document removes pending work, but the Window
+        // is still the very same EventTarget after this navigation.
+        retireWindowState(null, topWindowState, null, null, true);
+        rejectInactiveImageDecodes();
+    };
     // HTML #destroy-a-document-and-its-descendants for a top-level Realm's
     // Document, which its traversable's next Document replaces or which goes
     // with its traversable (`closing`: its Windows report `closed`, and the
@@ -3019,12 +3032,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return state;
     }
-    function retireWindowState(frame, state, response = null, next = null) {
+    function retireWindowState(frame, state, response = null, next = null, reuseWindow = false) {
         if (!state) return;
         linkedStylesheetWaits.delete(internalsOf(frame).contentDoc);
-        const listeners = getListenerMap(state.listenerTarget);
-        if (listeners) {
-            listeners.release(state.listenerTarget, listeners);
+        if (!reuseWindow) {
+            const listeners = getListenerMap(state.listenerTarget);
+            if (listeners) listeners.release(state.listenerTarget, listeners);
         }
         animationFrames.q = animationFrames.q.filter(
             (entry) => entry.windowState !== state
@@ -3069,6 +3082,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!IO.length) ioInitialUpdatePending = false;
         if (!RO.length) roInitialUpdatePending = false;
         if (!intersectionTasks.length) ioTaskQueued = false;
+        if (reuseWindow) return;
         windowSettingsFrames.delete(state.hostSettingsContext);
         // A javascript: navigation can have its own Window as initiator.
         // Move the response origin before dropping the source settings.
@@ -33623,6 +33637,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             linkedStylesheetWaits.delete(previousDocument);
             detachListenerTarget(previousDocument);
         }
+        return commitInitialDocument(url, referrer, contentType, navigationTiming,
+            aboutBaseURL, source, committed.value);
+    };
+    trust.replaceInitialTopDocument = function (json) {
+        if (!initialAboutBlank || !traversableRecord) return false;
+        const data = initialNavigationParse(json);
+        const pending = traversableRecord.pendingBlank;
+        const source = pending && pending.id === data.blankSourceId ? pending : null;
+        traversableRecord.pendingBlank = undefined;
+        cfg.aboutSource = source;
+        initialAboutBlank = cfg.initialAboutBlank = false;
+        cfg.hidden = data.hidden;
+        cfg.lastModified = data.lastModified;
+        cfg.documentContentType = data.contentType;
+        documentVisibility = data.hidden ? "hidden" : "visible";
+        topDocumentId = data.document;
+        return commitInitialDocument(data.url, data.referrer, data.contentType,
+            data.navigationTiming, data.aboutBaseURL, source, null);
+    };
+    function commitInitialDocument(url, referrer, contentType, navigationTiming, aboutBaseURL, source, client) {
         cfg.url = String(url);
         cfg.aboutBaseURL = aboutBaseURL;
         // A network response creates a new tuple, even if the initial
@@ -33637,8 +33671,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             messageWindowState.domain = activeDomain;
             trust.refreshAncestorWindows();
         }
-        internalsFor(realmRootFrame).contentDoc = createFrameDocument(realmRootFrame);
-        windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
+        if (realmRootFrame) {
+            internalsFor(realmRootFrame).contentDoc = createFrameDocument(realmRootFrame);
+            windowAttributes.document = internalsOf(realmRootFrame).contentDoc;
+        } else {
+            windowAttributes.document = wrap(topDocumentId);
+            const doc = windowAttributes.document;
+            documentURLs.set(doc, cfg.url);
+            const flags = internalsFor(doc);
+            flags.allowShadowRoots = true;
+            flags.originDomain = activeDomain;
+            flags.fallbackBaseURL = aboutBaseURL || null;
+            flags.documentReadiness = "loading";
+            if (typeof cfg.lastModified === "number")
+                documentLastModified.set(doc, cfg.lastModified);
+            cookieDocuments.set(doc, [topDocumentId, storageContextId, storageOpaque, cfg.url]);
+            trust.readyState = "loading";
+            documentUnloaded = false;
+            pageShowing = false;
+        }
         snapshotAncestorPolicy();
         setDocumentSandbox(g.document);
         trust.activeParserWasAborted = false;
@@ -33653,7 +33704,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trust.fragmentApplied = false;
         trust.scrollFragment = locState.href.includes("#") ? locState.hash.slice(1) : undefined;
         historyRecord(historyObject).length = historyTop.sessionLength();
+        if (!realmRootFrame) {
+            historyOwner.point = null;
+            sessionSteps.length = 0;
+            sessionPosition = 0;
+        }
         historyObject = newDocumentHistory();
+        if (!realmRootFrame) {
+            navigationController.restoreWindow();
+            navigationController.initialize();
+        }
         internalsFor(g.document).ttInputs = trustedInputs;
         // HTML #initialise-the-document-object, #dom-window-customElements.
         // This navigation reuses the Window, but the new Document gets its
@@ -33673,12 +33733,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (source !== null) eventHandlerAttributeChanged(body, "on" + name, null, source);
             }
         }
-        if (trust.serviceInitialNavigation) trust.serviceInitialNavigation(committed.value);
+        if (trust.serviceInitialNavigation) trust.serviceInitialNavigation(client, url);
         if (trust.replaceNavigationTiming) trust.replaceNavigationTiming(navigationTiming);
         baseHrefCache = null;
         forgetWindowNames();
         return true;
-    };
+    }
     // HTML #the-location-interface: every member is [LegacyUnforgeable].
     // Location's exotic descriptor algorithm reports default own properties
     // as configurable while its define/delete algorithms protect them;

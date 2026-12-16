@@ -64,8 +64,100 @@ impl Dom {
         let departed: FxHashSet<NodeId> = moved.iter().copied().collect();
         self.transitions.cancel_departed(&departed);
         self.animations.cancel_departed(&departed);
+        let slots_left = self.move_node_storage(into, &moved, &departed, true);
+        // Work still owed to the moved nodes: an image's update of its image
+        // data, a scroll container's scroll event, a top-layer element's
+        // removing steps.
+        let images = std::mem::take(&mut self.created_images);
+        let (images_moved, images_kept): (Vec<_>, Vec<_>) = images
+            .into_iter()
+            .partition(|(id, _)| departed.contains(id));
+        self.created_images = images_kept;
+        if !images_moved.is_empty() {
+            into.created_images.extend(images_moved);
+            into.created_images_generation = into.created_images_generation.wrapping_add(1);
+        }
+        self.scroll_changes.retain(|&change| {
+            let moving = departed.contains(&change.0);
+            if moving {
+                into.scroll_changes.push(change);
+            }
+            !moving
+        });
+        self.top_layer_removed.retain(|&id| {
+            let moving = departed.contains(&id);
+            if moving && !into.top_layer_removed.contains(&id) {
+                into.top_layer_removed.push(id);
+            }
+            !moving
+        });
+        // A moved element is not this Document's target element any more,
+        // and only this arena's elements can match `:target` here.
+        self.fragment_targets
+            .retain(|_, target| !departed.contains(target));
+        self.pending_style_invalidations
+            .retain_nodes(|id| !departed.contains(&id));
+        self.forget_nodes(&moved, &departed, slots_left);
+        self.svg_image_memo.get_mut().clear();
+        self.touch();
+        // DOM #concept-node-adopt step 3 in `into`.
+        into.set_owner_document_subtree(root, document);
+        if let Some(old_default) = old_default_registry {
+            let new = into.registry_context(root);
+            into.adopt_registries_from(root, old_default, new);
+        }
+        into.invalidate_style_subtree(root, true);
+        into.touch();
+        true
+    }
+
+    /// HTML #initialise-the-document-object and #destroy-a-document:
+    /// when the initial Window survives its first navigation, so can
+    /// script references to its previous Document and detached nodes.
+    /// Share their storage with the new Document until the collector
+    /// determines their reachability. This never adopts the nodes.
+    pub(crate) fn retain_initial_document(&mut self, old: &mut Dom) {
+        let moved: Vec<_> = old.live_ids().collect();
+        let all = moved.iter().copied().collect();
+        old.move_node_storage(self, &moved, &all, false);
+        old.ce_registries.move_documents(&mut self.ce_registries);
+        self.document_content_types
+            .extend(old.document_content_types.drain());
+        self.document_modes.extend(old.document_modes.drain());
+        self.document_encodings
+            .extend(old.document_encodings.drain());
+        self.properties
+            .document_bases
+            .extend(old.properties.document_bases.drain());
+        self.properties
+            .sandbox
+            .extend(old.properties.sandbox.drain());
+        self.properties
+            .content_policies
+            .extend(old.properties.content_policies.drain());
+        self.properties
+            .frozen_bases
+            .extend(old.properties.frozen_bases.drain());
+        self.properties
+            .microdata_urls
+            .extend(old.properties.microdata_urls.drain());
+        self.properties
+            .javascript
+            .extend(old.properties.javascript.drain());
+        self.properties
+            .document_cookie_restrictions
+            .extend(old.properties.document_cookie_restrictions.drain());
+    }
+
+    fn move_node_storage(
+        &mut self,
+        into: &mut Dom,
+        moved: &[NodeId],
+        departed: &FxHashSet<NodeId>,
+        adopting: bool,
+    ) -> bool {
         let mut slots_left = false;
-        for &id in &moved {
+        for &id in moved {
             slots_left |= self.tag_name(id) == Some("slot");
             if let NodeData::Element { name, .. } = &self.nodes[id].data
                 && name.local == local_name!("dialog")
@@ -79,7 +171,9 @@ impl Dom {
             // Retain the identity of the old Document for adoptedCallback,
             // never the local record used for template contents. This also
             // avoids spurious adoptions when a child enters its own arena.
-            node.owner_document = self.document_identity(node.owner_document);
+            if adopting {
+                node.owner_document = self.document_identity(node.owner_document);
+            }
             into.nodes.insert_moved(id, node);
             if self.form_reference_inputs.remove(&id) {
                 into.form_reference_inputs.insert(id);
@@ -136,61 +230,18 @@ impl Dom {
             }
         }
         self.ce_registries
-            .transplant(&mut into.ce_registries, &departed);
-        self.transplant_media(into, &departed);
+            .transplant(&mut into.ce_registries, departed);
+        self.transplant_media(into, departed);
         slotting::transplant(
             &self.manual_slots,
             &self.slot_signals,
             &mut into.manual_slots,
             &mut into.slot_signals,
-            &departed,
+            departed,
         );
         self.media_tracks
-            .transplant(&mut into.media_tracks, &departed);
-        // Work still owed to the moved nodes: an image's update of its image
-        // data, a scroll container's scroll event, a top-layer element's
-        // removing steps.
-        let images = std::mem::take(&mut self.created_images);
-        let (images_moved, images_kept): (Vec<_>, Vec<_>) = images
-            .into_iter()
-            .partition(|(id, _)| departed.contains(id));
-        self.created_images = images_kept;
-        if !images_moved.is_empty() {
-            into.created_images.extend(images_moved);
-            into.created_images_generation = into.created_images_generation.wrapping_add(1);
-        }
-        self.scroll_changes.retain(|&change| {
-            let moving = departed.contains(&change.0);
-            if moving {
-                into.scroll_changes.push(change);
-            }
-            !moving
-        });
-        self.top_layer_removed.retain(|&id| {
-            let moving = departed.contains(&id);
-            if moving && !into.top_layer_removed.contains(&id) {
-                into.top_layer_removed.push(id);
-            }
-            !moving
-        });
-        // A moved element is not this Document's target element any more,
-        // and only this arena's elements can match `:target` here.
-        self.fragment_targets
-            .retain(|_, target| !departed.contains(target));
-        self.pending_style_invalidations
-            .retain_nodes(|id| !departed.contains(&id));
-        self.forget_nodes(&moved, &departed, slots_left);
-        self.svg_image_memo.get_mut().clear();
-        self.touch();
-        // DOM #concept-node-adopt step 3 in `into`.
-        into.set_owner_document_subtree(root, document);
-        if let Some(old_default) = old_default_registry {
-            let new = into.registry_context(root);
-            into.adopt_registries_from(root, old_default, new);
-        }
-        into.invalidate_style_subtree(root, true);
-        into.touch();
-        true
+            .transplant(&mut into.media_tracks, departed);
+        slots_left
     }
 
     /// Resolve a node-document record to the group's Document identity.
@@ -365,6 +416,29 @@ mod tests {
         let updates = dom.take_style_block_updates();
         assert!(!updates.iter().any(named));
         dom.restore_style_block_updates(updates);
+    }
+
+    #[test]
+    fn initial_popup_nodes_keep_their_document_until_collection() {
+        let (mut old, mut fresh) = group(
+            "<html><body><input id=old><template><span></span></template>",
+            "<!doctype html><body><div id=current></div>",
+        );
+        let previous = old.document();
+        let input = old.get_by_id("old").unwrap();
+        let current = fresh.get_by_id("current").unwrap();
+        let old_ids: FxHashSet<_> = old.live_ids().collect();
+        fresh.retain_initial_document(&mut old);
+        assert!(fresh.is_valid(previous));
+        assert_eq!(fresh.owner_document(input), Some(previous));
+        assert_eq!(fresh.document_mode(previous), QuirksMode::Quirks);
+        assert_eq!(fresh.document_mode(fresh.document()), QuirksMode::NoQuirks);
+        assert_eq!(fresh.get_by_id("old"), None);
+        assert_eq!(fresh.get_by_id("current"), Some(current));
+        let removed = fresh.sweep_gc_nodes(&|node| !old_ids.contains(&node));
+        assert_eq!(removed.into_iter().collect::<FxHashSet<_>>(), old_ids);
+        assert_forgotten(&mut fresh, &old_ids);
+        assert_eq!(fresh.get_by_id("current"), Some(current));
     }
 
     #[test]
