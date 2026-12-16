@@ -4869,6 +4869,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         storageevent: StorageEvent, svgevents: Event, textevent: TextEvent, touchevent: TouchEvent,
         uievent: UIEvent, uievents: UIEvent,
     };
+    trust.createEvent = createEventForDocument;
     function createEventForDocument(interfaceName) {
         const C = EVENT_INTERFACES[asciiLower(idlDOMString(interfaceName))];
         if (!C) throw new DOMException("The event interface is not supported", "NotSupportedError");
@@ -22684,7 +22685,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         createEvent(type) {
             documentReceiver(this);
             if (arguments.length < 1) throw new TypeError("createEvent requires an interface name");
-            return createEventForDocument(type);
+            const owner = internalsOf(this).documentRealm;
+            type = idlDOMString(type);
+            return (owner === g ? trust : trustOf(owner)).createEvent(type);
         }
         hasFocus() { return documentHasFocus(this); }
         // HTML #dom-document-visibilitystate / #dom-document-hidden.
@@ -33989,11 +33992,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function named(fn, name) { define(fn,"name",{value:name,configurable:true}); return fn; }
         // Permissions #powerful-feature: the features TRust implements, each
         // with the default PermissionDescriptor type and permission query
-        // algorithm. "notifications" is Notifications API §Permissions
-        // integration; "persistent-storage" is Storage §Persistence permission.
-        // TRust has no permission prompt UI. Pretending a device or capability
-        // exists by reporting other names would not be an honest answer.
-        const FEATURES = freeze(["notifications", "persistent-storage"]);
+        // algorithm. Sensor integrations have a permanent denial policy
+        // while this user agent has no source of physical readings.
+        const FEATURES = freeze(["notifications", "persistent-storage",
+            "accelerometer", "gyroscope", "magnetometer"]);
         // Permissions #dfn-permission-store, keyed by the settings object's
         // origin. The native store is shared by this page's Window Realms and
         // dedicated workers. An opaque origin has no stable key across
@@ -34009,7 +34011,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // Permissions #dfn-permission-state with this Realm's settings object.
         function permissionState(name) {
-            if (!adapter.secure) return "denied";
+            if (!adapter.secure || name === "accelerometer" || name === "gyroscope" ||
+                name === "magnetometer") return "denied";
             const stored = storedState(name);
             return typeof stored === "string" ? stored : "prompt";
         }
@@ -34079,7 +34082,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                             add:(type, fn) => adapter.add(status, type, fn),
                             remove:(type, fn) => adapter.remove(status, type, fn)};
                         apply(set,slots,[status,record]);
-                        (statuses[name] || (statuses[name] = [])).push(status);
+                        if (record.state === "prompt") (statuses[name] || (statuses[name] = [])).push(status);
                         adapter.queue(() => resolve(status));
                     });
                 } catch (error) {
@@ -34138,6 +34141,76 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         g.__permission_api = {state:permissionState, request:requestPermission};
     })();
     /*__PERMISSIONS_END__*/
+    // Device Orientation and Motion §5 (w3c/deviceorientation e967851).
+    // Expose author-created events only to secure Windows. The permission
+    // store above denies sensor access on this platform. Never synthesize
+    // a physical reading, a permission prompt, or a grant.
+    if (secureContext) {
+        const permission = g.__permission_api;
+        const axes = ["x","y","z"], angles = ["alpha","beta","gamma"];
+        function measurement(name, keys) {
+            const C = class { constructor() { throw new ReceiverTypeError("Illegal constructor"); } };
+            eventDefine(C, "name", {value:name});
+            eventDefine(C.prototype, Symbol.toStringTag, {value:name, configurable:true});
+            for (const key of keys) {
+                const getter = {get [key]() {
+                    const data = internalsOf(this).motion;
+                    if (!data || data.kind !== name) throw new ReceiverTypeError("Expected " + name);
+                    return data[key];
+                }};
+                eventDefine(C.prototype, key, Object.getOwnPropertyDescriptor(getter, key));
+            }
+            eventDefine(g, name, {value:C, configurable:true, writable:true});
+            return value => {
+                if (value != null && typeof value !== "object" && typeof value !== "function")
+                    throw new ReceiverTypeError("Expected a measurement dictionary");
+                const item = createNodeObject(C.prototype), data = {__proto__:null, kind:name};
+                for (let i = 0; i < keys.length; ++i) {
+                    const key = keys[i], field = value == null ? undefined : value[key];
+                    data[key] = field == null ? null : idlDouble(field);
+                }
+                internalsFor(item).motion = data;
+                return item;
+            };
+        }
+        const acceleration = measurement("DeviceMotionEventAcceleration", axes);
+        const rotation = measurement("DeviceMotionEventRotationRate", angles);
+        function requestSensors(absolute) {
+            if (!documentFullyActive(g.document))
+                return rejectedPromise(new DOMException("Inactive sensor document","InvalidStateError"));
+            const active = hasTransientActivation(activeWindowState());
+            const keys = absolute ? ["accelerometer","gyroscope","magnetometer"] : ["accelerometer","gyroscope"];
+            return new PlatformPromise((resolve, reject) => {
+                for (let i = 0; i < keys.length; ++i) {
+                    if (!active && permission.state(keys[i]) === "prompt") {
+                        __queue_dom_task(() => reject(new DOMException("Activation required","NotAllowedError")));
+                        return;
+                    }
+                }
+                let state = "granted";
+                for (let i = 0; i < keys.length; ++i) {
+                    if (permission.request(keys[i]) !== "granted") { state = "denied"; break; }
+                }
+                __queue_dom_task(() => resolve(state));
+            });
+        }
+        function expose(name, fields, requestPermission) {
+            const C = simpleEvent(name, Event, fields);
+            eventDefine(C, "name", {value:name});
+            eventDefine(C.prototype, Symbol.toStringTag, {value:name, configurable:true});
+            eventDefine(C, "requestPermission", {value:requestPermission, writable:true,configurable:true,enumerable:true});
+            eventDefine(g, name, {value:C, writable:true,configurable:true});
+            EVENT_INTERFACES[asciiLower(name)] = C;
+        }
+        const nullableDouble = idlNullable(idlDouble);
+        expose("DeviceOrientationEvent", [["alpha",nullableDouble,null],["beta",nullableDouble,null],
+            ["gamma",nullableDouble,null],["absolute",idlBoolean,false]],
+            {requestPermission(absolute = false) { return requestSensors(!!absolute); }}.requestPermission);
+        expose("DeviceMotionEvent", [["acceleration",acceleration,null],
+            ["accelerationIncludingGravity",acceleration,null],["rotationRate",rotation,null],
+            ["interval",idlDouble,0]], {requestPermission() { return requestSensors(false); }}.requestPermission);
+    }
+
     (() => {
         "use strict";
         // Media Capabilities (local w3c/media-capabilities@dbc6ff7):
@@ -40725,6 +40798,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     installHandlerProps(g, Array.from(new Set(ELEMENT_DOCUMENT_HANDLER_TYPES.concat(WINDOW_EVENT_HANDLER_TYPES))));
+    if (secureContext) installHandlerProps(g, ["deviceorientation","deviceorientationabsolute","devicemotion"]);
     // HTML #globaleventhandlers is included by HTMLElement, Document and
     // Window; SVG 2 #InterfaceSVGElement and MathML Core #dom-mathmlelement
     // include it in SVGElement and MathMLElement. An Element of another

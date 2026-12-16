@@ -75134,6 +75134,75 @@ mod tests {
     }
 
     #[test]
+    fn sensor_event_construction_and_permission_follow_secure_contexts() {
+        // Device Orientation and Motion §5, DOM #dom-document-createevent.
+        for (url, exposed) in [
+            ("https://example.org/", true),
+            ("http://127.0.0.1/", true),
+            ("http://example.org/", false),
+        ] {
+            let mut engine = configured_engine(
+                HostState::new(
+                    Rc::new(RefCell::new(Dom::new())),
+                    Rc::new(RealmClock::new()),
+                ),
+                url,
+            );
+            assert_eq!(
+                string_value(
+                    &mut engine,
+                    r#"(() => {
+                const log=["DeviceOrientationEvent" in window,"DeviceMotionEvent" in window,
+                    "ondeviceorientation" in window,"ondevicemotion" in window];
+                try {
+                    const e = document.createEvent("DEVICEMOTIONEVENT");
+                    log.push(e.interval, e.acceleration===null);
+                    const reads = [];
+                    const a = new DeviceMotionEvent("x", {
+                        acceleration:new Proxy({x:5,z:3},{get(o,k){reads.push(k);return o[k]}}),
+                        rotationRate:{alpha:5, beta:null}, interval:-1
+                    });
+                    log.push(reads.join(","),a.acceleration.x,a.acceleration.y===null,
+                        a.rotationRate instanceof DeviceMotionEventRotationRate,
+                        new DeviceOrientationEvent("x",{absolute:1}).absolute);
+                    try { new DeviceMotionEvent("x",{interval:Infinity}); }
+                    catch(e) {log.push(e.name);}
+                } catch(e) {log.push(e.name)}
+                return log.join("|");
+            })()"#
+                ),
+                if exposed {
+                    "true|true|true|true|0|true|x,y,z|5|true|true|true|TypeError"
+                } else {
+                    "false|false|false|false|NotSupportedError"
+                },
+                "{url}"
+            );
+            if exposed {
+                eval(
+                    &mut engine,
+                    r#"
+                    globalThis.decisions="waiting";
+                    Promise.all([DeviceMotionEvent.requestPermission(),
+                        DeviceOrientationEvent.requestPermission(true),
+                        navigator.permissions.query({name:"gyroscope"}).then(s=>s.state)
+                    ]).then(results=>decisions=results.join("|"), e=>decisions=e.name);
+                "#,
+                    "sensor permissions",
+                )
+                .unwrap();
+                run_microtask_checkpoint(&mut engine);
+                assert_eq!(string_value(&mut engine, "decisions"), "waiting");
+                settle_platform_tasks(&mut engine);
+                assert_eq!(
+                    string_value(&mut engine, "decisions"),
+                    "denied|denied|denied"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pointer_event_coalesced_method_is_secure_context_only() {
         for (url, exposed) in [
             ("https://example.org/", true),
