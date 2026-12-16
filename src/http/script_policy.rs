@@ -286,6 +286,10 @@ fn hash_matches(kind: &str, expected: &str, body: &str) -> bool {
 }
 
 impl ContentPolicy {
+    pub(crate) fn controls_images(&self) -> bool {
+        Directive::Image.sources(self).is_some()
+    }
+
     pub(crate) fn permits_resource(
         &self,
         directive: Directive,

@@ -715,6 +715,7 @@ impl Builder<'_> {
                     .style_resource_base(id, self.base)
                     .join(&source)
                     .ok()
+                    .filter(|url| self.dom.image_permitted(id, url.as_str()))
                     .map(|u| u.to_string()),
                 density: 1.0,
                 dimension_source: id,
@@ -1102,7 +1103,10 @@ impl Builder<'_> {
         if tag == "img" {
             let selected = self.image_src(id);
             return Replaced::Atom(AtomKind::Img {
-                url: selected.as_ref().map(|selected| selected.source.clone()),
+                url: selected
+                    .as_ref()
+                    .filter(|selected| self.dom.image_permitted(id, &selected.source))
+                    .map(|selected| selected.source.clone()),
                 density: selected.as_ref().map_or(1.0, |selected| selected.density),
                 dimension_source: selected
                     .as_ref()
@@ -1128,6 +1132,7 @@ impl Builder<'_> {
                     .map(str::trim)
                     .filter(|src| !src.is_empty())
                     .and_then(|src| self.base.join(&crate::dom::display_text(src)).ok())
+                    .filter(|url| self.dom.image_permitted(id, url.as_str()))
                     .map(|url| url.to_string()),
                 density: 1.0,
                 dimension_source: id,
@@ -1153,6 +1158,7 @@ impl Builder<'_> {
                 .map(str::trim)
                 .filter(|poster| !poster.is_empty())
                 .and_then(|poster| self.base.join(&crate::dom::display_text(poster)).ok())
+                .filter(|url| self.dom.image_permitted(id, url.as_str()))
                 .map(|url| url.to_string());
             return Replaced::Atom(AtomKind::Img {
                 url: poster,
@@ -1609,7 +1615,8 @@ impl Builder<'_> {
                     .style_resource_base(id, self.base)
                     .join(&source)
                     .map_or(source, |url| url.to_string())
-            });
+            })
+            .filter(|source| self.dom.image_permitted(id, source));
         let kind = self
             .dom
             .computed_value_resolved(id, "list-style-type")
@@ -1793,6 +1800,10 @@ impl Builder<'_> {
                         .join(&source)
                         .ok()?
                         .to_string();
+                    // CSS Content 3 #content-list. Skip an invalid image item.
+                    if !self.dom.image_permitted(id, &url) {
+                        return None;
+                    }
                     Some(Inline::Atom(Atom {
                         node: crate::layout2::NO_NODE,
                         kind: AtomKind::GeneratedImage { url },

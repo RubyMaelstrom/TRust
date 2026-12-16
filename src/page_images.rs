@@ -196,6 +196,11 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
+    /// Local sources are decoded by presentation clients without
+    /// contacting HTTP. Keep decisions by handle, never a second copy
+    /// of a data URL payload.
+    local_checks: HashSet<(crate::dom::NodeId, crate::render::ImageHandle)>,
+    denied_local: HashSet<crate::render::ImageHandle>,
     entries: HashMap<String, Vec<Entry>>,
     waiters: HashMap<String, Vec<tokio::sync::oneshot::Sender<SharedImageFetch>>>,
     /// Completed responses in completion order, with their retained sizes.
@@ -461,6 +466,33 @@ impl PageImages {
         if !inner.closed && !inner.entries.contains_key(url) {
             inner.expected.insert(url.to_owned());
         }
+    }
+
+    /// A CSS image can be rediscovered on every render. Report a local
+    /// policy violation only once per document and URL.
+    pub(crate) fn begin_local_check(&self, document: crate::dom::NodeId, url: &str) -> bool {
+        let handle = crate::render::ImageHandle::for_source(url);
+        self.inner
+            .lock()
+            .unwrap()
+            .local_checks
+            .insert((document, handle))
+    }
+
+    pub(crate) fn refuse_local(&self, url: &str) {
+        let handle = crate::render::ImageHandle::for_source(url);
+        self.inner.lock().unwrap().denied_local.insert(handle);
+    }
+
+    pub(crate) fn local_refused(&self, url: &str) -> bool {
+        if !url.starts_with("data:") && !url.starts_with("blob:") {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        !inner.denied_local.is_empty()
+            && inner
+                .denied_local
+                .contains(&crate::render::ImageHandle::for_source(url))
     }
 
     /// An existing real request reports natural size and paint changes

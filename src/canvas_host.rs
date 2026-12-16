@@ -1611,6 +1611,12 @@ fn source_bitmap<'s>(
     }
     let (base, viewport, density) = host_layout_environment(ctx);
     let source = crate::responsive_image::select(dom, id, &base, viewport, density)?.source;
+    // HTML #check-the-usability-of-the-image-argument. An image that
+    // CSP prevented from loading cannot supply pixels through a local
+    // decoder or a cached response belonging to another request.
+    if !dom.image_permitted(id, &source) {
+        return None;
+    }
     let (bytes, clean) = if source.starts_with("data:") {
         (crate::img::decode_data_url(&source)?, true)
     } else if source.starts_with("blob:") {

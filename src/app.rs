@@ -11773,6 +11773,9 @@ async fn load_page_image(
     restricted: bool,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
 ) -> Option<DecodedImage> {
+    if images.is_some_and(|store| store.local_refused(url)) {
+        return None;
+    }
     // HTML #updating-the-image-data: a live document requests its own
     // images. Present its response instead of fetching the URL again.
     if let Some(images) = images

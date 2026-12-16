@@ -589,9 +589,10 @@ pub struct BrowserPage {
     fallback_http: bool,
     pub document: FetchedDocument,
     pub status: String,
-    /// Latest canonical actor render. Native frontends consume this typed
-    /// CSS-pixel product directly; it is the presentation authority.
-    rendered: Option<http::RenderedPage>,
+    /// Only documents without an HTTP response can need a separate
+    /// presentation. A browser-owned HTTP document keeps a single current
+    /// rendering with its bytes for viewport and decoded-image relayout.
+    rendered: Option<Box<http::RenderedPage>>,
     /// Revision of the typed presentation or its static reflow inputs.
     /// Pure interaction changes can advance `revision` independently.
     rendered_revision: u64,
@@ -606,10 +607,10 @@ impl BrowserPage {
     }
 
     pub fn rendered_page(&self) -> Option<&http::RenderedPage> {
-        self.rendered.as_ref().or(match &self.document {
+        match &self.document {
             FetchedDocument::Http(response) => response.rendered.as_deref(),
-            _ => None,
-        })
+            _ => self.rendered.as_deref(),
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -624,8 +625,13 @@ impl BrowserPage {
         self.static_render_invalidated
     }
 
-    fn adopt_rendered_page(&mut self, rendered: http::RenderedPage) {
-        self.rendered = Some(rendered);
+    fn adopt_rendered_page(&mut self, rendered: Box<http::RenderedPage>) {
+        // Keep the settled serialization and all relayout inputs (fonts,
+        // image policy and forms) together when a live page becomes static.
+        match &mut self.document {
+            FetchedDocument::Http(response) => response.rendered = Some(rendered),
+            _ => self.rendered = Some(rendered),
+        }
         self.static_render_invalidated = false;
     }
 
@@ -2451,7 +2457,7 @@ impl BrowserController {
             Some(&forms),
             &Default::default(),
         ) {
-            page.adopt_rendered_page(updated);
+            page.adopt_rendered_page(Box::new(updated));
             page.revision = page.revision.wrapping_add(1);
             page.rendered_revision = page.rendered_revision.wrapping_add(1);
             self.invalidation.request_redraw();
@@ -4231,13 +4237,13 @@ impl BrowserController {
                 };
                 let (initial_rendered, before_dom_content_loaded) = match &document {
                     FetchedDocument::Http(response) => (
-                        response.rendered.as_deref().cloned(),
+                        response.rendered.is_some(),
                         response
                             .js
                             .as_ref()
                             .is_some_and(|outcome| outcome.before_dom_content_loaded),
                     ),
-                    _ => (None, false),
+                    _ => (false, false),
                 };
                 let url = crate::history::http_url(&pending.target);
                 let crossed = matches!(&document,FetchedDocument::Http(response)
@@ -4260,8 +4266,8 @@ impl BrowserController {
                     target: pending.target.clone(),
                     fallback_http: pending.fallback_http,
                     document,
-                    rendered: initial_rendered.clone(),
-                    rendered_revision: u64::from(initial_rendered.is_some()),
+                    rendered: None,
+                    rendered_revision: u64::from(initial_rendered),
                     static_render_invalidated: false,
                     revision: 1,
                 };
@@ -4962,7 +4968,7 @@ impl BrowserController {
                 if let Some(page) = &mut self.current {
                     page.update_referrer_policy(outcome.referrer_policy);
                     if let Some(rendered) = rendered {
-                        page.adopt_rendered_page(*rendered);
+                        page.adopt_rendered_page(rendered);
                     }
                     page.revision = page.revision.wrapping_add(1);
                     page.rendered_revision = page.revision;
@@ -4995,7 +5001,7 @@ impl BrowserController {
                         page.static_render_invalidated = true;
                     }
                     if let Some(rendered) = rendered {
-                        page.adopt_rendered_page(*rendered);
+                        page.adopt_rendered_page(rendered);
                     }
                     page.revision = page.revision.wrapping_add(1);
                     page.rendered_revision = page.revision;
@@ -5032,7 +5038,7 @@ impl BrowserController {
                 if let Some(page) = &mut self.current {
                     page.update_referrer_policy(outcome.referrer_policy);
                     if let Some(rendered) = rendered {
-                        page.adopt_rendered_page(*rendered);
+                        page.adopt_rendered_page(rendered);
                         page.revision = page.revision.wrapping_add(1);
                         page.rendered_revision = page.revision;
                     } else {
@@ -9848,6 +9854,13 @@ mod tests {
 
             let page = browser.current_page().unwrap();
             assert!(!page.static_render_invalidated(), "kind {kind}");
+            let FetchedDocument::Http(response) = &page.document else {
+                panic!("expected current HTTP response")
+            };
+            assert!(std::ptr::eq(
+                response.rendered.as_deref().unwrap(),
+                page.rendered_page().unwrap()
+            ));
             let page = page.rendered_page().unwrap();
             assert!(std::ptr::eq(
                 expected_layout.as_ptr(),

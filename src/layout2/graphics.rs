@@ -5208,6 +5208,11 @@ fn paint_image_layer(builder: &mut Builder<'_>, layer: ImageLayer<'_>) -> bool {
     } else if let Some(url) = css_url(image).filter(|url| !url.is_empty()) {
         let base = builder.dom.style_resource_base(node, builder.base);
         let mut source = resolve_image_source(&base, &url);
+        // CSS Images 4 #fetching-images. A blocked background has no
+        // image data or natural dimensions, even from a data: URL.
+        if !builder.dom.image_permitted(node, &source) {
+            return false;
+        }
         if cors && !source.starts_with("data:") && !source.starts_with("blob:") {
             source =
                 crate::img::cors_image_source(&source, crate::http::CredentialsMode::SameOrigin);
@@ -8911,6 +8916,9 @@ fn paint_border_image(fragment: &Frag, style: PaintStyle, builder: &mut Builder<
         Some(source) => {
             let base = builder.dom.style_resource_base(style.node(), builder.base);
             let source = resolve_image_source(&base, &source);
+            if !builder.dom.image_permitted(style.node(), &source) {
+                return false;
+            }
             let handle = builder.image(source.clone());
             let Some((iw, ih)) = builder
                 .image_size(&source)

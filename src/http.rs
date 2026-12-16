@@ -980,6 +980,9 @@ pub struct RenderedPage {
     /// it for that element's document (`page_images`). Derived from the DOM
     /// like the URL lists above, so it takes no part in render equality.
     pub(crate) image_sources: std::sync::Arc<[crate::page_images::RenderImageSource]>,
+    /// Preserve the loaded document's policy across another layout of
+    /// its presentation snapshot, including after the page actor retires.
+    image_policy: Option<std::sync::Arc<[embedding::ContentPolicy]>>,
     /// Composed-tree ancestry and named-fragment geometry needed for native
     /// interaction. These are resolved facts, not a second mutable DOM.
     pub parents: std::collections::HashMap<crate::dom::NodeId, crate::dom::NodeId>,
@@ -1011,6 +1014,7 @@ impl Clone for RenderedPage {
             lazy_image_handles: self.lazy_image_handles.clone(),
             deferred_images: self.deferred_images.clone(),
             image_sources: self.image_sources.clone(),
+            image_policy: self.image_policy.clone(),
             parents: self.parents.clone(),
             find_content: self.find_content.clone(),
             fragment_y: self.fragment_y.clone(),
@@ -1224,6 +1228,13 @@ pub(crate) fn render_arena_with_layout(
         lazy_image_handles: resources.lazy_handles,
         deferred_images,
         image_sources: resources.sources.into(),
+        image_policy: {
+            let policies = dom.content_policies(dom.document());
+            policies
+                .iter()
+                .any(embedding::ContentPolicy::controls_images)
+                .then(|| std::sync::Arc::from(policies))
+        },
         parents,
         fragment_y,
         semantics,
@@ -1256,6 +1267,13 @@ pub fn render_html_for_environment(
     let html = decode_document_body(&response.url, &response.content_type, &response.body).text;
     let base = base_with_doc_base(&html, &response.url);
     let mut dom = crate::dom::Dom::parse_document(&html);
+    if let Some(policies) = response
+        .rendered
+        .as_ref()
+        .and_then(|p| p.image_policy.as_deref())
+    {
+        dom.restore_presentation_policy(&response.url, policies);
+    }
     close_static_dialogs(&mut dom, seed);
     // Graphical frontends present media elements as players (HTML
     // Rendering #embedded-content-rendering-rules), even where no page
@@ -1536,6 +1554,9 @@ pub(crate) async fn presentation_page_image(
     restricted: bool,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
 ) -> Result<(bool, std::sync::Arc<[u8]>), String> {
+    if images.is_some_and(|store| store.local_refused(source)) {
+        return Err(String::from("the document refused this local image"));
+    }
     if let Some(images) = images
         && !source.starts_with("data:")
         && !source.starts_with("blob:")
@@ -12019,7 +12040,8 @@ fn collect_image_urls_for_boxes(
     let mut sources = Vec::new();
     let mut attributed = rustc_hash::FxHashSet::default();
     let mut attribute = |url: &str, node, initiator| {
-        if attributed.insert(url.to_owned()) {
+        let document = dom.owner_document(node).unwrap_or_else(|| dom.document());
+        if attributed.insert((document, url.to_owned())) {
             sources.push(crate::page_images::RenderImageSource {
                 url: url.to_owned(),
                 node,
@@ -12095,6 +12117,22 @@ fn collect_image_urls_for_boxes(
             && dom
                 .attr(id, "loading")
                 .is_some_and(|value| value.eq_ignore_ascii_case("lazy"));
+        // Retain the request input for the owning document to report a
+        // violation, but do not hand a blocked resource to either UI.
+        // Inline SVG markup is the renderer's own document serialization.
+        if svg.is_none() && !dom.image_permitted(id, &u) {
+            if !is_lazy {
+                let initiator = if selected.is_some() {
+                    crate::page_images::ImageInitiator::Img
+                } else if poster.is_some() {
+                    crate::page_images::ImageInitiator::Video
+                } else {
+                    crate::page_images::ImageInitiator::Input
+                };
+                attribute(&u, id, initiator);
+            }
+            continue;
+        }
         let handle = crate::render::ImageHandle::for_source(&u);
         let restricted = dom.resource_cookies_restricted(id);
         if restricted {
@@ -12170,6 +12208,9 @@ fn collect_image_urls_for_boxes(
                     cookie_restricted.insert(url.clone());
                 }
                 attribute(&url, id, crate::page_images::ImageInitiator::Css);
+                if !dom.image_permitted(id, &url) {
+                    continue;
+                }
                 urls.push(url.clone());
                 eager.push(url);
             }
@@ -12195,6 +12236,9 @@ fn collect_image_urls_for_boxes(
                 cookie_restricted.insert(url.clone());
             }
             attribute(&url, id, crate::page_images::ImageInitiator::Css);
+            if !dom.image_permitted(id, &url) {
+                continue;
+            }
             urls.push(url.clone());
             eager.push(url);
         }
@@ -15813,6 +15857,78 @@ mod tests {
             faces[0].sources[1].as_str(),
             "https://example.test/fallback)with;punctuation.woff2"
         );
+    }
+
+    #[test]
+    fn image_policy_protects_backgrounds_and_element_sources_across_relayout() {
+        let base = Url::parse("https://example.test/page").unwrap();
+        let source = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let html = format!(
+            r#"<!doctype html><style>i::before{{content:url({source})}}b{{content:url({source})}}</style><i></i><b></b><img width=48 height=48 src="{source}"><div style="width:50px;height:40px;background:url({source});border-image:url({source}) 10 / 5px"></div><svg width="30" height="30"><rect fill="red" width="30" height="30"/></svg>"#
+        );
+        let mut dom = crate::dom::Dom::parse_document(&html);
+        dom.set_doc_url(Some(base.clone()));
+        dom.set_viewport_px(400., 220.);
+        let vp = crate::layout2::Viewport::new(400., 220.);
+        let sizes = Default::default();
+        let unprotected = render_arena(&dom, &base, vp, 1., None, &sizes);
+        assert!(
+            unprotected
+                .layout
+                .paint
+                .image_requests
+                .iter()
+                .any(|r| r.source == source)
+        );
+        let mut dom = crate::dom::Dom::parse_document(&html);
+        dom.set_doc_url(Some(base.clone()));
+        dom.set_viewport_px(400., 220.);
+        let doc = dom.document();
+        dom.add_content_policies(
+            doc,
+            vec![embedding::ContentPolicy::meta("img-src 'none'").unwrap()],
+        );
+        let protected = render_arena(&dom, &base, vp, 1., None, &sizes);
+        let verify = |page: &RenderedPage| {
+            assert!(page.image_urls.iter().all(|url| url != source));
+            assert!(
+                page.layout
+                    .paint
+                    .image_requests
+                    .iter()
+                    .all(|r| r.source != source)
+            );
+            assert!(
+                page.layout
+                    .paint
+                    .image_requests
+                    .iter()
+                    .any(|r| r.source.starts_with("data:image/svg"))
+            );
+        };
+        verify(&protected);
+        let mut response = html_response(&base, vec![], &html);
+        response.rendered = Some(Box::new(protected));
+        verify(&render_html_for_environment(&response, vp, 1., None, &sizes).unwrap());
+    }
+
+    #[test]
+    fn image_policy_matches_the_document_origin_even_with_a_cross_origin_base() {
+        let mut dom =
+            crate::dom::Dom::parse_document("<base href='https://other.example/'><img src=a>");
+        let doc = dom.document();
+        dom.update_document_url(doc, Url::parse("https://example.test/page").unwrap());
+        dom.add_content_policies(
+            doc,
+            vec![embedding::ContentPolicy::meta("img-src 'self'").unwrap()],
+        );
+        let img = dom
+            .descendants(doc)
+            .find(|&id| dom.tag_name(id) == Some("img"))
+            .unwrap();
+        assert!(dom.image_permitted(img, "https://example.test/a"));
+        assert!(!dom.image_permitted(img, "https://other.example/a"));
+        assert!(!dom.image_permitted(img, "data:,"));
     }
 
     #[test]

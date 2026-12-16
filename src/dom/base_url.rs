@@ -67,6 +67,67 @@ impl Dom {
             .push(policy);
     }
 
+    /// Fetch #main-fetch and CSP3 #img-src-pre-request apply even when
+    /// a presentation consumer can decode the entire resource locally.
+    /// HTML's URL base can be cross-origin. Match against the document
+    /// URL, independently of any base element.
+    pub(crate) fn image_permitted(&self, node: NodeId, source: &str) -> bool {
+        if self.properties.content_policies.is_empty() {
+            return true;
+        }
+        let document = self.owner_document(node).unwrap_or_else(|| self.document());
+        let Some(policies) = self.properties.content_policies.get(&document) else {
+            return true;
+        };
+        let mut applicable = policies
+            .iter()
+            .filter(|p| !p.report_only && p.controls_images())
+            .peekable();
+        if applicable.peek().is_none() {
+            return true;
+        }
+        let origin = self
+            .properties
+            .document_bases
+            .get(&document)
+            .or(self.doc_url.as_ref())
+            .map_or_else(url::Origin::new_opaque, Url::origin);
+        // The data: payload cannot affect source-expression matching.
+        // Avoid reparsing or copying a large base64 string on every paint.
+        let source = if source.starts_with("data:") {
+            "data:,"
+        } else {
+            source
+        };
+        let Ok(url) = Url::parse(source) else {
+            return false;
+        };
+        applicable.all(|p| {
+            p.permits_resource(
+                crate::http::script_policy::Directive::Image,
+                &url,
+                &origin,
+                false,
+            )
+        })
+    }
+
+    /// The serialized presentation already contains approved declarations.
+    /// Preserve image checks through frontend-only relayout without treating
+    /// those declarations as new author style attribute writes.
+    pub(crate) fn restore_presentation_policy(&mut self, origin: &Url, policies: &[ContentPolicy]) {
+        if policies.is_empty() {
+            return;
+        }
+        let document = self.document();
+        self.properties
+            .content_policies
+            .insert(document, policies.to_vec());
+        self.properties
+            .document_bases
+            .insert(document, origin.clone());
+    }
+
     pub(crate) fn content_policies(&self, node: NodeId) -> &[ContentPolicy] {
         self.properties
             .content_policies

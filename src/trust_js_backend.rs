@@ -9321,6 +9321,42 @@ mod desktop {
                     .map_or(source.url.as_str(), |target| target.url()),
             };
             if url.starts_with("data:") || url.starts_with("blob:") {
+                use crate::page_images::ImageInitiator;
+                // HTML img has its own loader. Inline SVG shapes use
+                // implementation-generated markup, not a data URL fetch.
+                if matches!(
+                    source.initiator,
+                    ImageInitiator::Img | ImageInitiator::UserAgent
+                ) {
+                    continue;
+                }
+                let context = {
+                    let dom = page.dom.borrow();
+                    let Some(document) = dom.owner_document(source.node) else {
+                        continue;
+                    };
+                    if !dom
+                        .content_policies(document)
+                        .iter()
+                        .any(|p| p.controls_images())
+                        || !store.begin_local_check(document, url)
+                    {
+                        continue;
+                    }
+                    let Some(state) = page.engine.host::<HostState>() else {
+                        return;
+                    };
+                    node_window_context(state, &dom, source.node).unwrap_or(state.top_context)
+                };
+                let allowed = page.engine.scope(|ctx| {
+                    let Some(guard) = resource_policy(ctx, context, "image", url, "") else {
+                        return true;
+                    };
+                    url::Url::parse(url).is_ok_and(|url| guard.permits(&url, false))
+                });
+                if !allowed {
+                    store.refuse_local(url);
+                }
                 continue;
             }
             let (context, cors, referrer_policy) = {

@@ -391,6 +391,9 @@ pub(super) fn call<'s>(
         && let Some(guard) = super::resource_policy(ctx, context, "image", &selected.source, "")
         && url::Url::parse(&selected.source).is_ok_and(|url| !guard.permits(&url, false))
     {
+        if let Some(network) = ctx.host::<HostState>().and_then(|s| s.network.as_ref()) {
+            network.cache.images().refuse_local(&selected.source);
+        }
         ctx.invoke(resolve, Value::Undefined, &[Value::Null])?;
         return Ok(promise);
     }
