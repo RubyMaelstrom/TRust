@@ -26878,14 +26878,10 @@ fn host_eval_inline_classic<'s>(
         Err(error) => {
             // HTML #run-a-classic-script: a script's parse error is reported
             // as a SyntaxError of its realm.
-            let syntax_error = ctx.make_error("SyntaxError", error.message.clone());
-            if host_report_exception(
-                ctx,
-                syntax_error,
-                name,
-                false,
-                Some((&document_url, error.line)),
-            ) {
+            origin.line = origin.line.saturating_add(error.line.saturating_sub(1));
+            let line = origin.line.saturating_add(1);
+            let syntax_error = ctx.make_error_at("SyntaxError", error.message.clone(), &origin);
+            if host_report_exception(ctx, syntax_error, name, false, Some((&document_url, line))) {
                 host_push_injected_error(
                     ctx,
                     format!(
@@ -28284,9 +28280,13 @@ fn run_classic_source<'s>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(EvalError::Throw(error))) => Err(error),
         Ok(Err(EvalError::Interrupted(reason))) => Err(ctx.make_error("Error", reason.message())),
-        Err(error) => Err(ctx.make_error(
+        Err(error) => Err(ctx.make_error_at(
             "SyntaxError",
             format!("{} (line {})", error.message, error.line),
+            &trust_js::SourceOrigin {
+                line: error.line.saturating_sub(1),
+                ..origin
+            },
         )),
     }
 }
@@ -30107,8 +30107,10 @@ fn run_injected_classic_task(
                 host_push_injected_error(cx, message);
             }
             Ok(Err(error)) => {
-                let syntax_error = cx.make_error("SyntaxError", error.message.clone());
-                if host_report_exception(cx, syntax_error, name, muted, Some((url, error.line))) {
+                origin.line = origin.line.saturating_add(error.line.saturating_sub(1));
+                let line = origin.line.saturating_add(1);
+                let syntax_error = cx.make_error_at("SyntaxError", error.message.clone(), &origin);
+                if host_report_exception(cx, syntax_error, name, muted, Some((url, line))) {
                     host_push_injected_error(
                         cx,
                         format!(
@@ -31365,6 +31367,24 @@ fn dispatch_trust_js_worker_task(
     let run = move |cx: &mut Ctx<'_>| {
         let payload = payload.value(cx);
         match host_call_trust_interruptible(cx, name, &[Value::Num(id as f64), payload]) {
+            // Web IDL #call-a-user-objects-operation, HTML #clean-up-after-running-script:
+            // return from the listener to the task boundary before testing whether
+            // this error was handled. Its Promise jobs can cancel the event.
+            Ok(finish) if name == "workerError" && finish.is_callable() => {
+                if cx.has_pending_jobs()
+                    && let Err(reason) = cx.run_microtasks_interruptible()
+                {
+                    return host_task_failure(
+                        cx,
+                        EvalError::Interrupted(reason),
+                        "Worker error checkpoint",
+                    );
+                }
+                match cx.invoke_interruptible(finish, Value::Undefined, &[]) {
+                    Ok(_) => Ok(()),
+                    Err(error) => host_task_failure(cx, error, "Worker error propagation"),
+                }
+            }
             Ok(_) => Ok(()),
             Err(error) => host_task_failure(cx, error, "Worker task"),
         }

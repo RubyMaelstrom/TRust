@@ -58122,6 +58122,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trustedInputs,
         control: trust, EventTarget, Event, MessageEvent, ErrorEvent,
         fire(target, C, type, init) { return dispatch(target, createTrustedEvent(C, type, init), false); },
+        fireWorkerError(target, init) {
+            const event = createTrustedEvent(ErrorEvent, "error", init);
+            if (dispatch(target, event, false)) return () => !eventRecord(event).eventCanceled;
+        },
         handlers(proto, types) { installHandlerProps(proto, types); },
         // Encoding-parse the URL relative to this Window's settings (its API
         // base URL and its Document's encoding).
@@ -58272,11 +58276,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 try { info = parse(apply(stringSlice, message, [7])); } catch (_) { info = null; }
             }
             if (!info || typeof info !== "object") info = {message, filename: "", lineno: 0, colno: 0};
-            const notHandled = adapter.fire(worker, adapter.ErrorEvent, "error", {cancelable: true,
-                message: `${info.message}`, filename: `${info.filename}`, lineno: info.lineno >>> 0,
-                colno: info.colno >>> 0, error: null});
-            if (notHandled) adapter.reportUnhandled({message: `${info.message}`, filename: `${info.filename}`,
-                lineno: info.lineno >>> 0, colno: info.colno >>> 0});
+            const init = {cancelable: true, message: `${info.message}`, filename: `${info.filename}`,
+                lineno: info.lineno >>> 0, colno: info.colno >>> 0, error: null};
+            const notHandled = adapter.fireWorkerError(worker, init);
+            // HTML #report-an-exception continues on the same task after
+            // listener cleanup, including its microtask checkpoint.
+            if (notHandled) return () => { if (notHandled()) adapter.reportUnhandled(init); };
         };
         // A worker's developer-console lines join this global's console.
         control.workerConsole = function (id, lines) {

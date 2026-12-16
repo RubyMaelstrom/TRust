@@ -2811,6 +2811,45 @@ fn redirected_classic_scripts_keep_the_response_base_and_muted_flag() {
 }
 
 #[test]
+fn imported_worker_syntax_error_reports_its_source_and_can_be_canceled_by_a_job() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server = runtime.spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            let source = match head.split_whitespace().nth(1).unwrap() {
+                "/entry.js" => "importScripts('/middle.js')",
+                "/middle.js" => "importScripts('/broken.js')",
+                _ => "\n\nconst = ;",
+            };
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",source.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        globalThis.propagated = 0;
+        addEventListener("error", e => { propagated++; e.preventDefault(); });
+        const worker = new Worker('/entry.js');
+        new Promise(resolve => worker.onerror = resolve).then(e => {
+            log.push(e.filename, e.lineno, e.error === null, e.isTrusted);
+            e.preventDefault();
+        });
+    "#,
+        "error from nested importScripts",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(log(&mut engine), format!("{base}/broken.js|3|true|true"));
+    assert_eq!(string_value(&mut engine, "propagated"), "0");
+    eval(&mut engine, "worker.terminate()", "end worker").unwrap();
+    server.abort();
+}
+
+#[test]
 fn worker_import_scripts_checks_mime_and_retains_each_parsed_blob_entry() {
     let runtime = runtime();
     let (_listener, base) = listen(&runtime);

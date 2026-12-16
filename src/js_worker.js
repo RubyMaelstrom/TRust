@@ -616,6 +616,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         trustedInputs,
         control: WK, EventTarget: g.EventTarget, Event, MessageEvent, ErrorEvent,
         fire(target, C, type, init) { return dispatchScopeEvent(trustedScopeEvent(C, type, init), true, target); },
+        fireWorkerError(target, init) {
+            const event = trustedScopeEvent(ErrorEvent, "error", init);
+            if (dispatchScopeEvent(event, true, target)) return () => !scopeEventState(event).defaultPrevented;
+        },
         handlers(proto, types) { installTargetHandlers(proto, types); },
         parseURL(url) { var parsed = __url_parse(url, lp[0]); return parsed ? parsed[0] : null; },
         serialize(message, transfer) { return portAPI.serialize(message, transfer); },
