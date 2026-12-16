@@ -41952,7 +41952,11 @@ mod tests {
             kinds,
             ["import", "media", "style", "keyframes", "layer-statement"]
         );
-        assert_eq!(rules[0]["q"], r#"url("data:text/css;a{b}") screen"#);
+        // CSSOM #the-cssimportrule-interface. The Syntax token's
+        // embedded delimiters belong to href. Only the following
+        // component values form the import conditions.
+        assert_eq!(rules[0]["href"], "data:text/css;a{b}");
+        assert_eq!(rules[0]["q"], "screen");
         assert_eq!(rules[1]["r"][0]["t"], "supports");
         assert_eq!(rules[2]["r"][0]["t"], "media");
         assert_eq!(rules[3]["name"], "KeepCase");
