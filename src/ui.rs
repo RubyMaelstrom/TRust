@@ -1695,6 +1695,10 @@ fn input_box(app: &App, width: u16) -> Paragraph<'_> {
     // prompt (gemini status 11, HTML password fields).
     let editing_field =
         matches!(app.search_target, Some(Link::Form { .. })) || app.prompt.is_some();
+    let handler = app
+        .prompt
+        .as_ref()
+        .is_some_and(crate::prompt::Prompt::is_protocol_handler);
     let minting_identity = app
         .prompt
         .as_ref()
@@ -1706,6 +1710,7 @@ fn input_box(app: &App, width: u16) -> Paragraph<'_> {
         Mode::Command => ("trust> ", theme::PASTEL_GREEN),
         Mode::Search if masked => ("secret> ", theme::PASTEL_GREEN),
         Mode::Search if minting_identity => ("name> ", theme::PASTEL_GREEN),
+        Mode::Search if handler => ("link> ", theme::PASTEL_GREEN),
         Mode::Search if editing_field => ("input> ", theme::PASTEL_GREEN),
         Mode::Search => ("search> ", theme::PASTEL_GREEN),
         Mode::Find => ("find> ", theme::PASTEL_GREEN),
@@ -1768,6 +1773,8 @@ fn input_box(app: &App, width: u16) -> Paragraph<'_> {
                 .is_some_and(|p| matches!(p.purpose, crate::prompt::Purpose::DictUser { .. }))
             {
                 " LOGIN "
+            } else if handler {
+                " OPEN LINK "
             } else if editing_field {
                 " INPUT "
             } else {
@@ -1802,6 +1809,12 @@ fn strip_content(app: &App) -> Option<(&'static str, &'static str)> {
 }
 
 fn status_bar(app: &App) -> Paragraph<'_> {
+    // Reserve the entire row for the origin and explicit action, even
+    // when a background network event or the cursor changes the status.
+    if let Some(prompt) = app.prompt.as_ref().filter(|p| p.is_protocol_handler()) {
+        return Paragraph::new(prompt.label.as_str())
+            .style(Style::new().fg(theme::NEON_CYAN).bg(theme::BG));
+    }
     let (label, color) = if app.viewer.is_some() {
         (" IMG ", theme::NEON_PINK)
     } else if let Some(g) = &app.browser {

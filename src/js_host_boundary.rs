@@ -59,6 +59,8 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_document_encoding", 1),
     ("__dom_meta_refresh", 1),
     ("__dom_document_base", 3),
+    ("__protocol_handler", 5),
+    ("__protocol_link", 2),
     ("__dom_document_domain", 2),
     ("__document_decode", 4),
     ("__xhr_decode", 3),

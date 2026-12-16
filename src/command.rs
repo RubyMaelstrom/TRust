@@ -315,6 +315,14 @@ Esc            close request: the page closes its fullscreen, dialog
 Mouse: hover selects, click follows, wheel scrolls,
 back/forward side buttons travel history.
 
+## Opening links with a website
+
+Sites can offer to open links such as mailto: and web+ links for this
+session. Check the site shown in OPEN LINK. To send that one link, enter
+the displayed code and press Enter. Esc cancels. Enter next to see another
+site or forget to remove the displayed handler. System defaults stay
+unchanged.
+
 ## Choosing files
 
 A page's file control opens a chooser. The desktop browser uses the system

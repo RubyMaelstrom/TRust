@@ -1909,6 +1909,13 @@ impl App {
 
     /// Open the command console (the same state Tab/Ctrl-] enters).
     fn clear_gemini_input(&mut self) {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(crate::prompt::Prompt::is_protocol_handler)
+        {
+            self.status = String::from("Link canceled.");
+        }
         if self.masked_input
             || matches!(self.search_target, Some(Link::Gemini(_)))
             || self.prompt.is_some()
@@ -3705,6 +3712,19 @@ impl App {
         self.navigate_to(doc);
     }
 
+    fn offer_protocol_handler(&mut self, address: &str) {
+        self.replace_nav = false;
+        if self.prompt.is_some() {
+            return;
+        }
+        if let Some(prompt) = crate::prompt::Prompt::protocol_handler(address) {
+            self.open_prompt(prompt);
+        } else {
+            self.status = format!("external link: {address}");
+            self.notice = true;
+        }
+    }
+
     /// Route an open target to the right protocol: gopher(s):// and
     /// gemini:// URLs (or ports 70/1965) get the browser, everything
     /// else is telnet (TLS for telnets:// / port 992).
@@ -3716,6 +3736,10 @@ impl App {
     /// HTTP GET). `port` is the explicitly-supplied port, if any; a `host:port`
     /// in the target wins over it.
     fn dispatch_open(&mut self, target: &str, port: Option<u16>) {
+        if crate::protocol_handler::is_candidate(target.trim()) {
+            self.offer_protocol_handler(target.trim());
+            return;
+        }
         if let Some((host, target_port, tls)) = crate::command::telnet_target(target) {
             self.open(host, port.unwrap_or(target_port), tls);
             return;
@@ -7190,6 +7214,7 @@ impl App {
                         self.file_dialog = Some(FileDialog { offer: *offer, selected: 0 });
                     }
                 }
+                Some(PageEvt::ProtocolLink(url)) => self.offer_protocol_handler(&url),
                 Some(PageEvt::ShowPicker(request)) => self.open_input_picker(*request),
                 Some(PageEvt::FilePicker(request)) => self.open_file_picker(request),
                 Some(PageEvt::PointerLock { request, node, .. }) => {
@@ -7397,6 +7422,9 @@ impl App {
         let delta = match leave {
             Leave::Back => -1,
             Leave::Forward => 1,
+            Leave::Open(target, _) if crate::protocol_handler::is_candidate(target.trim()) => {
+                return false;
+            }
             Leave::Open(..) | Leave::Local(_) | Leave::Reload | Leave::Quit => return true,
         };
         self.browser.as_ref().is_some_and(|g| {
@@ -10000,10 +10028,7 @@ impl App {
             Link::External(target) if target == "about:bookmarks" => {
                 self.bookmark_command("bookmarks")
             }
-            Link::External(target) => {
-                self.status = format!("external link: {target}");
-                self.notice = true;
-            }
+            Link::External(target) => self.offer_protocol_handler(&target),
         }
     }
 
@@ -11217,6 +11242,13 @@ impl App {
             app.notice = true;
         };
         match prompt.submit(text) {
+            Ok(Outcome::Dismissed(status)) => {
+                self.status = status.to_owned();
+                self.notice = true;
+            }
+            Ok(Outcome::Navigate(link)) if prompt.is_protocol_handler() => {
+                self.leave_page(Leave::Open(link.to_string(), None));
+            }
             Ok(Outcome::Navigate(link)) => {
                 // A new identity's retry replaces the page that asked for it.
                 if matches!(prompt.purpose, crate::prompt::Purpose::IdentityName { .. }) {
@@ -13606,6 +13638,82 @@ mod tests {
             drain(&mut rx).as_slice(),
             [PageCmd::PointerButton { pressed: false, .. }]
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protocol_handler_terminal_link_cancellation_and_explicit_choice() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        let server = crate::http::referer_server::Server::start(|_| {
+            (
+                "text/html".into(),
+                String::new(),
+                b"<!doctype html><p>Received</p>".to_vec(),
+            )
+        })
+        .await;
+        let base = url::Url::parse(&server.base).unwrap();
+        let handler = || {
+            crate::protocol_handler::Handler::normalize(
+                "web+term",
+                "/open/%s",
+                &base,
+                &base.origin(),
+                encoding_rs::UTF_8,
+            )
+            .unwrap()
+        };
+        handler().update(true);
+        let mut app = super::App::new(None, 23);
+        app.mode = super::Mode::Session;
+        app.last_inner = (80, 10);
+        app.last_content_area = ratatui::layout::Rect::new(3, 2, 80, 10);
+        app.navigate_to(crate::http::parse(
+            &base,
+            "text/html",
+            br#"<body><p><a href="web+term:abc">Open</a></p></body>"#,
+            80,
+            0,
+            &Default::default(),
+        ));
+        let (x, y, _) = item_point(&app, |it| matches!(it.link, Some(Link::External(_))));
+        app.on_mouse_event(mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            x,
+            y,
+        ));
+        assert!(
+            app.prompt
+                .as_ref()
+                .is_some_and(crate::prompt::Prompt::is_protocol_handler)
+        );
+        assert_eq!(app.mode, super::Mode::Search);
+        app.on_terminal_event(Event::Key(KeyEvent::from(KeyCode::Esc)))
+            .await;
+        assert!(app.prompt.is_none());
+        assert_eq!(server.referer("/open/web%2Bterm%3Aabc"), None);
+        app.dispatch_open("web+term:abc", None);
+        let label = app.prompt.as_ref().unwrap().label();
+        assert!(label.contains(&server.base) && !label.contains("abc"));
+        for c in label
+            .split_once("Type ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .chars()
+        {
+            app.on_terminal_event(Event::Key(KeyEvent::from(KeyCode::Char(c))))
+                .await;
+        }
+        app.on_terminal_event(Event::Key(KeyEvent::from(KeyCode::Enter)))
+            .await;
+        server.wait_for(&["/open/web%2Bterm%3Aabc"]).await;
+        assert_eq!(server.referer("/open/web%2Bterm%3Aabc"), Some(None));
+        handler().update(false);
+        app.dispatch_open("web+term:9876", None);
+        assert!(app.prompt.is_none() && app.conn.is_none());
+        assert_eq!(app.status, "external link: web+term:9876");
     }
 
     #[test]

@@ -1,15 +1,19 @@
 //! One-line input that browser chrome collects for a document or protocol:
 //! Gemini input (status 10/11), a new Gemini identity's name, a Gopher+ ASK
-//! answer, and DICT credentials. The terminal and desktop frontends both
+//! answer, DICT credentials and web protocol handler consent.
+//! The terminal and desktop frontends both
 //! present it in their command editor. A prompt never holds what the user
 //! types; secrets are masked, and kept out of history and logs.
 
 use crate::doc::Link;
 use crate::gemini::{self, GeminiUrl};
 use crate::gopher::GopherUrl;
+pub use crate::protocol_handler::Choice as HandlerChoice;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Purpose {
+    /// HTML #custom-handlers: consent concerns this single link.
+    ProtocolHandler(HandlerChoice),
     /// Gemini 0.24.1 §Input expected: the answer becomes the URL's query.
     GeminiInput { url: GeminiUrl },
     /// Gemini §Client certificates: name a new identity for `scope`, then
@@ -48,6 +52,8 @@ impl std::fmt::Debug for Prompt {
 /// What a frontend does with a submitted answer.
 #[derive(Clone, Debug)]
 pub enum Outcome {
+    /// A handler prompt ended without authorizing navigation.
+    Dismissed(&'static str),
     /// Open this destination (it may carry a sensitive Gemini query).
     Navigate(Link),
     /// Ask the next question.
@@ -67,6 +73,7 @@ impl Prompt {
     /// The chrome badge naming the prompt.
     pub fn tag(&self) -> &'static str {
         match &self.purpose {
+            Purpose::ProtocolHandler(_) => "OPEN LINK",
             Purpose::GeminiInput { .. } if self.sensitive => "GEMINI:SECRET",
             Purpose::GeminiInput { .. } => "GEMINI:INPUT",
             Purpose::IdentityName { .. } => "GEMINI:IDENTITY",
@@ -79,6 +86,23 @@ impl Prompt {
 
     pub fn label(&self) -> String {
         self.label.clone()
+    }
+
+    pub fn is_protocol_handler(&self) -> bool {
+        matches!(self.purpose, Purpose::ProtocolHandler(_))
+    }
+
+    pub(crate) fn protocol_handler(address: &str) -> Option<Self> {
+        HandlerChoice::for_address(address).map(Self::handler_choice)
+    }
+
+    fn handler_choice(choice: HandlerChoice) -> Self {
+        Self {
+            label: choice.question(),
+            purpose: Purpose::ProtocolHandler(choice),
+            initial: String::new(),
+            sensitive: false,
+        }
     }
 
     /// Gemini status 10/11 (and undefined 1x, read as 10).
@@ -145,6 +169,14 @@ impl Prompt {
 
     pub fn submit(&self, text: &str) -> Result<Outcome, String> {
         match &self.purpose {
+            Purpose::ProtocolHandler(choice) => {
+                use crate::protocol_handler::Answer;
+                Ok(match choice.answer(text) {
+                    Answer::Open(url) => Outcome::Navigate(Link::Http(url)),
+                    Answer::Another(next) => Outcome::Next(Self::handler_choice(next)),
+                    Answer::Closed(status) => Outcome::Dismissed(status),
+                })
+            }
             Purpose::GeminiInput { url } => url
                 .with_input(text, self.sensitive)
                 .map(|url| Outcome::Navigate(Link::Gemini(url))),

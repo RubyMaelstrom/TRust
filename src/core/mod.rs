@@ -1175,6 +1175,13 @@ impl BrowserController {
         self.prompt.as_ref()
     }
     pub fn cancel_prompt(&mut self) {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(crate::prompt::Prompt::is_protocol_handler)
+        {
+            self.status = String::from("Link canceled.");
+        }
         self.prompt = None;
         self.pending_dict = None;
     }
@@ -1184,6 +1191,12 @@ impl BrowserController {
             return false;
         };
         match prompt.submit(text) {
+            Ok(Outcome::Dismissed(status)) => self.status = status.to_owned(),
+            Ok(Outcome::Navigate(link)) if prompt.is_protocol_handler() => {
+                // Ask beforeunload only after the user authorizes the
+                // handoff. As a chrome navigation it sends no referrer.
+                self.handle_action(UserAction::Navigate(link.to_string()));
+            }
             Ok(Outcome::Navigate(link)) => {
                 // A new identity's retry replaces the page that asked for it.
                 let intent =
@@ -3045,6 +3058,25 @@ impl BrowserController {
         self.animation_frames_only
     }
 
+    /// HTML #attempt-to-create-a-non-fetch-scheme-document. Keep the
+    /// current document, including its history and unload hooks, until
+    /// consent. A pending choice cannot be replaced by a scripted request.
+    fn offer_protocol_handler(&mut self, address: &str) {
+        if self.prompt.is_some() {
+            return;
+        }
+        if let Some(prompt) = crate::prompt::Prompt::protocol_handler(address) {
+            self.status = prompt.label();
+            self.prompt = Some(prompt);
+        } else {
+            self.status = format!("External target: {address}");
+        }
+        if self.current.is_none() && self.pending.is_none() {
+            self.render_is_final = true;
+        }
+        self.invalidation.request_redraw();
+    }
+
     fn begin_address(&mut self, address: &str, intent: NavigationIntent) -> bool {
         match parse_navigation_target(address) {
             Ok((target, fallback_http)) => {
@@ -3258,6 +3290,12 @@ impl BrowserController {
         intent: NavigationIntent,
         initiator: Option<http::NavigationInitiator>,
     ) {
+        if let Link::External(address) = &target
+            && crate::protocol_handler::is_candidate(address)
+        {
+            self.offer_protocol_handler(address);
+            return;
+        }
         let initiator = match &target {
             Link::Http(url) => {
                 http::with_blob_entry(url, initiator, self.current_blobs().as_deref())
@@ -4891,7 +4929,7 @@ impl BrowserController {
             Link::External(url) if crate::rdap::is_action(&url) => {
                 self.begin_fetch(Link::External(url), false, NavigationIntent::New)
             }
-            Link::External(url) => self.status = format!("External target: {url}"),
+            Link::External(url) => self.offer_protocol_handler(&url),
             target => self.begin_page_fetch(target, false, NavigationIntent::New, None),
         }
         true
@@ -5127,6 +5165,10 @@ impl BrowserController {
                 self.download_offer = Some(*offer);
                 true
             }
+            PageEvt::ProtocolLink(url) => {
+                self.offer_protocol_handler(&url);
+                true
+            }
             PageEvt::ShowPicker(request) => {
                 self.input_picker = Some(request);
                 true
@@ -5328,6 +5370,11 @@ impl BrowserController {
                             matches!(&page.target, Link::Http(current)
                             if crate::fragment::same_document(current, &url))
                         }))
+                }
+                Ok((Link::External(address), _))
+                    if crate::protocol_handler::is_candidate(&address) =>
+                {
+                    false
                 }
                 Ok(_) => true,
                 Err(_) => false,
@@ -6122,6 +6169,9 @@ fn fetched_status(target: &Link, document: &FetchedDocument) -> String {
 /// Parse a typed navigation target into a fetchable protocol target. A bare host is
 /// HTTPS with HTTP fallback, matching the existing terminal address behavior.
 pub fn parse_navigation_target(address: &str) -> Result<(Link, bool), String> {
+    if crate::protocol_handler::is_candidate(address.trim()) {
+        return Ok((Link::External(address.trim().to_owned()), false));
+    }
     if let Some(url) = crate::file::url_from_input(address)? {
         return Ok((Link::Http(url), false));
     }
@@ -6900,6 +6950,116 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("expected {expected}, got {}", browser.status))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protocol_handler_link_needs_per_use_consent_in_browser_chrome() {
+        // HTML #custom-handlers. Exercise the page actor's real click,
+        // cancellation, second click, and the resulting navigation.
+        const PATH: &str = "/handler?url=web%2Bpostal%3Aprivate%3Fx%3D%2523%23top";
+        let server = crate::http::referer_server::Server::start(|path| {
+            let body = if path == "/start" {
+                r#"<!doctype html>
+                <script>
+                navigator.registerProtocolHandler('WEB+postal','/handler?url=%s');
+                let leaves=0;
+                window.onbeforeunload=()=>{leaves++};
+                </script>
+                <a href="web+postal:private?x=%23#top"
+                   onclick="setTimeout(()=>document.title='active-'+leaves,0)">Send link</a>"#
+            } else {
+                "<!doctype html><p>Handler received a link</p>"
+            };
+            ("text/html".into(), String::new(), body.as_bytes().to_vec())
+        })
+        .await;
+        let viewport = CssSize::new(800., 600.);
+        let mut browser = BrowserController::new(Handle::current(), || {}, viewport);
+        let source = format!("{}/start", server.base);
+        browser.handle_action(UserAction::Navigate(source.clone()));
+        let (node, point) = observe_browser(&mut browser, "handler link", |b| {
+            let page = b.current_page()?.rendered_page()?;
+            let &node = page.focus_order.first()?;
+            let rect = page.layout.boxes.get(&node)?;
+            Some((
+                node,
+                CssPoint::new(rect.left as f32 + 3., rect.top as f32 + 3.),
+            ))
+        })
+        .await;
+        assert!(browser.prompt().is_none());
+        native_page_click(&mut browser, viewport, node, point);
+        let first = observe_browser(&mut browser, "handler confirmation", |b| {
+            b.prompt().cloned()
+        })
+        .await;
+        assert!(first.is_protocol_handler() && first.label.contains(&server.base));
+        assert!(!first.label.contains("private"));
+        assert_eq!(browser.snapshot().address, source);
+        let title = observe_browser(&mut browser, "the click's timer while choosing", |b| {
+            b.title().filter(|title| title.starts_with("active-"))
+        })
+        .await;
+        assert_eq!(title, "active-0", "an offer must not start unloading");
+        browser.cancel_prompt();
+        assert!(browser.prompt().is_none());
+        assert!(browser.page_is_live());
+        native_page_click(&mut browser, viewport, node, point);
+        let second =
+            observe_browser(&mut browser, "second confirmation", |b| b.prompt().cloned()).await;
+        assert_eq!(server.referer(PATH), None);
+        assert!(
+            browser.submit_prompt(
+                second
+                    .label
+                    .split_once("Type ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+            )
+        );
+        let destination = format!("{}{PATH}", server.base);
+        observe_browser(&mut browser, "consented page", |b| {
+            (b.current_page()?.address() == destination).then_some(())
+        })
+        .await;
+        assert_eq!(server.referer(PATH), Some(None));
+        assert_eq!(
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == PATH)
+                .count(),
+            1
+        );
+        let base = url::Url::parse(&server.base).unwrap();
+        crate::protocol_handler::Handler::normalize(
+            "web+postal",
+            "/handler?url=%s",
+            &base,
+            &base.origin(),
+            encoding_rs::UTF_8,
+        )
+        .unwrap()
+        .update(false);
+        for input in [
+            "web+postal:1234",
+            "mailto:person@example.org",
+            "tel:55512",
+            "ssh://test.example:22/",
+        ] {
+            assert!(matches!(
+                parse_navigation_target(input),
+                Ok((Link::External(_), false))
+            ));
+            browser.handle_action(UserAction::Navigate(input.to_owned()));
+            assert!(browser.prompt().is_none() && browser.pending.is_none());
+            assert_eq!(browser.current_page().unwrap().address(), destination);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

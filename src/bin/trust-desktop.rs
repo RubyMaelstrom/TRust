@@ -3775,7 +3775,12 @@ impl DesktopWindow {
                 })
                 .flatten(),
             download,
-            status: snapshot.status.clone(),
+            status: self
+                .tab
+                .browser
+                .prompt()
+                .filter(|p| p.is_protocol_handler())
+                .map_or_else(|| snapshot.status.clone(), trust::prompt::Prompt::label),
             status_label: self.status_label(snapshot),
             link_preview: self.tab.link_preview.clone(),
             terminal_session: self.tab.terminal.is_some(),

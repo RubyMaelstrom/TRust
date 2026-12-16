@@ -84,6 +84,7 @@ pub mod oneshot;
 mod pattern_regexp;
 mod performance;
 pub mod prompt;
+mod protocol_handler;
 pub mod telnet;
 pub mod terminal;
 mod terminal_tui;

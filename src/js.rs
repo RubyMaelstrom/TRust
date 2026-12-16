@@ -1182,6 +1182,9 @@ pub enum PageEvt {
         request: u64,
         contents: ClipboardContents,
     },
+    /// HTML #custom-handlers: request a choice in browser chrome without
+    /// aborting the live Document or authorizing any network traffic.
+    ProtocolLink(String),
     /// A browser-owned input or select picker, after activation consumption.
     ShowPicker(Box<crate::input_picker::Request>),
     /// HTML #show-the-picker,-if-applicable: display a file prompt and answer with

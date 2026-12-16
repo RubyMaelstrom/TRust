@@ -1555,6 +1555,7 @@ struct HostState {
     /// HTML #show-the-picker,-if-applicable prompts awaiting delivery to the frontend, and the
     /// platform callbacks that update each control's selection (or fire `cancel`).
     input_picker: Option<(usize, String)>,
+    protocol_link: Option<String>,
     file_picker_requests: Vec<crate::js::FilePickerRequest>,
     file_picker_settlers: HashMap<u64, FilePickerSettler>,
     next_file_picker_request: u64,
@@ -1674,6 +1675,7 @@ struct TraversableHost {
     download: hyperlink_download::State,
     fullscreen_requests: Vec<(u64, bool)>,
     input_picker: Option<(usize, String)>,
+    protocol_link: Option<String>,
     file_picker_requests: Vec<crate::js::FilePickerRequest>,
     clipboard_requests: Vec<(u64, crate::js::ClipboardContents)>,
     history_traversals: Vec<(u64, i32)>,
@@ -1715,6 +1717,7 @@ impl TraversableHost {
             download: Default::default(),
             fullscreen_requests: Vec::new(),
             input_picker: None,
+            protocol_link: None,
             file_picker_requests: Vec::new(),
             clipboard_requests: Vec::new(),
             history_traversals: Vec::new(),
@@ -1755,6 +1758,7 @@ impl TraversableHost {
             fullscreen_requests,
             file_picker_requests,
             input_picker,
+            protocol_link,
             clipboard_requests,
             history_traversals,
             navigation_blob,
@@ -1889,6 +1893,7 @@ impl HostState {
             download: Default::default(),
             fullscreen_requests: Vec::new(),
             input_picker: None,
+            protocol_link: None,
             file_picker_requests: Vec::new(),
             file_picker_settlers: HashMap::new(),
             next_file_picker_request: 1,
@@ -2579,6 +2584,7 @@ impl RetainedMemory for HostState {
             fullscreen_requests: _,
             file_picker_requests,
             input_picker: _,
+            protocol_link,
             file_picker_settlers: _,
             next_file_picker_request: _,
             user_files,
@@ -2980,6 +2986,13 @@ impl RetainedMemory for HostState {
                     .values()
                     .map(crate::webgl::Context::retained_bytes)
                     .sum(),
+            ));
+        }
+        if let Some(url) = protocol_link {
+            visitor.allocation(RetainedManagedAllocation::new(
+                "trust.protocol-link",
+                url.as_ptr() as usize,
+                url.capacity(),
             ));
         }
         let picker_bytes: usize = file_picker_requests
@@ -8335,6 +8348,7 @@ mod desktop {
                     // A once listener can be the page's last native input
                     // registration. Wait for its pending clipboard reply.
                     || state.download.busy()
+                    || state.protocol_link.is_some()
                     || !state.clipboard_settlers.is_empty()
                     || state.pending_resources > 0
                     || state.parser.refresh.as_ref().is_some_and(|refresh| refresh.directive.is_some())
@@ -11645,6 +11659,14 @@ mod desktop {
             if events.blocking_send(event).is_err() {
                 return false;
             }
+        }
+        if let Some(url) = page
+            .engine
+            .host_mut::<HostState>()
+            .and_then(|state| state.protocol_link.take())
+            && events.blocking_send(PageEvt::ProtocolLink(url)).is_err()
+        {
+            return false;
         }
         if let Some((node, ty)) = page
             .engine
@@ -20652,6 +20674,8 @@ host_functions! {
     ("__dom_document_encoding", 1, host_document_encoding, [0]),
     ("__dom_meta_refresh", 1, guarded_meta_refresh, [0]),
     ("__dom_document_base", 3, host_document_base, [0]),
+    ("__protocol_handler", 5, guarded_protocol_handler, [0]),
+    ("__protocol_link", 2, host_protocol_link, []),
     ("__dom_document_domain", 2, guarded_document_domain, [0]),
     ("__document_decode", 4, host_document_decode, []),
     ("__xhr_decode", 3, host_xhr_decode, []),
@@ -22178,6 +22202,7 @@ node_access_guards! {
     guarded_connect_policy = host_connect_policy, [0], Invalidate;
     guarded_nonce = host_nonce, [0], Invalidate;
     guarded_script_started = host_script_started, [0], Invalidate;
+    guarded_protocol_handler = host_protocol_handler, [0], Throw;
     guarded_speculation_nodes = host_speculation_nodes, [0], Invalidate;
     guarded_insertion_resources = host_insertion_resources, [0], Invalidate;
     guarded_run_classic_script = host_run_classic_script, [0], Invalidate;
@@ -32723,6 +32748,70 @@ fn host_arg_encoding<'s>(
         }
         _ => encoding_rs::UTF_8,
     }
+}
+
+/// Keep the originating document active when selecting a handler. A
+/// non-resident JS embedding has no browser event channel and continues
+/// to receive raw URLs through its ordinary navigation result.
+fn host_protocol_link<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let url = host_arg_usv(ctx, args, 0);
+    if !crate::protocol_handler::is_candidate(&url) {
+        return Ok(Value::Bool(false));
+    }
+    let allowed = matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
+    if allowed && url.len() <= crate::protocol_handler::MAX_INPUT {
+        let state = ctx.host_mut::<HostState>().expect("Window host");
+        if state.task_events.is_none() {
+            return Ok(Value::Bool(false));
+        }
+        state.protocol_link = Some(url);
+    }
+    Ok(Value::Bool(true))
+}
+
+/// HTML #custom-handlers. Resolve against the receiving Navigator's
+/// Document in the owning Realm, including borrowed prototype methods.
+/// The API base URL may have an entirely different origin.
+fn host_protocol_handler<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::protocol_handler::{Exception, Handler};
+    let scheme = host_arg_string(ctx, args, 1);
+    let url = host_arg_usv(ctx, args, 2);
+    let Ok(base) = url::Url::parse(&host_arg_usv(ctx, args, 3)) else {
+        return Ok(ctx.str("SyntaxError"));
+    };
+    let register = matches!(args.get(4).map(Value::kind), Some(ValueKind::Bool(true)));
+    let context = {
+        let state = ctx.host::<HostState>().expect("Window host");
+        let dom = state.dom.borrow();
+        host_arg_node(&dom, args, 0).and_then(|doc| {
+            Some((
+                node_window_context(state, &dom, doc)?,
+                dom.document_encoding(doc),
+            ))
+        })
+    };
+    let Some((context, encoding)) = context else {
+        return Ok(ctx.str("SecurityError"));
+    };
+    let origin = realm_origin(ctx.host_mut::<HostState>().expect("Window host"), context);
+    Ok(
+        match Handler::normalize(&scheme, &url, &base, &origin, encoding) {
+            Ok(handler) => {
+                handler.update(register);
+                Value::Undefined
+            }
+            Err(Exception::Syntax) => ctx.str("SyntaxError"),
+            Err(Exception::Security) => ctx.str("SecurityError"),
+        },
+    )
 }
 
 /// HTML #document-base-url, using the same base selection as layout.
@@ -55776,7 +55865,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 325, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 327, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -71947,6 +72036,92 @@ mod tests {
             settle_platform_result(&mut worker, "__wkr", "storageResult"),
             "storage-manager-ok"
         );
+    }
+
+    #[test]
+    fn protocol_handler_webidl_conversions_borrowing_and_secure_exposure() {
+        // Web IDL #SecureContext, #js-DOMString, #js-USVString and HTML
+        // #normalize-protocol-handler-parameters. Only secure Navigators.
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,&wrap_platform_fixture(r#"
+            const frame=document.createElement("iframe");
+            document.body.appendChild(frame);
+            const child=frame.contentWindow;
+            const base=child.document.createElement("base");
+            base.href="https://example.com/child/";
+            child.document.head.appendChild(base);
+            const log=[];
+            for(const op of ["registerProtocolHandler","unregisterProtocolHandler"]) {
+                const fn=navigator[op], d=Object.getOwnPropertyDescriptor(Navigator.prototype,op);
+                check(d.value===fn && d.enumerable && d.writable && d.configurable && fn.length===2 &&
+                    fn.name===op && !("prototype" in fn),"IDL "+op);
+                const first={toString(){ log.push("s"); return "WeB+realm"; }};
+                const second={toString(){ log.push("u");return "handler?%s"; }};
+                throws(()=>fn.call({},first,second),"TypeError","brand");
+                throws(()=>fn.call(navigator,first),"TypeError","missing");
+                throws(()=>fn.call(navigator,"bad",Symbol()),"TypeError","arguments before checks");
+                throws(()=>fn.call(navigator,"http","bad"),"SecurityError","scheme first");
+                throws(()=>fn.call(navigator,"web+realm","broken"),"SyntaxError","placeholder");
+                check(fn.call(child.navigator,first,second,first)===undefined,"undefined");
+                check(log.join()==="s,u","conversion order "+log);
+                log.length=0;
+            }
+            const register=child.navigator.registerProtocolHandler;
+            check(register.call(navigator,"web+realm","top?%s")===undefined,"borrowed method");
+            base.href="https://other.test/";
+            throws(()=>navigator.registerProtocolHandler.call(child.navigator,"web+realm","next?%s"),
+                "SecurityError","relevant settings own base and origin");
+            base.href="https://example.com/new/";
+            navigator.registerProtocolHandler.call(child.navigator,"web+child","next?%s");
+        "#),"protocol handler IDL").unwrap();
+        assert_eq!(settle_fixture(&mut engine, false), "ok");
+        for (scheme, expected) in [
+            ("web+realm", "https://example.com/top?%s"),
+            ("web+child", "https://example.com/new/next?%s"),
+        ] {
+            let choice = crate::protocol_handler::Choice::for_address(&format!("{scheme}:x"))
+                .expect("registered");
+            let label = choice.question();
+            let crate::protocol_handler::Answer::Open(url) = choice.answer(
+                label
+                    .split_once("Type ")
+                    .unwrap()
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap(),
+            ) else {
+                panic!("refused")
+            };
+            assert_eq!(
+                url.as_str(),
+                expected.replace("%s", &format!("{}%3Ax", scheme.replace('+', "%2B")))
+            );
+            eval(
+                &mut engine,
+                &format!("navigator.unregisterProtocolHandler('{scheme}','{expected}')"),
+                "remove handler",
+            )
+            .unwrap();
+            assert!(crate::protocol_handler::Choice::for_address(&format!("{scheme}:x")).is_none());
+        }
+        let mut insecure = configured_engine(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::new())),
+                Rc::new(RealmClock::new()),
+            ),
+            "http://example.com/",
+        );
+        let mut worker = worker_engine_with_secure_context(true);
+        for realm in [&mut insecure, &mut worker] {
+            assert_eq!(
+                string_value(
+                    realm,
+                    "'registerProtocolHandler' in navigator || 'unregisterProtocolHandler' in navigator"
+                ),
+                "false"
+            );
+        }
     }
 
     #[test]

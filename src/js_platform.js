@@ -32954,6 +32954,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             queueScriptNavigation(p[0],incumbent);
             return;
         }
+        // HTML #process-a-navigate-url-scheme. A handler needs an
+        // explicit user choice, with the source Document still live. Keep
+        // the target's custom-protocol sandbox flags and the source's
+        // transient activation when the target is a child navigable.
+        if (p[1]!=="https:" && p[1]!=="http:" && p[1]!=="file:" &&
+            p[1]!=="blob:" && p[1]!=="data:" && p[1]!=="about:") {
+            const allowed=!realmRootFrame || !(activeSandbox & SANDBOX_PROTOCOLS) ||
+                (!(activeSandbox & SANDBOX_TOP_WITH_ACTIVATION) &&
+                    (snapshot ? snapshot.activated : hasTransientActivation(topWindowState)));
+            if (__protocol_link(p[0],allowed)) {
+                navigationController.interrupt();
+                return;
+            }
+        }
         const old = locState.href;
         // Only the hash setter suppresses an unchanged fragment (HTML
         // §7.2.4, location.hash). href/assign/replace must still navigate.
@@ -34096,6 +34110,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     associatedNavigator(this);
                     define(this==null?g:this,'clientInformation',{value,writable:true,enumerable:true,configurable:true});
                 }}.set,'set clientInformation')});
+            // HTML #custom-handlers, Web IDL #SecureContext. Even when
+            // borrowed, use the receiving Navigator's settings after argument
+            // conversion. The native host owns the session registry.
+            if (secureContext) {
+                values.protocolHandler=(scheme,url,register)=>{
+                    const doc=windowAttributes.document;
+                    return __protocol_handler(nodeIds.get(doc),scheme,url,baseForDocument(doc),register);
+                };
+                function changeHandler(receiver,args,register) {
+                    const state=requireKind(receiver,interfaceName);
+                    if (args.length<2) throw new TypeErrorCtor('2 arguments required');
+                    const scheme=idlDOMString(args[0]), url=idlUSVString(args[1]);
+                    const error=state.values.protocolHandler ?
+                        state.values.protocolHandler(scheme,url,register) : "SecurityError";
+                    if (error) throw new DOMException(error==="SyntaxError" ?
+                        "Expected a valid handler URL containing %s" :
+                        "The scheme or handler origin is not allowed", error);
+                }
+                const operations={
+                    registerProtocolHandler(scheme,url) {changeHandler(this,arguments,true);},
+                    unregisterProtocolHandler(scheme,url) {changeHandler(this,arguments,false);}
+                };
+                operation(Constructor.prototype,'registerProtocolHandler',operations.registerProtocolHandler);
+                operation(Constructor.prototype,'unregisterProtocolHandler',operations.unregisterProtocolHandler);
+            }
             // HTML #NavigatorID-partial: only the Gecko compatibility mode
             // has oscpu and taintEnabled().
             if(gecko) {
