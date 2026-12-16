@@ -653,9 +653,7 @@ async fn receive_head(
     super::response_cache::observe_head(request, status, &headers, &mut cookies);
     let no_content =
         request.method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 205 | 304);
-    let skip = !no_content
-        && request.may_omit_navigation_download_body()
-        && super::navigation_headers_need_download(&headers);
+    let skip = !no_content && request.response_body_policy().omit(&headers);
     Ok(Head {
         status,
         headers,
@@ -1275,6 +1273,55 @@ mod tests {
         );
         request.url.set_path("/healthy");
         assert_eq!(fetch(&request).await.unwrap().body, b"still alive");
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn http2_frame_download_sandbox_cancels_only_the_blocked_stream() {
+        // RFC 9113 §§6.4 and 7. The headers are enough for HTML's
+        // sandbox decision even when the peer hasn't sent any DATA.
+        let site = Site::new(&[b"h2"]).await;
+        let template = site.request.clone();
+        let (report, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = site.serve(move |request, mut respond| {
+            let report = report.clone();
+            async move {
+                let head = http_wire::Response::builder()
+                    .header("content-disposition", "attachment")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(head, false).unwrap();
+                if request.uri().path() == "/blocked" {
+                    report
+                        .send(poll_fn(|cx| send.poll_reset(cx)).await.unwrap())
+                        .unwrap();
+                } else {
+                    send.send_data(Bytes::from_static(b"ok"), true).unwrap();
+                }
+            }
+        });
+        for allowed in [false, true] {
+            let mut request = template.clone();
+            request
+                .url
+                .set_path(if allowed { "/ok" } else { "/blocked" });
+            super::super::set_fetch_metadata(&mut request, &template.url, "iframe", "navigate");
+            request.web.response_body = super::super::ResponseBodyPolicy::FrameNavigation {
+                allows_download: allowed,
+            };
+            let response = fetch(&request).await.unwrap();
+            if allowed {
+                assert_eq!(response.body, b"ok");
+            } else {
+                assert!(response.body.is_empty());
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(3), received.recv())
+                        .await
+                        .unwrap(),
+                    Some(Reason::CANCEL)
+                );
+            }
+        }
         assert_eq!(server.connections.load(Ordering::SeqCst), 1);
     }
 

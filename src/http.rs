@@ -390,8 +390,30 @@ pub(crate) enum ResponseBodyPolicy {
     /// A direct frontend navigation can defer a download body to Save/Open.
     #[default]
     OmitNavigationDownload,
+    /// #process-a-navigate-response. A nested navigation keeps the
+    /// response for the offer unless either sandbox forbids downloading.
+    FrameNavigation { allows_download: bool },
     /// Fetch consumers, including navigation preload, require the body bytes.
     Preserve,
+}
+
+impl ResponseBodyPolicy {
+    /// Fetch #concept-http-network-fetch. Apply only when consuming
+    /// a navigation. Script fetch and service-worker navigation preload
+    /// must still receive their response bodies, even for attachments.
+    fn omit(self, headers: &Headers) -> bool {
+        match self {
+            Self::Preserve => false,
+            Self::OmitNavigationDownload => navigation_headers_need_download(headers),
+            Self::FrameNavigation { allows_download } => {
+                headers.contains_key("content-disposition")
+                    && crate::download::attachment_headers(&headers.list)
+                    && (!allows_download
+                        || sandbox::Sandbox::headers(&headers.list)
+                            .contains(sandbox::Sandbox::DOWNLOADS))
+            }
+        }
+    }
 }
 
 impl Default for WebRequestOptions {
@@ -627,12 +649,18 @@ pub(crate) struct FetchMetadata {
 }
 
 impl Request {
-    fn may_omit_navigation_download_body(&self) -> bool {
-        self.web.response_body == ResponseBodyPolicy::OmitNavigationDownload
-            && self.method.eq_ignore_ascii_case("GET")
-            && self
-                .fetch_metadata
-                .is_some_and(|metadata| metadata.destination == "document")
+    fn response_body_policy(&self) -> ResponseBodyPolicy {
+        match self.web.response_body {
+            ResponseBodyPolicy::OmitNavigationDownload
+                if !self.method.eq_ignore_ascii_case("GET")
+                    || !self
+                        .fetch_metadata
+                        .is_some_and(|metadata| metadata.destination == "document") =>
+            {
+                ResponseBodyPolicy::Preserve
+            }
+            policy => policy,
+        }
     }
 
     /// Fetch #concept-bodyinit-extract leaves the type null for BufferSource
@@ -6679,7 +6707,7 @@ async fn exchange_head(
     let mut head = read_response_head(
         io,
         request.method.eq_ignore_ascii_case("HEAD"),
-        request.may_omit_navigation_download_body(),
+        request.response_body_policy(),
         Some(timing),
     )
     .await?;
@@ -6796,7 +6824,12 @@ async fn read_response_with_timing<R: AsyncRead + Unpin>(
     navigation_get: bool,
     mut timing: Option<&mut crate::performance::FetchTiming>,
 ) -> Result<(u16, Headers, Vec<u8>, bool, Vec<String>), String> {
-    let head = read_response_head(io, is_head, navigation_get, timing.as_deref_mut()).await?;
+    let policy = if navigation_get {
+        ResponseBodyPolicy::OmitNavigationDownload
+    } else {
+        ResponseBodyPolicy::Preserve
+    };
+    let head = read_response_head(io, is_head, policy, timing.as_deref_mut()).await?;
     read_http1_body(io, head, timing).await
 }
 
@@ -6815,7 +6848,7 @@ pub(crate) struct Http1Head {
 async fn read_response_head<R: AsyncRead + Unpin>(
     io: &mut BufReader<R>,
     is_head: bool,
-    navigation_get: bool,
+    body_policy: ResponseBodyPolicy,
     mut timing: Option<&mut crate::performance::FetchTiming>,
 ) -> Result<Http1Head, String> {
     use body_stream::Http1Framing;
@@ -6988,7 +7021,8 @@ async fn read_response_head<R: AsyncRead + Unpin>(
     // streaming transfer, so large PDFs/media never enter the page heap.
     // Script Fetch and navigation preload preserve their body independently
     // of their unchanged Fetch mode/destination (SW #handle-fetch).
-    if navigation_get && navigation_headers_need_download(&headers) {
+    // RFC 9112 §9.3. Never pool a connection with an unread body.
+    if body_policy.omit(&headers) {
         return Ok(Http1Head {
             status,
             headers,
@@ -7099,11 +7133,10 @@ fn parse_content_length(value: &str) -> Result<Option<usize>, String> {
 }
 
 fn navigation_headers_need_download(headers: &Headers) -> bool {
-    if let Some(value) = headers.get("content-disposition") {
-        let disposition = value.split(';').next().unwrap_or("").trim();
-        if !disposition.is_empty() && !disposition.eq_ignore_ascii_case("inline") {
-            return true;
-        }
+    if headers.contains_key("content-disposition")
+        && crate::download::attachment_headers(&headers.list)
+    {
+        return true;
     }
     let Some(content_type) = headers.get("content-type") else {
         return false;
@@ -10959,6 +10992,9 @@ impl ScriptDocument {
 /// request's client), with the hyperlink's or form's referrer policy.
 #[derive(Clone, Debug)]
 pub struct NavigationInitiator {
+    /// HTML #snapshotting-source-snapshot-params. Remains valid if
+    /// the initiating frame disappears before the response arrives.
+    pub(crate) sandbox: sandbox::Sandbox,
     pub(crate) script_document: Option<std::sync::Arc<ScriptDocument>>,
     pub(crate) service_worker_context:
         Option<crate::trust_js_backend::service_worker_fetch::Context>,
@@ -10989,6 +11025,7 @@ impl NavigationInitiator {
     /// referrer `policy`, with no element-specific referrer policy.
     pub fn document(url: &Url, policy: crate::referrer_policy::ReferrerPolicy) -> Self {
         Self {
+            sandbox: sandbox::Sandbox::NONE,
             script_document: None,
             service_worker_context: None,
             service_worker_reply: None,
@@ -11011,6 +11048,7 @@ impl NavigationInitiator {
         entry: std::sync::Arc<crate::blob_url_store::BlobUrlEntry>,
     ) -> Self {
         Self {
+            sandbox: sandbox::Sandbox::NONE,
             script_document: None,
             client: url.clone(),
             referrer: None,

@@ -713,6 +713,7 @@ mod tests {
                 app.web_storage.clone(),
                 true,
                 None,
+                None,
             )
             .await;
             assert_eq!(matches!(payload, Payload::Http(_)), status != 200);

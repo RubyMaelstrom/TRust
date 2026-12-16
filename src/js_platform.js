@@ -6572,8 +6572,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const sourceURL = locationNavigation ? navigationURL.sourceURL : frame.ownerDocument.URL;
         const sourceContext = locationNavigation ? navigationURL.sourceContext : undefined;
         const sourcePolicy = locationNavigation ? navigationURL.sourcePolicy : policy;
-        const allowsDownload = !trust.downloadsBlocked && !navigationURL?.navigationData?.downloadsBlocked &&
-            !(sandbox & SANDBOX_DOWNLOADS);
+        const sourceSandbox = navigationURL?.navigationData?.sourceSandbox ?? activeSandbox;
+        const allowsDownload = !((sourceSandbox | sandbox) & SANDBOX_DOWNLOADS);
         if (parallel && navigateDocumentAsync) {
             // A later navigation of this frame supersedes the response.
             const token = {__proto__:null, traversal:mode==="traverse"};
@@ -9864,6 +9864,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.referrerPolicy = rel !== null &&
             asciiLower(rel).split(/[\t\n\f\r ]+/).includes("noreferrer") ? "no-referrer" : "";
         record.context = trust.resourceClientContext(formId);
+        record.sourceSandbox = internalsOf(form.ownerDocument).sandbox;
         return JSON.stringify(record);
     };
 
@@ -23397,7 +23398,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const accept = returnURL && !destination ? ()=>{accepted=true;} : null;
             control.navigateFromElement(url,g,policy,{__proto__:null,source:anchor,user,accept});
             if (accepted) {
-                trust.hyperlinkNavigation=[policy,trust.resourceClientContext(nodeIds.get(anchor))];
+                trust.hyperlinkNavigation=[policy,trust.resourceClientContext(nodeIds.get(anchor)),internalsOf(anchor.ownerDocument).sandbox];
                 if (parsed[1]==="blob:" && blobURLAPI) blobURLAPI.hold(url);
                 return url;
             }
@@ -32791,6 +32792,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (details?.accept) { details.accept(); return; }
                 trust.navigation = p[0];
                 trust.navigationData = navigationController.leaving(op?.dest.state,details?.post);
+                // #snapshotting-source-snapshot-params: the SOURCE's
+                // download permission survives a subsequent change of
+                // document, and is independent of the target popup.
+                if (snapshot) trust.navigationData.sourceSandbox = snapshot.sandbox;
                 const initiator = windowMessageSlots && windowMessageState(incumbent);
                 trust.navigationSourceBase = initiator ? initiator.apiBaseURL() : baseHref();
                 trust.navigationSourceURL = initiator ? initiator.documentURL() : g.document.URL;
@@ -33340,7 +33345,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.navigationReplace ? 'replace' : 'navigate', realmRootFrame ? nodeIds.get(realmRootFrame) : 0,
             trust.navigationSourceBase || baseHref(), trust.navigationSourceURL || g.document.URL,
             trust.navigationReferrerPolicy || "", trust.navigationSourceContext ?? topWindowState.hostSettingsContext,
-            null,trust.navigationData,script ? trust.navigationData : null];
+            null,trust.navigationData,script ? trust.navigationData : null,
+            trust.navigationData?.sourceSandbox ?? activeSandbox];
         trust.navigationData=null;
         trust.navigation = null; trust.navigationReplace = false; trust.navigationReload = false;
         trust.navigationReferrerPolicy = ""; trust.navigationSourceContext = null;
@@ -45999,7 +46005,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Run the unloading check once, before starting the parallel fetch.
         // Top-level traversables use the frontend's prompt path.
         function leaving(navState,post) {
-            const data={__proto__:null,navState,post,beforeUnload:!!realmRootFrame,downloadsBlocked:trust.downloadsBlocked};
+            const data={__proto__:null,navState,post,beforeUnload:!!realmRootFrame,sourceSandbox:activeSandbox};
             if (realmRootFrame && trust.hasBeforeUnloadListeners()) trust.fireBeforeUnloadTree();
             return data;
         }
@@ -46012,7 +46018,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             });
         }
         function snapshot(tracker=null) {
-            return {__proto__:null,owner:historyOwner,flags:trust.navigationSandbox,
+            return {__proto__:null,owner:historyOwner,flags:trust.navigationSandbox,sandbox:activeSandbox,
                 activated:hasTransientActivation(topWindowState),
                 reject(name){
                     if (!tracker || messageApply(mapGet,upcoming,[tracker.key])!==tracker) return;

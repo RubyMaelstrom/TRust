@@ -76,7 +76,8 @@ async fn no_content_attachment_disposition_precedes_status_and_mime_classificati
         .unwrap();
         let expected_download = attachment || (status == 200 && mime == "application/pdf");
         match fetched {
-            InteractiveFetch::Download(response) => {
+            InteractiveFetch::Download(download) => {
+                let response = download.response;
                 assert!(expected_download, "{status} {disposition:?} {mime}");
                 assert_eq!(response.status, status);
                 if status != 200 {

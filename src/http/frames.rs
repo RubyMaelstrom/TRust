@@ -596,6 +596,9 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                 "navigate",
             );
             cookies.client = Some(client_url);
+            request.web.response_body = super::ResponseBodyPolicy::FrameNavigation {
+                allows_download: !restrictions.contains(Sandbox::DOWNLOADS),
+            };
             cookies.cross_site_ancestor |=
                 !crate::site_storage::same_site(&parent.top_client, &request.url);
             request.cookie_context = Some(cookies.clone());
@@ -623,6 +626,7 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                         .map_or_else(|| response.url.origin(), |doc| doc.client().origin())
                 };
                 if !matches!(response.status, 204 | 205)
+                    && !crate::download::response_is_attachment(response)
                     && embedding::allows(&response.headers, &destination, &parent.origins)
                     && (media.eq_ignore_ascii_case("text/html")
                         || media.eq_ignore_ascii_case("application/xhtml+xml"))

@@ -439,6 +439,84 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sandboxed_frame_downloads_cancel_at_headers_and_preserve_allowed_bodies() {
+        // HTML #process-a-navigate-response, Fetch #concept-http-network-fetch.
+        // Withhold all blocked bodies. Continued reading would time out
+        // or corrupt the next response on an incorrectly pooled connection.
+        use super::super::{ResponseBodyPolicy, fetch_script_with_timing, set_fetch_metadata};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let line = read_head(&mut socket).await;
+                let path = line.split_ascii_whitespace().nth(1).unwrap();
+                let restriction = if path.contains("csp") {
+                    "Content-Security-Policy: sandbox allow-scripts\r\n"
+                } else {
+                    ""
+                };
+                let disposition = if path == "/inline" {
+                    "INLINE"
+                } else {
+                    "Attachment"
+                };
+                let close = if path.starts_with("/block") {
+                    ""
+                } else {
+                    "Connection: close\r\n"
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: {disposition}; filename=test.html\r\n{restriction}{close}Content-Length: 5\r\n\r\n").as_bytes()).await.unwrap();
+                if path.starts_with("/block") {
+                    let mut byte = [0; 1];
+                    assert_eq!(
+                        tokio::time::timeout(Duration::from_secs(3), socket.read(&mut byte))
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                        0
+                    );
+                } else {
+                    socket.write_all(b"bytes").await.unwrap();
+                }
+            }
+        });
+        for (path, allowed) in [
+            ("/block", false),
+            ("/block-csp", true),
+            ("/offer", true),
+            ("/inline", false),
+            ("/preload-csp", false),
+            ("/block-post", false),
+        ] {
+            let mut req = request(address, path);
+            if path == "/block-post" {
+                req.method = "POST".into();
+            }
+            set_fetch_metadata(&mut req, &request(address, "/").url, "iframe", "navigate");
+            req.web.response_body = ResponseBodyPolicy::FrameNavigation {
+                allows_download: allowed,
+            };
+            let response = if path == "/preload-csp" {
+                fetch_script_with_timing(&req).await.unwrap()
+            } else {
+                tokio::time::timeout(Duration::from_secs(3), fetch(&req))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(response.status, 200);
+            if path.starts_with("/block") {
+                assert!(response.body.is_empty());
+                assert!(crate::download::response_is_attachment(&response));
+            } else {
+                assert_eq!(response.body, b"bytes", "{path}");
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http1_script_navigation_fetches_preserve_download_bytes() {
         // SW92aba3be #handle-fetch exposes navigation preload's Response;
         // Fetch394d20d #concept-body-consume-body reads bytes regardless of

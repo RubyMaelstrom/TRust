@@ -1004,6 +1004,53 @@ async fn http3_rejects_oversized_encoded_header_before_buffering_payload() {
 }
 
 #[tokio::test]
+async fn http3_frame_download_sandbox_cancels_with_request_cancelled() {
+    // RFC 9114 §4.1.1. The response CSP can still forbid the
+    // attachment when the source has allowed downloading.
+    let (report, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let site = Site::new(move |request, mut stream, _| {
+        let report=report.clone();
+        async move {
+            let mut head = http_wire::Response::builder().header("content-disposition","attachment");
+            if request.uri().path()=="/blocked" {
+                head = head.header("content-security-policy","sandbox allow-scripts");
+            }
+            stream.send_response(head.body(()).unwrap()).await.unwrap();
+            if request.uri().path()=="/blocked" {
+                for _ in 0..500 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    if let Err(error) = stream.send_data(Bytes::from_static(b"pending")).await {
+                        report.send(matches!(error, StreamError::RemoteTerminate { code, .. } if code == Code::H3_REQUEST_CANCELLED)).unwrap();
+                        return;
+                    }
+                }
+                report.send(false).unwrap();
+            } else {
+                stream.send_data(Bytes::from_static(b"ok")).await.unwrap();
+                stream.finish().await.unwrap();
+            }
+        }
+    }).await;
+    site.warm().await;
+    let mut request = site.request.clone();
+    super::super::set_fetch_metadata(&mut request, &site.request.url, "iframe", "navigate");
+    request.web.response_body = super::super::ResponseBodyPolicy::FrameNavigation {
+        allows_download: true,
+    };
+    request.url.set_path("/blocked");
+    let response = site.fetch(&request).await.unwrap();
+    assert!(response.body.is_empty());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(6), received.recv())
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    request.url.set_path("/allowed");
+    assert_eq!(site.fetch(&request).await.unwrap().body, b"ok");
+}
+
+#[tokio::test]
 async fn http3_streamed_body_arrives_before_the_response_ends_and_drop_stops_it() {
     // Fetch #concept-http-network-fetch over HTTP/3: the response returns at
     // its header section; DATA arrives as it is sent. Abandoning the body

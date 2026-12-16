@@ -765,7 +765,7 @@ enum CoreEvent {
     },
     Download {
         generation: u64,
-        response: Box<http::Response>,
+        response: Box<crate::download::NavigationDownload>,
     },
     GopherDownload {
         generation: u64,
@@ -792,7 +792,7 @@ enum CoreEvent {
 
 enum InteractiveFetch {
     Document(FetchedDocument),
-    Download(Box<http::Response>),
+    Download(Box<crate::download::NavigationDownload>),
     GopherDownload(Box<crate::download::DownloadOffer>),
 }
 
@@ -3575,7 +3575,11 @@ impl BrowserController {
         self.invalidation.request_redraw();
     }
 
-    fn finish_download(&mut self, generation: u64, mut response: http::Response) -> bool {
+    fn finish_download(
+        &mut self,
+        generation: u64,
+        mut download: crate::download::NavigationDownload,
+    ) -> bool {
         let Some(_pending) = self
             .pending
             .take_if(|pending| pending.generation == generation)
@@ -3591,7 +3595,13 @@ impl BrowserController {
                 _ => None,
             })
             .map(|document| document.client());
-        http::settle_aborted_navigation(&mut response, current.as_ref());
+        http::settle_aborted_navigation(&mut download.response, current.as_ref());
+        if download.blocked(self.popup_sandbox) {
+            self.status = String::from("Download blocked by document sandbox.");
+            self.render_is_final = self.live_page.is_none();
+            return true;
+        }
+        let response = download.response;
         let referrer = self.current.as_ref().and_then(|page| match &page.target {
             Link::Http(url) => Some(url.clone()),
             _ => None,
@@ -5955,7 +5965,9 @@ async fn fetch_protocol_interactive(
         // HTML #navigation-as-a-download precedes the no-Document status
         // gate; a 204/205 attachment can still offer its empty response.
         if crate::download::response_is_attachment(&response) {
-            return Ok(InteractiveFetch::Download(Box::new(response)));
+            return Ok(InteractiveFetch::Download(Box::new(
+                crate::download::NavigationDownload::new(response, initiator),
+            )));
         }
         if matches!(response.status, 204 | 205) {
             return Ok(InteractiveFetch::Document(FetchedDocument::Http(Box::new(
@@ -5969,7 +5981,9 @@ async fn fetch_protocol_interactive(
         if media_document {
             response = crate::http::media_navigation_response(response, &computed_type);
         } else if crate::download::response_needs_download(&response, true) {
-            return Ok(InteractiveFetch::Download(Box::new(response)));
+            return Ok(InteractiveFetch::Download(Box::new(
+                crate::download::NavigationDownload::new(response, initiator),
+            )));
         }
         if crate::rdap::is_response(&response) {
             return Ok(InteractiveFetch::Document(FetchedDocument::Rdap(
@@ -8254,6 +8268,106 @@ mod tests {
         assert_eq!(server.referer("/here"), origin);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activated_download_popups_check_source_target_and_response_sandboxes() {
+        // HTML #navigation-as-a-download. A real frontend input supplies
+        // activation. Exercise the separate-group and auxiliary tab paths
+        // without accepting, writing or launching a download.
+        let server = crate::http::referer_server::Server::start(|path| {
+            if path.ends_with(".bin") {
+                let policy = if path == "/restricted.bin" { "Content-Security-Policy: sandbox\r\n" } else { "" };
+                return ("application/octet-stream".into(),
+                    format!("Content-Disposition: attachment; filename=test.bin\r\n{policy}"), b"bytes".to_vec());
+            }
+            let target = if path.starts_with("/response") { "restricted" } else { "permitted" };
+            let flags = if path.starts_with("/source") { "allow-popups-to-escape-sandbox" } else { "allow-downloads" };
+            let open = if path.ends_with("/link") {
+                "document.querySelector('a').click()"
+            } else if path.ends_with("/aux") {
+                "open(document.querySelector('a').href, 'other')"
+            } else {
+                "open(document.querySelector('a').href, '_blank', 'noopener')"
+            };
+            ("text/html; charset=utf-8".into(),
+                format!("Content-Security-Policy: sandbox allow-popups allow-scripts allow-same-origin {flags}\r\n"),
+                format!("<!doctype html><a target=_blank href='/{target}.bin'>test</a><script>
+                    addEventListener('keydown', () => {{ {open} }}, {{ once:true }});
+                    document.title='ready';
+                </script>").into_bytes())
+        }).await;
+        for path in [
+            "/ok/link",
+            "/ok/aux",
+            "/ok/noopener",
+            "/source/link",
+            "/source/aux",
+            "/response/noopener",
+        ] {
+            let new_tab =
+                || BrowserController::new(Handle::current(), || {}, CssSize::new(640., 480.));
+            let mut opener = new_tab();
+            opener.set_new_traversables_available(true);
+            let mut tab = new_tab();
+            tab.storage = opener.storage.clone();
+            opener.handle_action(UserAction::Navigate(format!("{}{path}", server.base)));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut activated = false;
+            let mut opened = false;
+            loop {
+                opener.process_async_events();
+                tab.process_async_events();
+                if !activated
+                    && opener.live_page.is_some()
+                    && opener.title().as_deref() == Some("ready")
+                {
+                    activated = true;
+                    opener.handle_action(UserAction::Key(KeyInput {
+                        key: Key::Character("d".into()),
+                        code: "KeyD".into(),
+                        location: 0,
+                        state: KeyState::Pressed,
+                        modifiers: Modifiers::default(),
+                        repeat: false,
+                        composing: false,
+                    }));
+                }
+                if let Some(request) = opener.take_new_traversable() {
+                    assert!(!opened);
+                    opened = true;
+                    match request {
+                        NewTraversableRequest::Auxiliary(aux) => {
+                            assert!(path.ends_with("/aux"), "{path}");
+                            tab.adopt_auxiliary(aux);
+                        }
+                        NewTraversableRequest::Navigate(request) => {
+                            assert!(!path.ends_with("/aux"), "{path}");
+                            tab.open_new_traversable(request);
+                        }
+                    }
+                }
+                if tab.download_offer().is_some()
+                    || tab.status == "Download blocked by document sandbox."
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{path} activated={activated}, opened={opened}, opener={}, tab={}, requests={:?}",
+                    opener.status,
+                    tab.status,
+                    server.log.lock().unwrap()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+            }
+            assert_eq!(
+                tab.download_offer().is_some(),
+                path.starts_with("/ok/"),
+                "{path}"
+            );
+            assert!(opener.download_offer().is_none());
+        }
+    }
+
     #[test]
     fn unsupported_download_offer_leaves_the_desktop_document_committed() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -8281,29 +8395,46 @@ mod tests {
             intent: NavigationIntent::New,
         });
 
+        let response = || crate::http::Response {
+            internal: None,
+            service_client: None,
+            url: url::Url::parse("https://example.test/report.pdf").unwrap(),
+            status: 200,
+            status_text: String::new(),
+            content_type: String::from("application/pdf"),
+            headers: vec![("content-length".into(), "9".into())],
+            body: b"%PDF-1.7".to_vec(),
+            rendered: None,
+            js: None,
+            blobs: None,
+            live: None,
+            images: None,
+            declarative_refresh: None,
+            challenge: None,
+            from_post: false,
+            timing: None,
+            referrer: String::new(),
+            referrer_policy: None,
+        };
+        let source = url::Url::parse("https://example.test/").unwrap();
+        let mut initiator = http::NavigationInitiator::document(&source, Default::default());
+        initiator.sandbox = crate::js::Sandbox::attribute(Some("allow-scripts"));
         assert!(browser.finish_download(
             7,
-            crate::http::Response {
-                internal: None,
-                service_client: None,
-                url: url::Url::parse("https://example.test/report.pdf").unwrap(),
-                status: 200,
-                status_text: String::new(),
-                content_type: String::from("application/pdf"),
-                headers: vec![("content-length".into(), "9".into())],
-                body: b"%PDF-1.7".to_vec(),
-                rendered: None,
-                js: None,
-                blobs: None,
-                live: None,
-                images: None,
-                declarative_refresh: None,
-                challenge: None,
-                from_post: false,
-                timing: None,
-                referrer: String::new(),
-                referrer_policy: None,
-            },
+            crate::download::NavigationDownload::new(response(), Some(&initiator))
+        ));
+        assert_eq!(browser.current.as_ref().unwrap().target, current);
+        assert!(browser.download_offer().is_none());
+        assert!(browser.pending.is_none());
+        browser.pending = Some(PendingNavigation {
+            generation: 8,
+            target: Link::Http(response().url),
+            fallback_http: false,
+            intent: NavigationIntent::New,
+        });
+        assert!(browser.finish_download(
+            8,
+            crate::download::NavigationDownload::new(response(), None)
         ));
 
         assert_eq!(browser.current.as_ref().unwrap().target, current);

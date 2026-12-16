@@ -237,7 +237,7 @@ enum Payload {
     Http(Box<http::Response>),
     /// An attachment or unsupported top-level MIME type. The current document
     /// remains active while the frontend presents Save / Open / Cancel.
-    Download(Box<http::Response>),
+    Download(Box<crate::download::NavigationDownload>),
     /// A fetch redirected to a YouTube playback page. The redirect response is
     /// classified before page JavaScript/layout and delegated on the UI thread.
     Media(url::Url),
@@ -259,10 +259,13 @@ async fn prepare_http_payload(
     storage: crate::js::WebStorage,
     js_on: bool,
     history: crate::history::Load,
+    initiator: Option<&http::NavigationInitiator>,
 ) -> Payload {
     // HTML #navigation-as-a-download precedes the no-content status gate.
     if crate::download::response_is_attachment(&response) {
-        return Payload::Download(Box::new(response));
+        return Payload::Download(Box::new(crate::download::NavigationDownload::new(
+            response, initiator,
+        )));
     }
     // HTML #populating-a-session-history-entry: these statuses do not
     // create a Document, regardless of MIME or body metadata.
@@ -276,7 +279,9 @@ async fn prepare_http_payload(
     }
     let computed_type = crate::download::computed_mime_type(&response);
     if crate::download::response_needs_download(&response, true) {
-        return Payload::Download(Box::new(response));
+        return Payload::Download(Box::new(crate::download::NavigationDownload::new(
+            response, initiator,
+        )));
     }
     response.content_type = computed_type;
     if crate::rdap::is_response(&response) {
@@ -4215,8 +4220,10 @@ impl App {
                                 notice: None,
                             })
                         } else {
-                            prepare_http_payload(*response, viewport, cell_px, storage, js_on, None)
-                                .await
+                            prepare_http_payload(
+                                *response, viewport, cell_px, storage, js_on, None, None,
+                            )
+                            .await
                         })
                     }
                     Err(error) => Err(error),
@@ -4345,7 +4352,13 @@ impl App {
                             timing.navigation_type = navigation_type;
                         }
                         Ok(prepare_http_payload(
-                            *response, viewport, cell_px, storage, js_on, history,
+                            *response,
+                            viewport,
+                            cell_px,
+                            storage,
+                            js_on,
+                            history,
+                            initiator.as_ref(),
                         )
                         .await)
                     }
@@ -4427,7 +4440,13 @@ impl App {
                 .await
             } {
                 Ok(response) => Ok(prepare_http_payload(
-                    response, viewport, cell_px, storage, js_on, history,
+                    response,
+                    viewport,
+                    cell_px,
+                    storage,
+                    js_on,
+                    history,
+                    initiator.as_ref(),
                 )
                 .await),
                 Err(err) => Err(err),
@@ -5631,17 +5650,22 @@ impl App {
                 self.navigate_to(crate::rdap::render(page, width));
             }
             (Ok(Payload::Http(response)), _) => self.on_http_response(*response, width),
-            (Ok(Payload::Download(mut response)), _) => {
+            (Ok(Payload::Download(mut download)), _) => {
                 http::settle_aborted_navigation(
-                    &mut response,
+                    &mut download.response,
                     self.current_service_client().as_ref(),
                 );
-                let referrer = self.http_referrer();
-                let offer = crate::download::DownloadOffer::from_response(*response, referrer);
-                self.status = format!("Cannot display {}.", offer.content_type);
+                if download.blocked(crate::js::Sandbox::NONE) {
+                    self.status = String::from("Download blocked by document sandbox.");
+                } else {
+                    let referrer = self.http_referrer();
+                    let offer =
+                        crate::download::DownloadOffer::from_response(download.response, referrer);
+                    self.status = format!("Cannot display {}.", offer.content_type);
+                    self.file_dialog = Some(FileDialog { offer, selected: 0 });
+                }
                 self.notice = true;
                 self.mode = Mode::Session;
-                self.file_dialog = Some(FileDialog { offer, selected: 0 });
                 self.replace_nav = false;
                 self.nav_from_post = false;
             }
@@ -12049,6 +12073,7 @@ mod tests {
             (8, 16),
             Default::default(),
             true,
+            None,
             None,
         )
         .await;
@@ -20311,8 +20336,16 @@ mod whois_tests {
             serde_json::json!({"objectClassName":"domain", "ldhName":"example.test", "secureDNS":{"delegationSigned":true}}),
         );
         let raw = response.body.clone();
-        let payload =
-            prepare_http_payload(response, (80, 24), (8, 16), Default::default(), true, None).await;
+        let payload = prepare_http_payload(
+            response,
+            (80, 24),
+            (8, 16),
+            Default::default(),
+            true,
+            None,
+            None,
+        )
+        .await;
         let Payload::Rdap(page) = payload else {
             panic!("RDAP must not enter HTML/JS layout")
         };

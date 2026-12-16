@@ -593,7 +593,7 @@ enum TrustJsHostTask {
         details: Option<Box<crate::http::FetchResponseDetails>>,
         node: Option<usize>,
         target: String,
-        allows_download: bool,
+        allows_download: Option<bool>,
         destination: &'static str,
     },
     ResourceDone {
@@ -11944,7 +11944,7 @@ mod desktop {
     }
 
     fn take_navigation(page: &mut TrustJsPage) -> Option<(String, NavigationAction)> {
-        let (url, action, policy, context, script) = call_trust_read(
+        let (url, action, policy, context, script, sandbox) = call_trust_read(
             page,
             "takeNavigationRequest",
             &[],
@@ -11980,7 +11980,19 @@ mod desktop {
                 } else {
                     None
                 };
-                Some((url, action, policy, context, script))
+                let sandbox = ctx
+                    .member_get(&value, "10")
+                    .ok()
+                    .and_then(|v| v.as_num_opt())
+                    .unwrap_or_default() as u16;
+                Some((
+                    url,
+                    action,
+                    policy,
+                    context,
+                    script,
+                    Sandbox::from_bits(sandbox),
+                ))
             },
         )
         .flatten()?;
@@ -11993,7 +12005,7 @@ mod desktop {
         if url.is_empty() {
             return None;
         }
-        let mut initiator = navigation_initiator(page, &url, &policy, context);
+        let mut initiator = navigation_initiator(page, &url, &policy, context, sandbox);
         if let Some((html, referrer)) = script {
             let source = initiator.as_mut()?;
             let dom = page.dom.borrow();
@@ -12088,14 +12100,15 @@ mod desktop {
                 }
                 continue;
             }
-            let initiator = navigation_initiator(page, &url, &policy, context);
+            let sandbox = Sandbox::from_bits(number(9) as u16);
+            let initiator = navigation_initiator(page, &url, &policy, context, sandbox);
             let cross_site_blob = initiator
                 .as_ref()
                 .and_then(|initiator| initiator.blob.as_ref())
                 .and_then(|entry| url::Url::parse(&entry.origin).ok())
                 .is_some_and(|origin| !crate::site_storage::same_site(&origin, &top_level));
             opened.push(crate::js::NewTraversable {
-                popup_sandbox: Sandbox::from_bits(number(9) as u16).for_popup(),
+                popup_sandbox: sandbox.for_popup(),
                 url,
                 initiator,
                 name,
@@ -12108,9 +12121,9 @@ mod desktop {
     }
 
     /// HTML #following-hyperlinks-2: the hyperlink a click followed, as
-    /// `[hyperlink referrer policy, its node document's settings context]`.
+    /// `[hyperlink referrer policy, its node document's settings context, sandbox]`.
     fn hyperlink_navigation(page: &mut TrustJsPage, url: String) -> (String, NavigationAction) {
-        let (policy, context) = call_trust_read(
+        let (policy, context, sandbox) = call_trust_read(
             page,
             "takeHyperlinkNavigation",
             &[],
@@ -12132,12 +12145,17 @@ mod desktop {
                     .and_then(|value| value.as_num_opt())
                     .filter(|context| context.is_finite() && *context >= 0.0)
                     .map_or(0, |context| context as u64);
-                Some((policy, context))
+                let flags = ctx
+                    .member_get(&value, "2")
+                    .ok()
+                    .and_then(|v| v.as_num_opt())
+                    .unwrap_or_default() as u16;
+                Some((policy, context, Sandbox::from_bits(flags)))
             },
         )
         .flatten()
         .unwrap_or_default();
-        let initiator = navigation_initiator(page, &url, &policy, context);
+        let initiator = navigation_initiator(page, &url, &policy, context, sandbox);
         (
             url,
             NavigationAction {
@@ -12159,6 +12177,7 @@ mod desktop {
         url: &str,
         policy: &str,
         context: u64,
+        sandbox: Sandbox,
     ) -> Option<Box<crate::http::NavigationInitiator>> {
         let state = page.engine.host_mut::<HostState>()?;
         let client = state
@@ -12182,6 +12201,7 @@ mod desktop {
                     .or_else(|| state.blobs.resolve(key))
             });
         Some(Box::new(crate::http::NavigationInitiator {
+            sandbox,
             script_document: None,
             service_worker_context: service_worker_host::fetch::for_context(state, context),
             service_worker_reply: state.service_workers.top_navigation_reply.take(),
@@ -12510,7 +12530,12 @@ mod desktop {
             .get("referrerPolicy")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let initiator = navigation_initiator(page, action, policy, context);
+        let flags = value
+            .get("sourceSandbox")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default() as u16;
+        let initiator =
+            navigation_initiator(page, action, policy, context, Sandbox::from_bits(flags));
         Ok(Some(FormSubmission {
             initiator,
             action: action.to_string(),
@@ -23740,7 +23765,7 @@ struct NavigationFetch {
     policy: crate::referrer_policy::ReferrerPolicy,
     node: Option<usize>,
     target: String,
-    allows_download: bool,
+    allows_download: Option<bool>,
     destination: &'static str,
     prefetched: Option<Option<crate::http::FetchResponseDetails>>,
 }
@@ -23795,7 +23820,11 @@ fn submission_bytes(
 
 fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option<NavigationFetch> {
     use crate::referrer_policy::ReferrerPolicy;
-    let allows_download = args.get(7).is_some_and(|value| ctx.to_boolean(value));
+    // HTML #the-object-element. The initial data/src lookup is
+    // resource selection. A later navigation in that same container
+    // (including POST) has an independent download permission just
+    // like navigation in an iframe. Preserve its actual destination.
+    let allows_download = args.get(7).map(|value| ctx.to_boolean(value));
     let target = host_arg_usv(ctx, args, 0);
     // An attribute navigation supplies the container's reflected policy;
     // Location supplies its own override. Empty uses the source Document's
@@ -23845,7 +23874,7 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     let state = ctx.host_mut::<HostState>()?;
     let body = if let Some(wire) = args.get(5).and_then(Value::as_text) {
         let value: serde_json::Value = serde_json::from_str(&wire).ok()?;
-        if !matches!(destination, "iframe" | "frame") || value.get("method")?.as_str()? != "post" {
+        if allows_download.is_none() || value.get("method")?.as_str()? != "post" {
             return None;
         }
         let mime = value.get("enctype")?.as_str()?;
@@ -23872,6 +23901,10 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     )?;
     let origin = request_origin_for_context(state, context, &client);
     crate::http::set_fetch_metadata(&mut request, &origin, destination, "navigate");
+    if let Some(allows_download) = allows_download {
+        request.web.response_body =
+            crate::http::ResponseBodyPolicy::FrameNavigation { allows_download };
+    }
     let mode = args.get(6).and_then(Value::as_text);
     request.web.reload_navigation = mode.as_deref() == Some("reload");
     request.web.history_navigation = mode.as_deref() == Some("traverse");
@@ -24069,7 +24102,7 @@ fn navigation_result_value<'s>(
     node: Option<usize>,
     target: &str,
     destination: &str,
-    allows_download: bool,
+    allows_download: Option<bool>,
 ) -> Result<Value<'s>, Value<'s>> {
     // HTML #process-a-navigate-response. Apply restrictions to navigable
     // documents before exposing the response to the child realm. A raster
@@ -24132,7 +24165,7 @@ fn navigation_result_value<'s>(
     // navigable's active Document intact. A fresh offer uses these bytes,
     // never a second GET or a replay of a form. Gate on both sandbox
     // snapshots and leave the user's existing save prompt undisturbed.
-    if matches!(destination, "iframe" | "frame")
+    if let Some(allows_download) = allows_download
         && crate::download::response_is_attachment(&details.response)
     {
         crate::http::settle_aborted_navigation(&mut details.response, None);

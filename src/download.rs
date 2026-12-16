@@ -20,6 +20,33 @@ use crate::http;
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SNIFF_BYTES: usize = 1445;
 
+/// HTML #navigation-as-a-download. A navigation which becomes a download
+/// leaves the current Document in place, including when the source or
+/// target forbids an offer. The user can still save an unrelated resource.
+#[derive(Debug)]
+pub(crate) struct NavigationDownload {
+    pub response: http::Response,
+    source: crate::js::Sandbox,
+}
+
+impl NavigationDownload {
+    pub(crate) fn new(
+        response: http::Response,
+        initiator: Option<&http::NavigationInitiator>,
+    ) -> Self {
+        Self {
+            response,
+            source: initiator.map(|source| source.sandbox).unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn blocked(&self, popup: crate::js::Sandbox) -> bool {
+        use crate::js::Sandbox;
+        self.source.union(popup).contains(Sandbox::DOWNLOADS)
+            || Sandbox::headers(&self.response.headers).contains(Sandbox::DOWNLOADS)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadOffer {
     pub url: Url,
@@ -243,8 +270,18 @@ pub fn human_bytes(bytes: u64) -> String {
 /// 6266 §4.2 treats unknown disposition types like attachment; inline uses
 /// the ordinary status and media-type processing instead.
 pub(crate) fn response_is_attachment(response: &http::Response) -> bool {
-    content_disposition(response)
-        .is_some_and(|disposition| !disposition.eq_ignore_ascii_case("inline"))
+    attachment_headers(&response.headers)
+}
+
+/// RFC 6266 §4.2. Disposition type precedes the first parameter.
+/// Use the same header occurrence during transport and presentation,
+/// without allocating a filename or copying the field.
+pub(crate) fn attachment_headers(headers: &[(String, String)]) -> bool {
+    let Some(value) = header(headers, "content-disposition") else {
+        return false;
+    };
+    let disposition = value.split(';').next().unwrap_or_default().trim();
+    !disposition.is_empty() && !disposition.eq_ignore_ascii_case("inline")
 }
 
 /// Whether loading a Document instead requires a download/external handler.
