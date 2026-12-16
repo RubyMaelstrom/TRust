@@ -47744,6 +47744,38 @@ mod tests {
     }
 
     #[test]
+    fn navigation_api_aborts_before_detached_frame_document_loses_activity() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r##"
+            const f=document.createElement("iframe"), log=[];
+            f.srcdoc="<body></body>"; document.body.append(f); __trust.hydrateFrames();
+            const child=f.contentWindow, nav=child.navigation, doc=child.document;
+            const probe=new child.EventTarget(), event=new child.Event("probe");
+            probe.addEventListener("probe",()=>log.push("probe"));
+            nav.onnavigate=e=>{
+                e.signal.onabort=()=>{
+                    log.push("abort",f.contentWindow===null,doc.location!==null);
+                    probe.dispatchEvent(event);
+                };
+                f.remove();
+            };
+            nav.onnavigateerror=e=>log.push(e.error.name);
+            nav.navigate("#next").committed.catch(()=>{});
+            // DOM #concept-event-listener-inner-invoke skips both handler
+            // types once #discard-a-document has completed.
+            probe.dispatchEvent(event);
+            log.push(doc.location===null);
+            if (log.join("|")!=="abort|true|true|probe|AbortError|true")
+                throw new Error("child destruction order: "+log.join("|"));
+            "##,
+            "navigation API and active Document during child destruction",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn navigation_api_frame_policy_changes_belong_to_the_child_document() {
         let mut engine = platform_engine_with_body();
         eval(

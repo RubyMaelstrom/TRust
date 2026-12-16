@@ -22391,10 +22391,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function documentLocation() {
         const owner = documentState(this).documentRealm;
         if (owner !== g) return trustOf(owner).locationOfDocument(this);
-        if (internalsOf(this).frame) {
-            if (internalsFor(this).destroyed || __dom_frame_document(nodeIds.get(internalsOf(this).frame)) !== nodeIds.get(this) ||
-                !internalsOf(this).frame.isConnected || internalsOf(this).frame.ownerDocument.location === null) return null;
-            return trust.__activeFrame === internalsOf(this).frame ? g.location : containerWindow(internalsOf(this).frame).location;
+        const frame=internalsOf(this).frame;
+        if (frame) {
+            if (internalsOf(this).destroyed) return null;
+            // HTML #destroy-a-child-navigable informs the Navigation API
+            // before destroying the active Document. The container has
+            // already left the tree, but the child can still dispatch
+            // abort and navigateerror in its fully active Realm.
+            if (frame===realmRootFrame && internalsOf(frame).destroyingNavigable &&
+                internalsOf(frame).contentDoc===this)
+                return documentFullyActive(cfg.parentWindow.document) ? g.location : null;
+            if (__dom_frame_document(nodeIds.get(frame)) !== nodeIds.get(this) ||
+                !frame.isConnected || frame.ownerDocument.location === null) return null;
+            return trust.__activeFrame === frame ? g.location : containerWindow(frame).location;
         }
         return nodeIds.get(this) === topDocumentId && !internalsOf(this).destroyed ? g.location : null;
     }
