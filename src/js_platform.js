@@ -22516,20 +22516,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM #dom-document-createrange: a new live range with (this, 0) as
         // its start and end.
         createRange() { return newRangeFor(this, this, 0, this, 0); }
-        getElementById(i) {
-            // `__dom_get_by_id` scans the LIVE tree; a detached parsed document
-            // (`__id !== 0`) must scan its own subtree instead.
-            if (nodeIds.get(this) !== topDocumentId) {
-                for (const e of this.querySelectorAll("[id]")) if (e.id === String(i)) return e;
-                return null;
-            }
-            return wrap(__dom_get_by_id(String(i)));
+        getElementById(elementId) {
+            documentReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("getElementById requires an id");
+            return wrap(__dom_get_by_id(nodeIds.get(this), idlDOMString(elementId)));
         }
-        // Quoted + escaped: an unquoted `[name=X]` broke on any name with
-        // selector-special characters (the FrameDocument version already quoted).
-        getElementsByName(n) {
-            const esc = String(n).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-            return this.querySelectorAll('[name="' + esc + '"]');
+        getElementsByName(name) {
+            documentReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("getElementsByName requires a name");
+            return elementsByName(this, idlDOMString(name));
         }
         // CSSOM View §5: force canonical layout and select boxes in topmost-first
         // paint order, after transforms, clips, scrolling, and pointer-events.
@@ -22635,8 +22630,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const [show, nodeFilter] = traversalArguments(whatToShow, filter);
             return createNodeIterator(root, show, nodeFilter);
         }
-        getElementById(i) { return this.querySelector('[id="' + String(i).replace(/"/g, '\\"') + '"]'); }
-        getElementsByName(n) { return this.querySelectorAll('[name="' + String(n).replace(/"/g, '\\"') + '"]'); }
         elementFromPoint(x, y) { return documentElementFromPoint(this, x, y, arguments.length); }
         elementsFromPoint(x, y) { return documentElementsFromPoint(this, x, y, arguments.length); }
         addEventListener(type, fn, options) { return Reflect.apply(EventTarget.prototype.addEventListener, this, arguments); }
@@ -27218,7 +27211,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // operation consumes nodes. Iteration snapshots all wrappers up front so a
     // callback that mutates the DOM runs against the same platform objects; one
     // batched native connectedness query retains them correctly.
-    const NODE_LIST_DATA = new WeakMap();
+    const NODE_LIST_DATA = internalsFor(internalSlots).nodeLists ||= privateSlots();
     const NODE_LIST_INDEX = /^(0|[1-9][0-9]*)$/;
     function nodeListData(list) {
         const data = NODE_LIST_DATA.get(list);
@@ -27290,7 +27283,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         constructor() { throw new TypeError("Illegal constructor"); }
         get length() {
             const data = nodeListData(this);
-            return data.liveGet ? nativeCollectionLength(data.root, false) : data.ids.length;
+            if (!data.liveGet) return data.ids.length;
+            return data.liveLength ? data.liveLength() : nativeCollectionLength(data.root, false);
         }
         item(index) {
             if (arguments.length < 1) throw new TypeError("1 argument required");
@@ -27412,17 +27406,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return collection;
     }
+    // HTML #dom-document-getelementsbyname. Use the native, epoch-
+    // invalidated membership cache and NodeList's indexed getter. Neither
+    // ID aliases nor property names are part of this view.
+    function elementsByName(root, name) {
+        if (typeof installNativeQueryCollection === "function") {
+            const list = createNodeObject(NodeList.prototype);
+            const native = installNativeQueryCollection(list, root, null, name, undefined, wrapKnown);
+            if (native) {
+                NODE_LIST_DATA.set(list, {root, liveGet: native[0], liveLength: native[1], resolve: true});
+                return list;
+            }
+        }
+        const resolve = () => __dom_elements_by_tag(nodeIds.get(root), "*", HTML_NS)[0]
+            .filter(id => __dom_attr_ns(id, "get", null, "name", null, null) === name);
+        return makeStaticNodeList(resolve(), __dom_epoch(), undefined, resolve);
+    }
     // DOM #concept-getelementsbytagname: a live HTMLCollection, matching
     // qualified names independently of CSS syntax. Cache IDs only until the
     // next arena mutation and preserve lazy wrapping for length-only reads.
     function tagNameCollection(root, name, namespace) {
         const native = nativeQueryCollection(root, false, name, namespace);
         if (native) return native;
+        const html = namespace === undefined && __dom_document_content_type(
+            nodeTypeOf(root) === 9 ? nodeIds.get(root) : __dom_owner_document(nodeIds.get(root))) === "text/html";
         let epoch = -1, list;
         return makeHTMLCollection(() => {
             const current = __dom_epoch();
             if (epoch !== current) {
-                const result = __dom_elements_by_tag(nodeIds.get(root), name, namespace);
+                const result = __dom_elements_by_tag(nodeIds.get(root), name, namespace, html);
                 list = makeStaticNodeList(result[0], result[1], result[2]);
                 epoch = result[1];
             }
@@ -42455,10 +42467,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #dom-nonelementparentnode-getelementbyid on DocumentFragment.
     Object.defineProperty(DocumentFragment.prototype, "getElementById", {configurable: true, enumerable: true, writable: true,
         value: { getElementById(elementId) {
-            if (nodeIds.get(this) === undefined || this.nodeType !== 11) throw new TypeError("Illegal invocation");
+            if (nodeTypeOf(this) !== 11) throw new ReceiverTypeError("Illegal invocation");
             if (arguments.length < 1) throw new TypeError("getElementById requires 1 argument");
-            const found = firstElementWithId(this, idlDOMString(elementId));
-            return found === this ? null : found;
+            return wrap(__dom_get_by_id(nodeIds.get(this), idlDOMString(elementId)));
         } }.getElementById});
     // HTML #dom-img-x / #dom-img-y: the left/top border edge of the first
     // CSS box, relative to the initial containing block origin; 0 without a

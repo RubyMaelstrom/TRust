@@ -5903,6 +5903,19 @@ impl Dom {
             return Vec::new();
         }
         let html = self.document_content_type(self.nodes[root].owner_document) == "text/html";
+        self.elements_by_tag_name_with_mode(root, qualified, namespace, html)
+    }
+
+    pub(super) fn elements_by_tag_name_with_mode(
+        &self,
+        root: NodeId,
+        qualified: &str,
+        namespace: Option<&str>,
+        html: bool,
+    ) -> Vec<NodeId> {
+        if !self.is_valid(root) {
+            return Vec::new();
+        }
         let folded = qualified.to_ascii_lowercase();
         self.descendants(root)
             .filter(|&id| {

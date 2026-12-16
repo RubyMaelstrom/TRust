@@ -1,4 +1,4 @@
-//! Native live tag-name and class-name collection views. DOM a2331a45
+//! Native live name, tag-name and class-name views. DOM e4f4f4f0
 //! #concept-getelementsbytagname, #concept-getelementsbytagnamens,
 //! #concept-getelementsbyclassname and #concept-collection-live.
 //! Every observation reflects the current tree: membership is reused only
@@ -20,8 +20,14 @@ pub(crate) enum CollectionQuery<'a> {
     /// null namespace of getElementsByTagNameNS.
     Tag {
         qualified: &'a str,
+        /// The filter is chosen at creation, even if the root is
+        /// subsequently adopted into a document of another type.
+        html: bool,
         namespace: Option<&'a str>,
     },
+    /// HTML #dom-document-getelementsbyname, a NodeList with no
+    /// supported property names.
+    Name(&'a str),
     Class {
         names: &'a str,
         document_root: bool,
@@ -36,11 +42,14 @@ impl<'a> CollectionQuery<'a> {
             Self::Tag {
                 qualified,
                 namespace: None,
-            } => format!("{root}:t:{qualified}"),
+                html,
+            } => format!("{root}:{}:{qualified}", if html { 't' } else { 'x' }),
             Self::Tag {
                 qualified,
                 namespace: Some(namespace),
+                ..
             } => format!("{root}:n{}:{namespace}{qualified}", namespace.len()),
+            Self::Name(name) => format!("{root}:a:{name}"),
             Self::Class {
                 names,
                 document_root,
@@ -53,8 +62,10 @@ impl<'a> CollectionQuery<'a> {
         let root = root.parse().ok()?;
         let (kind, rest) = rest.split_once(':')?;
         let query = match kind {
-            "t" => Self::Tag {
+            "a" => Self::Name(rest),
+            "t" | "x" => Self::Tag {
                 qualified: rest,
+                html: kind == "t",
                 namespace: None,
             },
             "c" | "d" => Self::Class {
@@ -66,6 +77,7 @@ impl<'a> CollectionQuery<'a> {
                 let namespace = rest.get(..length)?;
                 Self::Tag {
                     qualified: rest.get(length..)?,
+                    html: false,
                     namespace: Some(namespace),
                 }
             }
@@ -117,8 +129,25 @@ impl Dom {
                 CollectionQuery::Tag {
                     qualified,
                     namespace,
+                    html,
                 },
-            )) => self.elements_by_tag_name(root, qualified, namespace).into(),
+            )) => self
+                .elements_by_tag_name_with_mode(root, qualified, namespace, html)
+                .into(),
+            Some((root, CollectionQuery::Name(name))) if self.is_valid(root) => {
+                let mut descendants = self.descendants(root);
+                std::iter::from_fn(|| {
+                    descendants.next_skipping_children(|node| {
+                        matches!(self.nodes[node].data, NodeData::Document)
+                    })
+                })
+                .filter(|&node| {
+                    self.is_html_element(node)
+                        && self.get_attribute_ns(node, None, "name") == Some(name)
+                })
+                .collect()
+            }
+            Some((_, CollectionQuery::Name(_))) => Rc::from([]),
             Some((
                 root,
                 CollectionQuery::Class {
@@ -149,20 +178,30 @@ mod tests {
     #[test]
     fn query_collection_keys_round_trip_every_query_shape() {
         for query in [
+            CollectionQuery::Name("colon: and \u{0}"),
+            CollectionQuery::Tag {
+                qualified: "A",
+                namespace: None,
+                html: false,
+            },
             CollectionQuery::Tag {
                 qualified: "*",
+                html: true,
                 namespace: None,
             },
             CollectionQuery::Tag {
                 qualified: "svg:a:b",
+                html: false,
                 namespace: Some("http://www.w3.org/2000/svg"),
             },
             CollectionQuery::Tag {
                 qualified: "x",
+                html: false,
                 namespace: Some(""),
             },
             CollectionQuery::Tag {
                 qualified: "",
+                html: false,
                 namespace: Some("a:1:b"),
             },
             CollectionQuery::Class {
@@ -189,6 +228,7 @@ mod tests {
         let root = dom.get_by_id("r").unwrap();
         let paragraphs = CollectionQuery::Tag {
             qualified: "p",
+            html: true,
             namespace: None,
         }
         .key(root);
@@ -224,6 +264,7 @@ mod tests {
         for name in ["main", "p", "span", "b", "i", "q", "s", "u", "em", "p"] {
             let key = CollectionQuery::Tag {
                 qualified: name,
+                html: true,
                 namespace: None,
             }
             .key(root);

@@ -20519,7 +20519,7 @@ host_functions! {
     ("__dom_elements_by_tag", 3, guarded_elements_by_tag, [0]),
     ("__dom_elements_by_class", 3, guarded_elements_by_class, [0]),
     ("__dom_matches", 2, guarded_matches, [0]),
-    ("__dom_get_by_id", 1, guarded_get_by_id, []),
+    ("__dom_get_by_id", 2, guarded_get_by_id, [0]),
     ("__dom_upgrade_candidates", 3, guarded_upgrade_candidates, [0]),
     ("__dom_ce_candidates", 2, guarded_ce_candidates, [0]),
     ("__dom_listener_subtree", 1, host_listener_subtree, [0]),
@@ -21712,6 +21712,7 @@ node_access_guards! {
     guarded_xml_serialize = host_xml_serialize, [0], Invalidate;
     guarded_insert_adjacent = host_insert_adjacent, [0], Invalidate;
     guarded_query = host_query, [0], Invalidate;
+    guarded_get_by_id = host_get_by_id, [0], Invalidate;
     guarded_elements_by_tag = host_elements_by_tag, [0], Invalidate;
     guarded_elements_by_class = host_elements_by_class, [0], Invalidate;
     guarded_matches = host_matches, [0], Invalidate;
@@ -21865,24 +21866,6 @@ fn guarded_webgl<'s>(
         return webgl_host::call(ctx, this, args);
     }
     guarded_canvas_operation(ctx, this, args, "webgl_host::call", webgl_host::call)
-}
-
-/// Operations that implicitly address the top-level Document.
-fn top_document_accessible<'s>(ctx: &mut Ctx<'s>, operation: &str) -> bool {
-    let document = host_dom(ctx).borrow().document();
-    let checked = [Value::Num(document as f64)];
-    inaccessible_node_arguments(ctx, operation, &checked, &[0]) == 0
-}
-
-fn guarded_get_by_id<'s>(
-    ctx: &mut Ctx<'s>,
-    this: Value<'s>,
-    args: &[Value<'s>],
-) -> Result<Value<'s>, Value<'s>> {
-    if !top_document_accessible(ctx, "host_get_by_id") {
-        return Ok(Value::Null);
-    }
-    host_get_by_id(ctx, this, args)
 }
 
 /// HTML #system-focus of the arena's top-level traversable: the focus
@@ -22580,7 +22563,8 @@ fn live_query_collection_length<'s>(
 /// fresh HTMLCollection. `extra` is the tag query's namespace (undefined for
 /// the non-NS form, null for the null namespace) or whether a class query's
 /// root is a Document. Returns `[item getter, length function]`, or false when
-/// native collections are disabled.
+/// native collections are disabled. A null `classes` selects HTML
+/// getElementsByName, an indexed NodeList without named properties.
 fn host_install_query_collection<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -22591,6 +22575,7 @@ fn host_install_query_collection<'s>(
     }
     let target = args.first().cloned().unwrap_or(Value::Undefined);
     let root_wrapper = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let by_name = matches!(args.get(2).map(Value::kind), Some(ValueKind::Null));
     let classes = matches!(
         args.get(2).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
@@ -22612,7 +22597,9 @@ fn host_install_query_collection<'s>(
             "live collection requires a Node and wrapper callback",
         ));
     };
-    let key = if classes {
+    let key = if by_name {
+        crate::dom::CollectionQuery::Name(&query)
+    } else if classes {
         crate::dom::CollectionQuery::Class {
             names: &query,
             document_root: matches!(
@@ -22623,6 +22610,13 @@ fn host_install_query_collection<'s>(
     } else {
         crate::dom::CollectionQuery::Tag {
             qualified: &query,
+            html: namespace.is_none()
+                && ctx.host::<HostState>().is_some_and(|state| {
+                    let arena = arena_holding(state, root);
+                    let dom = arena.borrow();
+                    dom.owner_document(root)
+                        .is_some_and(|doc| dom.document_content_type(doc) == "text/html")
+                }),
             namespace: namespace.as_deref(),
         }
     }
@@ -22646,7 +22640,7 @@ fn host_install_query_collection<'s>(
         key,
         live_query_length,
         getter,
-        Some((live_query_names as trust_js::embed::IndexedNames, getter)),
+        (!by_name).then_some((live_query_names as trust_js::embed::IndexedNames, getter)),
     )?;
     Ok(ctx.make_array(vec![getter, length]))
 }
@@ -34733,7 +34727,11 @@ fn host_elements_by_tag<'s>(
         let root = host_arg_node(&dom, args, 0);
         (
             root.map_or_else(Vec::new, |root| {
-                dom.elements_by_tag_name(root, &name, namespace.as_deref())
+                if let Some(ValueKind::Bool(html)) = args.get(3).map(Value::kind) {
+                    dom.elements_by_tag_name_with_mode(root, &name, namespace.as_deref(), html)
+                } else {
+                    dom.elements_by_tag_name(root, &name, namespace.as_deref())
+                }
             }),
             dom.epoch(),
             root.is_some_and(|root| dom.is_connected(root)),
@@ -34821,13 +34819,21 @@ fn host_get_by_id<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let target = host_arg_string(ctx, args, 0);
+    // DOM #dom-nonelementparentnode-getelementbyid and #concept-id.
+    // Match literal DOM strings, including NUL. A child Document is a
+    // presentation edge only, never a descendant of its container.
+    let target = host_arg_string(ctx, args, 1);
     let dom = host_dom(ctx);
     let dom = dom.borrow();
-    let document = dom.document();
-    Ok(host_id_value(dom.descendants(document).find(|&id| {
-        dom.owner_document(id) == Some(document) && dom.attr(id, "id") == Some(target.as_str())
-    })))
+    let Some(root) = host_arg_node(&dom, args, 0).filter(|_| !target.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    let mut descendants = dom.descendants(root);
+    let found = std::iter::from_fn(|| {
+        descendants.next_skipping_children(|id| matches!(dom.node(id).data, NodeData::Document))
+    })
+    .find(|&id| dom.get_attribute_ns(id, None, "id") == Some(&target));
+    Ok(host_id_value(found))
 }
 
 /// HTML #upgrade-particular-elements-within-a-document's candidates:
@@ -35357,6 +35363,7 @@ fn host_html_all_collection<'s>(
     // getElementsByTagName("*") on the Document.
     let key = crate::dom::CollectionQuery::Tag {
         qualified: "*",
+        html: true,
         namespace: None,
     }
     .key(root);
@@ -46230,6 +46237,56 @@ mod tests {
     }
 
     #[test]
+    fn document_name_lists_are_live_html_only_and_ids_are_literal() {
+        // HTML #dom-document-getelementsbyname. DOM #concept-id,
+        // #dom-nonelementparentnode-getelementbyid, #concept-collection-live.
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const root=document.appendChild(document.createElement("html"));
+            const name='b:\0"\n\\', lookup=document.getElementsByName(name);
+            const a=document.createElement("a"), i=document.createElement("input");
+            const s=document.createElementNS("http://www.w3.org/2000/svg","svg");
+            const bad=[];
+            for(const o of [document,document.createDocumentFragment()]){
+                const el=document.createElement("span");
+                (o===document?root:o).appendChild(el);
+                el.id="";
+                if(o.getElementById("")!==null) bad.push("empty");
+                el.id=name;
+                if(o.getElementById(name)!==el) bad.push("literal");
+            }
+            if(lookup.length || !(lookup instanceof NodeList) || lookup.item(0)!==null) bad.push("initial");
+            for(const el of [a,s,i]) {el.setAttribute("name",name);root.appendChild(el);}
+            i.id="notNamed";
+            if(lookup.length!==2 || lookup[0]!==a || lookup[1]!==i || lookup.notNamed!==undefined ||
+                lookup[name]!==undefined || Object.keys(lookup).join()!=="0,1")bad.push("indexed");
+            root.insertBefore(i,a);
+            if(lookup[0]!==i || lookup[1]!==a)bad.push("move");
+            a.setAttribute("name","other");
+            i.remove();
+            if(lookup.length!==0 || lookup[1]!==undefined)bad.push("live");
+            const frame=root.appendChild(document.createElement("iframe"));
+            const child=frame.contentDocument;
+            const nested=child.createElement("input");
+            nested.setAttribute("name",name);
+            child.body.appendChild(nested);
+            const fromParent=Document.prototype.getElementsByName.call(child,name);
+            if(lookup.length!==0 || fromParent.length!==1 || fromParent.item(0)!==nested)
+                bad.push("frame");
+            const created=child.getElementsByName(name);
+            if(NodeList.prototype.item.call(created,0)!==nested)bad.push("borrowed");
+            const html=root.getElementsByTagName("A"), xml=new Document();
+            xml.appendChild(root);
+            if(html.length!==1 || root.getElementsByTagName("A").length!==0)bad.push("adopt");
+            return bad.join("|")||"ok";
+        })()"#,
+        );
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
     fn public_node_constructors_do_not_accept_native_ids_and_preserve_the_interface() {
         let mut engine = platform_engine();
         let result = string_value(
@@ -54272,8 +54329,9 @@ mod tests {
                     let created =
                         guarded_create_element(cx, Value::Undefined, &[tag, id(DOCUMENT)]).is_err();
                     let element_id = cx.str("x");
-                    let by_id = guarded_get_by_id(cx, Value::Undefined, &[element_id])
-                        .unwrap_or_else(|_| panic!("host operation threw"));
+                    let by_id =
+                        guarded_get_by_id(cx, Value::Undefined, &[id(DOCUMENT), element_id])
+                            .unwrap_or_else(|_| panic!("host operation threw"));
                     (container, created, matches!(by_id.kind(), ValueKind::Null))
                 });
                 (top, own, sibling, container, created, by_id)
