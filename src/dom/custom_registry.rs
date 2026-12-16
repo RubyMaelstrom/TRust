@@ -269,6 +269,15 @@ impl Dom {
         self.ce_registries.explicit_shadows |= explicit.is_some();
     }
 
+    /// DOM #concept-create-element assigns the prefix of a synchronously
+    /// constructed autonomous custom element after checking its result.
+    /// The constructor can already have read the prefix and qualified name.
+    pub(crate) fn set_constructed_prefix(&mut self, element: NodeId, prefix: Option<&str>) {
+        if let NodeData::Element { name, .. } = &mut self.nodes[element].data {
+            name.prefix = prefix.map(Prefix::from);
+        }
+    }
+
     /// Set an element's custom element registry (DOM #concept-create-element,
     /// #dom-customelementregistry-initialize, the HTML element constructor).
     pub(crate) fn set_element_registry(&mut self, element: NodeId, registry: CeRegistry) {

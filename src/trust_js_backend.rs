@@ -33031,6 +33031,14 @@ fn host_custom_registry<'s>(
             };
             Ok(host_ids_array(ctx, candidates))
         }
+        "prefix" => {
+            let prefix = args.get(2).and_then(|value| value.as_text());
+            let mut dom = dom.borrow_mut();
+            if let Some(element) = host_arg_node(&dom, args, 1) {
+                dom.set_constructed_prefix(element, prefix.as_deref());
+            }
+            Ok(Value::Undefined)
+        }
         "set-element" => {
             let mut dom = dom.borrow_mut();
             if let (Some(element), Some(registry)) =
@@ -48880,6 +48888,71 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn custom_element_construction_commits_the_prefix_after_construction() {
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(() => {
+            const log=[], ns='http://www.w3.org/1999/xhtml';
+            let outer;
+            customElements.define('x-prefix', class extends HTMLElement {
+                constructor() {
+                    super();
+                    log.push(this.prefix===null,this.tagName);
+                    if (!outer) {
+                        outer=this;
+                        const inner=document.createElementNS(ns,"nested:x-prefix");
+                        log.push(inner.prefix,this.prefix===null);
+                    }
+                }
+            });
+            const el=document.createElementNS(ns,'outside:x-prefix');
+            const xml = new XMLSerializer().serializeToString(el);
+            const clone=el.cloneNode(false);
+            log.push(outer===el,el.prefix,el.tagName,clone.prefix,xml.includes('outside:x-prefix'));
+            return log.join('|');
+        })()"#,
+        );
+        assert_eq!(
+            result,
+            "true|X-PREFIX|true|X-PREFIX|nested|true|false|OUTSIDE:X-PREFIX|true|outside|OUTSIDE:X-PREFIX|outside|true"
+        );
+    }
+
+    #[test]
+    fn custom_element_construction_observes_prototype_once_and_reports_in_the_function_realm() {
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(() => {
+            const root=document.appendChild(document.createElement('html'));
+            const w=root.appendChild(document.createElement('iframe')).contentWindow;
+            const log=[];
+            let reads=0;
+            const ctor=new Proxy(class extends HTMLElement {}, {get(t,k,r){
+                if (k==='prototype') ++reads;
+                return Reflect.get(t,k,r);
+            }});
+            try{customElements.define('invalid',ctor)}catch(e){log.push(e.name,reads)}
+            customElements.define('x-ctor',ctor);
+            log.push(reads);
+            addEventListener('error',e=>{log.push('wrong');e.preventDefault()});
+            w.addEventListener('error',e=>{log.push(e.error.name);e.preventDefault()});
+            const Broken=new w.Function("throw new RangeError('unavailable')");
+            customElements.define('x-broken',Broken);
+            const fallback=document.createElement('x-broken');
+            log.push(fallback instanceof HTMLUnknownElement, fallback.matches(':defined'));
+            class Traveler extends HTMLElement {}
+            Traveler.prototype.adoptedCallback=new w.Function("throw new TypeError('moved')");
+            customElements.define('x-traveler',Traveler);
+            w.document.adoptNode(document.createElement('x-traveler'));
+            return log.join('|')
+        })()"#,
+        );
+        assert_eq!(result, "SyntaxError|0|1|RangeError|true|false|TypeError");
     }
 
     #[test]
@@ -71261,6 +71334,8 @@ mod tests {
 
                 const initialWindow = frame.contentWindow;
                 const initialDocument = frame.contentDocument;
+                const initialRegistry = initialWindow.customElements;
+                const waiting = initialDocument.body.appendChild(initialDocument.createElement('x-waiting'));
                 initialWindow.initialNavigationMarker = "preserved";
 
                 frame.setAttribute("srcdoc", '<body><script>' +
@@ -71268,6 +71343,19 @@ mod tests {
                     '<\/script></body>');
                 __trust.hydrateFrames();
 
+                const currentDocument = frame.contentDocument;
+                const currentRegistry = frame.contentWindow.customElements;
+                const waitingNow = currentDocument.body.appendChild(currentDocument.createElement('x-waiting'));
+                class Old extends initialWindow.HTMLElement {}
+                initialRegistry.define('x-waiting',Old);
+                globalThis.initialRegistryResult = [
+                    initialRegistry === initialDocument.customElementRegistry,
+                    initialRegistry !== currentRegistry,
+                    currentDocument.customElementRegistry === currentRegistry,
+                    waiting.customElementRegistry === initialRegistry,
+                    waitingNow.customElementRegistry === currentRegistry,
+                    !(waiting instanceof Old), !(waitingNow instanceof Old)
+                ].join('|');
                 globalThis.initialAboutBlankRealmResult = [
                     detachedWindowIsNull,
                     detachedDocumentIsNull,
@@ -71288,6 +71376,10 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "initialAboutBlankRealmResult"),
             "true|true|1|true|true|true|true|true|true|preserved"
+        );
+        assert_eq!(
+            string_value(&mut engine, "initialRegistryResult"),
+            "true|true|true|true|true|true|true"
         );
     }
 

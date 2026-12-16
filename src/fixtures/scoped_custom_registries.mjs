@@ -50,8 +50,17 @@
     const parsedDoc = new DOMParser().parseFromString('<p>', 'text/html');
     throws('NotSupportedError', () => parsedDoc.createElement('x-a', { customElementRegistry: customElements }),
         'another document global registry');
-    check(parsedDoc.createElement('x-a', { customElementRegistry: scoped }) instanceof ScopedA,
-        'a scoped registry in any document');
+    // A scoped registry is allowed here, but the HTML constructor runs
+    // in its own Window. DOM #concept-create-element rejects a result whose
+    // node document differs from the requested one.
+    const errors = [];
+    const onError = e => { errors.push(e.error.name); e.preventDefault(); };
+    window.addEventListener('error', onError);
+    const failed = parsedDoc.createElement('x-a', { customElementRegistry: scoped });
+    window.removeEventListener('error', onError);
+    check(errors.join() === 'NotSupportedError' && failed instanceof HTMLUnknownElement &&
+        failed.ownerDocument === parsedDoc && failed.customElementRegistry === scoped &&
+        !failed.matches(':defined'), 'wrong-document result leaves a failed scoped element');
     // The HTML element constructor uses the active registry, else the
     // Document's.
     check(new GlobalA().customElementRegistry === customElements, 'new GlobalA');
