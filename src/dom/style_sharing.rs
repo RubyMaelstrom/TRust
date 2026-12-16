@@ -149,7 +149,9 @@ enum UaContext {
     Ordinary,
     Link(bool),
     List(&'static str, Option<&'static str>),
-    Input(bool, Option<&'static str>),
+    Input(&'static str),
+    Select(bool),
+    Image(bool),
     Summary(Option<bool>),
     Option(bool),
     Align(Option<&'static str>),
@@ -163,7 +165,21 @@ impl UaContext {
                 Self::List(dom.ul_marker_default(id), dom.ua_list_position(id, tag))
             }
             "ol" | "li" => Self::List("", dom.ua_list_position(id, tag)),
-            "input" => Self::Input(dom.ua_input_border_box(id), dom.ua_control_color(id, tag)),
+            // All other input types have identical UA text, clipping,
+            // box and appearance defaults. Never retain attribute text.
+            "input" => Self::Input(match dom.input_type(id).as_str() {
+                "checkbox" | "radio" => "checkable",
+                "submit" | "reset" | "button" => "button",
+                "hidden" => "hidden",
+                "range" => "range",
+                "search" => "search",
+                "color" => "color",
+                "file" => "file",
+                "image" => "image",
+                _ => "text",
+            }),
+            "select" => Self::Select(dom.ua_select_menu(id)),
+            "img" => Self::Image(dom.ua_img_auto(id)),
             "option" => Self::Option(dom.hidden_selected_content_option(id)),
             "summary" => Self::Summary(dom.is_details_summary(id).then(|| {
                 dom.attr(dom.style_view().nodes.parent(id).unwrap(), "open")
@@ -883,7 +899,7 @@ mod tests {
         // Shared rows are keyed by the process-wide page font epoch.
         let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut dom = Dom::parse_document(
-            "<body style='color:red'><a id=a href=x>a</a><a id=b>b</a>\
+            "<!doctype html><body style='color:red'><a id=a href=x>a</a><a id=b>b</a>\
              <input id=box type=checkbox><input id=text type=text>",
         );
         assert_eq!(value(&dom, "a", "color").as_deref(), Some("#0000ee"));
@@ -915,6 +931,21 @@ mod tests {
         dom.set_attr(text, "type", "text");
         assert_ne!(
             value(&dom, "text", "box-sizing").as_deref(),
+            Some("border-box")
+        );
+        // HTML #form-controls gives non-image inputs border-box in quirks
+        // mode even if the same input type is content-box in standards mode.
+        let quirks = Dom::parse_document(
+            "<input id=text><input id=image type=image><textarea id=area></textarea>",
+        );
+        for id in ["text", "area"] {
+            assert_eq!(
+                value(&quirks, id, "box-sizing").as_deref(),
+                Some("border-box")
+            );
+        }
+        assert_ne!(
+            value(&quirks, "image", "box-sizing").as_deref(),
             Some("border-box")
         );
     }

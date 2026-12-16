@@ -494,15 +494,18 @@ fn auto_source_size(dom: &Dom, img: NodeId, viewport: Viewport) -> Option<f32> {
 /// HTML's exact `allows auto-sizes` predicate. Leading whitespace is
 /// significant: the value must be `auto` or start with `auto,`.
 fn allows_auto_sizes(dom: &Dom, img: NodeId) -> bool {
-    let Some(sizes) = dom.attr(img, "sizes") else {
-        return false;
-    };
     dom.attr(img, "loading")
         .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
-        && (sizes.eq_ignore_ascii_case("auto")
-            || sizes
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("auto,")))
+        && dom.attr(img, "sizes").is_some_and(starts_with_auto_size)
+}
+
+/// HTML #img-contain-size uses the same syntax without the loading
+/// prerequisite in #allows-auto-sizes.
+pub(crate) fn starts_with_auto_size(sizes: &str) -> bool {
+    sizes.eq_ignore_ascii_case("auto")
+        || sizes
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("auto,"))
 }
 
 fn normalize_densities(candidates: &mut [Candidate], source_size: f32) {

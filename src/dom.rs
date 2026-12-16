@@ -7989,6 +7989,16 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         if let Some(value) = self.transition_value(id, name) {
             return Some(value);
         }
+        // HTML Rendering #img-contain-size, #form-controls and
+        // #the-marquee-element-2. UA !important overrides both author
+        // declarations (even !important) and the animation origin.
+        if matches!(
+            name,
+            "contain" | "overflow" | "overflow-x" | "overflow-y" | "overflow-clip-margin"
+        ) && let Some(value) = self.ua_rendering_override(id, name)
+        {
+            return Some(value.into());
+        }
         // CSS Cascade 5 #cascade-origin: animations override normal author
         // declarations (important ones were excluded when sampling).
         if let Some(value) = self.animation_value(id, name) {
@@ -8020,14 +8030,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             return self.cascaded(id, name);
         };
         let inherited = PROPS[idx].inherited;
-        // HTML Rendering §15.5.13 supplies `overflow:hidden !important` for
-        // marquee viewports. This UA-important declaration outranks author
-        // overflow on every axis and keeps only the animated contents clipped.
-        if matches!(name, "overflow" | "overflow-x" | "overflow-y")
-            && self.tag_name(id) == Some("marquee")
-        {
-            return Some(String::from("hidden"));
-        }
         // Fullscreen API #user-agent-level-style-sheet-defaults: the
         // fullscreen element's UA-important geometry.
         if let Some(value) = self.fullscreen_ua_important(id, name) {
@@ -9850,6 +9852,56 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// The user-agent stylesheet defaults, below the author cascade and
     /// before inheritance. Decoration lines are established here and then
     /// accumulated by `text_decoration`; font sizing also uses `ua_font_scale`.
+    fn ua_img_auto(&self, id: NodeId) -> bool {
+        self.attr(id, "sizes")
+            .is_some_and(crate::responsive_image::starts_with_auto_size)
+    }
+
+    fn ua_rendering_override(&self, id: NodeId, name: &str) -> Option<&'static str> {
+        match self.tag_name(id)? {
+            "img"
+                if name == "contain"
+                    && self.ua_img_auto(id)
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                Some("size")
+            }
+            "marquee"
+                if matches!(name, "overflow" | "overflow-x" | "overflow-y")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                Some("hidden")
+            }
+            "input" if name != "contain" && self.namespace_uri(id) == Some(HTML_NAMESPACE) => {
+                let kind = self.attr(id, "type").unwrap_or_default();
+                if ["range", "checkbox", "radio"]
+                    .iter()
+                    .any(|ty| kind.eq_ignore_ascii_case(ty))
+                {
+                    return None;
+                }
+                Some(if name == "overflow-clip-margin" {
+                    if kind.eq_ignore_ascii_case("image") {
+                        "content-box"
+                    } else {
+                        "0px"
+                    }
+                } else {
+                    "clip"
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn ua_select_menu(&self, id: NodeId) -> bool {
+        self.attr(id, "multiple").is_none()
+            && self
+                .attr(id, "size")
+                .and_then(non_negative_integer)
+                .is_none_or(|size| size <= 1)
+    }
+
     fn ua_default(&self, id: NodeId, name: &str) -> Option<String> {
         let tag = self.tag_name(id)?;
         if self.namespace_uri(id) == Some(mathml::NS)
@@ -9859,6 +9911,86 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
         let v = match name {
             _ if let Some(value) = self.top_layer_ua_default(id, tag, name) => value,
+            "contain-intrinsic-width" | "contain-intrinsic-height"
+                if tag == "img"
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+                    && self.ua_img_auto(id) =>
+            {
+                if name == "contain-intrinsic-width" {
+                    "300px"
+                } else {
+                    "150px"
+                }
+            }
+            // HTML #form-controls and #the-select-element-2. The reset is
+            // at the UA origin. Explicit inheritance still reaches the parent.
+            "letter-spacing" | "word-spacing" | "line-height"
+                if (matches!(tag, "input" | "button" | "textarea")
+                    || (tag == "select"
+                        && !matches!(
+                            self.computed_value_resolved(id, "appearance").as_deref(),
+                            Some("base" | "base-select")
+                        )))
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                if name == "word-spacing" {
+                    "0px"
+                } else {
+                    "normal"
+                }
+            }
+            "text-transform" | "text-shadow" | "text-indent"
+                if (matches!(tag, "input" | "button" | "textarea" | "select")
+                    || (tag == "table" && name == "text-indent"))
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                cssom_initial_value(name)?
+            }
+            "text-align"
+                if matches!(tag, "input" | "button" | "select" | "textarea" | "marquee")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                if tag == "button"
+                    || (tag == "input"
+                        && matches!(self.input_type(id).as_str(), "submit" | "reset" | "button"))
+                {
+                    "center"
+                } else {
+                    "start"
+                }
+            }
+            "align-content"
+                if matches!(tag, "input" | "button" | "select")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                match tag {
+                    "select" if !self.ua_select_menu(id) => return None,
+                    "input" => match self.input_type(id).as_str() {
+                        "file" | "range" | "checkbox" | "radio" => return None,
+                        "color" | "reset" | "button" | "submit" => "center",
+                        _ => "unsafe center",
+                    },
+                    _ => "center",
+                }
+            }
+            "appearance"
+                if tag == "input"
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+                    && matches!(self.input_type(id).as_str(), "image" | "file" | "hidden") =>
+            {
+                "none"
+            }
+            "box-sizing"
+                if matches!(tag, "input" | "textarea")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+                    && self.in_quirks_mode(id)
+                    && (tag == "textarea"
+                        || !self
+                            .attr(id, "type")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("image"))) =>
+            {
+                "border-box"
+            }
             // HTML Rendering #phrasing-content-3 gives focused elements an
             // automatic outline when the UA indicates focus. As a UA
             // declaration it participates in the ordinary cascade.
@@ -34612,6 +34744,88 @@ mod tests {
             dom.computed_value(item, "flex-basis").as_deref(),
             Some("calc(50% - 5px)")
         );
+    }
+
+    #[test]
+    fn form_control_ua_resets_are_overridable_and_distinguish_input_types() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><body style="
+            letter-spacing:4px; word-spacing:5px; text-indent:8px; line-height:13px;
+            text-transform:uppercase; text-shadow:0 0 1px black; text-align:right">
+            <input id=text><input id=box type=checkbox>
+            <input id=btn type=button><input id=color type=color>
+            <input id=file type=file><input id=image type=image>
+            <select id=menu></select><select id=list multiple></select>
+            <textarea id=area></textarea><button id=button></button>
+            <input id=author style="text-align:inherit;letter-spacing:inherit;overflow:scroll!important">
+        "#,
+        );
+        let read = |dom: &Dom, id: &str, name: &str| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), name)
+                .unwrap_or_default()
+        };
+        for id in [
+            "text", "box", "btn", "color", "file", "image", "menu", "list", "area", "button",
+        ] {
+            for (property, want) in [
+                ("line-height", "normal"),
+                ("text-indent", "0px"),
+                ("letter-spacing", "normal"),
+                ("word-spacing", "0px"),
+                ("text-transform", "none"),
+                ("text-shadow", "none"),
+            ] {
+                assert_eq!(read(&dom, id, property), want, "{id}, {property}");
+            }
+            assert_eq!(
+                read(&dom, id, "text-align"),
+                if matches!(id, "button" | "btn") {
+                    "center"
+                } else {
+                    "start"
+                }
+            );
+        }
+        for id in ["file", "image"] {
+            assert_eq!(read(&dom, id, "appearance"), "none");
+        }
+        assert_eq!(read(&dom, "box", "appearance"), "auto");
+        assert_eq!(read(&dom, "author", "text-align"), "right");
+        assert_eq!(read(&dom, "author", "letter-spacing"), "4px");
+        assert_eq!(read(&dom, "author", "overflow-x"), "clip");
+        assert_eq!(read(&dom, "box", "overflow-x"), "visible");
+        assert_eq!(read(&dom, "text", "align-content"), "unsafe center");
+        assert_eq!(read(&dom, "btn", "align-content"), "center");
+        assert_eq!(read(&dom, "list", "align-content"), "normal");
+        assert_eq!(read(&dom, "menu", "align-content"), "center");
+        dom.set_attr(dom.get_by_id("text").unwrap(), "type", "sUbMit");
+        assert_eq!(read(&dom, "text", "text-align"), "center");
+    }
+
+    #[test]
+    fn auto_sized_image_ua_containment_follows_exact_attribute_and_cascade() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><img id=a sizes="AuTo"><img id=b sizes="auto,25vw" loading=lazy>
+            <img id=c sizes="auto ,25vw"><img id=d sizes=" auto">
+            <img id=e sizes=auto style="contain:style!important;contain-intrinsic-size:30px 15px">"#,
+        );
+        let read = |dom: &Dom, id: &str, name: &str| {
+            dom.cssom_resolved_value(dom.get_by_id(id).unwrap(), name)
+                .unwrap_or_default()
+        };
+        for id in ["a", "b", "e"] {
+            assert_eq!(read(&dom, id, "contain"), "size");
+        }
+        for id in ["c", "d"] {
+            assert_eq!(read(&dom, id, "contain"), "none");
+        }
+        assert_eq!(read(&dom, "a", "contain-intrinsic-width"), "300px");
+        assert_eq!(read(&dom, "b", "contain-intrinsic-height"), "150px");
+        assert_eq!(read(&dom, "e", "contain-intrinsic-width"), "30px");
+        dom.remove_attr(dom.get_by_id("a").unwrap(), "sizes");
+        assert_eq!(read(&dom, "a", "contain-intrinsic-width"), "none");
+        dom.set_attr(dom.get_by_id("d").unwrap(), "sizes", "auto");
+        assert_eq!(read(&dom, "d", "contain-intrinsic-height"), "150px");
     }
 
     #[test]
