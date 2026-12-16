@@ -1585,6 +1585,7 @@ static SVG_RATIO_ONLY: std::sync::LazyLock<
 // SVG 2 #SizingSVGInCSS: natural aspect ratio is a sizing input separate
 // from decoded pixel dimensions. Revalidation can change it without changing
 // those dimensions, so retained layout needs its own metadata revision.
+static HAS_SVG_RATIOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SVG_INTRINSIC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn svg_intrinsic_epoch() -> u64 {
@@ -1595,9 +1596,20 @@ pub(crate) fn svg_intrinsic_epoch() -> u64 {
 /// can be revalidated to different bytes, so a now-dimensioned SVG or raster
 /// image must also clear an older ratio-only entry for the same URL.
 pub(crate) fn record_svg_intrinsic_metadata(url: &str, bytes: &[u8]) {
+    let ratio = svg_bytes_ratio_only(bytes).filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+    // Raster images ordinarily have nothing to publish. In particular,
+    // do not wait on a retained-layout test's read guard for a no-op.
+    // The actual write rechecks under the mutex after acquiring the
+    // test guard, including a URL revalidated from an SVG to a raster.
+    if ratio.is_none() && !HAS_SVG_RATIOS.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    #[cfg(test)]
+    if svg_ratio_only_get(url) == ratio {
+        return;
+    }
     #[cfg(test)]
     let _inputs = crate::layout2::global_layout_input_change();
-    let ratio = svg_bytes_ratio_only(bytes).filter(|ratio| ratio.is_finite() && *ratio > 0.0);
     let mut ratios = SVG_RATIO_ONLY.lock().unwrap();
     if ratios.get(url).copied() == ratio {
         return;
@@ -1610,11 +1622,15 @@ pub(crate) fn record_svg_intrinsic_metadata(url: &str, bytes: &[u8]) {
             ratios.remove(url);
         }
     }
+    HAS_SVG_RATIOS.store(!ratios.is_empty(), std::sync::atomic::Ordering::Release);
     SVG_INTRINSIC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// The recorded ratio-only ratio for a decoded external image URL, if any.
 pub(crate) fn svg_ratio_only_get(url: &str) -> Option<f32> {
+    if !HAS_SVG_RATIOS.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     SVG_RATIO_ONLY.lock().unwrap().get(url).copied()
 }
 
@@ -3194,6 +3210,10 @@ mod tests {
         // dimensions are real SVG intrinsic dimensions and must remove the
         // old ratio-only classification.
         decode_graphical_for_source(source, &sample_svg()).unwrap();
+        assert_eq!(svg_ratio_only_get(source), None);
+        record_svg_intrinsic_metadata(source, ratio_only);
+        assert_eq!(svg_ratio_only_get(source), Some(2.0));
+        record_svg_intrinsic_metadata(source, &red_png());
         assert_eq!(svg_ratio_only_get(source), None);
     }
 

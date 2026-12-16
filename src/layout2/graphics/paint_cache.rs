@@ -1934,14 +1934,20 @@ mod tests {
     }
 
     fn run(seed: u64, steps: usize) -> (u32, u32) {
-        let _inputs = crate::layout2::stable_global_layout_inputs();
         let mut fuzz = Fuzz::new(seed);
         let _report = Report {
             seed,
             log: fuzz.log.clone(),
         };
-        fuzz.frame();
+        {
+            let _inputs = crate::layout2::stable_global_layout_inputs();
+            fuzz.frame();
+        }
         for _ in 0..steps {
+            // A retained/full comparison needs stable inputs during
+            // this frame, not across a whole seed. A change between
+            // two frames exercises ordinary memo invalidation.
+            let _inputs = crate::layout2::stable_global_layout_inputs();
             fuzz.step();
         }
         (fuzz.hits, fuzz.leaves)
