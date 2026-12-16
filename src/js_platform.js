@@ -5928,6 +5928,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // is the response's bytes, or text already decoded as UTF-8.
     function loadFrameResource(frame, body, contentType, url, generation, referrer = "", navigationTiming = null) {
         const essence = String(contentType || "text/html").split(";", 1)[0].trim().toLowerCase();
+        if (essence.startsWith("image/") && !isXmlMime(essence) && imageNative("supports", essence)) {
+            // HTML #read-media. Preserve the response MIME type across
+            // document.open(). Assign the address after creating the
+            // image's request record, exactly as for audio and video.
+            const markup = '<!doctype html><style>html,body{margin:0}img{display:block;max-width:100%;height:auto}</style><body><img>';
+            loadFrameMarkup(frame, markup, url, url, generation, referrer, essence, navigationTiming,
+                "UTF-8", false, {tag:"img", url, type:contentType, bytes:body});
+            return;
+        }
         if (essence.startsWith("video/") || essence.startsWith("audio/") || essence === "application/ogg") {
             // HTML #read-media. Install a normal controls host and hand its
             // request the navigation bytes. No extra GET or URL interpolation
@@ -20558,7 +20567,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (state.generation !== generation) return;
                 if (!lazy) { delayed = true; imageLoadDelays++; }
                 let request;
-                try { request = imageNative("load", id); }
+                const navigation = internalsOf(image).mediaDocument;
+                if (navigation) internalsFor(image).mediaDocument = null;
+                try {
+                    request = navigation && navigation.url === source
+                        ? imageNative("load", id, navigation.bytes)
+                        : imageNative("load", id);
+                }
                 catch (e) { finish(null); return; }
                 const networking = !/^(?:data|blob):/i.test(source);
                 imageApply(imageThen, request, [function (result) { finish(result, networking); },

@@ -280,6 +280,11 @@ pub(super) fn call<'s>(
         ));
     }
     match op.as_str() {
+        "supports" => {
+            return Ok(Value::Bool(crate::img::raster_mime_supported(
+                &host_arg_string(ctx, args, 1),
+            )));
+        }
         "pixels" => return Ok(pixels(ctx, args)),
         "adopt" => {
             adopt(ctx, args);
@@ -355,8 +360,19 @@ pub(super) fn call<'s>(
     } else {
         1.
     };
+    // HTML #read-media. A navigation already fetched this image. Use
+    // its bytes once for the synthetic img's original request, leaving
+    // the actual resource URL in the DOM and in the image store.
+    let navigation = args
+        .get(2)
+        .and_then(|value| ctx.buffer_source_bytes(value, true));
     let state = ctx.host_mut::<HostState>().expect("image host");
-    let inline = if selected.source.starts_with("data:") {
+    let inline = if let Some(bytes) = navigation {
+        let clean = selected.source.starts_with("data:")
+            || url::Url::parse(&selected.source)
+                .is_ok_and(|url| url.origin() == super::realm_origin(state, context));
+        Some(Some((Arc::from(bytes), clean)))
+    } else if selected.source.starts_with("data:") {
         Some(crate::img::decode_data_url(&selected.source).map(|bytes| (Arc::from(bytes), true)))
     } else if selected.source.starts_with("blob:") {
         // Fetch #scheme-fetch "blob": the element's environment obtains the

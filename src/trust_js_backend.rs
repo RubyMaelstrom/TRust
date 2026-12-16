@@ -19508,6 +19508,67 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_image_document_preserves_type_url_and_navigation_bytes_for_its_img() {
+            // HTML #read-media. Serve the bytes once, then close the
+            // listener. Decoding must succeed without a second request.
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                drop(listener);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut buf = [0; 1024];
+                    let read = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(read, 0);
+                    request.extend_from_slice(&buf[..read]);
+                }
+                assert!(String::from_utf8_lossy(&request).starts_with("GET /raster "));
+                let data = crate::img::red_png();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).as_bytes()).await.unwrap();
+                socket.write_all(&data).await.unwrap();
+            });
+            let html = r#"<!doctype html><body><output>waiting</output><script>
+                const f=document.createElement("iframe");
+                f.src="/raster";
+                f.onload=()=>{
+                    const d=f.contentDocument, image=d.images[0];
+                    const result=[d.contentType,image?.src===f.src,image?.naturalWidth,image?.complete];
+                    d.write("<p>rewritten</p>");
+                    d.close();
+                    result.push(d.contentType,d.body.textContent);
+                    document.querySelector("output").textContent=result.join();
+                };
+                document.body.appendChild(f);
+            </script>"#;
+            let mut env = PageEnv::bare(&origin);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_string(), env);
+            let output = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains("rewritten</output>") =>
+                        {
+                            return html;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("iframe image document did not complete")
+            })
+            .await
+            .expect("image document load");
+            server.await.unwrap();
+            assert!(
+                output.contains(">image/png,true,4,true,image/png,rewritten</output>"),
+                "{output}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn slow_iframe_navigation_fetch_does_not_block_the_parent_event_loop() {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             // HTML #navigate fetches a nested navigable's document in parallel.
