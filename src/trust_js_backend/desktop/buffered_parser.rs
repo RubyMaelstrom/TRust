@@ -65,7 +65,6 @@ pub(in crate::trust_js_backend) struct BufferedParser {
     blocked: RefCell<Option<BlockedScript>>,
     deferred: RefCell<VecDeque<usize>>,
     blocking_sheets: RefCell<Vec<BlockingSheet>>,
-    render_blocking_sheets: RefCell<Vec<BlockingSheet>>,
     insertion_depth: Cell<usize>,
     /// The driver has taken the blocked script to await a sheet or fetch.
     waiting_for_script: Cell<bool>,
@@ -92,6 +91,9 @@ impl BufferedParser {
         let document = child.map_or_else(|| dom.borrow().document(), |(_, document)| document);
         let arena = Rc::as_ptr(&dom) as usize;
         let xml = dom.borrow().is_xml_document(document);
+        if !xml {
+            dom.borrow_mut().begin_render_blocking(document);
+        }
         let tree = if xml {
             DocumentParser::xml(dom, document, &dom_text_out(html))
         } else {
@@ -140,7 +142,6 @@ impl BufferedParser {
             blocked: RefCell::new(None),
             deferred: RefCell::new(VecDeque::new()),
             blocking_sheets: RefCell::new(Vec::new()),
-            render_blocking_sheets: RefCell::new(Vec::new()),
             insertion_depth: Cell::new(0),
             waiting_for_script: Cell::new(false),
             script_created,
@@ -183,6 +184,14 @@ impl BufferedParser {
         self.tree.stop_after_token();
         while self.input.pop_front().is_some() {}
         self.written_tail.borrow_mut().clear();
+    }
+
+    pub(in crate::trust_js_backend) fn parsing(&self) -> bool {
+        !self.stopped() && !self.ended.get()
+    }
+
+    pub(in crate::trust_js_backend) fn has_open_element(&self, node: usize) -> bool {
+        self.parsing() && self.tree.element_is_open(node)
     }
 
     pub(in crate::trust_js_backend) fn has_open_script(&self, id: usize) -> bool {
@@ -659,6 +668,9 @@ impl BufferedParser {
                 }
                 Effect::Link(node) => {
                     let dom = host_dom(ctx);
+                    if dom.borrow().tag_name(node) == Some("link") {
+                        dom.borrow().process_render_link(node);
+                    }
                     if dom.borrow().is_style_pi(node) {
                         let updates = dom.borrow_mut().take_instruction_updates();
                         process_instruction_updates(ctx, updates, Some(node));
@@ -718,29 +730,15 @@ impl BufferedParser {
 
     fn note_sheet(&self, dom: &Dom, sheet: BlockingSheet) {
         self.blocking_sheets.borrow_mut().push(sheet);
-        // HTML #block-rendering admits a parser-created applicable style
-        // sheet before this Document has a body.
-        let node = match sheet {
-            BlockingSheet::Style(node) | BlockingSheet::Link { node, .. } => node,
-        };
-        if self.child_context.is_none() && crate::js::resource_render_blocking(dom, node, true, 0) {
-            self.render_blocking_sheets.borrow_mut().push(sheet);
+        if let BlockingSheet::Style(node) = sheet
+            && crate::js::resource_render_blocking(dom, node, true, 0)
+        {
+            dom.block_render_resource(node, crate::dom::render_blocking::Resource::Style, true);
         }
     }
 
     fn has_blocking_sheet(&self, state: &HostState) -> bool {
-        self.retain_pending_sheets(&self.blocking_sheets, state)
-    }
-
-    pub(super) fn has_render_blocking_sheet(&self, state: &HostState) -> bool {
-        self.retain_pending_sheets(&self.render_blocking_sheets, state)
-    }
-
-    fn retain_pending_sheets(
-        &self,
-        sheets: &RefCell<Vec<BlockingSheet>>,
-        state: &HostState,
-    ) -> bool {
+        let sheets = &self.blocking_sheets;
         let dom = state.dom.borrow();
         let mut sheets = sheets.borrow_mut();
         sheets.retain(|sheet| match *sheet {
@@ -2113,7 +2111,7 @@ fn drive(
     }
     let mut deferred = Vec::new();
     'parse: while !parser.stopped() && !events.is_closed() {
-        collect_deferred(page, parser, &mut tasks, &mut deferred);
+        collect_deferred(parser, &mut tasks, &mut deferred);
         if parser.ended.get() {
             break;
         }
@@ -2222,7 +2220,7 @@ fn drive(
 
     let mut finished = false;
     if !parser.stopped() && parser.ended.get() && !events.is_closed() {
-        collect_deferred(page, parser, &mut tasks, &mut deferred);
+        collect_deferred(parser, &mut tasks, &mut deferred);
         checkpoint(page, "buffered parser EOF");
         if !deferred.is_empty() {
             tasks.render_after = Some(page.started + RENDER_INTERVAL);
@@ -2238,6 +2236,17 @@ fn drive(
             page.before_dom_content_loaded = false;
             let _ = call_trust(page, "fireDOMContentLoaded", &[], "DOMContentLoaded");
             checkpoint(page, "DOMContentLoaded");
+            // The load event and rendering have independent blockers.
+            // Continue running ordinary tasks without waiting for unrelated
+            // resources, and return to the shell as soon as it can paint.
+            if !page.hidden && ParserTasks::blocked_until(page).is_some() {
+                tasks.awaiting_render = true;
+                tasks.render_after = None;
+                while let Some(task) = tasks.next(page) {
+                    retain_or_dispatch(page, &mut tasks, task);
+                }
+            }
+
             finished = true;
         }
     }
@@ -2265,13 +2274,11 @@ fn drive(
 }
 
 fn collect_deferred(
-    page: &TrustJsPage,
     parser: &BufferedParser,
     tasks: &mut ParserTasks<'_>,
     deferred: &mut Vec<usize>,
 ) {
     for node in parser.deferred.borrow_mut().drain(..) {
-        tasks.note_render_blocking_script(page, node);
         tasks.deferred.insert(node);
         deferred.push(node);
     }

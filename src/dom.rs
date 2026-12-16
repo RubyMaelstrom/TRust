@@ -84,6 +84,7 @@ pub(crate) mod processing_instruction;
 mod properties;
 mod query_collections;
 mod radio;
+pub(crate) mod render_blocking;
 pub(crate) mod sanitizer;
 mod script;
 mod select;
@@ -1162,6 +1163,7 @@ pub struct Dom {
     /// #already-started): set by the HTML fragment parser's Inert scripting
     /// mode and when a script is prepared to run, copied by cloning. Only
     /// removing a script with a speculation rules parse result clears it.
+    render_blockers: render_blocking::Blockers,
     started_scripts: FxHashSet<NodeId>,
 }
 
@@ -1558,6 +1560,7 @@ impl Dom {
             fullscreen_flags,
             top_layer_removed,
             dialog_elements: _,
+            render_blockers,
             started_scripts,
         } = self;
         let _ = (
@@ -2091,6 +2094,7 @@ impl Dom {
         );
         fixed_set!(modal_dialogs, NodeId);
         fixed_set!(fullscreen_flags, NodeId);
+        bytes = bytes.saturating_add(render_blockers.retained_bytes());
         fixed_set!(started_scripts, NodeId);
 
         match layout_cache.try_borrow() {
@@ -2273,6 +2277,7 @@ impl Dom {
             fullscreen_flags: FxHashSet::default(),
             top_layer_removed: Vec::new(),
             dialog_elements: 0,
+            render_blockers: Default::default(),
             started_scripts: FxHashSet::default(),
         };
         dom.document = dom.new_node(NodeData::Document);
@@ -5426,6 +5431,7 @@ impl Dom {
         n.next_sibling = None;
         if let Some(parent) = parent {
             self.reset_separated_forms(id);
+            self.remove_disconnected_blockers();
             self.radio_tree_changed(id);
             self.select_tree_changed(id, select::Change::Remove);
             self.child_collection_changed(parent, id, false);
@@ -6529,6 +6535,7 @@ impl Dom {
             self.input_attribute_changed(id, invalidated_attribute, old_input_type);
             self.note_property_url(id, Some(invalidated_attribute));
             self.radio_attribute_changed(id, invalidated_attribute);
+            self.render_attribute_changed(id, invalidated_attribute);
             if let Some(prior) = prior_select {
                 self.select_after_attribute(id, select_name, prior);
             }
@@ -6632,6 +6639,7 @@ impl Dom {
             self.input_attribute_changed(id, name, old_input_type);
             self.note_property_url(id, Some(name));
             self.radio_attribute_changed(id, name);
+            self.render_attribute_changed(id, name);
             if let Some(prior) = prior_select {
                 self.select_after_attribute(id, name, prior);
             }
@@ -15499,6 +15507,11 @@ impl Dom {
         let mut node = child;
         loop {
             self.details_entered_tree(node);
+            match self.tag_name(node) {
+                Some("link") => self.process_render_link(node),
+                Some("style") => self.note_render_style(node),
+                _ => {}
+            }
             self.note_property_url(node, None);
             if self.tag_name(node) == Some("meta") {
                 self.note_referrer_meta(node);
@@ -31158,6 +31171,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         if let Some(effects) = &self.live_effects {
             let mut dom = self.arena().borrow_mut();
             if dom.owner_document(*target) == Some(effects.document) {
+                dom.finish_render_target(*target);
                 let effect = match dom.tag_name(*target) {
                     Some("option" | "select") if dom.is_html_element(*target) => {
                         let select = if dom.tag_name(*target) == Some("option") {

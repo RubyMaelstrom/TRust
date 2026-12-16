@@ -242,6 +242,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_release_job_context", 1),
     ("__dom_load_injected_stylesheet", 1),
     ("__dom_link_stylesheets_pending", 1),
+    ("__dom_render_delay", 1),
     ("__dom_preload_link", 1),
     ("__dom_modulepreload_link", 1),
     ("__cookie_get", 3),

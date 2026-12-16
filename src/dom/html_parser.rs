@@ -489,6 +489,15 @@ impl DocumentParser {
         std::mem::take(&mut *effects.items.borrow_mut())
     }
 
+    /// HTML #rel-expect refers specifically to the stack. Retained
+    /// formatting elements and the form pointer do not qualify.
+    pub(crate) fn element_is_open(&self, id: NodeId) -> bool {
+        match &self.0 {
+            Builder::Xml(tree) => tree.open.borrow().contains(&id),
+            Builder::Html(tokenizer) => tokenizer.sink.0.is_open_element(&id),
+        }
+    }
+
     pub(crate) fn script_is_open(&self, id: NodeId) -> bool {
         self.sink()
             .live_effects

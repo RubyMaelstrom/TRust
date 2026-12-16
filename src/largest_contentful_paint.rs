@@ -1,15 +1,15 @@
-//! Paint-backed Largest Contentful Paint (LCP).
+//! Paint Timing (FP, FCP) and Largest Contentful Paint (LCP).
 //!
 //! W3C local snapshots largest-contentful-paint@f79fc4c8 (2026-09-06),
 //! #sec-report-largest-contentful-paint / #sec-effective-visual-size, and
-//! paint-timing@053f575b #sec-recording-paint-timing. Only a completed rendering
+//! paint-timing@4bceb4c #sec-recording-paint-timing/#sec-reporting-paint-timing. Only a completed rendering
 //! update calls `report`: geometry reads do not manufacture paints. The
 //! presentation timestamp is unavailable, as Paint Timing explicitly permits;
 //! the entry uses the rendering-update end timestamp instead.
 //!
-//! Paint Timing allows nested browsing contexts to opt out. Currently only
-//! the top-level Document reports; the display list's child-frame content is
-//! deliberately not attributed to its parent.
+//! Each active document reports its own paints in its Window's realm.
+//! A frame contributes its enclosing box, never its content, to its
+//! parent's first paint. LCP candidates belong to the top-level page.
 
 use super::*;
 use crate::core::{CssPoint, CssSize, ViewportMetrics};
@@ -174,7 +174,10 @@ fn eligible_image(dom: &Dom, node: usize, source: &str, base: &url::Url) -> bool
 }
 
 fn svg_image_is_painted(dom: &Dom, node: usize, outer: usize) -> bool {
-    if !exposed(dom, node) || dom.visibility_hidden(node) {
+    if !dom.is_valid(node)
+        || dom.owner_document(node) != dom.owner_document(outer)
+        || dom.visibility_hidden(node)
+    {
         return false;
     }
     let mut current = Some(node);
@@ -199,6 +202,315 @@ fn svg_image_is_painted(dom: &Dom, node: usize, outer: usize) -> bool {
     false
 }
 
+/// Paint Timing #sec-terminology. The paintable bounding rect is
+/// clipped to the Document's scrolling area, not to today's viewport or
+/// an intervening scroll container. LCP uses the narrower visible area.
+/// Reuse the same composition/transform pass and stop classifying once
+/// FCP is known. Nested documents have independent paint histories.
+struct FirstPaint {
+    document: usize,
+    area: CssRect,
+    painted: bool,
+    contentful: bool,
+}
+
+impl FirstPaint {
+    fn new(
+        dom: &Dom,
+        paint: &crate::render::PagePaint,
+        viewport: crate::layout2::Viewport,
+        scroll: CssPoint,
+    ) -> Self {
+        // CSS Writing Modes 4 #principal-flow, CSS Contain 2.
+        // The body can reverse the viewport's reachable scrolling area
+        // even when the root element's computed direction is unchanged.
+        let [left, up] = dom.document_element().map_or([false; 2], |root| {
+            let contained = |node| {
+                let c = dom.used_containment(node);
+                c.size != 0 || c.paint || c.layout || c.style
+            };
+            let source = if dom.is_html_element(root)
+                && dom.tag_name(root) == Some("html")
+                && !contained(root)
+            {
+                dom.child_iter(root)
+                    .find(|&n| {
+                        dom.tag_name(n) == Some("body")
+                            && dom.is_html_element(n)
+                            && dom.effective_display(n).as_deref() != Some("none")
+                    })
+                    .filter(|&n| !contained(n))
+                    .unwrap_or(root)
+            } else {
+                root
+            };
+            let (vertical, reversed) = dom.inline_axis(source);
+            if vertical {
+                [
+                    dom.computed_value_resolved(source, "writing-mode")
+                        .is_some_and(|wm| wm.ends_with("-rl")),
+                    reversed,
+                ]
+            } else {
+                [reversed, false]
+            }
+        });
+        let width = paint.width.max(viewport.width);
+        let height = paint.height.max(viewport.height);
+        Self {
+            document: dom.document(),
+            area: CssRect::new(
+                -scroll.x + if left { viewport.width - width } else { 0. },
+                -scroll.y + if up { viewport.height - height } else { 0. },
+                width,
+                height,
+            ),
+            painted: paint.background.is_some_and(nontransparent),
+            contentful: false,
+        }
+    }
+
+    fn mask(&self) -> u8 {
+        if self.contentful {
+            3
+        } else {
+            u8::from(self.painted)
+        }
+    }
+
+    fn observe(
+        &mut self,
+        dom: &Dom,
+        command: &DisplayCommand,
+        transform: Affine2d,
+        sources: &HashMap<ImageHandle, Cow<'_, str>>,
+        image_data: &mut impl FnMut(usize, &str) -> Option<ImageData>,
+    ) {
+        let belongs = |node| dom.is_valid(node) && dom.owner_document(node) == Some(self.document);
+        let intersects = |rect| {
+            crate::render::intersect_css_rect(self.area, transformed(rect, transform))
+                .is_some_and(|r| r.width > 0. && r.height > 0.)
+        };
+        let nonempty = |text: &str| {
+            text.chars()
+                .any(|c| !matches!(c, '\t' | '\n' | '\u{000c}' | '\r' | ' '))
+        };
+        match command {
+            DisplayCommand::GlyphRun {
+                origin,
+                shaped,
+                selection,
+                node,
+                ..
+            } if nonempty(&shaped.text)
+                && intersects(CssRect::new(
+                    origin.x,
+                    origin.y,
+                    shaped.advance,
+                    shaped.line_height,
+                )) =>
+            {
+                // A transparent text color is still contentful. Visibility,
+                // opacity and font block periods are handled by the painter.
+                if let Some(spans) = selection
+                    .sources
+                    .as_ref()
+                    .or(selection.paint_timing_sources.as_ref())
+                {
+                    self.contentful = spans.iter().any(|span| belongs(span.node));
+                } else if belongs(*node) {
+                    self.contentful = match dom.tag_name(*node) {
+                        Some("input") => nonempty(&dom.input_value(*node)),
+                        Some("textarea" | "img" | "video" | "audio" | "canvas") => false,
+                        _ => true,
+                    };
+                }
+            }
+            DisplayCommand::Image {
+                rect, handle, node, ..
+            } if belongs(*node) && intersects(*rect) => {
+                self.contentful = match dom.tag_name(*node) {
+                    Some("canvas") if dom.canvases.borrow().contains_key(node) => true,
+                    Some("svg")
+                        if sources
+                            .get(handle)
+                            .is_some_and(|s| crate::img::is_document_svg_source(s)) =>
+                    {
+                        dom.descendants(*node).any(|id| {
+                            matches!(
+                                dom.tag_name(id),
+                                Some(
+                                    "use"
+                                        | "circle"
+                                        | "ellipse"
+                                        | "rect"
+                                        | "path"
+                                        | "line"
+                                        | "polygon"
+                                        | "polyline"
+                                        | "text"
+                                        | "image"
+                                        | "foreignObject"
+                                )
+                            ) && svg_image_is_painted(dom, id, *node)
+                        })
+                    }
+                    Some("video") if !sources.contains_key(handle) => handle
+                        .video_surface()
+                        .and_then(crate::media::player::surface)
+                        .is_some_and(|surface| surface.current().is_some()),
+                    _ => sources.get(handle).is_some_and(|source| {
+                        image_data(*node, source)
+                            .is_some_and(|data| data.width > 0 && data.height > 0)
+                    }),
+                };
+            }
+            DisplayCommand::HitRegion(hit) if belongs(hit.node) && intersects(hit.rect) => {
+                match dom.tag_name(hit.node) {
+                    Some("iframe" | "frame") => self.painted = true,
+                    Some("canvas") => {
+                        self.contentful = dom.canvases.borrow().contains_key(&hit.node)
+                    }
+                    Some("input") => {
+                        self.contentful = dom.attr(hit.node, "value").is_some_and(nonempty)
+                            || (matches!(
+                                dom.input_type(hit.node).as_str(),
+                                "text" | "search" | "tel" | "url" | "email" | "password" | "number"
+                            ) && nonempty(&dom.input_value(hit.node)))
+                    }
+                    _ => {}
+                }
+            }
+            DisplayCommand::Fill { shape, brush } | DisplayCommand::Stroke { shape, brush, .. }
+                if !self.painted
+                    && !matches!(brush,crate::render::PaintBrush::Solid(color) if !nontransparent(*color)) =>
+            {
+                self.painted = crate::render::shape_css_bounds(shape).is_some_and(intersects);
+            }
+            DisplayCommand::FillRect { rect, color } if !self.painted && nontransparent(*color) => {
+                self.painted = intersects(*rect);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct PaintBatch {
+    top: Option<FirstPaint>,
+    children: HashMap<usize, (u64, FirstPaint)>,
+}
+
+impl PaintBatch {
+    // HTML #update-the-rendering orders the parent before descendants.
+    // Only child boxes consume a frame's content coordinates. All
+    // timestamps use the same instant, converted in the receiving realm.
+    fn from_page(
+        state: &HostState,
+        dom: &Dom,
+        paint: &crate::render::PagePaint,
+        viewport: crate::layout2::Viewport,
+        scroll: CssPoint,
+        demand: u8,
+    ) -> Self {
+        let mut batch = Self {
+            top: (demand & 1 != 0).then(|| FirstPaint::new(dom, paint, viewport, scroll)),
+            ..Self::default()
+        };
+        if !state.frame_contexts.is_empty() {
+            for port in &paint.scroll_containers {
+                let Some(&context) = state.frame_contexts.get(&port.node) else {
+                    continue;
+                };
+                let Some(document) = dom.frame_document(port.node) else {
+                    continue;
+                };
+                if state.parser.child_paints.get(&context) == Some(&(document, 3))
+                    || !state.window_realms.contains_key(&context)
+                    || port.viewport.width <= 0.
+                    || port.viewport.height <= 0.
+                    || render_blocked_until(state, document).is_some()
+                {
+                    continue;
+                }
+                let area = CssRect::new(
+                    port.viewport.x - scroll.x - port.offset.x,
+                    port.viewport.y - scroll.y - port.offset.y,
+                    port.content.width.max(port.viewport.width),
+                    port.content.height.max(port.viewport.height),
+                );
+                batch.children.insert(
+                    document,
+                    (
+                        context,
+                        FirstPaint {
+                            document,
+                            area,
+                            painted: false,
+                            contentful: false,
+                        },
+                    ),
+                );
+            }
+        }
+        batch
+    }
+
+    fn for_command(&mut self, dom: &Dom, command: &DisplayCommand) -> Option<&mut FirstPaint> {
+        if !self.children.is_empty() {
+            let node = match command {
+                DisplayCommand::Image { node, .. } | DisplayCommand::GlyphRun { node, .. } => {
+                    Some(*node)
+                }
+                DisplayCommand::HitRegion(hit) => Some(hit.node),
+                _ => None,
+            };
+            if let Some(node) = node
+                && dom.is_valid(node)
+                && let Some(doc) = dom.owner_document(node)
+                && doc != dom.document()
+            {
+                return self.children.get_mut(&doc).map(|(_, paint)| paint);
+            }
+        }
+        self.top.as_mut()
+    }
+
+    fn report(&self, ctx: &mut Ctx<'_>, now: f64) {
+        if let Some(first) = &self.top
+            && first.mask() != 0
+        {
+            let _ = host_call_trust(
+                ctx,
+                "recordPaintTiming",
+                &[Value::Num(f64::from(first.mask())), Value::Num(now)],
+            );
+        }
+        for (&document, &(context, ref paint)) in &self.children {
+            let mask = paint.mask();
+            if mask == 0
+                || ctx
+                    .host::<HostState>()
+                    .is_some_and(|s| s.parser.child_paints.get(&context) == Some(&(document, mask)))
+            {
+                continue;
+            }
+            if call_trust_in_context(
+                ctx,
+                context,
+                "recordPaintTiming",
+                &[Value::Num(f64::from(mask)), Value::Num(now)],
+            )
+            .is_some()
+                && let Some(state) = ctx.host_mut::<HostState>()
+            {
+                state.parser.child_paints.insert(context, (document, mask));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn collect(
     dom: &Dom,
@@ -207,6 +519,29 @@ fn collect(
     scroll: CssPoint,
     elapsed: f32,
     base: &url::Url,
+    image_data: impl FnMut(usize, &str) -> Option<ImageData>,
+) -> Vec<Candidate> {
+    collect_paints(
+        dom,
+        paint,
+        viewport,
+        scroll,
+        elapsed,
+        base,
+        &mut PaintBatch::default(),
+        image_data,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_paints(
+    dom: &Dom,
+    paint: &crate::render::PagePaint,
+    viewport: crate::layout2::Viewport,
+    scroll: CssPoint,
+    elapsed: f32,
+    base: &url::Url,
+    batch: &mut PaintBatch,
     mut image_data: impl FnMut(usize, &str) -> Option<ImageData>,
 ) -> Vec<Candidate> {
     let viewport_rect = CssRect::new(0., 0., viewport.width, viewport.height);
@@ -239,10 +574,22 @@ fn collect(
     let mut text_indices = HashMap::new();
     let mut image_indices = HashMap::new();
     let mut svg_image_data = HashMap::new();
-    for command in &scene.primitives {
+    // Scene always clears the viewport first, even for a blank page.
+    // FirstPaint::new has already accounted for an authored background.
+    let commands = match scene.primitives.as_slice() {
+        [DisplayCommand::FillRect { rect, .. }, rest @ ..] if *rect == viewport_rect => rest,
+        commands => commands,
+    };
+    for command in commands {
         let transform = *transforms.last().unwrap();
         let clip = *clips.last().unwrap();
         let (opacity, layer_clip) = *layers.last().unwrap();
+        if opacity > 0.
+            && let Some(first) = batch.for_command(dom, command)
+            && !first.contentful
+        {
+            first.observe(dom, command, transform, &sources, &mut image_data);
+        }
         match command {
             DisplayCommand::PushTransform(next) => transforms.push(transform.then(*next)),
             DisplayCommand::PopTransform if transforms.len() > 1 => {
@@ -499,9 +846,10 @@ fn collect(
 /// owns per-Document first-paint sets, candidate selection and observer queues.
 pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PagePaint) {
     let scroll = engine.scope(|cx| {
-        let wanted = host_call_trust(cx, "wantsLargestContentfulPaint", &[])
-            .is_ok_and(|value| matches!(value.kind(), ValueKind::Bool(true)));
-        if !wanted {
+        let demand = host_call_trust(cx, "paintTimingDemand", &[])
+            .ok()?
+            .as_num_opt()? as u8;
+        if demand == 0 && cx.host::<HostState>()?.frame_contexts.is_empty() {
             return None;
         }
         let mut scroll = |name| {
@@ -511,9 +859,9 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
                 .unwrap_or(0.) as f32
         };
         let x = scroll("windowScrollX");
-        Some(CssPoint::new(x, scroll("windowScrollY")))
+        Some((CssPoint::new(x, scroll("windowScrollY")), demand))
     });
-    let Some(scroll) = scroll else {
+    let Some((scroll, demand)) = scroll else {
         return;
     };
     let now = crate::performance::now_ms();
@@ -525,13 +873,18 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
     let viewport = state.viewport.get();
     let images = state.images.borrow();
     let store = state.network.as_ref().map(|network| network.cache.images());
-    let candidates = collect(
+    let mut batch = PaintBatch::from_page(state, &dom, paint, viewport, scroll, demand);
+    if demand == 0 && batch.children.is_empty() {
+        return;
+    }
+    let candidates = collect_paints(
         &dom,
         paint,
         viewport,
         scroll,
         ((now - paint.timeline_origin_ms.unwrap_or(now)) / 1000.) as f32,
         &state.base,
+        &mut batch,
         |node, source| {
             let (width, height) = images.get(source).copied().or_else(|| {
                 source
@@ -592,6 +945,11 @@ pub(super) fn report(engine: &mut trust_js::Engine, paint: &crate::render::PageP
     drop(images);
     drop(dom);
     engine.scope(|ctx| {
+        batch.report(ctx, now);
+        if demand & 2 == 0 || candidates.is_empty() {
+            return;
+        }
+
         let values = ctx.make_array(
             candidates
                 .into_iter()

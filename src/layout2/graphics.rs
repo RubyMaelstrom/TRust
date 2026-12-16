@@ -1978,7 +1978,7 @@ enum PositionedChild<'f> {
     GeneratedInline(usize),
 }
 
-/// One generated inline box and all the line fragments it occupies.
+/// One translucent inline box and all the line fragments it occupies.
 struct GeneratedInlineGroup<'f> {
     key: InlineBoxKey,
     paint: InlineOpacity,
@@ -2055,7 +2055,6 @@ impl<'f> PositionedChildren<'f> {
 }
 
 fn inline_opacity_box(piece: &Piece) -> Option<(InlineBoxKey, InlineOpacity)> {
-    piece.item.pseudo?;
     piece
         .boxes
         .as_ref()?
@@ -2076,7 +2075,7 @@ fn build_positioned(
         PositionedChild::GeneratedInline(index) => {
             let group = &inline[index];
             let scroll_depth = builder.push_scroll_content_chain(group.key.0);
-            // CSS Color 4 #transparency: composite the whole pseudo-element
+            // CSS Color 4 #transparency: composite the whole inline box
             // together, including backgrounds and runs on different lines.
             builder
                 .commands
@@ -10949,6 +10948,35 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn inline_element_and_first_letter_opacity_cover_background_and_glyphs_together() {
+        // CSS Pseudo 4 #first-letter-styling, CSS Color 4 #transparency.
+        for (markup, selector) in [("<span>XX</span>", "span"), ("X", "p::first-letter")] {
+            let source = format!(
+                r#"<!doctype html><style>
+                body {{margin:0;background:white}}
+                p {{font:32px/48px monospace;margin:0}}
+                {selector} {{background:red;color:black;opacity:0.5}}
+                </style><p>{markup}</p>"#
+            );
+            let pixel = render_pixels(&source);
+            let mut ink = false;
+            let mut bg = false;
+            for y in 0..48 {
+                for x in 0..16 {
+                    let [r, g, b] = pixel(x, y);
+                    assert!(
+                        g >= 125 && b >= 125,
+                        "{selector} composited twice at {x},{y}"
+                    );
+                    bg |= r == 255 && g < 132;
+                    ink |= r < 132 && g < 132;
+                }
+            }
+            assert!(ink && bg, "missing {selector} ink={ink}, background={bg}");
+        }
     }
 
     #[test]

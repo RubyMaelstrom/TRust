@@ -386,6 +386,13 @@ where
         unsafe { (hook.call)(hook.data, step) }
     }
 
+    /// Whether this handle is on the stack of open elements. Embedders
+    /// processing HTML internal resource links must distinguish this
+    /// from GC reachability via e.g. the list of active formatting elements.
+    pub fn is_open_element(&self, node: &Handle) -> bool {
+        self.open_elems.borrow().iter().any(|e| self.sink.same_node(e, node))
+    }
+
     /// Call the `Tracer`'s `trace_handle` method on every `Handle` in the tree builder's
     /// internal state. This is intended to support garbage-collected DOMs.
     pub fn trace_handles(&self, tracer: &dyn Tracer<Handle = Handle>) {

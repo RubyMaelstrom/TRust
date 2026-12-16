@@ -462,7 +462,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #update-the-rendering ("filter non-renderable documents"): a
         // hidden Document gets no rendering update, nor do its descendants'.
         if (documentVisibility === "hidden") return;
-        records.push([trust, active]);
+        if (!renderBlockingDelay()) records.push([trust, active]);
         for (const child of renderingChildren()) {
             const frame = childRenderingFrames.get(child);
             child.collectRenderingDocuments(records,
@@ -11419,7 +11419,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // as omitting relList entirely. The arrays are private and shared by all
     // same-kind elements; DOMTokenList still owns the live rel attribute.
     const LINK_REL_SUPPORTED = [
-        "dns-prefetch", "modulepreload", "preconnect", "prefetch", "preload", "stylesheet",
+        "dns-prefetch", "expect", "modulepreload", "preconnect", "prefetch", "preload", "stylesheet",
     ];
     const HYPERLINK_REL_SUPPORTED = ["noopener", "noreferrer", "opener"];
     function elementTokenList(element, name, slot) {
@@ -26305,9 +26305,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // style element of this Document waits for its new sheet's critical
     // subresources.
     function takeStyleBlockUpdates() {
-        const ids = cssOp("style-updates", "");
-        for (let i = 0; i < ids.length; i++) {
-            const element = wrap(ids[i]);
+        const updates = cssOp("style-updates", "");
+        for (let i = 0; i < updates.length; i++) {
+            const element = wrap(updates[i][0]);
             if (!element) continue;
             const type = messageApply(elementGetAttribute, element, ["type"]);
             if (!element.isConnected || element.ownerDocument !== g.document ||
@@ -26316,7 +26316,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 styleSheetWaits.delete(element);
                 continue;
             }
-            styleSheetWaits.set(element, { fire: true, queued: false });
+            styleSheetWaits.set(element, { fire: true, queued: false, version: updates[i][1] });
         }
     }
     // CSSOM's model of a sheet whose object exists (its rules may have
@@ -26381,7 +26381,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __queue_network_task(function () {
                 if (styleSheetWaits.get(element) !== wait) return;
                 styleSheetWaits.delete(element);
-                dispatch(element, createTrustedEvent(Event, state === "failed" ? "error" : "load"), false);
+                try {
+                    dispatch(element, createTrustedEvent(Event, state === "failed" ? "error" : "load"), false);
+                } finally {
+                    if (wait.version !== null)
+                        cssOp("style-settled", String(wait.version), String(nodeIds.get(element)));
+                }
             });
         }
     }
@@ -26397,6 +26402,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!styleSheetWaits.has(owner)) styleSheetWaits.set(owner, { fire: false, queued: false });
         checkStyleSheetWaits();
     }
+    trust.checkRenderStyles = function () {
+        takeStyleBlockUpdates();
+        checkStyleSheetWaits();
+    };
     function styleLoadTask() {
         takeStyleBlockUpdates();
         checkStyleSheetWaits();
@@ -44644,11 +44653,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         renderingNotBefore = absMs - agentTimeOffset;
         for (const childTrust of childWindowTrusts) childTrust.deferRenderingUntil(absMs);
     };
+    // HTML #render-blocking-mechanism. Timers and networking can
+    // satisfy a blocker, so suppress only rendering opportunities.
+    function renderBlockingDelay() {
+        return trust.readyState === "complete" ? 0 : __dom_render_delay(nodeIds.get(g.document));
+    }
     function animationFrameDeadline() {
-        // A hidden Document has no rendering opportunity: its callbacks wait.
-        if (documentVisibility === "hidden") return null;
-        return animationFrames.deadline === null ? null
-            : Math.max(animationFrames.deadline, renderingNotBefore);
+        if (documentVisibility === "hidden" || animationFrames.deadline === null) return null;
+        const delay = renderBlockingDelay();
+        return Math.max(animationFrames.deadline, renderingNotBefore, delay ? currentTime() + delay : -Infinity);
     }
     function ownNextDeadline() {
         let best = animationFrameDeadline();
@@ -61975,7 +61988,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const state = read(value);
         if (!state || (state.kind !== 'mark' && state.kind !== 'measure' &&
             state.kind !== 'resource' && state.kind !== 'navigation' &&
-            state.kind !== 'visibility-state' && state.kind !== 'largest-contentful-paint'))
+            state.kind !== 'visibility-state' && state.kind !== 'paint' && state.kind !== 'largest-contentful-paint'))
             throw new TypeErrorCtor('Illegal PerformanceEntry invocation');
         return state;
     }
@@ -62140,6 +62153,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class PerformanceMeasure extends PerformanceEntry {
         constructor() { throw new TypeErrorCtor('Illegal constructor'); }
         get detail() { return requireKind(this,'measure').detail; }
+    }
+    // W3C Paint Timing #sec-PerformancePaintTiming and #sec-PaintTimingMixin.
+    // The host supplies rendering-update end times. It does not have an
+    // implementation-defined presentation time from a compositor.
+    class PerformancePaintTiming extends PerformanceEntry {
+        constructor() { throw new TypeErrorCtor('Illegal constructor'); }
+        get paintTime() { return requireKind(this,'paint').startTime; }
+        get presentationTime() { requireKind(this,'paint'); return null; }
+        toJSON() {
+            const data = requireKind(this,'paint');
+            return {name:data.name,entryType:'paint',startTime:data.startTime,duration:0,
+                paintTime:data.startTime,presentationTime:null};
+        }
     }
     // Largest Contentful Paint #sec-largest-contentful-paint-interface,
     // f79fc4c8; Paint Timing #sec-PaintTimingMixin, 053f575b. These entry
@@ -62343,9 +62369,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Navigation Timing is Window-only; the supported list and observe()
     // filtering must agree in every global, including workers.
     const supportedTypes = freeze(worker ? ['mark','measure','resource']
-        : ['largest-contentful-paint','mark','measure','navigation','resource','visibility-state']);
+        : ['largest-contentful-paint','mark','measure','navigation','paint','resource','visibility-state']);
     const supported = type => type === 'mark' || type === 'measure' || type === 'resource' ||
-        (!worker && (type === 'navigation' || type === 'visibility-state' || type === 'largest-contentful-paint'));
+        (!worker && (type === 'navigation' || type === 'paint' || type === 'visibility-state' || type === 'largest-contentful-paint'));
     function observerOptions(value) {
         const input = dictionary(value);
         const bufferedValue = input == null ? undefined : input.buffered;
@@ -62478,12 +62504,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         [PerformanceResourceTiming,'PerformanceResourceTiming'],
         [PerformanceObserver,'PerformanceObserver'],[PerformanceObserverEntryList,'PerformanceObserverEntryList']]) installInterface(C,name);
     if (!worker) {
+        installInterface(PerformancePaintTiming,'PerformancePaintTiming');
+        // The two paint types are reported at most once per Document.
+        // Their order and the registry's two-entry buffer are shared by
+        // Performance.getEntries* and buffered PerformanceObservers.
+        owner.paints = 0;
+        host.paintTimingDemand = function () {
+            return (owner.paints === 3 ? 0 : 1) | (owner.lcp.stopped ? 0 : 2);
+        };
+        host.recordPaintTiming = function (mask, at) {
+            if (owner.paints === 3) return;
+            const startTime = floor(at * 10) / 10 - owner.timeOrigin;
+            for (let bit=1; bit<=2; bit*=2) {
+                if (!(mask & bit) || (owner.paints & bit)) continue;
+                owner.paints |= bit;
+                const name = bit === 1 ? 'first-paint' : 'first-contentful-paint';
+                const entry = create(PerformancePaintTiming.prototype);
+                write(entry,{kind:'paint',name,startTime,duration:0});
+                queueEntry(owner,entry);
+            }
+        };
         installInterface(LargestContentfulPaint,'LargestContentfulPaint');
         owner.lcp = {document:null,stopped:false,seen:new SetCtor(),size:0,width:0,height:0,count:0};
         const seenHas = Function.prototype.call.bind(Set.prototype.has);
         const seenAdd = Function.prototype.call.bind(Set.prototype.add);
         host.stopLargestContentfulPaint = function () { owner.lcp.stopped = true; };
-        host.wantsLargestContentfulPaint = function () { return !owner.lcp.stopped; };
         host.recordLargestContentfulPaint = function (rows, at, documentId) {
             let lcp = owner.lcp;
             if (lcp.document !== documentId) {
@@ -62644,9 +62689,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!worker) {
             owner.lcp = {document:null,stopped:false,seen:new SetCtor(),size:0,width:0,height:0,count:0};
             owner.lcpDropped = 0;
+            owner.paints = 0;
             const remaining = [];
             for (let i=0;i<owner.entries.length;i++)
-                if (read(owner.entries[i]).kind !== 'largest-contentful-paint') append(remaining,owner.entries[i]);
+                if (read(owner.entries[i]).kind !== 'largest-contentful-paint' && read(owner.entries[i]).kind !== 'paint') append(remaining,owner.entries[i]);
             owner.entries = remaining;
         }
         installNavigation(data);

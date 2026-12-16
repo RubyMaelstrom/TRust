@@ -120,6 +120,7 @@ impl Dom {
             if let Some(canvas) = self.canvases.get_mut().remove(&id) {
                 into.canvases.get_mut().insert(id, canvas);
             }
+            self.render_blockers.forget(id);
             if self.started_scripts.remove(&id) {
                 into.started_scripts.insert(id);
             }

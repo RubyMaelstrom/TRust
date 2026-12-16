@@ -224,6 +224,7 @@ impl Dom {
             changed_popovers |= self.modal_dialogs.remove(&id);
             changed_popovers |= self.fullscreen_flags.remove(&id);
             self.started_scripts.remove(&id);
+            self.render_blockers.forget(id);
             self.slot_directory.take();
             self.document_orders.get_mut().clear();
             self.canvases.get_mut().remove(&id);

@@ -398,7 +398,7 @@ pub(crate) struct InlineBoxEntry {
     pub key: InlineBoxKey,
     /// Whether the box paints a background, border or shadow.
     pub decorated: bool,
-    /// Generated inline boxes with opacity below 1 establish a stacking
+    /// Inline boxes with opacity below 1 establish a stacking
     /// context without becoming atomic for layout (CSS Color 4 #transparency).
     pub opacity_group: Option<InlineOpacity>,
     /// Top and bottom padding plus border, which surround the box's content
@@ -1817,9 +1817,10 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 let tracked = key.filter(|_| !self.measuring).and_then(|key| {
                     let decorated = inline_box_decorated(self.dom, key, style);
                     let edge = |side: usize| self.bp_px(style, side);
-                    let opacity_group = (style.opacity < 1.0
-                        && matches!(key.1, Some(PseudoEl::Before | PseudoEl::After)))
-                    .then(|| InlineOpacity {
+                    // CSS Color 4 #transparency and CSS Pseudo 4
+                    // #first-letter-styling. Paint every translucent
+                    // inline box as a group without changing line layout.
+                    let opacity_group = (style.opacity < 1.0).then(|| InlineOpacity {
                         alpha: style.opacity,
                         z: if style.position.positioned() {
                             style.z_index.unwrap_or(0)

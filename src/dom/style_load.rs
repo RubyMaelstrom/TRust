@@ -190,6 +190,22 @@ impl Dom {
         {
             self.style_load.updates.push(id);
         }
+        if self.style_load.recording && self.tag_name(id) == Some("style") {
+            self.note_render_style(id);
+        }
+    }
+
+    /// A style update can have been recorded before the node was
+    /// connected. Determine blocking independently of deduplication.
+    pub(super) fn note_render_style(&self, id: NodeId) {
+        if self.style_load.recording
+            && !self.stream_style_open(id)
+            && crate::js::has_render_token(self, id)
+            && self.cssom_sheet_version(id).is_some()
+            && crate::js::resource_render_blocking(self, id, false, 0)
+        {
+            self.block_render_resource(id, render_blocking::Resource::Style, false);
+        }
     }
 
     /// The parser popped `style` element `id` off the stack of open elements.

@@ -1355,6 +1355,9 @@ struct ParserProgress {
     /// A child parser belongs to the current Document of its Window Realm.
     child_writers: std::collections::BTreeMap<(u64, usize), Rc<desktop::BufferedParser>>,
     child_destructive_writes: HashMap<u64, usize>,
+    /// Already delivered Paint Timing types, keyed by child Window and
+    /// checked against its current Document. No JS wrapper is retained.
+    child_paints: HashMap<u64, (usize, u8)>,
     /// One independently suspended tree builder per HTML WritableStream
     /// or detached Document writer. Their private slots own the token.
     fragments: HashMap<usize, (WeakHandle, Rc<desktop::BufferedParser>)>,
@@ -1969,6 +1972,7 @@ impl HostState {
     fn release_window_settings(&mut self, context: u64) {
         script_order::retire(self, context);
         desktop::retire_child_writer(self, context);
+        self.parser.child_paints.remove(&context);
         // HTML #destroy-a-document stops its players. An element adopted
         // into a different Window before teardown belongs to that Window.
         if self.media.has_element_state()
@@ -7681,6 +7685,7 @@ mod desktop {
         deferred: HashSet<usize>,
         ready: HashMap<usize, TrustJsHostTask>,
         render_blocking_scripts: HashSet<usize>,
+        awaiting_render: bool,
         /// Earliest presentation time while a live parser is parked.
         render_after: Option<Instant>,
         render_coalesce_until: Option<Instant>,
@@ -7711,6 +7716,7 @@ mod desktop {
                 deferred: HashSet::new(),
                 ready: HashMap::new(),
                 render_blocking_scripts: HashSet::new(),
+                awaiting_render: false,
                 render_after: None,
                 render_coalesce_until: None,
                 canonical_parser: None,
@@ -7756,17 +7762,21 @@ mod desktop {
                 .find(|&node| matches!(dom.tag_name(node), Some("body" | "frameset")))
         }
 
+        fn blocked_until(page: &TrustJsPage) -> Option<Instant> {
+            let state = page.engine.host::<HostState>()?;
+            let document = state.dom.borrow().document();
+            render_blocked_until(state, document)
+        }
+
         fn render_deadline(&self, page: &TrustJsPage) -> Option<Instant> {
             let deadline = self.render_after?;
             if self.events.is_none() || page.hidden {
                 return None;
             }
-            if self.canonical_parser.as_ref().is_some_and(|parser| {
-                page.engine
-                    .host::<HostState>()
-                    .is_some_and(|state| parser.has_render_blocking_sheet(state))
-            }) {
-                return None;
+            if self.canonical_parser.is_some()
+                && let Some(until) = Self::blocked_until(page)
+            {
+                return Some(deadline.max(until));
             }
             let dom = page.dom.borrow();
             if page.before_dom_content_loaded
@@ -7776,6 +7786,11 @@ mod desktop {
             {
                 return None;
             }
+            if self.canonical_parser.is_some() {
+                return Some(deadline);
+            }
+            // The prebuilt parser exposes future nodes behind a
+            // watermark. Only its script queue uses source positions.
             if self.html_document && Self::body(&dom).is_none() {
                 return None;
             }
@@ -8030,6 +8045,25 @@ mod desktop {
         ) -> Option<Ready> {
             let mut render_after_page_task = false;
             loop {
+                // HTML #update-the-rendering. An async script or dynamic
+                // sheet may block rendering past DOMContentLoaded. Yield
+                // to the initial presentation as soon as the last hold
+                // ends, even when a timer was what released it.
+                let style_task = self.canonical_parser.is_some() && {
+                    let dom = page.dom.borrow();
+                    dom.has_render_style(dom.document())
+                };
+                if style_task {
+                    call_trust(page, "checkRenderStyles", &[], "parser stylesheet update");
+                    start_style_import_fetches(page);
+                }
+                let render_limit = if self.awaiting_render {
+                    let limit = Self::blocked_until(page)?;
+                    start_style_import_fetches(page);
+                    Some(limit)
+                } else {
+                    None
+                };
                 if let Some(parser) = self.canonical_parser.as_ref() {
                     if parser.stopped() {
                         return None;
@@ -8063,7 +8097,10 @@ mod desktop {
                     self.render_after = Some(page.started + RENDER_INTERVAL);
                 }
                 if !self.maybe_publish_first_render(page)
-                    || (input.is_none() && !wait_for_author && !has_pending_host_work(page))
+                    || (input.is_none()
+                        && !wait_for_author
+                        && !has_pending_host_work(page)
+                        && !(style_task && trust_bool(page, "hasPlatformTask")))
                 {
                     return None;
                 }
@@ -8185,6 +8222,10 @@ mod desktop {
                 if let Some(deadline) = page.engine.next_atomics_wait_deadline() {
                     let atomics_wait = deadline.saturating_duration_since(Instant::now());
                     wait = Some(wait.map_or(atomics_wait, |wait| wait.min(atomics_wait)));
+                }
+                if let Some(limit) = render_limit {
+                    let remaining = limit.saturating_duration_since(Instant::now());
+                    wait = Some(wait.map_or(remaining, |wait| wait.min(remaining)));
                 }
                 if let Some(render_wait) = self.render_wait(page, input.as_deref()) {
                     if render_wait.is_zero() {
@@ -21024,6 +21065,7 @@ host_functions! {
     ("__dom_release_job_context", 1, host_release_job_context, []),
     ("__dom_load_injected_stylesheet", 1, guarded_load_injected_stylesheet, [0]),
     ("__dom_link_stylesheets_pending", 1, guarded_link_stylesheets_pending, [0]),
+    ("__dom_render_delay", 1, guarded_render_delay, [0]),
     ("__dom_preload_link", 1, guarded_preload_link, [0]),
     ("__dom_modulepreload_link", 1, guarded_modulepreload_link, [0]),
     ("__ws_open", 2, host_ws_open, []),
@@ -22414,6 +22456,7 @@ node_access_guards! {
     guarded_fetch_classic_script = host_fetch_classic_script, [0], Invalidate;
     guarded_load_injected_stylesheet = host_load_injected_stylesheet, [0], Invalidate;
     guarded_link_stylesheets_pending = host_link_stylesheets_pending, [0], Invalidate;
+    guarded_render_delay = host_render_delay, [0], Throw;
     guarded_preload_link = host_preload_link, [0], Invalidate;
     guarded_modulepreload_link = host_modulepreload_link, [0], Invalidate;
     guarded_title_element = host_title_element, [0], Invalidate;
@@ -27120,6 +27163,55 @@ fn discard_stylesheet_request(ctx: &mut Ctx<'_>, node: usize, kind: TrustJsResou
     }
 }
 
+/// HTML #render-blocked and #update-the-rendering. The presentation
+/// scheduler and the timer/rAF selector must consult the same blockers.
+/// A finite next wakeup also releases an unresponsive resource.
+fn render_blocked_until(state: &HostState, document: usize) -> Option<Instant> {
+    use crate::dom::render_blocking::Resource;
+    let dom = state.dom.borrow();
+    let limit = dom.render_blocking_limit(document)?;
+    let parser = if document == dom.document() {
+        state.parser.buffered.as_deref()
+    } else {
+        state
+            .parser
+            .child_writers
+            .iter()
+            .find_map(|(&(_, doc), p)| (doc == document).then_some(p.as_ref()))
+    };
+    let loading = parser.is_some_and(|p| p.parsing());
+    let blocked = dom.has_render_blocker(
+        document,
+        loading,
+        |node| parser.is_some_and(|p| p.has_open_element(node)),
+        |node, resource| match resource {
+            Resource::Script => true,
+            Resource::Stylesheet(serial) => state
+                .link_stylesheet_requests
+                .pending
+                .get(&node)
+                .is_some_and(|request| request.request == serial && request.is_current(&dom, node)),
+            // HTML #update-a-style-block releases the element at the
+            // end of the queued networking task, after load or error.
+            Resource::Style => dom.cssom_sheet_version(node).is_some(),
+        },
+    );
+    (blocked || (loading && dom.allows_render_blocking(document))).then_some(limit)
+}
+
+fn host_render_delay<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let document = host_arg_node(&dom.borrow(), args, 0);
+    let until = document.and_then(|doc| render_blocked_until(ctx.host::<HostState>()?, doc));
+    Ok(Value::Num(until.map_or(0., |at| {
+        at.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.
+    })))
+}
+
 fn host_link_stylesheets_pending<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -28768,6 +28860,28 @@ fn host_run_injected_script<'s>(
         );
         return Ok(Value::Undefined);
     }
+    if (has_src || module)
+        && let Some(state) = ctx.host::<HostState>()
+        && state.task_events.is_some()
+    {
+        let dom = state.dom.borrow();
+        if crate::js::resource_render_blocking(
+            &dom,
+            node_id,
+            parser_inserted,
+            state.parser.watermark,
+        ) {
+            let implicit = parser_inserted
+                && !module
+                && dom.attr(node_id, "async").is_none()
+                && dom.attr(node_id, "defer").is_none();
+            dom.block_render_resource(
+                node_id,
+                crate::dom::render_blocking::Resource::Script,
+                implicit,
+            );
+        }
+    }
     // HTML #prepare-the-script-element. Both async flags are sampled
     // now. A later attribute change must not reorder these requests.
     if (has_src || module)
@@ -28955,6 +29069,23 @@ fn load_stylesheet(ctx: &mut Ctx<'_>, node_id: usize, href: String, parser_inser
     let Some(request) = start_stylesheet_request(ctx, node_id) else {
         return;
     };
+    if let Some(state) = ctx.host::<HostState>()
+        && state.task_events.is_some()
+    {
+        let dom = state.dom.borrow();
+        if crate::js::resource_render_blocking(
+            &dom,
+            node_id,
+            parser_inserted,
+            state.parser.watermark,
+        ) {
+            dom.block_render_resource(
+                node_id,
+                crate::dom::render_blocking::Resource::Stylesheet(request),
+                parser_inserted,
+            );
+        }
+    }
     let prepared = if parser_inserted && !host_dom(ctx).borrow().is_style_pi(node_id) {
         let dom = host_dom(ctx);
         let mut dom = dom.borrow_mut();
@@ -32557,6 +32688,22 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 .host_mut::<HostState>()
                 .map(|state| state.dom_gc.resource_lease(node_id));
             let current = if let Some(state) = engine.host_mut::<HostState>() {
+                use crate::dom::render_blocking::Resource;
+                if matches!(
+                    kind,
+                    TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
+                ) {
+                    state
+                        .dom
+                        .borrow()
+                        .unblock_render_resource(node_id, Resource::Script);
+                } else if let Some(serial) = kind.stylesheet_request() {
+                    state
+                        .dom
+                        .borrow()
+                        .unblock_render_resource(node_id, Resource::Stylesheet(serial));
+                }
+
                 if kind.is_stylesheet() {
                     finish_stylesheet_load(state, context);
                 }
@@ -36879,6 +37026,16 @@ fn host_css_style<'s>(
     // HTML #update-a-style-block: `text` "on" starts recording style block
     // updates; otherwise the calling Realm takes those of its Documents'
     // style elements, in order.
+    if op == "style-settled" {
+        if let (Ok(id), Ok(version)) = (extra.parse::<usize>(), text.parse::<u64>()) {
+            let dom = host_dom(ctx);
+            let dom = dom.borrow();
+            if dom.is_valid(id) && dom.render_style_version(id) == Some(version) {
+                dom.unblock_render_resource(id, crate::dom::render_blocking::Resource::Style);
+            }
+        }
+        return Ok(ctx.string_from_engine_text("null"));
+    }
     if op == "style-updates" {
         let caller = ctx.host_job_context();
         let state = ctx.host_mut::<HostState>().expect("DOM host");
@@ -36901,6 +37058,12 @@ fn host_css_style<'s>(
             dom.restore_style_block_updates(others);
             mine
         };
+        // A listener can replace the sheet. Capture its version so
+        // completing the old task cannot release a new blocker.
+        let mine: Vec<_> = mine
+            .into_iter()
+            .map(|id| (id, dom.render_style_version(id)))
+            .collect();
         return Ok(ctx.string(serde_json::to_string(&mine).unwrap_or_else(|_| String::from("[]"))));
     }
     // A CSSOM-inserted @import whose sheet no fetch obtained yet: `text` is
@@ -56235,7 +56398,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 328, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 329, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -83215,6 +83378,85 @@ mod tests {
         })()"#
             ),
             "155:5:150"
+        );
+    }
+
+    #[test]
+    fn paint_timing_reports_the_first_painted_frame_and_first_content_only_once() {
+        let mut engine = platform_engine_with_body();
+        eval(&mut engine,r#"
+           globalThis.paintEntries=[];
+           new PerformanceObserver(list=>paintEntries.push(...list.getEntries())).observe({type:'paint'});
+           document.body.innerHTML='<div id="target" style="height:24px"></div>';
+           document.body.offsetHeight;
+        "#,"paint observer").unwrap();
+        let paint = |engine: &mut trust_js::Engine| {
+            let state = engine.host_mut::<HostState>().unwrap();
+            let layout = crate::layout2::lay_out_graphical(
+                &state.dom.borrow(),
+                &state.base,
+                state.viewport.get(),
+                &[],
+                &Default::default(),
+                &state.images.borrow(),
+            );
+            largest_contentful_paint::report(engine, &layout.paint);
+        };
+        paint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "performance.getEntriesByType('paint').length"),
+            "0"
+        );
+        eval(
+            &mut engine,
+            r#"
+            const target=document.getElementById('target');
+            target.style.backgroundColor='red';
+            target.innerHTML='<span style="opacity:0">hidden</span>';
+        "#,
+            "color only",
+        )
+        .unwrap();
+        paint(&mut engine);
+        paint(&mut engine);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "performance.getEntriesByType('paint').map(e=>e.name).join(',')"
+            ),
+            "first-paint"
+        );
+        eval(
+            &mut engine,
+            "target.style.color='transparent'; target.textContent='hello';",
+            "paintable text",
+        )
+        .unwrap();
+        paint(&mut engine);
+        paint(&mut engine);
+        assert_eq!(string_value(&mut engine, "paintEntries.length"), "0");
+        assert!(engine.scope(|cx| host_call_trust(cx, "runPerformanceTask", &[]).is_ok()));
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const [first,content]=paintEntries;
+            const seen=performance.getEntriesByType('paint');
+            if (paintEntries.length !== 2 || seen.length!==2 || seen[0]!==first || seen[1]!==content) return 'buffers';
+            if (!(content instanceof PerformanceEntry) || !(first instanceof PerformancePaintTiming)) return 'prototype';
+            if (first.startTime>content.startTime || first.duration!==0 || content.name!=='first-contentful-paint') return 'timing';
+            const json=content.toJSON();
+            if (json.presentationTime!==null || json.paintTime!==content.startTime || json.entryType!=='paint') return 'json';
+            let n=0;
+            try{ new PerformancePaintTiming() }catch(e){if(e instanceof TypeError)n++}
+            try{ PerformancePaintTiming.prototype.toJSON.call(performance.mark('test')) }catch(e){if(e instanceof TypeError)n++}
+            const observer=new PerformanceObserver(()=>{});
+            observer.observe({type:'paint',buffered:true});
+            if (observer.takeRecords()[1]!==content || n!==2) return 'identity';
+            return 'ok';
+        })()"#
+            ),
+            "ok"
         );
     }
 
