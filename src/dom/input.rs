@@ -4,6 +4,68 @@ use crate::input::{NumericInput, NumericType};
 
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
+// HTML #checkbox-state-(type=checkbox), dragging a switch thumb.
+// The switch's checkedness changes only through normal click activation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SwitchDrag {
+    node: NodeId,
+    checked: bool,
+    position: f32,
+}
+
+impl Dom {
+    pub(crate) fn begin_switch_drag(&mut self, node: NodeId) -> bool {
+        if self.switch_drag.is_some() || !self.switch_is_mutable(node) {
+            return false;
+        }
+        let checked = self.checkedness(node);
+        self.switch_drag = Some(SwitchDrag {
+            node,
+            checked,
+            position: u8::from(checked) as f32,
+        });
+        true
+    }
+
+    fn switch_is_mutable(&self, node: NodeId) -> bool {
+        self.is_valid(node)
+            && self.is_connected(node)
+            && self.attr(node, "switch").is_some()
+            && self.input_type(node) == "checkbox"
+            && !self.actually_disabled(node, "input")
+            && !self.is_inert(node)
+    }
+
+    pub(super) fn check_switch_drag(&mut self) {
+        if let Some(drag) = self.switch_drag
+            && (!self.switch_is_mutable(drag.node) || self.checkedness(drag.node) != drag.checked)
+        {
+            self.preview_switch(drag.node, None);
+        }
+    }
+
+    pub(crate) fn switch_position(&self, node: NodeId) -> Option<f32> {
+        self.switch_drag
+            .filter(|drag| drag.node == node)
+            .map(|drag| drag.position)
+    }
+
+    /// Preview only the thumb. Keep the existing fragments and style.
+    pub(crate) fn preview_switch(&mut self, node: NodeId, preview: Option<f32>) -> bool {
+        let Some(drag) = self.switch_drag.filter(|drag| drag.node == node) else {
+            return false;
+        };
+        let preview = preview.filter(|p| p.is_finite()).map(|p| p.clamp(0., 1.));
+        self.switch_drag = preview.map(|position| SwitchDrag { position, ..drag });
+        if preview.unwrap_or_else(|| u8::from(drag.checked) as f32) != drag.position
+            && self.is_valid(node)
+        {
+            self.replaced_pixels_changed(node);
+        }
+        true
+    }
+}
+
 /// HTML #rules-for-parsing-integers. Keep the sign and the digit
 /// run separate so callers deciding only zero never need to convert
 /// an unbounded string to a machine integer.

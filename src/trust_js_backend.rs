@@ -34724,6 +34724,42 @@ fn host_input<'s>(
                 host_arg_node(&dom, args, 2).is_some_and(|other| dom.same_radio_group(id, other)),
             ));
         }
+        ("switch-begin", Some("input")) => {
+            drop(dom);
+            let number = |ctx: &mut Ctx<'s>, key: &str| {
+                ctx.member_get(&arg, key)
+                    .ok()
+                    .and_then(|v| v.as_num_opt())
+                    .unwrap_or_default() as f32
+            };
+            let point = crate::core::CssPoint::new(number(ctx, "0"), number(ctx, "1"));
+            let bounds = crate::render::CssRect::new(0., 0., number(ctx, "2"), number(ctx, "3"));
+            let handle = host_dom(ctx);
+            let mut dom = handle.borrow_mut();
+            if !dom.is_valid(id) {
+                return Ok(Value::Null);
+            }
+            let Some((vertical, travel)) =
+                crate::layout2::switch_thumb_drag(&dom, id, bounds, point)
+            else {
+                return Ok(Value::Null);
+            };
+            if !dom.begin_switch_drag(id) {
+                return Ok(Value::Null);
+            }
+            let checked = dom.checkedness(id);
+            drop(dom);
+            return Ok(ctx.make_array(vec![
+                Value::Bool(vertical),
+                Value::Num(f64::from(travel)),
+                Value::Bool(checked),
+            ]));
+        }
+        ("switch-preview", Some("input")) => {
+            return Ok(Value::Bool(
+                dom.preview_switch(id, arg.as_num_opt().map(|n| n as f32)),
+            ));
+        }
         ("checked-get", Some("input")) => return Ok(Value::Bool(dom.checkedness(id))),
         ("checked-dirty", Some("input")) => return Ok(Value::Bool(dom.checked_dirty(id))),
         ("checked-set", Some("input")) => {
@@ -43478,6 +43514,15 @@ mod tests {
         let epoch = engine.scope(|cx| host_dom(cx).borrow().epoch());
         eval(&mut engine, &hover, "move inside the same slider thumb").unwrap();
         assert_eq!(engine.scope(|cx| host_dom(cx).borrow().epoch()), epoch);
+    }
+
+    #[test]
+    fn checkbox_switch_thumb_gestures_use_native_click_activation() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(&mut engine, include_str!("fixtures/switch_input.mjs")),
+            "switch-input-ok"
+        );
     }
 
     #[test]

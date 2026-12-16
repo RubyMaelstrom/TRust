@@ -3637,6 +3637,78 @@ fn checkable_control(dom: &Dom, node: NodeId) -> Option<Option<CheckableWidget>>
     Some((!disabled("appearance") && !disabled("-webkit-appearance")).then_some(widget))
 }
 
+fn checkable_content(dom: &Dom, node: NodeId, border_box: CssRect, vp: Vp) -> Option<CssRect> {
+    let style = super::style::BoxStyle::of(dom, node, vp);
+    let edge = |side: usize| {
+        style.border[side]
+            + style.padding[side]
+                .resolve(Some(border_box.width))
+                .unwrap_or(0.)
+    };
+    let (top, right, bottom, left) = (edge(0), edge(1), edge(2), edge(3));
+    let width = border_box.width - left - right;
+    let height = border_box.height - top - bottom;
+    (width > 0. && height > 0.)
+        .then(|| CssRect::new(border_box.x + left, border_box.y + top, width, height))
+}
+
+/// The same track, thumb and displacement for paint and pointer input.
+struct SwitchGeometry {
+    track: CssRect,
+    thumb: CssRect,
+    vertical: bool,
+    travel: f32,
+}
+
+fn switch_geometry(dom: &Dom, node: NodeId, content: CssRect, position: f32) -> SwitchGeometry {
+    let (vertical, reversed) = dom.inline_axis(node);
+    let (length, breadth) = if vertical {
+        (content.height, content.width)
+    } else {
+        (content.width, content.height)
+    };
+    // Retain distinct thumb positions even in a square CSS box.
+    let diameter = breadth.min(length * 0.6);
+    let inset = (breadth - diameter) / 2.;
+    let track = if vertical {
+        CssRect::new(content.x + inset, content.y, diameter, length)
+    } else {
+        CssRect::new(content.x, content.y + inset, length, diameter)
+    };
+    let travel = length - diameter;
+    let offset = travel * if reversed { 1. - position } else { position };
+    let thumb = CssRect::new(
+        track.x + if vertical { 0. } else { offset },
+        track.y + if vertical { offset } else { 0. },
+        diameter,
+        diameter,
+    );
+    SwitchGeometry {
+        track,
+        thumb,
+        vertical,
+        travel: if reversed { -travel } else { travel },
+    }
+}
+
+/// HTML #checkbox-state-(type=checkbox). Grab the thumb only, leaving
+/// presses on the track and CSS-only widgets to ordinary click handling.
+pub(crate) fn switch_thumb_drag(
+    dom: &Dom,
+    node: NodeId,
+    bounds: CssRect,
+    point: CssPoint,
+) -> Option<(bool, f32)> {
+    if checkable_control(dom, node) != Some(Some(CheckableWidget::Switch)) {
+        return None;
+    }
+    let (w, h) = dom.viewport_px();
+    let content = checkable_content(dom, node, bounds, Vp { w, h })?;
+    let geometry = switch_geometry(dom, node, content, u8::from(dom.checkedness(node)) as f32);
+    (geometry.thumb.contains(point) && geometry.travel.abs() > 0.)
+        .then_some((geometry.vertical, geometry.travel))
+}
+
 /// Fit the checkbox or radio into a centered square, or a switch along
 /// the control's inline axis. Colors follow the element's
 /// color scheme; a checked widget uses its accent color (CSS UI 4
@@ -3652,30 +3724,21 @@ fn paint_checkable_widget(
 ) {
     paint_cache::taint(paint_cache::Taint::Form);
     let dom = builder.dom;
-    let style = super::style::BoxStyle::of(
+    let Some(content) = checkable_content(
         dom,
         style_node,
+        border_box,
         Vp {
             w: builder.viewport_w,
             h: builder.viewport_h,
         },
-    );
-    let edge = |side: usize| {
-        style.border[side]
-            + style.padding[side]
-                .resolve(Some(border_box.width))
-                .unwrap_or(0.0)
-    };
-    let (top, right, bottom, left) = (edge(0), edge(1), edge(2), edge(3));
-    let width = border_box.width - left - right;
-    let height = border_box.height - top - bottom;
-    let side = width.min(height);
-    if side <= 0.0 {
+    ) else {
         return;
-    }
+    };
+    let side = content.width.min(content.height);
     let square = CssRect::new(
-        border_box.x + left + (width - side) / 2.0,
-        border_box.y + top + (height - side) / 2.0,
+        content.x + (content.width - side) / 2.0,
+        content.y + (content.height - side) / 2.0,
         side,
         side,
     );
@@ -3712,30 +3775,13 @@ fn paint_checkable_widget(
     let mut commands = Vec::new();
     match widget {
         CheckableWidget::Switch => {
-            // HTML #the-input-element-as-a-checkbox-and-radio-button-widgets.
-            // Retain distinct thumb positions even in a square CSS box.
-            let (vertical, reversed) = dom.inline_axis(style_node);
-            let length = if vertical { height } else { width };
-            let diameter = side.min(length * 0.6);
+            let position = dom
+                .switch_position(style_node)
+                .unwrap_or(u8::from(checked) as f32);
+            let SwitchGeometry { track, thumb, .. } =
+                switch_geometry(dom, style_node, content, position);
+            let diameter = thumb.width;
             let radius = diameter / 2.;
-            let track = CssRect::new(
-                border_box.x
-                    + left
-                    + if vertical {
-                        (width - diameter) / 2.
-                    } else {
-                        0.
-                    },
-                border_box.y
-                    + top
-                    + if vertical {
-                        0.
-                    } else {
-                        (height - diameter) / 2.
-                    },
-                if vertical { diameter } else { length },
-                if vertical { length } else { diameter },
-            );
             let fill = if checked {
                 accent
             } else {
@@ -3750,17 +3796,6 @@ fn paint_checkable_widget(
                 ),
                 brush: PaintBrush::Solid(faded(fill)),
             });
-            let offset = if checked ^ reversed {
-                length - diameter
-            } else {
-                0.
-            };
-            let thumb = CssRect::new(
-                track.x + if vertical { 0. } else { offset },
-                track.y + if vertical { offset } else { 0. },
-                diameter,
-                diameter,
-            );
             commands.push(DisplayCommand::Fill {
                 shape: circle_shape(inset(thumb, diameter * 0.115)),
                 brush: PaintBrush::Solid(faded(contrasting_mark(fill))),

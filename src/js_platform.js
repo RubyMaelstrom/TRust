@@ -7907,6 +7907,60 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return id === 1 && !!pointerInput.pending && pointerInput.pending.target === this;
         }
     };
+    // HTML #checkbox-state-(type=checkbox), dragging the switch thumb.
+    // The press snapshots travel along the widget's inline axis. Use
+    // top-level coordinates throughout, including after leaving a frame.
+    // Keep preview motion out of checkedness and the input/change stream.
+    function startSwitchDrag(target, point) {
+        if (htmlElementName(target)!=="input") return null;
+        const id=elementIdentity(target);
+        if (contentAttribute(id,"switch")===null) return null;
+        const sx=windowAttributes.scrollX, sy=windowAttributes.scrollY;
+        const box=__dom_rect(id,false,sx,sy);
+        if (!box) return null;
+        const origin=messageWindowState.pointerOrigin();
+        const grab=__dom_input(id,"switch-begin",[
+            point.x-origin.x-box[0]+(box[4]?0:sx),
+            point.y-origin.y-box[1]+(box[4]?0:sy),box[2],box[3]]);
+        if (!grab) return null;
+        const axis=grab[0]?"y":"x", travel=grab[1], checked=grab[2];
+        const start=point[axis];
+        let live=true, crossed=false;
+        function stop() {
+            if (!live) return false;
+            live=false;
+            return __dom_input(id,"switch-preview",null);
+        }
+        function progress(point) {
+            const delta=(point[axis]-start)/travel;
+            return checked ? -delta : delta;
+        }
+        return {
+            stop,
+            move(point) {
+                if (!live) return;
+                const distance=progress(point);
+                if (distance>=1) crossed=true;
+                live=__dom_input(id,"switch-preview",checked?1-distance:distance);
+            },
+            // Return true when this gesture replaces normal click targeting.
+            // A short movement that returns to the start is still a click.
+            release(point,init) {
+                if (!stop()) return false;
+                if (progress(point)<0.5) return crossed;
+                const origin=messageWindowState.pointerOrigin();
+                const clientX=point.x-origin.x, clientY=point.y-origin.y;
+                pointerInput.click={target,owner:trust,init:{
+                    ...init,view:g,clientX,clientY,pageX:clientX+windowAttributes.scrollX,
+                    pageY:clientY+windowAttributes.scrollY}};
+                return true;
+            }
+        };
+    }
+    function stopSwitchDrag() {
+        pointerInput.switchDrag?.stop();
+        pointerInput.switchDrag=null;
+    }
     function pointerClickTarget(down, up) {
         if (!down || !down.isConnected || !up || !up.isConnected) return null;
         const path = hoverPath(down);
@@ -7983,6 +8037,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             pointerInput.pending = null; processPointerCapture();
             pointerInput.downs.clear(); pointerInput.click = null;
+            stopSwitchDrag();
         }
         nativePointerPosition = null;
         lastPointerPosition = position; previousPointerMotion = position;
@@ -8018,6 +8073,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             pointerLockFailure(record, error);
             return;
         }
+        stopSwitchDrag();
         state.target = record.target; state.owner = trust; state.raw = record.raw;
         lockedButtons = pointerInput.buttons;
         pointerInput.pending = null;
@@ -8175,7 +8231,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             pointerInput.beforeButtons = pointerInput.buttons;
             pointerInput.buttons = pressed ? pointerInput.buttons | mask : pointerInput.buttons & ~mask;
             processPointerCapture();
-            if (pressed && button === 0) finishPointerRange(null, 0, null, true);
+            if (pressed && button === 0) {
+                finishPointerRange(null, 0, null, true);
+                stopSwitchDrag();
+            }
         }
         // UI Events #handle-native-mouse-down and #handle-native-mouse-up:
         // the target of a native button (`hitTest`) is the hit test at the
@@ -8198,13 +8257,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         const target = nonInertPointerTarget(id === null || id === undefined ? g.document.documentElement : wrap(id));
         if (!target) {
-            if (!pressed && button === 0) finishPointerRange(rangeNode, rangeSerial, null, true);
+            if (!pressed && button === 0) {
+                finishPointerRange(rangeNode, rangeSerial, null, true);
+                stopSwitchDrag();
+            }
             return false;
         }
         pointerInput.document = target.ownerDocument;
         pointerInput.lastTarget = target;
         if (pressed) notifyPointerActivation();
-        if (button === 0 && mediaControlsPress(target, x, y, pressed)) {
+        if (button === 0 && !pointerInput.switchDrag && mediaControlsPress(target, x, y, pressed)) {
             if (!pressed) finishPointerRange(rangeNode, rangeSerial, null, true);
             return true;
         }
@@ -8242,9 +8304,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             dispatch(target, mouse, false);
             canceled = mouse.defaultPrevented;
         }
-        if (pressed && button===0 && !canceled && rangeNode==null && buttons===1)
-            pointerInput.dragCandidate=pointerDragCandidate(target,textId,textOffset,modifiers,down.detail,
-                {x,y,screenX,screenY,modifiers,buttons});
+        if (pressed && button===0 && !canceled && rangeNode==null && buttons===1) {
+            pointerInput.switchDrag=startSwitchDrag(target,pointerInput.position);
+            if (!pointerInput.switchDrag)
+                pointerInput.dragCandidate=pointerDragCandidate(target,textId,textOffset,modifiers,down.detail,
+                    {x,y,screenX,screenY,modifiers,buttons});
+        }
         // A routed child press is focused by the top-level call, which moves
         // the focus chain into this navigable first (HTML focus update steps).
         if (pressed && !canceled && !routed && !pointerInput.dragCandidate?.range) trust.focusPage(id,selects && button === 0);
@@ -8260,12 +8325,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // primary press starts the user's selection gesture as its default
         // action; the release ends it at the pointer.
         if (selects && button === 0) {
-            if (pressed && !canceled && !pointerInput.rangeGesture && !pointerInput.dragCandidate?.pendingPress)
+            if (pressed && !canceled && !pointerInput.rangeGesture && !pointerInput.switchDrag && !pointerInput.dragCandidate?.pendingPress)
                 userSelectionPress(target, textId, textOffset, down ? down.detail : 1, modifiers);
             else if (!pressed) userSelectionRelease(textId, textOffset);
         }
         if (!pressed) {
-            const clickTarget = captured ? target : pointerClickTarget(down && down.target, target);
+            const handled = button===0 && pointerInput.switchDrag?.release(pointerInput.position,nativePointerPosition);
+            if (button===0) pointerInput.switchDrag=null;
+            if (handled) pointerInput.series=null;
+            const clickTarget = handled ? null : captured ? target : pointerClickTarget(down && down.target, target);
             pointerInput.downs.delete(button);
             if (clickTarget) {
                 pointerInput.series = {target:clickTarget, button, detail:down ? down.detail : 1,
@@ -8384,7 +8452,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         focus(target) { trust.focusPage(elementIdentity(target)); },
         activate:notifyPointerActivation,
         lightDismiss:runLightDismissActivities,
-        commonTarget:pointerClickTarget, rangeStart:startRangeGesture,
+        commonTarget:pointerClickTarget, rangeStart:startRangeGesture, switchStart:startSwitchDrag,
         click(target,init) { pointerInput.click={target,owner:trust,init}; },
         installLegacy(handler) { legacyMouseDispatcher=handler; },
     };
@@ -8475,6 +8543,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // canceled dragstart leaves that stream (and its capture) intact.
         if (!routed && motion && pointerInput.dragCandidate &&
             movePageDrag(sliderOwner,x,y,screenX,screenY,modifiers,false)) return true;
+        if (!routed && motion && (pointerInput.buttons & 1))
+            pointerInput.switchDrag?.move(pointerInput.position);
         const rangeGesture = pointerInput.rangeGesture;
         if (!routed && (pointerInput.buttons & 1) && rangeGesture
             && rangeGesture.node === rangeNode && rangeGesture.serial === rangeSerial)
@@ -32330,6 +32400,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.dragControlType=nativeClipboardControlType;
     function cancelPageDrag() {
+        stopSwitchDrag();
         pointerInput.dragCandidate=null;
         if (pointerInput.pageDrag) finishPageDrag(pointerInput.pageDrag,true);
     }

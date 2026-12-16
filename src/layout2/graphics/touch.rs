@@ -51,6 +51,24 @@ pub(super) fn record(builder: &mut Builder<'_>, node: NodeId, replaced: bool) {
     } else {
         crate::touch::TouchAction::Auto
     };
+    // Pointer Events #conforming-touch-behavior allows the UA to reserve
+    // motion on a widget's axis. Preserve every author pan restriction
+    // on the other axis, without changing the computed CSS property.
+    let action = if builder.dom.tag_name(node) == Some("input")
+        && builder.dom.attr(node, "switch").is_some()
+        && checkable_control(builder.dom, node) == Some(Some(CheckableWidget::Switch))
+        && !builder.dom.actually_disabled(node, "input")
+    {
+        let mut axes = action.axes();
+        axes[usize::from(builder.dom.inline_axis(node).0)] = crate::touch::PanAxis::None;
+        crate::touch::TouchAction::Pan {
+            x: axes[0],
+            y: axes[1],
+            pinch_zoom: action.pinch_zoom(),
+        }
+    } else {
+        action
+    };
     let scroll_container = builder.scroll_tree.axes(node).into_iter().any(|axis| axis);
     let document_root = builder.dom.is_document_element(node);
     if action != crate::touch::TouchAction::Auto || scroll_container || document_root {

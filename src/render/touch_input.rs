@@ -113,12 +113,14 @@ mod tests {
     use crate::touch::{PanGesture, PanUpdate};
 
     fn scene(dom: &crate::dom::Dom) -> Scene {
+        let base = url::Url::parse("https://touch.test/").unwrap();
+        let (forms, controls) = crate::http::extract_forms_arena(dom, &base, None);
         let layout = crate::layout2::lay_out_graphical(
             dom,
-            &url::Url::parse("https://touch.test/").unwrap(),
+            &base,
             crate::layout2::Viewport::new(400.0, 300.0),
-            &[],
-            &Default::default(),
+            &forms,
+            &controls,
             &Default::default(),
         );
         chromeless_scene(
@@ -137,6 +139,29 @@ mod tests {
             .expect("touch hit");
         assert_eq!(target.hit.node, dom.get_by_id("target").unwrap());
         PanGesture::new(point, Affine2d::IDENTITY, [true; 2], target.constraints)
+    }
+
+    #[test]
+    fn checkbox_switch_reserves_its_inline_axis_for_the_thumb() {
+        let doc = |css: &str| {
+            crate::dom::Dom::parse_document(&format!(
+                "<!doctype html><style>body{{margin:0}}input{{position:absolute;left:0;top:0;width:80px;height:80px;{css}}}</style><input id=target type=checkbox switch>"
+            ))
+        };
+        let permits = |dom: &crate::dom::Dom, x, y| {
+            matches!(
+                pan(dom, CssPoint::new(30., 30.)).update(CssPoint::new(x, y)),
+                PanUpdate::Scroll { started: true, .. }
+            )
+        };
+        let axes = |css| {
+            let dom = doc(css);
+            (permits(&dom, 10., 30.), permits(&dom, 30., 10.))
+        };
+        assert_eq!(axes(""), (false, true));
+        assert_eq!(axes("writing-mode:vertical-rl"), (true, false));
+        assert_eq!(axes("touch-action:pan-x"), (false, false));
+        assert_eq!(axes("appearance:none"), (true, true));
     }
 
     #[test]

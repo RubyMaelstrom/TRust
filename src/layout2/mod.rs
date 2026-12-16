@@ -55,9 +55,9 @@ mod flex;
 mod float;
 mod flow;
 mod graphics;
-pub(crate) use graphics::PaintCache;
 #[cfg(test)]
 pub(crate) use graphics::audit_read as paint_audit_read;
+pub(crate) use graphics::{PaintCache, switch_thumb_drag};
 mod grid;
 mod highlight;
 pub(crate) use grid::serialize_subgrid_rows;

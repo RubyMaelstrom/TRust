@@ -857,6 +857,9 @@ pub struct Dom {
     /// What a retained display-list consumer must re-derive
     /// (`dom/paint_journal.rs`).
     paint_journal: paint_journal::PaintJournal,
+    /// The primary pointer's live switch preview. This never contributes
+    /// to checkedness, constraint validation, cloning or submitted data.
+    switch_drag: Option<input::SwitchDrag>,
     /// The retained graphical paint of `layout2::paint_cache`, taken out
     /// while a paint uses it.
     pub(crate) paint_cache: RefCell<Option<Box<crate::layout2::PaintCache>>>,
@@ -1465,6 +1468,7 @@ impl Dom {
             window_names_epoch,
             style_value_epoch,
             paint_journal: _,
+            switch_drag: _,
             paint_cache,
             pending_style_invalidations,
             layout_cache,
@@ -2179,6 +2183,7 @@ impl Dom {
             window_names_epoch: 0,
             style_value_epoch: 0,
             paint_journal: paint_journal::PaintJournal::default(),
+            switch_drag: None,
             paint_cache: RefCell::new(None),
             pending_style_invalidations: invalidation::Pending::default(),
             layout_cache: RefCell::new(crate::layout2::LayoutCache::default()),
@@ -3568,6 +3573,13 @@ impl Dom {
         old_class: Option<&str>,
         custom_data_value_only: bool,
     ) {
+        // Observe transient changes too, e.g. disabled then enabled
+        // inside a single pointer listener, including on a fieldset.
+        if self.switch_drag.is_some()
+            && matches!(name, "type" | "checked" | "disabled" | "switch" | "inert")
+        {
+            self.check_switch_drag();
+        }
         if name.eq_ignore_ascii_case("id") {
             let consumers = self.svg_dirty_consumers(&[id], true);
             self.invalidate_layout_paths(consumers);
@@ -3798,6 +3810,9 @@ impl Dom {
     /// dirties the epoch but records no target and does NOT force a full relayout.
     /// `changed` names the inserted/removed nodes (empty when unknown).
     fn touch_content(&mut self, id: Option<NodeId>, changed: &[NodeId]) {
+        if self.switch_drag.is_some() {
+            self.check_switch_drag();
+        }
         // Every element-tree insertion, removal, replacement and adoption
         // passes this boundary. HTML #dom-window-nameditem's supported names
         // and their tree order change only when an inserted or removed subtree
