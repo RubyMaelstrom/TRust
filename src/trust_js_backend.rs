@@ -54185,8 +54185,14 @@ mod tests {
                     body.appendChild(opaque); __trust.hydrateFrames();
                     assert(window.declaredName === opaque.contentWindow &&
                         typeof frames.declaredName.postMessage === 'function', 'declared cross-origin child name');
-                    assert(frames.declaredName.document === null, 'named access preserves the contentWindow facade');
-                    opaque.__contentRealmWindow.name = 'blockedName';
+                    // HTML #crossoriginpropertyfallback excludes document.
+                    let denied;
+                    try { void frames.declaredName.document; } catch (e) { denied=e.name; }
+                    assert(denied === 'SecurityError', 'a named proxy preserves cross-origin access checks');
+                    // Change the name in the child itself. Its Window is
+                    // never exposed through private properties on the frame.
+                    opaque.src = "data:text/html," + encodeURIComponent("<script>window.name='blockedName'</script>");
+                    __trust.hydrateFrames();
                     assert(!('declaredName' in window), 'container name alone does not override the target name');
                     const later = document.createElement('iframe'); later.name = 'blockedName'; body.appendChild(later);
                     assert(!('blockedName' in window), 'first cross-origin target masks a later same-origin name');
@@ -77101,8 +77107,12 @@ mod tests {
                     const transfer = new DataTransfer();
                     transfer.items.add(new File(['a'], 'one.txt'));
                     transfer.items.add(new File(['bb'], 'two.txt'));
-                    up.files = transfer.files;
-                    out.push(up.files.length, up.files !== transfer.files, up.value);
+                    const assigned = transfer.files;
+                    up.files = assigned;
+                    out.push(up.files.length, up.files === assigned, up.value);
+                    transfer.items.clear();
+                    out.push(transfer.files.length, up.files.length, up.files[0].name,
+                        up.files !== assigned, up.files === up.files);
                     try { up.files = {}; } catch (e) { out.push(e.name); }
                     up.files = null;
                     out.push(up.files.length);
@@ -77117,7 +77127,7 @@ mod tests {
                     return out.join();
                 })()"#
             ),
-            "InvalidStateError,1,0,true,true,2,true,C:\\fakepath\\one.txt,TypeError,2,0,InvalidStateError,,"
+            "InvalidStateError,1,0,true,true,2,true,C:\\fakepath\\one.txt,0,2,one.txt,true,true,TypeError,2,0,InvalidStateError,,"
         );
         assert!(
             take_file_pickers(&mut engine).is_empty(),

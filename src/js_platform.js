@@ -24578,10 +24578,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         const disconnected = callbacks.disconnectedCallback, connected = callbacks.connectedCallback;
         if (!disconnected && !connected) return;
-        try {
-            if (disconnected) messageApply(disconnected, el, []);
-            if (connected) messageApply(connected, el, []);
-        } catch (e) { reportException(e, "connectedMoveCallback"); }
+        // Queue the pair as one callback behind earlier elements in
+        // shadow-including tree order, including when an ancestor has
+        // an explicit connectedMoveCallback.
+        ceEnqueue(el, "connectedMoveCallback", legacyMoveReaction, [disconnected, connected]);
+    }
+    function legacyMoveReaction(disconnected, connected) {
+        if (disconnected) messageApply(disconnected, this, []);
+        if (connected) messageApply(connected, this, []);
     }
     function setCustomElementDefined(el, defined) {
         const id = elementIdentity(el);

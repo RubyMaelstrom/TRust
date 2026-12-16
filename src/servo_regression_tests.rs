@@ -75,9 +75,12 @@ fn servo_audit_initial_blank_is_synchronous_complete_and_reused_only_once() {
         first.marker=42;
         frame.srcdoc='<body>first replacement</body>';__trust.hydrateFrames();
         if(frame.contentWindow!==first||frame.contentDocument===initial||first.marker!==42)throw Error('initial Window reuse');
-        const second=frame.contentDocument;
+        const second=frame.contentDocument, secondRealm=first.Object;
         frame.srcdoc='<body>second replacement</body>';__trust.hydrateFrames();
-        if(frame.contentWindow===first||frame.contentDocument===second||frame.contentWindow.marker!==undefined)throw Error('non-initial navigation reuses Window');
+        // HTML #the-windowproxy-exotic-object. The proxy is stable,
+        // while the wrapped Window and its Realm have changed.
+        if(frame.contentWindow!==first||first.document!==frame.contentDocument)throw Error('changed WindowProxy');
+        if(first.Object===secondRealm||frame.contentDocument===second||first.marker!==undefined)throw Error('non-initial navigation reuses Window');
         if(initial.readyState!=='complete')throw Error('retired initial Document readiness '+initial.readyState);
         globalThis.servoInitialProbe=()=>[initial.readyState,frame.contentDocument.readyState,loads].join('|');
         return 'initial-ok';
