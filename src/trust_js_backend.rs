@@ -32273,6 +32273,11 @@ fn host_form_named_items<'s>(
     let dom = handle.borrow();
     let mut items = Vec::new();
     if let Some(form) = host_arg_node(&dom, args, 0) {
+        if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true))) {
+            let nodes = dom.form_members(form, false);
+            drop(dom);
+            return Ok(host_ids_array(ctx, nodes));
+        }
         for node in dom.form_named_items(form) {
             let id = dom.attr(node, "id").unwrap_or("");
             let name = dom.attr(node, "name").unwrap_or("");
@@ -65003,6 +65008,54 @@ mod tests {
                 include_str!("fixtures/shadow_form_activation.mjs")
             ),
             "shadow-form-activation-ok"
+        );
+    }
+
+    #[test]
+    fn live_form_lists_include_upgraded_controls_and_reflect_moves_and_renames() {
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const html = document.appendChild(document.createElement("html"));
+                html.innerHTML = '<form><fieldset><x-check name="group"></x-check>' +
+                    '<input name="group" type=radio><input name="group" type=radio value=b>' +
+                    '<input type=image name=logo></fieldset></form>';
+                const form = document.querySelector("form"), fs = form.firstElementChild;
+                const all = form.elements, subset = fs.elements, group = all.group;
+                const log = [all.length, subset.length, group.length];
+                customElements.define("x-check", class extends HTMLElement {
+                    static formAssociated = true;
+                    constructor() {
+                        super();
+                        log.push(subset.length, group.length);
+                    }
+                });
+                const face = fs.firstElementChild;
+                const first = face.nextElementSibling, second = first.nextElementSibling;
+                const prop = Object.getOwnPropertyDescriptor(group, "0");
+                log.push(all.length, subset.length, group.length, group[0] === face,
+                    prop.enumerable && !prop.writable && prop.configurable,
+                    Object.keys(group).join(""), Object.keys(all).join(""),
+                    group instanceof NodeList && all instanceof HTMLCollection,
+                    Object.hasOwn(form, "group"), Object.hasOwn(all, "group"));
+                Object.defineProperty(first, "type", {get(){throw Error("author getter")}});
+                group.value = "on";
+                log.push(group.value, first.checked);
+                group.value = "b";
+                log.push(group.value, second.checked, first.checked);
+                second.name = "other";
+                log.push(group.length, !("2" in group), all.other === second);
+                document.implementation.createHTMLDocument().adoptNode(face);
+                log.push(group.length, group[0] === first, form.group === first, subset.length);
+                fs.append(face);
+                face.setAttribute("name", "moved");
+                log.push(group.length, form.moved === face, Object.getOwnPropertyNames(form).includes("moved"));
+                return log.join(",");
+            })()"#
+            ),
+            "3,3,2,3,2,4,4,3,true,true,012,0123,true,true,true,on,true,b,true,false,2,true,true,1,true,true,3,1,true,true"
         );
     }
 

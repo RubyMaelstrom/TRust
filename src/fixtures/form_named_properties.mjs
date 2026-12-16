@@ -67,6 +67,19 @@
     assert(form.picture===namedControl,'listed control precedes image fallback');
     namedControl.type='image';
     assert(form.picture===namedImage,'type mutation restores image fallback');
+    const secondImage = namedImage.cloneNode();
+    form.append(secondImage);
+    const pictures = form.picture;
+    assert(Object.getOwnPropertyDescriptor(form, 'picture').value === pictures, 'form group descriptor');
+    namedControl.type = 'text';
+    const copies = namedControl.cloneNode();
+    form.append(copies);
+    const texts = form.picture;
+    assert(pictures.length === 2 && pictures[0] === namedImage && texts[0] === namedControl,
+        'live image group keeps its original filter');
+    copies.remove(); namedControl.remove();
+    assert(texts.length === 0 && pictures.length === 2, 'empty live control group cannot become an image group');
+    secondImage.remove();
     const detached = document.createElement('form');
     detached.innerHTML = '<input name="detached"><input name="explicit" form="missing">';
     assert(detached.length === 2 && detached.explicit.form === detached, 'detached form tree uses ancestor association');

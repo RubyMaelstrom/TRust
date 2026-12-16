@@ -8117,19 +8117,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function listedFormControls(form) {
         if (!form) return [];
-        // DOM §4.2.10.1 gives NodeList indexed getters plus iterable methods,
-        // not Array.prototype.filter. Convert explicitly before applying the
-        // HTML form-owner predicate.
-        // HTML #dom-form-elements roots the collection at the form's root,
-        // not at the Window's document. Detached and shadow forms are live too.
-        return formTreeElements(form, "button,fieldset,input,object,output,select,textarea" + faceSelector())
-            .filter(function (el) {
-                // input[type=image] is form-associated but expressly excluded
-                // from HTMLFormElement.elements.
-                if (el.localName === "input" && String(el.type || "").toLowerCase() === "image") return false;
-                if (el.localName.includes("-") && !isFormAssociatedCustomElement(el)) return false;
-                return formOwner(el) === form;
-            });
+        // The native list includes form-associated custom elements from
+        // other realms; no selector construction or author property reads.
+        const ids = __dom_form_named_items(elementIdentity(form), true);
+        const controls = new Array(ids.length);
+        for (let i = 0; i < ids.length; ++i) controls[i] = wrap(ids[i]);
+        return controls;
     }
     // HTML #category-listed: form-associated custom elements are listed,
     // submittable and resettable; select them by their defined names.
@@ -20180,7 +20173,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         get elements() {
             return internalsFor(this).trustElements
-                || (internalsFor(this).trustElements = new HTMLFormControlsCollection(this));
+                || (internalsFor(this).trustElements = new HTMLFormControlsCollection(HTML_COLLECTION_TOKEN, this));
         }
         get length() { return this.elements.length; }
         // HTML #dom-form-checkvalidity: statically validate the constraints.
@@ -20242,10 +20235,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (formOwner(el) !== proxy) pastNames.delete(name);
             namesEpoch = epoch;
         }
-        function candidates(name) {
-            refreshNames();
-            return controlNames.get(name) || imageNames.get(name) || [];
-        }
         function prunePastNames() {
             refreshNames();
         }
@@ -20255,10 +20244,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // identity. Do not walk descendants until that wrapper is cached.
             if (elementIdentity(proxy) === undefined) return undefined;
             prunePastNames();
-            const list = candidates(name);
-            if (list.length > 1) return new RadioNodeList(RADIO_NODE_LIST_TOKEN, () => candidates(name));
-            if (list.length === 1) { pastNames.set(name, list[0]); return list[0]; }
-            return pastNames.get(name);
+            const images = !controlNames.has(name);
+            const list = (images ? imageNames : controlNames).get(name);
+            if (!list) return pastNames.get(name);
+            // HTML #dom-form-nameditem chooses a control or image list
+            // once. A held list does not switch when its last member
+            // leaves. Share the live object for this name in this epoch.
+            if (list.length > 1) {
+                const slots = internalsFor(list);
+                if (!slots.group) slots.group = new RadioNodeList(RADIO_NODE_LIST_TOKEN, () => {
+                    refreshNames();
+                    return (images ? imageNames : controlNames).get(name) || [];
+                });
+                return slots.group;
+            }
+            pastNames.set(name, list[0]);
+            return list[0];
         }
         function descriptor(property) {
             const index = nodeListArrayIndex(property);
@@ -20282,13 +20283,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             has(t, property) { return descriptor(property) !== undefined || Reflect.has(t, property); },
             getOwnPropertyDescriptor(t, property) { return descriptor(property); },
             ownKeys(t) {
-                const list = listedFormControls(proxy), keys = list.map((_, i) => String(i));
                 prunePastNames();
-                const elements = formTreeElements(proxy, "button,fieldset,input,object,output,select,textarea,img")
-                    .filter(el => formOwner(el) === proxy
-                        && !(el.localName === "input" && el.type === "image"));
-                for (const el of elements) {
-                    const names = [el.id, el.getAttribute("name")];
+                const keys = controls.map((_, i) => String(i));
+                const items = __dom_form_named_items(elementIdentity(proxy));
+                for (let i = 0; i < items.length; i += 4) {
+                    const el = wrap(items[i]);
+                    const names = [items[i+2], items[i+3]];
                     for (const [name, previous] of pastNames) if (previous === el) names.push(name);
                     for (const name of names) if (name && nodeListArrayIndex(name) < 0
                         && !Reflect.getOwnPropertyDescriptor(t, name) && !keys.includes(name)) keys.push(name);
@@ -27053,8 +27053,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function nodeListIndexedGetter(index) {
         return nodeListItem(nodeListData(this), index);
     }
-    function makeStaticNodeList(ids, epoch, connected, resolve = null) {
-        const target = Object.create(NodeList.prototype);
+    function makeStaticNodeList(ids, epoch, connected, resolve = null, prototype = NodeList.prototype) {
+        const target = Object.create(prototype);
         const data = {
             ids: ids,
             wrappers: new Array(ids.length),
@@ -27325,8 +27325,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     for (const name of ["length", "add", "remove", "selectedIndex"])
         Object.defineProperty(HTMLOptionsCollection.prototype, name, {enumerable: true});
     g.HTMLOptionsCollection = HTMLOptionsCollection;
-    function makeHTMLCollection(resolve) {
-        const target = new HTMLCollection(HTML_COLLECTION_TOKEN);
+    function makeHTMLCollection(resolve, target = new HTMLCollection(HTML_COLLECTION_TOKEN), getName = collectionNamedItem) {
         function named(property) {
             return typeof property === "string" && !Reflect.has(target, property)
                 && collectionNamedItem(resolve(), property) !== null;
@@ -27337,10 +27336,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const value = resolve()[index];
                 return value ? { value, writable: false, enumerable: true, configurable: true } : undefined;
             }
-            if (named(property)) return {
-                value: collectionNamedItem(resolve(), property),
-                writable: false, enumerable: false, configurable: true,
-            };
+            if (typeof property === "string" && !Reflect.has(target, property)) {
+                const value = getName(resolve(), property, resolve);
+                if (value !== null) return {value, writable: false, enumerable: false, configurable: true};
+            }
             return Reflect.getOwnPropertyDescriptor(target, property);
         }
         const proxy = new Proxy(target, {
@@ -27383,90 +27382,79 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         HTML_COLLECTION_DATA.set(proxy, resolve);
         return proxy;
     }
-    // WHATWG DOM/HTML collections are live, array-indexed legacy platform
-    // objects. Recompute membership at each observable operation so DOM moves,
-    // removals, and `form=id` reassociation are visible through an already-held
-    // collection object.
-    function collectionProxy(target) {
-        return shareInternals(new Proxy(target, {
-            get(t, p, r) {
-                if (typeof p === "string" && /^(0|[1-9][0-9]*)$/.test(p))
-                    return t.item(Number(p));
-                if (Reflect.has(t, p)) return Reflect.get(t, p, r);
-                if (typeof p === "string") {
-                    const named = t.namedItem(p);
-                    return named === null ? undefined : named;
-                }
-                return undefined;
-            },
-        }), target);
-    }
+    // HTML #radionodelist. It inherits NodeList's live indexed
+    // properties, including descriptors and enumeration, without a
+    // named getter. Recompute only after a mutation of the arena.
     const RADIO_NODE_LIST_TOKEN = {};
     class RadioNodeList extends NodeList {
-        constructor(token, resolve) {
+        constructor(token = undefined, resolve = undefined) {
             if (token !== RADIO_NODE_LIST_TOKEN) throw new TypeError("Illegal constructor");
-            // NodeList has no public constructor. Allocate this live subtype
-            // without invoking that deliberately throwing constructor.
-            const list = Object.create(new.target.prototype);
-            internalsFor(list).resolve = resolve;
-            return collectionProxy(list);
-        }
-        get length() { return internalsFor(this).resolve().length; }
-        item(index) {
-            index = Number(index);
-            return Number.isInteger(index) && index >= 0 ? (internalsFor(this).resolve()[index] || null) : null;
+            const ids = () => {
+                const elements = resolve();
+                const result = new Array(elements.length);
+                for (let i=0; i<elements.length; ++i) result[i] = elementIdentity(elements[i]);
+                return result;
+            };
+            const list = makeStaticNodeList(ids(), __dom_epoch(), undefined, ids, new.target.prototype);
+            nodeListData(list).radio = true;
+            return list;
         }
         get value() {
-            for (const el of internalsFor(this).resolve()) {
-                if (el.localName === "input" && String(el.type).toLowerCase() === "radio" && el.checked)
-                    return el.value;
+            const data = nodeListData(this);
+            if (!data.radio) throw new TypeError("Illegal invocation");
+            for (const id of data.ids) {
+                if (__dom_input(id, "type", null) === "radio" && __dom_input(id, "checked-get", null))
+                    return __dom_get_attr(id, "value") ?? "on";
             }
             return "";
         }
         set value(value) {
-            value = String(value);
-            for (const el of internalsFor(this).resolve()) {
-                if (el.localName === "input" && String(el.type).toLowerCase() === "radio" && el.value === value) {
-                    el.checked = true;
+            if (!nodeListData(this).radio) throw new TypeError("Illegal invocation");
+            value = domString(value);
+            for (const id of nodeListData(this).ids) {
+                if (__dom_input(id, "type", null) === "radio" && (__dom_get_attr(id, "value") ?? "on") === value) {
+                    __dom_input(id, "checked-set", [true, true]);
                     return;
                 }
             }
         }
-        // The iteration methods are NodeList's (%Array.prototype.*%).
         get [Symbol.toStringTag]() { return "RadioNodeList"; }
     }
-    function formControlsList() { return listedFormControls(internalsFor(this).form); }
+    const formControlCollections = privateSlots();
+    function namedControls(list, name, resolve) {
+        if (name === "") return null;
+        const match = el => {
+            const id = elementIdentity(el);
+            return __dom_get_attr(id, "id") === name || __dom_get_attr(id, "name") === name;
+        };
+        let first = null;
+        for (const element of list) {
+            if (!match(element)) continue;
+            if (first) return new RadioNodeList(RADIO_NODE_LIST_TOKEN, () => resolve().filter(match));
+            first = element;
+        }
+        return first;
+    }
     class HTMLFormControlsCollection extends HTMLCollection {
-        constructor(form) {
+        constructor(token = undefined, form = undefined) {
+            if (token !== HTML_COLLECTION_TOKEN) throw new TypeError("Illegal constructor");
             super(HTML_COLLECTION_TOKEN);
-            internalsFor(this).form = form;
-            const proxy = collectionProxy(this);
-            const resolve = () => listedFormControls(form);
-            HTML_COLLECTION_DATA.set(this, resolve);
-            HTML_COLLECTION_DATA.set(proxy, resolve);
+            let epoch, current;
+            const resolve = () => {
+                const version = __dom_epoch();
+                if (epoch !== version) { current = listedFormControls(form); epoch = version; }
+                return current;
+            };
+            const proxy = makeHTMLCollection(resolve, this, namedControls);
+            formControlCollections.set(proxy, resolve);
             return proxy;
         }
-        get length() { return formControlsList.call(this).length; }
-        item(index) {
-            index = Number(index);
-            return Number.isInteger(index) && index >= 0 ? (formControlsList.call(this)[index] || null) : null;
-        }
         namedItem(name) {
-            name = String(name);
-            if (name === "") return null;
-            const form = internalsFor(this).form;
-            const matches = function () {
-                return listedFormControls(form).filter(function (el) {
-                    return el.id === name || el.getAttribute("name") === name;
-                });
-            };
-            const list = matches();
-            if (!list.length) return null;
-            if (list.length === 1) return list[0];
-            return new RadioNodeList(RADIO_NODE_LIST_TOKEN, matches);
+            const resolve = formControlCollections.get(this);
+            if (!resolve || arguments.length === 0) throw new TypeError("Illegal invocation");
+            name = domString(name);
+            return namedControls(resolve(), name, resolve);
         }
-        // HTMLCollection's @@iterator (%Array.prototype.values%) applies;
-        // HTMLCollection has no forEach.
         get [Symbol.toStringTag]() { return "HTMLFormControlsCollection"; }
     }
     // DOM §4.9.1 #interface-namednodemap: the element's live [SameObject]
@@ -28004,12 +27992,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parent = parentElementOf(this);
         return parent && htmlElementName(parent) === "fieldset" ? formOwner(parent) : null;
     }});
-    // HTML #category-listed, for a fieldset's elements collection.
-    function isListedElement(el) {
-        const name = htmlElementName(el);
-        return ["button", "fieldset", "input", "object", "output", "select", "textarea"].includes(name) ||
-            isFormAssociatedCustomElement(el);
-    }
     function descendantElements(root, selector, keep) {
         const query = __dom_query(nodeIds.get(root), selector, false);
         const ids = query ? query[0] : [];
@@ -28025,8 +28007,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #dom-fieldset-elements: the listed descendants ([SameObject]).
         elements: {configurable: true, enumerable: true, get() {
             requireHTMLInterface(this, ["fieldset"]);
-            return elementCollection(this, "elements", () =>
-                descendantElements(this, "button,fieldset,input,object,output,select,textarea" + faceSelector(), isListedElement));
+            return elementCollection(this, "elements", () => listedFormControls(this));
         }},
     });
     // HTML #the-output-element: the value mode and default value override.

@@ -4835,6 +4835,11 @@ impl Dom {
         if !self.is_valid(root) {
             return;
         }
+        // The published-tree fast path also avoids allocating a traversal
+        // stack for each same-document append or reorder.
+        if self.ce_registries.adoptions.is_some() && self.nodes[root].owner_document == document {
+            return;
+        }
         let inert = self.is_template_contents_owner(document);
         let mut stack = vec![(root, document, inert)];
         while let Some((id, document, inert)) = stack.pop() {
@@ -11716,28 +11721,40 @@ impl Dom {
     /// The JS legacy platform object retains liveness and its past-names map;
     /// this walk reads native names/ownership without invoking author getters.
     pub(crate) fn form_named_items(&self, form: NodeId) -> Vec<NodeId> {
-        let scope = self.tree_scope(form);
-        self.descendants(scope)
-            .filter(|&node| {
-                let tag = self.tag_name(node);
-                matches!(
-                    tag,
-                    Some(
-                        "button"
-                            | "fieldset"
-                            | "input"
-                            | "object"
-                            | "output"
-                            | "select"
-                            | "textarea"
-                            | "img"
-                    )
-                ) && self.namespace_uri(node) == Some("http://www.w3.org/1999/xhtml")
-                    && !(tag == Some("input") && self.input_type(node) == "image")
-                    && self.tree_scope(node) == scope
-                    && self.form_owner(node) == Some(form)
-            })
-            .collect()
+        self.form_members(form, true)
+    }
+
+    /// HTML #dom-form-elements, #dom-form-nameditem and
+    /// #dom-fieldset-elements. A pre-customized element is not listed
+    /// until its constructor has completed successfully.
+    pub(crate) fn form_members(&self, container: NodeId, include_images: bool) -> Vec<NodeId> {
+        let fieldset = self.tag_name(container) == Some("fieldset");
+        let scope = if fieldset {
+            container
+        } else {
+            self.tree_scope(container)
+        };
+        let view = self.style_view();
+        let mut descendants = self.descendants(scope);
+        std::iter::from_fn(|| {
+            descendants
+                .next_skipping_children(|node| matches!(self.nodes[node].data, NodeData::Document))
+        })
+        .filter(|&node| {
+            let tag = self.tag_name(node);
+            (matches!(
+                tag,
+                Some("button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea")
+            ) || (include_images && tag == Some("img"))
+                || self
+                    .element_states
+                    .get(&node)
+                    .is_some_and(|state| state.form_associated))
+                && self.is_html_element(node)
+                && (fieldset || !(tag == Some("input") && self.input_type(node) == "image"))
+                && (fieldset || view.form_owner(node) == Some(container))
+        })
+        .collect()
     }
 
     /// HTML #dom-window-nameditem / #document-tree-child-browsing-context.
