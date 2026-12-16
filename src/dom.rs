@@ -3729,9 +3729,8 @@ impl Dom {
     /// (a fresh leaf node) pays one tag check; only subtree attaches walk,
     /// early-exiting on the first sheet element found.
     fn note_tree_style_mutation(&mut self, parent: Option<NodeId>, child: NodeId) {
-        if let Some(parent) = parent.filter(|&id| self.tag_name(id) == Some("style")) {
-            self.reset_cssom_sheet(parent);
-        }
+        // This hook runs before relinking. Update a style block after
+        // its new children and its new node document are observable.
         let styled = parent.is_some_and(|parent| self.tree_mutation_changes_style(parent, child));
         if styled && let Some(scope) = parent {
             if self.touch_adopted_trees(scope, &[child]) {
@@ -3740,7 +3739,7 @@ impl Dom {
             let mut stack = vec![child];
             while let Some(node) = stack.pop() {
                 if matches!(self.tag_name(node), Some("style" | "link")) {
-                    self.reset_cssom_sheet(node);
+                    self.disassociate_sheet(node);
                 }
                 self.push_composed_children(node, &mut stack);
             }
@@ -3834,6 +3833,15 @@ impl Dom {
     /// dirties the epoch but records no target and does NOT force a full relayout.
     /// `changed` names the inserted/removed nodes (empty when unknown).
     fn touch_content(&mut self, id: Option<NodeId>, changed: &[NodeId]) {
+        self.touch_content_with_style(id, changed, true);
+    }
+
+    fn touch_content_with_style(
+        &mut self,
+        id: Option<NodeId>,
+        changed: &[NodeId],
+        update_style: bool,
+    ) {
         if self.switch_drag.is_some() {
             self.check_switch_drag();
         }
@@ -3854,7 +3862,7 @@ impl Dom {
             self.window_names_epoch = self.window_names_epoch.wrapping_add(1);
         }
         if let Some(parent) = id {
-            if self.tag_name(parent) == Some("style") {
+            if update_style && self.tag_name(parent) == Some("style") {
                 self.reset_cssom_sheet(parent);
             }
             self.invalidate_structure(parent, changed);
@@ -4999,6 +5007,16 @@ impl Dom {
             }
             if previous != document && !inert {
                 self.note_adopted_image(id);
+                // DOM #concept-node-adopt changes the context in which
+                // HTML applies the attribute. Preserve actual CSSOM
+                // declarations on adoption, including their updating flag.
+                if !self.properties.content_policies.is_empty()
+                    && self.get_attribute_ns(id, None, "style").is_some()
+                    && self.cssom_inline.get(&id).is_none_or(Vec::is_empty)
+                {
+                    self.cssom_inline.remove(&id);
+                    self.check_style_attribute(id);
+                }
             }
             // Push light children last-to-first, then the shadow root,
             // so the stack visits shadow-including tree order.
@@ -5414,7 +5432,7 @@ impl Dom {
             self.note_tree_style_mutation(parent, id);
             self.invalidate_style_subtree(id, true);
         }
-        self.touch_content(parent, &[id]);
+        self.touch_content_with_style(parent, &[id], false);
         if let Some(prev) = prev {
             self.nodes[prev].next_sibling = next;
         }
@@ -5435,6 +5453,9 @@ impl Dom {
         n.next_sibling = None;
         if let Some(parent) = parent {
             self.reset_separated_forms(id);
+            if self.tag_name(parent) == Some("style") {
+                self.reset_cssom_sheet(parent);
+            }
             self.remove_disconnected_blockers();
             self.radio_tree_changed(id);
             self.select_tree_changed(id, select::Change::Remove);
@@ -5716,16 +5737,13 @@ impl Dom {
         }
 
         if style_changed {
-            if self.tag_name(parent) == Some("style") {
-                self.reset_cssom_sheet(parent);
-            }
             let mut stack: Vec<_> = self
                 .child_iter(parent)
                 .chain(new_children.iter().copied())
                 .collect();
             while let Some(node) = stack.pop() {
                 if matches!(self.tag_name(node), Some("style" | "link")) {
-                    self.reset_cssom_sheet(node);
+                    self.disassociate_sheet(node);
                 }
                 self.push_composed_children(node, &mut stack);
             }
@@ -5817,6 +5835,9 @@ impl Dom {
         self.nodes[parent].last_child = previous;
 
         if style_changed {
+            if self.tag_name(parent) == Some("style") {
+                self.reset_cssom_sheet(parent);
+            }
             self.touch_style_at(parent);
         } else if text_only {
             self.touch_text(
@@ -6152,7 +6173,11 @@ impl Dom {
     fn inline_style_attr(&self, id: NodeId) -> Option<&str> {
         #[cfg(test)]
         crate::layout2::paint_audit_read(id, "attr");
-        style_view::NodesRef::new(&self.nodes).inline_style_attr(id)
+        let raw = style_view::NodesRef::new(&self.nodes).inline_style_attr(id)?;
+        if !raw.is_empty() && self.cssom_inline.get(&id).is_some_and(Vec::is_empty) {
+            return None;
+        }
+        Some(raw)
     }
 
     /// Whether `attr` finds any of `names`, in one pass over the element's
@@ -6549,6 +6574,11 @@ impl Dom {
             if form_attribute {
                 self.reset_form_attribute(id);
                 self.refresh_input_form_reference(id);
+            }
+            if invalidated_attribute.eq_ignore_ascii_case("style")
+                && !self.properties.content_policies.is_empty()
+            {
+                self.check_style_attribute(id);
             }
             if sheet_el {
                 self.note_cssom_sheet_attribute(id, invalidated_attribute);
@@ -13405,7 +13435,7 @@ impl Dom {
                 });
             return !disabled && (media.trim().is_empty() || self.media_matches_for(id, media));
         }
-        if self.stream_style_open(id) {
+        if self.stream_style_open(id) || self.style_block_denied(id) {
             return false;
         }
         let eligible = match self.tag_name(id) {
@@ -13444,7 +13474,9 @@ impl Dom {
     pub(crate) fn inline_stylesheets(&self) -> Vec<String> {
         self.shadow_including_subtree(self.document())
             .into_iter()
-            .filter(|&id| self.tag_name(id) == Some("style"))
+            .filter(|&id| {
+                self.tag_name(id) == Some("style") && self.cssom_sheet_version(id).is_some()
+            })
             .map(|id| self.text_content(id))
             .collect()
     }
@@ -14936,6 +14968,16 @@ impl Dom {
         }
         if is_element {
             self.clone_element_registry(id, copy, registries);
+            // CSSOM-authored declarations are cloned as declarations.
+            // Rechecking their attribute serialization as authored markup
+            // would deactivate an allowed block or revive a denied one.
+            if let Some(declarations) = self.cssom_inline.get(&id).cloned() {
+                self.cssom_inline.insert(copy, declarations);
+            } else if !self.properties.content_policies.is_empty()
+                && self.get_attribute_ns(copy, None, "style").is_some()
+            {
+                self.check_style_attribute(copy);
+            }
         }
         if let Some(value) = self.input_values.get(&id).cloned() {
             self.input_values.insert(copy, value);
@@ -15575,10 +15617,7 @@ impl Dom {
             self.details_entered_tree(node);
             match self.tag_name(node) {
                 Some("link") => self.process_render_link(node),
-                Some("style") => {
-                    self.register_sheet_title(node);
-                    self.note_render_style(node);
-                }
+                Some("style") => self.note_style_block_update(node),
                 _ => {}
             }
             self.note_property_url(node, None);
@@ -17207,6 +17246,15 @@ impl Dom {
             if name
                 .get(..11)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-trust-"))
+            {
+                continue;
+            }
+            // A presentation snapshot can be parsed again during image
+            // relayout. Never turn a policy-rejected content attribute
+            // into active CSS in that fresh, presentation-only arena.
+            if is_inline_style_attribute(&a.name)
+                && !a.value.is_empty()
+                && self.cssom_inline.get(&id).is_some_and(Vec::is_empty)
             {
                 continue;
             }
@@ -31000,7 +31048,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         if flags.mathml_annotation_xml_integration_point {
             self.integration_points.borrow_mut().insert(node);
         }
-        if flags.had_duplicate_attributes && dom.tag_name(node) == Some("script") {
+        if flags.had_duplicate_attributes
+            && matches!(dom.tag_name(node), Some("script" | "style" | "link"))
+        {
             dom.update_control_state(node, |state| state.duplicate_attributes = true);
         }
         if let Some(value) = is {
@@ -31009,14 +31059,25 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         if let Some(effects) = &self.live_effects {
             dom.nodes[node].owner_document = effects.document;
             effects.created.set(Some(node));
+            // HTML #update-a-style-block runs once the parser pops
+            // the element. A partial text token cannot be hash-checked.
+            if effects.fragment.is_none() && dom.tag_name(node) == Some("style") {
+                dom.begin_stream_style(node);
+            }
         }
         if keep_registry_null {
             dom.mark_registry_boundary(node);
         }
+        if !dom.properties.content_policies.is_empty()
+            && dom.get_attribute_ns(node, None, "style").is_some()
+        {
+            dom.check_style_attribute(node);
+        }
         // #extract-error-information applies equally to a buffered document
         // and to one that yielded to the page actor between parser tokens.
-        if dom.tag_name(node) == Some("script")
-            && (dom.script_source(node).is_none() || !dom.content_policies(node).is_empty())
+        if (dom.tag_name(node) == Some("script")
+            && (dom.script_source(node).is_none() || !dom.content_policies(node).is_empty()))
+            || (dom.tag_name(node) == Some("style") && !dom.content_policies(node).is_empty())
         {
             let line = self.current_line.get().clamp(1, u32::MAX as u64) as u32;
             dom.update_control_state(node, |s| s.script_line = line);
@@ -34677,6 +34738,32 @@ mod tests {
 
         dom.set_attr(print, "media", "print");
         assert_eq!(dom.computed_display(target).as_deref(), Some("block"));
+    }
+
+    #[test]
+    fn inline_style_policy_keeps_blocked_attributes_out_of_presentation_relayout() {
+        let mut dom = Dom::parse_document("<p id=probe>text</p>");
+        let id = dom.get_by_id("probe").unwrap();
+        let document = dom.document();
+        dom.add_content_policies(
+            document,
+            vec![crate::http::embedding::ContentPolicy::meta("style-src 'none'").unwrap()],
+        );
+        dom.set_attr(id, "style", "color:red!important; display:none");
+        assert_eq!(
+            dom.attr(id, "style"),
+            Some("color:red!important; display:none")
+        );
+        assert_eq!(dom.cssom_attribute_text(id), Some(""));
+        assert_ne!(dom.computed_display(id).as_deref(), Some("none"));
+        let mut serialized = String::new();
+        if let NodeData::Element { attrs, .. } = &dom.node(id).data {
+            dom.write_attrs(id, attrs, &mut |_, _| None, &mut serialized);
+        }
+        assert!(
+            !serialized.contains("red!important") && !serialized.contains("display:none"),
+            "{serialized}"
+        );
     }
 
     #[test]

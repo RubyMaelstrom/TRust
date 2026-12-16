@@ -11164,7 +11164,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function readInlineStyle(element) {
         // CSSOM declaration initialization and attribute change steps use
         // (null, "style"), independently of qualified getAttribute("style").
-        return reflectedValue(element, "style");
+        const record = elementState(element);
+        const values = record.reflected || (record.reflected = createNodeObject(null));
+        if (values.style === undefined)
+            values.style = __dom_attr_ns(nodeIds.get(element), "inline", null, "style", null, null);
+        return values.style;
     }
     function styleFor(el) {
         return declarationFor(() => readInlineStyle(el) || "", null, null, null,
@@ -26327,7 +26331,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // style element of this Document waits for its new sheet's critical
     // subresources.
     function takeStyleBlockUpdates() {
-        const updates = cssOp("style-updates", "");
+        const batch = cssOp("style-updates", "");
+        if (!batch.length) return;
+        const updates = batch[0], policies = batch[1], violations = batch[2];
+        for (let i = 0; i < violations.length; i++) {
+            const v = violations[i], policy = policies[v.policy], element = wrap(v.node);
+            if (!policy || !element) continue;
+            const doc = g.document;
+            const documentURI = reportURL(documentURLs.get(doc));
+            const referrer = reportURL(documentReferrers.get(doc));
+            const directive = v.attribute ? "style-src-attr" : "style-src-elem";
+            __queue_dom_task(() => {
+                if (g.document !== doc) return;
+                const target = __dom_is_connected(v.node) && nodeDocumentOf(element) === doc ? element : doc;
+                dispatch(target, createTrustedEvent(htmlEventsAPI.SecurityPolicyViolationEvent, "securitypolicyviolation", {
+                    bubbles: true, composed: true, blockedURI: "inline", documentURI, referrer,
+                    effectiveDirective: directive, violatedDirective: directive, originalPolicy: policy.text,
+                    disposition: policy.report_only ? "report" : "enforce", sample: v.sample,
+                    lineNumber: v.line, sourceFile: v.line ? documentURI : ""
+                }), false);
+            });
+        }
         for (let i = 0; i < updates.length; i++) {
             const element = wrap(updates[i][0]);
             if (!element) continue;

@@ -16702,6 +16702,75 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn inline_style_policy_blocks_authored_css_but_preserves_cloned_cssom_edits() {
+            // CSP3 #style-src-elem-inline and #style-src-attr-inline.
+            // The parser and attribute setters both retain the original
+            // content attribute. Updating a declaration block via CSSOM
+            // must not authorize previously blocked declarations.
+            let html = r##"<!doctype html><head>
+                <script>
+                const reports = [], checks = [];
+                function show() {
+                    const out=document.querySelector("output");
+                    if(out) out.textContent=checks.join("|")+";"+reports.slice().sort().join(",");
+                }
+                addEventListener("securitypolicyviolation",e=>{
+                    if(!e.isTrusted || !e.composed || !e.bubbles || e.blockedURI!=="inline")
+                        throw Error("invalid style violation");
+                    reports.push(e.effectiveDirective+"/"+e.target.id+"/"+e.sample);
+                    show();
+                });
+                </script>
+                <style id="valid" nonce="good">p {color:rgb(10, 20, 30)}</style>
+                <style id="denied">p{color:red}</style>
+                <body><output>initial</output><p id="p1" style="color:green">target</p>
+                <button>keep</button>
+                <script>
+                const p=document.querySelector('p');
+                checks.push(document.styleSheets.length, document.querySelector("#denied").sheet===null,
+                    p.getAttribute("style"),p.style.color,getComputedStyle(p).color);
+                p.style.marginLeft="42px";
+                const clone=p.cloneNode();
+                clone.id="p2";
+                document.body.append(clone);
+                checks.push(getComputedStyle(clone).marginLeft,getComputedStyle(clone).color);
+                clone.setAttribute("style","color:purple");
+                checks.push(getComputedStyle(clone).color);
+                show();
+                </script>"##;
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.net = Some(tokio::runtime::Handle::current());
+            env.content_policies = crate::http::embedding::ContentPolicy::headers(&[(
+                "content-security-policy".into(),
+                "style-src 'nonce-good' 'report-sample'".into(),
+            )]);
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let mut latest = String::new();
+            let result=tokio::time::timeout(Duration::from_secs(10),async{
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated{html,outcome}|PageEvt::Static{html,outcome})=>{
+                            assert!(outcome.errors.is_empty(),"{:?}",outcome.errors);
+                            latest=html;
+                            if latest.contains(">1|true|color:green||rgb(10, 20, 30)|42px|rgb(10, 20, 30)|rgb(10, 20, 30);style-src-attr/p1/color:green,style-src-attr/p2/color:purple,style-src-elem/denied/p{color:red}</output>") {break}
+                        }
+                        Some(PageEvt::Trouble(errors))=>panic!("{errors:?}"),
+                        Some(_)=>{},
+                        None=>panic!("missing inline policy completion {latest}"),
+                    }
+                }
+            }).await;
+            assert!(result.is_ok(), "{latest}");
+        }
+
+        #[tokio::test]
         async fn image_policy_checks_preloads_local_schemes_and_headers_before_loading() {
             let server = crate::http::referer_server::Server::start(|_| {
                 ("image/png".into(), String::new(), crate::img::red_png())
@@ -36014,6 +36083,14 @@ fn host_attr_ns<'s>(
     let local = host_arg_string(ctx, args, 3);
     let dom = host_dom(ctx);
     match op.as_str() {
+        "inline" => {
+            let dom = dom.borrow();
+            Ok(host_arg_node(&dom, args, 0)
+                .and_then(|id| dom.cssom_attribute_text(id))
+                .map_or(Value::Null, |text| {
+                    ctx.string_from_engine_text(text.to_owned())
+                }))
+        }
         "get" => {
             let dom = dom.borrow();
             Ok(host_arg_node(&dom, args, 0)
@@ -37461,7 +37538,16 @@ fn host_css_style<'s>(
             .into_iter()
             .map(|id| (id, dom.render_style_version(id)))
             .collect();
-        return Ok(ctx.string(serde_json::to_string(&mine).unwrap_or_else(|_| String::from("[]"))));
+        let violations = dom.take_style_violations(document);
+        let policies = if violations.is_empty() {
+            &[][..]
+        } else {
+            dom.content_policies(document)
+        };
+        let result = serde_json::to_string(&(mine, policies, violations))
+            .expect("style updates are serializable");
+        drop(dom);
+        return Ok(ctx.string(result));
     }
     // A CSSOM-inserted @import whose sheet no fetch obtained yet: `text` is
     // the absolute URL and `extra` the owner node of the importing sheet.

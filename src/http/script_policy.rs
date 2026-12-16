@@ -201,6 +201,8 @@ impl RequestPolicy {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Behavior {
+    Style,
+    StyleAttribute,
     Script,
     Attribute,
     Navigation,
@@ -296,8 +298,28 @@ impl ContentPolicy {
         })
     }
 
+    fn inline_sources(&self, behavior: Behavior) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+        match behavior {
+            Behavior::Style => Directive::Style.sources(self),
+            Behavior::StyleAttribute => self
+                .directive_tokens("style-src-attr")
+                .or_else(|| self.directive_tokens("style-src"))
+                .or_else(|| self.directive_tokens("default-src")),
+            _ => sources(&self.text, behavior == Behavior::Attribute),
+        }
+    }
+
+    pub(crate) fn controls_styles(&self, attribute: bool) -> bool {
+        self.inline_sources(if attribute {
+            Behavior::StyleAttribute
+        } else {
+            Behavior::Style
+        })
+        .is_some()
+    }
+
     pub(crate) fn report_sample(&self, behavior: Behavior) -> bool {
-        sources(&self.text, behavior == Behavior::Attribute)
+        self.inline_sources(behavior)
             .is_some_and(|mut list| list.any(|token| token.eq_ignore_ascii_case("'report-sample'")))
     }
 
@@ -314,10 +336,13 @@ impl ContentPolicy {
         nonce: &str,
         parser: bool,
     ) -> bool {
-        let Some(list) = sources(&self.text, behavior == Behavior::Attribute) else {
+        let Some(list) = self.inline_sources(behavior) else {
             return true;
         };
-        let element = matches!(behavior, Behavior::Script | Behavior::SpeculationRules);
+        let element = matches!(
+            behavior,
+            Behavior::Script | Behavior::SpeculationRules | Behavior::Style
+        );
         let mut unsafe_inline = false;
         let mut strict = false;
         let mut hashes_or_nonces = false;
@@ -332,7 +357,8 @@ impl ContentPolicy {
             }
             unsafe_inline |= word.eq_ignore_ascii_case("'unsafe-inline'");
             unsafe_hashes |= word.eq_ignore_ascii_case("'unsafe-hashes'");
-            strict |= word.eq_ignore_ascii_case("'strict-dynamic'");
+            strict |= !matches!(behavior, Behavior::Style | Behavior::StyleAttribute)
+                && word.eq_ignore_ascii_case("'strict-dynamic'");
             speculation |= word.eq_ignore_ascii_case("'inline-speculation-rules'");
         }
         if strict && element && !parser {
@@ -507,6 +533,33 @@ mod tests {
             policy("default-src 'none'").compilation_violation(true),
             Some(false)
         );
+    }
+
+    #[test]
+    fn inline_style_policy_separates_attributes_from_elements_and_script_keywords() {
+        use Behavior::{Style, StyleAttribute};
+        let text = "color:red";
+        let hash = crate::img::base64_encode(&Sha256::digest(text.as_bytes()));
+        let p = policy(&format!(
+            "default-src 'none'; style-src 'nonce-good' 'unsafe-inline';style-src-attr 'sha256-{hash}' 'report-sample'"
+        ));
+        assert!(p.permits_inline(Style, text, "good", true));
+        assert!(!p.permits_inline(Style, text, "", false));
+        assert!(!p.permits_inline(StyleAttribute, text, "good", true));
+        assert!(p.report_sample(StyleAttribute));
+        assert!(!p.report_sample(Style));
+        let p = policy(&format!(
+            "style-src 'sha256-{hash}'; style-src-attr 'unsafe-hashes' 'sha256-{hash}'"
+        ));
+        for b in [Style, StyleAttribute] {
+            assert!(p.permits_inline(b, text, "", true));
+            assert!(!p.permits_inline(b, "color:RED", "", true));
+            assert!(
+                policy("style-src 'strict-dynamic' 'unsafe-inline'")
+                    .permits_inline(b, text, "", true)
+            );
+            assert!(!policy("style-src 'strict-dynamic'").permits_inline(b, text, "", false));
+        }
     }
 
     #[test]

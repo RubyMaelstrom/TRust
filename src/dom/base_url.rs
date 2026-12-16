@@ -82,6 +82,9 @@ impl Dom {
                 .entry(document)
                 .or_default()
                 .extend(policies);
+            if self.nodes[document].first_child.is_some() {
+                self.apply_initial_style_policy(document);
+            }
             // Prebuilt parser documents already contain their elements.
             // A live parser hides each nonce at the insertion boundary.
             if hide_nonces && self.nodes[document].first_child.is_some() {

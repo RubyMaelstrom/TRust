@@ -189,17 +189,23 @@ impl Dom {
         // Replacing this attribute invalidates a changed value or prior block.
         // Identical text can also gain an authoritative ordered declaration block.
         let first_block_with_same_text = same_text && !self.cssom_inline.contains_key(&id);
+        self.style_load.setting_inline = true;
         self.set_attribute_ns(id, None, None, "style", text);
+        self.style_load.setting_inline = false;
         self.cssom_inline.insert(id, declarations);
         if first_block_with_same_text {
             self.touch_attr(id, "style");
         }
     }
 
-    pub(super) fn reset_cssom_sheet(&mut self, id: NodeId) {
+    pub(super) fn disassociate_sheet(&mut self, id: NodeId) {
         self.cssom_sheets.remove(&id);
         let version = self.cssom_sheet_versions.entry(id).or_default();
         *version = version.wrapping_add(1);
+        self.record_style_block_change(id);
+    }
+    pub(super) fn reset_cssom_sheet(&mut self, id: NodeId) {
+        self.disassociate_sheet(id);
         // HTML #update-a-style-block (see `style_load`).
         self.note_style_block_update(id);
     }
@@ -229,7 +235,7 @@ impl Dom {
     /// style element (or stylesheet link), whose shadow-including root is any
     /// Document, a DOMParser document included (CSSOM #dom-document-stylesheets).
     pub(crate) fn cssom_sheet_version(&self, id: NodeId) -> Option<u64> {
-        if !self.is_dom_connected(id) || self.stream_style_open(id) {
+        if !self.is_dom_connected(id) || self.stream_style_open(id) || self.style_block_denied(id) {
             return None;
         }
         let associated = match self.tag_name(id) {

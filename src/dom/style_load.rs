@@ -16,8 +16,24 @@
 
 use super::*;
 
+/// The policy list is append-only for the lifetime of a Document.
+/// Index it instead of copying a potentially large policy per violation.
+#[derive(serde::Serialize)]
+pub(crate) struct InlineViolation {
+    #[serde(skip)]
+    document: NodeId,
+    node: NodeId,
+    attribute: bool,
+    policy: usize,
+    sample: String,
+    line: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) setting_inline: bool,
+    denied: FxHashSet<NodeId>,
+    violations: Vec<InlineViolation>,
     /// Whether style block updates are recorded (a page Realm takes them).
     recording: bool,
     open: FxHashSet<NodeId>,
@@ -35,6 +51,13 @@ impl State {
             * std::mem::size_of::<NodeId>()
             + self.preferred.capacity() * std::mem::size_of::<(NodeId, String)>()
             + self.preferred.values().map(String::capacity).sum::<usize>()
+            + self.denied.capacity() * std::mem::size_of::<NodeId>()
+            + self.violations.capacity() * std::mem::size_of::<InlineViolation>()
+            + self
+                .violations
+                .iter()
+                .map(|v| v.sample.capacity())
+                .sum::<usize>()
     }
 
     /// A collected element has no load event to fire: the record holds its
@@ -44,6 +67,8 @@ impl State {
         self.open.retain(|&id| keep(id));
         self.instructions.retain(|&id| keep(id));
         self.preferred.retain(|&id, _| keep(id));
+        self.denied.retain(|&id| keep(id));
+        self.violations.retain(|v| keep(v.document) && keep(v.node));
     }
 }
 
@@ -81,6 +106,130 @@ pub(crate) enum ImportState {
 }
 
 impl Dom {
+    /// CSP3 #should-block-inline (e3461f7c). Check the original text,
+    /// not the CSS parser's serialization. Reports are delivered by
+    /// the element's realm even for report-only policies.
+    fn inline_violates_policy(&mut self, id: NodeId, attribute: bool) -> bool {
+        use crate::http::script_policy::Behavior;
+        if self.properties.content_policies.is_empty()
+            || !self
+                .content_policies(id)
+                .iter()
+                .any(|p| p.controls_styles(attribute))
+        {
+            return false;
+        }
+        let text;
+        let (kind, source, nonce) = if attribute {
+            let Some(value) = self.get_attribute_ns(id, None, "style") else {
+                return false;
+            };
+            (Behavior::StyleAttribute, value, "")
+        } else {
+            text = self.child_text_content(id);
+            (Behavior::Style, text.as_str(), self.script_nonce(id))
+        };
+        let source = super::display_text(source);
+        let mut denied = false;
+        let mut pending = Vec::new();
+        for (index, policy) in self.content_policies(id).iter().enumerate() {
+            if policy.permits_inline(kind, &source, nonce, false) {
+                continue;
+            }
+            denied |= !policy.report_only;
+            if self.style_load.recording {
+                pending.push(InlineViolation {
+                    document: self.nodes[id].owner_document,
+                    node: id,
+                    attribute,
+                    policy: index,
+                    sample: if policy.report_sample(kind) {
+                        source.chars().take(40).collect()
+                    } else {
+                        String::new()
+                    },
+                    line: self.script_line(id),
+                });
+            }
+        }
+        self.style_load.violations.extend(pending);
+        denied
+    }
+
+    /// HTML #the-style-attribute and CSSOM #update-style-attribute-for.
+    /// Retain the content attribute for DOM reads and serialization. An
+    /// empty declaration list prevents a later CSSOM edit from reactivating
+    /// denied declarations. CSSOM's updating flag skips reparsing writes
+    /// that came from the declaration block itself.
+    pub(super) fn check_style_attribute(&mut self, id: NodeId) {
+        if !self.style_load.setting_inline && self.inline_violates_policy(id, true) {
+            self.cssom_inline.insert(id, Vec::new());
+        }
+    }
+
+    pub(crate) fn cssom_attribute_text(&self, id: NodeId) -> Option<&str> {
+        let raw = self.get_attribute_ns(id, None, "style")?;
+        if !raw.is_empty() && self.cssom_inline.get(&id).is_some_and(Vec::is_empty) {
+            return Some("");
+        }
+        Some(raw)
+    }
+
+    /// HTML #update-a-style-block. The previous sheet was disassociated
+    /// before reaching this step. Do not create a replacement if blocked.
+    fn check_style_block(&mut self, id: NodeId) {
+        if self.stream_style_open(id) {
+            return;
+        }
+        if !self.properties.content_policies.is_empty()
+            && self.is_dom_connected(id)
+            && self
+                .attr(id, "type")
+                .is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"))
+            && self.inline_violates_policy(id, false)
+        {
+            self.style_load.denied.insert(id);
+        } else {
+            self.style_load.denied.remove(&id);
+        }
+    }
+
+    pub(crate) fn style_block_denied(&self, id: NodeId) -> bool {
+        self.style_load.denied.contains(&id)
+    }
+
+    pub(crate) fn take_style_violations(&mut self, document: NodeId) -> Vec<InlineViolation> {
+        let all = std::mem::take(&mut self.style_load.violations);
+        let (mine, other) = all.into_iter().partition(|v| v.document == document);
+        self.style_load.violations = other;
+        mine
+    }
+
+    /// A prebuilt document receives its response policies after tree
+    /// construction. The live parser already ran the checks in token order.
+    pub(super) fn apply_initial_style_policy(&mut self, document: NodeId) {
+        if !self
+            .content_policies(document)
+            .iter()
+            .any(|p| p.controls_styles(false) || p.controls_styles(true))
+        {
+            return;
+        }
+        for id in self.shadow_including_subtree(document) {
+            if self.owner_document(id) != Some(document) {
+                continue;
+            }
+            if self.get_attribute_ns(id, None, "style").is_some()
+                && !self.cssom_inline.contains_key(&id)
+            {
+                self.check_style_attribute(id);
+            }
+            if self.tag_name(id) == Some("style") {
+                self.check_style_block(id);
+            }
+        }
+    }
+
     /// CSSOM #requirements-on-user-agents-implementing-the-xml-stylesheet-processing-instruction.
     /// Run on removal *before* unlinking and on insertion *after* linking.
     /// The document element crossing an instruction also changes its status.
@@ -233,17 +382,24 @@ impl Dom {
     /// The style block of `id` was updated.
     pub(super) fn note_style_block_update(&mut self, id: NodeId) {
         if self.tag_name(id) == Some("style") {
+            self.check_style_block(id);
             self.register_sheet_title(id);
         }
+        self.record_style_block_change(id);
+        if self.style_load.recording && self.tag_name(id) == Some("style") {
+            self.note_render_style(id);
+        }
+    }
+
+    /// Invalidate any pending event even on disconnection, which
+    /// removes a sheet without checking the former text against CSP.
+    pub(super) fn record_style_block_change(&mut self, id: NodeId) {
         if self.style_load.recording
             && self.tag_name(id) == Some("style")
             && !self.stream_style_open(id)
             && !self.style_load.updates.contains(&id)
         {
             self.style_load.updates.push(id);
-        }
-        if self.style_load.recording && self.tag_name(id) == Some("style") {
-            self.note_render_style(id);
         }
     }
 
@@ -262,7 +418,11 @@ impl Dom {
 
     /// The parser popped `style` element `id` off the stack of open elements.
     pub(crate) fn note_parser_style_block(&mut self, id: NodeId) {
-        self.note_style_block_update(id);
+        if self.stream_style_open(id) {
+            self.finish_stream_style(id);
+        } else {
+            self.note_style_block_update(id);
+        }
     }
 
     /// Start or stop recording style block updates; stopping forgets them.
@@ -271,11 +431,12 @@ impl Dom {
         if !recording {
             self.style_load.updates = Vec::new();
             self.style_load.instructions = Vec::new();
+            self.style_load.violations = Vec::new();
         }
     }
 
     pub(crate) fn has_style_block_updates(&self) -> bool {
-        !self.style_load.updates.is_empty()
+        !self.style_load.updates.is_empty() || !self.style_load.violations.is_empty()
     }
 
     pub(crate) fn take_style_block_updates(&mut self) -> Vec<NodeId> {
@@ -320,6 +481,9 @@ impl Dom {
         owner: NodeId,
         in_flight: &dyn Fn(&str) -> bool,
     ) -> CriticalSubresources {
+        if self.style_block_denied(owner) {
+            return CriticalSubresources::Failed;
+        }
         if !self.is_valid(owner) || !self.is_dom_connected(owner) {
             return CriticalSubresources::Complete;
         }
