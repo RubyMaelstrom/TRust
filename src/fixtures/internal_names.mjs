@@ -4,6 +4,11 @@
 (async function () {
     const standard = new Set(['__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__',
         '__lookupSetter__', 'isTrusted']);
+    // Trusted Types #trusted-types-factory and the [Exposed] IDLs.
+    // These exact standard names are allowed only on a Window global.
+    const publicGlobals = new Set(['TrustedHTML', 'TrustedScript', 'TrustedScriptURL',
+        'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes', 'TrustedHTMLParserOptions']);
+    const windows = new WeakSet([globalThis]);
     const leaks = new Map();
     const seen = new WeakSet();
     function scan(label, object, depth = 0) {
@@ -15,6 +20,7 @@
         try { keys = Reflect.ownKeys(object); } catch (e) { return; }
         for (const key of keys) {
             if (typeof key !== 'string' || standard.has(key) || !(key.startsWith('__') || /trust/i.test(key))) continue;
+            if (windows.has(object) && publicGlobals.has(key)) continue;
             const list = leaks.get(key) || [];
             if (list.length < 3) list.push(label);
             leaks.set(key, list);
@@ -147,6 +153,7 @@
     await new Promise(resolve => { transaction.oncomplete = resolve; });
     await Promise.all(pending);
     for (let i = 0; i < 5; i++) await tick();
+    if (frame.contentWindow) windows.add(frame.contentWindow);
     objects.push(...records, document.adoptedStyleSheets, constructed, sheet, sheet.cssRules, sheet.cssRules[0],
         sheet.media, sheet.cssRules[1] && sheet.cssRules[1].cssRules, document.styleSheets, document.fonts,
         frame.contentWindow, frame.contentDocument, sourced.contentDocument, shadow, custom, form.elements,

@@ -53870,6 +53870,8 @@ mod tests {
         let mut worker = worker_platform_engine_with(false);
         let probe = r#"
             (() => {
+                const publicGlobals = new Set(['TrustedHTML', 'TrustedScript', 'TrustedScriptURL',
+                    'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
                 const bad = key => typeof key === 'string' && !['__proto__', '__defineGetter__',
                     '__defineSetter__', '__lookupGetter__', '__lookupSetter__', 'isTrusted'].includes(key)
                     && (key.startsWith('__') || /trust/i.test(key));
@@ -53877,7 +53879,8 @@ mod tests {
                 const scan = object => {
                     if (object === null || (typeof object !== 'object' && typeof object !== 'function') || object === RegExp) return;
                     for (let o = object, depth = 0; o && depth < 8; o = Object.getPrototypeOf(o), depth++)
-                        for (const key of Reflect.ownKeys(o)) if (bad(key)) found.add(key);
+                        for (const key of Reflect.ownKeys(o))
+                            if (bad(key) && !(o === globalThis && publicGlobals.has(key))) found.add(key);
                 };
                 scan(globalThis);
                 for (const name of Object.getOwnPropertyNames(globalThis)) {
