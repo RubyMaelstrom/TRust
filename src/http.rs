@@ -4027,6 +4027,17 @@ fn filter_fetch_response(
         return Ok(response);
     }
     let Some(policy) = &request.fetch_policy else {
+        // Fetch #main-fetch. A browser-owned stylesheet can read the
+        // internal bytes but cannot shed no-CORS response taint on a
+        // redirect back to the client origin. Preserve that distinction
+        // through cache hits, CSSOM exposure and the HTML MIME quirk.
+        if crossed_origin
+            && request
+                .fetch_metadata
+                .is_some_and(|m| m.mode == "no-cors" && m.destination == "style")
+        {
+            response.filter("opaque");
+        }
         return Ok(response);
     };
     let cross_origin = crossed_origin
@@ -13348,6 +13359,28 @@ mod tests {
             let mut r = html_response(&page.join(href).unwrap(), vec![], "");
             r.content_type = "text/plain".into();
             assert_eq!(r.filter_link_stylesheet(&page, true).is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn stylesheet_no_cors_redirect_does_not_regain_cssom_access_or_quirks_mime() {
+        let url = Url::parse("https://example.test/sheet").unwrap();
+        let request = Request::subresource(url.clone(), &url, "style", None);
+        for (mime, crossed, permitted) in [
+            ("text/plain", false, true),
+            ("text/plain", true, false),
+            ("text/css", true, true),
+        ] {
+            let mut response = html_response(&url, Vec::new(), "p{color:red}");
+            response.content_type = mime.to_owned();
+            let response = filter_fetch_response(&request, response, None, crossed, true).unwrap();
+            assert_eq!(response.is_opaque(), crossed);
+            let stylesheet = response.filter_link_stylesheet(&url, true);
+            assert_eq!(stylesheet.is_some(), permitted);
+            if let Some((sheet, opaque)) = stylesheet {
+                assert_eq!(opaque, crossed);
+                assert_eq!(sheet.body, b"p{color:red}");
+            }
         }
     }
 

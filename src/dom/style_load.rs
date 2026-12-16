@@ -154,7 +154,7 @@ impl Dom {
     pub(super) fn register_sheet_title(&mut self, id: NodeId) {
         let document = self.nodes[id].owner_document;
         if self.style_load.preferred.contains_key(&document)
-            || !self.attr(id, "title").is_some_and(|s| !s.is_empty())
+            || self.attr(id, "title").is_none_or(str::is_empty)
             || self.tree_scope(id) != document
             || self.link_is_alternate(id)
             || self.cssom_sheet_version(id).is_none()
