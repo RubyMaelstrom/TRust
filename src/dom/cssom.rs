@@ -1502,24 +1502,7 @@ fn get(property: &str, declarations: &[(String, String, bool)]) -> String {
     }
     let v: Vec<_> = values.iter().map(|v| v.1.as_str()).collect();
     match property {
-        "transition" => {
-            let lists: Vec<_> = v.iter().map(|v| split_top_level_commas(v)).collect();
-            if lists.iter().any(|list| list.len() != lists[0].len()) {
-                return String::new();
-            }
-            (0..lists[0].len())
-                .map(|i| {
-                    format!(
-                        "{} {} {} {}",
-                        lists[0][i].trim(),
-                        lists[1][i].trim(),
-                        lists[2][i].trim(),
-                        lists[3][i].trim()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
+        "transition" => serialize_transitions(&v),
         "background" => {
             let [color, image, repeat, x, y, size, origin, clip, attachment] = v.as_slice() else {
                 return String::new();
@@ -2037,6 +2020,50 @@ pub(crate) fn resolved_number(name: &str, value: &str) -> Option<String> {
     .flatten()
 }
 
+// CSSOM #serialize-a-css-value and CSS Transitions 2
+// #transition-shorthand-property. Keep a zero duration before a delay
+// and spell out ambiguous custom identifiers to round-trip each list.
+fn serialize_transitions(values: &[&str]) -> String {
+    let lists: Vec<_> = values.iter().map(|v| split_top_level_commas(v)).collect();
+    if lists.len() != transitions::LONGHANDS.len()
+        || lists.iter().any(|list| list.len() != lists[0].len())
+    {
+        return String::new();
+    }
+    let mut items = Vec::new();
+    for (i, property) in lists[0].iter().enumerate() {
+        let property = property.trim();
+        let v = |j: usize| lists[j][i].trim();
+        let mut terms = Vec::new();
+        let reserved_timing = transitions::Easing::parse(property).is_some();
+        let reserved_behavior = matches!(property, "normal" | "allow-discrete");
+        if property != "all" && !reserved_timing && !reserved_behavior {
+            terms.push(property);
+        }
+        if v(1) != "0s" || v(3) != "0s" {
+            terms.push(v(1));
+        }
+        if v(2) != "ease" || reserved_timing {
+            terms.push(v(2));
+        }
+        if v(3) != "0s" {
+            terms.push(v(3));
+        }
+        if v(4) != "normal" || reserved_behavior {
+            terms.push(v(4));
+        }
+        if reserved_timing || reserved_behavior {
+            terms.push(property);
+        }
+        items.push(if terms.is_empty() {
+            "all".to_owned()
+        } else {
+            terms.join(" ")
+        });
+    }
+    items.join(", ")
+}
+
 /// CSSOM #dom-cssstyledeclaration-getpropertyvalue on a computed style
 /// declaration block (CSSOM #dom-window-getcomputedstyle), which holds only
 /// longhands: a shorthand serializes from its longhands' resolved values
@@ -2071,6 +2098,10 @@ fn resolved_shorthand_of(name: &str, longhand: &dyn Fn(&str) -> Option<String>) 
         None => String::new(),
     };
     Some(match name {
+        "transition" => {
+            let values = all(&transitions::LONGHANDS)?;
+            serialize_transitions(&values.iter().map(String::as_str).collect::<Vec<_>>())
+        }
         "contain-intrinsic-size" => pair(all(&[
             "contain-intrinsic-width",
             "contain-intrinsic-height",
@@ -3149,6 +3180,28 @@ mod tests {
         assert!(expanded("font-family", "\"Open\nSans\"").is_empty());
         assert!(expanded("width", "calc(1px])").is_empty());
         assert!(expanded("width", "1px; color: red").is_empty());
+    }
+
+    #[test]
+    fn transition_shorthand_omits_defaults_without_losing_order_or_delay() {
+        for (source, expected) in [
+            ("all 1s", "1s"),
+            (
+                "normal opacity, allow-discrete display 1s ease-in 2s",
+                "opacity, display 1s ease-in 2s allow-discrete",
+            ),
+            ("left 0s step-start -1s", "left 0s steps(1, start) -1s"),
+            ("all 0s ease 0s", "all"),
+            ("overlay 1s", "overlay 1s"),
+            ("1s --Mixed", "--Mixed 1s"),
+            ("steps(2, jump-end) 1s", "1s steps(2)"),
+        ] {
+            let parts = expanded("transition", source);
+            assert_eq!(get("transition", &parts), expected, "{source}");
+            assert_eq!(expanded("transition", expected), parts);
+        }
+        assert!(expanded("transition-behavior", "allow discrete").is_empty());
+        assert!(expanded("transition", "opacity allow-discrete 1s normal").is_empty());
     }
 
     #[test]

@@ -563,6 +563,22 @@ fn standalone(text: &str, production: Production) -> Option<f64> {
     Some(value)
 }
 
+/// A control point in a CSS Easing 2 function is a CSS number
+/// or percentage. Keep percentage values on the 0..100 scale.
+pub(in crate::dom) fn easing_coordinate(token: &str) -> Option<(f64, bool)> {
+    if crate::layout2::value::is_math_function(token) {
+        return standalone(token, NUMBER)
+            .map(|n| (n, false))
+            .or_else(|| standalone(token, PERCENTAGE).map(|n| (n, true)));
+    }
+    let mut parser = Parser::new(token);
+    let percentage = matches!(parser.next().ok()?, Token::Percentage { .. });
+    parser.expect_exhausted().ok()?;
+    let number = token.strip_suffix('%').unwrap_or(token);
+    let n = number.parse::<f64>().ok()?;
+    n.is_finite().then_some((n, percentage))
+}
+
 /// A math function resolving to <time>, in seconds.
 pub(in crate::dom) fn math_seconds(text: &str) -> Option<f64> {
     standalone(text, TIME)

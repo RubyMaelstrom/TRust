@@ -167,11 +167,12 @@ type ExtendedValues = Box<[Option<Animated>]>;
 /// of the last style change event; equal snapshots share one allocation.
 type Snapshot = std::rc::Rc<[Option<Box<str>>]>;
 
-const LONGHANDS: [&str; 4] = [
+pub(super) const LONGHANDS: [&str; 5] = [
     "transition-property",
     "transition-duration",
     "transition-timing-function",
     "transition-delay",
+    "transition-behavior",
 ];
 type Values = [Option<Animated>; PROPERTIES.len()];
 /// A transition's target (an element or one of its pseudo-elements) and
@@ -213,17 +214,172 @@ impl Linear {
     }
 }
 
+/// CSS Easing 2 #linear-easing-function. Keep percentages in authored
+/// units so serialization and canonicalization have one source of truth.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ControlPoint {
+    input: f64,
+    output: f64,
+    explicit: bool,
+}
+
+fn linear_points(text: &str) -> Option<Vec<ControlPoint>> {
+    let args = text.strip_prefix("linear(")?.strip_suffix(')')?;
+    let mut points = Vec::new();
+    for stop in split_top_level_commas(args) {
+        let mut output = None;
+        let mut inputs = [None; 2];
+        let mut inputs_first = false;
+        let mut count = 0;
+        for token in split_top_level_ws(stop) {
+            let (value, percentage) = properties::numeric::easing_coordinate(token)?;
+            if percentage {
+                // The one or two percentages are a single grammar
+                // component. They cannot straddle the number.
+                if output.is_some() && count != 0 && inputs_first {
+                    return None;
+                }
+                *inputs.get_mut(count)? = Some(value);
+                count += 1;
+                inputs_first |= output.is_none();
+            } else if output.replace(value).is_some() {
+                return None;
+            }
+        }
+        let output = output?;
+        for input in &inputs[..count.max(1)] {
+            points.push(ControlPoint {
+                input: input.unwrap_or_default(),
+                output,
+                explicit: input.is_some(),
+            });
+        }
+    }
+    let last = points.len().checked_sub(1)?;
+    if !points[last].explicit && last != 0 {
+        points[last].input = 100.;
+    }
+    let mut prior = 0;
+    for i in 1..points.len() {
+        if !points[i].explicit && i != last {
+            continue;
+        }
+        let start = points[prior].input;
+        let end = points[i].input.max(start);
+        points[i].input = end;
+        let step = (end - start) / (i - prior) as f64;
+        for (j, point) in points[prior + 1..i].iter_mut().enumerate() {
+            point.input = start + step * (j + 1) as f64;
+        }
+        prior = i;
+    }
+    Some(points)
+}
+
+fn sample_linear(points: &[ControlPoint], t: f32) -> f32 {
+    // A repeated input selects its last output. Outside the domain use
+    // the first/last segment, including the vertical segment exception.
+    if points.len() == 1 {
+        return points[0].output as f32;
+    }
+    let x = f64::from(t) * 100.;
+    let i = points.partition_point(|p| p.input <= x);
+    if i > 0 && x == points[i - 1].input {
+        return points[i - 1].output as f32;
+    }
+    let j = i.clamp(1, points.len() - 1);
+    let (a, b) = (points[j - 1], points[j]);
+    if a.input == b.input {
+        return if i == 0 { a.output } else { b.output } as f32;
+    }
+    (a.output + (b.output - a.output) * ((x - a.input) / (b.input - a.input))) as f32
+}
+
+fn normalized_easing(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.starts_with("linear(") {
+        let points = linear_points(&value)?;
+        let points = points
+            .iter()
+            .map(|p| {
+                let mut out = cssom::css_number(p.output);
+                if p.explicit {
+                    out.push(' ');
+                    out.push_str(&cssom::css_number(p.input));
+                    out.push('%');
+                }
+                out
+            })
+            .collect::<Vec<_>>();
+        return Some(format!("linear({})", points.join(", ")));
+    }
+    match Easing::parse(&value)? {
+        Easing::Steps(n, start, delta) => {
+            let suffix = match delta {
+                1 => ", jump-both",
+                -1 => ", jump-none",
+                _ if start && value.contains("jump-start") => ", jump-start",
+                _ if start => ", start",
+                _ => "",
+            };
+            Some(format!("steps({n}{suffix})"))
+        }
+        _ => Some(value),
+    }
+}
+
+pub(super) fn specified_list(name: &str, value: &str) -> Option<String> {
+    if wide_keyword(value).is_some() {
+        return Some(value.to_ascii_lowercase());
+    }
+    Some(
+        split_top_level_commas(value)
+            .into_iter()
+            .map(|part| {
+                if name == "transition-property" {
+                    Some(property_ident(part.trim()))
+                } else {
+                    normalized_easing(part)
+                }
+            })
+            .collect::<Option<Vec<_>>>()?
+            .join(", "),
+    )
+}
+
+fn property_ident(raw: &str) -> String {
+    // CSS Transitions 1 #transition-property-property. Preserve an
+    // unknown custom-ident and custom property case.
+    if raw.bytes().any(|c| c.is_ascii_uppercase()) && !raw.starts_with("--") {
+        let lower = raw.to_ascii_lowercase();
+        if matches!(lower.as_str(), "none" | "all" | "default")
+            || !cssom::property_names(&lower).is_empty()
+        {
+            return lower;
+        }
+    }
+    raw.to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Easing {
     Linear,
+    Piecewise(std::sync::Arc<[ControlPoint]>),
     Bezier(f32, f32, f32, f32),
     Steps(u32, bool, i32),
 }
 impl Easing {
+    pub(super) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Piecewise(points) => std::mem::size_of_val(points.as_ref()),
+            _ => 0,
+        }
+    }
     pub(super) fn parse(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
         Some(match value.as_str() {
             "linear" => Self::Linear,
+            _ if value.starts_with("linear(") => Self::Piecewise(linear_points(&value)?.into()),
             "ease" => Self::Bezier(0.25, 0.1, 0.25, 1.),
             "ease-in" => Self::Bezier(0.42, 0., 1., 1.),
             "ease-out" => Self::Bezier(0., 0., 0.58, 1.),
@@ -266,8 +422,9 @@ impl Easing {
             }
         })
     }
-    pub(super) fn sample(self, x: f32) -> f32 {
-        match self {
+    pub(super) fn sample(&self, x: f32) -> f32 {
+        match *self {
+            Self::Piecewise(ref points) => sample_linear(points, x),
             Self::Linear => x,
             Self::Steps(n, start, delta) => {
                 ((x * n as f32).floor() + if start { 1. } else { 0. })
@@ -324,9 +481,10 @@ pub(super) fn expand(value: &str) -> Vec<(String, String)> {
             .collect();
     }
     let segments = split_top_level_commas(value);
-    let mut lists: [Vec<String>; 4] = std::array::from_fn(|_| vec![]);
+    let mut lists: [Vec<String>; LONGHANDS.len()] = std::array::from_fn(|_| vec![]);
     for segment in &segments {
         let (mut property, mut duration, mut timing, mut delay) = (None, None, None, None);
+        let mut behavior = None;
         for token in split_top_level_ws(segment) {
             if let Some(t) = time(token) {
                 if duration.is_none() {
@@ -341,8 +499,15 @@ pub(super) fn expand(value: &str) -> Vec<(String, String)> {
                 } else {
                     return vec![];
                 }
-            } else if Easing::parse(token).is_some() && timing.is_none() {
-                timing = Some(token);
+            } else if timing.is_none()
+                && let Some(value) = normalized_easing(token)
+            {
+                timing = Some(value);
+            } else if behavior.is_none()
+                && (token.eq_ignore_ascii_case("allow-discrete")
+                    || token.eq_ignore_ascii_case("normal"))
+            {
+                behavior = Some(token);
             } else if property.is_none()
                 && properties::ident(token).is_some()
                 && wide_keyword(token).is_none()
@@ -357,10 +522,11 @@ pub(super) fn expand(value: &str) -> Vec<(String, String)> {
             return vec![];
         }
         for (list, value) in lists.iter_mut().zip([
-            property.unwrap_or("all"),
-            duration.unwrap_or("0s"),
-            timing.unwrap_or("ease"),
-            delay.unwrap_or("0s"),
+            &property_ident(property.unwrap_or("all")),
+            &normalize_css_value(duration.unwrap_or("0s")),
+            timing.as_deref().unwrap_or("ease"),
+            &normalize_css_value(delay.unwrap_or("0s")),
+            &behavior.unwrap_or("normal").to_ascii_lowercase(),
         ]) {
             list.push(value.into());
         }
@@ -388,6 +554,7 @@ pub(super) fn valid_longhand(name: &str, value: &str) -> bool {
             "transition-duration" => time(v).is_some_and(|t| t >= 0.),
             "transition-delay" => time(v).is_some(),
             "transition-timing-function" => Easing::parse(v).is_some(),
+            "transition-behavior" => matches!(*v, "normal" | "allow-discrete"),
             "transition-property" => {
                 properties::ident(v).is_some()
                     && wide_keyword(v).is_none()
@@ -398,7 +565,7 @@ pub(super) fn valid_longhand(name: &str, value: &str) -> bool {
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Parameters {
     duration: f64,
     delay: f64,
@@ -410,13 +577,14 @@ fn parameters(dom: &Dom, target: StyleTarget) -> [Option<Parameters>; COUNT] {
             match p {
                 "transition-property" => "all",
                 "transition-timing-function" => "ease",
+                "transition-behavior" => "normal",
                 _ => "0s",
             }
             .into()
         })
     });
     let lists = values.each_ref().map(|v| split_top_level_commas(v));
-    let mut out = [None; COUNT];
+    let mut out = std::array::from_fn(|_| None);
     for (i, property) in lists[0].iter().enumerate() {
         let property = property.trim();
         let value = |n: usize| {
@@ -440,7 +608,7 @@ fn parameters(dom: &Dom, target: StyleTarget) -> [Option<Parameters>; COUNT] {
                 out[j] = Some(Parameters {
                     duration,
                     delay,
-                    easing,
+                    easing: easing.clone(),
                 });
             }
         }
@@ -503,7 +671,10 @@ impl CompositorTransition {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.from.retained_bytes() + self.to.retained_bytes()
+        std::mem::size_of::<Self>()
+            + self.from.retained_bytes()
+            + self.to.retained_bytes()
+            + self.easing.retained_bytes()
     }
 }
 impl Running {
@@ -740,7 +911,7 @@ impl State {
             to: transition.to.clone(),
             start: transition.start,
             duration: transition.duration,
-            easing: transition.easing,
+            easing: transition.easing.clone(),
         })
     }
     /// The transition-origin value of `name` on `id`'s `which`
@@ -767,6 +938,11 @@ impl State {
                 })
                 .sum::<usize>()
             + self.running.capacity() * std::mem::size_of::<(Key, Running)>()
+            + self
+                .running
+                .values()
+                .map(|r| r.easing.retained_bytes())
+                .sum::<usize>()
             + self.completed.capacity() * std::mem::size_of::<(Key, Animated)>()
             + self.values.capacity() * std::mem::size_of::<(Key, String)>()
             + self.values.values().map(String::capacity).sum::<usize>()
@@ -1189,7 +1365,9 @@ impl Dom {
         // do not: watch them from now on.
         if let Some(params) = &params {
             for (j, p) in params[PROPERTIES.len()..].iter().enumerate() {
-                if p.is_some_and(|p| p.duration.max(0.) + p.delay > 0.) {
+                if p.as_ref()
+                    .is_some_and(|p| p.duration.max(0.) + p.delay > 0.)
+                {
                     state.watch |= 1 << j;
                 }
             }
@@ -1256,7 +1434,7 @@ impl Dom {
                     state.completed.remove(&key);
                     continue;
                 };
-                let Some(p) = params[i] else {
+                let Some(p) = &params[i] else {
                     state.cancel(key, now);
                     state.completed.remove(&key);
                     continue;
@@ -1327,7 +1505,7 @@ impl Dom {
                         start: now + delay,
                         duration,
                         delay,
-                        easing: p.easing,
+                        easing: p.easing.clone(),
                         started: false,
                         generation: state.generation,
                         tree_order,
@@ -2440,6 +2618,24 @@ mod tests {
                 (a, "height", "transitionend"),
             ]
         );
+    }
+
+    #[test]
+    fn linear_easing_canonicalizes_input_ranges_and_resolves_repeated_points() {
+        let timing = Easing::parse("linear(0, 25% 0.5, 0.75 25% 50%, 1)").unwrap();
+        assert_eq!(timing.sample(0.125), 0.25);
+        assert_eq!(timing.sample(0.25), 0.75);
+        assert_eq!(timing.sample(0.75), 0.875);
+        assert_eq!(timing.sample(1.5), 1.25);
+        assert_eq!(Easing::parse("linear(-1, 1, 0)").unwrap().sample(0.5), 1.);
+        assert_eq!(Easing::parse("linear(2)").unwrap().sample(0.75), 2.);
+        assert_eq!(
+            normalized_easing("linear(0 40%, 0.8 20% 60%, 1)").as_deref(),
+            Some("linear(0 40%, 0.8 40%, 0.8 60%, 1)")
+        );
+        assert!(Easing::parse("linear(0%,1)").is_none());
+        assert!(Easing::parse("linear(0% 0 20%,1)").is_none());
+        assert!(Easing::parse("linear(0,1px)").is_none());
     }
 
     #[test]

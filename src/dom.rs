@@ -22424,6 +22424,7 @@ const PROPS: &[PropDef] = &[
     prop("transition-duration", false, false),
     prop("transition-timing-function", false, false),
     prop("transition-delay", false, false),
+    prop("transition-behavior", false, false),
     prop("margin-top", false, true),
     prop("margin-bottom", false, true),
     prop("margin-left", false, true),
@@ -22794,6 +22795,7 @@ fn cssom_initial_value(name: &str) -> Option<&'static str> {
         "transition-property" => Some("all"),
         "transition-duration" | "transition-delay" => Some("0s"),
         "transition-timing-function" => Some("ease"),
+        "transition-behavior" => Some("normal"),
         "clip-path" => Some("none"),
         "-webkit-line-clamp" => Some("none"),
         "-webkit-box-orient" => Some("horizontal"),
@@ -27272,6 +27274,13 @@ fn parse_decl_in(decl: &str, quirks: bool) -> Option<(String, String, bool)> {
         // CSS Anchor Positioning 1 §2: the dashed-ident list is parsed once
         // at the declaration boundary, including escaped names and `none`.
         cssom::anchor_name_value(v)?
+    } else if matches!(
+        k.as_str(),
+        "transition-property" | "transition-timing-function" | "animation-timing-function"
+    ) {
+        transitions::specified_list(&k, v)?
+    } else if k == "transition" && wide_keyword(v).is_none() {
+        v.to_owned()
     } else if custom
         || v.starts_with(PENDING_BOX_SHORTHAND)
         || k.starts_with("grid-")

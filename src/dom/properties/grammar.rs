@@ -135,6 +135,7 @@ pub(in crate::dom) fn valid(property: &str, value: &str) -> Option<bool> {
         }),
         "animation" => all(value, |p| comma_list(p, single_animation)),
         "transition-property"
+        | "transition-behavior"
         | "transition-duration"
         | "transition-timing-function"
         | "transition-delay" => crate::dom::transitions::valid_longhand(property, value),

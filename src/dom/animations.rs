@@ -156,7 +156,7 @@ enum Phase {
 
 /// One coordinated `animation-*` list item (CSS Animations 1
 /// #animation-definition, CSS Values 4 #linked-properties).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Timing {
     duration: f64,
     delay: f64,
@@ -394,7 +394,7 @@ struct Track {
 impl Track {
     /// Web Animations #the-effect-value-of-a-keyframe-animation-effect: the
     /// interval endpoints and the eased interval distance at `progress`.
-    fn interval(&self, progress: f64, default: Easing) -> (&Frame, &Frame, f32) {
+    fn interval(&self, progress: f64, default: &Easing) -> (&Frame, &Frame, f32) {
         let frames = &self.frames;
         let zero = frames.iter().filter(|frame| frame.offset == 0.0).count();
         let one = frames.iter().filter(|frame| frame.offset == 1.0).count();
@@ -420,7 +420,7 @@ impl Track {
             return (a, a, 0.0);
         }
         let distance = (progress - a.offset) / (b.offset - a.offset);
-        let eased = a.easing.unwrap_or(default).sample(distance as f32);
+        let eased = a.easing.as_ref().unwrap_or(default).sample(distance as f32);
         (a, b, eased)
     }
 }
@@ -505,7 +505,7 @@ impl CompositorStack {
             let Some((progress, _)) = animation.timing.progress(animation.current(seconds)) else {
                 continue;
             };
-            let (a, b, t) = track.interval(progress, animation.timing.easing);
+            let (a, b, t) = track.interval(progress, &animation.timing.easing);
             let endpoint = |frame: &Frame| {
                 frame.value.as_ref().map_or_else(
                     || value.clone(),
@@ -539,6 +539,7 @@ impl CompositorStack {
                 .map(|a| {
                     std::mem::size_of::<Animation>()
                         + a.name.capacity()
+                        + a.timing.easing.retained_bytes()
                         + a.tracks
                             .iter()
                             .map(|t| {
@@ -548,6 +549,9 @@ impl CompositorStack {
                                         .iter()
                                         .map(|f| {
                                             std::mem::size_of::<Frame>()
+                                                + f.easing
+                                                    .as_ref()
+                                                    .map_or(0, Easing::retained_bytes)
                                                 + f.value.as_ref().map_or(0, value)
                                         })
                                         .sum::<usize>()
@@ -952,6 +956,7 @@ impl State {
                 .map(|animation| {
                     std::mem::size_of::<Animation>()
                         + animation.name.capacity()
+                        + animation.timing.easing.retained_bytes()
                         + animation
                             .tracks
                             .iter()
@@ -963,6 +968,10 @@ impl State {
                                         .iter()
                                         .map(|frame| {
                                             std::mem::size_of::<Frame>()
+                                                + frame
+                                                    .easing
+                                                    .as_ref()
+                                                    .map_or(0, Easing::retained_bytes)
                                                 + frame.value.as_ref().map_or(0, value_bytes)
                                         })
                                         .sum::<usize>()
@@ -1953,7 +1962,7 @@ impl Dom {
                         }
                         _ => {}
                     }
-                    animation.timing = spec.timing;
+                    animation.timing = spec.timing.clone();
                     animation.tracks = tracks;
                     animation
                 }
@@ -1961,7 +1970,7 @@ impl Dom {
                     self.animations.generation += 1;
                     Animation {
                         name: spec.name.clone(),
-                        timing: spec.timing,
+                        timing: spec.timing.clone(),
                         start: now,
                         hold: (!spec.timing.running).then_some(0.0),
                         phase: Phase::Idle,
@@ -1999,7 +2008,7 @@ impl Dom {
             let (id, _) = target;
             for (index, animation) in element.animations.iter_mut().enumerate() {
                 let local = animation.current(now);
-                let timing = animation.timing;
+                let timing = &animation.timing;
                 let phase = timing.phase(local);
                 let iteration = timing
                     .progress(local)
@@ -2136,7 +2145,7 @@ impl Dom {
                     else {
                         continue;
                     };
-                    let (a, b, t) = track.interval(progress, animation.timing.easing);
+                    let (a, b, t) = track.interval(progress, &animation.timing.easing);
                     let underlying = sampled
                         .as_ref()
                         .map(|(_, value)| value.clone())
@@ -2390,7 +2399,7 @@ fn cancel(
     let local = animation.current(now);
     let timing = Timing {
         fill: Fill::Both,
-        ..animation.timing
+        ..animation.timing.clone()
     };
     let elapsed = timing
         .active_time(local, timing.phase(local))
