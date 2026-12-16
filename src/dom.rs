@@ -6141,6 +6141,28 @@ impl Dom {
         true
     }
 
+    /// HTML #event-handler-content-attributes. Non-reflecting handlers
+    /// stay local to a fresh element and can be compiled lazily. Only the
+    /// new attributes of these two HTML elements can replace a handler
+    /// that already belongs to the Window.
+    pub(crate) fn body_handlers(
+        &self,
+        id: NodeId,
+    ) -> impl Iterator<Item = html5ever::LocalName> + '_ {
+        let attrs = match &self.nodes[id].data {
+            NodeData::Element { attrs, name, .. }
+                if name.ns == ns!(html) && matches!(&*name.local, "body" | "frameset") =>
+            {
+                attrs.as_slice()
+            }
+            _ => &[],
+        };
+        attrs
+            .iter()
+            .filter(|a| a.name.ns.is_empty() && a.name.local.starts_with("on"))
+            .map(|a| a.name.local.clone())
+    }
+
     pub(crate) fn handler_attribute_source(&self, id: NodeId, name: &str) -> Option<&str> {
         if self
             .inactive_handler_attributes
@@ -30091,6 +30113,14 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                     .borrow_mut()
                     .push(html_parser::Effect::Nonce(node));
             }
+            if matches!(dom.tag_name(node), Some("body" | "frameset")) {
+                for name in dom.body_handlers(node) {
+                    effects
+                        .items
+                        .borrow_mut()
+                        .push(html_parser::Effect::WindowHandler(node, name));
+                }
+            }
             let effect = match dom.tag_name(node) {
                 Some("link") => html_parser::Effect::Link(node),
                 None if dom.is_prolog_pi(node) => html_parser::Effect::Link(node),
@@ -30357,6 +30387,20 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
                 if self.live_effects.is_some() {
                     self.flush_pending_text_record();
                     dom.touch_attr(*target, &local_name);
+                    if namespace.is_empty()
+                        && local_name.starts_with("on")
+                        && dom.tag_name(*target) == Some("body")
+                        && dom.is_html_element(*target)
+                        && let Some(effects) = &self.live_effects
+                    {
+                        effects
+                            .items
+                            .borrow_mut()
+                            .push(html_parser::Effect::WindowHandler(
+                                *target,
+                                local_name.clone(),
+                            ));
+                    }
                     if self.observing(html_parser::ATTRIBUTES) {
                         self.record_mutation(
                             &dom,

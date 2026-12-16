@@ -4944,6 +4944,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.value = {raw: {body: value, element: target === element ? element : null}};
         activateEventHandler(target, name, record);
     }
+    // HTML #event-handler-content-attributes. An attribute on a new
+    // body/frameset can replace an existing Window handler, so it cannot
+    // wait for lazy lookup on the new element's first event.
+    trust.parserWindowHandler = function (id, attr) {
+        const element = wrap(id);
+        if (!element || !reflectsWindowHandlers(element)) return;
+        const state = handlerRealm(HTMLElement.prototype, element, idlHTMLElement, false);
+        const source = __dom_handler_attribute(id, attr, false);
+        if (source !== null && WINDOW_REFLECTING_BODY_HANDLERS.has(attr.slice(2)))
+            state.attributeHandler(element, attr, null, source);
+    };
     // HTML #getting-the-current-value-of-the-event-handler.
     function currentEventHandlerValue(target, name, record) {
         const value = record.value;
@@ -4970,9 +4981,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // its form owner and the element itself as object environments.
         const scopes = [];
         if (element) {
-            scopes.push(element.ownerDocument);
-            const form = formOwner(element);
-            if (form) scopes.push(form);
+            scopes.push(owner);
+            // HTML #getting-the-current-value-of-the-event-handler: the
+            // form owner scope is exclusive to form-associated elements.
+            if (isFormAssociatedElement(element)) {
+                const form = formOwner(element);
+                if (form) scopes.push(form);
+            }
             scopes.push(element);
         }
         let source = "return function on" + name + "(" + parameters + ") {\n" + body + "\n};";
@@ -12442,8 +12457,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!parent) return;
             if (parent.nodeType === 9)
                 throw new DOMException("Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document'.", "NoModificationAllowedError");
-            if (parsed.config !== undefined || parsed.runScripts) {
-                replaceWithFragment(parent,policyFragment(parent,v,parsed),this);
+            // HTML #dom-element-outerhtml preserves an html parent as
+            // context. Only insertAdjacentHTML substitutes a body for it.
+            if (parsed.config !== undefined || parsed.runScripts || isElementOf(parent, HTML_NS, "html")) {
+                replaceWithFragment(parent,policyFragment(parent,v,parsed,false),this);
                 return;
             }
             if (__dom_insert_adjacent(nodeIds.get(this), "beforebegin", v, true) === false) throw notWellFormedMarkup();
@@ -12499,7 +12516,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (parsed.config !== undefined || parsed.runScripts) {
                 const ref = p === "beforebegin" ? this : p === "afterend" ? traversalNext(this)
                     : p === "afterbegin" ? traversalFirstChild(this) : null;
-                messageApply(markupInsert,container,[policyFragment(container,h,parsed),ref]);
+                messageApply(markupInsert,container,[policyFragment(container,h,parsed,true),ref]);
                 return;
             }
             if (__dom_insert_adjacent(nodeIds.get(this), p, h, true) === false) throw notWellFormedMarkup();
@@ -39759,6 +39776,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Borrowed Window event handler accessors use the receiver's map
         // and listener list, including its active logical navigable.
         readHandler: getEventHandlerAttribute,
+        attributeHandler: eventHandlerAttributeChanged,
         writeHandler: setEventHandlerAttribute,
         domain: activeDomain,
         location: loc,
@@ -43003,13 +43021,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parent = htmlElementName(target) === "template" ? wrap(__dom_template_content(nodeIds.get(target))) : target;
         replaceAllWithMarkup(parent,markup,false,parsed.config,parsed.runScripts);
     }
-    function policyFragment(context, markup, parsed) {
+    function policyFragment(context, markup, parsed, adjacent) {
         const id = nodeIds.get(context);
         const fragment = wrapCreatedNode(DocumentFragment, __dom_create_fragment(__dom_owner_document(id)));
         const owner = elementIdentity(context);
-        const fallback = owner === undefined || (htmlElementName(context) === "html"
+        const fallback = owner === undefined || (adjacent && isElementOf(context, HTML_NS, "html")
             && !isXmlMime(__dom_document_content_type(__dom_owner_document(id))));
-        parseMarkupInto(nodeIds.get(fragment),markup,fallback ? null : owner,false,parsed.config,parsed.runScripts);
+        if (parseMarkupInto(nodeIds.get(fragment),markup,fallback ? null : owner,false,parsed.config,parsed.runScripts) === false)
+            throw notWellFormedMarkup();
         return fragment;
     }
     // HTML #html-parsing-methods and #html-streaming-methods. Resolve the

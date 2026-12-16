@@ -34476,6 +34476,43 @@ fn host_xml_serialize<'s>(
     Ok(ctx.string_from_engine_text(markup))
 }
 
+fn parser_window_handler(ctx: &mut Ctx<'_>, node: usize, attr: &str) {
+    let _ = host_call_trust(
+        ctx,
+        "parserWindowHandler",
+        &[Value::Num(node as f64), ctx.string(attr.to_owned())],
+    );
+}
+
+/// HTML #event-handler-content-attributes. Window handlers are installed
+/// at attribute creation, even on a detached body of an active Document.
+/// HTML fragments can create these elements in html/frameset context.
+/// Avoid a second tree walk for the ordinary flow-content cases.
+fn fragment_window_handlers(
+    dom: &Dom,
+    target: usize,
+    context: Option<usize>,
+    nodes: &[usize],
+) -> Vec<(usize, html5ever::LocalName)> {
+    let mut handlers = Vec::new();
+    let relevant =
+        context.is_some_and(|node| matches!(dom.tag_name(node), Some("html" | "frameset")));
+    if (relevant
+        || dom
+            .owner_document(target)
+            .is_some_and(|doc| dom.is_xml_document(doc)))
+        && dom.scripting_enabled_for(target)
+    {
+        for &root in nodes {
+            dom.visit_shadow_including_subtree(root, |node| {
+                handlers.extend(dom.body_handlers(node).map(|attr| (node, attr)));
+                true
+            });
+        }
+    }
+    handlers
+}
+
 /// HTML §13.5 fragment parsing with the target element as the context. Template markup is directed
 /// into its template-contents fragment, matching HTML's template insertion mode.
 /// `__dom_set_inner_html(node, markup, checkOnly, context)` replaces the
@@ -34561,12 +34598,16 @@ fn host_set_inner_html<'s>(
             });
         }
     }
+    let handlers = fragment_window_handlers(&dom, id, context, &nodes);
     dom.replace_all_children(target, nodes);
     let resources = dom.connected_insertion_resources(
         dom.child_iter(target)
             .filter(|&child| !matches!(dom.node(child).data, NodeData::Document)),
     );
     drop(dom);
+    for (node, attr) in handlers {
+        parser_window_handler(ctx, node, &attr);
+    }
     let resources = host_fragment_resource_ids(ctx, resources);
     if run_scripts {
         let scripts = host_ids_array(ctx, parsed_scripts);
@@ -34646,11 +34687,15 @@ fn host_insert_adjacent<'s>(
     let Some(parent) = parent else {
         return Ok(Value::Undefined);
     };
+    let handlers = fragment_window_handlers(&dom, id, context, &nodes);
     for &node in &nodes {
         dom.insert_before(parent, node, before);
     }
     let resources = dom.connected_insertion_resources(nodes);
     drop(dom);
+    for (node, attr) in handlers {
+        parser_window_handler(ctx, node, &attr);
+    }
     Ok(host_fragment_resource_ids(ctx, resources))
 }
 
@@ -49013,6 +49058,31 @@ mod tests {
         }
         let mut worker = worker_platform_engine();
         assert_eq!(string_value(&mut worker, SCAN), "none");
+    }
+
+    #[test]
+    fn replacing_the_body_compiles_new_handlers_and_keeps_listener_order() {
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const root=document.appendChild(document.createElement('html'));
+            const log=window.bodyTrace=[];
+            root.appendChild(document.createElement('body'));
+            addEventListener('error',()=>log.push("before"));
+            document.body.outerHTML="<body onerror='bodyTrace.push(1,arguments.length)'></body>";
+            addEventListener('error',()=>log.push("after"));
+            dispatchEvent(new ErrorEvent("error"));
+            document.body.outerHTML="<body onerror='bodyTrace.push(2,arguments.length)'></body>";
+            dispatchEvent(new Event("error"));
+            const form=document.body.appendChild(document.createElement("form"));
+            window.elements=17;
+            form.innerHTML='<div onclick="bodyTrace.push(elements)"></div>';
+            form.firstChild.click();
+            return log.join('|');
+        })()"#,
+        );
+        assert_eq!(result, "before|1|5|after|before|2|1|after|17");
     }
 
     #[test]

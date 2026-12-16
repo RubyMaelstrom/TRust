@@ -521,6 +521,7 @@ impl BufferedParser {
                     | Effect::Details(node)
                     | Effect::SelectInserted(node)
                     | Effect::Nonce(node)
+                    | Effect::WindowHandler(node, _)
                     | Effect::Image(node)
                     | Effect::Frame(node)
                     | Effect::StyleClosed(node)
@@ -608,6 +609,9 @@ impl BufferedParser {
                         host_call_trust(ctx, "parserCustomInserted", &[Value::Num(node as f64)]);
                 }
 
+                Effect::WindowHandler(node, attr) => {
+                    parser_window_handler(ctx, node, &attr);
+                }
                 Effect::Nonce(node) => {
                     let _ = host_call_trust(ctx, "hideConnectedNonce", &[Value::Num(node as f64)]);
                 }

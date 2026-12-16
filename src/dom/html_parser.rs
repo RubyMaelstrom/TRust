@@ -18,6 +18,7 @@ pub(crate) enum Effect {
     Details(NodeId),
     SelectInserted(NodeId),
     Nonce(NodeId),
+    WindowHandler(NodeId, html5ever::LocalName),
     SelectParsed(NodeId, Vec<NodeId>),
     MetaRefresh(String),
     Link(NodeId),
