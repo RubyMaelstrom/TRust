@@ -13,6 +13,69 @@
     check(!(new CustomEvent('x') instanceof MessageEvent),'CustomEvent inherits Event directly');
     throws('TypeError',()=>Event.prototype.preventDefault.call({}));
     throws('TypeError',()=>new Event('x',1));
+    // DOM #interface-customevent and #concept-event-initialize.
+    const detail = {data:1}, readsInOrder = [];
+    const custom = new CustomEvent('custom', {
+        get bubbles(){readsInOrder.push(1);return true},
+        get cancelable(){readsInOrder.push(2);return true},
+        get composed(){readsInOrder.push(3);return true},
+        get detail(){readsInOrder.push(4);return detail}
+    });
+    const getDetail = Object.getOwnPropertyDescriptor(CustomEvent.prototype, 'detail');
+    check(readsInOrder.join()==='1,2,3,4' && getDetail.get.call(custom)===detail &&
+        !getDetail.set && !Object.hasOwn(custom,'detail'),'ordered detail conversion and prototype');
+    throws('TypeError',()=>getDetail.get.call(new Event('custom')));
+    throws('TypeError',()=>CustomEvent.prototype.initCustomEvent.call({},'bad'));
+    throws('TypeError',()=>custom.initCustomEvent());
+    const sink = new EventTarget();
+    sink.addEventListener('custom',e=>{e.preventDefault();e.initCustomEvent('ignored');});
+    check(!sink.dispatchEvent(custom) && custom.type==='custom' && custom.detail===detail,'dispatch guard');
+    custom.initCustomEvent('again',false,false);
+    check(custom.type==='again' && custom.composed && !custom.cancelable && !custom.defaultPrevented &&
+        custom.target===null && custom.detail===null,'reinitialize while retaining composed');
+    check(Object.getOwnPropertyDescriptor(custom,'isTrusted').get===
+        Object.getOwnPropertyDescriptor(new Event('x'),'isTrusted').get,'shared trust getter');
+    for(const method of ['addEventListener','removeEventListener']) {
+        throws('TypeError',()=>sink[method]('x'));
+        throws('TypeError',()=>sink[method].call(false,'x',null));
+        sink[method].call(null,'x',null);
+    }
+    for(const signal of [null,false,{},Object.create(AbortSignal.prototype)]) {
+        throws('TypeError',()=>sink.addEventListener('x',null,{signal}));
+    }
+    // Abort algorithms run before public listeners. Removing the first
+    // registration must not leave an abort step that removes its successor.
+    const ac=new AbortController(), calls=[];
+    const observe=()=>calls.push('event');
+    ac.signal.onabort=()=>sink.dispatchEvent(new Event('ping'));
+    ac.signal.addEventListener=()=>{throw Error('overridden add')};
+    Object.defineProperty(ac.signal,'aborted',{get(){throw Error('overridden aborted')}});
+    sink.addEventListener('ping',observe,{signal:ac.signal});
+    ac.abort();
+    sink.addEventListener('ping',observe,{signal:ac.signal});
+    sink.dispatchEvent(new Event('ping'));
+    check(!calls.length,'abort ordering and already aborted');
+    const ac2=new AbortController();
+    sink.addEventListener('ping',observe,{signal:ac2.signal});
+    sink.removeEventListener('ping',observe);
+    sink.addEventListener('ping',observe);
+    ac2.abort();
+    sink.dispatchEvent(new Event('ping'));
+    check(calls.length===1,'only the original listener removed');
+    // Reentrant options conversions can populate a previously empty
+    // target. The outer operation must use the updated listener list.
+    const fresh = new EventTarget(), order = [];
+    fresh.addEventListener("q",()=>order.push(2),{
+        get capture(){ fresh.addEventListener("q",()=>order.push(1)); return false; }
+    });
+    fresh.dispatchEvent(new Event("q"));
+    check(order.join()==="1,2","reentrant registration");
+    const other = new EventTarget(), gone = ()=>order.push(3);
+    other.removeEventListener("q",gone,{
+        get capture(){ other.addEventListener("q",gone); return false; }
+    });
+    other.dispatchEvent(new Event("q"));
+    check(order.join()==="1,2","reentrant removal");
     const target=new EventTarget(), log=[];
     const event=new Event('test',{bubbles:true,cancelable:true,composed:true});
     const handler=e=>{log.push('normal');e.preventDefault();};

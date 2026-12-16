@@ -92,7 +92,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 data: packet.data, origin: "", ports: Object.freeze(packet.ports)
             }));
         },
-        installPorts: function (api) { portAPI = api; },
+        installPorts: function (api) { portAPI = api; scopeAbortAPI = g.__abort_api; },
         // The shared platform features' FIFO and, alternating with it, the
         // database tasks the host's Indexed Database coordinator queued here.
         hasPlatformTask: function () {
@@ -189,61 +189,110 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM #concept-event-dispatch / #concept-event-listener-inner-invoke:
     // worker targets have no parent, but still invoke capture listeners before
     // non-capture listeners, both AT_TARGET, and clean up dispatch state.
-    var LS = new Map();
-    var targetListeners = new WeakMap();
+    let scopeAbortAPI;
+    const ScopeTypeError = TypeError, ListenerMap = Map;
+    const LS = new ListenerMap(), targetListeners = new WeakMap();
     const scopeEventSlots = new WeakMap();
     const scopeEventGet = WeakMap.prototype.get.bind(scopeEventSlots);
     const scopeEventSet = WeakMap.prototype.set.bind(scopeEventSlots);
     const scopeDefine = Object.defineProperty;
+    const lsGet = Map.prototype.get, lsSet = Map.prototype.set, lsDelete = Map.prototype.delete;
+    const lsIndex = Array.prototype.indexOf, lsPush = Array.prototype.push;
+    const lsSplice = Array.prototype.splice, lsSlice = Array.prototype.slice;
+    // Neither indexed setters nor a species constructor from a modified
+    // Array.prototype may observe the listener records.
+    const setListPrototype = Object.setPrototypeOf;
+    function listenerArray() { return setListPrototype([], null); }
     function scopeEventState(event) {
         const state = scopeEventGet(event);
-        if (!state) throw new TypeError('Illegal Event invocation');
+        if (!state) throw new ScopeTypeError('Illegal Event invocation');
         return state;
     }
-    function lsFor(type, target) {
-        var map = LS;
-        if (target && target !== g) {
-            map = targetListeners.get(target);
-            if (!map) throw new TypeError('Illegal EventTarget invocation');
+    function workerTargetMap(target, create = false) {
+        // Web IDL #dfn-create-operation-function: a nullish receiver
+        // selects this global. Validate internal slots before conversion.
+        if (target == null || target === g) return LS;
+        let map = internalsApply(internalsWeakGet, targetListeners, [target]);
+        if (map === undefined) throw new ScopeTypeError('Illegal EventTarget invocation');
+        if (map === null && create) {
+            map = new ListenerMap();
+            internalsApply(internalsWeakSet, targetListeners, [target,map]);
         }
-        var l = map.get(type); if (!l) { l = []; map.set(type, l); } return l;
+        return map;
     }
-    // (fn, capture) lookup via NATIVE indexOf over the parallel `l.fns`/`l.caps`
-    // arrays — same perf invariant as the page realm's `lsFind`: an interpreted
-    // per-entry scan goes quadratic under a listener-flooding script.
-    function lsFind(l, fn, capture) {
-        if (!l.fns) return -1;
-        var i = l.fns.indexOf(fn);
-        while (i >= 0 && l.caps[i] !== capture) i = l.fns.indexOf(fn, i + 1);
+    // Keep callback lookup on native indexOf even for long listener
+    // lists. Do not allocate a bucket for a missing dispatch or removal.
+    function lsFind(list, fn, capture) {
+        let i = internalsApply(lsIndex, list.fns, [fn]);
+        while (i >= 0 && list.caps[i] !== capture)
+            i = internalsApply(lsIndex, list.fns, [fn, i+1]);
         return i;
     }
-    g.addEventListener = function (type, fn, options) {
-        // Web IDL callback interfaces retain the object without reading
-        // handleEvent until invocation; its getter may change or throw.
-        var target = this || g, t = `${type}`, l = lsFor(t, target);
-        if (fn != null && typeof fn !== "function" && typeof fn !== "object") throw new TypeError('Expected EventListener');
-        var o = options && (typeof options === "object" || typeof options === "function") ? options : {capture:!!options};
-        var capture = !!o.capture, once = !!o.once, passive = !!o.passive, signal = o.signal;
-        if (fn == null || (signal && signal.aborted)) return;
-        if (lsFind(l, fn, capture) >= 0) return;
-        var entry = { fn: fn, capture: capture, once: once, passive:passive, removed: false };
-        if (!l.fns) { l.fns = []; l.caps = []; }
-        l.push(entry); l.fns.push(fn); l.caps.push(entry.capture);
-        if (signal && typeof signal.addEventListener === "function") {
-            signal.addEventListener("abort", function () { g.removeEventListener.call(target, t, fn, { capture: entry.capture }); }, { once: true });
+    function removeEntry(map, type, list, index) {
+        const entry = list[index];
+        entry.removed = true;
+        if (entry.signal) scopeAbortAPI.remove(entry.signal, entry.abort);
+        internalsApply(lsSplice, list, [index,1]);
+        internalsApply(lsSplice, list.fns, [index,1]);
+        internalsApply(lsSplice, list.caps, [index,1]);
+        if (!list.length) internalsApply(lsDelete, map, [type]);
+    }
+    // DOM #add-an-event-listener. Read inherited dictionary members
+    // first. The signal's abort algorithm removes exactly this listener
+    // before abort event dispatch, even with overridden public methods.
+    function addListener(type, fn, options) {
+        const initial = workerTargetMap(this);
+        if (arguments.length < 2) throw new ScopeTypeError('Two arguments required');
+        type = `${type}`;
+        if (fn != null && typeof fn !== "function" && typeof fn !== "object")
+            throw new ScopeTypeError('Expected EventListener');
+        let capture = false, once = false, passive = false, signal;
+        if (options && (typeof options === "object" || typeof options === "function")) {
+            capture = !!options.capture;
+            once = !!options.once;
+            passive = !!options.passive;
+            signal = options.signal;
+            if (signal !== undefined && !scopeAbortAPI.isSignal(signal))
+                throw new ScopeTypeError('Expected AbortSignal');
+        } else capture = !!options;
+        if (fn == null || (signal && scopeAbortAPI.aborted(signal))) return;
+        // Allocate on first registration. Argument conversion may
+        // have already registered a listener on this same target.
+        const map = initial || workerTargetMap(this, true);
+        let list = internalsApply(lsGet, map, [type]);
+        if (!list) {
+            list = listenerArray();
+            list.fns = listenerArray();
+            list.caps = listenerArray();
+            internalsApply(lsSet, map, [type,list]);
+        } else if (lsFind(list, fn, capture) >= 0) return;
+        const entry = {__proto__:null,fn,capture,once,passive,signal,removed:false};
+        internalsApply(lsPush,list,[entry]);
+        internalsApply(lsPush,list.fns,[fn]);
+        internalsApply(lsPush,list.caps,[capture]);
+        if (signal) {
+            entry.abort = () => {
+                if (entry.removed) return;
+                const index = internalsApply(lsIndex, list, [entry]);
+                if (index >= 0) removeEntry(map, type, list, index);
+            };
+            scopeAbortAPI.add(signal, entry.abort);
         }
-    };
-    g.removeEventListener = function (type, fn, options) {
-        var l = lsFor(`${type}`, this);
-        if (fn != null && typeof fn !== "function" && typeof fn !== "object") throw new TypeError('Expected EventListener');
-        var capture = options && (typeof options === "object" || typeof options === "function") ? !!options.capture : !!options;
-        var i = lsFind(l, fn, capture);
-        if (i < 0) return;
-        l[i].removed = true;
-        l.splice(i, 1); l.fns.splice(i, 1); l.caps.splice(i, 1);
-    };
-    // The platform's listener operations, captured before author code runs.
-    const scopeAddListener = g.addEventListener, scopeRemoveListener = g.removeEventListener;
+    }
+    function removeListener(type, fn, options) {
+        const initial = workerTargetMap(this);
+        if (arguments.length < 2) throw new ScopeTypeError('Two arguments required');
+        type = `${type}`;
+        if (fn != null && typeof fn !== "function" && typeof fn !== "object")
+            throw new ScopeTypeError('Expected EventListener');
+        const capture = options && (typeof options === "object" || typeof options === "function") ? !!options.capture : !!options;
+        const map = initial || workerTargetMap(this);
+        if (!map) return;
+        const list = internalsApply(lsGet, map, [type]);
+        if (!list || fn == null) return;
+        const index = lsFind(list, fn, capture);
+        if (index >= 0) removeEntry(map, type, list, index);
+    }
     // DOM #concept-event-dispatch with EventTarget's "get the parent": worker
     // targets have no parent, except that Indexed Database defines request ->
     // transaction -> connection (IndexedDB 3 §2.7.1 and §2.8). Kept internal so
@@ -256,13 +305,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function invokeScopeListeners(state, ev, current, capture) {
         // Clone separately for each invocation, as DOM requires. A listener
         // added during capture may run during the next phase.
-        var snap = lsFor(state.type, current).slice();
+        const map = workerTargetMap(current);
+        if (!map) return;
+        const list = internalsApply(lsGet, map, [state.type]);
+        if (!list) return;
+        const snap = list.length === 1 ? [list[0]] : internalsApply(lsSlice, list, []);
         for (var i = 0; i < snap.length; i++) {
             var entry = snap[i];
             if (entry.removed || entry.capture !== capture) continue;
-            if (entry.once) removeListener.call(current, state.type, entry.fn, {capture:entry.capture});
+            if (entry.once) removeEntry(map, state.type, list, lsFind(list,entry.fn,entry.capture));
             state.passive = entry.passive;
-            try { (typeof entry.fn === "function") ? entry.fn.call(current, ev) : entry.fn.handleEvent(ev); }
+            try {
+                if (typeof entry.fn === "function") internalsApply(entry.fn, current, [ev]);
+                else internalsApply(entry.fn.handleEvent, entry.fn, [ev]);
+            }
             // DOM #concept-event-listener-inner-invoke reports the exception.
             catch (e) { listenerExceptionEvents.add(ev); reportException(e, state.type + " handler"); }
             finally { state.passive = false; }
@@ -270,9 +326,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     function dispatchScopeEvent(ev, preserveTrusted, target) {
-        target = target || g;
+        if (target == null) target = g;
+        workerTargetMap(target);
         var state = scopeEventState(ev);
-        lsFor(state.type, target);
         if (state.dispatching) throw new g.DOMException('Event is already being dispatched','InvalidStateError');
         if (!preserveTrusted) state.isTrusted = false;
         listenerExceptionEvents.delete(ev);
@@ -304,7 +360,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return !state.defaultPrevented;
     }
-    g.dispatchEvent = function (ev) { return dispatchScopeEvent(ev, false, this); };
     function fireScope(type, ev) {
         dispatchScopeEvent(ev, true);
     }
@@ -316,15 +371,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (init != null && typeof init !== 'object' && typeof init !== 'function') throw new TypeError('Expected EventInit dictionary');
         init = init || {};
         const bubbles = !!init.bubbles, cancelable = !!init.cancelable, composed = !!init.composed;
-        scopeEventSet(event, {type,bubbles,cancelable,composed,defaultPrevented:false,
+        scopeEventSet(event, {__proto__:null,type,bubbles,cancelable,composed,defaultPrevented:false,
             target:null,currentTarget:null,eventPhase:0,isTrusted:false,
             timeStamp:perfFloor(perfClock()*10)/10-perfOrigin,
             dispatching:false,stopped:false,immediate:false,passive:false});
         scopeDefine(event, "isTrusted", {
             configurable: false, enumerable: true,
-            get: function () { return scopeEventState(this).isTrusted; }
+            get: trustedGetter
         });
     }
+    // Web IDL #Unforgeable. Share the getter, never the event state.
+    const trustedGetter = {["get isTrusted"]() { return scopeEventState(this).isTrusted; }}["get isTrusted"];
     function Event(type, init) {
         if (!new.target) throw new TypeError('Event requires construction');
         initializeScopeEvent(this,type,init,arguments.length);
@@ -357,8 +414,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         scopeDefine(Event,name,{value,enumerable:true}); scopeDefine(Event.prototype,name,{value,enumerable:true});
     }
     g.Event = Event;
-    g.CustomEvent = function CustomEvent(type, init) { if(!new.target)throw new TypeError('CustomEvent requires construction'); initializeScopeEvent(this,type,init,arguments.length); this.detail = (init && init.detail !== undefined) ? init.detail : null; };
-    g.CustomEvent.prototype = Object.create(Event.prototype);
+    // DOM #interface-customevent. Use the original initEvent steps,
+    // including the dispatch guard, regardless of prototype overrides.
+    const scopeInit = Event.prototype.initEvent;
+    function customEventState(event) {
+        const state = scopeEventState(event);
+        if (!workerSlotOwn(state, "detail")) throw new ScopeTypeError('Expected CustomEvent');
+        return state;
+    }
+    g.CustomEvent = class CustomEvent extends Event {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ScopeTypeError('Missing event type');
+            super(type, init);
+            const detail = init == null ? undefined : init.detail;
+            scopeEventState(this).detail = detail === undefined ? null : detail;
+        }
+        get detail() { return customEventState(this).detail; }
+        initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
+            const state = customEventState(this);
+            if (!arguments.length) throw new ScopeTypeError('Missing event type');
+            internalsApply(scopeInit, this, [type,bubbles,cancelable]);
+            if (!state.dispatching) state.detail = detail;
+        }
+    };
     // MessageEvent, ErrorEvent and CloseEvent: the shared HTML_EVENTS block.
     // A worker has no WindowProxy; its MessageEventSource is a MessagePort.
     let messagePortBrand = null;
@@ -412,6 +490,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     WK.checkCompilation=trustedInputs.checkCompilation;
 
     for (const C of [Event,g.CustomEvent]) {
+        scopeDefine(C,'prototype',{writable:false});
         scopeDefine(C,'length',{value:1,configurable:true});
         scopeDefine(C.prototype,'constructor',{value:C,writable:true,configurable:true});
         scopeDefine(C.prototype,Symbol.toStringTag,{value:C.name,configurable:true});
@@ -444,11 +523,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             set: function (value) {
                 callback = (typeof value === "object" && value !== null) || typeof value === "function" ? value : null;
                 if (callback === null) {
-                    if (listener) scopeRemoveListener.call(g, type, listener);
+                    if (listener) internalsApply(removeListener, g, [type,listener]);
                     listener = null;
                 } else if (!listener) {
                     listener = function (event) { processEventHandler(callback, event); };
-                    scopeAddListener.call(g, type, listener);
+                    internalsApply(addListener, g, [type,listener]);
                 }
             }
         });
@@ -504,7 +583,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     // DOMException is the shared Web IDL interface (worker_prelude() runs its block first).
 
-    const addListener = g.addEventListener, removeListener = g.removeEventListener;
     // HTML #event-handler-idl-attributes on platform objects of this worker
     // (Worker, IndexedDB requests, transactions and connections): an
     // activated handler appends one listener that keeps its place, and a
@@ -521,7 +599,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 },
                 set [name](value) {
                     if (!check(this)) throw new TypeError("Illegal invocation");
-                    if (!targetListeners.get(this)) throw new TypeError("Illegal EventTarget invocation");
+                    workerTargetMap(this);
                     var handlers = targetHandlerSlots.get(this);
                     if (!handlers) { handlers = new Map(); targetHandlerSlots.set(this, handlers); }
                     value = (typeof value === "object" && value !== null) || typeof value === "function" ? value : null;
@@ -544,9 +622,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
     }
     g.EventTarget = class EventTarget {
-        constructor() { targetListeners.set(this,new Map()); }
-        addEventListener(type, callback, options) { addListener.call(this, type, callback, options); }
-        removeEventListener(type, callback, options) { removeListener.call(this, type, callback, options); }
+        constructor() { internalsApply(internalsWeakSet, targetListeners,[this,null]); }
+        addEventListener(type, callback, options) { internalsApply(addListener, this, arguments); }
+        removeEventListener(type, callback, options) { internalsApply(removeListener, this, arguments); }
         dispatchEvent(event) { return dispatchScopeEvent(event, false, this); }
     };
     scopeDefine(g.EventTarget.prototype,Symbol.toStringTag,{value:'EventTarget',configurable:true});
@@ -1169,7 +1247,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         remove(target, type, callback) { removeListener.call(target, type, callback); },
         fire(target, C, type, init) { dispatchScopeEvent(trustedScopeEvent(C || Event, type, init), true, target); },
         hasListeners(target) {
-            const listeners = targetListeners.get(target);
+            const listeners = internalsApply(internalsWeakGet, targetListeners, [target]);
             if (!listeners) return false;
             let found = false;
             listeners.forEach(function (list) { if (list.length) found = true; });
