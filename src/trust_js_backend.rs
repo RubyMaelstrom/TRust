@@ -2245,6 +2245,7 @@ impl HostState {
     }
 
     fn configure_module_loading(&mut self, engine: &mut trust_js::Engine) {
+        engine.set_import_meta_resolver(prepare_import_meta_resolver);
         engine.set_import_base(self.base.as_str());
         if self.service_scope.is_some() {
             // HTML #hostloadimportedmodule (e5071a20, 122439–122455):
@@ -17403,6 +17404,41 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn import_meta_resolves_with_the_prepared_base_and_live_map() {
+            let html = r##"<!doctype html>
+                <base href="/v1/page?q#hash">
+                <script type="importmap">{"imports":{"lib/":"./pkg/","x":"/default.js","bad":null},
+                    "scopes":{"/v1/":{"x":"./scoped.js"}}}</script>
+                <body><button id="keep"></button><output id="result">pending</output>
+                <script>document.getElementById("keep").addEventListener("click", () => {});</script>
+                <script type="module">
+                    const {url,resolve} = import.meta;
+                    const got = [url,resolve("x"),resolve("lib/a.js"),resolve("../b c")];
+                    import.meta.url = "https://wrong.test/";
+                    document.querySelector("base").href = "/v2/";
+                    const map = document.createElement("script");
+                    map.type = "importmap";
+                    map.textContent = JSON.stringify({imports:{"fresh":"./new","/b%20c":"/overridden"}});
+                    document.head.append(map);
+                    got.push(resolve("fresh"),resolve("../b c"),resolve("pkg:nonfetchable"));
+                    for (const name of ["bad", "unmapped", "lib/../escape", Symbol()]) {
+                        try { resolve(name); got.push("missed"); }
+                        catch (e) { got.push(e instanceof TypeError); }
+                    }
+                    document.getElementById("result").textContent = "done " + got.join("|");
+                </script>"##;
+            let result = page_result(html, PageEnv::bare("https://base.test/index.html")).await;
+            assert_eq!(
+                result,
+                concat!(
+                    "https://base.test/v1/page?q#hash|https://base.test/v1/scoped.js|",
+                    "https://base.test/v1/pkg/a.js|https://base.test/b%20c|",
+                    "https://base.test/v2/new|https://base.test/b%20c|pkg:nonfetchable|true|true|true|true"
+                )
+            );
+        }
+
+        #[tokio::test]
         async fn module_scripts_import_blob_urls_through_the_shared_store() {
             // HTML #fetch-a-single-module-script with Fetch #scheme-fetch "blob" and File API
             // #url-model: static and dynamic imports, import-map targets and modulepreload of
@@ -27195,18 +27231,12 @@ fn host_run_injected_script<'s>(
             None => queue_resource_error(ctx, node_id, kind, src),
         }
     } else if module {
-        let base = state_base(ctx);
-        // HTML §4.12.1.1 creates a new JavaScript module script for each
-        // inline script element. Its document URL is the base URL used to
-        // resolve imports, not a shared module-map identity. Give TRust JS a
-        // stable per-element fragment so sibling inline modules cannot alias
-        // one another while relative imports still resolve against `base`.
-        let name = url::Url::parse(&base)
-            .map(|mut url| {
-                url.set_fragment(Some(&format!("inline-module-{node_id}")));
-                url.to_string()
-            })
-            .unwrap_or_else(|_| format!("{base}#inline-module-{node_id}"));
+        // #prepare-the-script-element: snapshot the node document's base
+        // now, including <base> and inherited bases in child documents.
+        let name = host_call_trust(ctx, "resourceBaseURL", &[Value::Num(node_id as f64)])
+            .ok()
+            .and_then(|value| value.as_text().map(|s| s.into_owned()))
+            .unwrap_or_else(|| state_base(ctx));
         if !send_resource_completion(
             ctx,
             node_id,
@@ -29137,6 +29167,33 @@ fn install_context_module_loader(engine: &mut trust_js::Engine, context: u64) {
     }
 }
 
+/// WHATWG HTML #hostgetimportmetaproperties, #resolve-a-module-specifier.
+/// Capture the script's settings at creation. The Window's map remains live
+/// across later merges and a held resolver still works after frame removal.
+/// No fetch, integrity check or script entry occurs while holding the map.
+fn prepare_import_meta_resolver(
+    state: &mut trust_js::embed::OpState,
+    context: u64,
+    base: &str,
+) -> trust_js::embed::ImportMetaResolve {
+    let base = url::Url::parse(base).ok();
+    let map = state.get_mut::<HostState>().and_then(|state| {
+        (state.worker_self.is_none() && state.service_scope.is_none())
+            .then(|| state.import_maps.entry(context).or_default().clone())
+    });
+    Box::new(move |specifier| {
+        let base = base.as_ref()?;
+        let url = match &map {
+            Some(map) => map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(specifier, base)?,
+            None => crate::import_maps::url_like(specifier, base)?,
+        };
+        Some(url.into())
+    })
+}
+
 fn context_import_map<'s>(ctx: &mut Ctx<'s>, context: u64) -> crate::import_maps::Handle {
     ctx.host_mut::<HostState>()
         .expect("module host state")
@@ -30257,16 +30314,26 @@ fn run_resource_task(
                 let import_base = url::Url::parse(&name)
                     .unwrap_or_else(|_| url::Url::parse(&engine.scope(state_base)).unwrap());
                 let context = engine.host_job_context();
-                if module_base.is_none() {
+                if external && module_base.is_none() {
                     let metadata =
                         engine.scope(|ctx| module_integrity(ctx, node_id, context, &import_base));
                     if !crate::import_maps::integrity_matches(&metadata, &body) {
                         fire_engine_script_event(engine, node_id, "error");
                         return Ok(());
                     }
+                }
+                if module_base.is_none() {
                     speculate_engine_imports(engine, &import_base, &body);
                 }
                 let source = crate::document_encoding::decode_utf8(&body);
+                // HTML #fetch-an-inline-module-script-graph creates a fresh
+                // record for each element. Use a key outside the URL space so
+                // it cannot alias a fetched script or escape via import.meta.
+                let (name, module_base) = if external {
+                    (name, module_base)
+                } else {
+                    (format!("inline module {node_id}"), Some(name))
+                };
                 let response_url = module_base.as_deref().filter(|base| *base != name);
                 if let Some(base) = response_url {
                     engine.prepare_module_source(&name, base, &source);
