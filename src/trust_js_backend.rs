@@ -52,6 +52,7 @@ mod live_range_host;
 mod media_host;
 #[path = "message_port_host.rs"]
 mod message_port_host;
+mod module_graph;
 #[path = "page_spare.rs"]
 mod page_spare;
 #[path = "private_response_host.rs"]
@@ -600,6 +601,8 @@ enum TrustJsHostTask {
         text: Option<String>,
         /// Module script base URL, separate from the request URL (`name`).
         module_base: Option<String>,
+        /// Resolutions and responses from #fetch-the-descendants-of-and-link-a-module-script.
+        graph: module_graph::Completion,
         /// A fetched style sheet: its own text with its URLs resolved against
         /// the response URL, and the sheets its imports fetched
         /// (`http::fetched_stylesheet`).
@@ -14248,6 +14251,7 @@ mod desktop {
                             result: Some((200, "text/javascript".into(), Vec::new(), Vec::new())),
                             text: Some(format!("resource({})", index + 1)),
                             module_base: None,
+                            graph: None,
                             sheet: None,
                             timing: None,
                             external: false,
@@ -25814,8 +25818,10 @@ fn send_resource_completion<'s>(
         ctx.host_mut::<HostState>().and_then(|state| {
             let events = state.task_events.clone()?;
             let context = if kind.is_stylesheet()
-                || matches!(kind, TrustJsResourceKind::ModulePreload { .. })
-            {
+                || matches!(
+                    kind,
+                    TrustJsResourceKind::ModuleScript | TrustJsResourceKind::ModulePreload { .. }
+                ) {
                 node_window_context(state, &state.dom.borrow(), node_id)?
             } else {
                 calling_context
@@ -25844,8 +25850,16 @@ fn send_resource_completion<'s>(
         discard_stylesheet_request(ctx, node_id, kind);
         return false;
     };
-    if events
-        .send(TrustJsHostTask::ResourceDone {
+    let pending = if matches!(kind, TrustJsResourceKind::ModuleScript)
+        && let Some((status, mime, body, _)) = &result
+        && crate::http::module_script_response_allowed(*status, mime)
+    {
+        module_graph::Pending::local(ctx, context, node_id, &name, external, body)
+    } else {
+        None
+    };
+    let send = move |graph| {
+        events.send(TrustJsHostTask::ResourceDone {
             context,
             traversable,
             node_id,
@@ -25854,13 +25868,20 @@ fn send_resource_completion<'s>(
             result,
             text,
             module_base: None,
+            graph,
             sheet: None,
             timing: None,
             external,
             child_load_delay,
         })
-        .is_err()
-    {
+    };
+    if let Some(pending) = pending {
+        pending.schedule(move |graph| {
+            let _ = send(graph);
+        });
+        return true;
+    }
+    if send(None).is_err() {
         if let Some(state) = ctx.host_mut::<HostState>() {
             if kind.is_stylesheet() {
                 finish_stylesheet_load(state, context);
@@ -26166,6 +26187,7 @@ fn host_modulepreload_link<'s>(
             result,
             text,
             module_base,
+            graph: None,
             sheet: None,
             timing,
             external: true,
@@ -26339,6 +26361,7 @@ fn spawn_preload_fetch<'s>(
             result,
             text: None,
             module_base: None,
+            graph: None,
             sheet: None,
             timing,
             external: true,
@@ -26467,15 +26490,8 @@ fn spawn_resource_fetch<'s>(
         )
     };
     let cors_mode = credentials.is_some();
-    // A module script's descendants are fetched when its own fetch completes
-    // (`speculate_module_graph`), as `speculate_engine_imports` permits.
-    let module_graph = (matches!(kind, TrustJsResourceKind::ModuleScript)
-        && !request_cookie_context(ctx).cross_site_ancestor)
-        .then(|| {
-            let state = ctx.host_mut::<HostState>()?;
-            let fetched = state.network.as_ref()?.fetched.clone();
-            Some((state.base.clone(), fetched, handle.clone(), cache.clone()))
-        })
+    let module_graph = module
+        .then(|| module_graph::Loader::new(ctx, context))
         .flatten();
     // Referrer Policy #integration-with-css: the sheet's imports use its
     // location and its own policy, else its document's.
@@ -26495,7 +26511,12 @@ fn spawn_resource_fetch<'s>(
                     let timing = if preloaded {
                         None
                     } else if fetched_now {
-                        TrustJsResourceTiming::fetched(name.clone(), initiator, response.timing.clone(), started)
+                        TrustJsResourceTiming::fetched(
+                            name.clone(),
+                            initiator,
+                            response.timing.clone(),
+                            started,
+                        )
                     } else {
                         TrustJsResourceTiming::cached(
                             name.clone(),
@@ -26548,9 +26569,13 @@ fn spawn_resource_fetch<'s>(
         };
         // Check the actual response (including one returned by a preload
         // or a service worker) before decoding or evaluating its bytes.
-        let result=result.filter(|(_,_,body,_)|
-            (element_integrity.is_empty() || crate::import_maps::integrity_matches(&element_integrity,body))
-            && redirect_policy.as_ref().is_none_or(|p|p.permits(&response_url,response_url!=request.url)));
+        let result = result.filter(|(_, _, body, _)| {
+            (element_integrity.is_empty()
+                || crate::import_maps::integrity_matches(&element_integrity, body))
+                && redirect_policy
+                    .as_ref()
+                    .is_none_or(|p| p.permits(&response_url, response_url != request.url))
+        });
         if let Some(entry) = &mut timing {
             entry.timing.render_blocking = render_blocking;
         }
@@ -26571,7 +26596,8 @@ fn spawn_resource_fetch<'s>(
                     client,
                     cors_mode,
                     encoding,
-                    crate::http::SheetReferrer::located(&request.url, headers, document_policy).with_service_worker(request.service_worker.clone()),
+                    crate::http::SheetReferrer::located(&request.url, headers, document_policy)
+                        .with_service_worker(request.service_worker.clone()),
                     crate::referrer_policy::ReferrerPolicy::from_headers(headers),
                 )
                 .await;
@@ -26593,22 +26619,14 @@ fn spawn_resource_fetch<'s>(
             }
             _ => (None, None),
         };
-        if let (Some((page, fetched, runtime, graph_cache)), Some((status, content_type, body, _))) =
+        let graph = if let (Some(loader), Some((status, content_type, body, _))) =
             (module_graph, &result)
             && crate::http::module_script_response_allowed(*status, content_type)
-            && response_url == request.url
-            && graph_cache.claim_module_import_scan(&request.url)
         {
-            speculate_module_graph(
-                page,
-                runtime,
-                graph_cache,
-                fetched,
-                request.url.clone(),
-                body,
-                request.service_worker.clone(),
-            );
-        }
+            loader.external(&response_url, body).await
+        } else {
+            None
+        };
         if trace_fetch {
             match &result {
                 Some((status, ctype, body, _)) => eprintln!(
@@ -26628,6 +26646,7 @@ fn spawn_resource_fetch<'s>(
             result,
             text,
             module_base: module.then(|| response_url.into()),
+            graph,
             sheet,
             timing,
             external: true,
@@ -29747,36 +29766,6 @@ fn begin_dynamic_module_fetch(
     Some(joined)
 }
 
-fn speculate_engine_imports(engine: &mut trust_js::Engine, base: &url::Url, body: &[u8]) {
-    if engine.scope(request_cookie_context).cross_site_ancestor {
-        return;
-    }
-    let context = engine.host_job_context();
-    let service_worker = engine
-        .host::<HostState>()
-        .and_then(|s| service_worker_host::fetch::for_context(s, context));
-    let Some((page, handle, cache, fetched)) = engine.host_mut::<HostState>().and_then(|state| {
-        let network = state.network.as_ref()?;
-        Some((
-            state.base.clone(),
-            network.handle.clone(),
-            network.cache.clone(),
-            network.fetched.clone(),
-        ))
-    }) else {
-        return;
-    };
-    speculate_module_imports(
-        &page,
-        &handle,
-        &cache,
-        &fetched,
-        base,
-        body,
-        service_worker.as_ref(),
-    );
-}
-
 /// HTML §4.12.1 fetches a module script and its dependencies in parallel. TRust JS's graph loader
 /// intentionally stays synchronous and atomic, so warm every statically named dependency in the
 /// shared page cache before that loader asks for them in source order.
@@ -30133,6 +30122,7 @@ fn run_injected_module_task(
     source: &str,
     response_url: Option<&str>,
     external: bool,
+    graph: Option<module_graph::Prepared>,
 ) -> Result<(), String> {
     let context = engine
         .scope(|cx| {
@@ -30163,7 +30153,12 @@ fn run_injected_module_task(
         let _ = host_call_trust(cx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
     });
     let failed_fetch = Rc::new(Cell::new(false));
-    if let Some((page, handle, cache, fetched)) = snapshot {
+    let prepared = graph.is_some();
+    if let Some(graph) = graph {
+        engine.set_fetched_module_loader(move |specifier, referrer, kind| {
+            graph.get(specifier, referrer, kind)
+        });
+    } else if let Some((page, handle, cache, fetched)) = snapshot {
         let missing = failed_fetch.clone();
         engine.set_fetched_module_loader(move |specifier, referrer, module_type| {
             let result = module_dependency_loader(
@@ -30215,6 +30210,11 @@ fn run_injected_module_task(
             })
         }))
     });
+    if prepared {
+        // Release this graph's response references before running any
+        // unrelated jobs. Later import() calls consult the live map.
+        install_context_module_loader(engine, context);
+    }
     let result = match evaluated {
         Ok(Ok(tracked)) => {
             if !tracked {
@@ -30320,6 +30320,7 @@ fn run_resource_task(
     result: TrustJsResourceResult,
     text: Option<String>,
     module_base: Option<String>,
+    graph: module_graph::Completion,
     sheet: Option<Box<crate::http::FetchedStyleSheet>>,
     external: bool,
 ) -> Result<(), String> {
@@ -30370,9 +30371,29 @@ fn run_resource_task(
                         return Ok(());
                     }
                 }
-                if module_base.is_none() {
-                    speculate_engine_imports(engine, &import_base, &body);
-                }
+                let graph = match graph.map(|g| *g) {
+                    Some(Err(ModuleFailure::Fetch)) => {
+                        fire_engine_script_event(engine, node_id, "error");
+                        return Ok(());
+                    }
+                    Some(Err(ModuleFailure::Resolve)) => {
+                        let base = module_base.as_deref().unwrap_or(&name);
+                        engine.scope(|ctx| {
+                            let error =
+                                ctx.make_error("TypeError", "Cannot resolve module specifier");
+                            if host_report_exception(ctx, error, base, false, Some((base, 1))) {
+                                host_push_injected_error(
+                                    ctx,
+                                    format!("module {base}: Cannot resolve module specifier"),
+                                );
+                            }
+                            host_finish_module(ctx, node_id, external);
+                        });
+                        return Ok(());
+                    }
+                    Some(Ok(ready)) => Some(ready),
+                    None => None,
+                };
                 let source = crate::document_encoding::decode_utf8(&body);
                 // HTML #fetch-an-inline-module-script-graph creates a fresh
                 // record for each element. Use a key outside the URL space so
@@ -30386,7 +30407,15 @@ fn run_resource_task(
                 if let Some(base) = response_url {
                     engine.prepare_module_source(&name, base, &source);
                 }
-                run_injected_module_task(engine, node_id, &name, &source, response_url, external)?;
+                run_injected_module_task(
+                    engine,
+                    node_id,
+                    &name,
+                    &source,
+                    response_url,
+                    external,
+                    graph,
+                )?;
             }
             _ => {
                 if let Some(state) = engine.host_mut::<HostState>() {
@@ -31021,6 +31050,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             result,
             text,
             module_base,
+            graph,
             sheet,
             timing,
             external,
@@ -31082,6 +31112,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                     result,
                     text,
                     module_base,
+                    graph,
                     sheet,
                     external,
                 )
@@ -63707,6 +63738,7 @@ mod tests {
             "await import('./dep.js'); globalThis.awaitedEntryBody = 'done';",
             None,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(string_value(&mut engine, "awaitedModuleEvent"), "pending");

@@ -2851,6 +2851,87 @@ fn an_unreachable_streamed_body_still_cancels_its_transfer() {
 }
 
 #[test]
+fn inline_module_graph_resolves_each_edge_at_its_own_loading_step() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (tx, first_request) = tokio::sync::oneshot::channel();
+    let (release, rx) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        tx.send(read_head(&mut socket).await).unwrap();
+        rx.await.unwrap();
+        let body = "import {value} from './next.js';export {value};";
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let second=read_head(&mut socket).await;
+        let body="import './first.js';export const value=42;";
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        second
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/doc"));
+    eval(&mut engine, r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        let s=document.createElement('script');
+        s.type="module";
+        s.textContent="import {value} from './first.js';log.push(value)";
+        s.onerror=()=>log.push("failed");
+        head.append(s);
+    "#, "inline graph starts at preparation").unwrap();
+    let first = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), first_request).await })
+        .unwrap()
+        .unwrap();
+    assert!(first.starts_with("get /first.js "), "{first}");
+    eval(&mut engine, r#"
+        const map=document.createElement('script');
+        map.type="importmap";
+        map.textContent=JSON.stringify({ imports:{"/first.js":"/too-late.js","/next.js":"/mapped.js"} });
+        head.append(map);
+    "#,"later map").unwrap();
+    release.send(()).unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(log(&mut engine), "42");
+    let second = runtime.block_on(server).unwrap();
+    assert!(second.starts_with("get /mapped.js "), "{second}");
+    assert!(
+        second.contains(&format!("referer: {base}/first.js\r\n")),
+        "{second}"
+    );
+}
+
+#[test]
+fn invalid_static_module_list_neither_fetches_nor_accepts_a_late_mapping() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(&mut engine,r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        addEventListener("error", e => { e.preventDefault();log.push(e.error.name); });
+        const s=document.createElement("script");
+        s.type="module";
+        s.textContent="import './unexpected.js';import 'missing';log.push('ran')";
+        s.onerror=()=>log.push("fetch");
+        head.append(s);
+        const map=document.createElement("script");
+        map.type="importmap";
+        map.textContent=JSON.stringify({imports:{missing:"/late.js"}});
+        head.append(map);
+    "#,"validate before fetching").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(log(&mut engine), "TypeError");
+    assert!(
+        runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), listener.accept()).await
+            })
+            .is_err()
+    );
+}
+
+#[test]
 fn dynamic_module_resolution_is_fixed_when_import_is_called() {
     let runtime = runtime();
     let (mut engine, mut tasks) = page(&runtime, "https://test.invalid/page");
