@@ -3762,8 +3762,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     Object.defineProperty(Event.prototype,"composedPath",{configurable:true,enumerable:true,writable:true,
         value:makeCallbackAPI((caller,self)=>{
             const path=messageApply(eventComposedPath,self,[]);
-            if (caller && caller!==g)
-                for (let i=0;i<path.length;i++) path[i]=eventTargetFor(caller,path[i]);
+            // The Window is the last entry (including a Window-only
+            // dispatch). Project it even for listeners in this Realm.
+            const last=path.length-1;
+            if (last>=0) path[last]=eventTargetFor(caller,path[last]);
             return path;
         },"composedPath",0)});
 
@@ -8373,7 +8375,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
         sample(init) { return createTrustedEvent(PointerEvent,"pointermove",init); },
         mouse(type,target,init) {
-            const event=createTrustedEvent(MouseEvent,type,init);dispatch(target,event,false);return event;
+            // Pointer Events, “Mapping for devices that do not support hover”.
+            // A canceled contact releases at the Window behind the public proxy.
+            const event=createTrustedEvent(MouseEvent,type,init);
+            dispatch(isOwnWindow(target)?g:target,event,false);
+            return event;
         },
         focus(target) { trust.focusPage(elementIdentity(target)); },
         activate:notifyPointerActivation,

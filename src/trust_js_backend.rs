@@ -57773,7 +57773,9 @@ mod tests {
         let probe = r#"
             (() => {
                 const publicGlobals = new Set(['TrustedHTML', 'TrustedScript', 'TrustedScriptURL',
-                    'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
+                    'TrustedTypePolicy', 'TrustedTypePolicyFactory']);
+                if (!Object.hasOwn(WorkerGlobalScope.prototype, 'trustedTypes') ||
+                    Object.hasOwn(globalThis, 'trustedTypes')) return 'misplaced trustedTypes';
                 const bad = key => typeof key === 'string' && !['__proto__', '__defineGetter__',
                     '__defineSetter__', '__lookupGetter__', '__lookupSetter__', 'isTrusted'].includes(key)
                     && (key.startsWith('__') || /trust/i.test(key));
@@ -57782,7 +57784,8 @@ mod tests {
                     if (object === null || (typeof object !== 'object' && typeof object !== 'function') || object === RegExp) return;
                     for (let o = object, depth = 0; o && depth < 8; o = Object.getPrototypeOf(o), depth++)
                         for (const key of Reflect.ownKeys(o))
-                            if (bad(key) && !(o === globalThis && publicGlobals.has(key))) found.add(key);
+                            if (bad(key) && !(o === globalThis && publicGlobals.has(key)) &&
+                                !(o === WorkerGlobalScope.prototype && key === 'trustedTypes')) found.add(key);
                 };
                 scan(globalThis);
                 for (const name of Object.getOwnPropertyNames(globalThis)) {
