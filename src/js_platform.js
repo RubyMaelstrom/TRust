@@ -10068,9 +10068,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get nextSibling() { if (nativeDomTraversal) return relativeNode(this, 6); return this.nodeType === 9 ? null : wrap(__dom_next(nodeIds.get(this))); }
         get previousSibling() { if (nativeDomTraversal) return relativeNode(this, 7); return this.nodeType === 9 ? null : wrap(__dom_prev(nodeIds.get(this))); }
         get textContent() {
-            const t = nodeTypeOf(this);
-            if (t === 2) return attrValue(attrState(this));
-            return t === 9 || t === 10 ? null : __dom_text(nodeIds.get(this));
+            const value = __dom_text(this, 0);
+            return value === undefined ? attrValue(attrState(this)) : value;
         }
         set textContent(v) {
             const t = nodeTypeOf(this);
@@ -10107,7 +10106,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 scriptChildrenChanged(this);
                 return;
             }
-            if (t === 3 || t === 4 || t === 7 || t === 8) { const old = __dom_text(nodeIds.get(this)); __dom_set_text(nodeIds.get(this), v); moCharData(this, old); return; }
             // DOM string replace all: nonempty strings create a fresh Text node;
             // empty strings remove the children without adding any node.
             const removed = Array.from(this.childNodes);
@@ -10128,9 +10126,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             scriptChildrenChanged(this);
         }
         get nodeValue() {
-            const t = nodeTypeOf(this);
-            if (t === 2) return attrValue(attrState(this));
-            return t === 3 || t === 4 || t === 7 || t === 8 ? __dom_text(nodeIds.get(this)) || "" : null;
+            const value = __dom_text(this, 1);
+            return value === undefined ? attrValue(attrState(this)) : value;
         }
         set nodeValue(v) {
             const t = nodeTypeOf(this);
@@ -21807,7 +21804,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const type = nodeTypeOf(node);
         if (type !== 3 && type !== 4) throw new ReceiverTypeError("Expected Text");
     }
-    function characterDataValue(node) { return __dom_text(nodeIds.get(node)) || ""; }
+    function characterDataValue(node) { return __dom_text(node, 2); }
     // DOM #concept-cd-replace. An internal null offset means append.
     function replaceCharacterData(node, offset, count, data) {
         const old = characterDataValue(node);
@@ -21823,12 +21820,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     class CharacterData extends Node {
         constructor() { throw new ReceiverTypeError("Illegal constructor"); }
-        get data() { requireCharacterData(this); return characterDataValue(this); }
+        get data() { return characterDataValue(this); }
         set data(v) {
             requireCharacterData(this);
             replaceCharacterData(this, 0, Infinity, v === null ? "" : idlDOMString(v));
         }
-        get length() { requireCharacterData(this); return characterDataValue(this).length; }
+        get length() { return characterDataValue(this).length; }
         substringData(offset, count) {
             requireCharacterData(this);
             if (arguments.length < 2) throw new ReceiverTypeError("2 arguments required");
@@ -27201,12 +27198,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             Object.defineProperty(prototype, name, descriptor);
         }
     }
-    function installParentNode(prototype, validate) {
+    function mixinRelative(node, edge, receiver) {
+        const result = nativeDomRelative(node, edge, receiver);
+        return typeof result === "number" ? wrap(result) : result;
+    }
+    function installParentNode(prototype, validate, receiver) {
         installTreeMembers(prototype, class {
             get children() { validate(this); return childElementCollection(this); }
-            get firstElementChild() { validate(this); if (nativeDomTraversal) return relativeNode(this, 4); return this.children[0] || null; }
-            get lastElementChild() { validate(this); if (nativeDomTraversal) return relativeNode(this, 5); const c = this.children; return c[c.length - 1] || null; }
-            get childElementCount() { validate(this); if (nativeDomTraversal) return nativeDomRelative(this, 10); return this.children.length; }
+            get firstElementChild() { if (nativeDomTraversal) return mixinRelative(this, 4, receiver); validate(this); return this.children[0] || null; }
+            get lastElementChild() { if (nativeDomTraversal) return mixinRelative(this, 5, receiver); validate(this); const c = this.children; return c[c.length - 1] || null; }
+            get childElementCount() { if (nativeDomTraversal) return nativeDomRelative(this, 10, receiver); validate(this); return this.children.length; }
             // DOM #dom-parentnode-append / -prepend: pre-insert the result of
             // converting the nodes into a node, so the whole set is validated
             // before anything is inserted.
@@ -27264,11 +27265,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         });
     }
-    installParentNode(Element.prototype, requireElementReceiver);
-    installParentNode(Document.prototype, documentReceiver);
-    installParentNode(DocumentFragment.prototype, requireFragmentReceiver);
+    installParentNode(Element.prototype, requireElementReceiver, 1);
+    installParentNode(Document.prototype, documentReceiver, 9);
+    installParentNode(DocumentFragment.prototype, requireFragmentReceiver, 11);
 
-    function installChildNode(prototype, validate, omitSiblings = false) {
+    function installChildNode(prototype, validate, receiver) {
         installTreeMembers(prototype, class {
             // DOM #dom-childnode-remove: remove this from its parent, if any. The
             // node is then that parent's child, so pre-remove validation holds.
@@ -27305,13 +27306,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (nodeTreeParent(this) === parent) messageApply(documentReplace, parent, [node, this]);
                 else messageApply(treeInsertBefore, parent, [node, viable]);
             }
-            get nextElementSibling() { validate(this); if (nativeDomTraversal) return relativeNode(this, 8); let s = this.nextSibling; while (s && s.nodeType !== 1) s = s.nextSibling; return s; }
-            get previousElementSibling() { validate(this); if (nativeDomTraversal) return relativeNode(this, 9); let s = this.previousSibling; while (s && s.nodeType !== 1) s = s.previousSibling; return s; }
-        }, omitSiblings);
+            get nextElementSibling() { if (nativeDomTraversal) return mixinRelative(this, 8, receiver); validate(this); let s = this.nextSibling; while (s && s.nodeType !== 1) s = s.nextSibling; return s; }
+            get previousElementSibling() { if (nativeDomTraversal) return mixinRelative(this, 9, receiver); validate(this); let s = this.previousSibling; while (s && s.nodeType !== 1) s = s.previousSibling; return s; }
+        }, receiver === 10);
     }
-    installChildNode(Element.prototype, requireElementReceiver);
-    installChildNode(CharacterData.prototype, requireCharacterData);
-    installChildNode(DocumentType.prototype, requireDoctypeReceiver, true);
+    installChildNode(Element.prototype, requireElementReceiver, 1);
+    installChildNode(CharacterData.prototype, requireCharacterData, -1);
+    installChildNode(DocumentType.prototype, requireDoctypeReceiver, 10);
     // Web IDL #es-attributes: the customElementRegistry attributes of
     // Element and DocumentOrShadowRoot are enumerable.
     for (const proto of [Element.prototype, Document.prototype, ShadowRoot.prototype])

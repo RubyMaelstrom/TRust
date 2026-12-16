@@ -20517,7 +20517,7 @@ host_functions! {
     ("__dom_remove_attr", 2, guarded_remove_attr, [0]),
     ("__dom_attr_names", 1, guarded_attr_names, [0]),
     ("__dom_attr_ns", 6, guarded_attr_ns, [0]),
-    ("__dom_text", 1, guarded_text, [0]),
+    ("__dom_text", 1, host_text_binding, [0]),
     ("__dom_set_text", 2, guarded_set_text, [0]),
     ("__dom_inner_html", 1, guarded_inner_html, [0]),
     ("__dom_set_inner_html", 4, guarded_set_inner_html, [0, 3]),
@@ -22188,13 +22188,14 @@ fn host_dom_relative<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let state = ctx.host_mut::<HostState>().expect("DOM host");
     let edge = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.0) as i32;
+    let interface = args.get(2).and_then(Value::as_num_opt).unwrap_or(0.0) as i32;
     let Some(id) = args
         .first()
         .and_then(|value| state.dom_gc.node_identity(value))
     else {
         // DOM #interface-attr: an Attr is a Node without an arena node. It
         // has no parent, children or siblings, and no tree index.
-        if is_attr_node(ctx, args.first().unwrap_or(&Value::Undefined)) {
+        if interface == 0 && is_attr_node(ctx, args.first().unwrap_or(&Value::Undefined)) {
             return Ok(match edge {
                 10 => Value::Num(0.0),
                 11 => Value::Num(-1.0),
@@ -22210,6 +22211,21 @@ fn host_dom_relative<'s>(
         return Err(ctx.make_error("TypeError", "Node receiver is no longer live"));
     }
     let node = dom.node(id);
+    // Web IDL #dfn-attribute-getter. The mixin getters send the
+    // including interface along with the edge so native traversal can
+    // check the receiver and read the edge in the same operation.
+    if interface != 0
+        && !match interface {
+            1 => matches!(node.data, NodeData::Element { .. }),
+            9 => matches!(node.data, NodeData::Document),
+            11 => matches!(node.data, NodeData::Fragment),
+            -1 => character_data(&node.data).is_some(),
+            _ => false,
+        }
+    {
+        drop(dom);
+        return Err(ctx.make_error("TypeError", "Unexpected traversal receiver"));
+    }
     // DOM #dom-node-isconnected and #dom-node-haschildnodes. Check
     // the node's actual light tree, without constructing child wrappers
     // or an array of all child IDs.
@@ -34455,6 +34471,63 @@ fn host_attr_names<'s>(
             .unwrap_or_default()
     };
     Ok(ctx.make_array(names.into_iter().map(|text| ctx.string(text)).collect()))
+}
+
+fn character_data(data: &NodeData) -> Option<&str> {
+    match data {
+        NodeData::Text(text)
+        | NodeData::CData(text)
+        | NodeData::Comment(text)
+        | NodeData::ProcessingInstruction { data: text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+/// DOM #dom-node-textcontent, #dom-node-nodevalue, #dom-characterdata-data.
+/// For public getters the wrapper proves both identity and interface.
+/// Resolve it once, then apply the same node access check as an ID read.
+/// Only an Attr, which stores its value in the binding, returns undefined.
+fn host_text_binding<'s>(
+    ctx: &mut Ctx<'s>,
+    this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    // ID-based internal callers use the optional boolean child-text
+    // argument. Only the getters use an integer operation selector.
+    let Some(operation) = args.get(1).and_then(Value::as_num_opt) else {
+        return guarded_text(ctx, this, args);
+    };
+    let receiver = args.first().unwrap_or(&Value::Undefined);
+    let Some(id) = ctx
+        .host_mut::<HostState>()
+        .expect("DOM host")
+        .dom_gc
+        .node_identity(receiver)
+    else {
+        if operation != 2.0 && is_attr_node(ctx, receiver) {
+            return Ok(Value::Undefined);
+        }
+        return Err(ctx.make_error("TypeError", "Expected Node"));
+    };
+    if inaccessible_node_arguments(ctx, "host_text", &[Value::Num(id as f64)], &[0]) != 0 {
+        return Ok(ctx.string(String::new()));
+    }
+    let dom = host_dom(ctx);
+    let dom = dom.borrow();
+    if !dom.is_valid(id) {
+        return Err(ctx.make_error("TypeError", "Node receiver is no longer live"));
+    }
+    let data = &dom.node(id).data;
+    if let Some(text) = character_data(data) {
+        return Ok(ctx.string_from_engine_text(text.to_owned()));
+    }
+    if operation == 2.0 {
+        return Err(ctx.make_error("TypeError", "Expected CharacterData"));
+    }
+    if operation == 1.0 || matches!(data, NodeData::Document | NodeData::Doctype(_)) {
+        return Ok(Value::Null);
+    }
+    Ok(ctx.string_from_engine_text(dom.text_content(id)))
 }
 
 fn host_text<'s>(
