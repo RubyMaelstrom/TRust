@@ -7604,8 +7604,8 @@ pub(crate) fn prefetch_page_scripts(
 }
 
 /// The speculative HTML parser's fetches (HTML #speculative-html-parsing):
-/// the parser-inserted external classic scripts, module scripts (with their
-/// static module graphs, #fetch-a-module-script-tree) and modulepreloads, as
+/// the parser-inserted external classic scripts, module script roots and
+/// modulepreloads, as
 /// the elements would request them: URLs encoding-parsed against the
 /// document base URL (`<base href>`), CORS mode and credentials from
 /// `crossorigin`, the Referer from `referrerpolicy`, else the document's policy
@@ -7614,7 +7614,8 @@ pub(crate) fn prefetch_page_scripts(
 /// prepares its element and that element's own request finds the response
 /// (`PageCache::consume_resource` matches URL, destination and credentials),
 /// so a wrong guess never executes anything. Bounded by `MAX_PAGE_SCRIPTS`,
-/// `MAX_PAGE_PRELOADS` and the speculative import limits. A response's
+/// `MAX_PAGE_PRELOADS`. Parse static dependencies once, leaving resolution
+/// and descendant requests to the prepared graph. A response's
 /// Resource Timing report goes to `report` (Fetch #fetch-finale). Requests
 /// already in the cache are not repeated.
 #[allow(clippy::too_many_arguments)]
@@ -14484,8 +14485,7 @@ mod tests {
 
     #[test]
     fn parser_scripts_are_fetched_speculatively_as_their_elements_would() {
-        // HTML #speculative-html-parsing: classic scripts, module scripts and
-        // their static graphs (#fetch-a-module-script-tree), resolved against
+        // HTML #speculative-html-parsing: classic and module roots, resolved against
         // `<base href>`, with each element's `referrerpolicy`. Their timing
         // reports wait in the cache for the page (Fetch #fetch-finale).
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -14500,7 +14500,7 @@ mod tests {
         let server = runtime.spawn(async move {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             let mut requests = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut head = Vec::new();
                 let mut buffer = [0; 2048];
@@ -14562,22 +14562,39 @@ mod tests {
             [
                 (String::from("/sub/a.js"), false),
                 (String::from("/sub/b.js"), true),
-                (String::from("/sub/d.js"), true),
                 (String::from("/sub/m.js"), true),
             ]
         );
+        // HTML #speculative-html-parsing: an unresolved specifier is
+        // not a request URL. The prepared module's import map and policy
+        // will decide whether and where to fetch it.
+        let module = page.join("/sub/m.js").unwrap();
+        let dependency = page.join("/sub/d.js").unwrap();
         // The reports were held for the page and are handed over in order.
         let deadline = Instant::now() + Duration::from_secs(10);
         let names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         loop {
-            if let SpeculativeTimings::Held(held) = &*cache.speculative_timings.lock().unwrap()
+            let parsed = cache
+                .map
+                .lock()
+                .unwrap()
+                .get(module.as_str())
+                .and_then(|entry| entry.module_requests.as_ref()?.get())
+                .cloned();
+            if let Some(requests) = parsed
+                && let SpeculativeTimings::Held(held) = &*cache.speculative_timings.lock().unwrap()
                 && held.len() >= 3
             {
+                assert_eq!(requests, [("./d.js".to_string(), None)]);
                 break;
             }
-            assert!(Instant::now() < deadline, "speculative timings");
+            assert!(
+                Instant::now() < deadline,
+                "speculative timings and module requests"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(!cache.map.lock().unwrap().contains_key(dependency.as_str()));
         let sink = names.clone();
         cache.forward_speculative_timings(std::sync::Arc::new(move |timing| {
             sink.lock().unwrap().push(timing.name);

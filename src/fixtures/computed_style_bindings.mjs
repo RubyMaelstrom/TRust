@@ -60,9 +60,16 @@
     check(style(parsed.firstElementChild).display === 'inline-grid', 'parser wrapper');
     const clone = parsed.firstElementChild.cloneNode(true); body.appendChild(clone);
     check(style(clone).display === 'inline-grid', 'cloned wrapper');
-    class CustomElement extends HTMLElement { constructor() { super(); this.style.display = 'flex'; } }
+    // DOM #concept-create-element requires an empty attribute list on
+    // return from synchronous construction. Exercise the brand both
+    // before connection and after setting style in the connection reaction.
+    class CustomElement extends HTMLElement {
+        constructor() { super(); this.before = style(this); }
+        connectedCallback() { this.style.display = 'flex'; }
+    }
     customElements.define('x-computed-style-binding', CustomElement);
     for (const custom of [new CustomElement(), document.createElement('x-computed-style-binding')]) {
+        check(custom instanceof CustomElement && custom.before, 'constructed custom element brand');
         body.appendChild(custom);
         check(style(custom).display === 'flex', 'custom-element creation/upgrade brand');
     }
