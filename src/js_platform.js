@@ -23409,10 +23409,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // frontend can create one (tabs), consuming the activation; else
     // "current", as a user agent configured to choose currentNavigable.
     const newTraversablesSupported = cfg.newTraversables === true;
+    // Headless auxiliary windows are opt-in. Share one creation limit
+    // across frames, navigations and windows of this browsing context
+    // group, without changing activation state for any other API.
+    const popupAllowance = newTraversablesSupported && cfg.popupAllowance > 0
+        ? (internalsFor(internalSlots).popupAllowance ||= {remaining:cfg.popupAllowance}) : null;
     function newTraversableChoice(element) {
         if (internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_AUXILIARY) return "blocked";
         const state = windowStateForNode(element.ownerDocument || element);
-        if (!hasTransientActivation(state)) {
+        if (popupAllowance) {
+            if (!popupAllowance.remaining) return "blocked";
+            popupAllowance.remaining--;
+        } else if (!hasTransientActivation(state)) {
             trust.logs.push("[warn] TRust blocked a popup: no user activation");
             return "blocked";
         }

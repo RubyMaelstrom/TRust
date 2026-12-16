@@ -976,6 +976,7 @@ pub struct BrowserController {
     /// Navigations the page asked to happen in new top-level traversables,
     /// for a frontend that can create them (`set_new_traversables_available`).
     new_traversables_available: bool,
+    popup_allowance: u8,
     pending_new_traversables: VecDeque<NewTraversableRequest>,
     /// The page asked to close its traversable (`PageEvt::CloseTraversable`)
     /// or to show it (`PageEvt::FocusTraversable`).
@@ -1127,6 +1128,7 @@ impl BrowserController {
             pending_file_pickers: VecDeque::new(),
             input_picker: None,
             new_traversables_available: false,
+            popup_allowance: 0,
             pending_new_traversables: VecDeque::new(),
             close_requested: false,
             focus_requested: false,
@@ -1683,6 +1685,7 @@ impl BrowserController {
             focused: self.interaction.focused && !self.system_hidden(),
             was_discarded: false,
             new_traversables: self.new_traversables_available,
+            popup_allowance: self.popup_allowance,
             storage_shed: self.storage_shed,
             audio_muted: self.audio_muted,
         }
@@ -2241,6 +2244,15 @@ impl BrowserController {
         // Later documents choose their navigables accordingly.
         self.window_environment
             .send_modify(|env| env.traversable.new_traversables = available);
+    }
+
+    /// Configure the popup blocker when creating a browsing context
+    /// group. This is meaningful only if the frontend can present extra
+    /// contexts. Sandboxing continues to apply independently.
+    pub fn set_popup_allowance(&mut self, allowance: u8) {
+        self.popup_allowance = allowance;
+        self.window_environment
+            .send_modify(|env| env.traversable.popup_allowance = allowance);
     }
 
     /// The next top-level traversable the page asked for: a navigation to

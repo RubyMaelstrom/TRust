@@ -403,6 +403,7 @@ commands.
 | `--links` | Include link targets in text output | off |
 | `--js-diagnostics` | Print the last page-script outcome to stderr: JS errors, captured console lines, panic flag, skipped modules, and page fetch count (`[js-errors]`/`[js-console]`/`[js-outcome]` blocks) | off |
 | `--focused` | Simulate a foreground window with system focus. Interaction steps imply this option. | off |
+| `--allow-popups` | Allow up to 16 extra windowless browsing contexts, including script-opened windows. Only the original window is dumped. Sandboxing still applies. | off |
 | `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
 | `--tap X,Y` | Primary touch tap at a viewport point | — |
 | `--key KEY` | Press and release a UI Events key such as `ArrowRight`, `F4`, `Enter`, `Escape` or a character | — |

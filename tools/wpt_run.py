@@ -468,6 +468,8 @@ def run_test(test, args, origin, results_dir, logs_dir):
                "--js-diagnostics", "--max-chars", "200", url]
     if args.focused:
         command.insert(1, "--focused")
+    if args.allow_popups:
+        command.insert(1, "--allow-popups")
     if args.cpus:
         command = ["taskset", "-c", args.cpus] + command
     log_path = logs_dir / (key_for(test["url"]) + ".log")
@@ -690,6 +692,8 @@ def main():
                         help="use web-platform.localhost so subdomains share a registrable domain")
     parser.add_argument("--focused", action="store_true",
                         help="model a foreground window with keyboard focus in trust-headless")
+    parser.add_argument("--allow-popups", action="store_true",
+                        help="allow bounded auxiliary headless windows for window.open tests")
     parser.add_argument("--console-report", action="store_true",
                         help="read testharness completion from the JS console when connect-src restricts XHR")
     parser.add_argument("--jobs", type=int, default=4)

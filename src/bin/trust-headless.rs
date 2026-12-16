@@ -101,6 +101,7 @@ struct Options {
     js_diagnostics: bool,
     focused: bool,
     site_data: bool,
+    allow_popups: bool,
     /// Explicit user steps, in order, after the page settles.
     interactions: Vec<Interaction>,
     /// The quiet period after each click (default: `settle`).
@@ -122,6 +123,7 @@ usage: trust-headless [options] URL|FILE
   --js-diagnostics  print the last page-script outcome: JS errors, console
                   output, module skips, panic flag, and fetch count
   --focused       model a foreground window with keyboard focus
+  --allow-popups  allow up to 16 additional headless windows during the dump
   --site-data     load the saved profile's bookmarked-site cookies and
                   storage (under XDG_DATA_HOME) and write changes back to it
   --click X,Y     after the page settles, click this viewport point as the
@@ -163,6 +165,7 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut js_diagnostics = false;
     let mut focused = false;
     let mut site_data = false;
+    let mut allow_popups = false;
     let mut interactions = Vec::new();
     let mut click_settle = None;
 
@@ -187,6 +190,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             }
             "--links" => list_links = true,
             "--focused" => focused = true,
+            "--allow-popups" => allow_popups = true,
             "--js-diagnostics" => js_diagnostics = true,
             "--site-data" => site_data = true,
             "--click" | "--tap" => {
@@ -257,6 +261,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         js_diagnostics,
         focused,
         site_data,
+        allow_popups,
         interactions,
         click_settle,
     }))
@@ -360,10 +365,82 @@ fn try_run(options: Options) -> Result<bool, Box<dyn Error>> {
     outcome
 }
 
+/// HTML #the-rules-for-choosing-a-navigable. An explicit test preference
+/// can enable auxiliary browsing contexts without touching the desktop or
+/// fabricating user activation. Keep the original window as the dump target.
+/// One lifetime budget also bounds chains of new browsing context groups.
+const MAX_POPUPS: u8 = 16;
+
+#[derive(Default)]
+struct SecondaryWindows {
+    opened: u8,
+    windows: Vec<BrowserController>,
+}
+
+impl SecondaryWindows {
+    fn configure(&self, window: &mut BrowserController) {
+        window.set_new_traversables_available(true);
+        window.set_popup_allowance(MAX_POPUPS - self.opened);
+    }
+
+    /// Pump the same window channels as desktop tabs. A secondary load
+    /// can still post a message to the opener before its quiet period ends.
+    fn pump(&mut self, main: &mut BrowserController, viewport: CssSize) -> bool {
+        use trust::core::NewTraversableRequest;
+        let mut busy = false;
+        let mut requests = Vec::new();
+        while let Some(request) = main.take_new_traversable() {
+            requests.push(request);
+        }
+        self.windows.retain_mut(|window| {
+            let outcome = window.process_async_events();
+            while let Some(request) = window.take_new_traversable() {
+                requests.push(request);
+            }
+            if window.take_close_request() {
+                window.close();
+                busy = true;
+                return false;
+            }
+            busy |= window.is_loading()
+                || window.page_awaiting_dom_content_loaded()
+                || (outcome.invalidated && !window.animation_frames_only());
+            true
+        });
+        for request in requests {
+            if self.opened == MAX_POPUPS {
+                break;
+            }
+            self.opened += 1;
+            let mut child =
+                BrowserController::new(tokio::runtime::Handle::current(), || {}, viewport);
+            self.configure(&mut child);
+            match request {
+                NewTraversableRequest::Navigate(navigation) => {
+                    child.open_new_traversable(navigation)
+                }
+                NewTraversableRequest::Auxiliary(auxiliary) => child.adopt_auxiliary(auxiliary),
+            }
+            self.windows.push(child);
+            busy = true;
+        }
+        busy
+    }
+}
+
+impl Drop for SecondaryWindows {
+    fn drop(&mut self) {
+        for window in &mut self.windows {
+            window.handle_action(UserAction::Kill);
+        }
+    }
+}
+
 /// Process events until the current document settles (see [`Settle`]),
 /// measuring the timeout and quiet period from `started`.
 async fn settle_page(
     controller: &mut BrowserController,
+    secondary: &mut SecondaryWindows,
     options: &Options,
     started: Instant,
     timeline_origin: &mut Option<Instant>,
@@ -373,12 +450,15 @@ async fn settle_page(
     let mut settled = Settle::Timeout;
     loop {
         let outcome = controller.process_async_events();
+        let secondary_busy = options.allow_popups
+            && secondary.pump(controller, CssSize::new(options.width, options.height));
         let snapshot = controller.snapshot();
         let now = Instant::now();
         // CSS animation frames keep a live page changing forever; the
         // document is settled once anything else stops changing.
-        if (outcome.invalidated || snapshot.page_revision != revision)
-            && !controller.animation_frames_only()
+        if secondary_busy
+            || ((outcome.invalidated || snapshot.page_revision != revision)
+                && !controller.animation_frames_only())
         {
             last_change = now;
         }
@@ -712,13 +792,24 @@ async fn navigate_and_settle(
     if options.focused || !options.interactions.is_empty() {
         controller.handle_action(UserAction::Focus(true));
     }
+    let mut secondary = SecondaryWindows::default();
+    if options.allow_popups {
+        secondary.configure(controller);
+    }
     controller.handle_action(UserAction::Navigate(options.address.clone()));
 
     let started = Instant::now();
     // Web Animations #document-timelines: like the desktop frontend, the
     // timeline starts once the navigation has produced its document.
     let mut timeline_origin: Option<Instant> = None;
-    let mut settled = settle_page(controller, options, started, &mut timeline_origin).await;
+    let mut settled = settle_page(
+        controller,
+        &mut secondary,
+        options,
+        started,
+        &mut timeline_origin,
+    )
+    .await;
     let mut dialog = None;
     let viewport = trust::render::CssRect::new(0., 0., options.width, options.height);
     for (index, step) in options.interactions.iter().enumerate() {
@@ -785,7 +876,14 @@ async fn navigate_and_settle(
             settle: options.click_settle.unwrap_or(options.settle),
             ..options.clone()
         };
-        settled = settle_page(controller, &after, clicked, &mut timeline_origin).await;
+        settled = settle_page(
+            controller,
+            &mut secondary,
+            &after,
+            clicked,
+            &mut timeline_origin,
+        )
+        .await;
         let address = controller
             .current_page()
             .map_or_else(|| String::from("(no page)"), BrowserPage::address);
@@ -1541,6 +1639,81 @@ mod tests {
     };
     use trust::core::FetchedDocument;
 
+    #[tokio::test]
+    async fn headless_popups_require_opt_in_and_respect_sandbox_and_creation_limits() {
+        // HTML #the-rules-for-choosing-a-navigable, #sandboxed-auxiliary-navigation-browsing-context-flag.
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("opener.html");
+        std::fs::write(&path,r#"<!doctype html><output></output><script>
+            const results=[];
+            const write=value=>{
+                results.push(value);
+                document.querySelector("output").textContent=results.join("|");
+            };
+            addEventListener("message",e=>write(e.data));
+            const frame=document.createElement("iframe");
+            frame.sandbox="allow-scripts";
+            frame.srcdoc="<script>parent.postMessage(open()===null?'sandboxed':'leaked','*');<\/script>";
+            document.body.appendChild(frame);
+            const first=open("","first");
+            write(first===null?"blocked":Origin.from(first).isSameOrigin(Origin.from(self))?"inherited":"wrong");
+            write(!navigator.userActivation.isActive);
+            if(first) {
+                write(open("","first")===first);
+                write(!!open());
+                write(open()===null);
+            }
+        </script>"#).unwrap();
+        for allow_popups in [false, true] {
+            let options = Options {
+                address: url::Url::from_file_path(&path).unwrap().to_string(),
+                width: 540.,
+                height: 240.,
+                timeout: Duration::from_secs(10),
+                settle: Duration::from_millis(400),
+                format: Format::Text,
+                list_links: false,
+                max_chars: 0,
+                js_diagnostics: false,
+                focused: true,
+                site_data: false,
+                allow_popups,
+                interactions: vec![],
+                click_settle: None,
+            };
+            let mut controller = BrowserController::new(
+                tokio::runtime::Handle::current(),
+                || {},
+                CssSize::new(options.width, options.height),
+            );
+            let mut secondary = super::SecondaryWindows::default();
+            if allow_popups {
+                secondary.configure(&mut controller);
+                controller.set_popup_allowance(2);
+            }
+            controller.handle_action(UserAction::Focus(true));
+            controller.handle_action(UserAction::Navigate(options.address.clone()));
+            settle_page(
+                &mut controller,
+                &mut secondary,
+                &options,
+                Instant::now(),
+                &mut None,
+            )
+            .await;
+            let page = controller.current_page().unwrap().rendered_page().unwrap();
+            let text = lines_of_runs(&collect_runs(&page.layout.paint, None)).join(" ");
+            let expected = if allow_popups {
+                "inherited|true|true|true|true|sandboxed"
+            } else {
+                "blocked|true|sandboxed"
+            };
+            assert!(text.contains(expected), "{allow_popups}: {text}");
+            assert_eq!(secondary.opened, if allow_popups { 2 } else { 0 });
+            controller.handle_action(UserAction::Kill);
+        }
+    }
+
     #[test]
     fn headless_drag_replays_ordered_waypoints_and_rejects_bad_pairs() {
         for bad in [
@@ -1588,6 +1761,7 @@ mod tests {
             js_diagnostics: false,
             focused: true,
             site_data: false,
+            allow_popups: false,
             interactions: vec![],
             click_settle: None,
         };
@@ -1599,7 +1773,14 @@ mod tests {
         controller.handle_action(UserAction::Focus(true));
         controller.handle_action(UserAction::Navigate(options.address.clone()));
         let mut timeline = None;
-        settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+        settle_page(
+            &mut controller,
+            &mut Default::default(),
+            &options,
+            Instant::now(),
+            &mut timeline,
+        )
+        .await;
         for cancel in [true, false] {
             super::replay_drag(
                 &mut controller,
@@ -1612,7 +1793,14 @@ mod tests {
                 1,
             )
             .await;
-            settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+            settle_page(
+                &mut controller,
+                &mut Default::default(),
+                &options,
+                Instant::now(),
+                &mut timeline,
+            )
+            .await;
             let page = controller.current_page().unwrap().rendered_page().unwrap();
             let text = lines_of_runs(&collect_runs(&page.layout.paint, None)).join("\n");
             assert_eq!(text.contains("dropped-here"), !cancel, "{text}");
@@ -1649,6 +1837,7 @@ mod tests {
             js_diagnostics: false,
             focused: false,
             site_data: false,
+            allow_popups: false,
             interactions: Vec::new(),
             click_settle: None,
         };
@@ -1659,7 +1848,14 @@ mod tests {
         );
         controller.handle_action(UserAction::Navigate(options.address.clone()));
         let mut timeline = None;
-        settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+        settle_page(
+            &mut controller,
+            &mut Default::default(),
+            &options,
+            Instant::now(),
+            &mut timeline,
+        )
+        .await;
         assert!(controller.page_is_live());
         let hit = super::replay_click(
             &mut controller,
@@ -1669,7 +1865,14 @@ mod tests {
             false,
         );
         assert!(hit.contains("Form"), "{hit}");
-        settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+        settle_page(
+            &mut controller,
+            &mut Default::default(),
+            &options,
+            Instant::now(),
+            &mut timeline,
+        )
+        .await;
         let page = controller.current_page().unwrap().rendered_page().unwrap();
         assert_eq!(page.forms[0].fields[0].value, "8");
         let runs = collect_runs(&page.layout.paint, None);
@@ -1755,6 +1958,7 @@ mod tests {
             js_diagnostics: false,
             focused: false,
             site_data: false,
+            allow_popups: false,
             interactions: Vec::new(),
             click_settle: None,
         };
@@ -1780,8 +1984,10 @@ mod tests {
 
         let mut timeline_origin = None;
         let settled = {
+            let mut secondary = Default::default();
             let capture = settle_page(
                 &mut controller,
+                &mut secondary,
                 &options,
                 Instant::now(),
                 &mut timeline_origin,

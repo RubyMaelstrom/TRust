@@ -25635,7 +25635,7 @@ fn main_window_config(
     let origin =
         service_client.map_or_else(|| response_url.origin(), |client| client.client().origin());
     format!(
-        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, storageShed: {}, audioMuted: {} }};",
+        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, popupAllowance: {}, storageShed: {}, audioMuted: {} }};",
         json_string(response_url.as_str()),
         json_string(&if sandbox.contains(Sandbox::ORIGIN) {
             "null".to_string()
@@ -25671,6 +25671,7 @@ fn main_window_config(
         traversable.focused,
         traversable.was_discarded,
         traversable.new_traversables,
+        traversable.popup_allowance,
         traversable.storage_shed,
         traversable.audio_muted,
     )
@@ -26186,6 +26187,7 @@ fn host_create_window_realm<'s>(
             "fullscreenSupported",
             "inlineMedia",
             "newTraversables",
+            "popupAllowance",
             "storageShed",
             // A nested Document starts with its traversable's current system
             // visibility state (HTML #set-the-initial-visibility-state),
@@ -26443,6 +26445,7 @@ fn host_create_auxiliary_traversable<'s>(
             "fullscreenSupported",
             "inlineMedia",
             "newTraversables",
+            "popupAllowance",
             "systemFocus",
         ] {
             if let Ok(value) = realm_ctx.member_get(&source_config, key) {

@@ -281,6 +281,10 @@ pub struct TraversableState {
     /// navigable whenever a page requests a new one (HTML
     /// #the-rules-for-choosing-a-navigable).
     pub new_traversables: bool,
+    /// HTML #the-rules-for-choosing-a-navigable. Zero keeps the usual
+    /// transient activation requirement. Headless tests can explicitly
+    /// allow a bounded number of new contexts in a browsing context group.
+    pub popup_allowance: u8,
     /// The traversable's storage shed (`new_storage_shed`), which holds its
     /// sessionStorage across its Documents.
     pub storage_shed: u64,
@@ -300,6 +304,7 @@ impl TraversableState {
         focused: true,
         was_discarded: false,
         new_traversables: false,
+        popup_allowance: 0,
         storage_shed: 0,
         audio_muted: false,
     };
