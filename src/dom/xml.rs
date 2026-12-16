@@ -6,6 +6,8 @@
 //! CDATA boundaries and processing instructions which roxmltree coalesces.
 //! Neither parser resolves external resources; entity expansion is bounded.
 
+mod entities;
+
 use super::{Attribute, DocumentTypeInfo, Dom, Namespace, NodeData, NodeId, Prefix, QualName};
 use trust_js::embed::text_to_engine;
 use xml::reader::{ParserConfig, XmlEvent};
@@ -228,7 +230,7 @@ impl Dom {
         if source.len() > 32 * 1024 * 1024 {
             return Err("XML input limit exceeded".into());
         }
-        let reader = ParserConfig::new()
+        let config = ParserConfig::new()
             .ignore_comments(false)
             .allow_multiple_root_elements(false)
             // DOMParser receives an already decoded DOMString. An XML encoding
@@ -236,8 +238,10 @@ impl Dom {
             .override_encoding(Some(xml::Encoding::Utf8))
             .ignore_invalid_encoding_declarations(true)
             .max_data_length(32 * 1024 * 1024)
-            .max_attribute_length(8 * 1024 * 1024)
-            .create_reader(source.as_bytes());
+            .max_attribute_length(8 * 1024 * 1024);
+        let xml = entities::with_local_subset(source, &config);
+        let source = xml.as_ref();
+        let reader = config.create_reader(source.as_bytes());
         // Bound expanded data before running the structural validator. Its
         // node limit alone cannot limit a single enormous entity-expanded Text.
         let mut events = Vec::new();
@@ -498,6 +502,96 @@ mod tests {
         dom.child_iter(id)
             .filter(|&c| matches!(dom.node(c).data, NodeData::Element { .. }))
             .collect()
+    }
+
+    #[test]
+    fn xhtml_entity_sets_resolve_only_the_html_public_ids_in_xml_contexts() {
+        let ids = [
+            "-//W3C//DTD XHTML 1.0 Strict//EN",
+            " -//W3C//DTD   MathML 2.0//EN  ",
+            "-//WAPFORUM//DTD XHTML Mobile 1.2//EN",
+        ];
+        for id in ids {
+            let source = format!(
+                r#"<?xml version="1.0"?><!--prolog-->
+                <!DOCTYPE x PUBLIC '{id}' 'https://example.invalid/ignored'>
+                <x a="&quot;&AMP;&LT;&nvlt;&Tab;&NewLine;">&nbsp;&NotEqualTilde;&Afr;&amp;nbsp;<!--&copy;--><![CDATA[&gt;&copy;]]><?pi &copy;?></x>"#
+            );
+            let dom = Dom::parse_xml_page(&source, "application/xhtml+xml");
+            let root = dom.document_element().unwrap();
+            assert_eq!(dom.tag_name(root), Some("x"), "{}", dom.text_content(root));
+            assert_eq!(dom.attr(root, "a"), Some("\"&<<\u{20d2}  "));
+            assert_eq!(
+                dom.text_content(root),
+                "\u{a0}\u{2242}\u{338}\u{1d504}&nbsp;&gt;&copy;"
+            );
+            let children = dom.children(root);
+            assert!(matches!(&dom.node(children[1]).data,NodeData::Comment(v) if v=="&copy;"));
+            assert!(
+                matches!(&dom.node(children[3]).data,NodeData::ProcessingInstruction{data,..} if data=="&copy;")
+            );
+        }
+    }
+
+    #[test]
+    fn xhtml_entity_precedence_and_well_formedness_do_not_leak_between_documents() {
+        let mut dom = Dom::new();
+        let id = "-//W3C//DTD XHTML 1.1//EN";
+        let dtd = format!("<!DOCTYPE x PUBLIC '{id}' 'unused'>");
+        for input in [
+            "<x>&nbsp;</x>".to_string(),
+            format!("<!--{dtd}--><x>&nbsp;</x>"),
+            format!("<?xml version='1.0' standalone='yes'?>{dtd}<x>&nbsp;</x>"),
+            format!("{dtd}<x>&copy</x>"),
+            format!("{dtd}<x>&unknown;</x>"),
+            format!("{dtd}<x>a&nbsp;<b></x>"),
+            format!("<!DOCTYPE x SYSTEM '{id}'><x>&nbsp;</x>"),
+            "<!DOCTYPE x PUBLIC '-//W3C//DTD XHTML 1.1//en' 'unused'><x>&copy;</x>".into(),
+        ] {
+            let doc = dom.parse_xml_document_into(&input, "application/xml");
+            let root = element_children(&dom, doc)[0];
+            assert_eq!(dom.tag_name(root), Some("parsererror"), "{input}");
+        }
+        let input = format!(
+            "<!DOCTYPE x PUBLIC '{id}' 'unused' [<!ENTITY copy 'override'><!ENTITY alias '(&nbsp;)'>]><x a='&copy;&nbsp;'>&alias;&copy;</x>"
+        );
+        let doc = dom.parse_xml_document_into(&input, "application/xml");
+        let root = element_children(&dom, doc)[0];
+        assert_eq!(dom.text_content(root), "(\u{a0})override");
+        assert_eq!(dom.attr(root, "a"), Some("override\u{a0}"));
+        let doc =
+            dom.parse_xml_document_into("<x>&amp;&lt;&#169;&quot;&apos;&gt;</x>", "image/svg+xml");
+        assert_eq!(dom.text_content(doc), "&<©\"'>");
+    }
+
+    #[test]
+    fn xhtml_entity_table_handles_all_named_references_together_in_text_and_attributes() {
+        let mut input = String::new();
+        let mut expected = String::new();
+        let mut names = 0;
+        for (&name, &(first, second)) in html5ever::data::NAMED_ENTITIES.entries() {
+            if first == 0 || !name.ends_with(';') {
+                continue;
+            }
+            names += 1;
+            input.push('&');
+            input.push_str(name);
+            expected.push(char::from_u32(first).unwrap());
+            if second != 0 {
+                expected.push(char::from_u32(second).unwrap());
+            }
+        }
+        assert_eq!(names, 2125);
+        let xml = format!(
+            "<!DOCTYPE x PUBLIC '-//W3C//DTD XHTML Basic 1.0//EN' 'unused'><x a='{input}'>{input}</x>"
+        );
+        let dom = Dom::parse_xml_page(&xml, "application/xml");
+        let root = dom.document_element().unwrap();
+        assert_eq!(dom.text_content(root), expected);
+        assert_eq!(
+            dom.attr(root, "a"),
+            Some(expected.replace(['\n', '\t'], " ").as_str())
+        );
     }
 
     #[test]
