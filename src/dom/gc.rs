@@ -37,6 +37,15 @@ impl Dom {
         }
     }
 
+    /// A hosted fragment adopted across traversables keeps its owner
+    /// Document in a different arena. The host resolves that arena only
+    /// for these exceptional edges, never for each ordinary node link.
+    pub(crate) fn visit_gc_document_links(&self, mut visit: impl FnMut(NodeId, NodeId)) {
+        for (&id, &(document, _)) in &self.ce_registries.document_links {
+            visit(id, document);
+        }
+    }
+
     pub(crate) fn visit_gc_young_edges(&self, mut visit: impl FnMut(NodeId, NodeId)) {
         for id in self.nodes.young_ids().chain(self.nodes.remembered_ids()) {
             self.visit_node_gc_edges(id, &mut visit);
@@ -57,6 +66,13 @@ impl Dom {
             .flatten()
             {
                 visit(id, target);
+            }
+            if matches!(node.data, NodeData::Document)
+                && self.ce_registries.document_links.contains_key(&id)
+                && let Some(&inert) = self.ce_registries.template_documents.get(&id)
+                && inert != id
+            {
+                visit(id, inert);
             }
             if let NodeData::Element {
                 template_contents: Some(contents),

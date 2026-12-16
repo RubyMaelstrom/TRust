@@ -1132,7 +1132,7 @@ async fn insertions_into_another_traversables_document_adopt_only_when_valid() {
     // DOM #concept-node-pre-insert across the group's arenas: validity is
     // checked before the node is adopted, so a refused insertion leaves it
     // in its Document; a DocumentFragment's children move while it stays;
-    // adoptNode() returns a template's contents without adopting them; and
+    // adopting just the contents preserves the template host; and
     // parsed nodes, style elements with recorded style block updates and
     // their copies move with nothing left behind in the opener's arena.
     let html = r#"<p id=old>parsed</p><button id=b>open</button><output id=o></output><script>
@@ -1154,8 +1154,27 @@ async fn insertions_into_another_traversables_document_adopt_only_when_valid() {
             const template = document.createElement('template');
             template.innerHTML = '<b>t</b>';
             const content = template.content;
+            const initialOwner = content.ownerDocument, destinations = [];
+            customElements.define("x-travel", class extends HTMLElement {
+                adoptedCallback(old, current) {
+                    destinations.push(old === initialOwner && current === popup.document && this.ownerDocument === current);
+                }
+            });
+            const traveler = document.createElement("x-travel");
+            content.append(traveler);
+            destinations.length = 0;
             out.push(popup.document.adoptNode(content) === content, template.content === content,
-                content.ownerDocument !== popup.document, template.content.firstChild.nodeName);
+                content.ownerDocument === popup.document, template.content.firstChild.nodeName);
+            const more = popup.document.createElement("span");
+            content.append(more);
+            more.innerHTML = "<em>ok</em>";
+            out.push(more.ownerDocument === popup.document, more.firstChild.ownerDocument === popup.document,
+                template.innerHTML === "<b>t</b><x-travel></x-travel><span><em>ok</em></span>");
+            popup.document.adoptNode(content);
+            popup.document.body.append(traveler);
+            out.push(destinations.join(","), traveler.ownerDocument === popup.document);
+            document.adoptNode(content);
+            out.push(more.ownerDocument === document && template.content === content);
             const style = document.createElement('style');
             style.textContent = '#old { color: rgb(4, 5, 6) }';
             document.head.appendChild(style);
@@ -1183,7 +1202,7 @@ async fn insertions_into_another_traversables_document_adopt_only_when_valid() {
     .await;
     assert_eq!(
         output(presented(&events)),
-        "HierarchyRequestError true NotFoundError true true 0 text true true true B true  true rgb(4, 5, 6) 0 2"
+        "HierarchyRequestError true NotFoundError true true 0 text true true true B true true true true true true true  true rgb(4, 5, 6) 0 2"
     );
     let popup = presented(&auxiliaries[0].events);
     assert!(

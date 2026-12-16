@@ -36,9 +36,8 @@ impl Dom {
     /// them. Running CSS transitions and animations of the moved elements
     /// are canceled: they are no longer in the document that ran them.
     ///
-    /// Returns whether `root` moved. A Document, a shadow root and template
-    /// contents (a DocumentFragment whose host is non-null) never move:
-    /// adoption throws or does nothing for them.
+    /// Returns whether `root` moved. A hosted fragment's backing storage
+    /// stays with its host. See `adopt_foreign_node` for explicit adoption.
     pub(crate) fn transplant_subtree(
         &mut self,
         root: NodeId,
@@ -74,10 +73,13 @@ impl Dom {
             {
                 into.dialog_elements = into.dialog_elements.saturating_add(1);
             }
-            let Some(node) = self.nodes.remove_anywhere(id) else {
+            let Some(mut node) = self.nodes.remove_anywhere(id) else {
                 continue;
             };
-            // The node document is still this arena's: `into` adopts it below.
+            // Retain the identity of the old Document for adoptedCallback,
+            // never the local record used for template contents. This also
+            // avoids spurious adoptions when a child enters its own arena.
+            node.owner_document = self.document_identity(node.owner_document);
             into.nodes.insert_moved(id, node);
             if self.form_reference_inputs.remove(&id) {
                 into.form_reference_inputs.insert(id);
@@ -189,6 +191,20 @@ impl Dom {
         true
     }
 
+    /// Resolve a node-document record to the group's Document identity.
+    /// Ordinary owner-document walks need only the arena-local record.
+    pub(super) fn document_identity(&self, document: NodeId) -> NodeId {
+        self.ce_registries
+            .document_links
+            .get(&document)
+            .map_or(document, |link| link.0)
+    }
+
+    pub(crate) fn exposed_owner_document(&self, node: NodeId) -> Option<NodeId> {
+        self.owner_document(node)
+            .map(|id| self.document_identity(id))
+    }
+
     /// DOM #dom-document-adoptnode of `node`, a node of `source` (another
     /// arena of the group), by `document` of this arena: the checks and the
     /// result of [`Dom::adopt_node`] (the old node document, `source`'s), with
@@ -212,9 +228,14 @@ impl Dom {
             return Err(AdoptError::ShadowRoot);
         }
         if source.fragment_host(node).is_some() {
-            return Err(AdoptError::HostedFragment);
+            let local = source.template_owner_link(self, document);
+            let (result, changes) = source.capture_adoptions(|dom| dom.adopt_node(local, node));
+            if let Some(records) = &mut self.ce_registries.adoptions {
+                records.extend(changes);
+            }
+            return result;
         }
-        let old_document = source.nodes[node].owner_document;
+        let old_document = source.document_identity(source.nodes[node].owner_document);
         if !source.transplant_subtree(node, self, document) {
             return Err(AdoptError::InvalidNode);
         }
@@ -557,9 +578,9 @@ mod tests {
 
     #[test]
     fn explicitly_adopted_template_contents_retain_their_host() {
-        // DOM #dom-document-adoptnode step 3 returns a DocumentFragment
-        // whose host is non-null without adopting it, in one arena or across
-        // arenas of a group.
+        // DOM e4f4f4f0 #dom-document-adoptnode excludes Documents and
+        // shadow roots. A template's contents can change Document without
+        // losing the host relationship in one arena or across the group.
         let (mut source, mut into) = group(
             "<!doctype html><template id=t><b>x</b></template>",
             "<!doctype html><body></body>",
@@ -581,11 +602,27 @@ mod tests {
         let target = into.document();
         assert_eq!(
             into.adopt_foreign_node(&mut source, target, contents),
-            Err(AdoptError::HostedFragment)
+            Ok(document)
         );
-        assert!(!source.transplant_subtree(contents, &mut into, target));
-        assert_eq!(source.owner_document(contents), Some(document));
-        assert!(source.is_valid(contents) && !into.is_valid(contents));
+        assert_eq!(source.exposed_owner_document(contents), Some(target));
+        let child = source.nodes[contents].first_child.unwrap();
+        assert_eq!(source.exposed_owner_document(child), Some(target));
+        let local = source.owner_document(contents).unwrap();
+        let mut edges = Vec::new();
+        source.visit_gc_edges(|from, to| edges.push((from, to)));
+        assert!(!edges.contains(&(local, target)));
+        source.visit_gc_document_links(|from, to| edges.push((from, to)));
+        assert!(edges.contains(&(contents, local)) && edges.contains(&(local, target)));
+        assert!(!edges.contains(&(target, local)));
+        assert_eq!(source.inner_html(template), "<b>x</b>");
+        assert_eq!(source.fragment_host(contents), Some(template));
+        assert_eq!(
+            into.adopt_foreign_node(&mut source, target, contents),
+            Ok(target)
+        );
+        assert_eq!(source.adopt_node(document, contents), Ok(target));
+        assert_eq!(source.exposed_owner_document(child), Some(document));
+        assert_eq!(source.fragment_host(contents), Some(template));
         // A fragment that is no template's moves.
         let fragment = source.create_fragment();
         assert_eq!(source.fragment_host(fragment), None);

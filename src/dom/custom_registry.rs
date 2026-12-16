@@ -62,6 +62,11 @@ pub(crate) struct State {
     // Only during one JS-visible mutation. Triples of element, old and
     // new Document feed the reaction stack after the arena borrow ends.
     pub(super) adoptions: Option<Vec<NodeId>>,
+    /// A template and its content fragment can have node documents in
+    /// different top-level traversables. The key is a local Document record
+    /// for native parsing and cloning. The value is the one observable
+    /// Document identity of the group and whether it supports scripting.
+    pub(super) document_links: FxHashMap<NodeId, (NodeId, bool)>,
     /// Sparse, non-owning directory of fully customized form controls.
     /// Cross-document ID changes must not keep old Window wrappers live.
     pub(super) form_controls: FxHashSet<NodeId>,
@@ -75,7 +80,7 @@ pub(crate) struct State {
     documents: FxHashMap<NodeId, CeRegistry>,
     /// HTML #appropriate-template-contents-owner-document: each Document's
     /// associated inert template document.
-    template_documents: FxHashMap<NodeId, NodeId>,
+    pub(super) template_documents: FxHashMap<NodeId, NodeId>,
     /// The Documents that algorithm created ("a Document created by this
     /// algorithm"), which own the contents of their own templates.
     inert_documents: FxHashSet<NodeId>,
@@ -93,6 +98,7 @@ impl State {
             + self.inert_documents.capacity() * std::mem::size_of::<NodeId>()
             + self.keep_null.capacity() * std::mem::size_of::<NodeId>()
             + self.form_controls.capacity() * std::mem::size_of::<NodeId>()
+            + self.document_links.capacity() * std::mem::size_of::<(NodeId, NodeId, bool)>()
     }
 
     /// Carry the recorded registries of elements moving to another arena of
@@ -122,6 +128,7 @@ impl State {
         self.inert_documents.retain(|&id| valid(id));
         self.keep_null.retain(|&id| valid(id));
         self.form_controls.retain(|&id| valid(id));
+        self.document_links.retain(|&id, _| valid(id));
         macro_rules! shrink {
             ($($map:expr),+) => {$(
                 if $map.capacity() > $map.len().saturating_mul(4).max(64) {
@@ -135,7 +142,8 @@ impl State {
             self.template_documents,
             self.inert_documents,
             self.keep_null,
-            self.form_controls
+            self.form_controls,
+            self.document_links
         );
     }
 }
@@ -181,6 +189,49 @@ impl Dom {
         self.ce_registries
             .documents
             .insert(document, CeRegistry::Global);
+    }
+
+    /// DOM #concept-documentfragment-host and HTML #template-contents.
+    /// A template keeps its fragment, even after adoption by another
+    /// top-level traversable. Keep the storage together (serialization,
+    /// clone and host-including ancestor checks need the same tree).
+    /// Give the fragment and its children the other Document's identity
+    /// and metadata without duplicating any DOM subtree or wrapper.
+    fn link_document(&mut self, other: &Dom, document: NodeId) -> NodeId {
+        let id = self
+            .ce_registries
+            .document_links
+            .iter()
+            .find_map(|(&id, &(target, _))| (target == document).then_some(id))
+            .unwrap_or_else(|| self.create_document(other.document_content_type(document)));
+        self.ce_registries
+            .document_links
+            .insert(id, (document, other.scripting_enabled_for(document)));
+        self.ce_registries
+            .documents
+            .insert(id, other.document_registry(document));
+        self.document_modes
+            .insert(id, other.document_mode(document));
+        self.set_document_encoding(id, other.document_encoding(document));
+        if let Some(base) = other.properties.document_bases.get(&document) {
+            self.properties.document_bases.insert(id, base.clone());
+        }
+        id
+    }
+
+    pub(super) fn template_owner_link(&mut self, other: &mut Dom, document: NodeId) -> NodeId {
+        let local = self.link_document(other, document);
+        // The adopting steps for any nested template use the target's
+        // actual inert template document, also across the arena boundary.
+        let owner = other.appropriate_template_contents_owner(document);
+        let inert = if owner == document {
+            local
+        } else {
+            self.link_document(other, owner)
+        };
+        self.ce_registries.inert_documents.insert(inert);
+        self.ce_registries.template_documents.insert(local, inert);
+        local
     }
 
     /// HTML #appropriate-template-contents-owner-document of `document`:

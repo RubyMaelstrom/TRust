@@ -466,9 +466,6 @@ pub enum AdoptError {
     InvalidNode,
     Document,
     ShadowRoot,
-    /// A template and independently adopted contents span two arenas.
-    /// They need a shared node-document link for that transfer.
-    HostedFragment,
 }
 
 pub struct Node {
@@ -4874,7 +4871,12 @@ impl Dom {
                     .get(&id)
                     .is_some_and(|s| s.defined == Some(true))
                 {
-                    adoptions.extend([id, previous, document]);
+                    let links = &self.ce_registries.document_links;
+                    let previous = links.get(&previous).map_or(previous, |link| link.0);
+                    let document = links.get(&document).map_or(document, |link| link.0);
+                    if previous != document {
+                        adoptions.extend([id, previous, document]);
+                    }
                 }
             }
             if previous != document && !inert {
@@ -4938,6 +4940,11 @@ impl Dom {
             return false;
         };
         document == self.document()
+            || self
+                .ce_registries
+                .document_links
+                .get(&document)
+                .is_some_and(|link| link.1)
             || self.nodes[document]
                 .parent
                 .is_some_and(|container| self.is_child_viewport(container))
@@ -5715,7 +5722,7 @@ impl Dom {
             // insertion.
             self.invalidate_style_subtree(id, true);
         }
-        Ok(old_document)
+        Ok(self.document_identity(old_document))
     }
 
     /// Append text, merging into a trailing text node like a parser would.

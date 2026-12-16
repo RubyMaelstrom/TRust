@@ -3231,6 +3231,11 @@ impl HostTrace for HostState {
                 dom.visit_gc_edges(|from, to| {
                     visitor.native_edge(node_id(owner, from), node_id(owner, to))
                 });
+                dom.visit_gc_document_links(|from, to| {
+                    if let Some(target) = owner_of(to) {
+                        visitor.native_edge(node_id(owner, from), node_id(target, to));
+                    }
+                });
             }
             dom.visit_gc_roots(|node| {
                 if minor {
@@ -32187,7 +32192,7 @@ fn host_owner_document<'s>(
         let document = state
             .dom_gc
             .node_identity(value)
-            .and_then(|node| state.dom.borrow().owner_document(node));
+            .and_then(|node| state.dom.borrow().exposed_owner_document(node));
         let owner = document
             .and_then(|node| state.dom_gc.documents.get(&node))
             .and_then(|owner| state.dom_gc.owners.get(owner))
@@ -32197,7 +32202,7 @@ fn host_owner_document<'s>(
     let dom = host_dom(ctx);
     let dom = dom.borrow();
     Ok(host_id_value(
-        host_arg_node(&dom, args, 0).and_then(|id| dom.owner_document(id)),
+        host_arg_node(&dom, args, 0).and_then(|id| dom.exposed_owner_document(id)),
     ))
 }
 
@@ -32233,7 +32238,6 @@ fn host_adopt<'s>(
         Err(AdoptError::InvalidNode) => -2.0,
         Err(AdoptError::Document) => -4.0,
         Err(AdoptError::ShadowRoot) => -5.0,
-        Err(AdoptError::HostedFragment) => -6.0,
     };
     drop(dom);
     if moved && result >= 0.0 {

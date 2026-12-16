@@ -22124,7 +22124,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (parent) removeChildSteps(parent, node);
                 const result = __dom_adopt(target, nodeId);
                 if (typeof result === "number") {
-                    if (result === -6) return node;
                     if (result < 0) throw new TypeError("The node is not valid");
                 } else ceReactions(() => ceAdopt(result));
                 syncWrapperSubtreeRetention(nodeId);
