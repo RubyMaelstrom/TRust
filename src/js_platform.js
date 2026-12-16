@@ -3375,10 +3375,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
     }
     function isWindowObject(value) { return value === g || !!windowMessageState(value); }
+    // Some API blocks replace their own record at construction or
+    // transfer. EventTarget ownership survives independently of that
+    // interface-specific data, including on a transferred MessagePort.
+    const eventTargetOwners = internalsFor(internalSlots).eventTargetOwners ||= privateSlots();
     function isEventTargetObject(value) {
         if (value === g || nodeIds.get(value) !== undefined) return true;
         const slots = internalsOf(value);
-        return !!(slots.eventTargetOwner || slots.attrNode || windowMessageState(value));
+        return !!(eventTargetOwners.get(value) || slots.attrNode || windowMessageState(value));
     }
     // Web IDL #dfn-create-operation-function. Nullish receivers use
     // the operation's global, which implements EventTarget.
@@ -3386,7 +3390,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (value === g || value === null || value === undefined) return g;
         if (nodeIds.get(value) !== undefined) return value;
         const slots = internalsOf(value);
-        if (slots.eventTargetOwner || slots.attrNode) return value;
+        if (eventTargetOwners.get(value) || slots.attrNode) return value;
         const window = windowMessageState(value);
         if (!window) throw new ReceiverTypeError("Expected EventTarget");
         if (!sameOriginDomain(window, messageWindowState))
@@ -5270,7 +5274,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function targetListenerGlobal(target) {
         if (target === g) return trust;
         const slots = internalsOf(target);
-        if (slots.eventTargetOwner) return slots.eventTargetOwner;
+        const owner = eventTargetOwners.get(target);
+        if (owner) return owner;
         if (nodeIds.get(target) !== undefined || slots.attrNode) {
             const doc = slots.attrNode ? attrState(target).document : nodeDocumentOf(target);
             const realm = internalsOf(doc).documentRealm;
@@ -9821,7 +9826,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // (`lsFor`/`dispatch` are hoisted function declarations, defined above.)
     // DOM #dom-eventtarget-eventtarget: EventTarget is constructible.
     class EventTarget {
-        constructor() { internalsFor(this).eventTargetOwner = trust; }
+        constructor() { eventTargetOwners.set(this, trust); }
         removeEventListener(type, fn, options = undefined) {
             const target = eventTargetReceiver(this);
             if (arguments.length < 2) throw new TypeError("removeEventListener requires 2 arguments");
@@ -14265,7 +14270,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function createTrackList(C, items) {
         const target = Reflect.construct(EventTarget, [], C);
-        const list = shareInternals(indexedObject(target, items), target);
+        const list = indexedObject(target, items);
+        eventTargetOwners.set(list, trust);
         const record = {kind: C.name, items};
         trackSlots.set(target, record);
         trackSlots.set(list, record);
@@ -16007,7 +16013,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function createSourceBufferList(items) {
         const target = Reflect.construct(EventTarget, [], SourceBufferList);
-        const list = shareInternals(indexedObject(target, items), target);
+        const list = indexedObject(target, items);
+        eventTargetOwners.set(list, trust);
         const record = {type: "SourceBufferList", items};
         mseRecords.set(target, record);
         mseRecords.set(list, record);
@@ -43798,7 +43805,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     // HR Time #the-performance-attribute: [Replaceable]. The Performance block
     // below gives this object its interface.
-    internalsFor(windowPerformance).eventTargetOwner = trust;
+    eventTargetOwners.set(windowPerformance, trust);
     defineWindowAttribute("performance", "replaceable", () => windowPerformance);
 
     // Storage maps retain storage-key boundaries (`storageKeyFor`): an embed
