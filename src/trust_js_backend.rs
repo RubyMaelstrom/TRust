@@ -52038,16 +52038,18 @@ mod tests {
                 body.append(text, comment, fragment);
                 __trust.hydrateFrames();
                 const frame = document.querySelector('iframe');
-                const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Window.prototype), '0');
+                const descriptor = Object.getOwnPropertyDescriptor(self, '0');
+                const named = Object.getPrototypeOf(Window.prototype);
                 [text.data, text.ownerDocument === document, text.parentNode === body, body.childNodes[0] === text,
                  comment.nodeType, comment.data, new Text().data, Text.length, DocumentFragment.length,
                  custom instanceof Custom, custom.data, fragment.childNodes.length,
                  error(() => new Text(Symbol())), error(() => new CDATASection()), error(() => new ShadowRoot()),
                  before, self.length, self[0] === frame.contentWindow, frames[0] === self[0], 0 in window,
-                 self[1], descriptor.writable, descriptor.enumerable, self['01'], self[-0]  === self[0]].join('|')
+                 self[1], descriptor.writable, descriptor.enumerable, descriptor.configurable,
+                 descriptor.value === self[0], Object.hasOwn(named, '0'), self['01'], self[-0] === self[0]].join('|')
             "#
                 ),
-                "hi|true|true|true|8|c||0|0|true|s|0|TypeError|TypeError|TypeError|0|1|true|true|true||false|false||true",
+                "hi|true|true|true|8|c||0|0|true|s|0|TypeError|TypeError|TypeError|0|1|true|true|true||false|true|true|true|false||true",
                 "{tier:?}"
             );
         }
