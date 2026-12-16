@@ -402,8 +402,32 @@ commands.
 | `--format text\|semantic` | Display-list text or accessibility tree output | `text` |
 | `--links` | Include link targets in text output | off |
 | `--js-diagnostics` | Print the last page-script outcome to stderr: JS errors, captured console lines, panic flag, skipped modules, and page fetch count (`[js-errors]`/`[js-console]`/`[js-outcome]` blocks) | off |
+| `--focused` | Simulate a foreground window with system focus. Interaction steps imply this option. | off |
+| `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
+| `--tap X,Y` | Primary touch tap at a viewport point | — |
+| `--key KEY` | Press and release a UI Events key such as `ArrowRight`, `F4`, `Enter`, `Escape` or a character | — |
+| `--drag X,Y,X,Y` | Primary pointer drag from the first point to the second | — |
+| `--drag-cancel X,Y,X,Y` | Drag to the second point and cancel with Escape before releasing | — |
+| `--click-settle SECS` | Quiet period after each interaction | `--settle` |
 | `--site-data` | Load the saved profile's bookmarked-site cookies and storage (resolved through `XDG_DATA_HOME`) and write changes back to it. For profiling with a user's site permissions, point `XDG_DATA_HOME` at a copy of the profile. | off |
 | `-h`, `--help` | Print usage | — |
+
+Replay runs interaction steps in order after the initial page settles. The
+browser's input picker receives subsequent keys and taps until it closes.
+These fixtures exercise a leap-day choice and an author-supplied drag payload.
+
+```sh
+target/release/trust-headless --width 820 --height 680 --tap 205,30 --key ArrowRight --key Enter src/fixtures/input_picker.html
+target/release/trust-headless --width 800 --height 680 --drag 80,60,350,60 src/fixtures/page_drag.html
+```
+
+In the terminal, Enter opens a specialized picker and F4 also opens suggestions
+on number and range controls. Tab moves within the picker. Escape cancels it.
+For a live HTML page, D starts dragging the selected draggable item. Use the
+arrows to choose a target, Enter to drop, or Escape to cancel.
+
+Pass `--focused` to `tools/wpt_run.py` for tests that need system focus.
+Record this and any `--registrable-host` setting when comparing runs.
 
 `TRUST_HEADLESS_PNG=PATH` also writes the final display list as a PNG. Like the
 desktop frontend, it first fetches and decodes the page's eager, painted and

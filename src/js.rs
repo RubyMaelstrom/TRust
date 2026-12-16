@@ -537,6 +537,8 @@ pub enum PageCmd {
     },
     /// Native files dragged over the page from another application.
     FileDrag(FileDrag),
+    /// A semantic drag gesture from a non-pointing frontend.
+    PageDrag(PageDrag),
     /// Unconditional native release (Escape, focus loss, or retired window).
     ReleasePointerLock,
     /// HTML #close-requests: the user's close request for the page (the
@@ -750,6 +752,7 @@ impl PageCmd {
                 | Self::ClipboardResult { .. }
                 | Self::FilePickerResult { .. }
                 | Self::FileDrag(_)
+                | Self::PageDrag(_)
                 | Self::ReleasePointerLock
                 | Self::CloseRequest { .. }
                 | Self::StopLoading
@@ -800,6 +803,33 @@ pub struct FilePickerRequest {
     /// File and Directory Entries API `webkitdirectory`: the user chooses a directory, which
     /// selects every file below it.
     pub directory: bool,
+}
+
+/// The non-pointing alternative to a pointer drag. Only an explicit
+/// Drop represents a successful user release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageDrag {
+    Lift(usize),
+    Over(Option<usize>),
+    Drop(Option<usize>),
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragOperation {
+    None,
+    Copy,
+    Link,
+    Move,
+}
+
+/// Browser chrome needs only the feedback source and effect. The data
+/// store stays in the page agent and keeps its protected/read-only modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragFeedback {
+    pub node: usize,
+    pub operation: DragOperation,
+    pub hotspot: Option<(f32, f32)>,
 }
 
 /// A drag of native files from another application (HTML #drag-and-drop-processing-model:
@@ -1223,6 +1253,9 @@ pub enum PageEvt {
     CloseRequestHandled {
         consumed: bool,
     },
+    /// HTML #drag-and-drop-processing-model: feedback while a page
+    /// drag is active. None removes the drag image and cursor override.
+    DragFeedback(Option<DragFeedback>),
     /// Pointer Events #maybe-show-context-menu: the page fired `contextmenu`
     /// for the user's secondary button or menu key; `show` when no listener
     /// canceled it, so the frontend shows its own context menu.

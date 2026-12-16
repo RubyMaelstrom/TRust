@@ -964,6 +964,7 @@ pub struct BrowserController {
     /// Pointer Events #maybe-show-context-menu answers from the live page:
     /// whether the frontend shows its context menu.
     context_menu_results: VecDeque<bool>,
+    drag_feedback: Option<crate::js::DragFeedback>,
     /// HTML #show-the-picker,-if-applicable prompts for a frontend that can show a file
     /// picker (`set_file_picker_available`); otherwise each prompt is dismissed at once.
     file_picker_available: bool,
@@ -1130,6 +1131,7 @@ impl BrowserController {
             page_selection: None,
             page_selection_generation: 0,
             context_menu_results: VecDeque::new(),
+            drag_feedback: None,
             external_media: VecDeque::new(),
             download_offer: None,
             prompt: None,
@@ -2349,6 +2351,10 @@ impl BrowserController {
     /// frontend shows its own menu (`contextmenu` was not canceled).
     pub fn take_context_menu_result(&mut self) -> Option<bool> {
         self.context_menu_results.pop_front()
+    }
+
+    pub fn drag_feedback(&self) -> Option<crate::js::DragFeedback> {
+        self.drag_feedback
     }
 
     /// Declare whether this frontend can display a file picker. Without one, a page's file
@@ -4645,6 +4651,7 @@ impl BrowserController {
         self.pending_pointer_lock.clear();
         self.pending_clipboard_writes.clear();
         self.context_menu_results.clear();
+        self.drag_feedback = None;
         if self.page_selection.take().is_some() {
             self.page_selection_generation = self.page_selection_generation.wrapping_add(1);
         }
@@ -5107,6 +5114,10 @@ impl BrowserController {
                     });
                     false
                 }
+            }
+            PageEvt::DragFeedback(feedback) => {
+                self.drag_feedback = feedback;
+                true
             }
             PageEvt::ContextMenu { show } => {
                 self.context_menu_results.push_back(show);

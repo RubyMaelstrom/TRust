@@ -15,6 +15,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__input_picker;
     const __drag_data = g.__drag_data;
     delete g.__drag_data;
+    const __drag_feedback = g.__drag_feedback;
+    delete g.__drag_feedback;
     // These capabilities are bootstrap-only. Author code cannot supply an
     // arbitrary cookie document or storage bucket to the native host.
     const __cookie_get = g.__cookie_get;
@@ -2076,6 +2078,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // changed. For each inclusive descendant navigable, queue a task on the
     // user interaction task source to update its Document's visibility state.
     trust.systemVisibilityChanged = function (hidden) {
+        if (hidden) cancelPageDrag();
         // New child navigables start with the traversable's current state.
         cfg.hidden = !!hidden;
         const state = hidden ? "hidden" : "visible";
@@ -2339,6 +2342,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // keeps its focused area; what `:focus` matches follows the system
     // focus (#selector-focus).
     trust.systemFocusChanged = function (focused) {
+        if (!focused) cancelPageDrag();
         if (systemFocused === !!focused) return;
         const chain = [];
         trust.collectFocusChain(chain);
@@ -2743,7 +2747,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "mouseover", "mouseout", "mouseenter", "mouseleave", "mousemove",
         "pointerover", "pointerout", "pointerenter", "pointerleave", "pointermove",
     ];
-    const NATIVE_INPUT_TYPES = ["wheel", "keydown", "keyup", "keypress", "copy", "paste"];
+    const DND_TYPES = ["dragstart","drag","dragend","dragenter","dragleave","dragover","drop"];
+    const NATIVE_INPUT_TYPES = ["wheel", "keydown", "keyup", "keypress", "copy", "paste", ...DND_TYPES];
     // The enumerable indexes contain only target-free lifetime records (IDs
     // and counts), not wrappers or callbacks. ECMA-262
     // #sec-finalization-registry.prototype.register holds its held value
@@ -2777,7 +2782,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function updateListenerDiscovery(target, type) {
         if (type === "change") trackMediaQueryListListeners(target);
-        const click = type === undefined || type === "click";
+        const click = type === undefined || type === "click" || DND_TYPES.includes(type);
         const hover = type === undefined || HOVER_TYPES.indexOf(type) >= 0;
         const nativeInput = type === undefined || NATIVE_INPUT_TYPES.indexOf(type) >= 0;
         if (!click && !hover && !nativeInput) return;
@@ -2796,7 +2801,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             && (record.nodeId === null || __dom_is_connected(record.nodeId));
         if (click) {
             const list = listeners.get("click");
-            if (discoveryMembership(clickableTargets, record, connected && !!(list && list.length)))
+            const draggable=connected && !list?.length && record.nodeId!==null &&
+                target!==g.document && !["html","body","input","select","textarea"].includes(htmlElementName(target)) &&
+                DND_TYPES.some(name=>listeners.get(name)?.length);
+            if (discoveryMembership(clickableTargets, record, connected && (!!list?.length || draggable)))
                 clickableListenerIds = null;
         }
         if (hover) {
@@ -7132,6 +7140,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.key = function (id, key, code, repeat, composing, shift, ctrl, alt, meta, released = false, location = 0, resolveKeypress = null) {
         trust.lastClickSubmit = null;
+        if (pointerInput.pageDrag) {
+            if (!released && key === "Escape") cancelPageDrag();
+            return true;
+        }
         // UI Events #events-keyboard-event-order / native-key-up and HTML's
         // focused-area model: resolve each event against *current* focus. Keep
         // the inner shadow anchor, not document.activeElement's retargeted host.
@@ -7628,6 +7640,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // for the gesture, even if scrolling or pointer movement exposes another.
     trust.nativeWheel = function (id, x, y, screenX, screenY, dx, dy, modifiers, begins, ends,
         canCancel, routed = false) {
+        if (pointerInput.pageDrag) return false;
         if (!routed && begins) pointerInput.wheelTarget = null;
         if (!dx && !dy) {
             if (ends) pointerInput.wheelTarget = null;
@@ -7667,6 +7680,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         x = +x || 0; y = +y || 0;
         screenX = screenX === undefined ? x : +screenX || 0;
         screenY = screenY === undefined ? y : +screenY || 0;
+        if (!routed && pointerInput.pageDrag) {
+            if (!pressed && button===0 && !pointerInput.pageDrag.keyboard) {
+                pointerInput.buttons &= ~1;
+                movePageDrag(id,x,y,screenX,screenY,modifiers,true);
+            }
+            return true;
+        }
+        if (!routed && button===0) {
+            const candidate=pointerInput.dragCandidate;
+            pointerInput.dragCandidate=null;
+            if (!pressed && pointerInput.suppressDragRelease) {
+                pointerInput.suppressDragRelease=false;
+                return true;
+            }
+            pointerInput.suppressDragRelease=false;
+            if (!pressed && candidate?.pendingPress) candidate.owner.resumePress(candidate);
+        }
         if (!routed) {
             const origin = messageWindowState.pointerOrigin();
             pointerInput.position = {x:x+origin.x,y:y+origin.y,screenX,screenY};
@@ -7742,9 +7772,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             dispatch(target, mouse, false);
             canceled = mouse.defaultPrevented;
         }
+        if (pressed && button===0 && !canceled && rangeNode==null && buttons===1)
+            pointerInput.dragCandidate=pointerDragCandidate(target,textId,textOffset,modifiers,down.detail,
+                {x,y,screenX,screenY,modifiers,buttons});
         // A routed child press is focused by the top-level call, which moves
         // the focus chain into this navigable first (HTML focus update steps).
-        if (pressed && !canceled && !routed) trust.focusPage(id,selects && button === 0);
+        if (pressed && !canceled && !routed && !pointerInput.dragCandidate?.range) trust.focusPage(id,selects && button === 0);
         // Pointer Events' default actions for the native range control run
         // only for the real, uncanceled press and its accepted gesture.
         if (button === 0) {
@@ -7757,7 +7790,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // primary press starts the user's selection gesture as its default
         // action; the release ends it at the pointer.
         if (selects && button === 0) {
-            if (pressed && !canceled && !pointerInput.rangeGesture)
+            if (pressed && !canceled && !pointerInput.rangeGesture && !pointerInput.dragCandidate?.pendingPress)
                 userSelectionPress(target, textId, textOffset, down ? down.detail : 1, modifiers);
             else if (!pressed) userSelectionRelease(textId, textOffset);
         }
@@ -7888,10 +7921,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         textId = null, textOffset = 0, rangeNode = null, rangeSerial = 0, rangeFraction = null,
         sliderPart = undefined) {
         if (currentPointerLock()) return true;
+        if (!routed && pointerInput.pageDrag && motion &&
+            movePageDrag(id,+x||0,+y||0,screenX===undefined ? +x||0 : +screenX||0,
+                screenY===undefined ? +y||0 : +screenY||0,modifiers,false)) return true;
+        if (pointerInput.pageDrag || pointerInput.suppressDragRelease) return true;
         // Selection API §2: motion with the primary button held extends the
         // user's selection gesture, in the Realm whose Document it selects.
         const gesture = pointerInput.selectionGesture;
-        if (!routed && motion && gesture && (pointerInput.buttons & 1)) gesture.owner.selectionGestureMove(textId, textOffset);
+        if (!routed && motion && gesture && !pointerInput.dragCandidate && (pointerInput.buttons & 1))
+            gesture.owner.selectionGestureMove(textId, textOffset);
         const sliderOwner = id;
         function partFor(target) {
             return sliderPart === undefined || target === sliderOwner ? sliderPart : 0;
@@ -7959,6 +7997,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             __dom_set_hover(target, partFor(target));
         }
         if (t && motion) mediaControlsHover(t);
+        // Process pending capture and the native pointermove first. A
+        // canceled dragstart leaves that stream (and its capture) intact.
+        if (!routed && motion && pointerInput.dragCandidate &&
+            movePageDrag(sliderOwner,x,y,screenX,screenY,modifiers,false)) return true;
         const rangeGesture = pointerInput.rangeGesture;
         if (!routed && (pointerInput.buttons & 1) && rangeGesture
             && rangeGesture.node === rangeNode && rangeGesture.serial === rangeSerial)
@@ -30800,12 +30842,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (item.kind === "file" && store.mode !== "p" && item.data) files.push(dataTransferFile(state, item));
             }
         }
-        if (types.length !== state.typeList.length || types.some((type, i) => type !== state.typeList[i])) {
-            state.typeList = types;
-            state.types = Object.freeze(types.slice());
-        }
-        fileAPI.setFileListFiles(state.files, files);
+        // HTML #concept-DataTransfer-types: replacement changes the
+        // item list even when the type strings are identical. No-op
+        // clears do not. Detaching always creates a new empty array.
         const list = state.itemList, old = internalsOf(list).dataTransferItems || [];
+        if (!store || old.length !== items.length || items.some((item,i)=>item!==old[i]))
+            state.types=Object.freeze(types);
+        const oldFiles=fileAPI.fileListFiles(state.files);
+        if (oldFiles.length!==files.length || files.some((file,i)=>file!==oldFiles[i]))
+            fileAPI.setFileListFiles(state.files, files);
         for (let i = items.length; i < old.length; i++) delete list[i];
         internalsFor(list).dataTransferItems = items;
         items.forEach((object, index) => Object.defineProperty(list, index, {
@@ -30818,9 +30863,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function createDataTransfer(store) {
         const object = Object.create(DataTransfer.prototype);
         const itemList = Object.create(DataTransferItemList.prototype);
-        const state = {store, dropEffect: "none", effectAllowed: "none", itemList, typeList: [],
-            types: Object.freeze([]), files: fileAPI.createFileList([]), fileObjects: new Map(),
-            itemObjects: new Map()};
+        const state = {store, dropEffect: "none", effectAllowed: "none", itemList,
+            types: Object.freeze([]), files: fileAPI.createFileList([]), fileObjects: new WeakMap(),
+            itemObjects: new WeakMap()};
         internalsFor(object).dataTransfer = state;
         internalsFor(itemList).dataTransferItemList = state;
         store.transfers.add(state);
@@ -31377,6 +31422,321 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return Object.freeze(entries);
     }
 
+    // HTML #drag-and-drop-processing-model. A candidate exists only for an
+    // uncanceled native primary press. Do not populate a store, walk
+    // microdata, or dispatch events until actual motion crosses the slop.
+    function elementDraggable(element) {
+        const name = htmlElementName(element);
+        if (!name) return false;
+        const attribute = messageApply(elementGetAttribute,element,["draggable"]);
+        const state = attribute === null ? "" : asciiLower(attribute);
+        if (state === "true" || state === "false") return state === "true";
+        return name === "img" || (name === "object" && embeddedRecords.get(element)?.mode === "image") ||
+            (name === "a" && messageApply(elementGetAttribute,element,["href"]) !== null);
+    }
+    function pointerDragCandidate(target, textId, offset, modifiers, detail, pointer) {
+        if (detail !== 1 || modifiers & 1) return null;
+        const control = nativeClipboardControlType(target);
+        if (control && control !== "password") {
+            const selection = controlSelection(target,false);
+            if (selection && selection[0] < selection[1] &&
+                (textId !== elementIdentity(target) || (offset >= selection[0] && offset < selection[1]))) {
+                return {owner:trust, element:target, control, selection, pointer};
+            }
+        } else if (!control) {
+            const state = selectionState(selectionFor(g.document));
+            if (state.range && selectionVisible(state)) {
+                const point = userTextPoint(textId,offset);
+                const r = rangeState(state.range);
+                if (point && !rangeIsCollapsed(r) && usedUserSelect(point[0]) !== "none" &&
+                    rangeOrder(point[0],point[1],r.startNode,r.startOffset) !== -1 &&
+                    rangeOrder(point[0],point[1],r.endNode,r.endOffset) === -1) {
+                    return {owner:trust,element:point[0],range:state.range,pointer,
+                        pendingPress:[target,textId,offset,detail,modifiers]};
+                }
+            }
+        }
+        // An Alt gesture over a link selects its text.
+        if (modifiers & 4) return null;
+        for (let el=target; el; el=parentElementOf(el)) {
+            if (elementDraggable(el)) return {owner:trust,element:el,pointer};
+        }
+        return null;
+    }
+    function dragPlainText(store) {
+        const item = store.items.find(item=>item.kind==="text" && item.type==="text/plain");
+        return item ? item.data : null;
+    }
+    function dragStartData(candidate) {
+        const {element,range,control} = candidate, id = nodeIds.get(element);
+        if (id == null || !__dom_is_connected(id)) return null;
+        const store = createDragDataStore();
+        const text = (type,data) => store.items.push({type,kind:"text",data});
+        if (control) {
+            if (nativeClipboardControlType(element)!==control || control==="password") return null;
+            const [start,end]=candidate.selection;
+            const value=nativeClipboardControlText(element,control);
+            candidate.original=value;
+            candidate.text=value.slice(start,end);
+            if (!candidate.text) return null;
+            text("text/plain",candidate.text);
+            store.sourceKind="control";
+            return store;
+        }
+        let r = null;
+        if (range) {
+            if (selectionState(selectionFor(g.document)).range!==range) return null;
+            r=rangeState(range);
+            if (rangeIsCollapsed(r)) return null;
+            let root=rangeCommonAncestor(r);
+            if (root.nodeType!==1 && root.nodeType!==9 && root.nodeType!==11) root=rangeParent(root);
+            if (!root) return null;
+            candidate.text=__dom_selected_text(nodeIds.get(root),nodeIds.get(r.startNode),r.startOffset,
+                nodeIds.get(r.endNode),r.endOffset) ?? "";
+            text("text/plain",candidate.text);
+            const host=editingHostOf(element);
+            if (host && editableSelectionInHost(host,range)) {
+                candidate.host=host;
+                const model=editableModel(host);
+                candidate.edit=editableSelection(model);
+                candidate.original=model.text;
+            }
+            store.sourceKind="selection";
+        } else {
+            if (!elementDraggable(element)) return null;
+            store.sourceKind=htmlElementName(element)==="a" &&
+                messageApply(elementGetAttribute,element,["href"])!==null ? "link" : "element";
+        }
+        const payload=__drag_data(id, r ? nodeIds.get(r.startNode) : null, r ? r.startOffset : 0,
+            r ? nodeIds.get(r.endNode) : null, r ? r.endOffset : 0, baseForDocument(g.document));
+        if (payload) {
+            text("application/microdata+json",payload[0]);
+            if (payload[1]) text("text/uri-list",payload[1]);
+        }
+        return store;
+    }
+    function dragEffectAllowed(allowed,effect) {
+        if (allowed==="all" || allowed==="uninitialized") return effect!=="none";
+        if (effect==="copy") return allowed==="copy" || allowed==="copyLink" || allowed==="copyMove";
+        if (effect==="link") return allowed==="link" || allowed==="copyLink" || allowed==="linkMove";
+        if (effect==="move") return allowed==="move" || allowed==="copyMove" || allowed==="linkMove";
+        return false;
+    }
+    function initialDragEffect(store,modifiers) {
+        const allowed=store.allowedEffects;
+        if (allowed==="none") return "none";
+        const requested=modifiers & 2 ? "copy" : modifiers & 4 ? "link" : modifiers & 1 ? "move" : "none";
+        if (requested!=="none" && dragEffectAllowed(allowed,requested)) return requested;
+        if (allowed==="uninitialized") {
+            if (store.sourceKind==="control") return "move";
+            if (store.sourceKind==="link") return "link";
+        }
+        if (allowed==="link" || allowed==="linkMove") return "link";
+        return allowed==="move" ? "move" : "copy";
+    }
+    function mutableDragControl(el) {
+        const type=nativeClipboardControlType(el);
+        return type && !isActuallyDisabled(el) && messageApply(elementGetAttribute,el,["readonly"])===null ? type : null;
+    }
+    trust.dndTextTarget = function(element,store) {
+        return dragPlainText(store)!==null && !!(mutableDragControl(element) || editingHostOf(element));
+    };
+    trust.dndDropText = function(element,store) {
+        const text=dragPlainText(store);
+        if (!text || !__dom_is_connected(nodeIds.get(element))) return false;
+        const type=mutableDragControl(element);
+        if (!type) {
+            const host=editingHostOf(element);
+            if (!host) return false;
+            focusElement(host,{preventScroll:true});
+            const end=editableModel(host).text.length;
+            return editableEdit(host,"insertFromDrop",text,false,{start:end,end,direction:0},true)===true;
+        }
+        focusElement(element,{preventScroll:true});
+        const data=type==="textarea" ? text.replace(/\r\n?/g,"\n") : text.replace(/[\r\n]/g,"");
+        if (!data) return false;
+        const init={bubbles:true,composed:true,view:g,detail:0,inputType:"insertFromDrop",data,isComposing:false};
+        if (!dispatchEditingInput(element,"beforeinput",{...init,cancelable:true}) ||
+            !__dom_is_connected(nodeIds.get(element)) || mutableDragControl(element)!==type) return false;
+        // HTML permits appending at the end of the control. A drop never
+        // replaces an unrelated range that was selected before this gesture.
+        const previous=nativeClipboardControlText(element,type);
+        const value=previous+data;
+        return applyTextControlEdit(element,previous,value,value.length,value.length,0,init);
+    };
+    trust.dndDeleteSource = function(source,same) {
+        const {element,control,host,original}=source;
+        if (control && mutableDragControl(element)===control && __dom_is_connected(nodeIds.get(element))) {
+            const [start,end]=source.selection;
+            const current=nativeClipboardControlText(element,control);
+            if (current!==original && !(same && current===original+source.text)) return;
+            const init={bubbles:true,composed:true,view:g,detail:0,inputType:"deleteByDrag",data:null,isComposing:false};
+            if (!dispatchEditingInput(element,"beforeinput",{...init,cancelable:true}) ||
+                mutableDragControl(element)!==control || nativeClipboardControlText(element,control)!==current ||
+                !__dom_is_connected(nodeIds.get(element))) return;
+            const next=current.slice(0,start)+current.slice(end);
+            const caret=same ? next.length : start;
+            applyTextControlEdit(element,current,next,caret,caret,0,init);
+        } else if (host && __dom_is_connected(nodeIds.get(host)) && editingHostOf(element)===host &&
+            editableModel(host).text===original) {
+            editableEdit(host,"deleteByDrag",null,false,source.edit);
+        }
+    };
+    // The shared pointer agent follows a drag across child navigables.
+    // The source and each target dispatch in their own Realm.
+    trust.dragStartData=dragStartData;
+    trust.resumePress=function(candidate){
+        if (candidate.pendingPress) userSelectionPress(...candidate.pendingPress);
+    };
+    trust.dragPointer=function(pointer){
+        const origin=messageWindowState.pointerOrigin();
+        return {...pointer, x:pointer.x-origin.x,y:pointer.y-origin.y};
+    };
+    trust.cancelDragPointer=function(source,p){
+        // Pointer Events #suppressing-a-pointer-event-stream.
+        const init={...nativeModifiers(),bubbles:true,cancelable:false,composed:true,view:g,
+            clientX:p.x,clientY:p.y,screenX:p.screenX,screenY:p.screenY,
+            pageX:p.x+windowAttributes.scrollX,pageY:p.y+windowAttributes.scrollY,
+            detail:0,buttons:0,button:-1,pointerId:1,pointerType:"mouse",isPrimary:true,
+            width:1,height:1,pressure:0.5};
+        const target=pointerInput.capture?.target || source.element;
+        dispatch(target,createTrustedEvent(PointerEvent,"pointercancel",init),false);
+        const old=hoverTarget || (target.nodeType===1 ? target : parentElementOf(target));
+        if (old) {
+            dispatch(old,createTrustedEvent(PointerEvent,"pointerout",{...init,cancelable:true}),false);
+            for (const node of hoverPath(old)) dispatch(node,createTrustedEvent(PointerEvent,"pointerleave",
+                {...init,bubbles:false,composed:false}),false);
+        }
+        hoverTarget=null;
+        previousPointerMotion=null;
+        pointerInput.pending=null;
+        processPointerCapture();
+        pointerInput.selectionGesture=null;
+        pointerInput.series=pointerInput.click=pointerInput.clickDefault=null;
+        pointerInput.downs.clear();
+        pointerInput.active=false;
+        pointerInput.suppress=false;
+        __dom_set_hover(-1,0);
+    };
+    function dragFeedback(session,operation) {
+        if (operation===session.feedback) return;
+        session.feedback=operation;
+        // Only the source Realm has access to its native node, including
+        // for a drag whose immediate target crossed an origin boundary.
+        session.source.owner.dragFeedback(session.store.bitmap || session.source.element,
+            session.store.hotSpot,operation);
+    }
+    trust.dragFeedback=function(image,spot,operation) {
+        __drag_feedback(nodeIds.get(image),operation,spot ? spot[0] : null,spot ? spot[1] : null);
+    };
+    function beginPageDrag(source,point,keyboard=false) {
+        pointerInput.dragCandidate=null;
+        const store=source.owner.dragStartData(source);
+        if (!store) return null;
+        const origin=source.owner.dragPointer(point);
+        if (source.owner.dndFire(source.element,"dragstart",store,null,origin,"none").canceled) {
+            source.owner.resumePress(source);
+            return null;
+        }
+        const session={source,store,keyboard,operation:"none",first:true,current:null,immediate:null,
+            pointer:point,iteration:null,timer:null,feedback:null};
+        pointerInput.pageDrag=session;
+        if (!keyboard) source.owner.cancelDragPointer(source,origin);
+        return session;
+    }
+    function dragSourceEvent(session,name) {
+        const source=session.source;
+        return source.owner.dndFire(source.element,name,session.store,null,
+            source.owner.dragPointer(session.pointer),session.operation);
+    }
+    function finishPageDrag(session,canceled) {
+        if (pointerInput.pageDrag!==session) return;
+        pointerInput.pageDrag=null;
+        if (session.timer!==null) clearTimer(session.timer);
+        const current=session.current;
+        if (canceled || dragSourceEvent(session,"drag").canceled) session.operation="none";
+        if (current && !__dom_is_connected(nodeIds.get(current.element))) session.operation="none";
+        finishDrag(session);
+        session.store.mode="p";
+        dragSourceEvent(session,"dragend");
+        if (session.operation==="move" && current && current.owner.dragControlType(current.element)) {
+            session.source.owner.dndDeleteSource(session.source,current.element===session.source.element);
+        }
+        dragFeedback(session,"");
+        if (!session.keyboard) {
+            pointerInput.suppressDragRelease=!!(pointerInput.buttons & 1);
+            pointerInput.buttons=0;
+            pointerInput.downs.clear();
+        }
+    }
+    trust.dragControlType=nativeClipboardControlType;
+    function cancelPageDrag() {
+        pointerInput.dragCandidate=null;
+        if (pointerInput.pageDrag) finishPageDrag(pointerInput.pageDrag,true);
+    }
+    function dragStep(session,target) {
+        session.target=target;
+        if (dragSourceEvent(session,"drag").canceled) {
+            finishPageDrag(session,true);
+            return;
+        }
+        dragIteration(session,target);
+        dragFeedback(session,session.operation);
+        // A one-shot rearmed after dispatch skips missed iterations and
+        // schedules no work when the page has no native drag in progress.
+        if (session.timer===null && pointerInput.pageDrag===session) {
+            session.timer=addTimer(()=>{
+                session.timer=null;
+                if (pointerInput.pageDrag===session) dragStep(session,session.target);
+            },350,[],false,undefined,0);
+        }
+    }
+    function movePageDrag(id,x,y,screenX,screenY,modifiers,release) {
+        let session=pointerInput.pageDrag;
+        const candidate=pointerInput.dragCandidate;
+        if ((!session && (!candidate || !(pointerInput.buttons & 1))) || session?.keyboard) return false;
+        const point={x,y,screenX,screenY,modifiers,buttons:release ? 0 : 1};
+        if (!session) {
+            if (release || Math.hypot(screenX-candidate.pointer.screenX,screenY-candidate.pointer.screenY)<5)
+                return false;
+            session=beginPageDrag(candidate,point);
+            if (!session) return false;
+        }
+        session.pointer=point;
+        const hit=pointerHitTest(x,y,id);
+        const target=dndResolve(hit,x,y,screenX,screenY,modifiers);
+        if (target) target.pointer.buttons=point.buttons;
+        if (!sameDragTarget(target,session.target) || session.first || session.pointer.modifiers!==session.modifiers) {
+            session.modifiers=point.modifiers;
+            dragStep(session,target);
+        } else {
+            session.target=target;
+            if (session.current && session.current.owner===target?.owner) session.current.pointer=target.pointer;
+        }
+        if (release) finishPageDrag(session,false);
+        return true;
+    }
+    // A semantic alternative for non-pointing frontends. The native
+    // controller alone chooses these commands. Navigation and Escape can
+    // only cancel; a page script cannot synthesize a successful drop.
+    trust.pageDrag = function(phase,id) {
+        if (phase==="cancel") {cancelPageDrag(); return;}
+        const target=id==null ? null : dndResolve(id,0,0,0,0,0);
+        if (phase==="lift") {
+            if (!target || pointerInput.pageDrag) return;
+            const source=target.owner.dragCandidate(target.element,null,0,0,1,target.pointer);
+            const session=source && beginPageDrag(source,target.pointer,true);
+            if (session) dragStep(session,target);
+            else __drag_feedback(id,"",null,null);
+            return;
+        }
+        const session=pointerInput.pageDrag;
+        if (!session?.keyboard) return;
+        if (!sameDragTarget(target,session.target)) dragStep(session,target);
+        if (phase==="drop") finishPageDrag(session,false);
+    };
+    trust.dragCandidate=pointerDragCandidate;
+
     // HTML #fire-a-dnd-event at an element of this Realm. `pointer` holds the
     // viewport/screen position and modifier bits; `operation` is the current
     // drag operation (drop and dragend report it as the dropEffect).
@@ -31389,24 +31749,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.effectAllowed = store.allowedEffects;
         if (e === "dragstart" || e === "drag" || e === "dragleave") state.dropEffect = "none";
         else if (e === "drop" || e === "dragend") state.dropEffect = operation;
-        else {
-            // The dragenter/dragover table; a drag from another application
-            // is "any other case": copy.
-            const allowed = store.allowedEffects;
-            state.dropEffect = allowed === "none" ? "none" : allowed === "link" || allowed === "linkMove" ? "link"
-                : allowed === "move" ? "move" : "copy";
-        }
+        else state.dropEffect=initialDragEffect(store,pointer.modifiers);
         const bits = pointer.modifiers | 0;
         const event = createTrustedEvent(DragEvent, e, {
             bubbles: true, cancelable: e !== "dragleave" && e !== "dragend", composed: true, view: g,
-            relatedTarget, dataTransfer, detail: 0, button: 0, buttons: 0,
+            relatedTarget, dataTransfer, detail: 0, button: 0, buttons: pointer.buttons || 0,
             clientX: pointer.x, clientY: pointer.y, screenX: pointer.screenX, screenY: pointer.screenY,
             shiftKey: !!(bits & 1), ctrlKey: !!(bits & 2), altKey: !!(bits & 4), metaKey: !!(bits & 8),
             pageX: pointer.x + windowAttributes.scrollX, pageY: pointer.y + windowAttributes.scrollY,
         });
         dispatch(element, event, false);
         store.allowedEffects = state.effectAllowed;
-        if (storeChanged) store.mode = "p";
+        if (storeChanged || e==="drop") store.mode = "p";
         const result = {canceled: event.defaultPrevented, dropEffect: state.dropEffect, effectAllowed: state.effectAllowed};
         dissociateDataTransfer(dataTransfer);
         return result;
@@ -31424,17 +31778,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The immediate user selection under a viewport point, descending into
     // child navigables; only elements can be selected (text resolves to its
     // parent, empty space to the document element).
-    function dndResolve(id, x, y, screenX, screenY, modifiers) {
+    function dndResolve(id, x, y, screenX, screenY, modifiers, hitTest=false) {
+        // A parent hit on a frame supplies its child root. Resolve the
+        // actual element at the translated point in the receiving Realm.
+        if (hitTest) id=pointerHitTest(x,y,id);
         id = nativeFrameContentHit(id, x, y);
         const childFrame = nativeInputChildFrame(id);
         if (childFrame) {
             const child = internalsOf(childFrame).contentRealmWindow;
             const rect = frameContentClientRect(childFrame);
-            if (child) return trustOf(child).dndResolve(id, x - rect.left, y - rect.top, screenX, screenY, modifiers);
+            if (child) return trustOf(child).dndResolve(id, x - rect.left, y - rect.top, screenX, screenY, modifiers, hitTest || id===trustOf(child).documentRootId());
         }
         let node = id === null || id === undefined ? null : wrap(id);
         while (node && node.nodeType !== 1) node = node.parentNode;
         if (!node) node = g.document.documentElement;
+        if (node) node=nonInertPointerTarget(node);
         return node ? {owner: trust, element: node, pointer: {x, y, screenX, screenY, modifiers}} : null;
     }
     trust.dndResolve = dndResolve;
@@ -31443,7 +31801,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // `undefined` to leave the current target unchanged.
     trust.dndEnter = function (element, store, pointer) {
         if (fireDndEvent(element, "dragenter", store, null, pointer, "none").canceled) return element;
-        if (dndFileInput(element, store)) return element;
+        if (dndFileInput(element,store) || trust.dndTextTarget(element,store)) return element;
         const body = g.document.body;
         if (element === body) return undefined;
         fireDndEvent(body || g.document, "dragenter", store, null, pointer, "none");
@@ -31514,15 +31872,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (target && target.owner === current.owner) current.pointer = target.pointer;
         const over = current.owner.dndFire(current.element, "dragover", session.store, null, current.pointer, "none");
         if (!over.canceled) {
-            session.operation = current.owner.dndFileInput(current.element, session.store) ? "copy" : "none";
+            if (current.owner.dndTextTarget(current.element,session.store)) {
+                const preferred=over.dropEffect==="move" ? "move" : "copy";
+                session.operation=dragEffectAllowed(over.effectAllowed,preferred) ? preferred :
+                    dragEffectAllowed(over.effectAllowed,"move") ? "move" : "none";
+            } else session.operation=current.owner.dndFileInput(current.element,session.store) ? "copy" : "none";
             return;
         }
-        const allowed = over.effectAllowed, effect = over.dropEffect;
-        session.operation =
-            effect === "copy" && ["uninitialized", "copy", "copyLink", "copyMove", "all"].includes(allowed) ? "copy"
-            : effect === "link" && ["uninitialized", "link", "copyLink", "linkMove", "all"].includes(allowed) ? "link"
-            : effect === "move" && ["uninitialized", "move", "copyMove", "linkMove", "all"].includes(allowed) ? "move"
-            : "none";
+        session.operation=dragEffectAllowed(over.effectAllowed,over.dropEffect) ? over.dropEffect : "none";
     }
     function finishDrag(session) {
         const current = session.current;
@@ -31538,7 +31895,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (current.owner.dndFileInput(current.element, session.store))
             current.owner.dndDropFiles(current.element, session.store);
-        else session.operation = "none";
+        else if (!current.owner.dndDropText(current.element,session.store)) session.operation = "none";
     }
     trust.fileDrag = function (phase, id, x, y, screenX, screenY, modifiers, records) {
         if (phase === "enter") {
@@ -41690,13 +42047,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // true for images and hyperlinks with an href.
     Object.defineProperty(HTMLElement.prototype, "draggable", {configurable: true, enumerable: true,
         get: Object.getOwnPropertyDescriptor({ get draggable() {
-            const name = htmlElementName(this);
-            if (name === "") throw new TypeError("Illegal invocation");
-            const value = messageApply(elementGetAttribute, this, ["draggable"]);
-            const keyword = value === null ? "" : asciiLower(value);
-            if (keyword === "true") return true;
-            if (keyword === "false") return false;
-            return name === "img" || (name === "a" && messageApply(elementGetAttribute, this, ["href"]) !== null);
+            if (htmlElementName(this) === "") throw new TypeError("Illegal invocation");
+            return elementDraggable(this);
         } }, "draggable").get,
         set: Object.getOwnPropertyDescriptor({ set draggable(value) {
             if (htmlElementName(this) === "") throw new TypeError("Illegal invocation");

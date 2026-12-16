@@ -711,6 +711,7 @@ pub struct App {
     /// The live select whose drop-down box the page was last told is open
     /// (`PageCmd::PickerOpen`, for `:open`).
     picker_open_sent: Option<usize>,
+    keyboard_drag: bool,
     /// Per-region `scrollTop` (rows) last written BACK to the live page on a
     /// wheel/page scroll (`PageCmd::SetScroll`), keyed by the actor node id — so
     /// the same offset isn't re-sent and the page's `scroll` handler fires only
@@ -1076,6 +1077,7 @@ impl App {
             scroll_intent: 0,
             region_geom_sent: std::collections::HashMap::new(),
             picker_open_sent: None,
+            keyboard_drag: false,
             live_boundaries_sent: std::collections::HashSet::new(),
             region_scroll_sent: std::collections::HashMap::new(),
             region_live: std::collections::HashMap::new(),
@@ -1778,6 +1780,22 @@ impl App {
             }
             (MouseEventKind::Down(MouseButton::Mouse5), true) if self.mode == Mode::Session => {
                 self.leave_page(Leave::Forward);
+            }
+            (MouseEventKind::Drag(MouseButton::Left), true)
+                if self.mode == Mode::Session && self.live_page.is_some() =>
+            {
+                let on_link = self.browser_mouse_hover(mouse.column, mouse.row);
+                let link = on_link.then(|| self.selected_link()).flatten();
+                let node = self.page_focus_actor(link.as_ref(), mouse.column, mouse.row);
+                let (x, y) = self.viewport_px_of(mouse.column, mouse.row);
+                if let Some(handle) = &self.live_page {
+                    let _ = handle.try_send_user(crate::js::PageCmd::Hover {
+                        node,
+                        x,
+                        y,
+                        metadata: Default::default(),
+                    });
+                }
             }
             (MouseEventKind::Moved, true) if self.mode == Mode::Session => {
                 let on_link = self.browser_mouse_hover(mouse.column, mouse.row);
@@ -6011,6 +6029,7 @@ impl App {
         self.file_picker_static = None;
         self.input_picker = None;
         self.pending_file_pickers.clear();
+        self.keyboard_drag = false;
     }
 
     /// Push the current browser scroll position to the live page when it moved
@@ -7099,6 +7118,20 @@ impl App {
                     self.write_page_clipboard(request, contents.text.as_deref()),
                 Some(PageEvt::CloseRequestHandled { consumed }) => {
                     close_request_unconsumed |= !consumed;
+                }
+                Some(PageEvt::DragFeedback(feedback)) => {
+                    if let Some(feedback) = feedback {
+                        let effect = match feedback.operation {
+                            crate::js::DragOperation::None => "No drop",
+                            crate::js::DragOperation::Copy => "Copy",
+                            crate::js::DragOperation::Move => "Move",
+                            crate::js::DragOperation::Link => "Link",
+                        };
+                        self.status = format!("{effect} · arrows choose target · Enter drops · Esc cancels");
+                    } else {
+                        self.keyboard_drag = false;
+                        self.status.clear();
+                    }
                 }
                 // The terminal has no page text selection or context menu of
                 // its own; it never asks the page for either.
@@ -8569,6 +8602,29 @@ impl App {
             && row < a.y.saturating_add(a.height)
     }
 
+    fn terminal_drag_target(&self) -> Option<usize> {
+        match self.selected_link()? {
+            Link::Form { form, field } => {
+                self.browser
+                    .as_ref()?
+                    .doc
+                    .forms
+                    .get(form)?
+                    .fields
+                    .get(field)?
+                    .live_node
+            }
+            Link::JsClick { node, .. } => Some(node),
+            _ => None,
+        }
+    }
+    fn terminal_drag_action(&mut self, action: crate::js::PageDrag) -> bool {
+        self.live_page.as_ref().is_some_and(|page| {
+            page.try_send_user(crate::js::PageCmd::PageDrag(action))
+                .is_ok()
+        })
+    }
+
     /// HTTP 2D navigation: Enter follows, Backspace goes back (Alt-Left/
     /// Alt-Right are history back/forward), Up/Down move the selection to
     /// the nearest interactive item in an adjacent row, Left/Right step
@@ -8576,9 +8632,51 @@ impl App {
     /// are free here because nav lives on Enter/Backspace — the HTTP-only
     /// layout model.
     fn http_nav(&mut self, key: KeyEvent) {
+        use crate::js::PageDrag;
+        if self.keyboard_drag {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('d' | 'D') => {
+                    if self.terminal_drag_action(PageDrag::Cancel) {
+                        self.keyboard_drag = false;
+                    }
+                    return;
+                }
+                KeyCode::Enter => {
+                    if self.terminal_drag_action(PageDrag::Drop(self.terminal_drag_target())) {
+                        self.keyboard_drag = false;
+                    }
+                    return;
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                    if key.modifiers.is_empty() =>
+                {
+                    self.http_move(
+                        if matches!(key.code, KeyCode::Up | KeyCode::Left) {
+                            -1
+                        } else {
+                            1
+                        },
+                        matches!(key.code, KeyCode::Left | KeyCode::Right),
+                    );
+                    self.terminal_drag_action(PageDrag::Over(self.terminal_drag_target()));
+                    return;
+                }
+                _ => return,
+            }
+        }
         self.notice = false;
         let page = i64::from(self.last_inner.1.max(2)) - 1;
         match key.code {
+            KeyCode::Char('d' | 'D')
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                if let Some(node) = self.terminal_drag_target()
+                    && self.terminal_drag_action(PageDrag::Lift(node))
+                {
+                    self.keyboard_drag = true;
+                    self.status = "Drag · arrows choose target · Enter drops · Esc cancels".into();
+                }
+            }
             KeyCode::F(4) => {
                 if let Some(Link::Form { form, field }) = self.selected_link() {
                     self.request_input_picker(form, field, true);
@@ -13269,6 +13367,58 @@ mod tests {
             0,
             "no grab ⇒ a stray drag doesn't scroll"
         );
+    }
+
+    #[test]
+    fn terminal_drag_keyboard_uses_only_explicit_drop_and_cancel() {
+        use crate::js::{PageCmd, PageDrag};
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = super::App::new(None, 23);
+        app.mode = super::Mode::Session;
+        app.last_inner = (80, 10);
+        app.last_content_area = ratatui::layout::Rect::new(2, 1, 80, 10);
+        let url = url::Url::parse("https://example.com/").unwrap();
+        let html =
+            b"<body><p><a href='x-trust-js:42:'>from</a></p><p><a href='x-trust-js:77:'>to</a></p>";
+        app.navigate_to(crate::http::parse(
+            &url,
+            "text/html",
+            html,
+            80,
+            0,
+            &Default::default(),
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(24);
+        app.live_page = Some(crate::js::PageHandle::from_test_sender(tx));
+        app.browser.as_mut().unwrap().sel_item = None;
+        app.http_move(1, false);
+        assert_eq!(app.terminal_drag_target(), Some(42));
+        for code in [
+            KeyCode::Char('d'),
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Char('d'),
+            KeyCode::Esc,
+        ] {
+            app.http_nav(KeyEvent::from(code));
+        }
+        let mut actions = vec![];
+        while let Ok(cmd) = rx.try_recv() {
+            if let PageCmd::PageDrag(action) = cmd {
+                actions.push(action);
+            }
+        }
+        assert_eq!(
+            actions,
+            [
+                PageDrag::Lift(42),
+                PageDrag::Over(Some(77)),
+                PageDrag::Drop(Some(77)),
+                PageDrag::Lift(77),
+                PageDrag::Cancel
+            ]
+        );
+        assert!(!app.keyboard_drag);
     }
 
     #[test]

@@ -78,6 +78,9 @@
     const child=frame.contentWindow, inner=frame.contentDocument.createElement('a'); frame.contentDocument.body.append(inner);
     inner.href='/captured'; inner.setAttribute('target','_top');
     let move, click;
+    // This hyperlink is testing capture through release. Cancel the
+    // native drag that crossing the drag threshold otherwise initiates.
+    inner.ondragstart=e=>e.preventDefault();
     inner.onpointerdown=e=>inner.setPointerCapture(e.pointerId);
     inner.onpointermove=e=>move=e; inner.onclick=e=>click=e;
     __trust.pointerButton(inner.__id,true,30,40,130,140,0,8);

@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native drag acceptance</title>
+<style>
+body { margin: 0; font: 16px sans-serif; background: #f7fafc; color: #102638 }
+section, a, img, #target, #blocked, #editor, input, #plain { position:absolute; padding:12px; box-sizing:border-box; border:1px solid #8ab; background:#fff; width:180px; height:64px }
+#item { top:20px; left:20px }
+#link { top:100px; left:20px }
+#img { top:180px; left:20px }
+#target { top:20px; left:300px; background:#c4f7dd }
+#blocked { top:100px; left:300px; background:#facdcc }
+#editor { top:180px; left:300px }
+#field { top:260px; left:300px }
+#plain { top:260px; left:20px }
+#log { position:absolute; top:354px; left:16px; width:750px; white-space:pre-wrap; overflow-wrap:anywhere }
+</style>
+<section id="item" draggable="true" itemscope itemtype="https://example.com/Person" itemref="more">
+  <b itemprop="name">Ada</b> · Drag me
+</section>
+<meta id="more" itemprop="year" content="1815">
+<a href="#link-destination" id="link">Drag a link</a>
+<img id="img" alt="Drag image" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30'%3E%3Ccircle fill='teal' cx='15' cy='15' r='15'/%3E%3C/svg%3E">
+<input id="plain" value="selected words">
+<div id="target">Accept copy</div>
+<div id="blocked">Request link only</div>
+<div id="editor" contenteditable>Start</div>
+<input id="field" value="Start">
+<output id="log">Drag an item onto a target or editable field.</output>
+<script>
+const byId=id=>document.getElementById(id), events=[];
+const report=message=>{
+    events.push(message);
+    byId('log').textContent=events.join('\n');
+};
+byId('plain').setSelectionRange(0,8);
+let retained;
+for (const name of ['item','img','link','plain']) {
+    const source=byId(name);
+    source.addEventListener('dragstart',e=>{
+        retained=e.dataTransfer;
+        report(['start',name,e.isTrusted,retained.types.join(','),retained.getData('application/microdata+json')].join('|'));
+        if (name==='item') {
+            retained.setData('text/plain','Ada');
+            retained.effectAllowed='copyMove';
+            retained.setDragImage(byId('img'),12,12);
+        }
+    });
+    source.addEventListener('dragend',e=>report(['end',e.dataTransfer.dropEffect,retained.types.length,byId("plain").value].join('|')));
+    source.addEventListener('pointercancel',()=>report('pointercancel'));
+    source.addEventListener('click',()=>report('unexpected-click'));
+}
+for (const name of ['target','blocked']) {
+    const target=byId(name);
+    target.ondragenter=e=>{
+        e.preventDefault();
+        report(['enter',e.dataTransfer.dropEffect,e.dataTransfer.getData('text/plain').length].join('|'));
+    };
+    target.ondragover=e=>{
+        e.preventDefault();
+        e.dataTransfer.dropEffect=name==='target'?'copy':'link';
+    };
+    target.ondragleave=()=>report('leave');
+    target.ondrop=e=>{
+        e.preventDefault();
+        report(['drop',e.dataTransfer.dropEffect,e.dataTransfer.getData('text/plain'),e.dataTransfer.getData('URL')].join('|'));
+    };
+}
+for(const name of ['field','editor','plain']) for(const type of ['beforeinput','input']) {
+    byId(name).addEventListener(type,e=>report([type,e.inputType,e.data,e.dataTransfer?.getData('text/plain')].join('|')));
+}
+</script>

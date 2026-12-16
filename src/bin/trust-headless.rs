@@ -83,6 +83,12 @@ enum Settle {
 #[derive(Clone)]
 enum Interaction {
     Click(CssPoint),
+    Tap(CssPoint),
+    Drag {
+        from: CssPoint,
+        to: CssPoint,
+        cancel: bool,
+    },
     Key(String),
 }
 
@@ -125,6 +131,9 @@ usage: trust-headless [options] URL|FILE
   --click X,Y     after the page settles, click this viewport point as the
                   desktop does, then settle again (repeatable; the dump and
                   snapshot show the final page)
+  --tap X,Y       tap a viewport point with a primary touch contact
+  --drag X,Y,X,Y  drag from one viewport point to another, then release
+  --drag-cancel X,Y,X,Y  drag to a point, then press Escape before release
   --key KEY       press and release a UI Events key, e.g. F4, ArrowDown,
                   Enter, Escape or a single character (repeatable)
   --click-settle SECONDS  quiet period after each action (default: --settle)
@@ -174,14 +183,34 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--focused" => focused = true,
             "--js-diagnostics" => js_diagnostics = true,
             "--site-data" => site_data = true,
-            "--click" => {
-                let raw = string("--click", &mut args)?;
+            "--click" | "--tap" => {
+                let raw = string(&argument, &mut args)?;
                 let point = raw
                     .split_once(',')
                     .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
                     .filter(|(x, y): &(f32, f32)| x.is_finite() && y.is_finite())
-                    .ok_or_else(|| format!("--click needs X,Y in CSS pixels, got {raw}"))?;
-                interactions.push(Interaction::Click(CssPoint::new(point.0, point.1)));
+                    .ok_or_else(|| format!("{argument} needs X,Y in CSS pixels, got {raw}"))?;
+                let point = CssPoint::new(point.0, point.1);
+                interactions.push(if argument == "--tap" {
+                    Interaction::Tap(point)
+                } else {
+                    Interaction::Click(point)
+                });
+            }
+            "--drag" | "--drag-cancel" => {
+                let raw = string("--drag", &mut args)?;
+                let coords: Vec<f32> = raw
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                if coords.len() != 4 || raw.split(',').count() != 4 {
+                    return Err(format!("--drag needs X,Y,X,Y in CSS pixels, got {raw}"));
+                }
+                interactions.push(Interaction::Drag {
+                    from: CssPoint::new(coords[0], coords[1]),
+                    to: CssPoint::new(coords[2], coords[3]),
+                    cancel: argument == "--drag-cancel",
+                });
             }
             "--key" => {
                 let key = string("--key", &mut args)?;
@@ -396,6 +425,7 @@ fn replay_click(
     options: &Options,
     point: CssPoint,
     serial: u32,
+    touch: bool,
 ) -> String {
     let viewport = CssSize::new(options.width, options.height);
     let scene = controller
@@ -441,12 +471,14 @@ fn replay_click(
             (slider_part != Some(PseudoEl::SliderThumb)).then_some(fraction),
         ))
     });
-    controller.handle_action(UserAction::PointerMove(point));
-    controller.handle_action(UserAction::PageHover {
-        actor,
-        position: point,
-        metadata,
-    });
+    if !touch {
+        controller.handle_action(UserAction::PointerMove(point));
+        controller.handle_action(UserAction::PageHover {
+            actor,
+            position: point,
+            metadata,
+        });
+    }
     for pressed in [true, false] {
         let range = range.map(|(node, fraction)| {
             if pressed {
@@ -463,6 +495,25 @@ fn replay_click(
                 }
             }
         });
+        if touch {
+            use trust::touch::{TouchInput, TouchPhase};
+            controller.handle_action(UserAction::PageTouch(TouchInput {
+                id: ((serial % 2_000_000_000) as i32) + 2,
+                phase: if pressed {
+                    TouchPhase::Down
+                } else {
+                    TouchPhase::Up
+                },
+                node: actor,
+                position: point,
+                metadata: PointerMetadata { range, ..metadata },
+                pressure: if pressed { 0.5 } else { 0. },
+                primary: true,
+                mouse: false,
+                tap: !pressed,
+            }));
+            continue;
+        }
         controller.handle_action(UserAction::PagePointerButton {
             actor,
             position: point,
@@ -515,6 +566,98 @@ fn replay_click(
         controller.handle_action(UserAction::Activate(link));
     }
     description
+}
+
+/// Replay actual primary pointer transitions. Let motion reach the live
+/// page before release even with a coalescing hover channel. A script
+/// may change layout while the pointer is down, so hit-test each step.
+async fn replay_drag(
+    controller: &mut BrowserController,
+    options: &Options,
+    from: CssPoint,
+    to: CssPoint,
+    cancel: bool,
+    serial: u32,
+) {
+    let viewport = CssSize::new(options.width, options.height);
+    let hit = |c: &BrowserController, position: CssPoint| {
+        let scene = c
+            .current_page()
+            .and_then(BrowserPage::rendered_page)
+            .map(|page| {
+                trust::render::chromeless_scene(
+                    &page.layout.paint,
+                    viewport,
+                    c.interaction().scroll,
+                )
+            });
+        let node = scene
+            .as_ref()
+            .and_then(|s| s.page_hit_at(position))
+            .and_then(|hit| {
+                hit.actor.or(match hit.link {
+                    Some(Link::JsClick { node, .. }) => Some(node),
+                    _ => None,
+                })
+            });
+        let point = scene.as_ref().and_then(|s| s.text_point_at(position));
+        (
+            node,
+            PointerMetadata {
+                selection: Some(trust::js::PointerSelection::new(point, serial)),
+                screen: Some((f64::from(position.x), f64::from(position.y))),
+                ..Default::default()
+            },
+        )
+    };
+    let (actor, metadata) = hit(controller, from);
+    let generation = controller.document_generation();
+    controller.handle_action(UserAction::PointerMove(from));
+    controller.handle_action(UserAction::PagePointerButton {
+        actor,
+        position: from,
+        pressed: true,
+        button: 0,
+        metadata,
+    });
+    let (actor, metadata) = hit(controller, to);
+    controller.handle_action(UserAction::PointerMove(to));
+    controller.handle_action(UserAction::PageHover {
+        actor,
+        position: to,
+        metadata,
+    });
+    let movement = Instant::now();
+    while movement.elapsed() < Duration::from_millis(240) {
+        controller.process_async_events();
+        if controller.document_generation() != generation {
+            return;
+        }
+        if controller.drag_feedback().is_some() || !controller.page_is_live() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    if let Some(feedback) = controller.drag_feedback() {
+        eprintln!(
+            "[drag] source {} effect {:?}",
+            feedback.node, feedback.operation
+        );
+    }
+    if cancel {
+        let mut input = replay_key("Escape");
+        controller.handle_action(UserAction::Key(input.clone()));
+        input.state = KeyState::Released;
+        controller.handle_action(UserAction::Key(input));
+    }
+    let (actor, metadata) = hit(controller, to);
+    controller.handle_action(UserAction::PagePointerButton {
+        actor,
+        position: to,
+        pressed: false,
+        button: 0,
+        metadata,
+    });
 }
 
 fn replay_key(key: &str) -> KeyInput {
@@ -573,16 +716,38 @@ async fn navigate_and_settle(
         Dialog::sync(&mut dialog, controller);
         let mut outcome = trust::input_picker::Outcome::Continue;
         let message = match step {
-            Interaction::Click(point) => {
+            Interaction::Click(point) | Interaction::Tap(point) => {
+                let touch = matches!(step, Interaction::Tap(_));
+                let kind = if touch { "tap" } else { "click" };
                 let target = if let Some(picker) = &mut dialog {
                     let action = picker.hit(viewport, *point);
                     outcome = picker.activate(action);
                     format!("picker {action:?}")
                 } else {
-                    replay_click(controller, options, *point, (index as u32).wrapping_add(1))
+                    replay_click(
+                        controller,
+                        options,
+                        *point,
+                        (index as u32).wrapping_add(1),
+                        touch,
+                    )
                 };
-                eprintln!("[click] {},{} hit {target}", point.x, point.y);
-                format!("[click] {},{}", point.x, point.y)
+                eprintln!("[{kind}] {},{} hit {target}", point.x, point.y);
+                format!("[{kind}] {},{}", point.x, point.y)
+            }
+            Interaction::Drag { from, to, cancel } => {
+                if dialog.is_none() {
+                    replay_drag(
+                        controller,
+                        options,
+                        *from,
+                        *to,
+                        *cancel,
+                        (index as u32).wrapping_add(1),
+                    )
+                    .await;
+                }
+                format!("[drag] {},{} to {},{}", from.x, from.y, to.x, to.y)
             }
             Interaction::Key(key) => {
                 let mut input = replay_key(key);
@@ -1367,6 +1532,63 @@ mod tests {
     use trust::core::FetchedDocument;
 
     #[tokio::test]
+    async fn headless_drag_targets_the_element_inside_the_child_document() {
+        // HTML #drag-and-drop-processing-model. The destination frame
+        // has no click handlers and accepts only a drag to its inner zone.
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("frame-drag.html");
+        std::fs::write(&path,r#"<!doctype html><style>
+            body{margin:0} div,iframe{position:absolute;top:0;width:180px;height:100px;border:0}
+            iframe{left:220px}output{position:absolute;top:130px}</style>
+            <div draggable=true id=source>Drag me</div>
+            <iframe srcdoc="<div style='height:80px' ondragenter='event.preventDefault()'
+                ondragover='event.preventDefault()' ondrop='event.preventDefault();parent.postMessage(event.dataTransfer.getData(&quot;text&quot;),&quot;*&quot;)'>Drop here</div>"></iframe>
+            <output></output><script>
+            document.querySelector('#source').ondragstart=e=>e.dataTransfer.setData('text','dropped-here');
+            onmessage=e=>document.querySelector('output').textContent=e.data;
+            </script>"#).unwrap();
+        let options = Options {
+            address: url::Url::from_file_path(path).unwrap().to_string(),
+            width: 460.,
+            height: 200.,
+            timeout: Duration::from_secs(12),
+            settle: Duration::from_millis(300),
+            format: Format::Text,
+            list_links: false,
+            max_chars: 0,
+            js_diagnostics: false,
+            focused: true,
+            site_data: false,
+            interactions: vec![],
+            click_settle: None,
+        };
+        let mut controller = BrowserController::new(
+            tokio::runtime::Handle::current(),
+            || {},
+            CssSize::new(options.width, options.height),
+        );
+        controller.handle_action(UserAction::Focus(true));
+        controller.handle_action(UserAction::Navigate(options.address.clone()));
+        let mut timeline = None;
+        settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+        for cancel in [true, false] {
+            super::replay_drag(
+                &mut controller,
+                &options,
+                super::CssPoint::new(30., 40.),
+                super::CssPoint::new(265., 40.),
+                cancel,
+                1,
+            )
+            .await;
+            settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;
+            let page = controller.current_page().unwrap().rendered_page().unwrap();
+            let text = lines_of_runs(&collect_runs(&page.layout.paint, None)).join("\n");
+            assert_eq!(text.contains("dropped-here"), !cancel, "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn headless_click_adjusts_a_live_range_in_painted_coordinates() {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("range.html");
@@ -1413,6 +1635,7 @@ mod tests {
             &options,
             super::CssPoint::new(195.0, 12.0),
             1,
+            false,
         );
         assert!(hit.contains("Form"), "{hit}");
         settle_page(&mut controller, &options, Instant::now(), &mut timeline).await;

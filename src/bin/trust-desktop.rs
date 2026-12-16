@@ -3456,6 +3456,7 @@ impl DesktopWindow {
     /// queue along with the old page.
     fn process_browser_events(&mut self) -> trust::core::ActionOutcome {
         let outcome = self.tab.browser.process_async_events();
+        self.sync_drag_feedback();
         self.sync_context_menu_requests();
         self.sync_actor_focus();
         self.sync_pointer_lock();
@@ -4470,6 +4471,11 @@ impl DesktopWindow {
         // The strip covers the top of the window, above anything the page
         // painted beyond its viewport.
         self.paint_tab_strip(&mut scene);
+        if let (Some(preview), Some(feedback)) =
+            (&self.tab.drag_preview, self.tab.browser.drag_feedback())
+        {
+            preview.paint(&mut scene, self.pointer, feedback);
+        }
         self.paint_select_popup(&mut scene);
         if let Some(dialog) = self.tab.input_dialog.as_mut() {
             dialog.paint(&mut scene);
@@ -4918,6 +4924,11 @@ impl DesktopWindow {
         }
         self.paint_keyboard_focus(&mut scene);
         self.paint_tab_strip(&mut scene);
+        if let (Some(preview), Some(feedback)) =
+            (&self.tab.drag_preview, self.tab.browser.drag_feedback())
+        {
+            preview.paint(&mut scene, self.pointer, feedback);
+        }
         self.paint_select_popup(&mut scene);
         if let Some(dialog) = self.tab.input_dialog.as_mut() {
             dialog.paint(&mut scene);
@@ -5951,6 +5962,21 @@ impl DesktopWindow {
         if self.pointer_lock.is_some() && event.logical_key == WinitKey::Named(NamedKey::Escape) {
             if pressed {
                 self.release_native_pointer_lock(true);
+            }
+            return;
+        }
+        if self.tab.browser.drag_feedback().is_some() {
+            if pressed && event.logical_key == WinitKey::Named(NamedKey::Escape) {
+                self.swallowed_keys.insert(event.physical_key);
+                self.dispatch(UserAction::Key(KeyInput {
+                    key: Key::Escape,
+                    code: "Escape".into(),
+                    location: 0,
+                    state: KeyState::Pressed,
+                    modifiers: translate_modifiers(self.modifiers),
+                    repeat: false,
+                    composing: false,
+                }));
             }
             return;
         }
@@ -9089,6 +9115,38 @@ impl DesktopWindow {
         }
     }
 
+    fn sync_drag_feedback(&mut self) {
+        use trust::js::DragOperation;
+        let Some(feedback) = self.tab.browser.drag_feedback() else {
+            if self.tab.drag_preview.take().is_some() {
+                self.apply_cursor_icon(CursorIcon::Default);
+                self.request_redraw();
+            }
+            return;
+        };
+        if self
+            .tab
+            .drag_preview
+            .as_ref()
+            .is_none_or(|preview| preview.source != feedback.node)
+            && let Some(scene) = &self.scene
+        {
+            self.tab.drag_preview = Some(trust::render::drag::DragPreview::capture(
+                scene,
+                feedback.node,
+            ));
+            self.tab.text_selection.gesture = None;
+            self.tab.pressed_hit = None;
+            self.request_redraw();
+        }
+        self.apply_cursor_icon(match feedback.operation {
+            DragOperation::None => CursorIcon::NotAllowed,
+            DragOperation::Copy => CursorIcon::Copy,
+            DragOperation::Link => CursorIcon::Alias,
+            DragOperation::Move => CursorIcon::Move,
+        });
+    }
+
     fn apply_cursor_icon(&mut self, icon: CursorIcon) {
         if self.pointer_lock.is_some() {
             return;
@@ -9448,6 +9506,12 @@ impl DesktopWindow {
                 metadata,
             });
         }
+        if self.tab.browser.drag_feedback().is_some() {
+            if event_loop.is_some() {
+                self.request_redraw();
+            }
+            return;
+        }
         let selecting = self.tab.text_selection.gesture.is_some();
         if let Some(cache) = &mut self.tab.protocol_page
             && cache.hover(hit.as_ref(), self.protocol_pointer_selection && !selecting)
@@ -9701,6 +9765,10 @@ impl DesktopWindow {
         }
         if state == ElementState::Released {
             self.tab.text_selection.gesture = None;
+            if self.tab.browser.drag_feedback().is_some() {
+                self.tab.pressed_hit = None;
+                return;
+            }
             if self.tab.heart_drag.take().is_some() {
                 self.request_redraw();
                 return;
@@ -9852,6 +9920,9 @@ impl DesktopWindow {
     }
 
     fn handle_scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
+        if self.tab.browser.drag_feedback().is_some() {
+            return;
+        }
         if self.pointer_lock.is_some() {
             let (dx, dy) = match delta {
                 MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * 40.0, -f64::from(y) * 40.0),

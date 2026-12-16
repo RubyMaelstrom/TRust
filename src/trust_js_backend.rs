@@ -1486,6 +1486,7 @@ struct HostState {
     selection_report: Option<(u64, crate::js::SelectionReport)>,
     /// Pointer Events #maybe-show-context-menu results awaiting delivery.
     context_menus: Vec<bool>,
+    drag_feedback: Option<Option<crate::js::DragFeedback>>,
     download: hyperlink_download::State,
     /// Fullscreen API viewport changes for the frontend: `(request, true)`
     /// enters fullscreen and is answered with `PageCmd::FullscreenResult`;
@@ -1608,6 +1609,7 @@ struct TraversableHost {
     selection_serial: u32,
     selection_report: Option<(u64, crate::js::SelectionReport)>,
     context_menus: Vec<bool>,
+    drag_feedback: Option<Option<crate::js::DragFeedback>>,
     download: hyperlink_download::State,
     fullscreen_requests: Vec<(u64, bool)>,
     input_picker: Option<(usize, String)>,
@@ -1649,6 +1651,7 @@ impl TraversableHost {
             selection_serial: 0,
             selection_report: None,
             context_menus: Vec::new(),
+            drag_feedback: None,
             download: Default::default(),
             fullscreen_requests: Vec::new(),
             input_picker: None,
@@ -1688,6 +1691,7 @@ impl TraversableHost {
             selection_serial,
             selection_report,
             context_menus,
+            drag_feedback,
             download,
             fullscreen_requests,
             file_picker_requests,
@@ -1823,6 +1827,7 @@ impl HostState {
             selection_serial: 0,
             selection_report: None,
             context_menus: Vec::new(),
+            drag_feedback: None,
             download: Default::default(),
             fullscreen_requests: Vec::new(),
             input_picker: None,
@@ -2460,6 +2465,7 @@ impl RetainedMemory for HostState {
             selection_serial: _,
             selection_report: _,
             context_menus: _,
+            drag_feedback: _,
             download: _,
             fullscreen_requests: _,
             file_picker_requests,
@@ -9908,6 +9914,27 @@ mod desktop {
                 checkpoint(page, "file picker result");
                 finish_task_with_ack(page, events, false)
             }
+            PageCmd::PageDrag(action) => {
+                use crate::js::PageDrag;
+                prepare_interaction(page, interrupt);
+                let (phase, node) = match action {
+                    PageDrag::Lift(node) => ("lift", Some(node)),
+                    PageDrag::Over(node) => ("over", node),
+                    PageDrag::Drop(node) => ("drop", node),
+                    PageDrag::Cancel => ("cancel", None),
+                };
+                let node = node
+                    .filter(|&id| page.dom.borrow().is_valid(id))
+                    .map_or(TrustValue::Null, |id| TrustValue::Num(id as f64));
+                let _ = call_trust(
+                    page,
+                    "pageDrag",
+                    &[TrustValue::from_text(phase), node],
+                    "user drag",
+                );
+                checkpoint(page, "user drag");
+                finish_task_with_ack(page, events, false)
+            }
             PageCmd::FileDrag(drag) => {
                 prepare_interaction(page, interrupt);
                 file_drag(page, drag);
@@ -11360,6 +11387,16 @@ mod desktop {
             if events.blocking_send(event).is_err() {
                 return false;
             }
+        }
+        if let Some(feedback) = page
+            .engine
+            .host_mut::<HostState>()
+            .and_then(|state| state.drag_feedback.take())
+            && events
+                .blocking_send(PageEvt::DragFeedback(feedback))
+                .is_err()
+        {
+            return false;
         }
         let context_menus = page
             .engine
@@ -20083,6 +20120,7 @@ host_functions! {
     ("__dom_rendered_text", 1, guarded_rendered_text, [0]),
     ("__dom_selected_text", 5, guarded_selected_text, [0,1,3]),
     ("__drag_data", 6, guarded_drag_data, [0,1,3]),
+    ("__drag_feedback",4,guarded_drag_feedback,[0]),
     ("__dom_transition_events", 0, host_transition_events, []),
     ("__dom_animation_events", 0, host_animation_events, []),
     ("__dom_offset_style", 1, guarded_offset_style, [0]),
@@ -21131,6 +21169,7 @@ node_access_guards! {
     guarded_rendered_text = host_rendered_text, [0], Invalidate;
     guarded_selected_text = host_selected_text, [0,1,3], Invalidate;
     guarded_drag_data = host_drag_data, [0,1,3], Invalidate;
+    guarded_drag_feedback = host_drag_feedback, [0], Invalidate;
     guarded_editable_model = host_editable_model, [0, 1, 3], Invalidate;
     guarded_offset_style = host_offset_style, [0], Invalidate;
     guarded_rect = host_rect, [0], Invalidate;
@@ -35912,6 +35951,43 @@ fn host_rendered_text<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     host_text_in_box(ctx, args, None)
+}
+
+fn host_drag_feedback<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use crate::js::{DragFeedback, DragOperation as Op};
+    let operation = match host_arg_string(ctx, args, 1).as_str() {
+        "" => None,
+        "copy" => Some(Op::Copy),
+        "move" => Some(Op::Move),
+        "link" => Some(Op::Link),
+        _ => Some(Op::None),
+    };
+    let coord = |i: usize| {
+        args.get(i)?
+            .as_num_opt()
+            .filter(|c| c.is_finite())
+            .map(|c| c as f32)
+    };
+    let hotspot = coord(2).zip(coord(3));
+    let dom = host_dom(ctx);
+    let feedback = host_arg_node(&dom.borrow(), args, 0)
+        .zip(operation)
+        .map(|(node, operation)| DragFeedback {
+            node,
+            operation,
+            hotspot,
+        });
+    if let Some(state) = ctx.host_mut::<HostState>() {
+        state.drag_feedback = Some(feedback);
+    }
+    if feedback.is_some() {
+        dom.borrow_mut().set_active_element(None);
+    }
+    Ok(Value::Undefined)
 }
 
 /// HTML #drag-and-drop-processing-model. Snapshot the payload before
@@ -51948,7 +52024,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 306, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 307, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -71629,6 +71705,20 @@ mod tests {
     }
 
     #[test]
+    fn page_drag_captures_cancels_protects_data_and_applies_native_text_edits() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            assert_eq!(
+                string_value(&mut engine, include_str!("fixtures/page_drag.mjs")),
+                "page-drag-ok",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pointer_input_capture_modifiers_clicks_and_offsets() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();
@@ -75901,6 +75991,33 @@ mod tests {
             ),
             "true,3.txt=to_upload/a/3.txt=5,1.txt=to_upload/a/b/1.txt=1"
         );
+    }
+
+    #[test]
+    fn drag_data_types_change_only_on_real_item_changes() {
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"
+            (()=>{
+                const d=new DataTransfer(), out=[];
+                d.setData("text","one");
+                const names=d.types, item=d.items[0];
+                d.setData("text","two");
+                out.push(names!==d.types, item.kind==="", Object.isFrozen(d.types));
+                const replaced=d.types;
+                d.clearData("missing");d.items.remove(10);
+                out.push(d.types===replaced,d.getData("text")==="two");
+                const file=new File(["a"],"a");
+                d.items.add(file);
+                const withFile=d.types;
+                d.items.add(file);
+                out.push(withFile!==d.types,d.types.join()==="text/plain,Files");
+                return out.every(Boolean);
+            })()
+        "#,
+        );
+        assert_eq!(result, "true");
     }
 
     #[test]

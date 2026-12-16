@@ -16,6 +16,7 @@ use crate::doc::Link;
 mod command_panel;
 mod context_menu;
 pub mod documents;
+pub mod drag;
 #[cfg(test)]
 mod editor_scopes_tests;
 pub mod filter_graph;

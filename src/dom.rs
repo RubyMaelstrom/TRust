@@ -16236,7 +16236,12 @@ impl Dom {
             }
             return;
         }
-        let is_click = clickable.contains(&id);
+        // The terminal can start a semantic drag with D even when a
+        // draggable source leaves all event handling to its ancestors.
+        let is_click = clickable.contains(&id)
+            || self
+                .attr(id, "draggable")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let is_anchor = tag == "a";
         // A non-anchor clickable becomes a followable `<a>` marker — BUT
         // never nest one inside an existing anchor. An `<a>` inside an `<a>`

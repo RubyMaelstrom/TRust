@@ -43,6 +43,7 @@ pub(super) struct Tab {
     /// A select's open drop-down box.
     pub(super) select_popup: Option<SelectPopup>,
     pub(super) input_dialog: Option<trust::render::picker::Dialog>,
+    pub(super) drag_preview: Option<trust::render::drag::DragPreview>,
     pub(super) input_picker_button: Option<MouseButton>,
     /// A press outside the drop-down box closed it; its release is consumed.
     pub(super) select_popup_swallow_release: bool,
@@ -115,6 +116,7 @@ impl Tab {
             textarea_reveal: None,
             select_popup: None,
             input_dialog: None,
+            drag_preview: None,
             input_picker_button: None,
             select_popup_swallow_release: false,
             page_layout: None,
@@ -731,6 +733,7 @@ impl DesktopWindow {
         self.close_context_menu();
         self.close_select_popup();
         self.close_input_picker();
+        self.tab.drag_preview = None;
         self.tab.input_picker_button = None;
         self.release_native_pointer_lock(true);
         if std::mem::take(&mut self.page_fullscreen) {
