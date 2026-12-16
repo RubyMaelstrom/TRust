@@ -5483,7 +5483,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             eventSlots.eventRelatedTarget = relatedAtTarget;
         }
         eventSlots.eventTarget = targetOverride;
-        const isActivationEvent = eventSlots.eventType === "click" && ev instanceof MouseEvent;
+        const isActivationEvent = eventSlots.eventType === "click" && hasEventInterface(eventSlots, MouseEvent);
         let path = null; // Target first; h and c record shadow membership and a closed root, s a closed slot.
         if (forceBubble || eventSlots.eventBubbles || eventSlots.eventComposed || listenerAgent.captures > 0
             || isActivationEvent || lsFor(target, eventSlots.eventType).length
@@ -5680,7 +5680,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (activationTarget) {
             if (eventSlots.eventCanceled) cancelInputActivation(inputActivation);
             else {
-                const handled = finishInputActivation(inputActivation)
+                const handled = finishInputActivation(activationTarget)
                     ? false : runClickActivation(activationTarget, clickContext, target, ev.isTrusted, ev);
                 if (clickContext) clickContext.handled = handled;
             }
@@ -6999,29 +6999,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parent = node.parentElement;
         return parent && htmlElementName(parent) === "details" && isDisclosureSummary(node,parent);
     }
-    // The submit control at or above `el` (the default action of clicking it
-    // is to submit its form). A <button>'s type defaults to "submit";
-    // type="button"/"reset" do not submit. <input type=submit|image> too.
-    function submitControlFor(el) {
-        let n = el;
-        while (n && n.nodeType === 1) {
-            const tag = n.localName;
-            if (tag === "button") return (n.getAttribute("type") || "submit").toLowerCase() === "submit" ? n : null;
-            if (tag === "input") { const ty = (n.getAttribute("type") || "").toLowerCase(); return (ty === "submit" || ty === "image") ? n : null; }
-            n = n.parentNode;
-        }
-        return null;
-    }
-    function resetControlFor(el) {
-        let n = el;
-        while (n && n.nodeType === 1) {
-            const tag = n.localName;
-            const type = (n.getAttribute("type") || (tag === "button" ? "submit" : "text")).toLowerCase();
-            if ((tag === "button" || tag === "input") && type === "reset") return n;
-            n = n.parentNode;
-        }
-        return null;
-    }
     // HTML #concept-form-reset (c4aab9ee). Count resettable elements
     // after dispatch: a listener can move controls or change their owner.
     // The elements collection has different membership (e.g. type=image).
@@ -7169,56 +7146,48 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // listeners, then either its activation behavior or its canceled behavior.
     // HTML §4.10.5 requires checkbox/radio listeners to observe the tentative
     // checkedness, with cancellation restoring the complete prior state.
-    function radioGroupFor(input) {
-        const name = input.getAttribute("name");
-        if (!name) return [input];
-        const root = input.getRootNode();
-        const owner = formOwner(input);
-        return Array.from(root.querySelectorAll("input")).filter(candidate =>
-            candidate !== input
-            && String(candidate.type || "").toLowerCase() === "radio"
-            && candidate.getAttribute("name") === name
-            && formOwner(candidate) === owner
-        ).concat(input);
+    function checkedRadio(input) {
+        return wrap(__dom_input(elementIdentity(input), "radio-current", null));
     }
     function inputLegacyPreActivation(input) {
-        if (!input || input.localName !== "input") return null;
-        const type = String(input.type || "").toLowerCase();
+        if (htmlElementName(input) !== "input") return null;
+        const id = elementIdentity(input), type = __dom_input(id, "type", null);
         if (type === "checkbox") {
-            const state = {
-                type, input,
-                checked: input.checked,
-                indeterminate: input.indeterminate,
-            };
-            nativeSet(input, "checked", !state.checked);
-            nativeSet(input, "indeterminate", false);
-            return state;
+            const checked = __dom_input(id, "checked-get", null);
+            const indeterminate = __dom_input(id, "indeterminate-get", null);
+            __dom_input(id, "checked-set", [!checked, true]);
+            __dom_input(id, "indeterminate-set", false);
+            return {type, input, checked, indeterminate};
         }
         if (type === "radio") {
-            const previous = radioGroupFor(input).find(candidate => candidate.checked) || null;
-            nativeSet(input, "checked", true);
-            return { type, input, previous };
+            const previous = checkedRadio(input);
+            __dom_input(id, "checked-set", [true, true]);
+            return {type, input, previous};
         }
         return null;
     }
     function cancelInputActivation(state) {
         if (!state) return;
+        const id = elementIdentity(state.input);
         if (state.type === "checkbox") {
-            nativeSet(state.input, "checked", state.checked);
-            nativeSet(state.input, "indeterminate", state.indeterminate);
+            __dom_input(id, "checked-set", [state.checked]);
+            __dom_input(id, "indeterminate-set", state.indeterminate);
             return;
         }
-        const group = radioGroupFor(state.input);
-        if (state.previous && group.indexOf(state.previous) >= 0) nativeSet(state.previous, "checked", true);
-        else nativeSet(state.input, "checked", false);
+        const previous = state.previous && elementIdentity(state.previous);
+        if (previous != null && __dom_input(id, "radio-peer", previous))
+            __dom_input(previous, "checked-set", [true]);
+        else __dom_input(id, "checked-set", [false]);
     }
-    function finishInputActivation(state) {
-        if (!state || !state.input.isConnected) return false;
+    function finishInputActivation(input) {
+        if (htmlElementName(input) !== "input") return false;
+        const id = elementIdentity(input), type = __dom_input(id, "type", null);
+        if ((type !== "checkbox" && type !== "radio") || !__dom_is_connected(id)) return false;
         // HTML checkbox/radio activation fires UA-created events. Even when
         // HTMLElement.click() supplies an untrusted click, the subsequent
         // input/change events use DOM's "fire an event" (isTrusted=true).
-        dispatch(state.input, createTrustedEvent(Event, "input", { bubbles: true, composed: true }), false);
-        dispatch(state.input, createTrustedEvent(Event, "change", { bubbles: true }), false);
+        dispatch(input, createTrustedEvent(Event, "input", { bubbles: true, composed: true }), false);
+        dispatch(input, createTrustedEvent(Event, "change", { bubbles: true }), false);
         return true;
     }
     function activateClick(t, record, trusted) {
@@ -7337,9 +7306,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // button does nothing more); otherwise a commandfor target receives a
         // command, else the popover target attribute activation behavior runs
         // (also for input buttons, #popover-target-attribute-activation-behavior).
-        const invoker = htmlElementName(t) === "button" || htmlElementName(t) === "input" ? t
-            : (t.closest ? t.closest("button,input") : null);
-        if (invoker && !isActuallyDisabled(invoker)) {
+        // DOM #concept-event-dispatch has already selected the one
+        // activation target. Never search for another control above it.
+        const invoker = htmlElementName(t) === "button" || htmlElementName(t) === "input" ? t : null;
+        if (invoker) {
+            if (!documentFullyActive(nodeDocumentOf(invoker))) return false;
             const name = htmlElementName(invoker);
             const owner = formOwner(invoker);
             if (name === "button") {
@@ -7356,11 +7327,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (popoverTargetActivation(invoker, originalTarget)) return true;
             }
         }
-        const reset = resetControlFor(t);
-        if (reset) {
-            const form = formOwner(reset);
-            if (form && !isActuallyDisabled(reset) && documentFullyActive(__dom_owner_document(reset)))
-                resetForm(form);
+        if (invoker && asciiLower(reflectedValue(invoker, "type") || "") === "reset") {
+            const form = formOwner(invoker);
+            if (form) resetForm(form);
             return true;
         }
         // HTML #concept-form-submit fires a trusted SubmitEvent even when the
@@ -7368,8 +7337,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // submission to page code; otherwise queue the native navigation.
         // HTML #the-button-element / #image-button-state-(type=image)
         // activation behavior: submit the form owner from the button.
-        const btn = submitControlFor(t);
-        if (btn && isSubmitButtonElement(btn) && !isActuallyDisabled(btn)) {
+        const btn = invoker;
+        if (btn && isSubmitButtonElement(btn)) {
             const form = formOwner(btn);
             if (form) {
                 if (htmlElementName(btn) === "input" && inputTypeOf(btn) === "image") {
@@ -9613,7 +9582,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // radio button group's exclusivity in the checked setter.
             const want = !!checked;
             if (type === "radio" && want) {
-                for (const r of radioGroupFor(el)) if (r !== el && r.checked) changed = true;
+                const previous = checkedRadio(el);
+                if (previous && previous !== el) changed = true;
             }
             if (el.checked !== want) { nativeSet(el, "checked", want); changed = true; }
         } else if (tag === "select") {

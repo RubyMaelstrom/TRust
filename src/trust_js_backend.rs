@@ -34347,6 +34347,14 @@ fn host_input<'s>(
     };
     // HTML form control state (see `dom::input::ElementState`).
     match (op.as_str(), dom.tag_name(id)) {
+        ("radio-current", Some("input")) => {
+            return Ok(host_id_value(dom.checked_radio_in_group(id)));
+        }
+        ("radio-peer", Some("input")) => {
+            return Ok(Value::Bool(
+                host_arg_node(&dom, args, 2).is_some_and(|other| dom.same_radio_group(id, other)),
+            ));
+        }
         ("checked-get", Some("input")) => return Ok(Value::Bool(dom.checkedness(id))),
         ("checked-dirty", Some("input")) => return Ok(Value::Bool(dom.checked_dirty(id))),
         ("checked-set", Some("input")) => {
@@ -67419,6 +67427,56 @@ mod tests {
                 include_str!("fixtures/form_named_properties.mjs")
             ),
             "form-named-properties-ok"
+        );
+    }
+
+    #[test]
+    fn activation_uses_one_control_and_rechecks_radio_membership_after_listeners() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const log = [];
+            const outer = document.createElement('form'), inner = document.createElement('form');
+            const reset = document.createElement('input'), submit = document.createElement('button');
+            reset.type="reset";submit.type="invalid-auto";
+            document.body.append(outer);
+            outer.append(reset);reset.append(inner);inner.append(submit);
+            outer.onreset = () => log.push("wrong reset");
+            outer.onsubmit = e => log.push(e.target===inner && e.submitter===submit ? "bubbled" : "wrong submit");
+            inner.onsubmit = e => { log.push("submitted");e.preventDefault(); };
+            submit.click();
+            const one = document.createElement("input"),two=document.createElement("input");
+            one.type=two.type="radio";one.name=two.name="group";
+            one.defaultChecked=true;
+            outer.append(one,two);
+            two.onclick=e=>e.preventDefault();
+            two.click();
+            log.push(one.checked,two.checked);
+            one.removeAttribute("checked");
+            log.push(one.checked);
+            one.checked=true;
+            two.onclick=e=>{two.name="other";e.preventDefault()};
+            two.click();
+            log.push(one.checked,two.checked);
+            one.checked=true;two.name="group";
+            two.onclick=e=>{inner.append(two);e.preventDefault()};
+            two.click();
+            log.push(one.checked,two.checked);
+            const detached=document.createElement("section");
+            detached.append(one,two);one.checked=true;
+            two.onclick=e=>e.preventDefault();
+            two.click();
+            log.push(one.checked,two.checked);
+            const foreign=document.createElement("iframe");document.body.append(foreign);
+            const control=document.createElement('input');control.type='checkbox';document.body.append(control);
+            control.dispatchEvent(new foreign.contentWindow.MouseEvent('click'));
+            log.push(control.checked);
+            return log.join("|");
+        })()"#
+            ),
+            "submitted|bubbled|true|false|false|false|false|false|false|true|false|true"
         );
     }
 

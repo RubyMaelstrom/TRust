@@ -67,6 +67,57 @@ impl Dom {
             .filter(|name| !name.is_empty())
     }
 
+    /// HTML #radio-button-group, including a control which is the
+    /// detached tree's root. Canceling a click rechecks this after
+    /// listeners have had a chance to change the type, name or owner.
+    pub(crate) fn same_radio_group(&self, a: NodeId, b: NodeId) -> bool {
+        if !self.is_valid(a) || !self.is_valid(b) {
+            return false;
+        }
+        if a == b {
+            return self.is_html_element(a)
+                && self.tag_name(a) == Some("input")
+                && self
+                    .get_attribute_ns(a, None, "type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"));
+        }
+        self.named_radio(a)
+            .is_some_and(|name| self.named_radio(b) == Some(name))
+            && self.tree_scope(a) == self.tree_scope(b)
+            && self.form_owner(a) == self.form_owner(b)
+    }
+
+    /// The reference taken by legacy pre-activation. The checked
+    /// index already encodes owner, tree and exact nonempty name.
+    pub(crate) fn checked_radio_in_group(&self, input: NodeId) -> Option<NodeId> {
+        if self.checkedness(input) {
+            return Some(input);
+        }
+        let name = self.named_radio(input)?;
+        let tree = self.tree_scope(input);
+        let form = self.form_owner(input);
+        if self.is_dom_connected(input) {
+            return self
+                .radios
+                .checked
+                .get(&Group {
+                    tree,
+                    form,
+                    name: name.into(),
+                })
+                .copied();
+        }
+        // Detached radio groups may contain multiple defaults before
+        // an exclusivity trigger. Resolve those in tree order.
+        std::iter::once(tree)
+            .chain(self.descendants(tree))
+            .find(|id| {
+                self.radios.membership.get(id).is_some_and(|group| {
+                    group.tree == tree && group.form == form && group.name.as_ref() == name
+                })
+            })
+    }
+
     pub(super) fn radio_state_changed(&mut self, id: NodeId) {
         self.sync_checked_radio(id, true);
     }
