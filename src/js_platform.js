@@ -176,6 +176,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__invoke_callback;
     const listenerRealm = g.__listener_realm;
     delete g.__listener_realm;
+    const bindHTMLConstructor = g.__html_constructor;
+    delete g.__html_constructor;
     let windowMessageSlots;
     const messageApply = Reflect.apply;
     const listenerListCopy = Array.prototype.toSpliced;
@@ -9799,22 +9801,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (ceAgent.active) ceMoved(node, !!__dom_is_connected(parentId));
         if (faceElements.size) faceIdTreeChanged();
     }
-    const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
-    // The interface names of the HTML element interface prototype objects,
-    // recorded before author code runs (see the element interface classes).
-    const HTML_INTERFACE_PROTOTYPES = new Map();
-    function elementInterfaceOfPrototype(prototype) {
-        for (let p = prototype; p !== null && p !== undefined; p = Object.getPrototypeOf(p)) {
-            const name = HTML_INTERFACE_PROTOTYPES.get(p);
-            if (name !== undefined) return name;
-        }
-        return null;
-    }
-    // HTML #html-element-constructors steps for NewTarget `newTarget`. During
-    // an upgrade (a non-empty construction stack) the upgraded element is
-    // returned; otherwise `self` becomes a new element that is already
-    // custom, and null is returned.
-    function htmlElementConstructorSteps(newTarget, prototype, self) {
+    // The platform uses private classes to create wrappers. The public
+    // interface objects perform HTML #html-element-constructors, where
+    // IsConstructor and the registry/interface checks precede Get of the
+    // prototype. Ordinary ES class allocation would read it too soon.
+    const htmlWrappers = Object.create(null), htmlInterfaces = Object.create(null);
+    trust.htmlInterfacePrototype = name => htmlWrappers[name].prototype;
+    function htmlElementConstructorSteps(base, newTarget) {
+        if (newTarget === htmlInterfaces[base] || base === "HTMLUnknownElement" || base === "HTMLMediaElement")
+            throw new TypeError("Illegal constructor");
         // Steps 2–5: the registry is the constructor's active registry, else
         // the current global object's associated Document's.
         const documentDefault = documentRegistry(g.document);
@@ -9822,10 +9817,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ? activeConstructorRegistries.get(newTarget) : documentDefault;
         const definition = registry ? internalsOf(registry).state.definitions.get(newTarget) : undefined;
         if (!definition) throw new TypeError("Illegal constructor");
-        const base = elementInterfaceOfPrototype(prototype);
         if (definition.name === definition.localName ? base !== "HTMLElement"
             : base !== htmlInterfaceName(definition.localName))
             throw new TypeError("Illegal constructor");
+        let prototype = newTarget.prototype;
+        if (prototype === null || (typeof prototype !== "object" && typeof prototype !== "function")) {
+            const owner = foreignListenerOwner(newTarget) || trust;
+            prototype = owner.htmlInterfacePrototype(base);
+        }
         const stack = definition.constructionStack;
         if (stack.length) {
             // Steps 12–15: the construction stack's last entry, replaced by
@@ -9833,14 +9832,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const element = stack[stack.length - 1];
             if (element === ALREADY_CONSTRUCTED)
                 throw new TypeError("The custom element has already been constructed");
-            Object.setPrototypeOf(element, prototype);
+            setParserFallbackPrototype(element, prototype);
             stack[stack.length - 1] = ALREADY_CONSTRUCTED;
             return element;
         }
         // Step 9: a new element of the current global's associated Document,
         // already custom, with `registry`.
         const id = __dom_create_element(definition.localName, nodeIds.get(g.document));
-        nodeIds.set(self, id);
+        const self = constructElementWrapper(id, definition.localName, HTML_NS);
+        setParserFallbackPrototype(self, prototype);
         seedElementName(self, definition.localName, HTML_NS, null);
         rememberElement(self, id);
         const slots = internalsFor(self);
@@ -9850,7 +9850,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setCreatedElementRegistry(self, registry, registry === documentDefault);
         if (definition.name !== definition.localName) setElementIsValue(self, definition.name);
         setCustomElementDefined(self, true);
-        return null;
+        return self;
     }
     // HTML #dom-element-innerhtml / #dom-shadowroot-innerhtml setter steps
     // and #unsafely-set-html: fragment-parse `markup` (with declarative
@@ -9916,17 +9916,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // super() call costs the engine several times a whole base construction.
     class Node {
         constructor(id) {
-            // HTML #html-element-constructors: author code constructing an
-            // HTMLElement (a custom element class) passes no node id.
-            if (id === undefined && HTML_INTERFACE_PROTOTYPES.size) {
-                const prototype = new.target.prototype;
-                if (prototype === HTMLElement.prototype ||
-                    messageApply(objectIsPrototypeOf, HTMLElement.prototype, [prototype])) {
-                    const upgraded = htmlElementConstructorSteps(new.target, prototype, this);
-                    if (upgraded) return upgraded;
-                    return;
-                }
-            }
             nodeIds.set(this, id);
         }
         // An Attr has no arena node (DOM #interface-attr): nodeType 2.
@@ -21264,21 +21253,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (byLocal === undefined) ELEM_CLASS.set(namespace, byLocal = new Map());
         let C = byLocal.get(localKey);
         if (C !== undefined) return C;
-        // The interface class comes from the GLOBAL (so a page that subclasses,
-        // say, HTMLElement keeps inheriting our methods). BUT a page may REPLACE
-        // `window.HTMLElement` with a custom-element ES5 shim — YouTube/Polymer
-        // installs `HTMLElement = function(){ return Reflect.construct(real, [],
-        // newTarget) }` so ES5 transpiled classes can `extend` it. That shim
-        // constructs with an EMPTY argument list, so `new (g.HTMLElement)(id)`
-        // DROPS the node id we pass — every wrapper it builds gets `__id ===
-        // undefined`, and the element then reads as detached (`isConnected`
-        // false, `parentNode` null), so Polymer never connects/stamps it. Always
-        // use our OWN lexical base classes for construction (they faithfully
-        // forward the id to the Node constructor); the global is only consulted
-        // for the genuinely-specialized interfaces it still owns.
+        // Keep the platform wrapper constructor even when an author
+        // replaces a global HTML interface or its public constructor.
         if (namespace === HTML_NS) {
             const name = htmlInterfaceName(local);
-            C = name === "HTMLElement" ? HTMLElement : g[name] || HTMLElement;
+            C = htmlWrappers[name] || HTMLElement;
         } else if (namespace === SVG_NS) {
             const name = svgInterfaceName(local);
             C = name === "SVGElement" ? SVGElement : g[name] || SVGElement;
@@ -27947,12 +27926,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             g[__cn] = __C;
         }
     }
-    // HTML #html-element-constructors identifies the active HTML element
-    // constructor by interface; record each interface's prototype now, before
-    // author code can replace the globals (custom element ES5 shims do).
-    HTML_INTERFACE_PROTOTYPES.set(HTMLElement.prototype, "HTMLElement");
-    for (const name of new Set(Object.values(HTML_ELEMENT_INTERFACES).concat(["HTMLUnknownElement"])))
-        if (name !== "HTMLElement" && typeof g[name] === "function") HTML_INTERFACE_PROTOTYPES.set(g[name].prototype, name);
+    // Web IDL #interface-object and HTML #html-element-constructors.
+    // Bind parents first. Interface prototypes remain shared with the
+    // wrapper classes, including their existing static methods/constants.
+    for (const name of new Set(["HTMLElement","HTMLMediaElement","HTMLUnknownElement",
+            ...Object.values(HTML_ELEMENT_INTERFACES)])) {
+        const wrapper = g[name];
+        if (typeof wrapper !== "function") continue;
+        htmlWrappers[name] = wrapper;
+        const ctor = bindHTMLConstructor(name, wrapper.prototype, htmlElementConstructorSteps);
+        const parent = Object.getPrototypeOf(wrapper);
+        Object.setPrototypeOf(ctor, parent === HTMLMediaElement ? htmlInterfaces.HTMLMediaElement :
+            parent === HTMLElement ? htmlInterfaces.HTMLElement : parent);
+        for (const key of Object.getOwnPropertyNames(wrapper)) {
+            if (key === "length" || key === "name" || key === "prototype") continue;
+            Object.defineProperty(ctor, key, Object.getOwnPropertyDescriptor(wrapper, key));
+        }
+        g[name] = htmlInterfaces[name] = ctor;
+    }
     installFrameSurface(g.HTMLObjectElement, "object");
     installFrameSurface(g.HTMLEmbedElement, "embed");
     const parserUnknownElementPrototype = g.HTMLUnknownElement.prototype;

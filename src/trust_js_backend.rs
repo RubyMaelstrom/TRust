@@ -20083,6 +20083,7 @@ host_functions! {
     ("__window_screen_coordinate", 1, host_window_screen_coordinate, []),
     ("__callback_api", 3, host_callback_api, []),
     ("__listener_realm", 1, host_listener_realm, []),
+    ("__html_constructor", 3, host_html_constructor, []),
     ("__invoke_callback", 4, host_invoke_callback, []),
     ("__permissions_binding", 2, host_permissions_binding, []),
     ("__audio_context_binding", 2, host_audio_context_binding, []),
@@ -20894,6 +20895,36 @@ fn host_window_message_binding<'s>(
         &[operation],
     );
     Ok(ctx.make_array(vec![slots, post]))
+}
+
+/// HTML #html-element-constructors. A native interface constructor
+/// gets NewTarget before any ordinary object allocation or prototype
+/// lookup. Its JS algorithm and name are immutable engine-traced captures.
+fn host_html_constructor<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let [interface, prototype, steps, ..] = args else {
+        return ctx.type_err("missing HTML interface");
+    };
+    let name = interface
+        .as_text()
+        .ok_or_else(|| ctx.make_error("TypeError", "invalid HTML interface"))?;
+    let constructor = ctx.new_native_fn_with_captures(
+        &name,
+        0,
+        |ctx, _, _, captures| {
+            if !ctx.is_constructing() {
+                return ctx.type_err("Illegal constructor");
+            }
+            let target = ctx.constructor_new_target();
+            ctx.invoke(captures[1], Value::Undefined, &[captures[0], target])
+        },
+        &[*interface, *steps],
+    );
+    ctx.set_constructor_prototype(&constructor, prototype);
+    Ok(constructor)
 }
 
 fn host_listener_realm<'s>(
@@ -48921,6 +48952,57 @@ mod tests {
     }
 
     #[test]
+    fn html_interface_construction_validates_before_getting_the_prototype() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = string_value(
+                &mut engine,
+                r#"(() => {
+                const log=[];
+                function illegal(create) {
+                    try {create();log.push('succeeded')} catch(e) {log.push(e.name)}
+                }
+                let gets=0;
+                const target=new Proxy(class extends HTMLElement {},{
+                    get(t,k,r) { if (k==='prototype') ++gets; return Reflect.get(t,k,r); }
+                });
+                illegal(()=>new target());
+                log.push(gets);
+                customElements.define('x-get',target);
+                log.push(gets);
+                gets=0;
+                illegal(()=>Reflect.construct(HTMLDivElement,[],target));
+                log.push(gets);
+                const element=new target();
+                log.push(gets,element.localName,element instanceof HTMLElement);
+                customElements.define('x-built',HTMLElement);
+                illegal(()=>new HTMLElement());
+                illegal(()=>new HTMLDivElement(0));
+                log.push(HTMLDivElement.prototype.constructor===HTMLDivElement,
+                    Object.getPrototypeOf(HTMLDivElement)===HTMLElement,
+                    Object.getPrototypeOf(HTMLAudioElement)===HTMLMediaElement,
+                    HTMLInputElement.length,HTMLScriptElement.supports('module'));
+                const root=document.appendChild(document.createElement('html'));
+                const w=root.appendChild(document.createElement('iframe')).contentWindow;
+                function Foreign() {}
+                w.customElements.define('x-foreign',Foreign,{extends:'p'});
+                Foreign.prototype=null;
+                const p=Reflect.construct(w.HTMLParagraphElement,[],Foreign);
+                log.push(p.ownerDocument===w.document,Object.getPrototypeOf(p)===HTMLParagraphElement.prototype);
+                return log.join('|');
+            })()"#,
+            );
+            assert_eq!(
+                result,
+                "TypeError|0|1|TypeError|0|1|x-get|true|TypeError|TypeError|true|true|true|0|true|true|true",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
     fn custom_element_construction_commits_the_prefix_after_construction() {
         let mut engine = platform_engine();
         let result = string_value(
@@ -52642,7 +52724,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 311, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 312, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
