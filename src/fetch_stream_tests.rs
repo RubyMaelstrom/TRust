@@ -3332,6 +3332,66 @@ fn import_starts_its_fetch_before_the_page_thread_takes_its_task() {
 }
 
 #[test]
+fn joined_module_fetches_complete_each_callback_in_registration_order() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(async move {
+        wait.await.unwrap();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            let (status, source) = if head.starts_with("get /ok.js ") {
+                ("200 OK", "++evaluated; export const x = {}")
+            } else {
+                ("404 Not Found", "")
+            };
+            let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",source.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        globalThis.evaluated=0;
+        const successes=[], failures=[], reasons=new Set(), modules=new Set();
+        for(let n=0;n<16;n++) {
+            import('./ok.js').then(m=>{successes.push(n);modules.add(m)});
+            import('./fail.js').catch(e=>{failures.push(n);reasons.add(e)});
+        }
+        Promise.resolve().then(()=>log.push('initial'));
+    "#,
+        "join module fetches",
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .host::<HostState>()
+            .unwrap()
+            .pending_dynamic_modules
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    release.send(()).unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "successes.length===16 && failures.length===16",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[evaluated, modules.size, reasons.size, successes.every((n,i)=>n===i), failures.every((n,i)=>n===i)].join('|')"
+        ),
+        "1|1|16|true|true"
+    );
+    assert_eq!(log(&mut engine), "initial");
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
 fn failed_module_fetches_retry_without_repeating_successful_evaluation() {
     // HTML #fetch-a-single-module-script: network/HTTP/MIME failures remove
     // the map entry before rejecting; successful modules remain singletons.

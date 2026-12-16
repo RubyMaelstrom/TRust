@@ -632,6 +632,7 @@ enum TrustJsHostTask {
     },
     DynamicModule {
         context: u64,
+        batch: Option<module_graph::Batch>,
         request_id: u64,
         result: Option<Box<module_graph::DynamicResult>>,
     },
@@ -824,6 +825,7 @@ struct TrustJsDynamicModuleNetwork {
 
 #[derive(Clone)]
 struct TrustJsDynamicModuleLoader {
+    callbacks: module_graph::Callbacks,
     context: u64,
     page: url::Url,
     cookie_context: crate::http::CookieContext,
@@ -2341,6 +2343,7 @@ impl HostState {
             let (page, cookie_context, environment) = self.initial_module_fetch_settings();
             let network = self.network.as_ref().unwrap();
             let loader = TrustJsDynamicModuleLoader {
+                callbacks: Default::default(),
                 context: self.top_context,
                 cookie_context,
                 environment,
@@ -2379,7 +2382,7 @@ impl HostState {
             {
                 return ImportAction::Reject;
             }
-            let request = if let Some(loader) = early_imports.borrow().get(&context) {
+            let request = if let Some(loader) = early_imports.borrow_mut().get_mut(&context) {
                 let options = metadata
                     .and_then(|options| options.clone().downcast::<module_policy::Options>().ok())
                     .unwrap_or_default();
@@ -2396,11 +2399,17 @@ impl HostState {
                     module_type,
                     policy,
                 ) {
-                    Ok(request) => Some(Box::new(request)),
+                    Ok(request) => {
+                        if !loader.callbacks.add(&request, request_id) {
+                            return ImportAction::Pending;
+                        }
+                        Some(Box::new(request))
+                    }
                     Err(ModuleFailure::Resolve) => return ImportAction::Reject,
                     Err(ModuleFailure::Fetch) => {
                         pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let _ = events.send(TrustJsHostTask::DynamicModule {
+                            batch: None,
                             context,
                             request_id,
                             result: None,
@@ -3088,7 +3097,12 @@ impl RetainedMemory for HostState {
                 "trust.early-import-settings",
                 Rc::as_ptr(early_imports) as usize,
                 early_imports.borrow().capacity()
-                    * std::mem::size_of::<(u64, TrustJsDynamicModuleLoader)>(),
+                    * std::mem::size_of::<(u64, TrustJsDynamicModuleLoader)>()
+                    + early_imports
+                        .borrow()
+                        .values()
+                        .map(|l| l.callbacks.retained_bytes())
+                        .sum::<usize>(),
             ));
         }
         let ordered = parser.ordered.retained_bytes();
@@ -25104,6 +25118,7 @@ fn host_create_window_realm<'s>(
         // with the settings `queue_dynamic_module_load` will use.
         if let (Some(network), Some(events)) = (state.network.as_ref(), state.task_events.clone()) {
             let loader = TrustJsDynamicModuleLoader {
+                callbacks: Default::default(),
                 context,
                 page: client_url.clone(),
                 cookie_context: cookie_context.clone(),
@@ -29891,6 +29906,7 @@ fn queue_dynamic_module_load(
             return;
         }
         let _ = loader.events.send(TrustJsHostTask::DynamicModule {
+            batch: None,
             context: loader.context,
             request_id,
             result: None,
@@ -29924,6 +29940,7 @@ fn queue_dynamic_module_load(
         }))
     })();
     let _ = loader.events.send(TrustJsHostTask::DynamicModule {
+        batch: None,
         context: loader.context,
         request_id,
         result,
@@ -31244,6 +31261,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             let state = engine.host_mut::<HostState>().expect("module host state");
             if let Some(events) = state.task_events.clone() {
                 let loader = TrustJsDynamicModuleLoader {
+                    callbacks: Default::default(),
                     context,
                     page,
                     cookie_context,
@@ -31273,8 +31291,17 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             context,
             request_id,
             result,
+            batch,
         } => {
+            let mut callbacks = None;
             if let Some(state) = engine.host_mut::<HostState>() {
+                // Remove before entering JS. An import from the module
+                // itself must not be joined to a batch already dispatching.
+                if let Some(batch) = batch
+                    && let Some(loader) = state.early_imports.borrow_mut().get_mut(&context)
+                {
+                    callbacks = loader.callbacks.take(&batch);
+                }
                 state.pending_dynamic_modules.update(
                     std::sync::atomic::Ordering::Relaxed,
                     std::sync::atomic::Ordering::Relaxed,
@@ -31307,7 +31334,10 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 }
                 module
             });
-            let _ = engine.finish_dynamic_fetched_module(request_id, result);
+            engine.finish_dynamic_fetched_modules(
+                callbacks.as_deref().unwrap_or(&[request_id]),
+                result,
+            );
             if let Some(old) = active {
                 module_policy::Active::restore(engine.op_state(), old);
             }

@@ -99,12 +99,68 @@ impl Started {
     }
 }
 
+/// HTML #fetch-a-single-module-script stores a list of completion
+/// callbacks, in insertion order. A shared network future alone cannot
+/// provide that ordering. Use its identity (not just its URL) so a retry
+/// after failure never joins the callbacks of the earlier failed fetch.
+#[derive(Clone)]
+pub(super) struct Batch {
+    fetch: crate::http::SharedFetch,
+    guard: Option<Arc<crate::http::script_policy::RequestPolicy>>,
+}
+impl std::hash::Hash for Batch {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.fetch.ptr_hash(state);
+    }
+}
+impl PartialEq for Batch {
+    fn eq(&self, other: &Self) -> bool {
+        self.fetch.ptr_eq(&other.fetch)
+            && match (&self.guard, &other.guard) {
+                // Every joining request already checked its original URL.
+                // Different redirect policies must still be checked separately.
+                (Some(a), Some(b)) => a.origin == b.origin && a.lists == b.lists,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+impl Eq for Batch {}
+
+#[derive(Default, Clone)]
+pub(super) struct Callbacks(HashMap<Batch, Vec<u64>>);
+
+impl Callbacks {
+    pub fn add(&mut self, request: &DynamicRequest, id: u64) -> bool {
+        let ids = self.0.entry(request.batch()).or_default();
+        ids.push(id);
+        ids.len() == 1
+    }
+    pub fn take(&mut self, batch: &Batch) -> Option<Vec<u64>> {
+        self.0.remove(batch)
+    }
+    pub fn retained_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<(Batch, Vec<u64>)>()
+            + self
+                .0
+                .values()
+                .map(|ids| ids.capacity() * std::mem::size_of::<u64>())
+                .sum::<usize>()
+    }
+}
+
 pub(super) struct DynamicRequest {
     loader: Loader,
     started: Started,
 }
 
 impl DynamicRequest {
+    fn batch(&self) -> Batch {
+        Batch {
+            fetch: self.started.fetch.clone(),
+            guard: self.started.guard.clone(),
+        }
+    }
     /// Resolve and join the fetch synchronously. No later host task may
     /// reinterpret this request in a newly merged import map.
     pub fn start(
@@ -166,8 +222,10 @@ impl DynamicRequest {
     pub fn schedule(self, events: super::TrustJsTaskSender, context: u64, request_id: u64) {
         let network = self.loader.network.clone();
         network.cache.spawn(&network.handle, async move {
+            let batch = Some(self.batch());
             let result = self.complete().await;
             let _ = events.send(TrustJsHostTask::DynamicModule {
+                batch,
                 context,
                 request_id,
                 result,
