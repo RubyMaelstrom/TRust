@@ -34,12 +34,12 @@ class ConsoleReportTests(unittest.TestCase):
         self.assertIsNone(wpt_run.console_completion(log, "/a?q=1"))
 
 
-class MissingReportTests(unittest.TestCase):
+class ResultStatusTests(unittest.TestCase):
     def test_clean_exit_with_javascript_diagnostics(self):
         log = "page panicked\n[js-outcome] panicked=false modules_skipped=0 fetches=0\n"
         for code in range(4):
             with self.subTest(code=code):
-                self.assertEqual(wpt_run.missing_report_status(code, log), "NO_RESULT")
+                self.assertEqual(wpt_run.result_status(code, log), "NO_RESULT")
 
     def test_panics_and_signals(self):
         for code, log in [
@@ -50,10 +50,20 @@ class MissingReportTests(unittest.TestCase):
             (101, ""),
         ]:
             with self.subTest(code=code, log=log):
-                self.assertEqual(wpt_run.missing_report_status(code, log), "CRASH")
+                self.assertEqual(wpt_run.result_status(code, log), "CRASH")
+
+    def test_completed_harness_does_not_mask_a_page_thread_panic(self):
+        panic = "thread 'trust-page-trust-js' (42) panicked at src/page.rs:1:2:\n"
+        for code in (None, 0):
+            with self.subTest(code=code):
+                self.assertEqual(wpt_run.result_status(code, panic, {"status": 0}), "CRASH")
+                self.assertEqual(wpt_run.result_status(code, panic), "CRASH")
+                self.assertEqual(wpt_run.result_status(code, "", {"status": 0}), "OK")
+                self.assertEqual(wpt_run.result_status(code, "", {}), "ERROR")
+        self.assertEqual(wpt_run.result_status(-signal.SIGABRT, "", {"status": 0}), "CRASH")
 
     def test_runner_terminated_the_process(self):
-        self.assertEqual(wpt_run.missing_report_status(None, ""), "NO_RESULT_TIMEOUT")
+        self.assertEqual(wpt_run.result_status(None, ""), "NO_RESULT_TIMEOUT")
 
 
 if __name__ == "__main__":

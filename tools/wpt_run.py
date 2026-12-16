@@ -415,17 +415,20 @@ def parse_js_errors(log_text, limit=6):
     return errors
 
 
-def missing_report_status(exit_code, log_text):
-    if exit_code is None:
-        return "NO_RESULT_TIMEOUT"
+def result_status(exit_code, log_text, harness=None):
+    # A page thread can panic while a second Window sends the harness
+    # report. Inspect diagnostics even if the process is still running
+    # when the runner receives the report and terminates it.
     # Normal script diagnostics include "panicked=false". Neither that
     # nor arbitrary page text mentioning a panic indicates a browser crash.
-    if not 0 <= exit_code <= 3 or re.search(
+    if (exit_code is not None and not 0 <= exit_code <= 3) or re.search(
         r"^\[js-outcome\] panicked=true\b|^thread '.*?' (?:\(\d+\) )?panicked at ",
         log_text, re.MULTILINE,
     ):
         return "CRASH"
-    return "NO_RESULT"
+    if harness is not None:
+        return HARNESS_STATUS.get(harness.get("status"), "ERROR")
+    return "NO_RESULT_TIMEOUT" if exit_code is None else "NO_RESULT"
 
 
 def console_completion(reader, url):
@@ -515,19 +518,16 @@ def run_test(test, args, origin, results_dir, logs_dir):
     log_text = log_path.read_text(errors="replace")
     record = {"url": test["url"], "source": test["source"], "flags": test["flags"],
               "timeout": test["timeout"], "duration": round(duration, 2), "exit_code": exit_code}
-    if report is None:
-        record["status"] = missing_report_status(exit_code, log_text)
-        record["message"] = None
-        record["subtests"] = []
-    else:
-        harness = report.get("harness") or {}
-        record["status"] = HARNESS_STATUS.get(harness.get("status"), "ERROR")
-        record["message"] = harness.get("message")
-        record["subtests"] = [
-            {"name": sub.get("name"), "status": SUBTEST_STATUS.get(sub.get("status"), "FAIL"),
-             "message": sub.get("message")}
-            for sub in report.get("tests") or []
-        ]
+    harness = (report.get("harness") or {}) if report is not None else None
+    record["status"] = result_status(exit_code, log_text, harness)
+    if record["status"] == "CRASH" and harness is not None:
+        record["harness_status"] = HARNESS_STATUS.get(harness.get("status"), "ERROR")
+    record["message"] = harness.get("message") if harness else None
+    record["subtests"] = [
+        {"name": sub.get("name"), "status": SUBTEST_STATUS.get(sub.get("status"), "FAIL"),
+         "message": sub.get("message")}
+        for sub in (report or {}).get("tests") or []
+    ]
     record["js_errors"] = parse_js_errors(log_text)
     keep_log = record["status"] != "OK" or any(s["status"] != "PASS" for s in record["subtests"])
     if not keep_log:
