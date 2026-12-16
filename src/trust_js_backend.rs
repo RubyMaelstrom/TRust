@@ -3591,6 +3591,7 @@ impl HostGc for HostState {
     }
 
     fn end_job(&mut self) {
+        self.indexed_db.cleanup_transactions();
         if let Ok(mut dom) = self.dom.try_borrow_mut() {
             dom.clear_gc_allocation_leases();
         }
@@ -65389,6 +65390,110 @@ mod tests {
             );
             eval(&mut engine, "nestedTickChannel.close()", "cleanup").unwrap();
         }
+    }
+
+    #[test]
+    fn indexed_db_request_checkpoints_preserve_transaction_activity() {
+        // IndexedDB #clone-value, #fire-success-event and #transaction-lifecycle.
+        platform_fixture_in_window_and_worker(
+            "database request microtasks",
+            r#"
+            const wait = r => new Promise((resolve,reject)=>{
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+            });
+            const name = "request-checkpoints";
+            const open = indexedDB.open(name, 1);
+            open.onupgradeneeded = async () => {
+                await Promise.resolve();
+                open.result.createObjectStore("s");
+            };
+            const db = await wait(open);
+            const tx = db.transaction("s", "readwrite");
+            const store = tx.objectStore("s");
+            const closed = new Promise((resolve,reject)=>{
+                tx.oncomplete = resolve;
+                tx.onabort = () => reject(tx.error);
+            });
+            const nested = () => throws(() => store.get(1), "TransactionInactiveError", "clone isolated");
+            const boxed = Object(-0);
+            throws(() => store.put({get x(){nested();throw new RangeError();}},0), "RangeError", "abrupt clone");
+            const write = store.put({get data(){nested();return [boxed,boxed,Object(90n)];}},1);
+            let other, checkpoint = false;
+            write.addEventListener("success",async () => {
+                other = db.transaction("s").objectStore("s");
+                await Promise.resolve();
+                await Promise.resolve();
+                other.get(1);
+                checkpoint = true;
+            });
+            write.addEventListener("success",() => {
+                check(checkpoint,"microtasks between listeners");
+                throws(() => other.get(1),"TransactionInactiveError","creation turn ended");
+            });
+            await wait(write);
+            const {data} = await wait(store.get(1));
+            check(data[0] === data[1] && data[0] !== boxed && data[0] instanceof Number &&
+                Object.is(data[0].valueOf(), -0) && data[2].valueOf() === 90n, "storage clone");
+            const read = store.get(1);
+            tx.commit();
+            throws(() => tx.commit(),"InvalidStateError","no second commit");
+            await wait(read);
+            throws(() => store.get(1),"TransactionInactiveError","commit did not reactivate");
+            await closed;
+            db.close();
+            await wait(indexedDB.deleteDatabase(name));
+            "#,
+        );
+    }
+
+    #[test]
+    fn indexed_db_snapshots_keys_and_orders_index_population() {
+        platform_fixture_in_window_and_worker(
+            "IndexedDB key snapshots and population",
+            r#"
+            const wait = r => new Promise((resolve,reject)=>{
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+            });
+            const name = "key-snapshots", open = indexedDB.open(name,1);
+            open.onupgradeneeded = () => {
+                const db=open.result;
+                db.createObjectStore("out");
+                db.createObjectStore("in", {keyPath:"data.id",autoIncrement:true});
+                db.createObjectStore("own", {keyPath:"__proto__.id",autoIncrement:true});
+                db.createObjectStore("sequence", {keyPath:new Set(["a",{toString(){return "b"}}])});
+            };
+            const db=await wait(open);
+            const tx=db.transaction(db.objectStoreNames, "readwrite");
+            const out=tx.objectStore("out"), input=tx.objectStore("in");
+            const key=[7];
+            const value={get v(){key[0]=0;return 1;}};
+            throws(()=>out.add(value,{}),"DataError","invalid explicit key");
+            throws(()=>input.add(value,3),"DataError","unexpected explicit key");
+            check(key[0]===7,"key check precedes clone");
+            throws(()=>input.put({data:3}),"DataError","cannot inject");
+            check((await wait(out.put(value,key)))[0]===7 && key[0]===0,"converted key snapshot");
+            const generated=await wait(tx.objectStore("own").put({}));
+            const stored=await wait(tx.objectStore("own").get(generated));
+            check(stored.__proto__.id===generated && Object.hasOwn(stored,"__proto__") &&
+                !Object.hasOwn(Object.prototype,"id"),"inject own data properties");
+            const compound=await wait(tx.objectStore("sequence").put({a:"foo",b:5}));
+            check(compound.join()==="foo,5","sequence of DOMStrings");
+            db.close();
+            const upgrade=indexedDB.open(name,2), log=[];
+            upgrade.onupgradeneeded=()=>{
+                const store=upgrade.transaction.objectStore("out");
+                store.add({v:1},9).onsuccess=()=>log.push("stored");
+                store.createIndex("unique","v",{unique:true});
+                upgrade.transaction.onabort=()=>log.push(upgrade.transaction.error.name);
+                upgrade.result.onerror=()=>log.push("request error");
+            };
+            await rejects(wait(upgrade),"AbortError","duplicate during population");
+            check(log.join()==="stored,ConstraintError","index creation order "+log);
+            await wait(indexedDB.deleteDatabase(name));
+            "#,
+        );
     }
 
     #[test]

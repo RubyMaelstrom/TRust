@@ -325,7 +325,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             // DOM #concept-event-listener-inner-invoke reports the exception.
             catch (e) { listenerExceptionEvents.add(ev); reportException(e, state.type + " handler"); }
-            finally { state.passive = false; }
+            finally {
+                if (state.databaseDispatch) __indexed_db("listener-returned");
+                state.passive = false;
+            }
             if (state.immediate) break;
         }
     }
@@ -902,8 +905,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         origin: workerStorageKey(), EventTarget: g.EventTarget, Event,
         setParent(target, parent) { scopeEventParents.set(target, parent); },
         fire(target, C, type, init) {
-            var event = trustedScopeEvent(C, type, init);
-            dispatchScopeEvent(event, true, target);
+            const event = trustedScopeEvent(C, type, init);
+            const state = scopeEventState(event);
+            state.databaseDispatch = true;
+            try { dispatchScopeEvent(event, true, target); }
+            finally { state.databaseDispatch = false; }
             return event;
         },
         listenerThrew(event) { return listenerExceptionEvents.has(event); },

@@ -5393,6 +5393,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             messageApply(trustedEventAdd, eventsWithListenerExceptions, [ev]);
             listener.reportListenerError(e, eventSlots.eventType);
         } finally {
+            // HTML #clean-up-after-running-script. The database task
+            // dispatched this event with no author script on the stack.
+            if (eventSlots.databaseDispatch) __indexed_db("listener-returned");
             eventSlots.eventPassive = false;
             if (changeCurrent) listener.swapCurrentEvent(previous);
         }
@@ -54036,7 +54039,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setParent(target, parent) { eventParents.set(target, parent); },
         fire(target, C, type, init) {
             const event = createTrustedEvent(C, type, init);
-            dispatch(target, event, false);
+            const slots = internalsFor(event);
+            slots.databaseDispatch = true;
+            try { dispatch(target, event, false); }
+            finally { slots.databaseDispatch = false; }
             return event;
         },
         listenerThrew(event) { return eventsWithListenerExceptions.has(event); },
@@ -54250,7 +54256,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw new DOMExceptionCtor("Database storage is unavailable for an opaque origin.", "SecurityError");
     }
     function idbException(name, message) { return new DOMExceptionCtor(message || name, name); }
-    function idbDOMString(value) { return "" + value; }
+    function idbDOMString(value) { return `${value}`; }
+    const idbIterator = Symbol.iterator, fileCodec = g.__file_api;
+    const isObjectValue = value => value !== null && (typeof value === "object" || typeof value === "function");
+    // Web IDL #js-to-union: get @@iterator exactly once. Convert each
+    // sequence entry to DOMString before advancing the iterator.
+    function idbStringOrList(input) {
+        if (!isObjectValue(input)) return idbDOMString(input);
+        const method = input[idbIterator];
+        if (method == null) return idbDOMString(input);
+        const iterator = apply(method, input, []);
+        if (!isObjectValue(iterator)) throw new TypeError("Expected an iterator.");
+        const next = iterator.next, values = [];
+        for (;;) {
+            const item = apply(next, iterator, []);
+            if (!isObjectValue(item)) throw new TypeError("Invalid iterator result.");
+            if (item.done) return values;
+            listPush(values, idbDOMString(item.value));
+        }
+    }
+
     function idbCloneData(value) { return parse(stringify(value)); }
     function idbDefaultData() { return { version: 0, stores: [] }; }
     function idbParseData(encoded) {
@@ -54439,37 +54464,52 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (typeof path !== "string") return false;
         return path === "" || path.split(".").every((part) => /^[$_\p{ID_Start}][$‌‍\p{ID_Continue}]*$/u.test(part));
     }
+    // IndexedDB #extract-key-from-value. The input is the clone. Only
+    // own data and the specified string/Array/Blob/File fields count.
+    const stringSplit = String.prototype.split;
     function idbExtractPath(value, path) {
         if (isArray(path)) {
             const keys = [];
-            for (const part of path) {
-                const extracted = idbExtractPath(value, part);
+            for (let i = 0; i < path.length; i++) {
+                const extracted = idbExtractPath(value, path[i]);
                 if (extracted === undefined) return undefined;
-                listPush(keys,extracted);
+                listPush(keys, extracted);
             }
             return keys;
         }
         if (path === "") return value;
-        let current = value;
-        for (const part of path.split(".")) {
-            if (current === null || current === undefined || !(part in Object(current))) return undefined;
-            current = current[part];
+        const parts = apply(stringSplit, path, ["."]);
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i];
+            if (part === "length" && (typeof value === "string" || isArray(value))) value = value.length;
+            else if (part === "size" && fileCodec.isBlob(value)) value = fileCodec.size(value);
+            else if (part === "type" && fileCodec.isBlob(value)) value = fileCodec.type(value);
+            else if (part === "name" && fileCodec.isFile(value)) value = fileCodec.name(value);
+            else if (part === "lastModified" && fileCodec.isFile(value)) value = fileCodec.lastModified(value);
+            else {
+                if (!isObjectValue(value) || !apply(hasOwn, value, [part])) return undefined;
+                value = value[part];
+                if (value === undefined) return undefined;
+            }
         }
-        return current;
+        return value;
     }
+    // IndexedDB #inject-key-into-value: validate synchronously (null
+    // key), then create own data properties only after the generator
+    // selects a key in transaction order.
     function idbInjectPath(value, path, key) {
-        if (typeof path !== "string" || path === "" || value === null ||
-            (typeof value !== "object" && typeof value !== "function")) return false;
-        const parts = path.split(".");
-        let current = value;
-        for (let index = 0; index + 1 < parts.length; index++) {
-            const part = parts[index];
-            if (!(part in current)) current[part] = {};
-            current = current[part];
-            if (current === null || (typeof current !== "object" && typeof current !== "function")) return false;
+        const parts = apply(stringSplit, path, ["."]);
+        for (let i = 0; i + 1 < parts.length; i++) {
+            if (!isObjectValue(value)) return false;
+            if (!apply(hasOwn, value, [parts[i]])) {
+                if (key === null) return true;
+                put(value, parts[i], {});
+            }
+            value = value[parts[i]];
         }
-        try { current[parts[parts.length - 1]] = idbKeyValue(key); return true; }
-        catch (_) { return false; }
+        if (!isObjectValue(value)) return false;
+        if (key !== null) put(value, parts[parts.length - 1], idbKeyValue(key));
+        return true;
     }
 
     class IDBKeyRange {
@@ -54651,6 +54691,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const record = internalsFor(transaction);
         if (record.started || record.state === "finished") return;
         record.started = true;
+        record.creatingTurn = undefined;
+        if (record.state === "active") record.state = "inactive";
         record.data = idbLoadData(record.connection.name) || idbDefaultData();
         if (record.mode !== "readonly") idbNormalizeLegacyGenerators(record.data, record.scope);
         idbProcess(transaction);
@@ -54699,11 +54741,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         idbTransactionFinished(transaction);
         const pending = listSplice(record.requests,0);
         for (let pendingIndex=0; pendingIndex<pending.length; pendingIndex++) {
-            const request=pending[pendingIndex];
+            const request = pending[pendingIndex];
             const requestRecord = internalsFor(request);
-            requestRecord.done = true; requestRecord.result = undefined;
-            requestRecord.error = idbException("AbortError", "The transaction was aborted.");
-            queueDatabaseTask(() => idbRequestEvent(request, "error", true, true));
+            if (requestRecord.indexPopulation) continue;
+            queueDatabaseTask(() => {
+                requestRecord.done = true; requestRecord.result = undefined;
+                requestRecord.error = idbException("AbortError", "The transaction was aborted.");
+                idbRequestEvent(request, "error", true, true);
+            });
         }
         queueDatabaseTask(() => {
             if (transaction.mode === "versionchange") connectionRecord.upgrade = null;
@@ -54733,21 +54778,39 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.processing = true;
         queueDatabaseTask(() => {
             if (record.state === "finished") { record.processing = false; return; }
-            const request = listShift(record.requests), requestRecord = internalsFor(request);
+            const request = record.requests[0], requestRecord = internalsFor(request);
             let result, error = null;
             try { result = requestRecord.operation(); }
             catch (caught) {
                 error = caught instanceof DOMExceptionCtor ? caught
                     : idbException("UnknownError", String(caught && caught.message || caught));
             }
+            // Index population is ordered with requests, but has no
+            // exposed request on which to dispatch a success/error event.
+            if (requestRecord.indexPopulation) {
+                listShift(record.requests);
+                record.processing = false;
+                if (error) idbAbort(transaction, error);
+                else idbProcess(transaction);
+                return;
+            }
+            // #async-execute-request: a failed operation while a
+            // commit is pending aborts instead of reopening the transaction.
+            if (error && record.state === "committing") {
+                record.processing = false;
+                idbAbort(transaction, error);
+                return;
+            }
+            listShift(record.requests);
             requestRecord.done = true;
             requestRecord.result = error ? undefined : result;
             requestRecord.error = error;
             // #fire-a-success-event / #fire-an-error-event.
-            record.state = "active";
+            if (record.state === "inactive") record.state = "active";
             const event = idbRequestEvent(request, error ? "error" : "success", !!error, !!error);
-            if (record.state === "active") record.state = "inactive";
             record.processing = false;
+            if (record.state !== "active") { idbProcess(transaction); return; }
+            record.state = "inactive";
             // A listener exception aborts with AbortError even if an error
             // event was canceled (the DOM's legacy output flag).
             if (adapter.listenerThrew(event)) {
@@ -54780,9 +54843,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         idbProcess(transaction);
         return request;
     }
+    // IndexedDB #cleanup-indexed-database-transactions. A transaction
+    // created by transaction() stays active through that task's microtasks,
+    // even while a conflicting transaction prevents it from starting.
+    function idbActive(record) {
+        if (record.state === "active" && record.creatingTurn !== undefined &&
+            record.creatingTurn !== __indexed_db("creation-turn")) {
+            record.state = "inactive";
+            record.creatingTurn = undefined;
+        }
+        return record.state === "active";
+    }
     function idbRequireActive(transaction) {
-        if (internalsFor(transaction).state !== "active")
+        if (!idbActive(internalsFor(transaction)))
             throw idbException("TransactionInactiveError", "The transaction is not active.");
+    }
+    // IndexedDB #clone-value. Getters cannot enqueue more requests on
+    // this transaction. Restore activity on abrupt completion too, but
+    // do not revive a transaction aborted by a getter.
+    function idbCloneValue(transaction, value, needValue) {
+        const record = internalsFor(transaction);
+        record.state = "inactive";
+        try {
+            const wire = adapter.serialize(value);
+            // An out-of-line store only needs the serialized snapshot.
+            return {wire, value: needValue ? adapter.deserialize(wire) : undefined};
+        } finally {
+            if (record.state === "inactive") record.state = "active";
+        }
     }
 
     class IDBTransaction extends EventTarget {
@@ -54828,7 +54916,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         commit() {
             const record = idbTransactionRecord(this);
-            idbRequireActive(this);
+            if (!idbActive(record)) throw idbException("InvalidStateError", "The transaction is not active.");
             record.state = "committing";
             if (!record.requests.length && !record.processing && record.started) idbCommit(this);
         }
@@ -54897,11 +54985,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ? idbIndexRecordList(source, range, direction)
             : idbRecordList(idbStoreForHandle(source), range, direction);
     }
+    const pendingIndexes = new WeakMap();
     function idbValidateUniqueIndexes(store, candidate, replacedKey) {
         for (let indexIndex=0; indexIndex<store.indexes.length; indexIndex++) {
             const index=store.indexes[indexIndex];
-            if (!index.unique) continue;
+            if (!index.unique || apply(weakGet, pendingIndexes, [index])) continue;
             const keys = idbIndexKeys(index, candidate.value);
+            if (!keys.length) continue;
             for (let recordIndex=0; recordIndex<store.records.length; recordIndex++) {
                 const record=store.records[recordIndex];
                 if (replacedKey && idbCompare(record.key, replacedKey) === 0) continue;
@@ -54928,23 +55018,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             throw idbException("ConstraintError", "The object store's key generator is exhausted.");
         return { t: "n", v: nextKey };
     }
-    function idbPrepareStoreRecord(store, serialized, keyGiven, suppliedKey) {
-        let key, nextKey = store.nextKey;
-        if (store.keyPath !== null) {
-            if (keyGiven) throw idbException("DataError", "An explicit key is not allowed for an inline-key store.");
-            const value = adapter.deserialize(serialized);
-            const extracted = idbExtractPath(value, store.keyPath);
-            if (extracted !== undefined) key = idbKey(extracted);
-            else if (!store.autoIncrement) throw idbException("DataError", "The inline key path produced no key.");
-            else {
-                key = idbGenerateKey(nextKey);
-                if (!idbInjectPath(value, store.keyPath, key))
-                    throw idbException("DataError", "The generated key could not be injected into the value.");
-                serialized = adapter.serialize(value);
+    function idbPrepareStoreRecord(store, snapshot, key) {
+        let nextKey = store.nextKey, serialized = snapshot.wire;
+        if (key === null) {
+            key = idbGenerateKey(nextKey);
+            if (store.keyPath !== null) {
+                idbInjectPath(snapshot.value, store.keyPath, key);
+                serialized = adapter.serialize(snapshot.value);
             }
-        } else if (keyGiven) key = idbKey(suppliedKey);
-        else if (store.autoIncrement) key = idbGenerateKey(nextKey);
-        else throw idbException("DataError", "An out-of-line key is required.");
+        }
         if (store.autoIncrement && nextKey !== null && key.t === "n") {
             const numeric = floor(min(idbDecodeNumber(key.v), idbMaxGeneratedKey));
             if (numeric >= nextKey)
@@ -54953,13 +55035,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return { record: { key: key, value: serialized }, nextKey };
     }
     // #object-store-storage-operation over a store handle's object store.
-    function idbStoreRecordOperation(handle, serialized, keyGiven, key, noOverwrite) {
+    function idbStoreRecordOperation(handle, snapshot, key, noOverwrite) {
         return () => {
             const store = idbStoreForHandle(handle);
             // IndexedDB #async-execute-request and
             // #key-generator-construct roll back failed operations. The
             // generator and replacement stay provisional until all checks pass.
-            const { record, nextKey } = idbPrepareStoreRecord(store, serialized, keyGiven, key);
+            const { record, nextKey } = idbPrepareStoreRecord(store, snapshot, key);
             const index = listFindIndex(store.records,(item) => idbCompare(item.key, record.key) === 0);
             if (index >= 0 && noOverwrite) throw idbException("ConstraintError", "The key already exists.");
             idbValidateUniqueIndexes(store, record, index >= 0 ? record.key : null);
@@ -54970,17 +55052,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
     }
     function objectStoreAddOrPut(value, key, keyGiven, noOverwrite) {
-        const transaction = this.transaction; idbRequireActive(transaction);
-        if (transaction.mode === "readonly") throw idbException("ReadOnlyError", "The transaction is read-only.");
-        // Clone during the method call, before the request is returned.
-        const serialized = adapter.serialize(value);
+        const transaction = internalsFor(this).transaction;
         const initialStore = idbStoreForHandle(this);
+        idbRequireActive(transaction);
+        if (internalsFor(transaction).mode === "readonly") throw idbException("ReadOnlyError", "The transaction is read-only.");
         if (initialStore.keyPath !== null && keyGiven)
             throw idbException("DataError", "An explicit key is not allowed for an inline-key store.");
         if (initialStore.keyPath === null && !initialStore.autoIncrement && !keyGiven)
             throw idbException("DataError", "An out-of-line key is required.");
-        if (keyGiven) idbKey(key);
-        return idbQueueRequest(this, idbStoreRecordOperation(this, serialized, keyGiven, key, noOverwrite));
+        // IndexedDB #add-or-put. Snapshot an explicit key before any
+        // getter on value can change it. Inline validation is synchronous.
+        let effective = keyGiven ? idbKey(key) : null;
+        const path = initialStore.keyPath;
+        const snapshot = idbCloneValue(transaction, value, path !== null);
+        if (path !== null) {
+            const extracted = idbExtractPath(snapshot.value, path);
+            if (extracted !== undefined) effective = idbKey(extracted);
+            else if (!initialStore.autoIncrement || !idbInjectPath(snapshot.value, path, null))
+                throw idbException("DataError", "The inline key path cannot supply a key.");
+            if (effective !== null) snapshot.value = undefined;
+        }
+        return idbQueueRequest(this, idbStoreRecordOperation(this, snapshot, effective, noOverwrite));
     }
     function objectStoreFirst(query, keyOnly) {
         idbRequireActive(this.transaction);
@@ -55085,28 +55177,40 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         createIndex(name, keyPath, options) {
             idbStoreHandleRecord(this);
             if (arguments.length < 2) throw new TypeError("IDBObjectStore.createIndex requires a name and key path.");
-            const transaction = this.transaction;
+            name = idbDOMString(name);
+            keyPath = idbStringOrList(keyPath);
+            if (options != null && !isObjectValue(options)) throw new TypeError("Invalid index options.");
+            const multiEntry = !!options?.multiEntry, unique = !!options?.unique;
+            const transaction = internalsFor(this).transaction;
             if (transaction.mode !== "versionchange") throw idbException("InvalidStateError", "Index creation requires a versionchange transaction.");
-            idbRequireActive(transaction);
-            name = idbDOMString(name); options = options || {};
-            if (!idbKeyPathValid(keyPath)) throw idbException("SyntaxError", "The index key path is invalid.");
-            if (isArray(keyPath) && options.multiEntry) throw idbException("InvalidAccessError", "A sequence key path cannot be multiEntry.");
             const store = idbStoreForHandle(this);
+            idbRequireActive(transaction);
             if (listSome(store.indexes,(index) => index.name === name)) throw idbException("ConstraintError", "The index already exists.");
-            listPush(store.indexes,{ name: name, keyPath: isArray(keyPath) ? listSlice(keyPath) : String(keyPath), unique: !!options.unique, multiEntry: !!options.multiEntry });
+            if (!idbKeyPathValid(keyPath)) throw idbException("SyntaxError", "The index key path is invalid.");
+            if (isArray(keyPath) && multiEntry) throw idbException("InvalidAccessError", "A sequence key path cannot be multiEntry.");
+            const definition = {name, keyPath, unique, multiEntry};
+            listPush(store.indexes, definition);
             const handle = new IDBIndex(idbToken, this, name);
-            // Index population is an asynchronous request in the upgrade
-            // transaction. createIndex() still returns synchronously; an
-            // existing-data uniqueness violation aborts the transaction later.
-            idbQueueRequest(this, () => {
-                if (!handle.unique) return undefined;
-                const records = idbIndexRecordList(handle, null, "next");
-                for (let index = 1; index < records.length; index++) {
-                    if (idbCompare(records[index - 1].key, records[index].key) === 0)
-                        throw idbException("ConstraintError", "Existing records violate the unique index.");
-                }
-                return undefined;
-            });
+            // IndexedDB #dom-idbobjectstore-createindex. The definition
+            // is visible immediately. Populate in request order, so that
+            // earlier writes can only fail the upgrade, never their own
+            // requests, on a constraint introduced by this index.
+            if (unique) {
+                apply(weakSet, pendingIndexes, [definition, true]);
+                const task = objectCreate(null), step = internalsFor(task);
+                step.indexPopulation = true;
+                step.operation = () => {
+                    apply(weakSet, pendingIndexes, [definition, false]);
+                    if (!listSome(store.indexes, item => item === definition)) return;
+                    const records = idbIndexRecordList(handle, null, "next");
+                    for (let i = 1; i < records.length; i++) {
+                        if (idbCompare(records[i - 1].key, records[i].key) === 0)
+                            throw idbException("ConstraintError", "Existing records violate the unique index.");
+                    }
+                };
+                listPush(internalsFor(transaction).requests, task);
+                idbProcess(transaction);
+            }
             return handle;
         }
         index(name) {
@@ -55333,20 +55437,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!record.gotValue || !record.withValue)
                 throw idbException("InvalidStateError", "The cursor cannot update a value.");
             const store = internalsFor(record.source).index ? record.source.objectStore : record.source;
-            const serialized = adapter.serialize(value);
             const storeRecord = idbStoreForHandle(store), primaryKey = idbKey(record.primaryKey);
+            const snapshot = idbCloneValue(record.transaction, value, storeRecord.keyPath !== null);
             if (storeRecord.keyPath !== null) {
                 // In-line keys: the clone's key must equal the effective key.
                 let key = null;
                 try {
-                    const extracted = idbExtractPath(adapter.deserialize(serialized), storeRecord.keyPath);
+                    const extracted = idbExtractPath(snapshot.value, storeRecord.keyPath);
                     if (extracted !== undefined) key = idbKey(extracted);
                 } catch (_) { key = null; }
                 if (key === null || idbCompare(key, primaryKey) !== 0)
                     throw idbException("DataError", "The value's key does not match the cursor's primary key.");
-                return idbQueueRequest(this, idbStoreRecordOperation(store, serialized, false, undefined, false));
+                snapshot.value = undefined;
             }
-            return idbQueueRequest(this, idbStoreRecordOperation(store, serialized, true, record.primaryKey, false));
+            return idbQueueRequest(this, idbStoreRecordOperation(store, snapshot, primaryKey, false));
         }
     }
     function idbCursorRecord(cursor) {
@@ -55420,32 +55524,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // and queues a database task to start it when it may.
             const id = coordinator("transaction", [record.id, unique, mode === "readwrite"]);
             const transaction = new IDBTransaction(idbToken, this, unique, mode, durability, id);
-            // HTML runs IndexedDB transaction cleanup after the current task.
-            // This queued database task is therefore behind all synchronous
-            // requests made by the author in the creating task.
-            queueDatabaseTask(() => {
-                const transactionRecord = internalsFor(transaction);
-                if (transactionRecord.state === "active") transactionRecord.state = "inactive";
-                idbProcess(transaction);
-            });
+            internalsFor(transaction).creatingTurn = __indexed_db("creation-turn");
             return transaction;
         }
         createObjectStore(name, options) {
             const record = idbConnectionRecord(this);
             if (arguments.length < 1) throw new TypeError("IDBDatabase.createObjectStore requires a name.");
+            name = idbDOMString(name);
+            if (options != null && !isObjectValue(options)) throw new TypeError("Invalid object store options.");
+            const autoIncrement = !!options?.autoIncrement, path = options?.keyPath;
+            const keyPath = path == null ? null : idbStringOrList(path);
             const transaction = record.upgrade;
             if (!transaction) throw idbException("InvalidStateError", "Object stores can only be created during an upgrade.");
-            idbRequireActive(transaction); name = idbDOMString(name); options = options || {};
-            let keyPath = options.keyPath === undefined ? null : options.keyPath;
-            if (keyPath !== null) {
-                if (!idbKeyPathValid(keyPath)) throw idbException("SyntaxError", "The object store key path is invalid.");
-                keyPath = isArray(keyPath) ? listSlice(keyPath) : String(keyPath);
-            }
+            idbRequireActive(transaction);
+            if (keyPath !== null && !idbKeyPathValid(keyPath))
+                throw idbException("SyntaxError", "The object store key path is invalid.");
             const transactionRecord = internalsFor(transaction);
             if (idbStore(transactionRecord.data, name)) throw idbException("ConstraintError", "The object store already exists.");
-            if (options.autoIncrement && (keyPath === "" || isArray(keyPath)))
+            if (autoIncrement && (keyPath === "" || isArray(keyPath)))
                 throw idbException("InvalidAccessError", "This key path cannot use autoIncrement.");
-            listPush(transactionRecord.data.stores,{ name: name, keyPath: keyPath, autoIncrement: !!options.autoIncrement, nextKey: 1, indexes: [], records: [] });
+            listPush(transactionRecord.data.stores,{ name: name, keyPath: keyPath, autoIncrement, nextKey: 1, indexes: [], records: [] });
             if (!transactionRecord.scope.includes(name)) listPush(transactionRecord.scope,name);
             return transaction.objectStore(name);
         }

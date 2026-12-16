@@ -166,6 +166,11 @@ fn coordinator_for(storage: &crate::js::WebStorage) -> Arc<Mutex<Coordinator>> {
 /// An agent's identity towards the coordinator of its storage shed.
 pub(super) struct Agent {
     id: u64,
+    /// HTML #perform-a-microtask-checkpoint, IndexedDB
+    /// #cleanup-indexed-database-transactions. Associate new transactions
+    /// with the creating turn, so cleanup needs no per-Realm scans or
+    /// extra database tasks. No script can observe the counter.
+    creation_turn: u64,
     coordinator: Option<Arc<Mutex<Coordinator>>>,
 }
 
@@ -174,6 +179,7 @@ impl Default for Agent {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            creation_turn: 0,
             coordinator: None,
         }
     }
@@ -186,6 +192,10 @@ impl Drop for Agent {
 }
 
 impl Agent {
+    pub(super) fn cleanup_transactions(&mut self) {
+        self.creation_turn = self.creation_turn.wrapping_add(1);
+    }
+
     /// The agent (or one realm of it) ended: release what it owned.
     pub fn release(&self, realm: Option<u64>) {
         if let Some(coordinator) = &self.coordinator {
@@ -456,6 +466,22 @@ pub(super) fn call<'s>(
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
     let op = super::host_arg_string(ctx, args, 0);
+    // Calls from the database task's own event dispatch only. The outer
+    // task is still on the host stack, but the JS listener has returned.
+    // Drain Promise jobs before the next listener, without finalization
+    // tasks or reentrant checkpoints. Do this outside the coordinator lock.
+    if op == "listener-returned" {
+        ctx.drain_microtasks_for_host();
+        if let Some(state) = ctx.host_mut::<HostState>() {
+            state.indexed_db.cleanup_transactions();
+        }
+        return Ok(Value::Undefined);
+    }
+    if op == "creation-turn" {
+        return Ok(ctx.host_mut::<HostState>().map_or(Value::Null, |state| {
+            Value::Num(state.indexed_db.creation_turn as f64)
+        }));
+    }
     let list = args.get(1).cloned().unwrap_or(Value::Undefined);
     let realm = ctx.host_job_context();
     let (coordinator, agent, wake) = {
