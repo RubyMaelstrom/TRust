@@ -46252,6 +46252,131 @@ mod tests {
     }
 
     #[test]
+    fn document_bindings_require_private_slots_before_argument_conversion() {
+        let mut engine = platform_engine_with_body();
+        // Web IDL #dfn-attribute-getter and #dfn-create-operation-function.
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const p=Document.prototype, failures=[];
+            const poison={toString(){failures.push("converted");return "a"}};
+            function mustThrow(f, name) {
+                try {f();failures.push(name);}
+                catch(e) {if(!(e instanceof TypeError)) failures.push(name+":"+e.name);}
+            }
+            const detached=document.implementation.createHTMLDocument();
+            const fake=Object.create(p);
+            const shadow=document.body.attachShadow({mode:"open"});
+            for (const target of [null,{},fake,document.body,shadow,new Proxy(document,{})]) {
+                for (const key of ["referrer","title","readyState","dir","implementation","body",
+                    "currentScript","defaultView","activeElement","fullscreenElement","cookie"]) {
+                    const d=Object.getOwnPropertyDescriptor(p,key);
+                    mustThrow(()=>d.get.call(target),key);
+                    if(d.set) mustThrow(()=>d.set.call(target,poison),key);
+                }
+                for (const key of ["getElementById","getElementsByTagName","getElementsByName",
+                    "createTextNode","createCDATASection","createElement","querySelector","hasFocus"])
+                    mustThrow(()=>p[key].call(target,poison),key);
+            }
+            const getter=Object.getOwnPropertyDescriptor(ShadowRoot.prototype,"activeElement").get;
+            for (const target of [document,document.createDocumentFragment(),Object.create(shadow)])
+                mustThrow(()=>getter.call(target),"shadow");
+            mustThrow(()=>{detached.cookie=Symbol();},"cookie");
+            mustThrow(()=>{detached.title=Symbol();},"title");
+            mustThrow(()=>document.createCDATASection(Symbol()),"CDATA");
+            Object.defineProperty(detached,"contentType",{value:"application/xml"});
+            if (detached.createElement("A").localName!=="a") failures.push("contentType");
+            if (detached.currentScript!==null || detached.defaultView!==null ||
+                detached.activeElement!==detached.body) failures.push("inactive");
+            return failures.join("|")||"ok";
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn document_clones_preserve_declarative_shadow_root_permission_on_reopen() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const sources=[document,Document.parseHTMLUnsafe(""),Document.parseHTML(""),
+                document.implementation.createHTMLDocument(),new DOMParser().parseFromString("","text/html")];
+            return sources.map(source=>{
+                const doc=source.cloneNode(true).cloneNode(false);
+                doc.write("<div><template shadowrootmode=open>text</template></div>");
+                doc.close();
+                const host=doc.body.firstChild;
+                return host.shadowRoot ? host.shadowRoot.textContent : host.firstChild.localName;
+            }).join("|");
+        })()"#
+            ),
+            "text|text|text|template|template"
+        );
+    }
+
+    #[test]
+    fn borrowed_document_bindings_use_the_receiving_document_and_its_realm() {
+        // DOM #concept-node-create, HTML DocumentOrShadowRoot.activeElement,
+        // Document.defaultView and [LegacyUnforgeable] Document.location.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const frame=document.createElement("iframe");
+            frame.srcdoc="<input id=text>";
+            document.body.appendChild(frame); __trust.hydrateFrames();
+            const child=frame.contentDocument, win=frame.contentWindow;
+            const p=Document.prototype, cp=win.Document.prototype;
+            const failures=[], check=(key, ok)=>{if(!ok) failures.push(key)};
+            const getter=(target,key)=>Object.getOwnPropertyDescriptor(target,key).get;
+            const active=getter(p,"activeElement");
+            const input=child.getElementById("text");
+            __trust.focusPage(input.__id);
+            check("prototype",Object.getPrototypeOf(child)===cp);
+            check("focus",active.call(child)===input && active.call(document)===frame);
+            check("parent",getter(cp,"activeElement").call(document)===frame);
+            check("hasFocus",p.hasFocus.call(child)===child.hasFocus());
+            check("visibility",getter(cp,"visibilityState").call(document)===document.visibilityState);
+            check("window",getter(p,"defaultView").call(child)===win);
+            check("location",getter(document,"location").call(child)===win.location);
+            check("location parent",getter(child,"location").call(document)===location);
+            const impl=getter(p,"implementation").call(child);
+            check("implementation",impl===child.implementation && impl instanceof win.DOMImplementation);
+            const xml=DOMImplementation.prototype.createDocument.call(impl,null,"doc");
+            const clone=Node.prototype.cloneNode;
+            check("clone doc",clone.call(xml) instanceof win.XMLDocument);
+            check("clone node",clone.call(input) instanceof win.HTMLInputElement);
+            check("xml",xml instanceof win.XMLDocument && xml.documentElement instanceof win.Element);
+            check("new doc",DOMImplementation.prototype.createHTMLDocument.call(impl) instanceof win.Document);
+            for(const [name,ctor,doc,args] of [
+                ["createElement","HTMLDivElement",child,["div"]],
+                ["createElementNS","Element",child,[null,"item"]],
+                ["createTextNode","Text",child,["x"]],
+                ["createComment","Comment",child,["x"]],
+                ["createCDATASection","CDATASection",xml,["x"]],
+                ["createProcessingInstruction","ProcessingInstruction",child,["a","b"]],
+                ["createDocumentFragment","DocumentFragment",child,[]],
+                ["createAttribute","Attr",child,["ID"]],
+                ["createAttributeNS","Attr",child,[null,"attr"]],
+                ["importNode","HTMLBodyElement",child,[document.body]]
+            ]) {
+                const node=Reflect.apply(p[name],doc,args);
+                check(name,node instanceof win[ctor] && node.ownerDocument===doc);
+            }
+            check("parent node",cp.createTextNode.call(document,"x") instanceof Text);
+            return failures.join("|")||"ok";
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
     fn static_node_lists_preserve_indexed_identity_after_materialization_and_gc() {
         // DOM #interface-nodelist, ECMA-262 Array.prototype.indexOf gets
         // the observable length even when the underlying indices are fixed.

@@ -13747,7 +13747,7 @@ impl Dom {
     /// The `<body>` of an iframe's nested document, when the JS prelude has
     /// realized one (a same-origin scripted/`srcdoc` frame builds an
     /// `<html><head><body>` subtree under the `<iframe>`; see
-    /// `FrameDocument`). The serializers retain an equivalent body formatting
+    /// `createFrameDocument`). The serializers retain an equivalent body formatting
     /// box inside the frame viewport instead of putting these nodes back under
     /// an `<iframe>`, whose children the HTML parser treats as RAWTEXT. `None`
     /// for an unrealized or cross-origin frame.

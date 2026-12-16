@@ -60,7 +60,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return domain;
     }
-    const cookieDocuments = new WeakMap();
 
     const cfg = g.__trust_cfg || { url: "about:blank", ua: "TRust/0.1", language: "en-US", languages: ["en-US", "en"], width: 640, height: 384 };
     // A nested Window Realm receives its parent-owned iframe Element as the
@@ -134,14 +133,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             enumerable: true, configurable: kind !== "unforgeable",
         });
     }
-    const documentReferrers = new WeakMap(), frameReferrers = new WeakMap();
+    const frameReferrers = new WeakMap();
     // A frame's navigation response `Referrer-Policy` (HTML #creating-a-policy-
     // container-from-a-fetch-response), for the Document the response creates.
     const frameResponsePolicies = new WeakMap();
     const frameBasePolicies = new WeakMap();
     // HTML #dom-document-lastmodified: the source's last modification time
     // (ms since the epoch) for documents loaded with one.
-    const documentLastModified = new WeakMap();
     function lastModifiedString(document) {
         const known = documentLastModified.get(document);
         const date = new Date(known === undefined ? Date.now() : known);
@@ -152,7 +150,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             two(date.getHours()) + ":" + two(date.getMinutes()) + ":" + two(date.getSeconds());
     }
     const frameAboutBaseURLs = new WeakMap();
-    const documentContentTypes = new WeakMap();
     const frameNavigationURLs = new WeakMap();
     const frameBlobOrigins = new WeakMap();
     const frameResponseOrigins = new WeakMap();
@@ -224,6 +221,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // URL metadata belongs to the Document even through a borrowed
     // cross-realm getter or a Window that has since changed documents.
     const documentURLs = internalsFor(internalSlots).documentURLs ||= privateSlots();
+    const cookieDocuments = internalsFor(internalSlots).cookieDocuments ||= privateSlots();
+    const documentReferrers = internalsFor(internalSlots).documentReferrers ||= privateSlots();
+    const documentLastModified = internalsFor(internalSlots).documentLastModified ||= privateSlots();
+    const documentContentTypes = internalsFor(internalSlots).documentContentTypes ||= privateSlots();
     const noInternals = Object.freeze(Object.create(null));
     // Web IDL #dfn-attribute-getter: a regular attribute's getter throws a
     // TypeError unless its receiver is a platform object implementing the
@@ -1465,7 +1466,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return slots.trustNS === namespace && (local === undefined || slots.trustLN === local);
     }
     function isDocumentReceiver(object) {
-        return internalsOf(object).markupSteps !== undefined && nodeTypeOf(object) === 9;
+        return internalsOf(object).markupSteps !== undefined;
+    }
+    function documentState(object) {
+        const state = internalsOf(object);
+        if (state.markupSteps === undefined) throw new ReceiverTypeError("Illegal Document invocation");
+        return state;
+    }
+    function shadowReceiver(object) {
+        if (!isShadowReceiver(object)) throw new ReceiverTypeError("Illegal ShadowRoot invocation");
+        return object;
     }
     function isShadowReceiver(object) {
         return internalsOf(object).host !== undefined && nodeTypeOf(object) === 11;
@@ -2135,7 +2145,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The visibility state of `doc`: this Realm's Document, a child
     // navigable's (through its Window), or "hidden" for a Document without a
     // navigable, whose state is never set from its initial value.
+    trust.visibilityStateOf = visibilityStateOf;
     function visibilityStateOf(doc) {
+        const realm = documentState(doc).documentRealm;
+        if (realm !== g) return trustOf(realm).visibilityStateOf(doc);
         if (doc === g.document) return documentVisibility;
         const frame = internalsOf(doc).frame;
         const child = frame && internalsOf(frame).contentRealmWindow;
@@ -2143,7 +2156,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Page Lifecycle #dom-document-wasdiscarded: only the top-level Document
     // that replaced a discarded one.
+    trust.wasDiscardedOf = wasDiscardedOf;
     function wasDiscardedOf(doc) {
+        const realm = documentState(doc).documentRealm;
+        if (realm !== g) return trustOf(realm).wasDiscardedOf(doc);
         return doc === g.document && !cfg.parentWindow && cfg.wasDiscarded === true;
     }
     // HTML #unloading-documents for this Realm's Document: whether its page
@@ -2423,7 +2439,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             focusEvent(element, "focusin", null, true);
         }
     };
+    trust.documentHasFocus = documentHasFocus;
     function documentHasFocus(doc) {
+        const realm = documentState(doc).documentRealm;
+        if (realm !== g) return trustOf(realm).documentHasFocus(doc);
         if (doc === g.document) return trust.documentFocused();
         const frame = internalsOf(doc).frame;
         const child = frame && internalsOf(frame).contentRealmWindow;
@@ -2439,7 +2458,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         __dom_focus(nodeIds.get(g.document), el ? nodeIds.get(el) : -1);
     }
     function viewportFocusAnchor(doc) {
-        return (doc && (doc.body || doc.documentElement)) || null;
+        return doc && (documentPart(doc, 2) || documentPart(doc, 0)) || null;
+    }
+    // HTML #dom-documentorshadowroot-activeelement: start from the
+    // focused area of the receiver's node document, even if the getter
+    // was borrowed from another global.
+    trust.activeElementOf = activeElementOf;
+    function activeElementOf(root, document) {
+        const realm = documentState(document).documentRealm;
+        if (realm !== g) return trustOf(realm).activeElementOf(root, document);
+        if (document !== g.document) return root === document ? viewportFocusAnchor(document) : null;
+        return activeElementFor(root);
     }
     function activeElementFor(root) {
         if (focusedArea) {
@@ -5402,9 +5431,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     path[path.length++] = { n: g, t: t, r: hasRelated ? retarget(origRelated, g) : null, h: false, c: false, s: false };
                 }
             } else if (eventSlots.eventType !== "load" && eventDocumentHasWindow(n)) {
-                // FrameDocument is the nested-document facade rather than a
-                // Node wrapper, but DOM gives its events the same Window parent
-                // as every other Document event path.
+                // A document from another Realm still has a Window parent.
                 path[path.length++] = { n: g, t: t, r: hasRelated ? retarget(origRelated, g) : null, h: false, c: false, s: false };
             } else {
                 // DOM EventTarget "get the parent" overrides for non-Node
@@ -10348,9 +10375,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const attr = internalsOf(this).attrNode;
             if (attr) return createAttrNode(attr.document, null, attr.namespace, attr.prefix, attr.localName, attrValue(attr));
             const id = __dom_clone(nodeIds.get(this), !!deep);
-            const isDocument = nodeTypeOf(this) === 9;
-            const clone = isDocument ? rememberWrapper(id, documentWrapper(id,
-                internalsOf(this).xmlDocument ? XMLDocument.prototype : Document.prototype)) : wrap(id);
+            const isDocument = isDocumentReceiver(this);
+            const clone = isDocument ? trustOf(internalsOf(this).documentRealm)
+                .wrapDocumentCopy(id, internalsOf(this).xmlDocument) :
+                wrapForDocument(nodeDocumentForRegistry(this), id);
             processDetailsChanges(id);
             if (isDocument) {
                 // DOM #concept-node-clone: a Document copy keeps its URL
@@ -10363,10 +10391,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // independently of the DOM base URL override.
                 copy.fallbackBaseURL = fallbackBaseURL(this);
                 copy.originDomain = internalsOf(this).originDomain;
+                // DOM #concept-node-clone and HTML #document-open-steps.
+                // A later script-created parser inherits the document flag.
+                copy.allowShadowRoots = internalsOf(this).allowShadowRoots;
             }
             // Cloning creates a fresh script element rather than a
             // parser-inserted one, so its force-async flag starts true.
-            if (clone instanceof HTMLScriptElement) internalsFor(clone).trustForceAsync = true;
+            if (isElementOf(clone, HTML_NS, "script")) internalsFor(clone).trustForceAsync = true;
             // DOM #concept-node-clone creates each element with the
             // synchronous custom elements flag unset and the source's
             // registry: one defined there is upgraded (at the [CEReactions]
@@ -12151,8 +12182,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Keeping these off Node is observable (`"querySelectorAll" in text`
         // is false) and prevents code that tests for ParentNode from treating
         // an inserted text node as an element.
-        querySelector(s) { return wrapQueryResult(__dom_query(nodeIds.get(this), String(s), true)); }
-        querySelectorAll(s) { return wrapQueryResults(this, __dom_query(nodeIds.get(this), String(s), false)); }
+        querySelector(s) { return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(s), true)); }
+        querySelectorAll(s) { return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(s), false)); }
         getElementsByTagName(t) {
             if (!arguments.length) throw new TypeError("getElementsByTagName requires a name");
             return tagNameCollection(this, domString(t));
@@ -21089,7 +21120,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return head.concat(body, foot);
     }
-    const ELEMENT_COLLECTIONS = new WeakMap();
+    const ELEMENT_COLLECTIONS = internalsFor(internalSlots).ELEMENT_COLLECTIONS ||= privateSlots();
     function elementCollection(element, key, resolve) {
         let collections = ELEMENT_COLLECTIONS.get(element);
         if (!collections) ELEMENT_COLLECTIONS.set(element, collections = new Map());
@@ -21647,10 +21678,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTMLIFrameElement.contentDocument / .contentWindow — the nested browsing
     // context's document and WindowProxy. Backed by a real same-arena
-    // FrameDocument: the near-universal idiom `iframe.contentDocument ||
-    // iframe.contentWindow.document` reads them unconditionally, and srcdoc/
-    // document.write content renders inline. A cross-origin nested document
-    // renders but isn't script-accessible (contentDocument → null).
     // HTML #concept-bcc-content-document: the content navigable's active
     // Document is exposed only when its origin is same origin-domain with the
     // current settings object. A child Window Realm's own origin (sandboxed
@@ -22000,17 +22027,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
 
     const DOM_IMPLEMENTATION_TOKEN = {};
-    const documentImplementations = new WeakMap();
-    const implementationDocuments = new WeakMap();
+    const documentImplementations = internalsFor(internalSlots).documentImplementations ||= privateSlots();
+    const implementationDocuments = internalsFor(internalSlots).implementationDocuments ||= privateSlots();
     class DOMImplementation {
-        constructor(token, document) {
+        constructor(token = undefined, document = undefined) {
             if (token !== DOM_IMPLEMENTATION_TOKEN) throw new TypeError("Illegal constructor");
             implementationDocuments.set(this, document);
         }
         // DOM #dom-domimplementation-hasfeature: historical, takes no IDL
         // arguments, and always returns true (even for unknown features).
         hasFeature() {
-            if (!implementationDocuments.has(this)) throw new TypeError("Illegal invocation");
+            if (!implementationDocuments.get(this)) throw new TypeError("Illegal invocation");
             return true;
         }
         // DOM #dom-domimplementation-createdocumenttype.
@@ -22021,7 +22048,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             qualifiedName = domString(qualifiedName); publicId = domString(publicId); systemId = domString(systemId);
             if (/[\t\n\f\r \0>]/.test(qualifiedName))
                 throw new DOMException("The qualified name is not a valid doctype name.", "InvalidCharacterError");
-            return wrap(__dom_create_doctype(qualifiedName, publicId, systemId, nodeIds.get(owner)));
+            return wrapForDocument(owner, __dom_create_doctype(qualifiedName, publicId, systemId, nodeIds.get(owner)));
         }
         // DOM #dom-domimplementation-createdocument: a new XMLDocument with an
         // optional doctype and document element, sharing this document's
@@ -22032,11 +22059,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (arguments.length < 2) throw new TypeError("createDocument requires 2 arguments");
             namespace = namespace === null || namespace === undefined ? null : domString(namespace);
             qualifiedName = qualifiedName === null ? "" : domString(qualifiedName);
-            if (doctype !== null && doctype !== undefined && !(doctype instanceof DocumentType))
+            if (doctype != null && nodeTypeOf(doctype) !== 10)
                 throw new TypeError("Failed to execute 'createDocument': parameter 3 is not of type 'DocumentType'");
             const contentType = namespace === HTML_NS ? "application/xhtml+xml"
                 : namespace === SVG_NS ? "image/svg+xml" : "application/xml";
-            const document = wrap(__dom_create_document(contentType));
+            const document = wrapForDocument(owner, __dom_create_document(contentType));
             documentURLs.set(document, "about:blank");
             const element = qualifiedName === "" ? null
                 : Document.prototype.createElementNS.call(document, namespace, qualifiedName);
@@ -22044,15 +22071,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (element !== null) Node.prototype.appendChild.call(document, element);
             return document;
         }
-        createHTMLDocument(title) {
-            if (!implementationDocuments.has(this)) throw new TypeError("Illegal invocation");
+        createHTMLDocument(title = undefined) {
+            const owner = implementationDocuments.get(this);
+            if (!owner) throw new TypeError("Illegal invocation");
             if (title !== undefined) {
                 if (typeof title === "symbol") throw new TypeError("Cannot convert a Symbol to a string");
                 title = String(title);
             }
             // DOM #dom-domimplementation-createhtmldocument: create a real
             // detached Document, with its own node document and implementation.
-            const doc = wrap(__dom_parse_document(
+            const doc = wrapForDocument(owner, __dom_parse_document(
                 "<!doctype html><html><head></head><body></body></html>", "text/html"));
             documentURLs.set(doc, "about:blank");
             if (title !== undefined) {
@@ -22064,11 +22092,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         get [Symbol.toStringTag]() { return "DOMImplementation"; }
     }
+    trust.implementationFor = document => new DOMImplementation(DOM_IMPLEMENTATION_TOKEN, document);
     // HTML #dom-document-location; Web IDL #PutForwards / #LegacyUnforgeable.
     // Assignment forwards to the same Location object's href, including from
     // an inline handler that then cancels the anchor's default navigation.
     function documentLocation() {
-        if (!(this instanceof Document)) throw new TypeError("Expected a Document");
+        const owner = documentState(this).documentRealm;
+        if (owner !== g) return trustOf(owner).locationOfDocument(this);
         if (internalsOf(this).frame) {
             if (internalsFor(this).destroyed || __dom_frame_document(nodeIds.get(internalsOf(this).frame)) !== nodeIds.get(this) ||
                 !internalsOf(this).frame.isConnected || internalsOf(this).frame.ownerDocument.location === null) return null;
@@ -22076,20 +22106,40 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return nodeIds.get(this) === topDocumentId ? g.location : null;
     }
+    trust.locationOfDocument = doc => messageApply(documentLocation, doc, []);
     const getDocumentLocation = makeCallbackAPI((caller, self) => {
         const location = messageApply(documentLocation, self, []);
-        if (!location || !caller || caller === g || location !== loc) return location;
+        const realm = internalsOf(self).documentRealm;
+        if (!location || !caller || caller === realm || location !== realm.location) return location;
         const owner = trustOf(caller);
-        return owner ? owner.locationForRealm(g) : location;
+        return owner ? owner.locationForRealm(realm) : location;
     }, "get location", 0);
     function setDocumentLocation(value) {
-        if (!(this instanceof Document)) throw new TypeError("Expected a Document");
+        documentReceiver(this);
         const target = this.location;
         // PutForwards throws when the getter returns null (an inactive Document).
         if (target === null) throw new TypeError("Document has no active Location");
         target.href = value;
     }
     Object.defineProperty(setDocumentLocation, "name", {value: "set location", configurable: true});
+    function documentContentType(document, state) {
+        if (state.trustContentType === undefined)
+            state.trustContentType = documentContentTypes.get(document) ||
+                __dom_document_content_type(nodeIds.get(document));
+        return state.trustContentType;
+    }
+    // DOM #concept-node-create: the node's prototype comes from its
+    // document's relevant Realm. Preserve the direct local allocation
+    // path for the common case, without calling a public constructor.
+    trust.wrapNode = wrap;
+    trust.wrapDocumentCopy = (id, xml) => rememberWrapper(id,
+        documentWrapper(id, xml ? XMLDocument.prototype : Document.prototype));
+    trust.createElementSynchronously = createElementSynchronously;
+    trust.createAttrNode = createAttrNode;
+    function wrapForDocument(document, id) {
+        const realm = internalsOf(document).documentRealm;
+        return realm === g ? wrap(id) : trustOf(realm).wrapNode(id);
+    }
     function documentEncodingName(document) {
         const id = nodeIds.get(document);
         if (id === undefined || __dom_node_type(id) !== 9) throw new TypeError("Illegal invocation");
@@ -22137,8 +22187,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // firstElementChild. Neither is consulted by these native tree accessors.
     function documentPart(doc, which) {
         const id = nodeIds.get(doc);
-        if (id === undefined) throw new TypeError("Illegal Document invocation");
-        return wrap(__dom_doc_element(id, which));
+        const realm = documentState(doc).documentRealm;
+        const part = __dom_doc_element(id, which);
+        return realm === g ? wrap(part) : trustOf(realm).wrapNode(part);
     }
     const defineDocumentProperty = Object.defineProperty;
     function documentWrapper(id, prototype) {
@@ -22168,16 +22219,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #dom-document-all: [SameObject] HTMLAllCollection, one per
         // Document (see documentAllCollection). The cache lookup never tests
         // the falsy [[IsHTMLDDA]] value's truthiness.
-        get all() { return documentAllCollection(this); }
+        get all() { documentReceiver(this); return documentAllCollection(this); }
         // HTML §6.6.6 DocumentOrShadowRoot.activeElement getter. The viewport
         // focus fallback is body/documentElement, never JavaScript undefined.
-        get activeElement() { return activeElementFor(this); }
-        hasFocus() { return documentHasFocus(this); }
+        get activeElement() { return activeElementOf(this, this); }
         // `document.getSelection()` is the Selection API alias for
         // `window.getSelection()`. Without it ProseMirror monkey-patches the
         // root's prototype to add one — see `ownerDocument` above.
         getSelection() {
-            if (nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
+            documentReceiver(this);
             const view = this.defaultView;
             if (!view) return null;
             return view === g ? selectionFor(this) : view.getSelection();
@@ -22186,11 +22236,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // SVG 2 #__svg__SVGDocument__rootElement (partial interface Document):
         // the document element when it is an SVG svg element, otherwise null.
         get rootElement() {
+            documentReceiver(this);
             const root = this.documentElement;
             return root && root.namespaceURI === SVG_NS && root.localName === "svg" ? root : null;
         }
         // DOM #dom-document-doctype: the child of the document that is a doctype.
         get doctype() {
+            documentReceiver(this);
             const children = __dom_children(nodeIds.get(this));
             for (let i = 0; i < children.length; i++)
                 if (__dom_node_type(children[i]) === 10) return wrap(children[i]);
@@ -22215,19 +22267,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get head() { return documentPart(this, 1); }
         // HTML #current-document-readiness is initially complete. Even an
         // inactive HTML Document can acquire a script-created parser.
-        get readyState() { return this === g.document ? trust.readyState : internalsOf(this).documentReadiness || "complete"; }
+        get readyState() {
+            const state = documentState(this);
+            const realm = state.documentRealm;
+            return this === realm.document && !state.frame ? trustOf(realm).readyState :
+                state.documentReadiness || "complete";
+        }
         // DOM #concept-document-content-type is fixed when the Document is
         // created; createElement reads it on every call, so cache it in the
         // slots (cleared when the platform records a Window's content type).
-        get contentType() {
-            const cached = internalsOf(this).trustContentType;
-            if (cached !== undefined) return cached;
-            const id = nodeIds.get(this);
-            const type = documentContentTypes.get(this) || __dom_document_content_type(id);
-            if (id !== undefined) internalsFor(this).trustContentType = type;
-            return type;
-        }
-        get compatMode() { return __dom_document_quirks(nodeIds.get(this)) ? "BackCompat" : "CSS1Compat"; }
+        get contentType() { return documentContentType(this, documentState(this)); }
+        get compatMode() { documentReceiver(this); return __dom_document_quirks(nodeIds.get(this)) ? "BackCompat" : "CSS1Compat"; }
         // DOM #dom-document-characterset: the name of this document's
         // encoding; charset and inputEncoding are its legacy aliases.
         get characterSet() { return documentEncodingName(this); }
@@ -22236,21 +22286,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // CSS Font Loading Module Level 3 §4.2: a document's font source is a
         // stable FontFaceSet.  Its setlike collection is independent per
         // Document, including detached documents created by DOMParser.
-        get fonts() { return fontSource(this); }
+        get fonts() { documentReceiver(this); return fontSource(this); }
         // HTML #document.title.
-        get title() { return __dom_document_title(nodeIds.get(this)); }
-        set title(value) { setDocumentTitle(this, String(value)); }
+        get title() { documentReceiver(this); return __dom_document_title(nodeIds.get(this)); }
+        set title(value) { documentReceiver(this); setDocumentTitle(this, idlDOMString(value)); }
         get cookie() {
+            documentReceiver(this);
             const slot = cookieDocuments.get(this);
             if (!slot || !/^https?:/i.test(slot[3])) return "";
             if (slot[2]) throw new DOMException("Cookie access requires a non-opaque origin.", "SecurityError");
             return __cookie_get(slot[0], slot[1], slot[3]);
         }
         set cookie(v) {
+            documentReceiver(this);
+            v = idlDOMString(v);
             const slot = cookieDocuments.get(this);
             if (!slot || !/^https?:/i.test(slot[3])) return;
             if (slot[2]) throw new DOMException("Cookie access requires a non-opaque origin.", "SecurityError");
-            __cookie_set(slot[0], slot[1], slot[3], String(v));
+            __cookie_set(slot[0], slot[1], slot[3], v);
         }
         // HTML #dom-document-domain, DOM #dom-document-document.
         get domain() {
@@ -22268,25 +22321,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new DOMException("Invalid document domain or browsing context", "SecurityError");
             if (!crossOriginIsolatedCapability) domainParts(record).override = parsed;
         }
-        get defaultView() { return nodeIds.get(this) === topDocumentId ? g : null; }
         // DOM #dom-documentorshadowroot-customelementregistry.
         get customElementRegistry() {
-            if (nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
+            documentReceiver(this);
             return documentRegistry(this);
         }
         // HTML Document creation: snapshot the final request referrer, or the
         // empty default for a Document without navigation request metadata.
-        get referrer() { return documentReferrers.get(this) || ""; }
-        get lastModified() { return lastModifiedString(this); }
-        get documentURI() { return this.URL; }
-        get URL() { return documentURLs.get(this) || cfg.url; }
-        get currentScript() { return wrap(trust.currentScript); }
+        get referrer() { documentReceiver(this); return documentReferrers.get(this) || ""; }
+        get lastModified() { documentReceiver(this); return lastModifiedString(this); }
+        get documentURI() { documentReceiver(this); return documentURLs.get(this) || cfg.url; }
+        get URL() { documentReceiver(this); return documentURLs.get(this) || cfg.url; }
+        get currentScript() {
+            const state = documentState(this);
+            return trustOf(state.documentRealm).scriptForDocument(this);
+        }
         get implementation() {
-            if (!(this instanceof Document)) throw new TypeError("Illegal invocation");
+            const realm = documentState(this).documentRealm;
             // DOM #dom-document-implementation is [SameObject], per Document.
             let implementation = documentImplementations.get(this);
             if (!implementation) {
-                implementation = new DOMImplementation(DOM_IMPLEMENTATION_TOKEN, this);
+                implementation = trustOf(realm).implementationFor(this);
                 documentImplementations.set(this, implementation);
             }
             return implementation;
@@ -22297,6 +22352,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // pointer/owner-document transition; this layer exposes the specified
         // exceptions and invokes custom-element adoptedCallback steps.
         adoptNode(node) {
+            documentReceiver(this);
             const target = nodeIds.get(this);
             if (target === undefined || __dom_node_type(target) !== 9)
                 throw new TypeError("Illegal invocation");
@@ -22328,6 +22384,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return node;
         }
         get forms() {
+            documentReceiver(this);
             // HTML #dom-document-forms: SameObject live HTMLCollection, with
             // DOM #dom-htmlcollection-nameditem name/ID lookup.
             let collections = ELEMENT_COLLECTIONS.get(this);
@@ -22340,9 +22397,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // #dom-document-scripts: SameObject live HTMLCollections rooted at
         // the Document. The arena keeps script ELEMENTS (only the render
         // serializer drops them), so scripts is the real collection.
-        get images() { return documentCollection(this, "images", root => tagNameCollection(root, "img", HTML_NS)); }
-        get links() { return documentCollection(this, "links", root => selectorCollection(root, "a[href], area[href]")); }
-        get scripts() { return documentCollection(this, "scripts", root => tagNameCollection(root, "script", HTML_NS)); }
+        get images() { documentReceiver(this); return documentCollection(this, "images", root => tagNameCollection(root, "img", HTML_NS)); }
+        get links() { documentReceiver(this); return documentCollection(this, "links", root => selectorCollection(root, "a[href], area[href]")); }
+        get scripts() { documentReceiver(this); return documentCollection(this, "scripts", root => tagNameCollection(root, "script", HTML_NS)); }
         // CSSOM #dom-document-stylesheets. A prolog instruction precedes
         // every element-owned sheet. Only direct children can qualify.
         get styleSheets() {
@@ -22367,22 +22424,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return slots.styleSheets;
         }
         createElement(t, options = undefined) {
+            const state = documentState(this);
             if (arguments.length < 1) throw new TypeError("Failed to execute 'createElement': 1 argument required");
             t = domString(t);
             const converted = convertElementCreationOptions(options);
-            // The contentType getter caches this Document's fixed content type.
-            const knownContentType = internalsOf(this).trustContentType;
-            const contentType = knownContentType !== undefined ? knownContentType : this.contentType;
+            const contentType = documentContentType(this, state);
             const isHTML = contentType === "text/html";
             const localName = createdElementLocalName(t, isHTML);
             const namespace = isHTML || contentType === "application/xhtml+xml" ? HTML_NS : null;
             // DOM #dom-document-createelement step 4.
             const [registry, is, documentDefault] = flattenElementCreationOptions(converted, this);
-            return createElementSynchronously(this, namespace, null, localName, is, registry, documentDefault);
+            const create = state.documentRealm === g ? createElementSynchronously :
+                trustOf(state.documentRealm).createElementSynchronously;
+            return create(this, namespace, null, localName, is, registry, documentDefault);
         }
-        get adoptedStyleSheets() { return adoptedArray(this); }
-        set adoptedStyleSheets(v) { setAdoptedArray(this, v); }
+        get adoptedStyleSheets() { documentReceiver(this); return adoptedArray(this); }
+        set adoptedStyleSheets(v) { documentReceiver(this); setAdoptedArray(this, v); }
         createElementNS(namespace, qualifiedName, options = undefined) {
+            const state = documentState(this);
             if (arguments.length < 2) throw new TypeError("Failed to execute 'createElementNS': 2 arguments required");
             namespace = namespace === null || namespace === undefined ? null : domString(namespace);
             qualifiedName = domString(qualifiedName);
@@ -22391,46 +22450,58 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const localName = extracted[2];
             // DOM #internal-createelementns-steps step 2.
             const [registry, is, documentDefault] = flattenElementCreationOptions(converted, this);
-            return createElementSynchronously(this, extracted[0], extracted[1], localName, is, registry, documentDefault);
+            const create = state.documentRealm === g ? createElementSynchronously :
+                trustOf(state.documentRealm).createElementSynchronously;
+            return create(this, extracted[0], extracted[1], localName, is, registry, documentDefault);
         }
         // DOM #dom-document-createtextnode / #dom-document-createcomment:
         // a required DOMString (undefined converts to "undefined").
         createTextNode(s) {
+            const state = documentState(this);
             if (arguments.length < 1) throw new TypeError("Failed to execute 'createTextNode' on 'Document': 1 argument required.");
-            return wrapCreatedNode(Text, __dom_create_text(domString(s), nodeIds.get(this)));
+            const id = __dom_create_text(domString(s), nodeIds.get(this));
+            return state.documentRealm === g ? wrapCreatedNode(Text, id) :
+                trustOf(state.documentRealm).wrapNode(id);
         }
         createComment(s) {
+            const state = documentState(this);
             if (arguments.length < 1) throw new TypeError("Failed to execute 'createComment' on 'Document': 1 argument required.");
-            return wrapCreatedNode(Comment, __dom_create_comment(domString(s), nodeIds.get(this)));
+            const id = __dom_create_comment(domString(s), nodeIds.get(this));
+            return state.documentRealm === g ? wrapCreatedNode(Comment, id) :
+                trustOf(state.documentRealm).wrapNode(id);
         }
         // DOM #dom-document-createcdatasection.
         createCDATASection(data) {
+            const state = documentState(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
-            if (this.contentType === "text/html")
-                throw new DOMException("HTML documents cannot contain CDATA sections.", "NotSupportedError");
             data = domString(data);
+            if (documentContentType(this, state) === "text/html")
+                throw new DOMException("HTML documents cannot contain CDATA sections.", "NotSupportedError");
             if (data.includes("]]>"))
                 throw new DOMException("CDATA section data cannot contain \"]]>\".", "InvalidCharacterError");
-            return wrap(__dom_create_cdata(data, nodeIds.get(this)));
+            return wrapForDocument(this, __dom_create_cdata(data, nodeIds.get(this)));
         }
         // DOM #dom-document-createprocessinginstruction and #concept-pi-initialize:
         // the target must match XML's Name production and data must not
         // contain "?>".
         createProcessingInstruction(target, data) {
+            documentReceiver(this);
             if (arguments.length < 2) throw new TypeError("createProcessingInstruction requires 2 arguments");
-            return wrap(processingInstructionId(nodeIds.get(this),target,data));
+            return wrapForDocument(this, processingInstructionId(nodeIds.get(this),target,data));
         }
         // DOM #dom-document-createattribute: a detached Attr of this document.
         createAttribute(localName) {
+            const state = documentState(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
             localName = domString(localName);
             if (!VALID_ATTRIBUTE_LOCAL_NAME.test(localName))
                 throw new DOMException("The name is not a valid attribute local name.", "InvalidCharacterError");
-            if (this.contentType === "text/html") localName = asciiLower(localName);
+            if (documentContentType(this, state) === "text/html") localName = asciiLower(localName);
             return createAttrNode(this, null, null, null, localName, "");
         }
         // DOM #dom-document-createattributens.
         createAttributeNS(namespace, qualifiedName) {
+            documentReceiver(this);
             if (arguments.length < 2) throw new TypeError("2 arguments required");
             const extracted = validateAndExtractElementName(namespace == null ? null : domString(namespace),
                 domString(qualifiedName), "attribute");
@@ -22446,6 +22517,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // fragment; postponing upgrade until insertion lets those own properties
         // shadow the component's reactive prototype setters forever.
         importNode(n, options = false) {
+            documentReceiver(this);
             if (arguments.length < 1) throw new TypeError("Failed to execute 'importNode': 1 argument required");
             nodeArgument(n, "importNode", 1);
             // Web IDL: `(boolean or ImportNodeOptions) options = false`; null
@@ -22471,8 +22543,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (attr) return createAttrNode(this, null, attr.namespace, attr.prefix, attr.localName, attrValue(attr));
             // Step 7: clone into this Document. Cloning creates fresh script
             // elements, whose force-async flag starts true.
-            const clone = wrap(__dom_clone(nodeIds.get(n), subtree, nodeIds.get(this), registryCode(registry)));
-            if (clone instanceof HTMLScriptElement) internalsFor(clone).trustForceAsync = true;
+            const clone = wrapForDocument(this, __dom_clone(nodeIds.get(n), subtree, nodeIds.get(this), registryCode(registry)));
+            if (isElementOf(clone, HTML_NS, "script")) internalsFor(clone).trustForceAsync = true;
             // The clone has completed the whole subtree now, matching the
             // clone algorithm's reaction boundary: constructors run in tree
             // order, against the complete clone, but connectedCallback waits
@@ -22484,38 +22556,46 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM Standard ParentNode methods. Document used to inherit these
         // from Node; keep its own implementation now that CharacterData no
         // longer exposes selector methods.
-        querySelector(s) { return wrapQueryResult(__dom_query(nodeIds.get(this), String(s), true)); }
-        querySelectorAll(s) { return wrapQueryResults(this, __dom_query(nodeIds.get(this), String(s), false)); }
+        querySelector(s) { documentReceiver(this); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(s), true)); }
+        querySelectorAll(s) { documentReceiver(this); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(s), false)); }
         getElementsByTagName(t) {
+            documentReceiver(this);
             if (!arguments.length) throw new TypeError("getElementsByTagName requires a name");
             return tagNameCollection(this, domString(t));
         }
         getElementsByTagNameNS(namespace, name) {
+            documentReceiver(this);
             if (arguments.length < 2) throw new TypeError("getElementsByTagNameNS requires two arguments");
             return tagNameCollection(this, domString(name), namespace == null ? null : domString(namespace));
         }
         getElementsByClassName(names) {
+            documentReceiver(this);
             if (!arguments.length) throw new TypeError("getElementsByClassName requires class names");
             return classNameCollection(this, domString(names));
         }
         // DOM #dom-document-createtreewalker / #dom-document-createnodeiterator:
         // root is a required Node.
         createTreeWalker(root, whatToShow = undefined, filter = null) {
+            documentReceiver(this);
             nodeArgument(root, "createTreeWalker", 1);
             const [show, nodeFilter] = traversalArguments(whatToShow, filter);
             return createTreeWalker(root, show, nodeFilter);
         }
         createNodeIterator(root, whatToShow = undefined, filter = null) {
+            documentReceiver(this);
             nodeArgument(root, "createNodeIterator", 1);
             const [show, nodeFilter] = traversalArguments(whatToShow, filter);
             return createNodeIterator(root, show, nodeFilter);
         }
         createDocumentFragment() {
-            return wrapCreatedNode(DocumentFragment, __dom_create_fragment(nodeIds.get(this)));
+            const state = documentState(this);
+            const id = __dom_create_fragment(nodeIds.get(this));
+            return state.documentRealm === g ? wrapCreatedNode(DocumentFragment, id) :
+                trustOf(state.documentRealm).wrapNode(id);
         }
         // DOM #dom-document-createrange: a new live range with (this, 0) as
         // its start and end.
-        createRange() { return newRangeFor(this, this, 0, this, 0); }
+        createRange() { documentReceiver(this); return newRangeFor(this, this, 0, this, 0); }
         getElementById(elementId) {
             documentReceiver(this);
             if (!arguments.length) throw new ReceiverTypeError("getElementById requires an id");
@@ -22528,24 +22608,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // CSSOM View §5: force canonical layout and select boxes in topmost-first
         // paint order, after transforms, clips, scrolling, and pointer-events.
-        elementFromPoint(x, y) { return documentElementFromPoint(this, x, y, arguments.length); }
-        elementsFromPoint(x, y) { return documentElementsFromPoint(this, x, y, arguments.length); }
+        elementFromPoint(x, y) { documentReceiver(this); return documentElementFromPoint(this, x, y, arguments.length); }
+        elementsFromPoint(x, y) { documentReceiver(this); return documentElementsFromPoint(this, x, y, arguments.length); }
         createEvent(type) {
+            documentReceiver(this);
             if (arguments.length < 1) throw new TypeError("createEvent requires an interface name");
             return createEventForDocument(type);
         }
         hasFocus() { return documentHasFocus(this); }
-        // A TRust document is always a visible, focused, non-prerendering
-        // foreground page. SPAs routinely DEFER heavy rendering until
-        // `visibilityState === "visible"` (or skip work while `prerendering`),
-        // so leaving these undefined makes such pages wait forever for a state
-        // they never see. (YouTube's kevlar gates feed work on visibility.)
         // HTML #dom-document-visibilitystate / #dom-document-hidden.
         get visibilityState() { return visibilityStateOf(this); }
         get hidden() { return visibilityStateOf(this) === "hidden"; }
-        get prerendering() { return false; }
+        get prerendering() { documentReceiver(this); return false; }
         get wasDiscarded() { return wasDiscardedOf(this); }
-        get visibilityStates() { return ["visible"]; }
+        get visibilityStates() { documentReceiver(this); return ["visible"]; }
     }
 
     // HTML child navigables have distinct Documents and Window Realms. Their
@@ -22554,9 +22630,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the Document boundary, never at the embedding iframe element.
     function createFrameDocument(frameEl) {
         const id = __dom_frame_document(nodeIds.get(frameEl));
-        const document = documentWrapper(id, FrameDocument.prototype);
+        const document = documentWrapper(id, Document.prototype);
         cookieDocuments.set(document, [nodeIds.get(frameEl), Number(cfg.hostSettingsContext) || 0, !!cfg.cookieOpaque, String(cfg.url)]);
         internalsFor(document).frame = frameEl;
+        internalsFor(document).allowShadowRoots = true;
         // HTML #current-document-readiness belongs to this Document,
         // including after its navigable replaces it with another one.
         internalsFor(document).documentReadiness = internalsFor(frameEl).trustReadyState || "complete";
@@ -22573,80 +22650,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // document-scoped operations, while __frame retains the navigable/viewport owner.
         return rememberWrapper(id, document);
     }
-    class FrameDocument extends Document {
-        get defaultView() {
-            if (internalsFor(this).destroyed) return null;
-            return trust.__activeFrame === internalsOf(this).frame ? g : containerWindow(internalsOf(this).frame);
-        }
-        get readyState() { return internalsFor(this).documentReadiness || "complete"; }
-        // HTML #document.title.
-        get title() { return __dom_document_title(nodeIds.get(this)); }
-        set title(value) { setDocumentTitle(this, String(value)); }
-        get URL() { return documentURLs.get(this); }
-        get documentURI() { return this.URL; }
-        get referrer() { return documentReferrers.get(this) || ""; }
-        get lastModified() { return lastModifiedString(this); }
-        // Parent-side access must use this child document's base rather than
-        // the currently active page scope.
-        get baseURI() {
-            return baseForDocument(this);
-        }
-        get [Symbol.toStringTag]() { return "HTMLDocument"; }
-        get currentScript() {
-            const script = typeof trust.currentScript === "number" ? wrap(trust.currentScript) : null;
-            return script && frameOwnerForNode(script) === internalsOf(this).frame ? script : null;
-        }
-        // DOM #concept-node-document is established before custom-element constructors run.
-        // Invoke the ordinary Document algorithm with this native child Document, never the
-        // top Document: detached nodes and their shadow roots already belong to this realm.
-        createElement(t) { return Document.prototype.createElement.apply(this, arguments); }
-        createElementNS(namespace, qualifiedName) {
-            return Document.prototype.createElementNS.apply(this, arguments);
-        }
-        createTextNode(s) { return Document.prototype.createTextNode.apply(this, arguments); }
-        createComment(s) { return Document.prototype.createComment.apply(this, arguments); }
-        createAttribute(n) { return Document.prototype.createAttribute.apply(this, arguments); }
-        createAttributeNS(ns, n) { return Document.prototype.createAttributeNS.apply(this, arguments); }
-        createDocumentFragment() { return Document.prototype.createDocumentFragment.call(this); }
-        // DOM §4.5: clone into this Document, preserving the requested
-        // subtree and applying this realm's fallback custom-element registry.
-        // The native arena is shared, but the Document operation and reaction
-        // boundary are identical to the top-level implementation.
-        importNode(node, options) { return Document.prototype.importNode.call(this, node, options); }
-        createEvent(t) { return wrap(topDocumentId).createEvent(t); }
-        // DOM #dom-document-createrange: a new live range with (this, 0) as
-        // its start and end.
-        createRange() { return newRangeFor(this, this, 0, this, 0); }
-        // DOM §4.5: traversal objects are created by every Document, not only
-        // the top-level one. The traverser's root can be any node in this
-        // nested document; its whatToShow/filter state is retained verbatim.
-        createTreeWalker(root, whatToShow = undefined, filter = null) {
-            nodeArgument(root, "createTreeWalker", 1);
-            const [show, nodeFilter] = traversalArguments(whatToShow, filter);
-            return createTreeWalker(root, show, nodeFilter);
-        }
-        createNodeIterator(root, whatToShow = undefined, filter = null) {
-            nodeArgument(root, "createNodeIterator", 1);
-            const [show, nodeFilter] = traversalArguments(whatToShow, filter);
-            return createNodeIterator(root, show, nodeFilter);
-        }
-        elementFromPoint(x, y) { return documentElementFromPoint(this, x, y, arguments.length); }
-        elementsFromPoint(x, y) { return documentElementsFromPoint(this, x, y, arguments.length); }
-        addEventListener(type, fn, options) { return Reflect.apply(EventTarget.prototype.addEventListener, this, arguments); }
-        removeEventListener(type, fn, options) { return Reflect.apply(EventTarget.prototype.removeEventListener, this, arguments); }
-        dispatchEvent(ev) { return dispatchEventSteps(this, ev, arguments.length); }
-        hasFocus() { return documentHasFocus(this); }
-    }
-    Object.defineProperty(FrameDocument.prototype, "constructor", {
-        value: Document, configurable: true, writable: true,
-    });
-    // HTML #dom-document-defaultview: the WindowProxy belongs to the
-    // browsing context even after the active Window is replaced.
-    const frameView = Object.getOwnPropertyDescriptor(FrameDocument.prototype, "defaultView").get;
-    Object.defineProperty(FrameDocument.prototype,"defaultView",{configurable:true,enumerable:true,
+    // HTML #dom-document-currentscript. An inactive or detached
+    // Document has its own (initially null) slot. In the single-Realm
+    // fallback, the active frame still selects its own script.
+    trust.scriptForDocument = function (document) {
+        if (typeof trust.currentScript !== "number") return null;
+        const script = wrap(trust.currentScript);
+        if (document === g.document) return script;
+        const frame = internalsOf(document).frame;
+        return frame && script && frameOwnerForNode(script) === frame ? script : null;
+    };
+    // HTML #dom-document-defaultview. Retrieve the browsing context
+    // from the receiver. Present its WindowProxy in the caller's Realm.
+    trust.viewForDocument = function (document) {
+        const state = internalsOf(document);
+        if (state.destroyed) return null;
+        if (state.frame) return trust.__activeFrame === state.frame ? g : containerWindow(state.frame);
+        return nodeIds.get(document) === topDocumentId ? g : null;
+    };
+    Object.defineProperty(Document.prototype, "defaultView", {configurable:true, enumerable:true,
         get: makeCallbackAPI((entry, self) => {
-            const value = messageApply(frameView, self, []);
-            if (!value || !entry || entry === g) return value;
+            const realm = documentState(self).documentRealm;
+            const value = trustOf(realm).viewForDocument(self);
+            if (!value || !entry || entry === realm) return value;
             const owner = trustOf(entry);
             return owner ? owner.windowProxyFor(value) : value;
         }, "get defaultView", 0)});
@@ -22899,7 +22925,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function openInactiveDocument(doc) {
         const id = nodeIds.get(doc), flags = internalsFor(doc);
         const token = flags.writerToken || {__proto__:null};
-        const targets = __dom_buffered_parser_open(id, false, token, !!(flags.allowShadowRoots || flags.frame));
+        const targets = __dom_buffered_parser_open(id, false, token, !!flags.allowShadowRoots);
         if (!targets) return null;
         flags.writerToken = token;
         flags.writerGeneration = (flags.writerGeneration || 0) + 1;
@@ -23014,7 +23040,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
         const rawCurrent = trust.currentScript;
         const script = typeof rawCurrent === "number" ? wrap(rawCurrent) : null;
-        const ownerFrame = doc instanceof FrameDocument ? internalsOf(doc).frame : null;
+        const ownerFrame = internalsOf(doc).frame || null;
         if (script && script.localName === "script" && internalsFor(script).trustForceAsync !== true &&
             frameOwnerForNode(script) === ownerFrame && script.parentNode) {
             const parent = script.parentNode;
@@ -23897,8 +23923,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return constructedNode(proto, __dom_create_fragment(nodeIds.get(g.document)));
         }
         get [Symbol.toStringTag]() { return "DocumentFragment"; }
-        querySelector(s) { return wrapQueryResult(__dom_query(nodeIds.get(this), String(s), true)); }
-        querySelectorAll(s) { return wrapQueryResults(this, __dom_query(nodeIds.get(this), String(s), false)); }
+        querySelector(s) { if (nodeTypeOf(this) !== 11) throw new ReceiverTypeError("Illegal invocation"); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResult(__dom_query(nodeIds.get(this), idlDOMString(s), true)); }
+        querySelectorAll(s) { if (nodeTypeOf(this) !== 11) throw new ReceiverTypeError("Illegal invocation"); if (!arguments.length) throw new ReceiverTypeError("Missing selector"); return wrapQueryResults(this, __dom_query(nodeIds.get(this), idlDOMString(s), false)); }
 
 
     }
@@ -24266,25 +24292,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class ShadowRoot extends DocumentFragment {
         constructor() { throw new ReceiverTypeError("Illegal constructor"); }
         get [Symbol.toStringTag]() { return "ShadowRoot"; }
-        get host() { return internalsFor(this).host || null; }
-        get mode() { return internalsFor(this).mode || "open"; }
-        get delegatesFocus() { return !!internalsFor(this).delegatesFocus; }
-        get serializable() { return !!internalsFor(this).serializable; }
-        get clonable() { return !!internalsFor(this).clonable; }
-        get slotAssignment() { return internalsFor(this).slotAssignment || "named"; }
+        get host() { shadowReceiver(this); return internalsFor(this).host || null; }
+        get mode() { shadowReceiver(this); return internalsFor(this).mode || "open"; }
+        get delegatesFocus() { shadowReceiver(this); return !!internalsFor(this).delegatesFocus; }
+        get serializable() { shadowReceiver(this); return !!internalsFor(this).serializable; }
+        get clonable() { shadowReceiver(this); return !!internalsFor(this).clonable; }
+        get slotAssignment() { shadowReceiver(this); return internalsFor(this).slotAssignment || "named"; }
         // DOM #dom-documentorshadowroot-customelementregistry.
         get customElementRegistry() {
+            shadowReceiver(this);
             const id = nodeIds.get(this);
             if (id === undefined) throw new TypeError("Illegal invocation");
             return registryFromCode(__dom_custom_registry("shadow", id, null), nodeDocumentForRegistry(this));
         }
-        get activeElement() { return activeElementFor(this); }
-        get innerHTML() { return fragmentMarkup(__dom_inner_html(nodeIds.get(this))); }
+        get activeElement() { return activeElementOf(this, nodeDocumentForRegistry(shadowReceiver(this))); }
+        get innerHTML() { shadowReceiver(this); return fragmentMarkup(__dom_inner_html(nodeIds.get(this))); }
         set innerHTML(v) {
             legacyInnerHTML(this,v,"ShadowRoot");
         }
-        get adoptedStyleSheets() { return adoptedArray(this); }
-        set adoptedStyleSheets(v) { setAdoptedArray(this, v); }
+        get adoptedStyleSheets() { shadowReceiver(this); return adoptedArray(this); }
+        set adoptedStyleSheets(v) { shadowReceiver(this); setAdoptedArray(this, v); }
         // getElementById, querySelector() and the other ParentNode and
         // NonElementParentNode members are DocumentFragment's (DOM
         // #interface-shadowroot inherits them).
@@ -26732,7 +26759,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function createAttrNode(document, element, namespace, prefix, localName, value) {
-        const attr = Object.create(Attr.prototype);
+        const realm = internalsOf(document).documentRealm;
+        if (realm && realm !== g)
+            return trustOf(realm).createAttrNode(document, element, namespace, prefix, localName, value);
+        const attr = createNodeObject(Attr.prototype);
         internalsFor(attr).attrNode = {document, element, namespace, prefix, localName,
             qualifiedName: prefix === null ? localName : prefix + ":" + localName, value};
         return attr;
@@ -31059,13 +31089,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // values; without one it is "" and setting does nothing.
     Object.defineProperty(g.Document.prototype, "dir", {
         get() {
-            const root = this.documentElement;
-            return root && root.namespaceURI === HTML_NS && root.localName === "html"
-                ? knownDirection(root.getAttribute("dir")) : "";
+            const root = documentPart(this, 0);
+            return root && isElementOf(root, HTML_NS, "html") ? knownDirection(reflectedValue(root, "dir")) : "";
         },
         set(value) {
-            const root = this.documentElement;
-            if (root && root.namespaceURI === HTML_NS && root.localName === "html") root.setAttribute("dir", `${value}`);
+            documentReceiver(this);
+            value = idlDOMString(value);
+            const root = documentPart(this, 0);
+            if (root && isElementOf(root, HTML_NS, "html")) setReflectedValue(root, "dir", value);
         },
         enumerable: true, configurable: true,
     });
@@ -32388,6 +32419,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     windowAttributes.document = realmRootFrame ? frameDocument(realmRootFrame) : wrap(topDocumentId);
     if (!realmRootFrame) {
         documentURLs.set(windowAttributes.document, cfg.url);
+        // HTML #initialise-the-document-object / initial about:blank.
+        internalsFor(windowAttributes.document).allowShadowRoots = true;
         if (cfg.aboutBaseURL) internalsFor(windowAttributes.document).fallbackBaseURL = cfg.aboutBaseURL;
     }
     defineWindowAttribute("document", "unforgeable", () => windowAttributes.document);
@@ -32400,7 +32433,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         pointerDefine(Element.prototype,name,{value:pointerCaptureMethods[name],writable:true,enumerable:true,configurable:true});
     pointerDefine(Document.prototype, "exitPointerLock", {
         value:function exitPointerLock() {
-            if (!(this instanceof Document)) throw new TypeError("Expected a Document");
+            documentReceiver(this);
             const target = currentPointerLock();
             if (target && target.ownerDocument === this) pointerLockState.owner.releasePointerLock(true);
         }, writable:true, enumerable:true, configurable:true,
@@ -40321,8 +40354,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         installHandlerProps(C.prototype, ELEMENT_DOCUMENT_HANDLER_TYPES, object => isElementOf(object, ns));
     installHandlerProps(Document.prototype,
         ELEMENT_DOCUMENT_HANDLER_TYPES.concat(["readystatechange", "visibilitychange", "pointerlockchange", "pointerlockerror", "freeze", "resume"]), isDocumentReceiver);
-    installHandlerProps(FrameDocument.prototype,
-        ELEMENT_DOCUMENT_HANDLER_TYPES.concat(["readystatechange", "visibilitychange", "pointerlockchange", "pointerlockerror", "freeze", "resume"]), isDocumentReceiver);
     // HTML #windoweventhandlers: body and frameset elements expose the
     // Window's event handlers (the window-reflecting body element event
     // handler set maps them to the Window, see eventHandlerTarget).
@@ -41859,15 +41890,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return requestFullscreen.call(this, options);
         } }.requestFullscreen});
     installHandlerProps(Element.prototype, ["fullscreenchange", "fullscreenerror"], value => elementIdentity(value) !== undefined);
-    for (const DocumentInterface of [Document, FrameDocument]) {
-        installHandlerProps(DocumentInterface.prototype, ["fullscreenchange", "fullscreenerror"], isDocumentReceiver);
-    }
+    installHandlerProps(Document.prototype, ["fullscreenchange", "fullscreenerror"], isDocumentReceiver);
     {
         const lenient = (name, get) => Object.defineProperty(Document.prototype, name, {
             configurable: true, enumerable: true,
             get: Object.getOwnPropertyDescriptor({get [name]() { return get(documentReceiver(this)); }}, name).get,
             // [LegacyLenientSetter]: assignment is ignored.
-            set: Object.getOwnPropertyDescriptor({set [name](_) {}}, name).set,
+            set: Object.getOwnPropertyDescriptor({set [name](_) { documentReceiver(this); }}, name).set,
         });
         // #dom-document-fullscreenenabled: allowed to use the "fullscreen"
         // feature and fullscreen is supported.
@@ -41884,8 +41913,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // #dom-documentorshadowroot-fullscreenelement.
         const fullscreenElementGetter = function () {
             const root = this;
-            if (!(root instanceof Node) || (root.nodeType !== 9 && root.nodeType !== 11))
-                throw new TypeError("Illegal invocation");
+
             if (root.nodeType === 11) {
                 const host = internalsFor(root).host;
                 if (!host || !host.isConnected) return null;
@@ -41897,11 +41925,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return candidate && rootOfNode(candidate) === root ? candidate : null;
         };
         for (const Interface of [Document, ShadowRoot]) {
+            const validate = Interface === Document ? documentReceiver : shadowReceiver;
             Object.defineProperty(Interface.prototype, "fullscreenElement", {configurable: true, enumerable: true,
                 get: Object.getOwnPropertyDescriptor({get fullscreenElement() {
-                    return fullscreenElementGetter.call(this);
+                    return messageApply(fullscreenElementGetter, validate(this), []);
                 }}, "fullscreenElement").get,
-                set: Object.getOwnPropertyDescriptor({set fullscreenElement(_) {}}, "fullscreenElement").set,
+                set: Object.getOwnPropertyDescriptor({set fullscreenElement(_) { validate(this); }}, "fullscreenElement").set,
             });
         }
     }
@@ -41940,7 +41969,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     // HTML #making-entire-documents-editable:-the-designmode-idl-attribute.
     function documentReceiver(document) {
-        if (!isDocumentReceiver(document)) throw new ReceiverTypeError("Illegal invocation");
+        documentState(document);
         return document;
     }
     function designModeEnabled(document) {
@@ -42032,12 +42061,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         } }, "plugins").get},
         // HTML #dom-document-clear, #dom-document-captureevents and
         // #dom-document-releaseevents: do nothing.
-        clear: {configurable: true, enumerable: true, writable: true, value: { clear() {} }.clear},
-        captureEvents: {configurable: true, enumerable: true, writable: true, value: { captureEvents() {} }.captureEvents},
-        releaseEvents: {configurable: true, enumerable: true, writable: true, value: { releaseEvents() {} }.releaseEvents},
+        clear: {configurable: true, enumerable: true, writable: true, value: { clear() { documentReceiver(this); } }.clear},
+        captureEvents: {configurable: true, enumerable: true, writable: true, value: { captureEvents() { documentReceiver(this); } }.captureEvents},
+        releaseEvents: {configurable: true, enumerable: true, writable: true, value: { releaseEvents() { documentReceiver(this); } }.releaseEvents},
     };
     Object.defineProperties(Document.prototype, documentLegacyMembers);
-    Object.defineProperties(FrameDocument.prototype, documentLegacyMembers);
 
     // HTML #the-innertext-idl-attribute and #rendered-text-collection-steps,
     // from the computed style of each node (TRust's layout fragments do not
@@ -64716,7 +64744,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         };
         const parentNode = ["prepend", "append", "replaceChildren"], childNode = ["before", "after", "replaceWith", "remove"];
         unscopable(Element, ["slot", ...parentNode, ...childNode]);
-        unscopable(Document, parentNode);
+        unscopable(Document, [...parentNode, "fullscreen"]);
         unscopable(DocumentFragment, parentNode);
         unscopable(CharacterData, childNode);
         unscopable(DocumentType, childNode);
@@ -64840,7 +64868,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // A same-Realm child navigable's Document wrapper inherits from this
         // Document subclass, which is not itself exposed.
-        if (typeof FrameDocument === "function") enumerateMembers(FrameDocument.prototype, PROTOTYPE_SKIP);
+
         // Web IDL #js-operations (CreateBuiltinFunction(steps, length, id)),
         // #js-attributes ("get <id>" / "set <id>"), #namespace-object and
         // #js-stringifier: every operation of an interface, namespace or global
@@ -64908,7 +64936,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 (name === "console" || !engineNames.has(name)))
                 nameMembers(binding.value, true);
         }
-        if (typeof FrameDocument === "function") nameMembers(FrameDocument.prototype, false);
+
         // The global's own operations and attributes, but not its interface
         // objects, namespaces or ECMAScript globals.
         for (const name of ownNames(globalThis)) {
