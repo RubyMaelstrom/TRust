@@ -1937,9 +1937,9 @@ pub(crate) fn worker_prelude() -> &'static str {
                  delete globalThis.__bitmap_api; delete globalThis.__sc_bitmap_codec;\n\
                  __port_api.setCanvases(__canvas_api.offscreenCodec); __sc_canvas_codec(__canvas_api.offscreenCodec);\n\
                  delete globalThis.__canvas_api; delete globalThis.__sc_canvas_codec;\n\
-                 __sc_crypto_codec(__crypto_key_api);\n\
+                 __sc_platform_codecs(__crypto_key_api, __file_api);\n\
                  __html_events_ports(__port_api.state); delete globalThis.__html_events_ports;\n\
-                 delete globalThis.__crypto_key_api; delete globalThis.__sc_crypto_codec;\n\
+                 delete globalThis.__crypto_key_api; delete globalThis.__sc_platform_codecs;\n\
                  (function (control) {{\n\
                  \x20   control.installBindings(__port_api);\n\
                  \x20   control.privateResponseEnded = __fetch_api.privateResponseEnded;\n\

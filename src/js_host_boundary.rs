@@ -1,6 +1,8 @@
 //! Canonical engine-neutral TRust JavaScript host-boundary signatures.
 
 pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
+    ("__clone_object_brand", 1),
+    ("__clone_stack_frames", 1),
     ("__image_data_slots", 1),
     ("__image_binding", 2),
     ("__image_bitmap_binding", 3),

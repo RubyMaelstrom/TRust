@@ -20587,6 +20587,8 @@ macro_rules! host_functions {
 
 host_functions! {
     ("__message_port_binding", 3, message_port_host::call, []),
+    ("__clone_object_brand", 1, host_clone_object_brand, []),
+    ("__clone_stack_frames", 1, host_clone_stack_frames, []),
     ("__image_data_slots", 1, host_image_data_slots, []),
     ("__image_binding", 2, image_host::call, [1]),
     ("__image_bitmap_binding", 3, image_bitmap_host::call, []),
@@ -20940,6 +20942,64 @@ fn shared_slot<'s>(
         *slot(state) = Some(handle);
     }
     candidate
+}
+
+/// HTML #structuredserializeinternal dispatches on ECMAScript internal
+/// slots, even on foreign objects with arbitrary prototypes. Reserve null
+/// for the common ordinary case (including JS-backed platform objects) and
+/// undefined for values the algorithm must reject without touching them.
+fn host_clone_object_brand<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    use trust_js::embed::ObjectBrand as Brand;
+    let name = match args.first().and_then(|v| ctx.object_brand(v)) {
+        Some(Brand::Ordinary) => return Ok(Value::Null),
+        Some(Brand::Array) => "Array",
+        Some(Brand::Boolean) => "Boolean",
+        Some(Brand::Number) => "Number",
+        Some(Brand::String) => "String",
+        Some(Brand::BigInt) => "BigInt",
+        Some(Brand::Date) => "Date",
+        Some(Brand::RegExp) => "RegExp",
+        Some(Brand::Map) => "Map",
+        Some(Brand::Set) => "Set",
+        Some(Brand::Error) => "Error",
+        Some(Brand::ArrayBuffer) => "ArrayBuffer",
+        Some(Brand::SharedArrayBuffer) => "SharedArrayBuffer",
+        Some(Brand::TypedArray {
+            length_tracking: true,
+        }) => "TypedArrayAuto",
+        Some(Brand::TypedArray { .. }) => "TypedArray",
+        Some(Brand::DataView {
+            length_tracking: true,
+        }) => "DataViewAuto",
+        Some(Brand::DataView { .. }) => "DataView",
+        _ => return Ok(Value::Undefined),
+    };
+    Ok(ctx.str(name))
+}
+
+/// HTML #structuredserializeinternal / #structureddeserialize [[Stack]].
+/// The implementation-defined frame suffix is independent of the name
+/// and message properties. A disabled stack is represented by null.
+fn host_clone_stack_frames<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let Some(error) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    if let Some(frames) = args.get(1) {
+        ctx.set_error_stack_frames(error, frames.as_text().as_deref().map(Into::into));
+        Ok(Value::Undefined)
+    } else {
+        Ok(ctx
+            .error_stack_frames(error)
+            .map_or(Value::Null, |s| ctx.str(s)))
+    }
 }
 
 fn host_image_data_slots<'s>(
@@ -29345,6 +29405,8 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
     engine.define_global("__geometry_bind", 2, geometry_host::bind);
     engine.define_global("__message_port_binding", 3, message_port_host::call);
     engine.op_state().register_gc::<HostState>();
+    engine.define_global("__clone_object_brand", 1, host_clone_object_brand);
+    engine.define_global("__clone_stack_frames", 1, host_clone_stack_frames);
     engine.define_global("__image_data_slots", 1, host_image_data_slots);
     engine.define_global("__image_binding", 2, image_host::call);
     engine.define_global("__image_bitmap_binding", 3, image_bitmap_host::call);
@@ -55491,7 +55553,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 318, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 320, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -63959,6 +64021,11 @@ mod tests {
                 .unwrap();
                 continue;
             }
+            // Workers service message ports separately from platform tasks.
+            if worker && string_value(engine, "String(__wkr.hasPortTask())") == "true" {
+                eval(engine, "__wkr.runPortTask()", "port task").unwrap();
+                continue;
+            }
             if string_value(engine, &format!("String({tick})")) != "true" {
                 break;
             }
@@ -71901,6 +71968,39 @@ mod tests {
         platform_fixture_in_window_and_secure_worker(
             "IndexedDB private records",
             include_str!("fixtures/indexed_db_private_records.mjs"),
+        );
+    }
+
+    #[test]
+    fn structured_clone_slots_and_transfers_in_windows_and_workers() {
+        platform_fixture_in_window_and_worker(
+            "structured-clone internal slots",
+            include_str!("fixtures/structured_clone_slots.mjs"),
+        );
+    }
+
+    #[test]
+    fn structured_clone_uses_receiver_intrinsics_across_realms_and_history() {
+        platform_fixture_in_window(
+            "structured-clone target realm",
+            r#"
+            const f = document.createElement("iframe");
+            document.appendChild(document.createElement("html")).appendChild(f);
+            const other = f.contentWindow;
+            const big = other.Object(42n);
+            const graph = [new Number(-0),big,new other.Boolean(false),big,new other.String("abc")];
+            const local = other.structuredClone.call(window, graph);
+            const foreign = structuredClone.call(other, graph);
+            for (const [c,r] of [[local,window],[foreign,other]]) {
+                check(c instanceof r.Array && c[0] instanceof r.Number && Object.is(c[0].valueOf(),-0) &&
+                    c[1] instanceof r.BigInt && c[2] instanceof r.Boolean && c[1] === c[3] &&
+                    c[4] instanceof r.String, "relevant Realm");
+            }
+            history.replaceState(graph, "");
+            const state = history.state;
+            check(state[2] instanceof Boolean && !state[2].valueOf() && state[1] instanceof BigInt &&
+                state[1] === state[3] && state[1] !== big, "storage cloning");
+            "#,
         );
     }
 

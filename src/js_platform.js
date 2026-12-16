@@ -38783,6 +38783,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const apply = Reflect.apply, define = Object.defineProperty, getOwn = Object.getOwnPropertyDescriptor;
         const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
         const TypeErrorCtor = TypeError, hasOwn = Object.prototype.hasOwnProperty;
+        const objectCreate = Object.create;
         // #dfn-error-names-table: the names with a legacy code.
         const CODES = {
             IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
@@ -38815,7 +38816,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 super();
                 let record = apply(weakGet, internals, [this]);
                 if (record === undefined) {
-                    record = Object.create(null);
+                    record = objectCreate(null);
                     apply(weakSet, internals, [this, record]);
                 }
                 record.domException = {name, message};
@@ -44312,16 +44313,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }, "queueMicrotask", 1);
     imageTask = g.setTimeout;
     // FinalizationRegistry and its cleanup hooks are provided by TRust JS.
-    // The HTML structured-clone algorithm — via the SAME wire codec workers
-    // use (`__sc_serialize`/`__sc_deserialize`, defined below; single source
-    // of truth). Cycles, Map/Set, ArrayBuffer/typed arrays/DataView, Date/
-    // RegExp/Error/Blob/File all round-trip; functions, symbols, and DOM
-    // nodes throw DataCloneError — the old inline clone silently copied a DOM
-    // node as a plain object (`__id` included), a wrapper aliasing a live
-    // arena node. Transfer records are consumed in this Realm, just as at a
-    // receiving Window, without queuing a message event.
+    // HTML #dom-structuredclone: serialize in the current Realm, then
+    // deserialize (including transfers) in this Window's relevant Realm.
     g.structuredClone = {structuredClone(value, options = undefined) {
-        return deserializeMessage(serializeMessage(value, options && options.transfer)).data;
+        const target = targetWindow(this);
+        if (!arguments.length) throw new ReceiverTypeError("One argument required");
+        if (options != null && typeof options !== "object" && typeof options !== "function")
+            throw new ReceiverTypeError("Expected StructuredSerializeOptions");
+        const transfer = options?.transfer;
+        if (target === g) return portAPI.clone(value, transfer);
+        return trustOf(target).deserializeMessage(serializeMessage(value, transfer)).data;
     }}.structuredClone;
     trust.oneShot = false;
     trust.tick = function () {
@@ -50543,8 +50544,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     define(FileList.prototype, iteratorSymbol, {value: Array.prototype.values, writable: true, configurable: true});
-    // The structured-clone codec deserializes a FileList through this hook.
-    slotsFor(FileList).createFileList = createFileList;
 
     // --- MIME types (local whatwg/mimesniff, #mime-type-representation) --------
     const MapCtor = Map, mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapHas = Map.prototype.has;
@@ -55650,6 +55649,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Window and Worker use the same HTML port/transfer implementation.
     g.__port_adapter = {
         slots: windowMessageSlots, EventTarget,
+        eventObject(value) { return eventTargetOwners.get(value) !== undefined || internalsOf(value).eventType !== undefined; },
         add: addL, remove: removeL,
         // A Window Realm stays eligible for messaging while its Document is
         // fully active; the host releases its channels when it is not.
@@ -55736,7 +55736,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 adapter.add(target, type, entry.listener);
             }
         }
-        function cloneError(message) { return new g.DOMException(message, "DataCloneError"); }
+        const CloneException = g.DOMException;
+        function cloneError(message) { return new CloneException(message, "DataCloneError"); }
         function sequence(value, method) {
             if ((typeof value !== "object" && typeof value !== "function") || value === null)
                 throw new TypeError("Transfer list must be a sequence");
@@ -55897,7 +55898,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             streamsAPI.setUpCrossRealmWritable(value, port, streamPortOps);
             return value;
         }
-        function serialize(value, transfer, sourcePort, targetPort) {
+        function serialize(value, transfer, sourcePort, targetPort, local = false) {
             // optionsTransfer already performed Web IDL sequence conversion.
             // Its private List must not invoke an author iterator a second time.
             const list = transfer === undefined ? [] : apply(weakHas, convertedLists, [transfer]) ? transfer : sequence(transfer);
@@ -55914,8 +55915,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     apply(mapSet, bitmapIndices, [item, apply(mapSize, bitmapIndices, [])]);
                     append(records, {__proto__:null, item, bitmap});
                 } else if (canvas) {
-                    // HTML #structuredserializewithtransfer step 5.4.
-                    canvasCodec.check(canvas);
                     apply(mapSet, canvasIndices, [item, apply(mapSize, canvasIndices, [])]);
                     append(records, {__proto__:null, item, canvas});
                 } else if (slot) {
@@ -55933,7 +55932,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             // HTML #structuredserializewithtransfer: visit the graph before detaching
             // anything. Exceptions in author getters leave the transfer list untouched.
-            const wire = encode(value, false, indices, bufferIndices, bitmapIndices, streamIndices, canvasIndices),
+            const wire = encode(value, false, indices, bufferIndices, bitmapIndices, streamIndices, canvasIndices, local),
                 ports = [], buffers = [], bitmaps = [];
             const streams = [], canvases = [];
             let doomed = false;
@@ -55944,6 +55943,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 } else if (record.bitmap) {
                     append(bitmaps, encode(bitmapCodec.transfer(record.item)));
                 } else if (record.canvas) {
+                    // Check [[Detached]] after graph serialization, which
+                    // can itself detach a transferable or throw.
+                    canvasCodec.check(record.canvas);
                     append(canvases, canvasCodec.transfer(record.item));
                 } else if (record.slot) {
                     const slot = record.slot;
@@ -55956,7 +55958,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     slot.id = 0;
                     slot.detached = true;
                 } else {
-                    try { append(buffers, encode(apply(transferBuffer, record.item, []))); }
+                    try {
+                        const moved = apply(transferBuffer, record.item, []);
+                        append(buffers, local ? moved : encode(moved));
+                    }
                     catch (_) { throw cloneError("ArrayBuffer cannot be transferred"); }
                 }
             }
@@ -55967,19 +55972,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (list) for (let i = 0; i < list.length; i++) append(result, convert(list[i]));
             return result;
         }
-        function deserialize(packet) {
+        function deserialize(packet, local = false) {
             const ports = mapList(packet.ports, key => {
                 const id = native("receive", key);
                 if (!id) throw cloneError("MessagePort transfer is no longer available");
                 return new MessagePort(token, id);
             });
-            const buffers = mapList(packet.buffers, wire => decode(wire));
+            const buffers = local ? packet.buffers : mapList(packet.buffers, wire => decode(wire));
             const bitmaps = mapList(packet.bitmaps, wire => bitmapCodec.receive(decode(wire)));
             // HTML #structureddeserializewithtransfer: every transferred value,
             // a stream included, is created before the serialized graph.
             const streams = mapList(packet.streams, receiveStream);
             const canvases = mapList(packet.canvases, key => canvasCodec.receive(key));
-            return { data: decode(packet.wire, ports, buffers, bitmaps, streams, canvases), ports };
+            return { data: decode(packet.wire, ports, buffers, bitmaps, streams, canvases, local), ports };
         }
         class MessagePort extends adapter.EventTarget {
             constructor(key, id) {
@@ -56134,7 +56139,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const name of ["name", "postMessage", "close"])
             define(BroadcastChannel.prototype, name, {enumerable: true});
         define(g, "BroadcastChannel", {value: BroadcastChannel, writable: true, configurable: true});
-        g.__message_port_brand = state;
+        // Neither the globals, ports and channels in the message slot
+        // map nor Event/EventTarget instances are [Serializable]. A
+        // transferred port is already in the serialization memory.
+        g.__sc_messaging_object = value => value === g ||
+            apply(weakGet, adapter.slots, [value]) !== undefined || adapter.eventObject(value);
         g.__port_api = {
             state,
             setCodec(serialize, deserialize) { encode = serialize; decode = deserialize; },
@@ -56142,6 +56151,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             setStreams(api) { streamsAPI = api; },
             setCanvases(api) { canvasCodec = api; },
             serialize, serializeList, deserialize, optionsTransfer, stringify,
+            // In the same Realm the serialized Records can stay in
+            // memory. Keep the full transfer algorithm and never send
+            // these local records to persistence or to another Realm.
+            clone(value, transfer) {
+                if (transfer === undefined)
+                    return decode(encode(value, false, null, null, null, null, null, true),
+                        null, null, null, null, null, true);
+                return deserialize(serialize(value, transfer, undefined, undefined, true), true).data;
+            },
             hasTask() { return native("has"); },
             runTask() {
                 const task = native("take");
@@ -56186,6 +56204,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     delete g.__port_api;
     function portState(value) { return portAPI.state(value); }
     const serializeMessage = portAPI.serialize, deserializeMessage = portAPI.deserialize;
+    trust.deserializeMessage = deserializeMessage;
     trust.hasPortMessageTask = portAPI.hasTask;
     trust.runPortMessageTask = portAPI.runTask;
     trust.hasPostedMessageTask = function () { return messageTasks.length > 0; };
@@ -56982,7 +57001,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const create = Object.create, define = Object.defineProperty, keysOf = Object.keys;
     const own = Object.prototype.hasOwnProperty, isArray = Array.isArray;
     const ArrayCtor = Array, MapCtor = Map, SetCtor = Set, DateCtor = Date, RegExpCtor = RegExp;
-    const DataViewCtor = DataView, BigIntCtor = BigInt, ErrorCtor = Error;
+    const DataViewCtor = DataView, BigIntCtor = BigInt, ObjectCtor = Object;
+    const primitiveValue = {__proto__:null, Boolean:Boolean.prototype.valueOf, Number:Number.prototype.valueOf,
+        String:String.prototype.valueOf, BigInt:BigInt.prototype.valueOf};
+    const errorTypes = {__proto__:null, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError};
     const mapGet = Map.prototype.get, mapSet = Map.prototype.set, mapHas = Map.prototype.has;
     const mapEach = Map.prototype.forEach, setEach = Set.prototype.forEach, setAdd = Set.prototype.add;
     const dateTime = Date.prototype.getTime, bigintString = BigInt.prototype.toString;
@@ -56991,24 +57013,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const append = (array, value) => put(array, array.length, value);
     const ownSlot = (record, name) => record && apply(own, record, [name]) ? record[name] : undefined;
     const codecSlotsMap = __platform_slots("internals", new WeakMap());
-    function codecSlots(object) {
-        // Internal slots shared with the platform, in Window and Worker realms.
-        const map = codecSlotsMap;
-        let record = apply(weakGet, map, [object]);
-        if (record === undefined) {
-            record = create(null);
-            if ((typeof object === "object" && object !== null) || typeof object === "function")
-                apply(weakSet, map, [object, record]);
-        }
-        return record;
-    }
+    const codecNodeIds = __platform_slots("nodes", new WeakMap());
         // HTML ImageData / Web IDL buffer sources, overload resolution and dictionary conversion.
         // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#imagedata
         // The shared codec block installs the same interface in Window and Worker realms.
         const apply = Reflect.apply;
         const descriptor = Object.getOwnPropertyDescriptor;
-        const mapSize = descriptor(MapCtor.prototype, "size").get;
-        const setSize = descriptor(SetCtor.prototype, "size").get;
         const regexpSource = descriptor(RegExpCtor.prototype, "source").get;
         const regexpFlags = [];
         for (const pair of [["hasIndices","d"],["global","g"],["ignoreCase","i"],["multiline","m"],
@@ -57052,10 +57062,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         G.__sc_canvas_codec = api => { canvasCodec = api; };
         // #cryptokey-interface serialization steps; the CRYPTO block's API
         // arrives through this bootstrap-only rendezvous.
-        let cryptoKeyCodec;
-        G.__sc_crypto_codec = api => { cryptoKeyCodec = api; };
-        const messagePortBrand = G.__message_port_brand;
-        delete G.__message_port_brand;
+        let cryptoKeyCodec, fileCodec;
+        G.__sc_platform_codecs = (crypto, file) => { cryptoKeyCodec = crypto; fileCodec = file; };
+        const messagingObject = G.__sc_messaging_object;
+        delete G.__sc_messaging_object;
         // Bootstrap-only rendezvous with the self-contained Wasm binding below.
         // Author code cannot replace the captured serializers or constructor.
         let wasmClone;
@@ -57151,42 +57161,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const TYPED = {__proto__:null, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
             Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array};
         function dce(what) {
-            try { return new (G.DOMException || Error)(what + " could not be cloned.", "DataCloneError"); }
-            catch (e) { var er = new Error(what + " could not be cloned."); er.name = "DataCloneError"; return er; }
+            return new PlatformException(what + " could not be cloned.", "DataCloneError");
         }
-        // A Blob/File's true bytes as a latin1 string: string parts UTF-8,
-        // BufferSource parts raw, nested blobs recursed — so a binary Blob
-        // survives postMessage instead of arriving empty. Self-contained
-        // (the codec runs in both the page and worker realms).
-        function blobBytes(b) {
-            var parts = codecSlots(b).parts || [], out = "", i, j, n, v, p;
-            for (i = 0; i < parts.length; i++) {
-                p = parts[i];
-                // Byte parts are read through the intrinsic accessors, which
-                // author code cannot replace (Web IDL #dfn-get-buffer-source-copy).
-                if (typeof p === "string") { v = new G.TextEncoder().encode(p); for (j = 0, n = apply(typedLength, v, []); j < n; j++) out += String.fromCharCode(v[j]); }
-                else if (p instanceof ArrayBuffer) { v = new Uint8Array(p); for (j = 0, n = apply(typedLength, v, []); j < n; j++) out += String.fromCharCode(v[j]); }
-                else if (apply(typedName, p, []) !== undefined) {
-                    v = new RawBytes(apply(typedBuffer, p, []), apply(typedOffset, p, []), apply(typedBytes, p, []));
-                    for (j = 0, n = apply(typedLength, v, []); j < n; j++) out += String.fromCharCode(v[j]);
-                }
-                // File API #serialization-steps copy the byte sequence: a
-                // selected file's range is read now (in the page realm, which
-                // installed the read closure); a failed read is not cloneable.
-                else if (p && codecSlots(p).hostFile) out += codecSlots(p).hostFile.read(codecSlots(p).hostFile);
-                else if (p && codecSlots(p).parts) out += blobBytes(p);
-            }
-            return out;
-        }
-        // The decode side: rebuild the bytes as a Uint8Array part (a string
-        // part would be re-UTF-8'd by the byte-faithful Blob readers).
+        // Read pre-base64 Blob and File records left in persistent stores.
+        const charCode = String.prototype.charCodeAt;
         function blobPart(s) {
-            var u = new Uint8Array(s.length);
-            for (var i = 0; i < s.length; i++) u[i] = s.charCodeAt(i) & 0xff;
-            return u;
+            const bytes = new RawBytes(s.length);
+            for (let i = 0; i < s.length; i++) bytes[i] = apply(charCode, s, [i]);
+            return bytes;
         }
-        function enc(value, heap, seen, forStorage) {
-            var t = typeof value;
+        function enc(value, memory) {
+            const t = typeof value;
             if (value === undefined) return ["u"];
             if (value === null) return ["z"];
             if (t === "boolean") return ["b", value];
@@ -57201,42 +57186,133 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (t === "bigint") return ["bi", apply(bigintString, value, [])];
             if (t === "symbol") throw dce("A Symbol");
             if (t === "function") throw dce("A function");
+            const {seen, heap} = memory;
             if (apply(mapHas, seen, [value])) return ["r", apply(mapGet, seen, [value])];
             var idx = heap.length;
             append(heap, 0);
             apply(mapSet, seen, [value, idx]);
-            put(heap, idx, encObj(value, heap, seen, forStorage));
+            put(heap, idx, encObj(value, memory));
             return ["r", idx];
         }
-        function encObj(v, heap, seen, forStorage) {
+        function encObj(v, memory) {
+            // HTML #structuredserializeinternal dispatches on actual
+            // internal slots, before Get or enumeration. Never probe with
+            // instanceof, a string tag or the object's public valueOf().
+            const brand = __clone_object_brand(v);
+            if (brand === undefined || brand === "SharedArrayBuffer") throw dce("The object");
+            if (brand === "Array") return propertiesOf(v, v.length, memory);
+            if (brand && primitiveValue[brand])
+                return ["Box", enc(apply(primitiveValue[brand], v, []), memory)];
+            if (brand === "Date") return ["D", enc(apply(dateTime, v, []), memory)];
+            if (brand === "RegExp") {
+                const source = apply(regexpSource, v, []);
+                let flags = "";
+                for (let i = 0; i < regexpFlags.length; i++)
+                    if (apply(regexpFlags[i][0], v, [])) flags += regexpFlags[i][1];
+                return ["R", source, flags];
+            }
+            if (brand === "Map") {
+                // HTML #structuredserializeinternal snapshots [[MapData]]
+                // before visiting entries, whose getters may mutate the Map.
+                const entries = [], serialized = [];
+                apply(mapEach, v, [(value, key) => append(entries, [key, value])]);
+                for (let i = 0; i < entries.length; i++)
+                    append(serialized, [enc(entries[i][0], memory), enc(entries[i][1], memory)]);
+                return ["M", serialized];
+            }
+            if (brand === "Set") {
+                const entries = [], serialized = [];
+                apply(setEach, v, [value => append(entries, value)]);
+                for (let i = 0; i < entries.length; i++) append(serialized, enc(entries[i], memory));
+                return ["S", serialized];
+            }
+            if (brand === "ArrayBuffer") {
+                const bytes = new RawBytes(v);
+                if (memory.local) {
+                    // Snapshot the bytes at this point, before a later
+                    // property getter can resize, mutate or detach v.
+                    const size = apply(typedBytes, bytes, []);
+                    const buffer = apply(bufferResizable, v, [])
+                        ? new RawBuffer(size, {maxByteLength: apply(bufferMaxBytes, v, [])}) : new RawBuffer(size);
+                    apply(bytesSet, new RawBytes(buffer), [bytes]);
+                    return ["Local", buffer];
+                }
+                return ["AB64", apply(bytesToBase64, bytes, []),
+                    apply(bufferResizable, v, []) ? apply(bufferMaxBytes, v, []) : null];
+            }
+            // Length-tracking views retain [[ArrayLength]]/[[ByteLength]]
+            // auto even if they happen to span exactly the current buffer.
+            if (brand === "DataView" || brand === "DataViewAuto")
+                return ["DV", enc(apply(viewBuffer, v, []), memory), apply(viewOffset, v, []),
+                    brand === "DataViewAuto" ? null : apply(viewBytes, v, [])];
+            if (brand === "TypedArray" || brand === "TypedArrayAuto")
+                return ["TA", apply(typedName, v, []), enc(apply(typedBuffer, v, []), memory),
+                    apply(typedOffset, v, []), brand === "TypedArrayAuto" ? null : apply(typedLength, v, [])];
+            const platformSlots = apply(weakGet, codecSlotsMap, [v]);
+            if (brand === "Error") {
+                const exception = ownSlot(platformSlots, "domException");
+                if (exception) {
+                    const quota = ownSlot(platformSlots, "quotaExceeded");
+                    return ["E", exception.name, exception.message, __clone_stack_frames(v), 1,
+                        quota ? [quota.quota, quota.requested] : null, null];
+                }
+                // Get(name) can throw. For message use only an own data
+                // descriptor. Do not call a stack, message or cause getter.
+                const name = v.name;
+                const type = typeof name === "string" && errorTypes[name] ? name : "Error";
+                const desc = descriptor(v, "message");
+                const message = desc && apply(own, desc, ["value"]) ? `${desc.value}` : null;
+                const stack = __clone_stack_frames(v);
+                const cause = descriptor(v, "cause");
+                return ["E", type, message, stack, 0, null, cause && apply(own, cause, ["value"])
+                    ? enc(cause.value, memory) : null];
+            }
+            if (apply(weakGet, codecNodeIds, [v]) !== undefined) throw dce("A DOM node");
+            if (platformSlots && ownSlot(platformSlots, "blob")) {
+                // File API serialization copies the byte sequence and
+                // metadata, never user-provided replacements for getters.
+                // A Blob's bytes are immutable. Local snapshots may
+                // share the private byte sequence, never the wrapper.
+                const data = fileCodec.bytes(v), type = fileCodec.type(v);
+                if (memory.local) return ["Local", fileCodec.isFile(v)
+                    ? fileCodec.createFile(data, fileCodec.name(v), type, fileCodec.lastModified(v))
+                    : fileCodec.createBlob(data, type)];
+                const bytes = apply(bytesToBase64, data, []);
+                return fileCodec.isFile(v)
+                    ? ["F64", bytes, type, fileCodec.name(v), fileCodec.lastModified(v)]
+                    : ["B64", bytes, type];
+            }
             const rectangle = rectangleState(v);
             if (rectangle === undefined) throw dce("A Proxy");
             if (rectangle) return [rectangle[0] ? "DR" : "DRO",
-                enc(rectangle[1], heap, seen, forStorage), enc(rectangle[2], heap, seen, forStorage),
-                enc(rectangle[3], heap, seen, forStorage), enc(rectangle[4], heap, seen, forStorage)];
+                enc(rectangle[1], memory), enc(rectangle[2], memory),
+                enc(rectangle[3], memory), enc(rectangle[4], memory)];
             // DOMPoint(ReadOnly), DOMQuad (sub-serializing its points) and
             // DOMMatrix(ReadOnly); a matrix's is 2D flag stays a boolean.
             const geometry = geometryCodec.state(v);
             if (geometry) {
                 const node = [geometry[0]];
                 for (let i = 1; i < geometry.length; i++)
-                    append(node, typeof geometry[i] === "boolean" ? geometry[i] : enc(geometry[i], heap, seen, forStorage));
+                    append(node, typeof geometry[i] === "boolean" ? geometry[i] : enc(geometry[i], memory));
                 return node;
             }
-            if (messagePortBrand && messagePortBrand(v)) throw dce("An untransferred MessagePort");
+            if (messagingObject(v)) throw dce("A platform object");
             if (canvasCodec && canvasCodec.state(v)) throw dce("An untransferred OffscreenCanvas");
             // HTML #structuredserializeinternal: other platform objects are not
             // serializable (DOMRectList, DOMStringList, TimeRanges, …).
-            const platformSlots = apply(weakGet, codecSlotsMap, [v]);
             // File API #filelist-section: a FileList is serializable; its
             // serialization steps serialize each of its File objects.
             if (platformSlots && ownSlot(platformSlots, "fileListFiles")) {
                 const files = [];
                 for (let i = 0; i < ownSlot(platformSlots, "fileListFiles").length; i++)
-                    append(files, enc(ownSlot(platformSlots, "fileListFiles")[i], heap, seen, forStorage));
+                    append(files, enc(ownSlot(platformSlots, "fileListFiles")[i], memory));
                 return ["FL", files];
             }
-            if (platformSlots && (ownSlot(platformSlots, "rectListItems") || ownSlot(platformSlots, "domStringList") ||
+            if (platformSlots && (ownSlot(platformSlots, "fetchResponse") || ownSlot(platformSlots, "fetchRequest") ||
+                    ownSlot(platformSlots, "fetchHeaders") || ownSlot(platformSlots, "formData") ||
+                    ownSlot(platformSlots, "fileReader") || ownSlot(platformSlots, "fileReaderSync") ||
+                    ownSlot(platformSlots, "attrNode") || ownSlot(platformSlots, "rangeBoundary") ||
+                    ownSlot(platformSlots, "rectListItems") || ownSlot(platformSlots, "domStringList") ||
                     ownSlot(platformSlots, "timeRanges") || ownSlot(platformSlots, "mediaQueryList") ||
                     ownSlot(platformSlots, "mediaQueryListEvent") || ownSlot(platformSlots, "locationObject") ||
                     ownSlot(platformSlots, "navigationSlot")))
@@ -57269,90 +57345,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     ownSlot(platformSlots, "decompressionStream")))
                 throw dce("A stream platform object");
             if (wasmClone) {
-                const module = wasmClone.serialize(v, forStorage);
+                const module = wasmClone.serialize(v, memory.forStorage);
                 if (module) return module;
             }
             const bitmap = bitmapCodec && bitmapCodec.state(v);
             if (bitmap) {
                 bitmapCodec.check(bitmap);
                 const r = bitmap.record;
-                return ["IB", enc(r[2], heap, seen, forStorage), r[0], r[1], !!r[5], r[7] || 0, !!r[8], !!r[9]];
+                return ["IB", enc(r[2], memory), r[0], r[1], !!r[5], r[7] || 0, !!r[8], !!r[9]];
             }
             const cryptoKey = cryptoKeyCodec && cryptoKeyCodec.serialize(v);
             if (cryptoKey) return ["CK", cryptoKey];
             const image = imageState(v);
-            if (image) return ["ID", enc(image.data, heap, seen, forStorage), image.width, image.height, image.colorSpace, image.pixelFormat];
-            if (G.Node && v instanceof G.Node) throw dce("A DOM node");
-            let date = false, time;
-            try { time = apply(dateTime, v, []); date = true; } catch (_) {}
-            if (date) return ["D", enc(time, heap, seen, forStorage)];
-            let regexp = false, source;
-            // ECMA-262 #sec-get-regexp.prototype.source also accepts the
-            // intrinsic prototype, which does not have [[RegExpMatcher]].
-            if (v !== RegExpCtor.prototype)
-                try { source = apply(regexpSource, v, []); regexp = true; } catch (_) {}
-            if (regexp) {
-                let flags = "";
-                for (let i = 0; i < regexpFlags.length; i++)
-                    if (apply(regexpFlags[i][0], v, [])) flags += regexpFlags[i][1];
-                return ["R", source, flags];
-            }
-            let map = false, set = false;
-            try { apply(mapSize, v, []); map = true; } catch (_) {}
-            if (map) {
-                // HTML #structuredserializeinternal snapshots [[MapData]]
-                // before visiting entries, whose getters may mutate the Map.
-                const entries = [], serialized = [];
-                apply(mapEach, v, [(value, key) => append(entries, [key, value])]);
-                for (let i = 0; i < entries.length; i++)
-                    append(serialized, [enc(entries[i][0], heap, seen, forStorage), enc(entries[i][1], heap, seen, forStorage)]);
-                return ["M", serialized];
-            }
-            try { apply(setSize, v, []); set = true; } catch (_) {}
-            if (set) {
-                const entries = [], serialized = [];
-                apply(setEach, v, [value => append(entries, value)]);
-                for (let i = 0; i < entries.length; i++) append(serialized, enc(entries[i], heap, seen, forStorage));
-                return ["S", serialized];
-            }
-            // ArrayBuffer branding is realm-independent, including an ImageData view
-            // obtained from a same-origin frame. Do not consult constructor expandos.
-            let isBuffer = false;
-            try { apply(bufferBytes, v, []); isBuffer = true; } catch (_) {}
-            if (isBuffer) {
-                let bytes;
-                try { bytes = new RawBytes(v); } catch (_) { throw dce("A detached ArrayBuffer"); }
-                // Keep binary data binary through the native codec: a 4 MB image
-                // must not become four million boxed Numbers / iterator results.
-                return ["AB64", apply(bytesToBase64, bytes, []),
-                    apply(bufferResizable, v, []) ? apply(bufferMaxBytes, v, []) : null];
-            }
-            let dataView = false, dataBuffer;
-            try { dataBuffer = apply(viewBuffer, v, []); dataView = true; } catch (_) {}
-            if (dataView) return ["DV", enc(dataBuffer, heap, seen, forStorage), apply(viewOffset, v, []), apply(viewBytes, v, [])];
-            var cn = apply(typedName, v, []);
-            if (cn && TYPED[cn] && apply(typedName, v, [])) {
-                const buffer = apply(typedBuffer, v, []);
-                // A detached view cannot be serialized; a zero-length attached view can.
-                try { new RawBytes(buffer, 0, 0); } catch (_) { throw dce("A detached typed array"); }
-                return ["TA", cn, enc(buffer, heap, seen, forStorage), apply(typedOffset, v, []), apply(typedLength, v, [])];
-            }
-            if (G.File && v instanceof G.File) return ["F", blobBytes(v), v.type || "", v.name || "", v.lastModified || 0];
-            if (G.Blob && v instanceof G.Blob) return ["B", blobBytes(v), v.type || ""];
-            if (v instanceof Error) {
-                const node = ["E", v.name || "Error", v.message || "", v.stack || "", (G.DOMException && v instanceof G.DOMException) ? 1 : 0];
-                // Web IDL #quotaexceedederror serialization steps: [[Quota]], [[Requested]].
-                const quota = platformSlots && ownSlot(platformSlots, "quotaExceeded");
-                if (quota) append(node, [quota.quota, quota.requested]);
-                return node;
-            }
-            const array = isArray(v), length = array ? v.length : 0;
+            if (image) return ["ID", enc(image.data, memory), image.width, image.height, image.colorSpace, image.pixelFormat];
+            return propertiesOf(v, null, memory);
+        }
+        function propertiesOf(v, length, memory) {
             var properties = [], keys = keysOf(v);
             for (var i = 0; i < keys.length; i++)
-                if (apply(own, v, [keys[i]])) append(properties, [keys[i], enc(v[keys[i]], heap, seen, forStorage)]);
-            return array ? ["A", length, properties] : ["O", properties];
+                if (apply(own, v, [keys[i]])) append(properties, [keys[i], enc(v[keys[i]], memory)]);
+            return length === null ? ["O", properties] : ["A", length, properties];
         }
-        G.__sc_serialize = function (value, forStorage = false, ports, buffers, bitmaps, streams, canvases) {
+        G.__sc_serialize = function (value, forStorage = false, ports, buffers, bitmaps, streams, canvases, local = false) {
             var heap = [], seen = new MapCtor();
             // Transferred streams (HTML #structuredserializewithtransfer memory).
             function transfers(entries, tag) {
@@ -57362,12 +57376,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             transfers(streams, "STT"); transfers(ports, "PT"); transfers(buffers, "BT");
             transfers(bitmaps, "IBT"); transfers(canvases, "OCT");
-            var root = enc(value, heap, seen, forStorage);
-            return wireCodec.stringify([root, heap]);
+            const root = enc(value, {seen, heap, forStorage, local});
+            const graph = [root, heap];
+            return local ? graph : wireCodec.stringify(graph);
         };
         // Pass 1: build leaves fully + empty containers (so refs/cycles resolve).
-        function shell(node, ports, buffers, bitmaps, streams, canvases) {
+        function shell(node, ports, buffers, bitmaps, streams, canvases, local) {
             switch (node[0]) {
+                case "Local":
+                    if (!local) throw dce("A local clone record");
+                    return node[1];
                 case "STT":
                     if (!streams || node[1] >= streams.length) throw dce("A stream transfer");
                     return streams[node[1]];
@@ -57416,24 +57434,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     apply(bytesSet, new RawBytes(buffer), [bytes]);
                     return buffer;
                 }
-                case "F": return G.File ? new G.File([blobPart(node[1])], node[3], { type: node[2], lastModified: node[4] }) : new G.Blob([blobPart(node[1])], { type: node[2] });
-                case "B": return G.Blob ? new G.Blob([blobPart(node[1])], { type: node[2] }) : { __blobText: node[1], type: node[2] };
+                case "Box": return ObjectCtor(decRef(node[1]));
+                case "F": case "F64":
+                    return fileCodec.createFile(node[0] === "F" ? blobPart(node[1])
+                        : apply(bytesFromBase64, RawBytes, [node[1]]), node[3], node[2], node[4]);
+                case "B": case "B64":
+                    return fileCodec.createBlob(node[0] === "B" ? blobPart(node[1])
+                        : apply(bytesFromBase64, RawBytes, [node[1]]), node[2]);
                 case "E": {
-                    // HTML structured deserialize: a name from the native-error
-                    // set reconstructs the matching subclass (instanceof
-                    // survives the round trip); a DOMException goes back
-                    // through its constructor keeping its name; any other name
-                    // rides a plain Error.
-                    var nm = node[1] || "Error", e;
+                    let e;
                     if (node[5] && QuotaError) {
-                        const options = {};
+                        const options = create(null);
                         if (node[5][0] !== null) options.quota = node[5][0];
                         if (node[5][1] !== null) options.requested = node[5][1];
                         e = new QuotaError(node[2], options);
-                    } else if (node[4] && typeof G.DOMException === "function") e = new G.DOMException(node[2], nm);
-                    else if (nm === "EvalError" || nm === "RangeError" || nm === "ReferenceError" || nm === "SyntaxError" || nm === "TypeError" || nm === "URIError") e = new G[nm](node[2]);
-                    else { e = new Error(node[2]); if (nm !== "Error") try { e.name = nm; } catch (x) {} }
-                    if (node[3]) try { e.stack = node[3]; } catch (x) {}
+                    } else if (node[4]) e = new PlatformException(node[2], node[1]);
+                    else {
+                        const Ctor = errorTypes[node[1]] || errorTypes.Error;
+                        e = new Ctor(node[2] === null ? undefined : node[2]);
+                    }
+                    // Older records stored the entire formatted string.
+                    if (node.length >= 7) __clone_stack_frames(e, node[3]);
+                    else if (node[3]) define(e, "stack", {__proto__:null,
+                        value:node[3], configurable:true, writable:true});
                     return e;
                 }
                 case "A": return new ArrayCtor(node[1]);
@@ -57452,21 +57475,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return undefined;
         }
-        G.__sc_deserialize = function (str, ports, buffers, bitmaps, streams, canvases) {
-            var parsed = wireCodec.parse(str), root = parsed[0], heap = parsed[1];
+        G.__sc_deserialize = function (data, ports, buffers, bitmaps, streams, canvases, local = false) {
+            const parsed = local ? data : wireCodec.parse(data), root = parsed[0], heap = parsed[1];
             var built = new ArrayCtor(heap.length), i;
-            for (i = 0; i < heap.length; i++) put(built, i, shell(heap[i], ports, buffers, bitmaps, streams, canvases));
+            for (i = 0; i < heap.length; i++) put(built, i, shell(heap[i], ports, buffers, bitmaps, streams, canvases, local));
             // Pass 2: typed arrays / DataView (their buffer is an AB leaf, now built).
             for (i = 0; i < heap.length; i++) {
                 var n = heap[i];
-                if (n[0] === "TA") built[i] = new TYPED[n[1]](decRef(n[2], built), n[3], n[4]);
-                else if (n[0] === "DV") built[i] = new DataViewCtor(decRef(n[1], built), n[2], n[3]);
+                if (n[0] === "TA") built[i] = new TYPED[n[1]](decRef(n[2], built), n[3], n[4] ?? undefined);
+                else if (n[0] === "DV") built[i] = new DataViewCtor(decRef(n[1], built), n[2], n[3] ?? undefined);
                 else if (n[0] === "FL") {
-                    // A Realm without FileList (this worker realm) gets its Files.
                     const files = [];
                     for (let j = 0; j < n[1].length; j++) append(files, decRef(n[1][j], built));
-                    const make = G.FileList && apply(weakGet, codecSlotsMap, [G.FileList]);
-                    built[i] = make && make.createFileList ? make.createFileList(files) : files;
+                    built[i] = fileCodec.createFileList(files);
                 }
             }
             // ImageData's typed-array referent now exists, including shared graph identity.
@@ -57487,7 +57508,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Pass 3: fill containers (all referents now exist → cycles close).
             for (i = 0; i < heap.length; i++) {
                 var node = heap[i], obj = built[i], j;
-                if (node[0] === "M") { for (j = 0; j < node[1].length; j++) apply(mapSet, obj, [decRef(node[1][j][0], built), decRef(node[1][j][1], built)]); }
+                if (node[0] === "E" && node.length >= 7 && node[6]) {
+                    define(obj, "cause", {__proto__:null, value:decRef(node[6], built), writable:true, configurable:true});
+                }
+                else if (node[0] === "M") { for (j = 0; j < node[1].length; j++) apply(mapSet, obj, [decRef(node[1][j][0], built), decRef(node[1][j][1], built)]); }
                 else if (node[0] === "S") { for (j = 0; j < node[1].length; j++) apply(setAdd, obj, [decRef(node[1][j], built)]); }
                 else if (node[0] === "A") { for (j = 0; j < node[2].length; j++) put(obj, node[2][j][0], decRef(node[2][j][1], built)); }
                 else if (node[0] === "O") { for (j = 0; j < node[1].length; j++) put(obj, node[1][j][0], decRef(node[1][j][1], built)); }
@@ -57700,8 +57724,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     portAPI.setCanvases(canvasAPI.offscreenCodec);
     g.__sc_canvas_codec(canvasAPI.offscreenCodec);
     delete g.__sc_canvas_codec;
-    g.__sc_crypto_codec(g.__crypto_key_api);
-    delete g.__sc_crypto_codec;
+    g.__sc_platform_codecs(g.__crypto_key_api, g.__file_api);
+    delete g.__sc_platform_codecs;
     delete g.__crypto_key_api;
     messageSerialize = g.__sc_serialize;
     messageDeserialize = g.__sc_deserialize;

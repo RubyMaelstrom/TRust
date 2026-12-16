@@ -697,6 +697,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     g.__port_adapter = {
         slots: new WeakMap(), EventTarget: g.EventTarget,
+        eventObject(value) { return scopeEventGet(value) !== undefined ||
+            internalsApply(internalsWeakGet, targetListeners, [value]) !== undefined; },
         add(target, type, callback) { addListener.call(target, type, callback); },
         remove(target, type, callback) { removeListener.call(target, type, callback); },
         origin() { return lp[8] || "null"; },
@@ -1140,7 +1142,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!arguments.length) throw new ScopeTypeError("One argument required");
         if (options != null && typeof options !== "object" && typeof options !== "function")
             throw new ScopeTypeError("Expected StructuredSerializeOptions");
-        return portAPI.deserialize(portAPI.serialize(value, options?.transfer)).data;
+        return portAPI.clone(value, options?.transfer);
     }}.structuredClone;
 
     // --- URLSearchParams / URL ---
