@@ -7308,6 +7308,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn iframe_removal_via_creator_releases_only_the_adopting_documents_delay() {
+        // HTML #potentially-delays-the-load-event and #destroy-a-child-navigable.
+        let server = crate::http::referer_server::Server::start(|path| {
+            let body = match path {
+                "/opener" => {
+                    r#"<!doctype html><body><script>
+                    const other = open();
+                    const removed = other.document.createElement("iframe");
+                    removed.src = "/removed";
+                    document.body.append(removed);
+                    const kept = document.createElement("iframe");
+                    kept.src = "/kept";
+                    let loaded = false;
+                    kept.onload = () => loaded = true;
+                    document.body.append(kept);
+                    onload = () => fetch("/observed/" + loaded);
+                    removed.remove();
+                </script>"#
+                }
+                _ => "<!doctype html><p>child</p>",
+            };
+            (
+                "text/html;charset=utf-8".into(),
+                String::new(),
+                body.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        let (result, _) =
+            observe_popup_result(&server, "load after removing a foreign iframe").await;
+        assert_eq!(result, "/observed/true");
+        let log = server.log.lock().unwrap();
+        assert!(log.iter().any(|(path, _)| path == "/kept"));
+        assert!(!log.iter().any(|(path, _)| path == "/removed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn popup_document_write_defers_execution_until_the_stream_closes() {
         // HTML #document-open-steps, #execute-the-script-element, #the-end.
         // The auxiliary is opened and written before its frontend exists.

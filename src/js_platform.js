@@ -5898,7 +5898,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const index = pending.indexOf(reservation);
             if (index >= 0) pending.splice(index, 1);
         }
-        releaseFrameDelay(reservation);
+        // HTML #potentially-delays-the-load-event. The container may
+        // be removed via a wrapper created by a different Window. Only
+        // the node Document which started the request owns this delay.
+        reservation.release(reservation);
         reservation.traversal?.finish();
     }
     function releaseFrameDelay(reservation) {
@@ -6861,7 +6864,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parsed = raw ? encodingParseForNode(raw,element) : null;
         const url = parsed && parsed[0];
         const blob = parsed && parsed[1] === "blob:" ? blobURLEntry(withoutHash(url)) : null;
-        const reservation = {__proto__:null, active:true, generation:null, released:false};
+        const reservation = {__proto__:null, active:true, generation:null, released:false, release:releaseFrameDelay};
         trust.pendingFrameNavigationTasks++;
         state = {enabled, mode:enabled && raw ? "pending" : "fallback", pending:reservation};
         embeddedRecords.set(element,state);
@@ -7126,7 +7129,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // that was lazy loaded, even while its response is in flight.
         const lazy = !!slot.lazyNavigation;
         if (!lazy) trust.pendingFrameNavigationTasks++;
-        const reservation = {__proto__:null, active:true, generation:null, released:lazy, lazy};
+        const reservation = {__proto__:null, active:true, generation:null, released:lazy, lazy, release:releaseFrameDelay};
         reservation.traversal=locationRequest?.[8]?.traversal;
         slot.trustNavigationQueued=reservation;
         (internalsFor(frame).trustPendingNavigationReservations ||=
