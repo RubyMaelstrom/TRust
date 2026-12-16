@@ -416,8 +416,8 @@
             const source=worker(taken.source);
             let packet;
             try {packet=adapter.deserializeMessage(taken.packet);}
-            catch(_){adapter.fireMessage(container,"messageerror",{origin:taken.origin,source});return;}
-            adapter.fireMessage(container,"message",{data:packet.data,origin:taken.origin,source,ports:freeze(packet.ports)});
+            catch(_){adapter.fireMessage(container,"messageerror",{origin:taken.origin,originKey:taken.origin,source});return;}
+            adapter.fireMessage(container,"message",{data:packet.data,origin:taken.origin,originKey:taken.origin,source,ports:freeze(packet.ports)});
         } finally {
             // Release any holders left unclaimed by a failed deserialize.
             // The host keeps this ownership if the recipient ends mid-task.

@@ -2830,7 +2830,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #encoding-parsing-a-url relative to a node's node document, whose
     // document base URL is the base.
     function encodingParseForNode(url, node) {
-        const document = node && (node.nodeType === 9 ? node : __dom_owner_document(node));
+        const document = node && (nodeTypeOf(node) === 9 ? node : __dom_owner_document(node));
         return __url_parse(url, nodeBaseHref(node), documentQueryEncoding(document));
     }
 
@@ -4673,6 +4673,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             apply(baseInitEvent, this, [type, bubbles, cancelable]);
             fields.data = data;
             fields.origin = origin;
+            record(this).messageOriginKey=null;
             fields.lastEventId = lastEventId;
             fields.source = source;
             fields.ports = ports;
@@ -4855,6 +4856,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (data) fields.data = data.value;
         const origin = getOwn(init, "origin"), source = getOwn(init, "source");
         if (origin) fields.origin = origin.value;
+        // Only the sending specification can supply an actual origin.
+        // A constructed MessageEvent's origin member is just a string.
+        const key=getOwn(init,"originKey");
+        if (key && key.value!=null) record(event).messageOriginKey=key.value;
         if (source) fields.source = source.value;
         const id = getOwn(init, "lastEventId"), ports = getOwn(init, "ports");
         if (id) fields.lastEventId = id.value;
@@ -21517,6 +21522,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return raw === null && C === svgWrappers.SVGAElement ?
             __dom_attr_ns(elementIdentity(element), "get", XLINK_NS, "href", null, null) : raw;
     }
+    // HTML #concept-hyperlink-url-set. A blob URL entry belongs to the
+    // parsed URL even after revocation. Ordinary links only need to keep
+    // the base until first extraction. Their component getters reinitialize
+    // the URL against the current base (#reinitialize-url).
+    const blobScheme = /^[\x00-\x20]*b[\t\n\r]*l[\t\n\r]*o[\t\n\r]*b[\t\n\r]*:/i;
+    const linkExec=RegExp.prototype.exec;
+    function parsedHyperlinkOrigin(parts) {
+        if (!parts) return null;
+        return parts[1]==="blob:" ? __blob_url("origin",parts[0]) ?? parts[8] : parts[8];
+    }
+    function hyperlinkAttributeChanged(element) {
+        const svg=isElementOf(element,SVG_NS,"a");
+        if (!svg && !isElementOf(element,HTML_NS,"a") && !isElementOf(element,HTML_NS,"area") &&
+            !isElementOf(element,MATHML_NS,"a")) return;
+        const raw=hyperlinkContent(element,svg ? svgWrappers.SVGAElement : null);
+        const state=internalsFor(element);
+        if (raw===null) {state.linkOrigin=undefined;return;}
+        if (state.linkOrigin?.raw===raw) return;
+        const base=nodeBaseHref(element);
+        const saved=state.linkOrigin={__proto__:null,raw,base};
+        if (messageApply(linkExec,blobScheme,[raw]) || messageApply(linkExec,blobScheme,[base]))
+            saved.key=parsedHyperlinkOrigin(encodingParseForNode(raw,element));
+    }
+    function hyperlinkParts(element, raw) {
+        const url=encodingParseForNode(raw,element);
+        const saved=internalsOf(element).linkOrigin;
+        if (saved && saved.raw===raw && url?.[1]!=="blob:") {
+            saved.base=null;
+            saved.key=url ? url[8] : null;
+        }
+        return url;
+    }
     function updateHyperlink(element, C, value) {
         if (C === svgWrappers.SVGAElement && reflectedValue(element, "href") === null &&
             __dom_attr_ns(elementIdentity(element), "get", XLINK_NS, "href", null, null) !== null)
@@ -21531,7 +21568,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (raw === null) return i === 1 ? ":" : "";
                 // HTML #concept-hyperlink-url-set: encoding-parse relative to
                 // the element's node document.
-                const u = encodingParseForNode(raw, this);
+                const u = hyperlinkParts(this, raw);
                 return u ? u[i] : (i === 1 ? ":" : "");
             } };
         if (!readOnly) {
@@ -21540,7 +21577,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 value = idlUSVString(value);
                 const raw = hyperlinkContent(this, C);
                 if (raw === null) return;
-                const u = encodingParseForNode(raw, this);
+                const u = hyperlinkParts(this, raw);
                 if (!u) return;
                 const updated = __url_set(u[0], [
                     "", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin",
@@ -21558,7 +21595,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
         const raw = reflectedValue(this, "href");
         if (raw === null) return "";
-        const parsed = encodingParseForNode(raw, this);
+        const parsed = hyperlinkParts(this, raw);
         return parsed ? parsed[0] : raw;
     }
     function installUrlParts(Cls, math = false) {
@@ -26918,6 +26955,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const old = read();
         write();
         attributesChanged(element);
+        if (ns===XLINK_NS && localName==="href") hyperlinkAttributeChanged(element);
         moAttr(element,localName,old,ns);
         ceAttrChanged(element,localName,old,value,ns);
     }
@@ -27018,6 +27056,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             n = changed[1];
             if (namespace !== null) {
                 moAttr(element, n, old, namespace);
+                if (namespace===XLINK_NS && n==="href") hyperlinkAttributeChanged(element);
                 if (localName === "script" && internalsOf(element).trustNS === SVG_NS &&
                     namespace === "http://www.w3.org/1999/xlink" && n === "href") maybeRunScript(element);
                 ceAttrChanged(element, n, old, v, namespace);
@@ -27030,6 +27069,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM #handle-attribute-changes queues this record before reactions.
         // A custom element callback can mutate again or synchronously take it.
         moAttr(element, n, old);
+        if (lower==="href" && (localName==="a" || localName==="area")) hyperlinkAttributeChanged(element);
         if (copiedValue) {
             if (inputUsesDefaultValue(inputTypeOf(element))) moAttr(element,"value",copiedValue.old);
             else copiedValue=null;
@@ -27087,6 +27127,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             remove();
             attributesChanged(element);
             moAttr(element, n, old, namespace);
+            if (namespace===XLINK_NS && n==="href") hyperlinkAttributeChanged(element);
             ceAttrChanged(element, n, old, null, namespace);
             return;
         }
@@ -27102,6 +27143,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         remove();
         attributesChanged(element);
         moAttr(element, n, old);
+        if (lower==="href" && (localName==="a" || localName==="area")) hyperlinkAttributeChanged(element);
         if (linkOld !== undefined && linkOld !== null) linkAttributeChanged(element, lower, linkOld);
         if (topLayerOld !== undefined && topLayerOld !== null)
             topLayerAttributeChanged(element, lower, topLayerOld, null);
@@ -40312,7 +40354,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (traceChallengeMessage) traceChallengeMessage("send", wire, sender.origin, receiver.origin,
             sender.frameId, receiver.frameId);
         receiver.enqueue(wire, sender.origin, sender.sourceFor(), ports, targetOrigin, packet.buffers, sender.frameId,
-            {bitmaps: packet.bitmaps, canvases: packet.canvases, streams: packet.streams, shared: packet.shared});
+            {bitmaps: packet.bitmaps, canvases: packet.canvases, streams: packet.streams, shared: packet.shared,
+                originKey:sender.originIdentity()});
     });
     windowMessageSlots = messaging[0];
     g.postMessage = messaging[1];
@@ -40421,6 +40464,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         originKey: cfg.cookieOpaque ? Symbol()
             : inheritedMessageState ? inheritedMessageState.originKey
             : messageOrigin === "null" ? Symbol() : messageOrigin,
+        originIdentity() {
+            // A blob URL entry for an opaque environment shares this
+            // identity even across agent boundaries. Keep it private.
+            if (this.origin!=="null") return this.originKey;
+            return this.domain.opaqueKey ??= __blob_url("opaque-key","") ?? this.originKey;
+        },
         postMessage: messaging[1],
         sourceFor() {
             // HTML #window-post-message-steps exposes the sender's WindowProxy
@@ -40451,11 +40500,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (traceChallengeMessage) traceChallengeMessage("messageerror", wire, origin,
                         messageWindowState.origin, sourceFrameId, messageWindowState.frameId);
                     dispatch(g, createTrustedEvent(MessageEvent, "messageerror",
-                        { origin, source: windowProxyFor(source) }), false);
+                        { origin, originKey:transferred?.originKey, source: windowProxyFor(source) }), false);
                     return;
                 }
                 const event = createTrustedEvent(MessageEvent, "message", {
-                    data: packet.data, origin, source: windowProxyFor(source),
+                    data: packet.data, origin, originKey:transferred?.originKey, source: windowProxyFor(source),
                     ports: Object.freeze(packet.ports)
                 });
                 internalsFor(event).windowTargetSet = true; internalsFor(event).frameTarget = frame;
@@ -49425,6 +49474,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     // ECMA-402: Intl and Number/Date locale methods are provided by TRust JS.
+    // HTML #dom-Origin-from. Only a genuine Window goes through the
+    // entry settings check. In particular Location is never a source.
+    const extractWindowOrigin = makeCallbackAPI((entry, _, args) => {
+        const other=windowMessageState(args[0]);
+        return sameOriginDomain(other,windowMessageState(entry)) ? other.originIdentity() : null;
+    }, "from", 1, true);
+    function platformOriginKey(value) {
+        if (windowMessageState(value)) return extractWindowOrigin(value);
+        if (elementIdentity(value) === undefined) return null;
+        const state=internalsOf(value);
+        if (!state.linkOrigin) hyperlinkAttributeChanged(value);
+        const saved=state.linkOrigin;
+        if (!saved) return null;
+        if (saved.key===undefined) {
+            saved.key=parsedHyperlinkOrigin(__url_parse(saved.raw,saved.base,
+                documentQueryEncoding(__dom_owner_document(value))));
+            saved.base=null;
+        }
+        return saved.key;
+    }
     /*__URL_BEGIN__*/
     // URL Standard §6 "API" (local whatwg/url@55d6699): the URL and
     // URLSearchParams interfaces, shared verbatim by Window and Worker realms
@@ -49448,7 +49517,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const iteratorSymbol = Symbol.iterator, toStringTag = Symbol.toStringTag;
     const iteratorPrototype = getPrototypeOf(getPrototypeOf([][iteratorSymbol]()));
     const decodeUtf8 = __text_decode_utf8, parseURL = __url_parse, setURLComponent = __url_set;
-    const paramsBrand = objectCreate(null), urlBrand = objectCreate(null), iteratorBrand = objectCreate(null);
+    const paramsBrand = objectCreate(null), iteratorBrand = objectCreate(null);
+    // URL and Origin are both exposed in every Realm. Test the internal
+    // brand, independent of the current prototype or @@toStringTag.
+    const realmBrands = slotsOf(internalSlots) || newSlots(internalSlots);
+    const urlBrand = realmBrands.urlBrand ||= objectCreate(null);
     function slotsOf(object) { return apply(weakGet, internalSlots, [object]); }
     function newSlots(object) {
         const slots = objectCreate(null);
@@ -49732,9 +49805,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     define(paramsIteratorPrototype, toStringTag, { value: "URLSearchParams Iterator", configurable: true });
     define(URLSearchParams.prototype, iteratorSymbol, { value: URLSearchParams.prototype.entries, writable: true, configurable: true });
 
+    // URL #concept-url-parser records the blob URL entry at parse time.
+    // Revocation cannot change an already parsed URL's origin. Component
+    // setters update that same record; replacing href creates a new one.
+    function replaceURL(slots, parts) {
+        slots.url=parts;
+        slots.blobOriginKey=parts[1]==="blob:" ? __blob_url("origin",parts[0]) : null;
+    }
     function initializeURL(object, parts) {
         const slots = newSlots(object);
-        slots.brand = urlBrand; slots.url = parts; slots.query = null;
+        slots.brand = urlBrand; replaceURL(slots,parts); slots.query = null;
         return object;
     }
     // #dom-url-searchparams is [SameObject]; it is created on first access
@@ -49783,10 +49863,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             value = usv(value);
             const parts = parseURL(value, null);
             if (!parts) throw new TypeErrorCtor(`Invalid URL: ${value}`);
-            slots.url = parts;
+            replaceURL(slots,parts);
             if (slots.query !== null) slotsOf(slots.query).list = parseFormUrlencoded(apply(stringSlice, parts[6], [1]));
         }
-        get origin() { return branded(this, urlBrand).url[8]; }
+        get origin() {
+            const slots=branded(this,urlBrand);
+            const key=slots.blobOriginKey ?? slots.url[8];
+            return key[0]==="\0" ? "null" : key;
+        }
         get protocol() { return branded(this, urlBrand).url[1]; }
         set protocol(value) { setComponent(this, "protocol", value); }
         get username() { return branded(this, urlBrand).url[9]; }
@@ -49818,10 +49902,63 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         toJSON() { return branded(this, urlBrand).url[0]; }
         toString() { return branded(this, urlBrand).url[0]; }
     }
+    // HTML #the-origin-interface, #same-origin and #same-site. A tuple
+    // uses its canonical ASCII serialization. An opaque origin has only
+    // identity: a fresh symbol, or an opaque environment's private key.
+    const newIdentity=Symbol;
+    function asOrigin(key) {
+        if (key==null || key==="") throw new TypeErrorCtor("Cannot extract an origin");
+        return {__proto__:null, key:key==="null" ? newIdentity() : key};
+    }
+    function originOf(object) {
+        const slots=slotsOf(object);
+        const data=slots && getOwn(slots,"originObject")?.value;
+        if (!data) throw new TypeErrorCtor("Expected an Origin");
+        return data;
+    }
+    function extractOrigin(value) {
+        // An any argument performs no string coercion on objects, proxies
+        // or symbols. The string case is the *basic* URL parser, no base.
+        if (typeof value==="string") return asOrigin(__url_origin(value,false));
+        if (!value || (typeof value!=="object" && typeof value!=="function"))
+            throw new TypeErrorCtor("Cannot extract an origin");
+        const slots=slotsOf(value);
+        if (slots) {
+            const data=getOwn(slots,"originObject")?.value;
+            if (data) return data;
+            if (getOwn(slots,"brand")?.value===urlBrand)
+                return asOrigin(slots.blobOriginKey ?? slots.url[8]);
+            const key=getOwn(slots,"messageOriginKey")?.value;
+            if (key!=null) return asOrigin(key);
+        }
+        return asOrigin(platformOriginKey(value));
+    }
+    function opaque(origin) {
+        return typeof origin.key==="symbol" || origin.key[0]==="\0";
+    }
+    function site(origin) {
+        return origin.site ??= __url_origin(origin.key,true);
+    }
+    class Origin {
+        constructor() { newSlots(this).originObject=asOrigin(newIdentity()); }
+        static from(value) {
+            required(arguments.length,1,"Origin.from");
+            const data=extractOrigin(value);
+            const object=objectCreate(Origin.prototype);
+            newSlots(object).originObject=data;
+            return object;
+        }
+        get opaque() { return opaque(originOf(this)); }
+        isSameOrigin(other) { return originOf(this).key===originOf(other).key; }
+        isSameSite(other) {
+            const a=originOf(this), b=originOf(other);
+            return a.key===b.key || (!opaque(a) && !opaque(b) && site(a)===site(b));
+        }
+    }
     // Web IDL #es-interfaces: operations and attributes are enumerable,
     // interface objects are non-enumerable global properties, and an
     // interface prototype names itself with @@toStringTag.
-    for (const [C, name] of [[URLSearchParams, "URLSearchParams"], [URL, "URL"]]) {
+    for (const [C, name] of [[URLSearchParams, "URLSearchParams"], [URL, "URL"], [Origin, "Origin"]]) {
         for (const target of [C, C.prototype]) {
             for (const key of ownKeys(target)) {
                 if (key === "constructor" || key === "prototype" || key === "length" || key === "name" ||
@@ -56519,8 +56656,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const packet = parse(task[1]);
                     let data;
                     try { data = decode(packet.wire, null, null, null, null, null, false, task[2]); }
-                    catch (_) { adapter.deliver(port, "messageerror", { origin: packet.origin }); return true; }
-                    adapter.deliver(port, "message", { data, origin: packet.origin });
+                    catch (_) { adapter.deliver(port, "messageerror", { origin: packet.origin, originKey: packet.origin }); return true; }
+                    adapter.deliver(port, "message", { data, origin: packet.origin, originKey: packet.origin });
                     return true;
                 }
                 // A transferred stream's port runs its cross-realm transform's
@@ -57277,7 +57414,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let data = parser.data;
         if (apply(charCodeAt, data, [data.length - 1]) === 10) data = apply(stringSlice, data, [0, data.length - 1]);
         const event = adapter.create(adapter.MessageEvent, parser.eventType === "" ? "message" : parser.eventType,
-            {data, origin: parser.origin, lastEventId: source.lastEventId});
+            {data, origin: parser.origin, originKey:parser.origin, lastEventId: source.lastEventId});
         parser.data = "";
         parser.eventType = "";
         source.remote(function () {
@@ -57669,7 +57806,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     ownSlot(platformSlots, "rectListItems") || ownSlot(platformSlots, "domStringList") ||
                     ownSlot(platformSlots, "timeRanges") || ownSlot(platformSlots, "mediaQueryList") ||
                     ownSlot(platformSlots, "mediaQueryListEvent") || ownSlot(platformSlots, "locationObject") ||
-                    ownSlot(platformSlots, "navigationSlot")))
+                    ownSlot(platformSlots, "navigationSlot") || ownSlot(platformSlots, "originObject")))
                 throw dce("A platform object");
             // Of the WebAssembly interfaces only Module is [Serializable]
             // (Web API #serialization); Instance, Memory, Table, Global, Tag

@@ -28,6 +28,7 @@
         assert(event.isTrusted, 'posted message is delivered by the user agent');
         assert(event.source === child, 'child source');
         assert(event.origin === location.origin, 'inherited about:blank origin');
+        assert(Origin.from(event).isSameOrigin(Origin.from(child)), 'origin is a record');
         assert(Object.getPrototypeOf(event.data) === Object.prototype, 'receiver object realm');
     }
     assert(received[0].data.date instanceof Date && +received[0].data.date === 123, 'Date clone');

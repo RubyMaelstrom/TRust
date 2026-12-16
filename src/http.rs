@@ -10835,6 +10835,14 @@ pub(crate) fn update_navigation_metadata_for_redirect(request: &mut Request, tar
     }
 }
 
+/// The domain component of a schemeful site, for an already canonical
+/// URL domain host. Keep a final dot (URL #host-registrable-domain).
+pub(crate) fn site_domain(domain: &str) -> &str {
+    psl::domain(domain.as_bytes())
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .unwrap_or(domain)
+}
+
 /// HTML #obtain-a-site / #same-site and URL #host-registrable-domain. URL has
 /// already applied IDNA/canonicalization. Preserve the trailing dot: the URL
 /// standard's registrable-domain algorithm does not equate example.com and
@@ -10852,11 +10860,7 @@ fn fetch_site(source: &Url, target: &Url) -> FetchSite {
         return FetchSite::CrossSite;
     }
     let equal_sites = match (&a_host, &b_host) {
-        (Host::Domain(a), Host::Domain(b)) => {
-            let a = psl::domain(a.as_bytes()).map_or(a.as_bytes(), |d| d.as_bytes());
-            let b = psl::domain(b.as_bytes()).map_or(b.as_bytes(), |d| d.as_bytes());
-            a == b
-        }
+        (Host::Domain(a), Host::Domain(b)) => site_domain(a) == site_domain(b),
         _ => a_host == b_host,
     };
     if equal_sites {

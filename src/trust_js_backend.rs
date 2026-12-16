@@ -20740,6 +20740,7 @@ host_functions! {
     ("__dom_system_focus", 1, host_dom_system_focus, []),
     ("__html_all_collection", 5, host_html_all_collection, []),
     ("__url_parse", 2, host_url_parse, []),
+    ("__url_origin", 2, host_url_origin, []),
     ("__url_set", 3, host_url_set, []),
     ("__form_encode", 3, host_form_encode, []),
     ("__xpath", 4, host_xpath, []),
@@ -29465,6 +29466,7 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
     for &(name, len, function) in &[
         ("__clock_now", 0, host_clock_now as NativeFn),
         ("__url_parse", 2, host_url_parse as NativeFn),
+        ("__url_origin", 2, host_url_origin as NativeFn),
         ("__url_set", 3, host_url_set as NativeFn),
         ("__http_fetch", 5, host_http_fetch as NativeFn),
         (
@@ -36706,6 +36708,33 @@ fn host_template_content<'s>(
 
 /// WHATWG URL §4.4 basic URL parser, delegated to the standards-oriented `url` crate. The tuple is
 /// the compact boundary representation consumed by the shared JavaScript `URL` wrapper.
+/// HTML #dom-Origin-from takes the basic URL parser without a base.
+/// Discard credentials, path, etc. here instead of constructing and
+/// exporting all eleven URL parts. The second mode obtains a site for
+/// an already serialized tuple origin (HTML #obtain-a-site).
+fn host_url_origin<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let text = host_arg_usv(ctx, args, 0);
+    let Ok(url) = url::Url::parse(&text) else {
+        return Ok(Value::Null);
+    };
+    if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true))) {
+        let Some(host) = url.host() else {
+            return Ok(Value::Null);
+        };
+        let host = match host {
+            url::Host::Domain(domain) => url::Host::Domain(crate::http::site_domain(domain)),
+            address => address,
+        };
+        Ok(ctx.string(format!("{}://{host}", url.scheme())))
+    } else {
+        Ok(ctx.string(url_origin_serialization(&url)))
+    }
+}
+
 /// `__url_parse(url, base, encoding?)`: the URL parser, given an optional
 /// base and an optional query encoding (an encoding name, for HTML
 /// #encoding-parsing-a-url). Without an encoding the query is UTF-8.
@@ -39530,6 +39559,27 @@ fn host_blob_url<'s>(
                 policies,
             );
             Ok(Value::Undefined)
+        }
+        // URL #concept-url-origin and File API #blob-url-resolve:
+        // origin metadata does not obtain, copy, or expose any blob data.
+        // Prefix opaque identities to distinguish them from tuple strings;
+        // the private token never becomes a script-visible serialization.
+        "opaque-key" => Ok(if origin == "null" {
+            ctx.string(format!("\0{storage_key}"))
+        } else {
+            Value::Null
+        }),
+        "origin" => {
+            let entry = ctx
+                .host_mut::<HostState>()
+                .and_then(|state| state.blobs.resolve(&url));
+            Ok(match entry {
+                None => Value::Null,
+                Some(entry) if entry.origin == "null" => {
+                    ctx.string(format!("\0{}", entry.storage_key))
+                }
+                Some(entry) => ctx.string(entry.origin.clone()),
+            })
         }
         "resolve" => {
             let entry = ctx
@@ -55644,7 +55694,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 321, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 322, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -75232,6 +75282,151 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn origin_interface_comparison_and_extraction_in_both_globals() {
+        // HTML #the-origin-interface, #same-origin and #same-site.
+        // URL #concept-url-origin and #host-registrable-domain.
+        platform_fixture_in_window_and_worker(
+            "Origin extraction",
+            r#"
+            const O=Origin, from=O.from, a=new O(), copy=from(a), b=new O();
+            const desc=Object.getOwnPropertyDescriptor(globalThis,"Origin");
+            check(!desc.enumerable && desc.configurable && desc.writable &&
+                O.length===0 && from.length===1 && O.prototype.isSameOrigin.length===1 &&
+                O.prototype.isSameSite.length===1 && !Object.keys(a).length &&
+                Object.prototype.toString.call(a)==="[object Origin]", "interface object");
+            check(a!==copy && a.opaque && a.isSameOrigin(copy) && copy.isSameSite(a) &&
+                !a.isSameOrigin(b) && !a.isSameSite(b),"opaque identity");
+            class Sub extends O {}
+            check(new Sub().opaque && Object.getPrototypeOf(Sub.from(a))===O.prototype,"subclass");
+            for (const [x,y,expected,sameSite] of [
+                ["https://a.example:443/one","HTTPS://pw:p@A.example/two",true,true],
+                ["https://a.example:444/","https://a.example:443",false,true],
+                ["https://a.example/","https://a.example./",false,false],
+                ["https://a.example./","https://x.a.example./",false,true],
+                ["https://x.a.co.uk","https://y.a.co.uk",false,true],
+                ["https://x.github.io","https://y.github.io",false,false],
+                ["http://a.example","https://a.example",false,false],
+                ["https://127.1","https://127.0.0.1:99",false,true],
+                ["https://127.0.0.1","https://128.0.0.1",false,false],
+                ["https://[::1]","https://[0::1]",true,true],
+                ["https://BÜCHER.DE","https://xn--bcher-kva.de",true,true],
+                ["blob:https://x.example/id","https://x.example",true,true],
+                ["blob:blob:https://x.example/id","https://x.example",false,false],
+                ["blob:ws://x.example/id","ws://x.example",false,false],
+                ["data:text/plain,a","data:text/plain,a",false,false],
+                ["file:///a","file:///a",false,false]
+            ]) {
+                const left=from(x),right=from(y);
+                check(left.isSameOrigin(right)===expected && right.isSameSite(left)===sameSite,x+" / "+y);
+            }
+            const url = new URL("https://user:pw@a.example:443/x");
+            Object.defineProperty(url,"origin",{get(){throw Error("public origin");}});
+            const tuple=from(url);
+            url.hostname="other.example";
+            check(!tuple.opaque && tuple.isSameOrigin(from("https://a.example")) &&
+                !tuple.isSameOrigin(from(url)), "URL record and snapshot");
+            const dataURL=new URL("data:,x");
+            check(!from(dataURL).isSameOrigin(from(dataURL)), "new opaque URL origin per extraction");
+            const here=from(globalThis);
+            check(!here.opaque && here.isSameOrigin(from(origin)), "global");
+            const text=origin;
+            globalThis.origin="spoof";
+            check(from(globalThis).isSameOrigin(here),"private settings");
+            throws(()=>from(new MessageEvent("message",{origin:text})),"TypeError","author event");
+            throws(()=>from(location),"TypeError","Location has no extraction steps");
+            throws(()=>from(),"TypeError","arity");
+            throws(()=>a.isSameOrigin({}),"TypeError","argument");
+            throws(()=>a.isSameSite.call({},a),"TypeError","receiver");
+            throws(()=>structuredClone(a),"DataCloneError","unserializable");
+            let touched=false;
+            for (const v of [undefined,null,0,Symbol(),"/relative",new String(text),Object.create(O.prototype),
+                {origin:text,toString(){touched=true;return text}},
+                new Proxy(a,{get(){touched=true},getPrototypeOf(){touched=true;}})]) {
+                throws(()=>from(v),"TypeError","invalid input");
+            }
+            check(!touched,"no author hooks");
+            Object.setPrototypeOf(a,null);
+            check(from(a).isSameOrigin(copy),"native brand survives prototype change");
+        "#,
+        );
+    }
+
+    #[test]
+    fn origin_interface_retains_opaque_blob_entries_after_revocation() {
+        // URL #concept-url-parser records a blob URL entry, whereas the
+        // basic URL parser used for strings does not. File API #blob-url-resolve.
+        let dom = Rc::new(RefCell::new(Dom::parse_document("<!doctype html><body>")));
+        let mut engine = configured_engine(
+            HostState::new(dom, Rc::new(RealmClock::new())),
+            "data:text/html,opaque",
+        );
+        let result = string_value(
+            &mut engine,
+            r##"(() => {
+            const here=Origin.from(self);
+            const url=URL.createObjectURL(new Blob(["unused payload"]));
+            const parsed=new URL(url+"#test"), copy=URL.parse(url);
+            const a=document.createElement("a");
+            const area=document.createElement("area");
+            const svg=document.createElementNS("http://www.w3.org/2000/svg","a");
+            const xlink="http://www.w3.org/1999/xlink";
+            svg.setAttributeNS(xlink,"xlink:href",url);
+            a.setAttribute("href",url);
+            area.href=url;
+            URL.revokeObjectURL(url);
+            if (!here.opaque || here.isSameOrigin(Origin.from(url)) ||
+                here.isSameOrigin(Origin.from(new URL(url)))) return "string and new URL";
+            a.href=url;
+            parsed.hash="after";
+            for(const value of [a,area,svg,copy,parsed]) {
+                if (!here.isSameOrigin(Origin.from(value))) return "lost "+value.constructor.name;
+            }
+            parsed.href=url;
+            area.href="https://example.org/";
+            area.href=url;
+            svg.removeAttributeNS(xlink,"href");
+            try {Origin.from(svg);return "removed";} catch(e) {if(e.name!=="TypeError")throw e;}
+            return [here.isSameOrigin(Origin.from(parsed)),here.isSameOrigin(Origin.from(area)),a.origin,parsed.origin].join();
+        })()"##,
+        );
+        assert_eq!(result, "false,false,null,null");
+    }
+
+    #[test]
+    fn origin_interface_accepts_same_origin_foreign_objects_and_link_records() {
+        platform_fixture_in_window(
+            "Origin across realms",
+            r#"
+            const root=document.appendChild(document.createElement("html"));
+            const body=root.appendChild(document.createElement("body"));
+            const frame=body.appendChild(document.createElement("iframe"));
+            const child=frame.contentWindow;
+            const here=Origin.from(window);
+            const there=child.Origin.from(child);
+            check(here.isSameOrigin(there) && Origin.from(child).isSameOrigin(here) &&
+                there.isSameSite(here) && Origin.from(there) instanceof Origin, "blank inherited origin");
+            const url=new child.URL("https://child.example/hello");
+            const other=Origin.from(url);
+            check(other.isSameOrigin(child.Origin.from("https://CHILD.EXAMPLE:443")),"foreign URL");
+            const el=child.document.createElement("area");
+            throws(()=>Origin.from(el),"TypeError","no link");
+            el.href=url.href;
+            Object.defineProperty(el,"href",{get(){throw Error("href called");}});
+            Object.defineProperty(el,"origin",{get(){throw Error("origin called");}});
+            check(other.isSameOrigin(Origin.from(el)),"private hyperlink");
+            el.removeAttribute("href");
+            throws(()=>Origin.from(el),"TypeError","removed link");
+            const p=new Promise(resolve=>window.addEventListener("message",resolve,{once:true}));
+            window.postMessage("origin","*");
+            const event=await p;
+            check(event.origin===origin && Origin.from(event).isSameOrigin(here),"posted origin record");
+            event.initMessageEvent("again",false,false,null,origin);
+            throws(()=>Origin.from(event),"TypeError","reinitialized event lost origin record");
+        "#,
+        );
     }
 
     #[test]

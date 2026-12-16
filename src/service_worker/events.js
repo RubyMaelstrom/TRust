@@ -207,6 +207,9 @@
             const C = type === "fetch" ? FetchEvent : type === "cookiechange" ? ExtendableCookieChangeEvent : type === "message" || type === "messageerror" ? ExtendableMessageEvent : ExtendableEvent;
             const event = adapter.createTrusted(C, type, init);
             const own = state(event);
+            // Service Workers #extendablemessage-event-origin. Only the
+            // delivery algorithm initializes an actual origin.
+            if(own.message) apply(get,slots,[event]).messageOriginKey=own.message.origin;
             own.id = id;
             own.complete = ok => adapter.complete(id, ok);
             live[id] = event;

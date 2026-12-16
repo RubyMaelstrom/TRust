@@ -1128,6 +1128,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // worker_prelude() replaces the marker below with the Window prelude's
     // shared URL block (js_platform.js, __URL_BEGIN__), which installs both
     // interfaces on this global.
+    // HTML #dom-Origin-from. A worker's global is same origin-domain
+    // with the entry global. WorkletGlobalScope does not use this mixin.
+    const workerOriginKey=cfg.worklet ? null : workerOrigin==="null"
+        ? __blob_url("opaque-key","") ?? Symbol() : workerOrigin;
+    function platformOriginKey(value) {
+        return value===g ? workerOriginKey : null;
+    }
     /*__URL_SHARED__*/
     const URLSearchParams = g.URLSearchParams, URL = g.URL;
 
