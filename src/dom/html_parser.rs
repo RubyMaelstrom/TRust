@@ -81,6 +81,11 @@ pub(super) struct LiveEffects {
     pub fragment: Option<Fragment>,
     pub items: RefCell<Vec<Effect>>,
     pub observer_kinds: Cell<u8>,
+    /// HTML #parser-inserted, Trusted Types #prepare-script-text. Retain
+    /// just the tokenizer's characters across writes and checkpoints. An
+    /// API edit to a Text node (even one we continue appending to) must
+    /// not enter the parser's trusted value. SVG permits nested scripts.
+    pub scripts: RefCell<Vec<(NodeId, html5ever::tendril::StrTendril)>>,
     /// Consecutive character writes to one Text share HTML's pending-text
     /// flush. Native text is already concatenated, and no script runs here,
     /// so one DOM record describes the resulting append at the boundary.
@@ -359,8 +364,52 @@ impl HtmlParser {
         std::mem::take(&mut *effects.items.borrow_mut())
     }
 
+    pub(crate) fn script_is_open(&self, id: NodeId) -> bool {
+        self.0
+            .sink
+            .0
+            .sink
+            .live_effects
+            .as_ref()
+            .unwrap()
+            .scripts
+            .borrow()
+            .iter()
+            .any(|(node, _)| *node == id)
+    }
+
+    /// Call after the end-tag microtask checkpoint, before preparation.
+    /// Compare across Text boundaries without copying the DOM string.
+    pub(crate) fn take_script_changed(&self, node: NodeId) -> bool {
+        let sink = &self.0.sink.0.sink;
+        let mut scripts = sink.live_effects.as_ref().unwrap().scripts.borrow_mut();
+        let Some(index) = scripts.iter().rposition(|(id, _)| *id == node) else {
+            return false;
+        };
+        let (_, emitted) = scripts.remove(index);
+        let dom = sink.dom.borrow();
+        let mut rest: &str = &emitted;
+        for part in dom.child_text_parts(node) {
+            let Some(tail) = rest.strip_prefix(part) else {
+                return true;
+            };
+            rest = tail;
+        }
+        !rest.is_empty()
+    }
+
     pub(crate) fn end(&self) {
         self.0.end();
+        self.0
+            .sink
+            .0
+            .sink
+            .live_effects
+            .as_ref()
+            .unwrap()
+            .scripts
+            .borrow_mut()
+            .clear();
     }
 
     pub(crate) fn trace_handles(&self, trace: &mut dyn FnMut(NodeId)) {
@@ -382,6 +431,9 @@ impl HtmlParser {
             if let Some(id) = f.script.get() {
                 trace(id);
             }
+        }
+        for (node, _) in sink.live_effects.as_ref().unwrap().scripts.borrow().iter() {
+            trace(*node);
         }
         for patch in sink.patches.borrow().iter() {
             patch.trace(trace);

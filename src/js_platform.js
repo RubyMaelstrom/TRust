@@ -1812,6 +1812,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!node || SCRIPTS_STARTED.has(node)) return undefined;
         return __dom_script_kind(nodeIds.get(node), written);
     }
+    // Trusted Types #prepare-script-text. Undefined preserves the native
+    // source, false aborts preparation and a string is a policy replacement.
+    function checkedScriptText(node) {
+        const api = trustedForNode(node);
+        if (!api.required()) return;
+        const record = internalsFor(node);
+        if (record.preparingScript) return false;
+        const text = __dom_text(nodeIds.get(node),true);
+        if (text === (record.ttScriptText ?? "")) return;
+        record.preparingScript = true;
+        let source;
+        try {
+            const sink = record.trustNS === SVG_NS ? "SVGScriptElement text" : "HTMLScriptElement text";
+            source = api.string(text,"TrustedScript",sink,true);
+            record.ttScriptText = source;
+        } catch (_) {return false;}
+        finally {record.preparingScript = false;}
+        if (scriptKind(node) === undefined || (!source && scriptSource(node) === null)) return false;
+        return source;
+    }
     function maybeRunScript(node, written = false) {
         if (deferredScriptRuns !== null) {
             if (node) deferredScriptRuns.push(node);
@@ -1823,25 +1843,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // connectivity and reads native attributes without author getters.
         const kind = scriptKind(node,written);
         if (kind === undefined) return;
-        let source;
-        if (!written && kind !== "suppressed") {
-            const api = trustedForNode(node);
-            if (api.required()) {
-                const text = __dom_text(nodeIds.get(node),true);
-                const record = internalsFor(node);
-                if (text !== (record.ttScriptText ?? "")) {
-                    if (record.preparingScript) return;
-                    record.preparingScript = true;
-                    try {
-                        const sink = record.trustNS === SVG_NS ? "SVGScriptElement text" : "HTMLScriptElement text";
-                        source = api.string(text,"TrustedScript",sink,true);
-                        record.ttScriptText = source;
-                    } catch (_) {return;}
-                    finally {record.preparingScript = false;}
-                    if (scriptKind(node,written) === undefined || (!source && scriptSource(node) === null)) return;
-                }
-            }
-        }
+        const source = !written && kind !== "suppressed" ? checkedScriptText(node) : undefined;
+        if (source === false) return;
         markScriptStarted(node);
         if (kind !== "suppressed" && scriptPolicyAllows(node, written, source)) {
             // HTML #script-force-async lives in a private slot. Never
@@ -7356,11 +7359,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const frame = wrap(id);
         if (frame) maybeProcessInsertedFrames(frame, frame.parentNode);
     };
-    trust.prepareParserScript = function (id) {
+    trust.prepareParserScript = function (id, edited) {
         const node = wrap(id);
         if (!node || !__dom_is_connected(id) || SCRIPTS_STARTED.has(node)) return false;
+        const source = edited ? checkedScriptText(node) : undefined;
+        if (source === false) return false;
         markScriptStarted(node);
-        return scriptPolicyAllows(node, true);
+        return scriptPolicyAllows(node, true, source) ? source ?? true : false;
     };
     // Fire a load/error event on an injected resource. GlobalEventHandlers
     // backs `onload`/`onerror` with the same listener registry, so dispatch
@@ -42892,11 +42897,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             call(6,nodeIds.get(script));
         }
         function prepare(scriptId) {
+            const edited = call(8,scriptId);
             if (!parsed.runScripts) return;
             const node = wrap(scriptId);
             if (!node) return;
             const record = internalsFor(node);
-            record.ttScriptText = __dom_text(scriptId,true);
+            if (!edited) record.ttScriptText = __dom_text(scriptId,true);
             if (sandboxed || __dom_owner_document(scriptId) !== scriptDocument) {
                 markScriptStarted(node);
                 return;
@@ -42906,8 +42912,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 record.trustForceAsync = __dom_get_attr(scriptId,"async") === null;
                 return;
             }
+            const source = edited && kind !== "suppressed" ? checkedScriptText(node) : undefined;
+            if (source === false || stopped) return;
             markScriptStarted(node);
-            if (kind === "suppressed" || !scriptPolicyAllows(node,true)) return;
+            if (kind === "suppressed" || !scriptPolicyAllows(node,true,source)) return;
             const module = kind === "module";
             const external = scriptSource(node) !== null;
             if ((module || (kind === "classic" && external)) && __dom_get_attr(scriptId,"async") === null) {
@@ -42924,7 +42932,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     };
                 }
             }
-            __dom_run_injected_script(scriptId,true);
+            __dom_run_injected_script(scriptId,true,source);
         }
         function run(resumed = false) {
             if (running || stopped || blocked || pending !== null) return;

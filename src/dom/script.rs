@@ -203,7 +203,7 @@ impl Dom {
     }
 
     /// DOM #concept-child-text-content, including CDATASection children.
-    fn child_text_parts(&self, node: NodeId) -> impl Iterator<Item = &str> {
+    pub(super) fn child_text_parts(&self, node: NodeId) -> impl Iterator<Item = &str> {
         self.child_iter(node)
             .filter_map(|child| match &self.nodes[child].data {
                 NodeData::Text(text) | NodeData::CData(text) => Some(text.as_str()),

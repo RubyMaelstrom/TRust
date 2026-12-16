@@ -178,6 +178,10 @@ impl BufferedParser {
         self.written_tail.borrow_mut().clear();
     }
 
+    pub(in crate::trust_js_backend) fn has_open_script(&self, id: usize) -> bool {
+        !self.stopped() && !self.ended.get() && self.tree.script_is_open(id)
+    }
+
     pub(in crate::trust_js_backend) fn has_open_select(&self, id: usize) -> bool {
         if self.stopped() || self.ended.get() {
             return false;
@@ -718,15 +722,46 @@ impl BufferedParser {
     }
 
     fn prepare_script(&self, ctx: &mut Ctx<'_>, node: usize) {
+        let edited = self.tree.take_script_changed(node);
         let dom = host_dom(ctx);
-        let (kind, asynchronous, defer, inline) = {
+        let initial_kind = {
             let dom = dom.borrow();
-            if dom.owner_document(node) != Some(self.document) {
+            if dom.owner_document(node) != Some(self.document) || dom.script_started(node) {
                 return;
             }
             let Some(kind) = dom.preparable_script(node) else {
                 return;
             };
+            kind
+        };
+        let Ok(source) = host_call_trust(
+            ctx,
+            "prepareParserScript",
+            &[Value::Num(node as f64), Value::Bool(edited)],
+        ) else {
+            return;
+        };
+        if !matches!(source.kind(), ValueKind::Bool(true)) && source.as_engine_text().is_none() {
+            return;
+        }
+        // A default policy is author code. It can move the element or
+        // change its type, src or scheduling attributes before preparation.
+        let (kind, asynchronous, defer, inline) = {
+            let dom = dom.borrow();
+            let kind = if edited {
+                if dom.owner_document(node) != Some(self.document) {
+                    return;
+                }
+                let Some(kind) = dom.preparable_script(node) else {
+                    return;
+                };
+                kind
+            } else {
+                initial_kind
+            };
+            if kind == ScriptKind::Suppressed {
+                return;
+            }
             let module = kind == ScriptKind::Module;
             let src = dom.script_source(node).is_some();
             let asynchronous =
@@ -736,24 +771,19 @@ impl BufferedParser {
                 asynchronous,
                 !asynchronous
                     && (module || (src && dom.get_attribute_ns(node, None, "defer").is_some())),
-                (kind == ScriptKind::Classic && !src)
-                    .then(|| dom_text_out(&dom.child_text_content(node)).into_owned()),
+                (kind == ScriptKind::Classic && !src).then(|| {
+                    source
+                        .as_text()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|| dom_text_out(&dom.child_text_content(node)).into_owned())
+                }),
             )
         };
-        if !matches!(
-            host_call_trust(ctx, "prepareParserScript", &[Value::Num(node as f64)]),
-            Ok(value) if matches!(value.kind(), ValueKind::Bool(true))
-        ) {
-            return;
-        }
-        if kind == ScriptKind::Suppressed {
-            return;
-        }
         if inline.is_none() {
             if let Err(error) = host_run_injected_script(
                 ctx,
                 Value::Undefined,
-                &[Value::Num(node as f64), Value::Bool(true)],
+                &[Value::Num(node as f64), Value::Bool(true), source],
             ) {
                 let message = describe_throw(ctx, error, "prepare parser script");
                 host_push_injected_error(ctx, message);
@@ -1078,6 +1108,12 @@ pub(in crate::trust_js_backend) fn host_stream_html<'s>(
         }
         2 => parser.close_requested.set(true),
         3 => {}
+        8 => {
+            let Some(node) = host_arg_node(&dom.borrow(), args, 4) else {
+                return Ok(Value::Bool(false));
+            };
+            return Ok(Value::Bool(parser.tree.take_script_changed(node)));
+        }
         4 => {
             parser.abort_stream();
             ctx.host_mut::<HostState>()
@@ -1224,6 +1260,7 @@ fn run_inactive_stream(ctx: &mut Ctx<'_>, identity: usize, text: Option<String>)
         match boundary {
             Boundary::Effects => (),
             Boundary::Script(node) => {
+                parser.tree.take_script_changed(node);
                 let dom = host_dom(ctx);
                 let mut dom = dom.borrow_mut();
                 if dom.preparable_script(node).is_some() {

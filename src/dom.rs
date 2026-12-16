@@ -29741,9 +29741,35 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                     dom.append(parent, n);
                 }
                 self.record_child(dom, n, true);
+                if dom.tag_name(n) == Some("script")
+                    && matches!(dom.namespace_uri(n), Some(HTML_NAMESPACE | SVG_NAMESPACE))
+                {
+                    self.live_effects
+                        .as_ref()
+                        .unwrap()
+                        .scripts
+                        .borrow_mut()
+                        .push((n, StrTendril::new()));
+                }
                 self.inserted(dom, n);
             }
             NodeOrText::AppendText(t) if self.live_effects.is_some() => {
+                if let Some((_, emitted)) = self
+                    .live_effects
+                    .as_ref()
+                    .unwrap()
+                    .scripts
+                    .borrow_mut()
+                    .iter_mut()
+                    .rev()
+                    .find(|(node, _)| *node == parent)
+                {
+                    if emitted.is_empty() {
+                        *emitted = t.clone();
+                    } else {
+                        emitted.push_tendril(&t);
+                    }
+                }
                 let previous = reference.map_or_else(
                     || dom.nodes[parent].last_child,
                     |id| dom.nodes[id].prev_sibling,

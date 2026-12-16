@@ -18485,6 +18485,63 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn parser_document_write_keeps_api_edits_out_of_the_trusted_script_value() {
+            // HTML #parsing-main-incdata and Trusted Types #prepare-script-text.
+            // Never run at the API append, nor bless it at the closing tag.
+            let html = r#"<!doctype html>
+                <meta http-equiv=Content-Security-Policy content="require-trusted-types-for 'script'">
+                <output></output><script>
+                const log = [];
+                trustedTypes.createPolicy("default", {
+                    createHTML: text => text,
+                    createScript(text, type, sink) {
+                        log.push(sink);
+                        if (text.includes("deny")) throw Error("denied");
+                        return "log.push('policy')";
+                    }
+                });
+                const end = "<\/script>";
+                document.write("<script id=denied>log.push('original');");
+                document.getElementById("denied").appendChild(document.createTextNode("/*deny*/"));
+                log.push("open");
+                document.write(end);
+                document.write("<svg><script id=modified>log.push('original');");
+                document.getElementById("modified").firstChild.appendData("/*edit*/");
+                log.push("edited");
+                document.write("/*tail*/"+end+"</svg>");
+                document.write("<script id=unchanged>log.push('normal');");
+                document.getElementById("unchanged").firstChild.splitText(3);
+                document.write(end);
+                document.querySelector("output").textContent = log.join("|") + "|done";
+                </script>"#;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.into(),
+                PageEnv::bare(DEFAULT_URL),
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains("|done</output>") =>
+                        {
+                            return html;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("no script result")
+            })
+            .await
+            .unwrap();
+            assert!(result.contains(">open|HTMLScriptElement text|edited|SVGScriptElement text|policy|normal|done</output>"),"{result}");
+        }
+
+        #[tokio::test]
         async fn parser_document_write_runs_the_scripts_it_writes_in_parser_order() {
             // HTML §13.2.6.4.8: a script in document.write() input is
             // parser-inserted. The inline one runs inside the write; the
@@ -27130,7 +27187,19 @@ fn host_script_kind<'s>(
         return Ok(Value::Undefined);
     };
     let written = matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)));
-    if !written && dom.script_started(id) {
+    // HTML #the-script-element: API changes cannot prepare a
+    // parser-inserted script before its end tag, even across writes.
+    if !written
+        && (dom.script_started(id)
+            || (dom.tag_name(id) == Some("script")
+                && ctx.host::<HostState>().is_some_and(|state| {
+                    state
+                        .parser
+                        .traced_parsers()
+                        .chain(state.parser.fragments.values().map(|(_, p)| p.clone()))
+                        .any(|parser| parser.has_open_script(id))
+                })))
+    {
         return Ok(Value::Undefined);
     }
     Ok(dom
