@@ -600,6 +600,53 @@ mod tests {
     }
 
     #[test]
+    fn list_ordinal_hints_share_formatting_but_keep_distinct_values() {
+        let _inputs = crate::layout2::stable_global_layout_inputs();
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+            li {counter-reset:inherit} b{counter-set:inherit}
+        </style><ol id=a start=10><li id=i value=42><b id=x>A</b></li></ol>
+            <ol id=b start=30><li id=j value=71><b id=y>B</b></li></ol>"#,
+        );
+        for (id, reset, set) in [
+            ("i", "list-item 9", "list-item 42"),
+            ("j", "list-item 29", "list-item 71"),
+        ] {
+            assert_eq!(value(&dom, id, "counter-reset").as_deref(), Some(reset));
+            assert_eq!(value(&dom, id, "counter-set").as_deref(), Some(set));
+        }
+        for (id, n) in [("x", "list-item 42"), ("y", "list-item 71")] {
+            assert_eq!(value(&dom, id, "counter-set").as_deref(), Some(n));
+            let _ = value(&dom, id, "color");
+        }
+        if enabled() {
+            let x = dom.get_by_id("x").unwrap();
+            let y = dom.get_by_id("y").unwrap();
+            assert!(Rc::ptr_eq(&dom.cascaded_maps(x), &dom.cascaded_maps(y)));
+            let rows = dom.computed_cache.borrow();
+            assert!(Rc::ptr_eq(&rows.1.row(x).unwrap(), &rows.1.row(y).unwrap()));
+        }
+        dom.set_attr(dom.get_by_id("j").unwrap(), "value", "99");
+        assert_eq!(
+            value(&dom, "y", "counter-set").as_deref(),
+            Some("list-item 99")
+        );
+        assert_eq!(
+            value(&dom, "x", "counter-set").as_deref(),
+            Some("list-item 42")
+        );
+        let dom = Dom::parse_document(
+            r#"<!doctype html><ol id=o start=27 style="counter-reset:revert-layer">
+            <li value=44 style="counter-set:revert" id=li></li></ol>"#,
+        );
+        assert_eq!(
+            value(&dom, "o", "counter-reset").as_deref(),
+            Some("list-item 26")
+        );
+        assert_eq!(value(&dom, "li", "counter-set"), None);
+    }
+
+    #[test]
     fn style_sharing_repeated_subtrees_share_values_and_split_on_mutation() {
         // Shared rows are keyed by the process-wide page font epoch.
         let _inputs = crate::layout2::stable_global_layout_inputs();

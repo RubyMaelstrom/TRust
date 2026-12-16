@@ -8006,7 +8006,11 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
         // Explicitly inherited lengths can depend on an ancestor's current
         // transition. Keep animation-origin values out of the base-style memo.
-        let interpolating = self.transition_affects(name);
+        // Per-node list ordinals (including explicit CSS inheritance
+        // of them) must never enter a shared computed row. The generated
+        // counter pass already memoizes the used numbers for layout.
+        let cacheable =
+            !matches!(name, "counter-reset" | "counter-set") && !self.transition_affects(name);
         if name.starts_with("--") {
             return self.custom_prop(id, name);
         }
@@ -8039,7 +8043,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         // value too. The same style/font invalidation that protects inherited
         // results protects these reads; formatting-dependent used values and
         // var() substitution still happen in their respective consumers.
-        if !interpolating && let Some(hit) = self.computed_cache_get(id, idx) {
+        if cacheable && let Some(hit) = self.computed_cache_get(id, idx) {
             return hit;
         }
         let _timer = StyleTimer::start();
@@ -8208,7 +8212,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         } else {
             v
         };
-        if !interpolating {
+        if cacheable {
             self.computed_cache_put(id, idx, v.clone());
         }
         v
@@ -10588,7 +10592,12 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     /// styles beat tree rules, `!important`/layers/specificity/source order
     /// resolved by `CascadeKey` when the maps are built.
     fn cascaded(&self, id: NodeId, prop: &str) -> Option<String> {
-        let value = self.cascaded_maps(id).elem.get(prop).cloned()?;
+        let maps = self.cascaded_maps(id);
+        let value = maps.elem.get(prop)?;
+        if value == html_hints::LIST_COUNTER_HINT {
+            return self.style_view().list_counter_hint(id, prop);
+        }
+        let value = value.clone();
         // Consumers such as numeric font-size composition read the author
         // winner directly. They need the resolved longhand too, not the
         // private pending-shorthand marker retained by cascade winner maps.

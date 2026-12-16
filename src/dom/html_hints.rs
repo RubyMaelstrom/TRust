@@ -8,6 +8,13 @@
 use super::non_negative_integer;
 use super::{Dom, NodeId, StyleView};
 
+/// A late-bound, non-inherited presentational hint (CSS Cascade 5
+/// #preshint). Resolve its ordinal only if the hint won, on the node
+/// being queried. Like PENDING_BOX_SHORTHAND it cannot be CSS input.
+/// Keeping the number outside the shared style key lets repeated lists
+/// reuse all other properties even with a different start on each list.
+pub(super) const LIST_COUNTER_HINT: &str = "\0trust-list-counter";
+
 /// HTML #rules-for-parsing-integers applied before the CSS counter
 /// offset. Clamp only the final value to TRust's counter range.
 fn list_counter(value: &str, offset: i64) -> Option<i64> {
@@ -62,6 +69,22 @@ impl Dom {
 }
 
 impl StyleView<'_> {
+    pub(super) fn list_counter_hint(&self, id: NodeId, property: &str) -> Option<String> {
+        if property == "counter-set" {
+            return list_counter(self.attr(id, "value")?, 0).map(|n| format!("list-item {n}"));
+        }
+        let reversed = self.attr(id, "reversed").is_some();
+        let start = self
+            .attr(id, "start")
+            .and_then(|v| list_counter(v, if reversed { 1 } else { -1 }));
+        match (reversed, start) {
+            (true, Some(n)) => Some(format!("reversed(list-item) {n}")),
+            (true, None) => Some("reversed(list-item)".into()),
+            (false, Some(n)) => Some(format!("list-item {n}")),
+            (false, None) => None,
+        }
+    }
+
     /// The table a td/th belongs to through its row (and row group): the
     /// `table > tr > td` and `table > tbody > tr > td` shapes the HTML
     /// rendering rules select.
@@ -110,22 +133,15 @@ impl StyleView<'_> {
             if let Some(marker) = self.attr(id, "type").and_then(|s| list_type(tag, s)) {
                 hint("list-style-type", marker.into());
             }
-            if tag == "li"
-                && let Some(value) = self.attr(id, "value").and_then(|v| list_counter(v, 0))
-            {
-                hint("counter-set", format!("list-item {value}"));
-            }
-            if tag == "ol" {
-                let reversed = self.attr(id, "reversed").is_some();
-                let start = self
-                    .attr(id, "start")
-                    .and_then(|v| list_counter(v, if reversed { 1 } else { -1 }));
-                match (reversed, start) {
-                    (true, Some(n)) => hint("counter-reset", format!("reversed(list-item) {n}")),
-                    (true, None) => hint("counter-reset", "reversed(list-item)".into()),
-                    (false, Some(n)) => hint("counter-reset", format!("list-item {n}")),
-                    (false, None) => {}
-                }
+            let integer = |name| {
+                self.attr(id, name)
+                    .and_then(super::input::integer_parts)
+                    .is_some()
+            };
+            if tag == "li" && integer("value") {
+                hint("counter-set", LIST_COUNTER_HINT.into());
+            } else if tag == "ol" && (self.attr(id, "reversed").is_some() || integer("start")) {
+                hint("counter-reset", LIST_COUNTER_HINT.into());
             }
         }
         // HTML Rendering #br-wbr-content. These are author-overridable
