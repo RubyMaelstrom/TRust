@@ -292,6 +292,90 @@ fn format_time(n: f64) -> String {
     s
 }
 
+/// HTML #attr-input-step asks whether the *difference* is an integral
+/// multiple. Subtraction can swallow a small base, and division can
+/// round an enormous non-integer quotient to an integer (or infinity).
+/// Use the shortest decimal representation of each parsed number and
+/// compare residues on the common decimal grid. Binary64 contributes at
+/// most 17 significant decimal digits; residue products fit in i128 even
+/// when the exponents are hundreds of places apart.
+fn decimal_step_mismatch(value: f64, base: f64, step: f64) -> bool {
+    if value == base {
+        return false;
+    }
+    // Ordinary integer controls need neither formatting nor division.
+    const EXACT: f64 = 9_007_199_254_740_992.;
+    if value.fract() == 0.
+        && base.fract() == 0.
+        && step.fract() == 0.
+        && value.abs() <= EXACT
+        && base.abs() <= EXACT
+        && step <= EXACT
+    {
+        return (value as i128 - base as i128) % step as i128 != 0;
+    }
+    fn decimal(n: f64) -> (i128, i32) {
+        if n == 0. {
+            return (0, 0);
+        }
+        let source = format!("{:e}", n.abs());
+        let (digits, exponent) = source.split_once('e').unwrap();
+        let mut power: i32 = exponent.parse().unwrap();
+        let mut mantissa = 0i128;
+        for digit in digits.bytes().filter(u8::is_ascii_digit) {
+            mantissa = mantissa * 10 + i128::from(digit - b'0');
+        }
+        power -= digits
+            .split_once('.')
+            .map_or(0, |(_, rest)| rest.len() as i32);
+        (if n < 0. { -mantissa } else { mantissa }, power)
+    }
+    let (mut a, mut ae) = decimal(value);
+    let (mut b, mut be) = decimal(base);
+    let (modulus, exp) = decimal(step);
+    // A coarser step can only divide a difference at a finer scale
+    // when the trailing digits cancel. Shortest nonzero significands
+    // have no trailing zero, so cancellation requires equal scales.
+    if a == 0 {
+        ae = be;
+    }
+    if b == 0 {
+        be = ae;
+    }
+    if ae.min(be) < exp {
+        if ae != be {
+            return true;
+        }
+        a -= b;
+        b = 0;
+        while ae < exp {
+            if a % 10 != 0 {
+                return true;
+            }
+            a /= 10;
+            ae += 1;
+        }
+        be = ae;
+    }
+    if modulus == 1 {
+        return false;
+    }
+    let residue = |mantissa: i128, power: i32| {
+        let mut shift = power - exp;
+        let mut result = mantissa.rem_euclid(modulus);
+        let mut factor = 10;
+        while shift > 0 && result != 0 {
+            if shift & 1 != 0 {
+                result = result * factor % modulus;
+            }
+            factor = factor * factor % modulus;
+            shift >>= 1;
+        }
+        result
+    };
+    residue(a, ae) != residue(b, be)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NumericInput {
     pub kind: NumericType,
@@ -446,6 +530,9 @@ impl NumericInput {
     }
     pub(crate) fn mismatch(self, n: f64) -> bool {
         self.step.is_some_and(|step| {
+            if self.kind == NumericType::Number && n.is_finite() && step.is_finite() && step > 0. {
+                return decimal_step_mismatch(n, self.base, step);
+            }
             let q = self.quotient(n, step);
             q.is_finite() && q.fract() != 0.0
         })
@@ -567,6 +654,42 @@ impl NumericInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn step_mismatch_preserves_large_quotients_tiny_offsets_and_decimal_multiples() {
+        let check = |base: Option<&str>, step: &str, value: f64, expected: bool| {
+            let input = NumericInput::new(NumericType::Number, base, None, Some(step), None);
+            assert_eq!(
+                input.mismatch(value),
+                expected,
+                "{value} base {base:?}, step {step}"
+            );
+        };
+        check(None, "3e-15", 17., true);
+        check(None, "3e-15", -18., false);
+        check(Some("2"), "3e-15", 17., false);
+        check(Some("1"), "3e-15", 17., true);
+        check(Some("1e-30"), "1", 17., true);
+        check(None, "1e-12", -12345678.9, false);
+        check(None, "any", 17., false);
+        check(None, "0.003", 3.6, false);
+        check(Some("0.1"), "1", 1.1, false);
+        check(Some("-0.1"), "1", 0.9, false);
+        check(Some("1e308"), "3e-308", -1e308, true);
+        check(Some("-2e307"), "7e-308", 1e308, true);
+        check(None, "3e-308", 1.5e308, false);
+        check(None, "1e308", 1e-308, true);
+        check(None, "0.1", 0.3, false);
+        check(None, "0.1", 0.3f64.next_up(), true);
+        check(None, "0.1", 0.3f64.next_down(), true);
+        check(None, "10", 19., true);
+        check(Some("100"), "10", 90., false);
+        check(Some("101"), "10", 91., false);
+        let from_value =
+            NumericInput::new(NumericType::Number, None, None, Some("3e-15"), Some("2"));
+        assert!(!from_value.mismatch(17.));
+        assert!(from_value.mismatch(18.));
+    }
+
     #[test]
     fn numeric_input_grammar_and_decimal_stepping() {
         for s in ["+1", " 1", "1.", "1e", "0x10", "NaN", "Infinity", "1e309"] {
