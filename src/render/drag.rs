@@ -106,7 +106,7 @@ impl DragPreview {
         let mut frame = vello_cpu::VelloCpuRenderer::new()
             .render_rgba(&preview)
             .ok()?;
-        for px in frame.pixels.chunks_exact_mut(4) {
+        for px in frame.pixels.as_chunks_mut::<4>().0 {
             px[3] = (u16::from(px[3]) * 3 / 4) as u8;
         }
         let image = ImageResource {
