@@ -15841,6 +15841,64 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn nested_dialog_and_backdrop_stay_in_the_child_viewport() {
+        use crate::render::{CssRect, DisplayCommand, PaintBrush, PaintColor, PaintShape};
+        // CSS Position 4 #top-styling. The nested document's top layer
+        // ignores the dialog's own transformed and clipped ancestors.
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><body style="margin:0">
+            <iframe style="display:block;width:200px;height:100px;margin-left:40px;border:3px solid"></iframe></body>"#,
+        );
+        let frame = dom
+            .descendants(dom.document())
+            .find(|&id| dom.tag_name(id) == Some("iframe"))
+            .unwrap();
+        dom.install_frame_document(frame,r#"<!doctype html>
+            <style>dialog::backdrop{background:rgb(6,7,8)}</style>
+            <body style="margin:0">
+            <div style="overflow:hidden;transform:translate(80px);width:2px;height:4px">
+              <dialog open data-trust-modal="" data-trust-blocking="" data-trust-top-layer="0"
+                  style="margin:auto;border:0;padding:0;width:60px;height:30px;background:rgb(12,34,56)"></dialog>
+            </div>
+            <div style="position:fixed;inset:0;z-index:2147483647;background:rgb(77,88,99)"></div>
+            </body>"#,"https://frame.test/").unwrap();
+        let base = Url::parse("https://top.test/").unwrap();
+        let layout = lay_out_graphical(
+            &dom,
+            &base,
+            Viewport::new(700., 500.),
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(
+            layout.paint.top_layer.is_empty(),
+            "child layers must not escape into the parent"
+        );
+        let fill = |color| {
+            layout
+                .paint
+                .primitives
+                .iter()
+                .enumerate()
+                .find_map(|(index, command)| match command {
+                    DisplayCommand::Fill {
+                        shape: PaintShape::Rect(r),
+                        brush: PaintBrush::Solid(c),
+                    } if *c == color => Some((index, *r)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {color:?}"))
+        };
+        let (dialog, bounds) = fill(PaintColor::Rgba(12, 34, 56, 255));
+        let (backdrop, covered) = fill(PaintColor::Rgba(6, 7, 8, 255));
+        let (ordinary, _) = fill(PaintColor::Rgba(77, 88, 99, 255));
+        assert_eq!(covered, CssRect::new(43., 3., 200., 100.));
+        assert_eq!(bounds, CssRect::new(113., 38., 60., 30.));
+        assert!(ordinary < backdrop && backdrop < dialog);
+    }
+
+    #[test]
     fn modal_dialog_centers_over_its_backdrop_and_the_inert_page_has_no_hit_regions() {
         use crate::render::{CssRect, DisplayCommand, PaintBrush, PaintColor, PaintShape};
 

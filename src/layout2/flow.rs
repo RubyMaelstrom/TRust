@@ -780,36 +780,7 @@ impl Flow<'_> {
             fixed[fi] = f;
             fi += 1;
         }
-        let mut ti = 0;
-        while ti < top_layer.len() {
-            // A promoted top-layer box is a root sibling for containing-block,
-            // clipping and paint purposes. Resolve its own positioned subtree
-            // with no DOM-ancestor clip; nested showing popovers peel into the
-            // same ordered top-layer vector.
-            let mut top = std::mem::replace(
-                &mut top_layer[ti],
-                TopFrag {
-                    fragment: Frag::empty(),
-                    fixed: false,
-                    order: 0,
-                },
-            );
-            self.resolve_oof(
-                &mut top.fragment,
-                icb,
-                None,
-                icb,
-                &mut Vec::new(),
-                &mut fixed,
-                &mut top_layer,
-                None,
-                None,
-                None,
-            );
-            top_layer[ti] = top;
-            ti += 1;
-        }
-        top_layer.sort_by_key(|top| top.order);
+        self.resolve_top_layer(&mut top_layer, 0, icb, None, &mut fixed, None);
         // Return the in-flow bottom (trailing collapsed margins included);
         // paint computes the final document height as `max_bottom ∪ flow_bottom`
         // AFTER scroll-region extraction has emptied any region frags (so an
@@ -5284,6 +5255,50 @@ impl Flow<'_> {
         })
     }
 
+    /// CSS Position 4 #top-styling. Each navigable owns an ordered
+    /// top layer. The child viewport clips its entire document, including
+    /// its top layer, while the dialog's ancestors inside it do not.
+    fn resolve_top_layer(
+        &self,
+        top_layer: &mut Vec<TopFrag>,
+        first: usize,
+        icb: CbRect,
+        fixed_cb: Option<CbRect>,
+        fixed: &mut Vec<Frag>,
+        clip: Option<Clip>,
+    ) {
+        let mut ti = first;
+        while ti < top_layer.len() {
+            // A promoted top-layer box is a root sibling for containing-block,
+            // clipping and paint purposes. Resolve its own positioned subtree
+            // with no DOM-ancestor clip; nested showing popovers peel into the
+            // same ordered top-layer vector.
+            let mut top = std::mem::replace(
+                &mut top_layer[ti],
+                TopFrag {
+                    fragment: Frag::empty(),
+                    fixed: false,
+                    order: 0,
+                },
+            );
+            self.resolve_oof(
+                &mut top.fragment,
+                icb,
+                fixed_cb,
+                icb,
+                &mut Vec::new(),
+                fixed,
+                top_layer,
+                clip,
+                clip,
+                clip,
+            );
+            top_layer[ti] = top;
+            ti += 1;
+        }
+        top_layer[first..].sort_by_key(|top| top.order);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_oof(
         &self,
@@ -5436,6 +5451,8 @@ impl Flow<'_> {
         // Keep positioned siblings in CSS 2 Appendix E tree order. Replace
         // placeholders in place and compact any top-layer removals in the
         // same pass, so each later sibling is moved at most once.
+        let icb = if frame_viewport { child_abs } else { icb };
+        let first_layer = top_layer_out.len();
         let content = f.content_box();
         let mut legend_first = f.paint.legend_gap.is_some();
         f.children.retain_mut(|child| {
@@ -5507,8 +5524,14 @@ impl Flow<'_> {
                 } else {
                     child_abs
                 };
-                let (mut laid, anc) =
-                    self.lay_oof(b, cb, (x0 - cb.x, y0 - cb.y), flex, &placeholder.ctx);
+                // CSS Position 4 #top-styling uses a static position
+                // of zero and ignores the original flex/grid alignment.
+                let (stat, flex) = if top_layer {
+                    ((0., 0.), None)
+                } else {
+                    ((x0 - cb.x, y0 - cb.y), flex)
+                };
+                let (mut laid, anc) = self.lay_oof(b, cb, stat, flex, &placeholder.ctx);
                 laid.flow.inline_cb = inline_cb.is_some();
                 if let Some(order) = top_order {
                     top_layer_out.push(TopFrag {
@@ -5573,6 +5596,27 @@ impl Flow<'_> {
             );
             true
         });
+        if frame_viewport && top_layer_out.len() > first_layer {
+            self.resolve_top_layer(
+                top_layer_out,
+                first_layer,
+                icb,
+                Some(icb),
+                fixed_out,
+                content_clip,
+            );
+            // Keep the entire child document atomic in the parent
+            // stacking context. Its top-layer siblings are ordered after
+            // all child z levels, including the greatest author value
+            // (the painters' stable sorts preserve insertion order).
+            f.paint.sc = true;
+            for top in top_layer_out.drain(first_layer..) {
+                let mut layer = top.fragment;
+                layer.paint.sc = true;
+                layer.paint.z = Some(i32::MAX);
+                f.children.push(layer);
+            }
+        }
     }
 
     /// Lay one absolutely positioned box against its containing block:

@@ -55,6 +55,20 @@ pub(crate) struct ImportedSheet {
 }
 
 impl Dom {
+    /// CSSOM View #dom-element-scrollwidth and #dom-element-scrollheight.
+    /// Only the given axis matters to the quirks body exception.
+    pub(crate) fn viewport_scroll_extent(&self, id: NodeId, axis: usize) -> bool {
+        let Some(document) = self.owner_document(id) else {
+            return false;
+        };
+        if !self.in_quirks_mode(document) {
+            return self.node(id).parent == Some(document)
+                && self.style_scope_root_element(id) == Some(id);
+        }
+        self.tag_name(id) == Some("body")
+            && self.viewport_scroll_element_axis(document, false, Some(axis)) == Some(id)
+    }
+
     /// CSSOM View #dom-element-clientwidth / #dom-element-clientheight.
     /// Each Document, including child navigables, has its own root and mode.
     pub(crate) fn cssom_client_viewport(&self, id: NodeId) -> bool {
@@ -73,6 +87,15 @@ impl Dom {
     /// CSSOM View #potentially-scrollable and #dom-document-scrollingelement.
     /// The root's overflow:clip exception applies only to scrollingElement.
     pub(crate) fn viewport_scroll_element(&self, document: NodeId, getter: bool) -> Option<NodeId> {
+        self.viewport_scroll_element_axis(document, getter, None)
+    }
+
+    fn viewport_scroll_element_axis(
+        &self,
+        document: NodeId,
+        getter: bool,
+        axis: Option<usize>,
+    ) -> Option<NodeId> {
         let root = self
             .child_iter(document)
             .find(|&id| self.tag_name(id).is_some())?;
@@ -95,7 +118,7 @@ impl Dom {
         }
         let parent = self.overflow_axes(root);
         let child = self.overflow_axes(body);
-        let potential = (0..2).any(|axis| {
+        let potential = axis.map_or(0..2, |i| i..i + 1).any(|axis| {
             child[axis].scrollable()
                 && (parent[axis].scrollable()
                     || (getter && parent[axis] == crate::layout2::Overflow::Clip))

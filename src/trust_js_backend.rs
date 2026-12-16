@@ -39815,6 +39815,26 @@ fn host_scroll_get<'s>(
             cache.borrow().scrolling_areas.get(&id).copied()
         });
         let extent = area.map_or(0., |rect| if which == 2 { rect.height } else { rect.width });
+        // CSSOM View #dom-element-scrollheight / #dom-element-scrollwidth
+        // use the larger of the viewport and its scrolling area. A frame
+        // has an independent, untransformed content-box viewport.
+        let extent = if dom.viewport_scroll_extent(id, usize::from(which == 2)) {
+            let viewport = if let Some(frame) = dom.frame_owner(id) {
+                cache
+                    .borrow()
+                    .frame_viewports
+                    .get(&frame)
+                    .map_or(0., |vp| if which == 2 { vp.height } else { vp.width })
+            } else if dom.owner_document(id) == Some(dom.document()) {
+                let vp = ctx.host::<HostState>().unwrap().viewport.get();
+                if which == 2 { vp.height } else { vp.width }
+            } else {
+                0.
+            };
+            extent.max(f64::from(viewport))
+        } else {
+            extent
+        };
         return Ok(Value::Num(extent.round()));
     }
     Ok(dom_handle
@@ -42877,6 +42897,28 @@ mod tests {
                 commands,
                 "scroll must retain display commands: {tier:?}"
             );
+        }
+    }
+
+    #[test]
+    fn root_scroll_extents_include_the_owning_viewport_in_both_document_modes() {
+        for doctype in ["<!doctype html>", ""] {
+            let dom = Rc::new(RefCell::new(Dom::parse_document(&format!(
+                "{doctype}<style>html,body{{margin:0}}</style><iframe style='width:120px;height:95px;transform:scale(2)' srcdoc='<!doctype html><body style=\"height:2px;margin:0\"></body>'></iframe>"
+            ))));
+            let mut engine =
+                configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+            let result = string_value(
+                &mut engine,
+                r#"(() => {
+              __trust.hydrateFrames();
+              const child=document.querySelector("iframe").contentDocument;
+              const root=document.scrollingElement;
+              return [root.scrollWidth === innerWidth, root.scrollHeight === innerHeight,
+                      child.scrollingElement.scrollWidth,child.scrollingElement.scrollHeight,child.body.scrollHeight].join();
+            })()"#,
+            );
+            assert_eq!(result, "true,true,120,95,2", "{doctype}");
         }
     }
 
