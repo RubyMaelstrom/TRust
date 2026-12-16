@@ -415,11 +415,7 @@ impl PendingLinkStylesheet {
                 dom.style_instruction(node)
                     .is_some_and(|pi| pi.href == self.href)
             } else {
-                dom.attr(node, "href") == Some(self.href.as_str())
-                    && dom.attr(node, "rel").is_some_and(|rel| {
-                        rel.split_ascii_whitespace()
-                            .any(|word| word.eq_ignore_ascii_case("stylesheet"))
-                    })
+                dom.attr(node, "href") == Some(self.href.as_str()) && dom.is_stylesheet_link(node)
             }
     }
 }
@@ -16770,6 +16766,65 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn stylesheet_link_activation_retires_old_wrappers_and_fetches_only_supported_links()
+        {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/css".into(),
+                    String::new(),
+                    b"output { color: rgb(12, 34, 56) }".to_vec(),
+                )
+            })
+            .await;
+            let html = r#"<!doctype html>
+                <link rel="alternate stylesheet" href="/no-title.css">
+                <link rel="stylesheet" href="/unsupported.css" type="text/plain">
+                <link rel=stylesheet disabled href="/never.css">
+                <link id=theme title="Dark" rel="alternate stylesheet" disabled href="/go.css">
+                <body><button>keep</button><output>initial</output><script>
+                const link=document.getElementById("theme"), out=document.querySelector("output");
+                const checks=[link.disabled,document.styleSheets.length,link.sheet===null];
+                link.onload=()=>{
+                    const sheet=link.sheet;
+                    checks.push(sheet.ownerNode===link,document.styleSheets.length,sheet.disabled,getComputedStyle(out).color);
+                    link.disabled=true;
+                    checks.push(sheet.ownerNode===null,sheet.disabled,link.sheet===null,document.styleSheets.length);
+                    out.textContent=checks.join("|");
+                };
+                link.disabled=false;
+                </script>"#;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated{html,outcome}|PageEvt::Static{html,outcome})=>{
+                            assert!(outcome.errors.is_empty(),"{:?}",outcome.errors);
+                            if html.contains("<output>true|"){
+                                assert!(html.contains(">true|0|true|true|1|false|rgb(12, 34, 56)|true|false|true|0</output>"),"{html}");
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors))=>panic!("{errors:?}"),
+                        Some(_)=>{},
+                        None=>panic!("missing link completion"),
+                    }
+                }
+            }).await.unwrap();
+            let log = server.log.lock().unwrap();
+            assert_eq!(log.len(), 1, "{log:?}");
+            assert_eq!(log[0].0, "/go.css");
+        }
+
+        #[tokio::test]
         async fn document_image_request_completes_and_delivers_load() {
             // WHATWG HTML §4.8.4 makes `complete` reflect the current image
             // request, while the successful request's `load` event is queued
@@ -29200,13 +29255,19 @@ fn host_load_injected_stylesheet<'s>(
         let Some(node_id) = host_arg_node(&dom, args, 0) else {
             return Ok(Value::Undefined);
         };
+        if dom.parsed_link_sheet(node_id).is_none() || !dom.is_connected(node_id) {
+            if let Some(state) = ctx.host_mut::<HostState>() {
+                state.link_stylesheet_requests.pending.remove(&node_id);
+            }
+            return Ok(Value::Bool(false));
+        }
         (node_id, dom.attr(node_id, "href").map(str::to_string))
     };
     let Some(href) = host_resource_url(ctx, node_id, href) else {
         return Ok(Value::Undefined);
     };
     load_stylesheet(ctx, node_id, href, use_parsed_sheet);
-    Ok(Value::Undefined)
+    Ok(Value::Bool(true))
 }
 
 /// CSSOM #prolog. Retire the old request even when the node's new data
@@ -32272,6 +32333,9 @@ fn run_resource_task(
                     .attach_sheet_to_link(node_id, link, imports);
                 fire_link_event(engine, success);
             } else {
+                if let Some(state) = engine.host::<HostState>() {
+                    state.dom.borrow_mut().remove_link_sheet(node_id);
+                }
                 fire_link_event(engine, false);
             }
         }
@@ -37459,8 +37523,7 @@ fn host_css_sheet<'s>(
     if cached_version == Some(-2.0) {
         return Ok(
             if args.get(2).and_then(Value::as_num_opt) == Some(version as f64) {
-                dom.instruction_disabled(id)
-                    .map_or(Value::Null, Value::Bool)
+                Value::Bool(dom.sheet_disabled(id))
             } else {
                 Value::Null
             },

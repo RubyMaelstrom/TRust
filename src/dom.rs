@@ -5580,8 +5580,10 @@ impl Dom {
         self.nodes[parent].last_child = Some(child);
         self.child_collection_changed(parent, child, true);
         self.note_property_url(child, None);
-        if self.tag_name(child) == Some("meta") {
-            self.note_content_policy_meta(child);
+        match self.tag_name(child) {
+            Some("meta") => self.note_content_policy_meta(child),
+            Some("style") => self.register_sheet_title(child),
+            _ => {}
         }
         self.details_subtree_entered_tree(child);
         self.radio_tree_changed(child);
@@ -13283,21 +13285,49 @@ impl Dom {
         self.touch_adopted_styles(scope, old.as_deref(), css);
     }
 
-    fn is_stylesheet_link(&self, id: NodeId) -> bool {
-        if self.tag_name(id) != Some("link") {
-            return false;
+    pub(crate) fn link_is_alternate(&self, id: NodeId) -> bool {
+        self.tag_name(id) == Some("link")
+            && !self
+                .element_states
+                .get(&id)
+                .is_some_and(|s| s.link_explicitly_enabled)
+            && self.attr(id, "rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case("alternate"))
+            })
+    }
+
+    /// HTML #link-type-stylesheet, #processing-the-type-attribute and
+    /// #attr-link-disabled. A named alternate is available through CSSOM
+    /// even if its set is initially disabled. Defer an alternate with no
+    /// title until explicitly enabled or given a set name.
+    pub(crate) fn is_stylesheet_link(&self, id: NodeId) -> bool {
+        self.tag_name(id) == Some("link")
+            && self.is_html_element(id)
+            && self.attr(id, "disabled").is_none()
+            && self.attr(id, "rel").is_some_and(|words| {
+                words
+                    .split_ascii_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case("stylesheet"))
+            })
+            && self.attr(id, "type").is_none_or(|mime| {
+                mime.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches([' ', '\t', '\n', '\r'])
+                    .eq_ignore_ascii_case("text/css")
+            })
+            && (!self.link_is_alternate(id)
+                || self.attr(id, "title").is_some_and(|t| !t.is_empty()))
+    }
+
+    /// CSSOM #remove-a-css-style-sheet. A link with a superseded
+    /// resource must not leave the old sheet in the cascade after failure.
+    pub(crate) fn remove_link_sheet(&mut self, id: NodeId) {
+        if self.external_sheets.remove(&id).is_some() {
+            self.reset_cssom_sheet(id);
+            self.touch_style_at(id);
         }
-        let Some(rel) = self.attr(id, "rel") else {
-            return false;
-        };
-        let mut words = rel.split_ascii_whitespace();
-        // An applied stylesheet has `rel="stylesheet"`. `rel="alternate
-        // stylesheet"` is an ALTERNATE — not applied unless the user selects it
-        // (HTML §4.6.7) — and a `disabled` sheet is off; neither contributes to
-        // the cascade, so don't fetch or attach them.
-        let is_sheet = words.clone().any(|w| w.eq_ignore_ascii_case("stylesheet"));
-        let is_alternate = words.any(|w| w.eq_ignore_ascii_case("alternate"));
-        is_sheet && !is_alternate && self.attr(id, "disabled").is_none()
     }
 
     fn sheet_cascade_text(&self, id: NodeId) -> Option<Cow<'_, str>> {
@@ -13382,15 +13412,7 @@ impl Dom {
             Some("style") => self
                 .attr(id, "type")
                 .is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css")),
-            Some("link") => {
-                self.attr(id, "rel").is_some_and(|v| {
-                    v.split_ascii_whitespace()
-                        .any(|w| w.eq_ignore_ascii_case("stylesheet"))
-                }) && !self.attr(id, "rel").is_some_and(|v| {
-                    v.split_ascii_whitespace()
-                        .any(|w| w.eq_ignore_ascii_case("alternate"))
-                })
-            }
+            Some("link") => self.is_stylesheet_link(id),
             _ => false,
         };
         if let Some(sheet) = self.cssom_sheets.get(&id) {
@@ -13399,7 +13421,7 @@ impl Dom {
                 && (sheet.media.trim().is_empty() || self.media_matches_for(id, &sheet.media));
         }
         eligible
-            && self.attr(id, "disabled").is_none()
+            && !self.sheet_disabled(id)
             && self
                 .attr(id, "media")
                 .is_none_or(|media| media.trim().is_empty() || self.media_matches_for(id, media))
@@ -13517,6 +13539,7 @@ impl Dom {
     pub(crate) fn attach_prepared_link(&mut self, id: NodeId, sheet: &crate::http::PageSheet) {
         let linked = self.linked_sheet(sheet, Some(id));
         self.external_sheets.insert(id, linked);
+        self.register_sheet_title(id);
         self.touch_style_at(id);
     }
 
@@ -13581,6 +13604,9 @@ impl Dom {
             self.attach_instruction(id, &mut linked);
         }
         self.external_sheets.insert(id, linked);
+        if self.tag_name(id) == Some("link") {
+            self.register_sheet_title(id);
+        }
         self.touch_style_at(id);
     }
 
@@ -15549,7 +15575,10 @@ impl Dom {
             self.details_entered_tree(node);
             match self.tag_name(node) {
                 Some("link") => self.process_render_link(node),
-                Some("style") => self.note_render_style(node),
+                Some("style") => {
+                    self.register_sheet_title(node);
+                    self.note_render_style(node);
+                }
                 _ => {}
             }
             self.note_property_url(node, None);
@@ -34651,11 +34680,51 @@ mod tests {
     }
 
     #[test]
+    fn stylesheet_links_keep_document_set_names_and_reject_unsupported_types() {
+        let mut dom = Dom::parse_document(
+            r#"<head>
+            <style title=Primary>p{color:green}</style>
+            <style title=primary>p{color:black}</style>
+            <link rel=stylesheet type=text/plain href=/plain>
+            <link rel="alternate stylesheet" id=other title=Other href=/other>
+            <link rel=stylesheet type="TeXt/CSS;charset=utf-8" title=Primary href=/main>
+            </head><body><p id=target>sample</p>"#,
+        );
+        let other = dom.get_by_id("other").unwrap();
+        let target = dom.get_by_id("target").unwrap();
+        assert_eq!(dom.stylesheet_links(), ["/other", "/main"]);
+        assert_eq!(
+            dom.computed_value(target, "color").as_deref(),
+            Some("green")
+        );
+        dom.attach_external_sheets(&[
+            crate::http::PageSheet::link("/other", "p{color:red !important}"),
+            crate::http::PageSheet::link("/main", "p{color:purple}"),
+        ]);
+        assert!(dom.cssom_sheet_version(other).is_some());
+        assert!(dom.sheet_disabled(other));
+        assert_eq!(
+            dom.computed_value(target, "color").as_deref(),
+            Some("purple")
+        );
+        dom.set_attr(other, "disabled", "");
+        assert!(dom.cssom_sheet_version(other).is_none());
+        dom.remove_attr(other, "disabled");
+        assert!(!dom.link_is_alternate(other));
+        assert!(dom.cssom_sheet_version(other).is_none());
+        dom.attach_external_sheets(&[crate::http::PageSheet::link(
+            "/other",
+            "p{color:red !important}",
+        )]);
+        // Removing disabled clears the alternate flag. The earlier
+        // preferred sheet set still determines its initial disabled flag.
+        assert!(dom.sheet_disabled(other));
+    }
+
+    #[test]
     fn alternate_and_disabled_stylesheets_are_skipped() {
-        // Only applied stylesheets feed the cascade and the fetch list: an
-        // `alternate` stylesheet (user-selectable, off by default) and a
-        // `disabled` one don't apply (HTML §4.6.7), so we neither fetch nor
-        // attach them — they must not crowd real sheets out of the fetch cap.
+        // A disabled sheet and an alternate lacking a set name are
+        // deferred. Titled alternates can still appear in CSSOM.
         let dom = Dom::parse_document(
             "<head>\
              <link rel=stylesheet href='/main.css'>\

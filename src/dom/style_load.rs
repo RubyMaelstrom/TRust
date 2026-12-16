@@ -131,18 +131,12 @@ impl Dom {
         })
     }
 
-    /// CSSOM #add-a-css-style-sheet and #enable-a-css-style-sheet-set.
-    /// Keep the preferred title even when its first sheet is removed.
-    pub(super) fn attach_instruction(&mut self, node: NodeId, sheet: &mut cssom::LinkedSheet) {
-        let Some(pi) = self.style_instruction(node) else {
-            return;
-        };
-        let document = self.nodes[node].owner_document;
-        let title = pi.title.into_owned();
-        let media = pi.media.into_owned();
-        let alternate = pi.alternate;
-        if !title.is_empty() && !alternate && !self.style_load.preferred.contains_key(&document) {
-            self.style_load.preferred.insert(document, title.clone());
+    /// CSSOM #add-a-css-style-sheet steps 4–6. The first non-alternate
+    /// sheet with a nonempty title chooses the preferred set in *addition*
+    /// order, which need not coincide with the eventual tree order.
+    fn prefer_title(&mut self, document: NodeId, title: &str) {
+        if !title.is_empty() && !self.style_load.preferred.contains_key(&document) {
+            self.style_load.preferred.insert(document, title.to_owned());
             for (&id, other) in &mut self.external_sheets {
                 if let Some(meta) = &mut other.instruction
                     && self.nodes[id].owner_document == document
@@ -154,6 +148,61 @@ impl Dom {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn register_sheet_title(&mut self, id: NodeId) {
+        let document = self.nodes[id].owner_document;
+        if self.style_load.preferred.contains_key(&document)
+            || !self.attr(id, "title").is_some_and(|s| !s.is_empty())
+            || self.tree_scope(id) != document
+            || self.link_is_alternate(id)
+            || self.cssom_sheet_version(id).is_none()
+        {
+            return;
+        }
+        let title = self.attr(id, "title").unwrap().to_owned();
+        self.prefer_title(document, &title);
+    }
+
+    /// CSSOM #add-a-css-style-sheet. A CSSOM edit to a particular
+    /// sheet's disabled flag is independent of HTMLLinkElement.disabled.
+    pub(crate) fn sheet_disabled(&self, id: NodeId) -> bool {
+        if let Some(sheet) = self.cssom_sheets.get(&id) {
+            return sheet.disabled;
+        }
+        if let Some(metadata) = self
+            .external_sheets
+            .get(&id)
+            .and_then(|s| s.instruction.as_ref())
+        {
+            return metadata.disabled;
+        }
+        let Some(title) = self.attr(id, "title").filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        let document = self.nodes[id].owner_document;
+        if self.tree_scope(id) != document {
+            return false;
+        }
+        self.style_load.preferred.get(&document).map_or_else(
+            || self.link_is_alternate(id),
+            |preferred| preferred != title,
+        )
+    }
+
+    /// CSSOM #add-a-css-style-sheet and #enable-a-css-style-sheet-set.
+    /// Keep the preferred title even when its first sheet is removed.
+    pub(super) fn attach_instruction(&mut self, node: NodeId, sheet: &mut cssom::LinkedSheet) {
+        let Some(pi) = self.style_instruction(node) else {
+            return;
+        };
+        let document = self.nodes[node].owner_document;
+        let title = pi.title.into_owned();
+        let media = pi.media.into_owned();
+        let alternate = pi.alternate;
+        if !alternate {
+            self.prefer_title(document, &title);
         }
         let disabled =
             !title.is_empty() && self.style_load.preferred.get(&document) != Some(&title);
@@ -183,6 +232,9 @@ impl Dom {
 
     /// The style block of `id` was updated.
     pub(super) fn note_style_block_update(&mut self, id: NodeId) {
+        if self.tag_name(id) == Some("style") {
+            self.register_sheet_title(id);
+        }
         if self.style_load.recording
             && self.tag_name(id) == Some("style")
             && !self.stream_style_open(id)

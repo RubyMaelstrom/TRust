@@ -204,17 +204,24 @@ impl Dom {
         self.note_style_block_update(id);
     }
     pub(super) fn note_cssom_sheet_attribute(&mut self, id: NodeId, name: &str) {
-        let media = self.attr(id, "media").unwrap_or("").to_string();
-        let disabled = self.attr(id, "disabled").is_some();
-        if let Some(sheet) = self.cssom_sheets.get_mut(&id) {
-            if name.eq_ignore_ascii_case("media") {
-                sheet.media = media;
-            }
-            if name.eq_ignore_ascii_case("disabled") {
-                sheet.disabled = disabled;
-            }
+        if name.eq_ignore_ascii_case("media") && self.cssom_sheets.contains_key(&id) {
+            let media = self.attr(id, "media").unwrap_or("").to_owned();
+            self.cssom_sheets.get_mut(&id).unwrap().media = media;
         }
-        if self.tag_name(id) == Some("link") && matches!(name, "href" | "rel" | "type") {
+        if self.tag_name(id) == Some("link") {
+            // HTML #attr-link-disabled records the transition even on
+            // a disconnected element. A reflected false without an
+            // existing content attribute never comes through this path.
+            if name == "disabled" && self.attr(id, "disabled").is_none() {
+                self.update_control_state(id, |s| s.link_explicitly_enabled = true);
+            }
+            if matches!(name, "disabled" | "href" | "rel" | "type" | "title")
+                && (!self.is_stylesheet_link(id)
+                    || self.attr(id, "href").is_none_or(|s| s.trim().is_empty()))
+            {
+                self.remove_link_sheet(id);
+            }
+        } else if self.tag_name(id) == Some("style") && name == "type" {
             self.reset_cssom_sheet(id);
         }
     }
@@ -230,25 +237,10 @@ impl Dom {
                 .attr(id, "type")
                 .is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css")),
             None => self.is_style_pi(id) && self.external_sheets.contains_key(&id),
-            Some("link") => {
-                self.external_sheets.contains_key(&id)
-                    && self.attr(id, "rel").is_some_and(|rel| {
-                        rel.split_ascii_whitespace()
-                            .any(|v| v.eq_ignore_ascii_case("stylesheet"))
-                    })
-            }
+            Some("link") => self.external_sheets.contains_key(&id) && self.is_stylesheet_link(id),
             _ => false,
         };
         associated.then(|| self.cssom_sheet_versions.get(&id).copied().unwrap_or(0))
-    }
-
-    pub(crate) fn instruction_disabled(&self, id: NodeId) -> Option<bool> {
-        let meta = self.external_sheets.get(&id)?.instruction.as_ref()?;
-        Some(
-            self.cssom_sheets
-                .get(&id)
-                .map_or(meta.disabled, |sheet| sheet.disabled),
-        )
     }
 
     /// CSSOM #dom-linkstyle-sheet. Transfer source and creation metadata
@@ -263,6 +255,7 @@ impl Dom {
                 &sheet.base,
                 self.epoch(),
                 &sheet.instruction,
+                self.sheet_disabled(id),
             ))
         } else {
             let base = self
@@ -276,6 +269,8 @@ impl Dom {
                 true,
                 base.as_ref().map(url::Url::as_str),
                 self.epoch(),
+                Option::<&str>::None,
+                self.sheet_disabled(id),
             ))
         }
         .expect("CSS sheet source is JSON serializable")

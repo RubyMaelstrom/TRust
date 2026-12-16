@@ -2803,9 +2803,7 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
                 .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
         };
         if tag == Some("link")
-            && rel_has("stylesheet")
-            && !rel_has("alternate")
-            && dom.attr(node, "disabled").is_none()
+            && dom.is_stylesheet_link(node)
             && let Some(source) = dom.attr(node, "href")
             && seen_sheets.insert(source.to_string())
         {

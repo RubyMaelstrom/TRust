@@ -120,6 +120,8 @@ pub(super) struct ElementState {
     /// HTML #attr-nonce. None reads the untouched content attribute.
     pub(super) nonce: Option<String>,
     pub(super) duplicate_attributes: bool,
+    /// HTML #attr-link-disabled. Set only on actual attribute removal.
+    pub(super) link_explicitly_enabled: bool,
     pub(super) script_line: u32,
     pub(super) checked: Option<bool>,
     pub(super) checked_dirty: bool,
@@ -189,6 +191,7 @@ impl ElementState {
     fn is_default(&self) -> bool {
         self.nonce.is_none()
             && !self.duplicate_attributes
+            && !self.link_explicitly_enabled
             && self.script_line == 0
             && self.checked.is_none()
             && !self.checked_dirty

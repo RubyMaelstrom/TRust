@@ -308,12 +308,7 @@ impl DocumentParser {
                         continue;
                     }
                     let href = || attr("href").and_then(resolve);
-                    if rel("stylesheet")
-                        && !rel("alternate")
-                        && attr("disabled").is_none()
-                        && attr("type")
-                            .is_none_or(|ty| ty.is_empty() || ty.eq_ignore_ascii_case("text/css"))
-                    {
+                    if dom.is_stylesheet_link(node) {
                         (href(), "style", "css", false)
                     } else if rel("modulepreload")
                         && crate::js::modulepreload_destination(attr("as").unwrap_or_default())

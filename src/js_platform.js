@@ -1958,8 +1958,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (internalsFor(node).cssStarted) return;
         if (rels.indexOf("stylesheet") >= 0) {
             if (!(node.href || node.getAttribute("href"))) return;
-            internalsFor(node).cssStarted = true;
-            __dom_load_injected_stylesheet(id, useParsedSheet);
+            internalsFor(node).cssStarted = !!__dom_load_injected_stylesheet(id, useParsedSheet);
             return;
         }
         // HTML #link-type-preload fetches the resource into the document's
@@ -1989,7 +1988,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // `rel="stylesheet"` from the preload's `load` event.
     function linkAttributeChanged(node, name, oldValue) {
         const value = node.getAttribute(name);
-        if (value === oldValue || !node.isConnected) return;
+        if (value === oldValue) return;
+        if (!__dom_is_connected(nodeIds.get(node))) {
+            internalsFor(node).cssStarted = false;
+            return;
+        }
         const tokens = (text) => String(text || "").toLowerCase().split(/[\t\n\f\r ]+/);
         const rels = tokens(node.getAttribute("rel"));
         const before = name === "rel" ? tokens(oldValue) : rels;
@@ -1997,10 +2000,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             (before.indexOf(type) < 0 || name === "href" || (type === "preload" &&
                 ["as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(name)));
         if (changed("modulepreload")) preloadLink(node, true);
-        if (changed("stylesheet") && node.getAttribute("href")) {
-            internalsFor(node).cssStarted = true;
-            __dom_load_injected_stylesheet(nodeIds.get(node));
-        } else if (changed("preload")) {
+        // HTML #link-type-stylesheet. Removing disabled is a fetch
+        // trigger even for an alternate. The native predicate also
+        // retires a pending request when its link ceases to qualify.
+        const sheet = rels.includes("stylesheet");
+        if (changed("stylesheet") || (sheet && (
+            name === "disabled" || name === "crossorigin" || name === "type" ||
+            (name === "title" && rels.includes("alternate") && (!oldValue !== !value)) ||
+            (name === "rel" && before.includes("alternate") !== rels.includes("alternate")))) ||
+            (!sheet && before.includes("stylesheet"))) {
+            internalsFor(node).cssStarted = !!__dom_load_injected_stylesheet(nodeIds.get(node));
+        }
+        if (!sheet && changed("preload")) {
             internalsFor(node).cssStarted = true;
             preloadLink(node, false);
         }
@@ -26518,7 +26529,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (slots.ownerRule) cssChanged(slots.ownerRule);
         else if (slots.ownerNode) {
             const owner = slots.ownerNode;
-            if (slots.instruction && !currentInstruction(slots, false)) return;
+            if (slots.ownerVersion !== undefined && !currentOwnerSheet(slots, false)) return;
             if (internalsOf(owner).sheet === this)
                 __css_sheet(nodeIds.get(owner), JSON.stringify([sheetText.call(this), slots.media.mediaText, slots.disabled]));
         } else sheetSync(this);
@@ -26635,9 +26646,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // CSSOM #remove-a-css-style-sheet. An old wrapper can survive data
     // replacement and removal in another Realm. Validate the association
     // before reporting its owner or committing a CSSOM edit.
-    function currentInstruction(slots, readDisabled) {
+    function currentOwnerSheet(slots, readDisabled) {
         if (!slots.ownerNode) return false;
-        const disabled = __css_sheet(nodeIds.get(slots.ownerNode), -2, slots.instructionVersion);
+        const disabled = __css_sheet(nodeIds.get(slots.ownerNode), -2, slots.ownerVersion);
         if (disabled === null) {
             slots.ownerNode = null;
             return false;
@@ -26664,7 +26675,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get ownerNode() {
             requireStyleSheet(this);
             const slots = internalsOf(this);
-            if (slots.instruction) currentInstruction(slots, true);
+            if (slots.ownerVersion !== undefined) currentOwnerSheet(slots, true);
             return slots.ownerNode || null;
         }
         get parentStyleSheet() { requireStyleSheet(this); return internalsOf(this).parentSheet || null; }
@@ -26674,12 +26685,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set media(v) { requireStyleSheet(this); internalsOf(this).media.mediaText = v; }
         get disabled() {
             requireStyleSheet(this);
-            const slots = internalsFor(this), owner = slots.ownerNode;
-            if (slots.instruction) currentInstruction(slots, true);
-            else if (owner && !slots.ownerRule) {
-                const attr = owner.hasAttribute("disabled");
-                if (attr !== slots.disabledAttr) { slots.disabledAttr = attr; slots.disabled = attr; }
-            }
+            const slots = internalsFor(this);
+            if (slots.ownerVersion !== undefined) currentOwnerSheet(slots, true);
             return slots.disabled;
         }
         set disabled(v) { requireStyleSheet(this); internalsFor(this).disabled = !!v; cssChanged(this); }
@@ -26774,14 +26781,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 mediaText: instruction.media, disabled: instruction.disabled});
             slots.title = instruction.title;
             slots.instruction = true;
-            slots.instructionVersion = source[0];
+            slots.ownerVersion = source[0];
             deferSheetRules(sheet, text, sheetQuirks(sheet));
             return sheet;
         }
         let mediaAttr = owner.getAttribute("media") || "";
         const slots = initStyleSheet(sheet, {ownerNode: owner, location, clean: !!clean, importBase: base,
-            mediaText: mediaAttr, disabled: owner.hasAttribute("disabled")});
-        slots.disabledAttr = owner.hasAttribute("disabled");
+            mediaText: mediaAttr, disabled: source[7]});
+        slots.ownerVersion = source[0];
         internalsFor(slots.media).read = () => {
             const value = owner.getAttribute("media") || "";
             if (value !== mediaAttr) { mediaAttr = value; mediaListSet(slots.media, value); }
@@ -27123,7 +27130,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (value) copiedValue={old:contentAttribute(id,"value"),value};
             }
         }
-        const linkOld = ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(lower) &&
+        const linkOld = ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin", "disabled", "title"].includes(lower) &&
             localName === "link" ? read(element, n) : undefined;
         // HTML #event-handler-attributes: on* content attributes change the
         // element's (or its Window's) event handler.
@@ -27218,7 +27225,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const localName = nodeLocalName(element);
         const old = (internalsFor(element).ceUpgraded || MO.length) ? read() : null;
         const linkOld = localName === "link" &&
-            ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(lower)
+            ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin", "disabled", "title"].includes(lower)
             ? read() : undefined;
         const handlerOld = lower.length > 2 && lower.startsWith("on") ? read() : undefined;
         const topLayerOld = (lower === "open" && localName === "dialog") || lower === "popover"
