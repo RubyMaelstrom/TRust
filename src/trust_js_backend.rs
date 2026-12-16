@@ -32259,6 +32259,16 @@ fn host_form_owner<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let dom = host_dom(ctx);
     let dom = dom.borrow();
+    if let Some(id) = host_arg_node(&dom, args, 0)
+        && args.len() > 1
+    {
+        if let Some(root) = host_arg_node(&dom, args, 1) {
+            let (form, disabled) = dom.detached_custom_control(id, root);
+            drop(dom);
+            return Ok(ctx.make_array(vec![host_id_value(form), Value::Bool(disabled)]));
+        }
+        return Ok(host_id_value(dom.labeled_control(id)));
+    }
     Ok(host_id_value(
         host_arg_node(&dom, args, 0).and_then(|id| dom.form_owner(id)),
     ))
@@ -32273,8 +32283,15 @@ fn host_form_named_items<'s>(
     let dom = handle.borrow();
     let mut items = Vec::new();
     if let Some(form) = host_arg_node(&dom, args, 0) {
-        if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true))) {
-            let nodes = dom.form_members(form, false);
+        if args.len() > 1 {
+            use crate::dom::FormMembers;
+            let nodes = match host_arg_string(ctx, args, 1).as_str() {
+                "listed" => dom.form_members(form, FormMembers::Listed),
+                "submit" => dom.form_members(form, FormMembers::Submittable),
+                "reset" => dom.form_members(form, FormMembers::Resettable),
+                "dependents" => dom.form_dependents(form, host_arg_node(&dom, args, 2)),
+                _ => Vec::new(),
+            };
             drop(dom);
             return Ok(host_ids_array(ctx, nodes));
         }
@@ -33327,11 +33344,13 @@ fn host_input<'s>(
                 .collect(),
         ));
     }
-    if op == "option-disabled" {
+    if op == "disabled" {
         return Ok(Value::Bool(host_arg_node(&dom, args, 0).is_some_and(
             |id| {
-                matches!(dom.tag_name(id), Some("option" | "optgroup"))
-                    && dom.actually_disabled(id, dom.tag_name(id).unwrap())
+                dom.is_html_element(id)
+                    && dom
+                        .tag_name(id)
+                        .is_some_and(|tag| dom.actually_disabled(id, tag))
             },
         )));
     }
@@ -43748,6 +43767,91 @@ mod tests {
         })()"#
             ),
             "null|true|true|true|yes|true|false|yes|true|true|true|true|null|true|null|null|null|null|true"
+        );
+    }
+
+    #[test]
+    fn form_associated_custom_elements_observe_detached_legend_and_adoption_steps() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const log = [];
+                class Custom extends HTMLElement {
+                    static formAssociated = true;
+                    connectedCallback(){ log.push("in"); }
+                    disconnectedCallback(){ log.push("out"); }
+                    adoptedCallback(){ log.push("adopt"); }
+                    formAssociatedCallback(form){ log.push(form ? form.id : "-"); }
+                    formDisabledCallback(value){ log.push(value ? "off" : "on"); }
+                }
+                customElements.define("x-entry", Custom);
+                const set = document.createElement("fieldset");
+                set.innerHTML = "<legend></legend><legend><x-entry></x-entry></legend>";
+                const entry = set.querySelector("x-entry");
+                Object.defineProperty(entry,"parentElement",{get(){throw Error("author getter")}});
+                set.disabled = true;
+                const first = set.firstChild;
+                first.remove();
+                set.prepend(first);
+                set.disabled = false;
+                document.body.innerHTML = "<form id=a></form><form id=b></form>";
+                const [a,b] = document.forms;
+                a.append(entry);
+                b.append(entry);
+                const doc = document.implementation.createHTMLDocument();
+                doc.body.innerHTML = "<form id=c></form>";
+                doc.forms[0].append(entry);
+                entry.setAttribute("form","future");
+                doc.body.insertAdjacentHTML("afterbegin","<p></p>");
+                const target = doc.createElement("form");
+                target.id="future";
+                doc.body.append(target);
+                target.remove();
+                return log.join();
+            })()"#
+            ),
+            "off,on,off,on,in,a,out,-,in,b,out,-,adopt,in,c,-,future,-"
+        );
+    }
+
+    #[test]
+    fn form_associated_custom_elements_keep_submission_labels_and_reset_after_iframe_adoption() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                const child=document.body.appendChild(document.createElement("iframe"));
+                const page=child.contentDocument, log=[];
+                class Entry extends HTMLElement {
+                    static formAssociated = true;
+                    constructor(){
+                        super();
+                        this.internals=this.attachInternals();
+                        this.internals.setFormValue("present");
+                    }
+                    formResetCallback(){ log.push("reset"); }
+                    formAssociatedCallback(form){ log.push(form ? form.id : "-"); }
+                }
+                customElements.define("x-adopt-control", Entry);
+                const el = new Entry();
+                el.setAttribute("name","check");
+                el.setAttribute("form","outer");
+                page.body.innerHTML = '<label></label><form id=outer></form>';
+                const label = page.body.firstChild, form = page.forms[0];
+                label.append(el);
+                log.push(form.elements[0]===el, label.control===el,
+                    new child.contentWindow.FormData(form).get("check"));
+                form.reset();
+                form.id="inner";
+                form.id="outer";
+                log.push(el.internals.form===form);
+                return log.join();
+            })()"#
+            ),
+            "outer,true,true,present,reset,-,outer,true"
         );
     }
 

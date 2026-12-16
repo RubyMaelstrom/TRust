@@ -296,6 +296,11 @@ impl Dom {
         {
             return;
         }
+        if value {
+            self.ce_registries.form_controls.insert(id);
+        } else {
+            self.ce_registries.form_controls.remove(&id);
+        }
         self.update_control_state(id, |state| state.form_associated = value);
         self.touch_attr(id, "disabled");
     }

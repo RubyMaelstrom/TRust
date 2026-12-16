@@ -45,6 +45,7 @@ mod editing;
 mod embedded;
 mod focus;
 mod form_owner;
+pub(crate) use form_owner::FormMembers;
 pub(crate) mod gauge;
 mod gc;
 mod generated;
@@ -3266,10 +3267,11 @@ impl Dom {
         }
     }
 
-    fn labeled_control(&self, label: NodeId) -> Option<NodeId> {
+    pub(crate) fn labeled_control(&self, label: NodeId) -> Option<NodeId> {
         self.labeled_control_with(label, |scope, target| {
-            self.descendants(scope)
-                .find(|&node| self.attr(node, "id") == Some(target))
+            self.descendants(scope).find(|&node| {
+                self.attr(node, "id") == Some(target) && self.tree_scope(node) == scope
+            })
         })
     }
 
@@ -3278,17 +3280,27 @@ impl Dom {
         label: NodeId,
         by_id: impl FnOnce(NodeId, &str) -> Option<NodeId>,
     ) -> Option<NodeId> {
-        let labelable = |node| match self.tag_name(node) {
-            Some("button" | "meter" | "output" | "progress" | "select" | "textarea") => true,
-            Some("input") => !self
-                .attr(node, "type")
-                .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden")),
-            _ => false,
+        let labelable = |node| {
+            self.is_html_element(node)
+                && match self.tag_name(node) {
+                    Some("button" | "meter" | "output" | "progress" | "select" | "textarea") => {
+                        true
+                    }
+                    Some("input") => !self
+                        .attr(node, "type")
+                        .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden")),
+                    _ => self.ce_registries.form_controls.contains(&node),
+                }
         };
         if let Some(target) = self.attr(label, "for") {
             return by_id(self.tree_scope(label), target).filter(|&node| labelable(node));
         }
-        self.descendants(label).find(|&node| labelable(node))
+        let mut descendants = self.descendants(label);
+        std::iter::from_fn(|| {
+            descendants
+                .next_skipping_children(|id| matches!(self.nodes[id].data, NodeData::Document))
+        })
+        .find(|&node| labelable(node))
     }
 
     /// True when anything mutated since the last call; resets the flag.
@@ -11717,46 +11729,6 @@ impl Dom {
         self.style_view().tree_scope(id)
     }
 
-    /// HTML #dom-form-elements / #dom-form-nameditem candidate snapshot.
-    /// The JS legacy platform object retains liveness and its past-names map;
-    /// this walk reads native names/ownership without invoking author getters.
-    pub(crate) fn form_named_items(&self, form: NodeId) -> Vec<NodeId> {
-        self.form_members(form, true)
-    }
-
-    /// HTML #dom-form-elements, #dom-form-nameditem and
-    /// #dom-fieldset-elements. A pre-customized element is not listed
-    /// until its constructor has completed successfully.
-    pub(crate) fn form_members(&self, container: NodeId, include_images: bool) -> Vec<NodeId> {
-        let fieldset = self.tag_name(container) == Some("fieldset");
-        let scope = if fieldset {
-            container
-        } else {
-            self.tree_scope(container)
-        };
-        let view = self.style_view();
-        let mut descendants = self.descendants(scope);
-        std::iter::from_fn(|| {
-            descendants
-                .next_skipping_children(|node| matches!(self.nodes[node].data, NodeData::Document))
-        })
-        .filter(|&node| {
-            let tag = self.tag_name(node);
-            (matches!(
-                tag,
-                Some("button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea")
-            ) || (include_images && tag == Some("img"))
-                || self
-                    .element_states
-                    .get(&node)
-                    .is_some_and(|state| state.form_associated))
-                && self.is_html_element(node)
-                && (fieldset || !(tag == Some("input") && self.input_type(node) == "image"))
-                && (fieldset || view.form_owner(node) == Some(container))
-        })
-        .collect()
-    }
-
     /// HTML #dom-window-nameditem / #document-tree-child-browsing-context.
     /// Internal named-property lookup reads canonical names in tree order;
     /// author-overridden querySelectorAll/getAttribute/localName are not steps
@@ -18023,7 +17995,7 @@ impl<'a> StyleView<'a> {
                         .is_some_and(|select| self.actually_disabled(select, "select"))
             }
             _ if self.is_form_associated_custom_element(id) => {
-                self.attr(id, "disabled").is_some() || self.disabled_by_fieldset(id)
+                self.nodes.null_attr(id, "disabled").is_some() || self.disabled_by_fieldset(id)
             }
             _ => false,
         }
@@ -18033,16 +18005,32 @@ impl<'a> StyleView<'a> {
     /// from a disabled `<fieldset>` is disabled, unless it sits inside that
     /// fieldset's FIRST `<legend>` child.
     fn disabled_by_fieldset(&self, id: NodeId) -> bool {
+        self.disabled_below(id, None)
+    }
+
+    fn disabled_below(&self, id: NodeId, root: Option<NodeId>) -> bool {
+        if root == Some(id) {
+            return false;
+        }
         let mut cur = self.nodes.parent(id);
         while let Some(a) = cur {
-            if self.tag_name(a) == Some("fieldset") && self.attr(a, "disabled").is_some() {
+            if self.nodes.is_document(a) {
+                break;
+            }
+            if self.tag_name(a) == Some("fieldset")
+                && self.is_html_element(a)
+                && self.nodes.null_attr(a, "disabled").is_some()
+            {
                 let in_first_legend = self
                     .child_iter(a)
-                    .find(|&c| self.tag_name(c) == Some("legend"))
+                    .find(|&c| self.tag_name(c) == Some("legend") && self.is_html_element(c))
                     .is_some_and(|l| self.is_inclusive_ancestor(l, id));
                 if !in_first_legend {
                     return true;
                 }
+            }
+            if root == Some(a) {
+                break;
             }
             cur = self.nodes.parent(a);
         }
@@ -29909,6 +29897,16 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                     .items
                     .borrow_mut()
                     .push(html_parser::Effect::CustomInserted(node));
+            }
+            // HTML insertion steps reset form="" controls even if the
+            // target (or a duplicate ID) appears later in the parser.
+            if !dom.ce_registries.form_controls.is_empty()
+                && dom.attr(node, "id").is_some_and(|id| !id.is_empty())
+            {
+                effects
+                    .items
+                    .borrow_mut()
+                    .push(html_parser::Effect::FormId(node));
             }
             if dom.should_hide_nonce(node) {
                 effects

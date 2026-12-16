@@ -8,7 +8,136 @@
 
 use super::{Dom, NodeId, StyleView};
 
+/// HTML #category-listed, #category-submit and #category-reset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormMembers {
+    Listed,
+    Named,
+    Submittable,
+    Resettable,
+}
+
 impl Dom {
+    pub(crate) fn form_named_items(&self, form: NodeId) -> Vec<NodeId> {
+        self.form_members(form, FormMembers::Named)
+    }
+
+    /// The named, listed, reset and submit algorithms share a tree-order
+    /// walk. Only the fieldset collection ignores owners. A pre-customized
+    /// control is not listed until its constructor has finished successfully.
+    pub(crate) fn form_members(&self, container: NodeId, kind: FormMembers) -> Vec<NodeId> {
+        let fieldset = self.tag_name(container) == Some("fieldset");
+        let scope = if fieldset {
+            container
+        } else {
+            self.tree_scope(container)
+        };
+        let view = self.style_view();
+        let mut descendants = self.descendants(scope);
+        std::iter::from_fn(|| {
+            descendants.next_skipping_children(|node| {
+                matches!(self.nodes[node].data, super::NodeData::Document)
+            })
+        })
+        .filter(|&node| {
+            let Some(tag) = self.tag_name(node) else {
+                return false;
+            };
+            let matches = match tag {
+                "button" => kind != FormMembers::Resettable,
+                "input" => {
+                    fieldset
+                        || matches!(kind, FormMembers::Resettable | FormMembers::Submittable)
+                        || !self
+                            .attr(node, "type")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("image"))
+                }
+                "select" | "textarea" => true,
+                "output" => kind != FormMembers::Submittable,
+                "object" | "fieldset" => matches!(kind, FormMembers::Listed | FormMembers::Named),
+                "img" => kind == FormMembers::Named,
+                _ => self.ce_registries.form_controls.contains(&node),
+            };
+            matches
+                && self.is_html_element(node)
+                && (fieldset || view.form_owner(node) == Some(container))
+        })
+        .collect()
+    }
+
+    /// HTML #reset-the-form-owners-with-a-form-attribute. Only a connected
+    /// tree with a matching explicit control needs a tree-order traversal.
+    pub(crate) fn form_dependents(&self, target: NodeId, changed: Option<NodeId>) -> Vec<NodeId> {
+        let controls = &self.ce_registries.form_controls;
+        if controls.is_empty() || !self.is_dom_connected(target) {
+            return Vec::new();
+        }
+        let scope = self.tree_scope(target);
+        let mut matches = controls.iter().copied().filter(|&node| {
+            self.get_attribute_ns(node, None, "form")
+                .is_some_and(|name| {
+                    !name.is_empty() && changed.is_none_or(|id| self.attr(id, "id") == Some(name))
+                })
+                && self.tree_scope(node) == scope
+        });
+        let Some(first) = matches.next() else {
+            return Vec::new();
+        };
+        if matches.next().is_none() {
+            return vec![first];
+        }
+        let mut result = Vec::new();
+        self.style_view().visit_tree_descendants(scope, |node| {
+            if controls.contains(&node)
+                && self
+                    .get_attribute_ns(node, None, "form")
+                    .is_some_and(|name| {
+                        !name.is_empty()
+                            && changed.is_none_or(|id| self.attr(id, "id") == Some(name))
+                    })
+            {
+                result.push(node);
+            }
+            true
+        });
+        result
+    }
+
+    /// DOM pre-insert performs removal followed by insertion. The native
+    /// mutation is atomic, but a custom control observes both transitions.
+    /// Read its intermediate state under the detached light-tree root.
+    pub(crate) fn detached_custom_control(
+        &self,
+        id: NodeId,
+        root: NodeId,
+    ) -> (Option<NodeId>, bool) {
+        let view = self.style_view();
+        // A containing shadow tree remains a separate tree even when
+        // its host is temporarily disconnected.
+        let root = if view.is_inclusive_ancestor(root, id) {
+            root
+        } else {
+            view.tree_scope(id)
+        };
+        let mut owner = None;
+        let mut cur = id;
+        while cur != root {
+            let Some(parent) = self.nodes[cur].parent else {
+                break;
+            };
+            if self.tag_name(parent) == Some("form") && self.is_html_element(parent) {
+                owner = Some(parent);
+                break;
+            }
+            cur = parent;
+        }
+        (
+            owner,
+            self.get_attribute_ns(id, None, "disabled").is_some()
+                || view.disabled_below(id, Some(root)),
+        )
+    }
+
     pub(crate) fn form_owner(&self, id: NodeId) -> Option<NodeId> {
         self.style_view().form_owner(id)
     }

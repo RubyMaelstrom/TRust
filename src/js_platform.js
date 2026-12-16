@@ -2463,22 +2463,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #concept-element-disabled. Options and groups also take
     // account of their nearest ancestor select, including a disabled fieldset.
     function isActuallyDisabled(el) {
-        const tag = htmlElementName(el);
-        if (tag === "option" || tag === "optgroup") return __dom_input(elementIdentity(el), "option-disabled", null);
-        const formControl = tag === "button" || tag === "fieldset" || tag === "input"
-            || tag === "select" || tag === "textarea" || isFormAssociatedCustomElement(el);
-        if (!formControl) return false;
-        if (readAttributeByName(el, "disabled") !== null) return true;
-        // HTML's "actually disabled" state propagates from every disabled
-        // fieldset to descendant form controls, except those inside that
-        // fieldset's first legend child. A meaningless disabled attribute on a
-        // generic tabindex element does not make it unfocusable.
-        for (let parent = el.parentElement; parent; parent = parent.parentElement) {
-            if (parent.localName !== "fieldset" || readAttributeByName(parent, "disabled") === null) continue;
-            const firstLegend = Array.from(parent.children).find((child) => child.localName === "legend");
-            if (!firstLegend || !firstLegend.contains(el)) return true;
-        }
-        return false;
+        return __dom_input(elementIdentity(el), "disabled", null);
     }
     function elementCanFocus(el) {
         if (!el || !el.isConnected || isActuallyDisabled(el)) return false;
@@ -6710,10 +6695,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The elements collection has different membership (e.g. type=image).
     function resetForm(form, reactions = null) {
         if (!dispatch(form, createTrustedEvent(Event, "reset", {bubbles:true, cancelable:true}), false)) return;
-        const controls = formTreeElements(form, "input,output,select,textarea" + faceSelector());
+        const controls = listedFormControls(form, "reset");
         for (let i = 0; i < controls.length; i++) {
             const control = controls[i];
-            if (formOwner(control) !== form) continue;
             if (isFormAssociatedCustomElement(control)) {
                 // #face-reset-algorithm: the callback runs after every
                 // control has reset and after reset() releases its lock.
@@ -6937,31 +6921,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return !allowed || context.handled;
     }
     // HTML #category-label: labelable elements.
-    function labelableElement(el) {
-        const tag = htmlElementName(el);
-        if (!tag) return false;
-        return tag === "button" || tag === "meter" || tag === "output"
-            || tag === "progress" || tag === "select" || tag === "textarea"
-            || (tag === "input" && inputTypeOf(el) !== "hidden")
-            || isFormAssociatedCustomElement(el);
-    }
-    // HTML #labeled-control. Internal queries keep author overrides of
-    // querySelectorAll and getRootNode out of the association.
+    // HTML #labeled-control. Use the same tree-scoped predicate as
+    // accessibility and activation, including controls defined elsewhere.
     function labeledControl(label) {
-        const forId = messageApply(elementGetAttribute, label, ["for"]);
-        if (forId !== null) {
-            // HTML §4.10.4: the FIRST matching ID in the same tree decides
-            // the association, even if that element is not labelable.
-            const element = firstElementWithId(Node.prototype.getRootNode.call(label), forId);
-            return labelableElement(element) ? element : null;
-        }
-        const query = __dom_query(nodeIds.get(label), "button,input,meter,output,progress,select,textarea" + faceSelector(), false);
-        const ids = query ? query[0] : [];
-        for (let i = 0; i < ids.length; i++) {
-            const element = wrap(ids[i]);
-            if (element !== label && labelableElement(element)) return element;
-        }
-        return null;
+        return wrap(__dom_form_owner(elementIdentity(label), "label"));
     }
     function interactiveLabelDescendant(el) {
         if (!el || el.nodeType !== 1 || el.namespaceURI !== HTML_NS) return false;
@@ -8107,35 +8070,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // candidate scans; own author accessors must not affect association.
         return wrap(__dom_form_owner(elementIdentity(el)));
     }
-    function formTreeElements(form, selector) {
-        // Named form properties may shadow querySelectorAll/getRootNode, so
-        // internal algorithms use the underlying platform object directly.
-        const target = formElementTargets.get(form) || form;
-        const root = Node.prototype.getRootNode.call(nativeDomTraversal ? form : target);
-        return Array.from(wrapQueryResults(root, __dom_query(nodeIds.get(root), selector, false)))
-            .filter(el => el.namespaceURI === HTML_NS);
-    }
-    function listedFormControls(form) {
+    // The native walk uses each control's actual state and owner. This
+    // includes controls from other realms and skips child Documents.
+    function listedFormControls(form, kind = "listed") {
         if (!form) return [];
-        // The native list includes form-associated custom elements from
-        // other realms; no selector construction or author property reads.
-        const ids = __dom_form_named_items(elementIdentity(form), true);
+        const ids = __dom_form_named_items(elementIdentity(form), kind);
         const controls = new Array(ids.length);
         for (let i = 0; i < ids.length; ++i) controls[i] = wrap(ids[i]);
         return controls;
-    }
-    // HTML #category-listed: form-associated custom elements are listed,
-    // submittable and resettable; select them by their defined names.
-    function cssIdentifier(name) {
-        let out = "";
-        for (const c of name) out += /[A-Za-z0-9_-]/.test(c) || c.codePointAt(0) >= 0x80 ? c
-            : "\\" + c.codePointAt(0).toString(16) + " ";
-        return out;
-    }
-    function faceSelector() {
-        let selector = "";
-        for (const name of formAssociatedNames) selector += "," + cssIdentifier(name);
-        return selector;
     }
     // HTML #constraints (local whatwg/html e5071a2). Constraint validation
     // state lives in the DOM (`dom::validity`), which the `:valid`,
@@ -8245,9 +8187,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function staticallyValidateConstraints(form) {
         // HTML #category-submit: the submittable elements whose form owner
         // is the form, in tree order.
-        const controls = formTreeElements(form, "button,input,select,textarea" + faceSelector())
-            .filter((el) => (["button", "input", "select", "textarea"].includes(htmlElementName(el)) ||
-                isFormAssociatedCustomElement(el)) && formOwner(el) === form);
+        const controls = listedFormControls(form, "submit");
         const invalid = controls.filter((el) => controlWillValidate(el) && !controlValidity(el).valid);
         if (!invalid.length) return [true, []];
         const unhandled = [];
@@ -8406,9 +8346,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (slots.constructingEntryList) return null;
         slots.constructingEntryList = true;
         try {
-            const controls = formTreeElements(form, "button,input,select,textarea" + faceSelector())
-                .filter((el) => (["button", "input", "select", "textarea"].includes(htmlElementName(el)) ||
-                    isFormAssociatedCustomElement(el)) && formOwner(el) === form);
+            const controls = listedFormControls(form, "submit");
             const entries = [];
             const append = (name, value) => { entries.push(createFormEntry(name, value)); };
             for (let index = 0; index < controls.length; index++) {
@@ -9631,9 +9569,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // changed (its old parent's removal included).
         if (effects & INSERT_TRACK) processTrackChanges();
         if (effects & INSERT_MEDIA) mediaSubtreeInserted(parent, node);
-        // HTML #reset-the-form-owner: inserting an element with an ID can
-        // change a form attribute's target.
-        if (faceElements.size) faceIdTreeChanged();
         if (oldParent && oldParent !== parent) scriptChildrenChanged(oldParent);
         scriptChildrenChanged(parent);
         // HTML's script, link and base post-connection steps, for each such
@@ -9680,7 +9615,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ? __dom_append(nodeIds.get(parent), nodeIds.get(node))
             : __dom_insert_before(nodeIds.get(parent), nodeIds.get(node), nodeIds.get(ref), 0), false);
         if (frames) destroyFrameNavigablesIn(node);
-        const reactions = ceAgent.active && ceInsertion(node, oldParent, adopted, null);
+        const reactions = ceAgent.active && ceInsertion(parent, node, oldParent, adopted, null);
         try { insertedNodeSteps(parent, node, oldParent, oldIndex, silent); }
         finally { if (reactions) ceFlush(reactions); }
     }
@@ -9731,8 +9666,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (effects & REMOVE_MEDIA) mediaSubtreeRemoved(c);
         // HTML #cereactions: disconnectedCallback runs once the removal is
         // complete (after an enclosing operation's, when one is deferring).
-        if (ceAgent.active) ceReactions(() => ceDisconnect(c));
-        if (faceElements.size) faceIdTreeChanged();
+        if (ceAgent.active) ceReactions(() => {
+            ceDisconnect(c);
+            if (ceAgent.formAssociated) faceTreeMutation(parent);
+        });
         scriptChildrenChanged(parent);
         return c;
     }
@@ -9791,8 +9728,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         processTrackChanges();
         // Step 21.3's connectedMoveCallback reactions, and form-associated
         // custom elements' moving steps.
-        if (ceAgent.active) ceMoved(node, !!__dom_is_connected(parentId));
-        if (faceElements.size) faceIdTreeChanged();
+        if (ceAgent.active) ceReactions(() => {
+            ceMoved(node, !!__dom_is_connected(parentId));
+            if (ceAgent.formAssociated) faceTreeMutation(parent, oldParent);
+        });
     }
     // The platform uses private classes to create wrappers. The public
     // interface objects perform HTML #html-element-constructors, where
@@ -9881,6 +9820,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // still gets the upgrades, including for customized built-ins.
             ceScan(target, true, true);
             for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]);
+            if (ceAgent.formAssociated) ceReactions(() => faceTreeMutation(target));
         }
         if (__dom_slot_scope(id)) {
             slotCheckId(id, true);
@@ -9981,6 +9921,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
                 // DOM #string-replace-all removes each child (#concept-node-remove).
                 if (ceAgent.active) for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]);
+                if (ceAgent.formAssociated && removedRoots.length) ceReactions(() => faceTreeMutation(this));
                 if (removedRoots.length) processTrackChanges();
                 scriptChildrenChanged(this);
                 return;
@@ -10001,6 +9942,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 for (let i = 0; i < removed.length; i++) slotQueueCheck(removed[i]);
             }
             if (ceAgent.active) for (let i = 0; i < removed.length; i++) ceDisconnect(removed[i]);
+            if (ceAgent.formAssociated && removed.length) ceReactions(() => faceTreeMutation(this));
             if (removed.length) processTrackChanges();
             scriptChildrenChanged(this);
         }
@@ -10151,7 +10093,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     previousSibling: prev, nextSibling: next });
                 // Its removal destroyed its navigables; the insertion's
                 // post-connection steps create new ones.
-                const reactions = ceAgent.active && ceInsertion(n, oldParent, adopted, null);
+                const reactions = ceAgent.active && ceInsertion(this, n, oldParent, adopted, null);
                 if (adoptedFrames) maybeProcessInsertedFrames(n, this);
                 if (reactions) ceFlush(reactions);
                 return old;
@@ -10171,7 +10113,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (MO.length && moHasChildList) moNotify({ type: "childList", target: this, addedNodes: [n],
                 removedNodes: [old], previousSibling: prev, nextSibling: next });
             // Reactions in enqueue order once the replacement is complete.
-            const reactions = ceAgent.active && ceInsertion(n, oldParent, adopted, old);
+            const reactions = ceAgent.active && ceInsertion(this, n, oldParent, adopted, old);
             processDetailsChanges(nodeIds.get(n));
             processSelectChanges(nodeIds.get(n));
             insertionResourceSteps(__dom_insertion_resources(nodeIds.get(n)));
@@ -24188,9 +24130,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "adoptedCallback", "attributeChangedCallback"];
     const CE_FORM_CALLBACKS = ["formAssociatedCallback", "formResetCallback", "formDisabledCallback",
         "formStateRestoreCallback"];
-    // The local names of form-associated autonomous custom elements defined
-    // in any registry: the candidates of a form's listed elements.
-    const formAssociatedNames = new Set();
     // HTML #concept-already-constructed-marker.
     const ALREADY_CONSTRUCTED = {};
     // HTML #active-custom-element-constructor-map: constructor → registry.
@@ -24595,8 +24534,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         __dom_input(id, "custom-defined", defined);
         // :disabled and :enabled observe form-associated custom elements.
         const definition = internalsOf(el).ceDefinition;
-        if (defined && definition && definition.formAssociated && definition.name === definition.localName)
+        if (defined && definition && definition.formAssociated && definition.name === definition.localName) {
+            ceAgent.formAssociated = true;
             __dom_input(id, "form-associated", true);
+        }
     }
     // DOM #concept-element-is-value, kept in the arena for serialization.
     function setElementIsValue(el, is) {
@@ -24737,15 +24678,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 ceInvoke(element, "adoptedCallback", [wrap(changes[i+1]), wrap(changes[i+2])]);
         }
     }
-    function ceInsertion(node, oldParent, adopted, replaced) {
+    function ceInsertion(parent, node, oldParent, adopted, replaced) {
         const entries = __dom_ce_candidates(nodeIds.get(node), true);
-        if (!entries.length && !adopted && !replaced) return null;
+        if (!entries.length && !adopted && !replaced && !ceAgent.formAssociated) return null;
         const queue = deferredCeReactions || [];
         ceCollect(queue, () => {
             if (oldParent && entries.length) ceDisconnect(node, entries);
             if (adopted) ceAdopt(adopted);
             if (replaced) ceDisconnect(replaced);
             if (entries.length) ceScan(node, false, false, entries);
+            if (ceAgent.formAssociated) faceTreeMutation(parent, oldParent);
         });
         return deferredCeReactions === null ? queue : null;
     }
@@ -24812,7 +24754,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 internalsFor(el).ceConnected = false;
                 ceInvoke(el, "disconnectedCallback", []);
             }
-            if (internalsOf(el).ceUpgraded) faceTreeChanged(el);
+            if (internalsOf(el).ceUpgraded && isFormAssociatedCustomElement(el)) {
+                if (entries) {
+                    const [owner, disabled] = __dom_form_owner(elementIdentity(el), id);
+                    resetFaceFormOwner(el, wrap(owner));
+                    faceDisabledChanged(el, disabled);
+                } else faceTreeChanged(el);
+            }
         }
     }
     // HTML #concept-element-attributes-change-ext: attributeChangedCallback
@@ -24952,7 +24900,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.tags.set(ctor, name);
             state.definitions.set(ctor, definition);
             ceAgent.active = true;
-            if (formAssociated && localName === name) formAssociatedNames.add(name);
             if (internalsOf(this).scoped) {
                 // Each Document of the scoped document set.
                 const documents = internalsOf(this).scopedDocuments;
@@ -25042,10 +24989,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     for (const name of ["define", "get", "getName", "whenDefined", "upgrade", "initialize"])
         Object.defineProperty(CustomElementRegistry.prototype, name, {enumerable: true});
-    // HTML #custom-elements-face and #the-elementinternals-interface: the
-    // connected form-associated custom elements, whose form owner can change
-    // when an element with an ID or a form attribute changes.
-    const faceElements = new Set();
     // HTML #form-associated-custom-element: an autonomous custom element
     // whose definition is form-associated.
     function isFormAssociatedCustomElement(el) {
@@ -25060,7 +25003,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // formDisabledCallback for a disabled element.
     function faceUpgraded(el) {
         const slots = internalsFor(el);
-        if (el.isConnected) faceElements.add(el);
         const owner = formOwner(el);
         slots.faceFormOwner = owner;
         if (owner) ceInvoke(el, "formAssociatedCallback", [owner]);
@@ -25070,18 +25012,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #reset-the-form-owner: a changed owner enqueues
     // formAssociatedCallback with the new owner (or null).
-    function resetFaceFormOwner(el) {
-        if (el.isConnected) faceElements.add(el); else faceElements.delete(el);
+    function resetFaceFormOwner(el, owner = formOwner(el)) {
         const slots = internalsFor(el);
-        const owner = formOwner(el);
         if (owner === (slots.faceFormOwner || null)) return;
         slots.faceFormOwner = owner;
         ceInvoke(el, "formAssociatedCallback", [owner]);
     }
     // HTML #face-disabled: a change of the element's disabled state enqueues
     // formDisabledCallback with the new state.
-    function faceDisabledChanged(el) {
-        const disabled = isActuallyDisabled(el);
+    function faceDisabledChanged(el, disabled = isActuallyDisabled(el)) {
         const slots = internalsFor(el);
         if (!!slots.faceDisabled === disabled) return;
         slots.faceDisabled = disabled;
@@ -25093,23 +25032,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         resetFaceFormOwner(el);
         faceDisabledChanged(el);
     }
-    // An element with an ID was inserted or removed: form-attribute owners
-    // may change (#reset-the-form-owner).
-    function faceIdTreeChanged() {
-        for (const el of Array.from(faceElements))
-            if (messageApply(elementGetAttribute, el, ["form"]) !== null) resetFaceFormOwner(el);
+    // HTML #reset-the-form-owners-with-a-form-attribute. The native
+    // directory spans Window realms without retaining detached wrappers.
+    function faceIdTreeChanged(target, id) {
+        const ids = __dom_form_named_items(target, "dependents", id);
+        for (const node of ids) {
+            const el = cachedWrapper(node);
+            if (el) resetFaceFormOwner(el);
+        }
     }
-    // Attribute changes that can change a form-associated custom element's
-    // form owner or disabled state.
+    trust.parserFormId = id => ceReactions(() => faceIdTreeChanged(id, id));
+    function faceFieldsetChanged(fieldset) {
+        for (const id of __dom_ce_candidates(elementIdentity(fieldset), false)) {
+            const el = cachedWrapper(id);
+            if (el && internalsOf(el).ceUpgraded && isFormAssociatedCustomElement(el))
+                faceDisabledChanged(el);
+        }
+    }
+    function faceTreeMutation(parent, oldParent = null) {
+        const id = nodeIds.get(parent);
+        faceIdTreeChanged(id);
+        // A different first legend changes which descendants are disabled.
+        if (htmlElementName(parent) === "fieldset" && __dom_get_attr(id, "disabled") !== null)
+            faceFieldsetChanged(parent);
+        if (oldParent && oldParent !== parent) faceTreeMutation(oldParent);
+    }
     function faceAttributeChanged(element, name) {
         if (name === "disabled") {
-            if (isFormAssociatedCustomElement(element)) faceDisabledChanged(element);
-            else if (htmlElementName(element) === "fieldset")
-                for (const el of Array.from(faceElements))
-                    if (Node.prototype.contains.call(element, el)) faceDisabledChanged(el);
+            if (internalsOf(element).ceUpgraded && isFormAssociatedCustomElement(element)) faceDisabledChanged(element);
+            else if (htmlElementName(element) === "fieldset") ceReactions(() => faceFieldsetChanged(element));
         } else if (name === "form") {
-            if (isFormAssociatedCustomElement(element)) resetFaceFormOwner(element);
-        } else if (name === "id" && faceElements.size) faceIdTreeChanged();
+            if (internalsOf(element).ceUpgraded && isFormAssociatedCustomElement(element)) resetFaceFormOwner(element);
+        } else if (name === "id") ceReactions(() => faceIdTreeChanged(elementIdentity(element)));
     }
     function faceValidity(el) {
         const flags = internalsOf(el).faceValidityFlags || null;
@@ -26645,7 +26599,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             baseHrefCache = null;
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
         }
-        if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
+        if (ceAgent.formAssociated) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, v);
         if (localName === "details" && (lower === "open" || lower === "name"))
             processDetailsChanges(nodeIds.get(element));
@@ -26709,7 +26663,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             baseHrefCache = null;
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
         }
-        if (faceElements.size || internalsOf(element).ceUpgraded) faceAttributeChanged(element, lower);
+        if (ceAgent.formAssociated) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, null);
         if (localName === "details" && (lower === "open" || lower === "name"))
             processDetailsChanges(nodeIds.get(element));

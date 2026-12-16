@@ -62,6 +62,9 @@ pub(crate) struct State {
     // Only during one JS-visible mutation. Triples of element, old and
     // new Document feed the reaction stack after the arena borrow ends.
     pub(super) adoptions: Option<Vec<NodeId>>,
+    /// Sparse, non-owning directory of fully customized form controls.
+    /// Cross-document ID changes must not keep old Window wrappers live.
+    pub(super) form_controls: FxHashSet<NodeId>,
     /// Elements whose registry differs from their context's default.
     elements: FxHashMap<NodeId, CeRegistry>,
     /// DOM #concept-element-keep-custom-element-registry-null. Only
@@ -89,12 +92,15 @@ impl State {
             + self.template_documents.capacity() * std::mem::size_of::<(NodeId, NodeId)>()
             + self.inert_documents.capacity() * std::mem::size_of::<NodeId>()
             + self.keep_null.capacity() * std::mem::size_of::<NodeId>()
+            + self.form_controls.capacity() * std::mem::size_of::<NodeId>()
     }
 
     /// Carry the recorded registries of elements moving to another arena of
     /// the group (`Dom::transplant_subtree`); their shadow roots' registries
     /// travel in their shadow root data.
     pub(super) fn transplant(&self, into: &mut State, moved: &FxHashSet<NodeId>) {
+        into.form_controls
+            .extend(self.form_controls.intersection(moved).copied());
         into.keep_null
             .extend(self.keep_null.intersection(moved).copied());
         for (&element, &registry) in &self.elements {
@@ -115,6 +121,7 @@ impl State {
             .retain(|&document, inert| valid(document) && valid(*inert));
         self.inert_documents.retain(|&id| valid(id));
         self.keep_null.retain(|&id| valid(id));
+        self.form_controls.retain(|&id| valid(id));
         macro_rules! shrink {
             ($($map:expr),+) => {$(
                 if $map.capacity() > $map.len().saturating_mul(4).max(64) {
@@ -127,7 +134,8 @@ impl State {
             self.documents,
             self.template_documents,
             self.inert_documents,
-            self.keep_null
+            self.keep_null,
+            self.form_controls
         );
     }
 }

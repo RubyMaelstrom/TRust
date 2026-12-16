@@ -480,6 +480,7 @@ impl BufferedParser {
                     | Effect::MediaClosed(node)
                     | Effect::FragmentTemplate(node)
                     | Effect::FragmentReaction(node, _)
+                    | Effect::FormId(node)
                     | Effect::CustomInserted(node) => {
                         nodes.insert(*node);
                     }
@@ -534,6 +535,9 @@ impl BufferedParser {
                         "parserFragmentReaction",
                         &[Value::Num(node as f64), Value::Bool(added)],
                     );
+                }
+                Effect::FormId(node) => {
+                    let _ = host_call_trust(ctx, "parserFormId", &[Value::Num(node as f64)]);
                 }
                 Effect::CustomInserted(node) => {
                     let _ =

@@ -26,6 +26,7 @@ pub(crate) enum Effect {
     MediaClosed(NodeId),
     Mutation(Mutation),
     CustomInserted(NodeId),
+    FormId(NodeId),
     FragmentReaction(NodeId, bool),
     FragmentTemplate(NodeId),
     PatchRemove(Vec<NodeId>),
