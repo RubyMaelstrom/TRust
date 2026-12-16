@@ -593,6 +593,62 @@ fn service_worker_clients_query_claim_and_keep_document_snapshots() {
 }
 
 #[test]
+fn service_worker_startup_jobs_register_activated_message_origins() {
+    // SW #run-service-worker, #should-skip-event, ServiceWorker/postMessage,
+    // ExtendableMessageEvent and HTML #dom-Origin-from.
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server=runtime.spawn(async move {
+        let (mut socket,_)=listener.accept().await.unwrap();
+        let head=read_head(&mut socket).await;
+        assert!(head.starts_with("get /origins.js "),"{head}");
+        let script=r#"
+            let activated=false, client;
+            Promise.resolve().then(()=>Promise.resolve()).then(()=>{
+                addEventListener("activate",()=>activated=true);
+                addEventListener("message",event=>{
+                    const real=Origin.from(event).isSameOrigin(Origin.from(self));
+                    if (event.data==="from-page") {
+                        client=event.source;
+                        registration.active.postMessage([real,activated]);
+                    } else {
+                        let rejected=false;
+                        try {Origin.from(new ExtendableMessageEvent("message",{origin:event.origin}));}
+                        catch(e) {rejected=e instanceof TypeError;}
+                        client.postMessage([...event.data,real,event.source===registration.active,rejected]);
+                    }
+                });
+            });
+        "#;
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{script}",script.len()).as_bytes()).await.unwrap();
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(
+        &mut engine,
+        r#"
+        globalThis.done=false;
+        (async()=>{
+            navigator.serviceWorker.onmessage=e=>{
+                log.push(...e.data,Origin.from(e).isSameOrigin(Origin.from(window)));
+                done=true;
+            };
+            const registration=await navigator.serviceWorker.register("/origins.js");
+            await navigator.serviceWorker.ready;
+            const worker=registration.active;
+            if(worker.state!=="activated") await new Promise(resolve=>worker.addEventListener(
+                "statechange",()=>{if(worker.state==="activated") resolve();}));
+            worker.postMessage("from-page");
+        })().catch(e=>{log.push(String(e));done=true;});
+    "#,
+        "service worker origins",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "done");
+    assert_eq!(log(&mut engine), "true|true|true|true|true|true");
+    runtime.block_on(server).unwrap();
+}
+
+#[test]
 fn service_worker_messages_round_trip_through_clients_and_ports() {
     // SW 92aba3be ServiceWorker/postMessage, Client/postMessage and the
     // initially-disabled client message queue; HTML structured

@@ -30478,6 +30478,18 @@ fn run_trust_js_worker(
                 }
             })
         };
+        // HTML #clean-up-after-running-script performs a microtask
+        // checkpoint before Service Workers #run-service-worker takes
+        // its first-evaluation snapshot of the registered event types.
+        // Listeners added by startup jobs must be in that snapshot.
+        let result = result.and_then(|()| {
+            engine.run_microtasks_interruptible().map_err(|reason| {
+                crate::service_worker::Error::type_error(format!(
+                    "Service worker startup jobs interrupted: {}",
+                    reason.message()
+                ))
+            })
+        });
         let continued = result.is_ok();
         if continued
             && service.worker.event_types.get().is_none()
