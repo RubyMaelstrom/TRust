@@ -126,6 +126,62 @@ fn svg_by_class(dom: &Dom, class: &str) -> NodeId {
 }
 
 #[test]
+fn svg_document_auto_axes_use_the_viewport_before_applying_viewbox() {
+    // CSS Images 3 #object-negotiation, SVG 2 #ComputingAViewportsTransform.
+    // The viewport is 2:1 and the drawing is square. Meet/slice is
+    // resolved by the SVG renderer *inside* that viewport.
+    for sizing in [
+        "",
+        r#"style="width:auto;height:auto""#,
+        r#"width="100%" height="100%""#,
+    ] {
+        let mut live = Dom::parse_document(
+            r#"<!doctype html><body style="margin:0"><iframe id=f style="display:block;width:300px;height:150px;border:0"></iframe>"#,
+        );
+        let frame = live.get_by_id("f").unwrap();
+        let image = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" id="vector" {sizing}
+            viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#
+        );
+        live.install_frame_xml_document(
+            frame,
+            &image,
+            "https://frame.test/chart.svg",
+            "image/svg+xml",
+        );
+        let baked = Dom::parse_document(&live.serialize(DOCUMENT));
+        let settled = Dom::parse_document(&live.serialize_live(DOCUMENT, &Default::default()));
+        let standalone = Dom::parse_xml_page(&image, "image/svg+xml");
+        for dom in [&live, &baked, &settled, &standalone] {
+            let svg = dom.get_by_id("vector").unwrap();
+            let layout = crate::layout2::lay_out_graphical(
+                dom,
+                &base(),
+                crate::layout2::Viewport::new(300., 150.),
+                &[],
+                &HashMap::new(),
+                &Default::default(),
+            );
+            let rect = layout
+                .paint
+                .primitives
+                .iter()
+                .find_map(|command| match command {
+                    DisplayCommand::Image { node, rect, .. } if *node == svg => Some(rect),
+                    _ => None,
+                })
+                .expect("SVG drawing");
+            assert_eq!(
+                (rect.width, rect.height),
+                (300., 150.),
+                "{sizing}: {}",
+                dom.serialize(DOCUMENT)
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_svg_document_still_paints_after_a_presentation_relayout() {
     // HTML #read-xml, SVG 2 #ViewportSpace. An image-size update can
     // reparse the presentation of a page whose actor has gone idle.

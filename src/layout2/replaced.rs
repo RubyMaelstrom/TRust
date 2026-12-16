@@ -169,18 +169,32 @@ pub(crate) fn size(
             .sum();
         super::stretch::content_size(dom, node, &style, value, axis, basis, cb_w, bp)
     };
-    let css = |prop: &str, basis: Option<f32>| {
-        let value = dom
-            .computed_value_resolved(node, prop)
-            .and_then(|v| Len::parse(&v, u, vp))?;
-        let axis = usize::from(prop == "height");
-        stretch(&value, axis, basis)
+    // SVG 2 #Sizing and #ViewportSpace. The root of an SVG document
+    // uses its viewport for auto axes (100% in the typed style). An
+    // SVG within the host document can instead need intrinsic sizing
+    // from its viewBox. Leave indefinite percentages unresolved.
+    let intrinsic_svg = inline_svg
+        && !dom.is_document_element(node)
+        && dom.internal_marker(node, "data-trust-frame-root").is_none();
+    let css = |axis: usize, basis: Option<f32>| {
+        let declared;
+        let value = if intrinsic_svg {
+            declared = dom
+                .computed_value_resolved(node, ["width", "height"][axis])
+                .and_then(|v| Len::parse(&v, u, vp))?;
+            &declared
+        } else if axis == 0 {
+            &style.width
+        } else {
+            &style.height
+        };
+        stretch(value, axis, basis)
             .map(|content| content + if axis == 0 { edges_w } else { edges_h })
             .or_else(|| value.resolve(basis))
             .filter(|&v| v >= 0.)
     };
-    let css_w = css("width", cb_w);
-    let css_h = css("height", cb_h);
+    let css_w = css(0, cb_w);
+    let css_h = css(1, cb_h);
     // HTML #attr-canvas-width sets the bitmap's natural size; it is not
     // a presentational dimension hint for the CSS box.
     let use_css_dimensions = inline_svg || dom.tag_name(node) == Some("canvas");
