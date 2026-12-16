@@ -285,6 +285,10 @@ impl Dom {
                 XmlEvent::StartElement { name, .. } => {
                     let source_node = elements.next().ok_or("Inconsistent XML element stream")?;
                     let attrs = xml_attributes(source, source_node)?;
+                    let keep_registry_null = name.namespace.as_deref() == Some(HTML)
+                        && attrs.iter().any(|attr| {
+                            attr.name.ns.is_empty() && &*attr.name.local == "customelementregistry"
+                        });
                     // HTML #parsing-xhtml-documents: the XML parser appends a
                     // template element's children to its template contents.
                     let contents = (name.local_name == "template"
@@ -300,6 +304,11 @@ impl Dom {
                         template_contents: contents,
                     });
                     self.append(parent, element);
+                    if keep_registry_null {
+                        self.mark_registry_boundary(element);
+                    } else if self.registries_recorded() {
+                        self.inherit_parser_registry(element, parent);
+                    }
                     parents.push(contents.unwrap_or(element));
                     Some(element)
                 }

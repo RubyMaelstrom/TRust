@@ -281,6 +281,14 @@ impl BufferedParser {
         if !name.local.contains('-') && is.is_none() {
             return None;
         }
+        // HTML #attr-customelementregistry is processed before custom
+        // element definition lookup, even when this name is defined.
+        if attrs
+            .iter()
+            .any(|a| a.name.ns.is_empty() && &*a.name.local == "customelementregistry")
+        {
+            return None;
+        }
         use crate::dom::custom_registry::CeRegistry;
         let document = host_dom(ctx);
         let (owner, registry) = {

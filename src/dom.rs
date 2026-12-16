@@ -5348,12 +5348,17 @@ impl Dom {
     /// this accepts an already-linked node because the HTML adoption-agency and
     /// foster-parenting algorithms move existing parser nodes.
     fn parser_append(&mut self, parent: NodeId, child: NodeId) {
+        let inherit =
+            !self.ce_registries.keep_null.is_empty() && self.nodes[child].parent.is_none();
         self.parser_detach(child);
         let previous = self.nodes[parent].last_child;
         // Parser insertions never cross a Document: a node takes its
         // parent's node document, which differs from the parse's Document
         // only in template contents (HTML #template-contents).
         self.nodes[child].owner_document = self.nodes[parent].owner_document;
+        if inherit {
+            self.inherit_parser_registry(child, parent);
+        }
         self.nodes[child].parent = Some(parent);
         self.nodes[child].prev_sibling = previous;
         if let Some(previous) = previous {
@@ -5387,9 +5392,14 @@ impl Dom {
         } else {
             reference
         };
+        let inherit =
+            !self.ce_registries.keep_null.is_empty() && self.nodes[child].parent.is_none();
         self.parser_detach(child);
         let previous = self.nodes[reference].prev_sibling;
         self.nodes[child].owner_document = self.nodes[parent].owner_document;
+        if inherit {
+            self.inherit_parser_registry(child, parent);
+        }
         self.nodes[child].parent = Some(parent);
         self.nodes[child].prev_sibling = previous;
         self.nodes[child].next_sibling = Some(reference);
@@ -14328,6 +14338,18 @@ impl Dom {
                 }
             }
         }
+        // DOM #concept-node-clone: a null parser boundary also
+        // suppresses importNode's fallback registry for its descendants.
+        let registries = if self.ce_registries.keep_null.contains(&id)
+            && self.element_registry(id) == custom_registry::CeRegistry::Null
+        {
+            custom_registry::CloneRegistries {
+                fallback: custom_registry::CeRegistry::Null,
+                ..registries
+            }
+        } else {
+            registries
+        };
         if deep {
             for c in self.children(id) {
                 // A child navigable's Document is a presentation child, not a DOM child.
@@ -14735,6 +14757,9 @@ impl Dom {
         // those differing from the parse's Document were recorded.
         if let Some(registry) = other.recorded_element_registry(id) {
             self.record_element_registry(copy, registry);
+        }
+        if other.ce_registries.keep_null.contains(&id) {
+            self.mark_registry_boundary(copy);
         }
         if !inert {
             self.note_created_image(copy);
@@ -16081,6 +16106,9 @@ impl Dom {
                         out.push_str(" is=\"");
                         out.push_str(&escape_fragment_string(is, true));
                         out.push('"');
+                    }
+                    if name.ns == ns!(html) && self.serialize_element_registry(id) {
+                        out.push_str(" customelementregistry=\"\"");
                     }
                     // The element's own attributes only: the baked layout
                     // declarations and generated-content markers are for
@@ -29808,7 +29836,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             && effects.created.get() == Some(node)
         {
             effects.created.set(None);
-            dom.set_element_registry(node, dom.lookup_registry(parent));
+            dom.inherit_parser_registry(node, parent);
         }
     }
 
@@ -29968,6 +29996,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             })
             .flatten()
             .map(|a| a.value.clone());
+        let keep_registry_null = name.ns == ns!(html)
+            && attrs.iter().any(|attr| {
+                attr.name.ns.is_empty() && &*attr.name.local == "customelementregistry"
+            });
         let node = dom.new_node(NodeData::Element {
             name,
             attrs,
@@ -29982,6 +30014,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         if let Some(effects) = &self.live_effects {
             dom.nodes[node].owner_document = effects.document;
             effects.created.set(Some(node));
+        }
+        if keep_registry_null {
+            dom.mark_registry_boundary(node);
         }
         // #extract-error-information applies equally to a buffered document
         // and to one that yielded to the page actor between parser tokens.

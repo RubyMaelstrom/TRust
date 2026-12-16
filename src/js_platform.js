@@ -28222,6 +28222,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const IFRAME_SANDBOX_SUPPORTED = ["allow-downloads", "allow-pointer-lock", "allow-same-origin"];
     const REFLECTED_ATTRIBUTES = [
         ["HTMLElement","title",0,"s"], ["HTMLElement","lang",0,"s"], ["HTMLElement","inert",0,"b"],
+        ["HTMLElement","htmlCustomElementRegistry","customelementregistry","s"],
         ["HTMLElement","accessKey",0,"s"], ["HTMLElement","writingSuggestions",0,"s","S"],
         ["HTMLElement","autocapitalize",0,"s","S"], ["HTMLElement","headingOffset",0,"ul","",null,[0,8]],
         ["HTMLElement","headingReset",0,"b"], ["HTMLElement","autofocus",0,"b"],

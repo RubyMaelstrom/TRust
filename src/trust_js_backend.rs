@@ -48891,6 +48891,36 @@ mod tests {
     }
 
     #[test]
+    fn custom_element_registry_serializes_once_per_boundary_without_changing_attributes() {
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(() => {
+            const host=document.createElement('div');
+            const registry = new CustomElementRegistry();
+            const child = document.createElement('p', {customElementRegistry:registry});
+            child.append(document.createElement('i',{customElementRegistry:registry}));
+            host.append(child);
+            const log = [host.innerHTML, child.hasAttribute('customelementregistry')];
+            child.htmlCustomElementRegistry='manual';
+            log.push(child.customElementRegistry===registry,child.getAttribute('customelementregistry'),host.innerHTML);
+            host.innerHTML=host.innerHTML;
+            const parsed=host.firstChild;
+            log.push(parsed.customElementRegistry===null,parsed.firstChild.customElementRegistry===null);
+            parsed.removeAttribute('customelementregistry');
+            log.push(parsed.htmlCustomElementRegistry,host.innerHTML);
+            const copy = document.importNode(parsed,{selfOnly:false,customElementRegistry:registry});
+            log.push(copy.customElementRegistry===null,copy.firstChild.customElementRegistry===null);
+            return log.join('|');
+        })()"#,
+        );
+        assert_eq!(
+            result,
+            r#"<p customelementregistry=""><i></i></p>|false|true|manual|<p customelementregistry="manual"><i></i></p>|true|true||<p customelementregistry=""><i></i></p>|true|true"#
+        );
+    }
+
+    #[test]
     fn custom_element_construction_commits_the_prefix_after_construction() {
         let mut engine = platform_engine();
         let result = string_value(

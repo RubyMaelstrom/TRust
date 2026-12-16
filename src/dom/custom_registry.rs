@@ -64,6 +64,9 @@ pub(crate) struct State {
     pub(super) adoptions: Option<Vec<NodeId>>,
     /// Elements whose registry differs from their context's default.
     elements: FxHashMap<NodeId, CeRegistry>,
+    /// DOM #concept-element-keep-custom-element-registry-null. Only
+    /// set by token creation, independent of later attribute changes.
+    pub(super) keep_null: FxHashSet<NodeId>,
     /// Documents whose registry differs from the default: null, or the
     /// Window's global registry for a Document with a browsing context.
     documents: FxHashMap<NodeId, CeRegistry>,
@@ -85,12 +88,15 @@ impl State {
             + self.documents.capacity() * std::mem::size_of::<(NodeId, CeRegistry)>()
             + self.template_documents.capacity() * std::mem::size_of::<(NodeId, NodeId)>()
             + self.inert_documents.capacity() * std::mem::size_of::<NodeId>()
+            + self.keep_null.capacity() * std::mem::size_of::<NodeId>()
     }
 
     /// Carry the recorded registries of elements moving to another arena of
     /// the group (`Dom::transplant_subtree`); their shadow roots' registries
     /// travel in their shadow root data.
     pub(super) fn transplant(&self, into: &mut State, moved: &FxHashSet<NodeId>) {
+        into.keep_null
+            .extend(self.keep_null.intersection(moved).copied());
         for (&element, &registry) in &self.elements {
             if moved.contains(&element) {
                 into.elements.insert(element, registry);
@@ -108,6 +114,7 @@ impl State {
         self.template_documents
             .retain(|&document, inert| valid(document) && valid(*inert));
         self.inert_documents.retain(|&id| valid(id));
+        self.keep_null.retain(|&id| valid(id));
         macro_rules! shrink {
             ($($map:expr),+) => {$(
                 if $map.capacity() > $map.len().saturating_mul(4).max(64) {
@@ -119,7 +126,8 @@ impl State {
             self.elements,
             self.documents,
             self.template_documents,
-            self.inert_documents
+            self.inert_documents,
+            self.keep_null
         );
     }
 }
@@ -245,7 +253,10 @@ impl Dom {
     /// steps of DOM's adopt algorithm.
     pub(super) fn registries_recorded(&self) -> bool {
         let state = &self.ce_registries;
-        !state.elements.is_empty() || state.explicit_shadows || state.scoped_documents
+        !state.elements.is_empty()
+            || !state.keep_null.is_empty()
+            || state.explicit_shadows
+            || state.scoped_documents
     }
 
     fn store_element_registry(
@@ -398,6 +409,9 @@ impl Dom {
                         .unwrap_or(old_default);
                     let registry = match current {
                         CeRegistry::Scoped(_) => current,
+                        CeRegistry::Null if self.ce_registries.keep_null.contains(&id) => {
+                            CeRegistry::Null
+                        }
                         CeRegistry::Null | CeRegistry::Global => {
                             let source = if current != CeRegistry::Null {
                                 new_document
@@ -602,6 +616,48 @@ impl Dom {
             .collect()
     }
 
+    /// HTML #attr-customelementregistry and #create-an-element-for-the-token.
+    /// Only an HTML element's surviving attribute in no namespace matters.
+    /// Ordinary DOM setters never alter these flags.
+    pub(super) fn mark_registry_boundary(&mut self, id: NodeId) {
+        self.ce_registries.keep_null.insert(id);
+        self.set_element_registry(id, CeRegistry::Null);
+    }
+
+    pub(super) fn inherit_parser_registry(&mut self, id: NodeId, parent: NodeId) {
+        let registry = if self.ce_registries.keep_null.contains(&id) {
+            CeRegistry::Null
+        } else {
+            self.lookup_registry(parent)
+        };
+        self.set_element_registry(id, registry);
+    }
+
+    /// HTML #serialising-html-fragments, "get the inherited custom
+    /// element registry". Generate an attribute only at a null or scoped
+    /// boundary. It is serialization metadata, never an attribute mutation.
+    pub(super) fn serialize_element_registry(&self, element: NodeId) -> bool {
+        if self.ce_registries.elements.is_empty() && !self.ce_registries.explicit_shadows {
+            return false;
+        }
+        let own = self.element_registry(element);
+        if own == CeRegistry::Global {
+            return false;
+        }
+        let node = &self.nodes[element];
+        let parent = node
+            .parent
+            .filter(|&id| {
+                !matches!(self.nodes[id].data, NodeData::Fragment)
+                    || self.shadow_hosts.contains_key(&id)
+            })
+            .unwrap_or(node.owner_document);
+        own != self.lookup_registry(parent)
+            && self
+                .get_attribute_ns(element, None, "customelementregistry")
+                .is_none()
+    }
+
     /// The fragment parsing algorithm creates each element with the
     /// registry looked up for the element it is inserted into, starting
     /// from the target (HTML #html-fragment-parsing-algorithm, #create-an-
@@ -637,7 +693,18 @@ impl Dom {
             });
         }
         for element in elements {
-            self.store_element_registry(element, registry, default);
+            // An explicit null boundary in the fragment and the children
+            // that inherit from it keep null even in a scoped target.
+            let value = if self.ce_registries.keep_null.contains(&element) {
+                CeRegistry::Null
+            } else if let Some(parent) = self.nodes[element].parent
+                && matches!(self.nodes[parent].data, NodeData::Element { .. })
+            {
+                self.element_registry(parent)
+            } else {
+                registry
+            };
+            self.store_element_registry(element, value, default);
         }
     }
 
@@ -735,6 +802,10 @@ impl Dom {
         copy: NodeId,
         registries: CloneRegistries,
     ) {
+        let keep_null = self.ce_registries.keep_null.contains(&source);
+        if keep_null {
+            self.ce_registries.keep_null.insert(copy);
+        }
         let registry = match self
             .ce_registries
             .elements
@@ -742,7 +813,7 @@ impl Dom {
             .copied()
             .unwrap_or(registries.source_default)
         {
-            CeRegistry::Null => registries.fallback,
+            CeRegistry::Null if !keep_null => registries.fallback,
             registry => registry,
         };
         let registry = match registry {
@@ -794,6 +865,70 @@ mod tests {
 
     fn query(dom: &Dom, root: NodeId, selector: &str) -> NodeId {
         dom.query(root, &SelectorList::parse(selector).unwrap(), true)[0]
+    }
+
+    #[test]
+    fn parser_registry_boundaries_survive_attribute_changes_adoption_and_import() {
+        // HTML #attr-customelementregistry, DOM #concept-node-adopt
+        // and #concept-node-clone. An explicit parser boundary differs
+        // from a merely inherited null registry.
+        let mut dom = Dom::parse_document(
+            "<body id=body><div id=scope customelementregistry><x-a></x-a></div><template id=t></template><svg><g id=foreign customelementregistry=''/></svg>",
+        );
+        let body = dom.get_by_id("body").unwrap();
+        let root = dom.get_by_id("scope").unwrap();
+        let child = dom.children(root)[0];
+        let inert = dom.content_target(dom.get_by_id("t").unwrap());
+        assert_eq!(dom.element_registry(root), Null);
+        assert_eq!(dom.element_registry(child), Null);
+        assert_eq!(
+            dom.element_registry(dom.get_by_id("foreign").unwrap()),
+            Global
+        );
+        dom.remove_attr(root, "customelementregistry");
+        dom.append(inert, root);
+        dom.append(body, root);
+        assert_eq!(dom.element_registry(root), Null);
+        assert_eq!(dom.element_registry(child), Null);
+        let copy = dom.clone_subtree_into(root, true, DOCUMENT, Scoped(2));
+        assert_eq!(dom.element_registry(copy), Null);
+        assert_eq!(dom.element_registry(dom.children(copy)[0]), Null);
+        assert_eq!(
+            dom.initialize_registry(copy, Scoped(7)),
+            vec![dom.children(copy)[0]]
+        );
+        assert_eq!(dom.element_registry(copy), Scoped(7));
+        dom.append(inert, child);
+        dom.append(body, child);
+        assert_eq!(dom.element_registry(child), Global);
+        dom.set_attr(child, "customelementregistry", "");
+        assert_eq!(dom.element_registry(child), Global);
+    }
+
+    #[test]
+    fn parser_registry_boundaries_in_scoped_fragments_and_xml() {
+        let mut dom = Dom::parse_document("<body id=b></body>");
+        let host = dom.get_by_id("b").unwrap();
+        dom.set_element_registry(host, Scoped(7));
+        let nodes = dom
+            .fragment_parse(
+                host,
+                Some(host),
+                "<x-a><div customelementregistry><x-b></x-b></div></x-a><x-c></x-c>",
+                false,
+            )
+            .unwrap();
+        dom.replace_all_children(host, nodes);
+        assert_eq!(dom.element_registry(query(&dom, host, "x-a")), Scoped(7));
+        assert_eq!(dom.element_registry(query(&dom, host, "x-b")), Null);
+        assert_eq!(dom.element_registry(query(&dom, host, "x-c")), Scoped(7));
+        let xml = Dom::parse_xml_page(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:other="urn:other"><div customelementregistry=""><x-a/></div><x-b other:customelementregistry=""/><x-c customElementRegistry=""/></html>"#,
+            "application/xhtml+xml",
+        );
+        assert_eq!(xml.element_registry(query(&xml, DOCUMENT, "x-a")), Null);
+        assert_eq!(xml.element_registry(query(&xml, DOCUMENT, "x-b")), Global);
+        assert_eq!(xml.element_registry(query(&xml, DOCUMENT, "x-c")), Global);
     }
 
     #[test]
