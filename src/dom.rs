@@ -12364,8 +12364,12 @@ impl Dom {
                     .or_else(|| {
                         self.attr(id, "href").and_then(|href| {
                             self.property_base(id)
-                                .and_then(|base| self.resource_base_url(id, base).join(href).ok())
-                                .or_else(|| url::Url::parse(href).ok())
+                                .and_then(|base| {
+                                    self.resource_base_url(id, base)
+                                        .join(&display_text(href))
+                                        .ok()
+                                })
+                                .or_else(|| url::Url::parse(&display_text(href)).ok())
                         })
                     })
             } else {
@@ -14042,10 +14046,14 @@ impl Dom {
         }
         let fallback = self.properties.document_bases.get(&doc)?;
         let base = self.resource_base_url(id, fallback);
-        crate::form_encoding::encoding_parse_url(value, Some(&base), self.document_encoding(doc))
-            .ok()
-            .filter(|url| url.as_str() != value)
-            .map(String::from)
+        crate::form_encoding::encoding_parse_dom_url(
+            value,
+            Some(&base),
+            self.document_encoding(doc),
+        )
+        .ok()
+        .filter(|url| url.as_str() != value)
+        .map(String::from)
     }
 
     /// Rewrite a subtree's relative URL attributes to absolute, resolved
@@ -14067,7 +14075,7 @@ impl Dom {
                     if v.is_empty() || v.starts_with('#') {
                         continue;
                     }
-                    if let Ok(abs) = base.join(v) {
+                    if let Ok(abs) = base.join(&display_text(v)) {
                         edits.push((id, attr, abs.to_string()));
                     }
                 }

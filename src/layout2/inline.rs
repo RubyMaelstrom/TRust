@@ -4637,7 +4637,7 @@ pub(crate) fn media_target(dom: &Dom, base: &Url, node: NodeId) -> Option<Url> {
         if dom.tag_name(id) == Some("a")
             && let Some(href) = dom.attr(id, "href")
         {
-            return match crate::http::resolve(&base, href) {
+            return match crate::http::resolve(&base, &crate::dom::display_text(href)) {
                 Link::Http(url) => Some(url),
                 Link::JsClick { href, .. } if !href.trim().is_empty() => {
                     match crate::http::resolve(&base, &href) {
@@ -5162,14 +5162,14 @@ pub(crate) fn media_source(dom: &Dom, base: &Url, id: NodeId) -> Option<(String,
     let base_url = dom.resource_base_url(id, base);
     let base = &base_url;
     if let Some(src) = dom.attr(id, "src").map(str::trim).filter(|s| !s.is_empty())
-        && let Link::Http(u) = crate::http::resolve(base, src)
+        && let Link::Http(u) = crate::http::resolve(base, &crate::dom::display_text(src))
     {
         return Some((u.to_string(), None));
     }
     for c in dom.descendants(id) {
         if dom.tag_name(c) == Some("source")
             && let Some(src) = dom.attr(c, "src").map(str::trim).filter(|s| !s.is_empty())
-            && let Link::Http(u) = crate::http::resolve(base, src)
+            && let Link::Http(u) = crate::http::resolve(base, &crate::dom::display_text(src))
         {
             return Some((u.to_string(), Some(c)));
         }

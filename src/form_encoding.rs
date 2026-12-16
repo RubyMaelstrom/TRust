@@ -144,6 +144,17 @@ pub(crate) fn form_submission_encoding(
     output_encoding(encoding)
 }
 
+/// HTML #encoding-parsing-a-url for a DOMString in arena storage.
+/// URL #concept-basic-url-parser operates on scalar values. Decode
+/// before path percent-encoding and any legacy query encoding override.
+pub(crate) fn encoding_parse_dom_url(
+    input: &str,
+    base: Option<&url::Url>,
+    encoding: &'static Encoding,
+) -> Result<url::Url, url::ParseError> {
+    encoding_parse_url(&trust_js::embed::engine_to_text(input), base, encoding)
+}
+
 /// HTML #encoding-parsing-a-url: the URL parser with `encoding` as the
 /// query encoding override. The `url` crate applies the override only to
 /// http, https, file and ftp URLs, as URL #concept-basic-url-parser requires

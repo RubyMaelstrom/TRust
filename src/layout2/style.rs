@@ -1983,10 +1983,10 @@ impl InlineStyle {
                     s.link = Some(if dom.render_clickable(id) {
                         crate::doc::Link::JsClick {
                             node: id,
-                            href: href.to_string(),
+                            href: crate::dom::display_text(href).into_owned(),
                         }
                     } else {
-                        crate::http::resolve(base, href)
+                        crate::http::resolve(base, &crate::dom::display_text(href))
                     });
                     s.kind = ItemKind::Link;
                 }

@@ -129,10 +129,10 @@ impl Dom {
         Some(if self.render_live() {
             crate::doc::Link::JsClick {
                 node,
-                href: href.to_owned(),
+                href: crate::dom::display_text(href).into_owned(),
             }
         } else {
-            crate::http::resolve(base, href)
+            crate::http::resolve(base, &crate::dom::display_text(href))
         })
     }
 }

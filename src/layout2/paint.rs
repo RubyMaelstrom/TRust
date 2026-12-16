@@ -228,13 +228,17 @@ impl TerminalPaintModel {
                         node,
                         Link::JsClick {
                             node,
-                            href: dom.attr(node, "href").unwrap_or("").to_string(),
+                            href: crate::dom::display_text(dom.attr(node, "href").unwrap_or(""))
+                                .into_owned(),
                         },
                     );
                 } else if tag.as_deref() == Some("a")
                     && let Some(href) = dom.attr(node, "href")
                 {
-                    links.insert(node, crate::http::resolve(base, href));
+                    links.insert(
+                        node,
+                        crate::http::resolve(base, &crate::dom::display_text(href)),
+                    );
                 } else if matches!(tag.as_deref(), Some("video" | "audio"))
                     && let Some(target) = super::inline::media_target(dom, base, node)
                 {
@@ -254,10 +258,10 @@ impl TerminalPaintModel {
                             let link = if dom.render_clickable(id) {
                                 Link::JsClick {
                                     node: id,
-                                    href: href.to_string(),
+                                    href: crate::dom::display_text(href).into_owned(),
                                 }
                             } else {
-                                crate::http::resolve(base, href)
+                                crate::http::resolve(base, &crate::dom::display_text(href))
                             };
                             links.insert(node, link);
                             break;

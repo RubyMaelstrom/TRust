@@ -7655,7 +7655,7 @@ pub(crate) fn prefetch_parser_scripts(
         // HTML #encoding-parsing-a-url relative to the document.
         if allowed
             && !job.source.is_empty()
-            && let Ok(url) = crate::form_encoding::encoding_parse_url(
+            && let Ok(url) = crate::form_encoding::encoding_parse_dom_url(
                 &job.source,
                 Some(&base),
                 document_encoding,
@@ -7817,7 +7817,7 @@ impl CompleteNavigationPlan {
                             // href. Let the parser ignore this element.
                             return None;
                         }
-                        let mut url = crate::form_encoding::encoding_parse_url(
+                        let mut url = crate::form_encoding::encoding_parse_dom_url(
                             href,
                             Some(&response.url),
                             decoded.encoding,
@@ -8177,7 +8177,7 @@ async fn execute_js_with_presentation(
         let service_worker = service_worker.clone();
         async move {
             // HTML #encoding-parsing-a-url relative to the document.
-            let resolved = crate::form_encoding::encoding_parse_url(
+            let resolved = crate::form_encoding::encoding_parse_dom_url(
                 &job.source,
                 Some(&doc_base),
                 document_encoding,
@@ -8749,7 +8749,7 @@ async fn fetch_page_sheets_for_client_recording_failures(
         async move {
             // HTML #link-type-stylesheet fetches the encoding-parsed href.
             let resolved =
-                crate::form_encoding::encoding_parse_url(&job.source, Some(&base), encoding)
+                crate::form_encoding::encoding_parse_dom_url(&job.source, Some(&base), encoding)
                     .ok()
                     .filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
                     .filter(|u| subresource_allowed(&origin, u));
@@ -10553,7 +10553,8 @@ fn detect_declarative_refresh(response: &Response, html: &str) -> Option<Declara
         let Some(content) = dom.attr(node, "content").filter(|value| !value.is_empty()) else {
             continue;
         };
-        if let Some((delay, target)) = parse_declarative_refresh_input(content)
+        if let Some((delay, target)) =
+            parse_declarative_refresh_input(&crate::dom::display_text(content))
             && let Some(refresh) = resolve(delay, target, &base)
         {
             return Some(refresh);
@@ -11816,12 +11817,12 @@ fn collect_image_urls_for_boxes(
             .flatten()
             .map(str::trim)
             .filter(|source| !source.is_empty());
+        let raw = poster.or(image_button).map(crate::dom::display_text);
         let Some(src) = selected
             .as_ref()
             .map(|selected| selected.source.as_str())
             .or(svg.as_deref())
-            .or(poster)
-            .or(image_button)
+            .or(raw.as_deref())
         else {
             continue;
         };
@@ -12393,7 +12394,7 @@ fn form_action_url(
         return Some(document_url.clone());
     }
     let base = dom.resource_base_url(element, document_url);
-    crate::form_encoding::encoding_parse_url(
+    crate::form_encoding::encoding_parse_dom_url(
         action,
         Some(&base),
         dom.node_document_encoding(element),

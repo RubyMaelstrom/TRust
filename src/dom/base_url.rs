@@ -161,9 +161,8 @@ impl Dom {
         let href = self
             .get_attribute_ns(base, None, "href")
             .unwrap_or_default();
-        let href = super::replace_lone_surrogates(href);
-        crate::form_encoding::encoding_parse_url(
-            &href,
+        crate::form_encoding::encoding_parse_dom_url(
+            href,
             Some(fallback),
             self.document_encoding(document),
         )
@@ -278,6 +277,24 @@ impl Dom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_base_urls_percent_encode_the_referenced_scalars_once() {
+        let page = Url::parse("https://example.test/a/").unwrap();
+        let mut dom = Dom::parse_document("<base href='\u{10f800}&#x10fffe;&#1114111;/'>");
+        let doc = dom.document();
+        assert_eq!(
+            dom.resource_base_url(doc, &page).as_str(),
+            "https://example.test/a/%F4%8F%A0%80%F4%8F%BF%BE%F4%8F%BF%BF/"
+        );
+        dom.freeze_document_base(doc, &page);
+        let element = dom.first_base_href(doc).unwrap();
+        dom.set_attr(element, "href", "\u{10f800}/"); // one unpaired DOM unit
+        assert_eq!(
+            dom.resource_base_url(doc, &page).as_str(),
+            "https://example.test/a/%EF%BF%BD/"
+        );
+    }
 
     #[test]
     fn frozen_base_survives_rewrites_until_a_first_base_transition() {

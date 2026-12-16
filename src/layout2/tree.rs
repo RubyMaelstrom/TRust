@@ -1116,7 +1116,7 @@ impl Builder<'_> {
                     .attr(id, "src")
                     .map(str::trim)
                     .filter(|src| !src.is_empty())
-                    .and_then(|src| self.base.join(src).ok())
+                    .and_then(|src| self.base.join(&crate::dom::display_text(src)).ok())
                     .map(|url| url.to_string()),
                 density: 1.0,
                 dimension_source: id,
@@ -1141,7 +1141,7 @@ impl Builder<'_> {
                 .flatten()
                 .map(str::trim)
                 .filter(|poster| !poster.is_empty())
-                .and_then(|poster| self.base.join(poster).ok())
+                .and_then(|poster| self.base.join(&crate::dom::display_text(poster)).ok())
                 .map(|url| url.to_string());
             return Replaced::Atom(AtomKind::Img {
                 url: poster,

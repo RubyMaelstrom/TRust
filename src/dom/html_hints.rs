@@ -269,7 +269,10 @@ impl StyleView<'_> {
             "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
         ) && let Some(source) = self.attr(id, "background").filter(|s| !s.is_empty())
             && let Some(resolved) = match base(id) {
-                DocumentBase::Url(base) => base.join(source).ok().map(String::from),
+                DocumentBase::Url(base) => base
+                    .join(&super::display_text(source))
+                    .ok()
+                    .map(String::from),
                 DocumentBase::Unknown => Some(source.trim().to_string()),
             }
         {

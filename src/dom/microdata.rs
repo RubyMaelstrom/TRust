@@ -17,10 +17,14 @@ fn url_attribute(tag: &str) -> Option<&'static str> {
 }
 
 fn resolved(dom: &Dom, node: NodeId, attr: &str, base: &Url) -> Option<String> {
-    let input = replace_lone_surrogates(dom.get_attribute_ns(node, None, attr)?);
-    crate::form_encoding::encoding_parse_url(&input, Some(base), dom.node_document_encoding(node))
-        .ok()
-        .map(String::from)
+    let input = dom.get_attribute_ns(node, None, attr)?;
+    crate::form_encoding::encoding_parse_dom_url(
+        input,
+        Some(base),
+        dom.node_document_encoding(node),
+    )
+    .ok()
+    .map(String::from)
 }
 
 impl Dom {

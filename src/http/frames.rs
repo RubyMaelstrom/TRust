@@ -741,7 +741,7 @@ fn attach_static_sheets(
         .cloned()
         .filter_map(|mut sheet| {
             if let Some(href) = sheet.link_href.as_mut() {
-                *href = base.join(href).ok()?.to_string();
+                *href = base.join(&crate::dom::display_text(href)).ok()?.to_string();
             }
             Some(sheet)
         })
@@ -772,7 +772,7 @@ fn prepared_stylesheet_results(
         }
         if let Some(attached) = dom.parsed_link_sheet(node)
             && let Some(raw) = dom.attr(node, "href")
-            && let Ok(url) = crate::form_encoding::encoding_parse_url(raw, Some(base), encoding)
+            && let Ok(url) = crate::form_encoding::encoding_parse_dom_url(raw, Some(base), encoding)
             && let Some((&href, _)) = results.get_key_value(url.as_str())
         {
             occurrences

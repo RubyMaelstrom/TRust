@@ -661,8 +661,9 @@ fn resolve_url(base: &Url, raw: &str, encoding: &'static encoding_rs::Encoding) 
     if raw.is_empty() {
         return None;
     }
-    crate::form_encoding::encoding_parse_url(raw, Some(base), encoding)
-        .or_else(|_| Url::parse(raw))
+    let raw = crate::dom::display_text(raw);
+    crate::form_encoding::encoding_parse_url(&raw, Some(base), encoding)
+        .or_else(|_| Url::parse(&raw))
         .ok()
         .map(|url| url.to_string())
 }

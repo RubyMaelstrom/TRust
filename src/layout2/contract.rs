@@ -1323,7 +1323,7 @@ pub(crate) fn is_collapsible_space(c: char) -> bool {
 pub(crate) fn page_preview_image(dom: &Dom, base: &Url) -> Option<String> {
     for key in ["og:image", "twitter:image", "og:image:secure_url"] {
         if let Some(src) = dom.meta_content(key)
-            && let Link::Http(u) = crate::http::resolve(base, src)
+            && let Link::Http(u) = crate::http::resolve(base, &crate::dom::display_text(src))
         {
             return Some(u.to_string());
         }
