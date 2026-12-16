@@ -13,19 +13,106 @@ struct Domain {
 
 /// No map allocation for a page without nested, inherited or relaxed origins.
 #[derive(Default)]
-pub(super) struct Domains(HashMap<u64, Domain>);
+pub(super) struct Domains {
+    documents: HashMap<u64, Domain>,
+    next_source: u64,
+    sources: HashMap<u64, (WeakHandle, Rc<BlankSource>)>,
+}
+
+/// HTML #navigate and #determining-the-origin. A navigation to about:blank
+/// snapshots the initiator's origin and policy container, including when
+/// it is a grandparent or goes away before the new document is created.
+/// Its domain component stays shared by reference. Retain no Document,
+/// Window or Realm: the entry's private JS record owns this snapshot.
+pub(super) struct BlankSource {
+    pub(super) origin: Origin,
+    pub(super) creation: url::Url,
+    pub(super) policy: crate::referrer_policy::ReferrerPolicy,
+    pub(super) policies: Vec<crate::http::embedding::ContentPolicy>,
+    domain: Rc<RefCell<Option<Host>>>,
+}
+
+pub(super) fn snapshot(state: &mut HostState, source: u64, owner: WeakHandle) -> u64 {
+    let traversable = state.traversable_of_context(source);
+    let policies = {
+        let (dom, top) = state
+            .traversables
+            .parked
+            .iter()
+            .find(|(id, _)| *id == traversable)
+            .map_or((&state.dom, state.top_context), |(_, slot)| {
+                (&slot.dom, slot.top_context)
+            });
+        let dom = dom.borrow();
+        let document = if top == source {
+            Some(dom.document())
+        } else {
+            window_document(state, &dom, source)
+        };
+        document.map_or_else(Vec::new, |doc| dom.content_policies(doc).to_vec())
+    };
+    let snapshot = BlankSource {
+        origin: realm_origin(state, source),
+        creation: state
+            .window_request_urls
+            .get(&source)
+            .unwrap_or(&state.base)
+            .clone(),
+        policy: environment_referrer_policy(state, source),
+        policies,
+        domain: state
+            .domains
+            .documents
+            .entry(source)
+            .or_default()
+            .value
+            .clone(),
+    };
+    let domains = &mut state.domains;
+    domains.next_source += 1;
+    domains
+        .sources
+        .insert(domains.next_source, (owner, Rc::new(snapshot)));
+    domains.next_source
+}
 
 impl Domains {
+    #[cfg(test)]
+    pub(super) fn source_count(&self) -> usize {
+        self.sources.len()
+    }
+
+    pub(super) fn source(&self, id: u64) -> Option<Rc<BlankSource>> {
+        self.sources.get(&id).map(|(_, source)| source.clone())
+    }
+
+    pub(super) fn sweep(&mut self) {
+        self.sources.retain(|_, (token, _)| !token.is_cleared());
+    }
+
+    pub(super) fn inherit(&mut self, context: u64, source: &BlankSource) {
+        self.documents.entry(context).or_default().value = source.domain.clone();
+    }
+
+    pub(super) fn same_domain(&self, context: u64, source: &BlankSource) -> bool {
+        self.documents
+            .get(&context)
+            .and_then(|d| d.value.borrow().clone())
+            == *source.domain.borrow()
+    }
+
     pub(super) fn forget(&mut self, context: u64) {
-        self.0.remove(&context);
+        self.documents.remove(&context);
     }
 
     pub(super) fn storage(&self) -> usize {
-        self.0.capacity() * std::mem::size_of::<(u64, Domain)>()
+        self.documents.capacity() * std::mem::size_of::<(u64, Domain)>()
+            + self.sources.capacity() * std::mem::size_of::<(u64, (WeakHandle, Rc<BlankSource>))>()
+            + self.sources.len() * std::mem::size_of::<BlankSource>()
     }
 
     pub(super) fn relaxed(&self, context: u64) -> bool {
-        self.0
+        self.documents
             .get(&context)
             .is_some_and(|d| d.value.borrow().is_some())
     }
@@ -34,11 +121,11 @@ impl Domains {
         let (Some(left), Some(right)) = (origins.get(&a), origins.get(&b)) else {
             return false;
         };
-        if self.0.is_empty() {
+        if self.documents.is_empty() {
             return left == right;
         }
-        let a = self.0.get(&a).map(|d| d.value.borrow());
-        let b = self.0.get(&b).map(|d| d.value.borrow());
+        let a = self.documents.get(&a).map(|d| d.value.borrow());
+        let b = self.documents.get(&b).map(|d| d.value.borrow());
         match (
             a.as_deref().and_then(Option::as_ref),
             b.as_deref().and_then(Option::as_ref),
@@ -54,11 +141,11 @@ impl Domains {
         self.forget(context);
         if inherits || sandboxed {
             let value = if inherits {
-                self.0.entry(parent).or_default().value.clone()
+                self.documents.entry(parent).or_default().value.clone()
             } else {
                 Rc::default()
             };
-            self.0.insert(context, Domain { value, sandboxed });
+            self.documents.insert(context, Domain { value, sandboxed });
         }
     }
 }
@@ -102,7 +189,11 @@ pub(super) fn prepare_script_origin(state: &mut HostState, target: u64, next: u6
     if !state.domains.same(&state.realm_origins, target, source) {
         return;
     }
-    let sandboxed = state.domains.0.get(&target).is_some_and(|d| d.sandboxed);
+    let sandboxed = state
+        .domains
+        .documents
+        .get(&target)
+        .is_some_and(|d| d.sandboxed);
     state.domains.attach(next, source, true, sandboxed);
     state.realm_origins.insert(next, origin);
 }
@@ -157,7 +248,11 @@ pub(super) fn set<'s>(
             return Ok(Value::Null);
         };
         if window_document(state, &dom, context) != Some(node)
-            || state.domains.0.get(&context).is_some_and(|d| d.sandboxed)
+            || state
+                .domains
+                .documents
+                .get(&context)
+                .is_some_and(|d| d.sandboxed)
             || sandbox_policy(&dom, node)
         {
             return Ok(Value::Null);
@@ -169,7 +264,7 @@ pub(super) fn set<'s>(
     };
     let mut domain = state
         .domains
-        .0
+        .documents
         .entry(context)
         .or_default()
         .value

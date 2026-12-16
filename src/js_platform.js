@@ -3134,6 +3134,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(frame).pendingSandbox = undefined;
         internalsFor(frame).initialFrameURL = undefined;
         frameBlobOrigins.delete(frame);
+        frameResponseOrigins.delete(frame);
+        frameResponsePolicies.delete(frame);
+        frameBasePolicies.delete(frame);
+        frameAboutBaseURLs.delete(frame);
         let descendants = [];
         try { descendants = internalsOf(frame).contentDoc ? internalsOf(frame).contentDoc.querySelectorAll("iframe, frame, object, embed") : []; } catch (e) {}
         for (let i = descendants.length - 1; i >= 0; i--)
@@ -5822,12 +5826,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // cross-origin parent access is still restricted (`contentDocument` → null
     // from the parent, per the HTML same-origin check).
     function stripFragment(u) { const i = u.indexOf("#"); return i < 0 ? u : u.slice(0, i); }
-    // A frame URL is same-origin with the page (about:blank/about:srcdoc
-    // inherit the parent origin, so they count as same-origin).
+    // HTML #determining-the-origin. about:blank inherits the initiator,
+    // which may be a different Window from the embedding parent.
     function frameSameOrigin(url, frame) {
-        if (!url || url === "about:srcdoc" || /^about:blank(?:[?#]|$)/.test(url)) return true;
         const own = windowMessageState(g);
         const responseOrigin = frame && frameResponseOrigins.get(frame);
+        if (responseOrigin && responseOrigin.url===url && responseOrigin.source)
+            return !!own && responseOrigin.source.originKey===own.originKey;
+        if (responseOrigin && responseOrigin.url===url && responseOrigin.failure) return false;
+        if (!url || url === "about:srcdoc" || /^about:blank(?:[?#]|$)/.test(url)) return true;
         if(responseOrigin && responseOrigin.url===url)
             return !!(own && responseOrigin.origin!=="null" && responseOrigin.origin===own.origin);
         const blobOrigin = frame && frameBlobOrigins.get(frame);
@@ -6076,6 +6083,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             nodeIds.get(frame), entry.base || nodeBaseHref(frame), frame.ownerDocument.URL,
             "", topWindowState.hostSettingsContext, entry,
             {__proto__:null,beforeUnload:true,commit,traversal,post:entry.post}]);
+        const request=internalsOf(frame).historyNavigation;
+        const source=request?.aboutSource;
         let childWindow;
         try {
             childWindow = __dom_create_window_realm(
@@ -6093,7 +6102,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 navigationTiming,
                 frameAboutBaseURLs.get(frame) || null,
                 frameResponsePolicies.get(frame) || "",
-                frameResponseOrigins.get(frame)?.requestsOriginCluster === true
+                frameResponseOrigins.get(frame)?.requestsOriginCluster === true,
+                source?.id, source, request?.failure===true
             );
             frameResponsePolicies.delete(frame);
         } catch (e) {
@@ -6238,9 +6248,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         ftrace("loadFrameMarkup url=" + frameUrl + " markup=" + String(markup == null ? "" : markup).length);
         const initialWindow = internalsFor(frame).trustInitialAboutBlank
             ? internalsOf(frame).contentRealmWindow : null;
-        const sandbox = internalsOf(frame).historyNavigation?.sandbox ?? __dom_sandbox_flags(nodeIds.get(frame));
+        const navigation = internalsOf(frame).historyNavigation;
+        const sandbox = navigation?.sandbox ?? __dom_sandbox_flags(nodeIds.get(frame));
         let reuseInitialWindow = false;
-        if (initialWindow && !(sandbox & SANDBOX_ORIGIN) && trustOf(initialWindow)) {
+        if (initialWindow && !navigation?.failure && !(sandbox & SANDBOX_ORIGIN) && trustOf(initialWindow)) {
             // HTML compares the initial Document's actual origin with the
             // response's origin. A new sandboxed Document has a fresh opaque
             // origin even when its URL matches its parent's URL.
@@ -6248,6 +6259,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const input = initialNavigationCreate(null);
             input.frame = nodeIds.get(frame); input.url = initialNavigationString(frameUrl); input.check = true;
             input.sandbox = sandbox;
+            input.aboutSource = navigation?.aboutSource?.id;
             const checked = initialNavigationParse(initialNavigationNative("initialNavigation", initial.settingsContext, initialNavigationStringify(input)));
             reuseInitialWindow = !initialNavigationApply(initialNavigationHasOwn, checked, ["error"]) &&
                 !!(checked.value && checked.value.allowed);
@@ -6293,7 +6305,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const source = String(markup == null ? "" : markup);
         const stream = __dom_load_frame(nodeIds.get(frame), source, base,
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
-            frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl),
+            navigation?.aboutSource?.id ?? (frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl)),
             !resuming && (contentType === "text/html" || isXmlMime(contentType)) && source.length !== 0, sandbox);
         const navigationInput = stream ? {source, decoding} : null;
         frameBasePolicies.delete(frame);
@@ -6637,7 +6649,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             if (!commitFrameTraversal(frame)) return;
             const generation = beginFrameLoad(frame, url);
-            loadFrameMarkup(frame, "", locationNavigation ? navigationURL.base : nodeBaseHref(frame), url, generation);
+            const initiator=restored?.aboutSource ?? navigationURL?.navigationData?.aboutSource;
+            if (initiator) {
+                slot.historyNavigation.aboutSource=initiator;
+                frameResponseOrigins.set(frame,{__proto__:null,url,origin:initiator.origin,source:initiator});
+            }
+            const base=restored?.base ?? (locationNavigation ? navigationURL.base : nodeBaseHref(frame));
+            loadFrameMarkup(frame, "", base, url, generation);
+            return;
+        }
+        if (parsed[1] === "about:") {
+            // Fetch #scheme-fetch only supplies a response for blank.
+            // about:srcdoc needs an actual source document resource.
+            if (!locationNavigation) slot.loadedSrc=url;
+            loadFrameFailure(frame,url);
             return;
         }
         // File navigation shares the native document loader; it retains the
@@ -6682,6 +6707,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internalsFor(frame).trustNavigationToken = null;
         processFrameNavigationResponse(frame, url, r, timingStart);
     }
+    // HTML #read-ua-inline: an unreachable
+    // resource creates a fresh opaque Document. The iframe fires load
+    // without exposing the previous document or the reason for failure.
+    function loadFrameFailure(frame,url,timingStart=null) {
+        const slot=internalsFor(frame);
+        if (!slot.historyNavigation || !commitFrameTraversal(frame)) return;
+        const generation=beginFrameLoad(frame,url,timingStart);
+        slot.historyNavigation.failure=true;
+        frameResponseOrigins.set(frame,{__proto__:null,url,origin:"null",failure:true});
+        frameBasePolicies.set(frame,"[]");
+        loadFrameMarkup(frame,"","about:blank",url,generation);
+    }
     function processFrameNavigationResponse(frame, url, r, timingStart) {
         ftrace("frame fetch -> " + (r ? r[0] + " " + r[1] + " len=" + String(r[2] || "").length : "null"));
         // HTML #process-a-navigate-response / #read-html: HTTP error responses
@@ -6694,16 +6731,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (r[8]) trust.recordResourceTiming(r[8]);
             return;
         }
-        if (r && !commitFrameTraversal(frame)) {
+        if (!r) {
+            loadFrameFailure(frame,url,timingStart);
+            return;
+        }
+        if (!commitFrameTraversal(frame)) {
             if (r[8]) trust.recordResourceTiming(r[8]);
             return;
         }
         const generation = beginFrameLoad(frame, url, timingStart);
-        if (!r) {
-            internalsFor(frame).historyNavigation=undefined;
-            fireFrameLoad(frame, generation);
-            return;
-        }
         if (r[8]) {
             frameResourceTimings.delete(frame);
             trust.recordResourceTiming(r[8]);
@@ -33142,6 +33178,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             trust.navigationSourceURL=result.url;
         });
     }
+    // HTML #navigate. History can outlive the source Window. Keep its
+    // origin (including the shared domain component) and policy snapshot
+    // without retaining any Window/Document or callback in the entry.
+    function blankSource(source) {
+        const record={__proto__:null,origin:source.origin,originKey:source.originKey,domain:source.domain};
+        record.id=historyBinding("blankSource",source.settingsContext,record);
+        return record;
+    }
     const windowOpenNavigation = {__proto__:null};
     const navigateLoc = (u, hashOnly, replace, source = g, incumbent = source, referrerPolicy = "", details = null) => {
         // HTML #dom-location-href / #dom-location-assign / #dom-location-replace:
@@ -33198,6 +33242,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const loading = !pageShowing && !(snapshot ? snapshot.activated : hasTransientActivation(topWindowState));
         replace = !!replace || (!details?.forcePush && old===p[0]) || isInitialDocument() ||
             (!details && loading);
+        const initiator=windowMessageSlots && windowMessageState(incumbent);
+        const inherit=realmRootFrame && initiator && !same && /^about:blank(?:[?#]|$)/.test(p[0]);
+        const aboutSource=inherit ? blankSource(initiator) : null;
+        const aboutBase=inherit ? initiator.apiBaseURL() : null;
         const normal = op => {
             if (same) {
                 const record = historyRecord(historyObject);
@@ -33221,8 +33269,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // download permission survives a subsequent change of
                 // document, and is independent of the target popup.
                 if (snapshot) trust.navigationData.sourceSandbox = snapshot.sandbox;
-                const initiator = windowMessageSlots && windowMessageState(incumbent);
-                trust.navigationSourceBase = initiator ? initiator.apiBaseURL() : baseHref();
+                if (aboutSource) trust.navigationData.aboutSource=aboutSource;
+                trust.navigationSourceBase = aboutBase ?? (initiator ? initiator.apiBaseURL() : baseHref());
                 trust.navigationSourceURL = initiator ? initiator.documentURL() : g.document.URL;
                 // HTML #navigate: the source Document (its settings context) and
                 // referrerPolicy reach the host's navigation request. Parsing a
@@ -33561,6 +33609,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const input = initialNavigationCreate(null);
         input.frame = frameId; input.url = initialNavigationString(url); input.policy = responsePolicy;
         input.sandbox = internalsOf(realmRootFrame).historyNavigation?.sandbox;
+        const source=internalsOf(realmRootFrame).historyNavigation?.aboutSource;
+        input.aboutSource=source?.id;
         const committed = initialNavigationParse(initialNavigationNative("initialNavigation", storageContextId, initialNavigationStringify(input)));
         if (initialNavigationApply(initialNavigationHasOwn, committed, ["error"]) || !committed.value || !committed.value.updated)
             return false;
@@ -33574,7 +33624,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A network response creates a new tuple, even if the initial
         // Window can be reused. A local inherited URL keeps the shared one.
         const parts = __url_parse(url, null);
-        if (!parts || parts[1] !== "about:" || (parts[5] !== "blank" && parts[5] !== "srcdoc")) {
+        if (source) {
+            activeDomain=messageWindowState.domain=source.domain;
+            messageWindowState.originKey=source.originKey;
+            trust.refreshAncestorWindows();
+        } else if (!parts || parts[1] !== "about:" || (parts[5] !== "blank" && parts[5] !== "srcdoc")) {
             activeDomain = {__proto__:null, origin:messageWindowState.origin, override:null};
             messageWindowState.domain = activeDomain;
             trust.refreshAncestorWindows();
@@ -35928,7 +35982,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const document = initialNavigationCreate(null);
         const entry = {__proto__:null, document, url:locState.href, mode:"auto", serialized:null,
             origin:windowMessageState(g).originKey,navState:request?.data?.navState,post:request?.data?.post,
-            srcdoc:locState.href === "about:srcdoc" ? slot.loadedSrcdoc : undefined, base:cfg.aboutBaseURL};
+            srcdoc:!request?.failure && locState.href === "about:srcdoc" ? slot.loadedSrcdoc : undefined,
+            aboutSource:request?.aboutSource, base:cfg.aboutBaseURL};
         owner.document = document;
         const replace=mode!=="navigate";
         if (request?.identity && request.identity.origin===entry.origin) {
@@ -40730,8 +40785,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // creator's origin, a child navigable's parent's or an auxiliary
     // browsing context's opener's.
     const creatorWindow = cfg.parentWindow || (cfg.initialAboutBlank ? cfg.openerWindow : null);
-    const inheritedMessageState = (/^about:blank(?:[?#]|$)/.test(cfg.url) || cfg.url === "about:srcdoc")
-        && creatorWindow ? windowMessageState(creatorWindow) : null;
+    const inheritedMessageState = cfg.aboutSource ??
+        ((/^about:blank(?:[?#]|$)/.test(cfg.url) || cfg.url === "about:srcdoc")
+            && creatorWindow ? windowMessageState(creatorWindow) : null);
     if (inheritedMessageState && !cfg.cookieOpaque) activeDomain = inheritedMessageState.domain;
     else activeDomain.origin = cfg.cookieOpaque ? "null" : messageOrigin;
     internalsFor(g.document).originDomain = activeDomain;

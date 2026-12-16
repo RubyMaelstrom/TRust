@@ -3410,6 +3410,7 @@ impl HostGc for HostState {
     fn sweep_gc_with_native(&mut self, native_is_live: &dyn Fn(NativeGcId) -> bool) {
         self.wasm.sweep_gc();
         self.live_ranges.sweep();
+        self.domains.sweep();
         self.parser.sweep_fragments(self.task_events.as_ref());
         for (_, state) in &mut self.traversables.parked {
             state.parser.sweep_fragments(self.task_events.as_ref());
@@ -20703,6 +20704,92 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn about_blank_keeps_the_removed_initiators_policy_container() {
+            // HTML #determining-navigation-params-policy-container.
+            let server = crate::http::referer_server::Server::start(|_| {
+                let source = r#"<!doctype html><base href="/first/">
+                    <script>function go(target){target.location="about:blank?new"}</script>
+                    <meta http-equiv="Content-Security-Policy" content="script-src 'none'">"#;
+                (
+                    "text/html".into(),
+                    String::new(),
+                    source.as_bytes().to_vec(),
+                )
+            })
+            .await;
+            let html = r#"<!doctype html><output>waiting</output>
+                <iframe id="dest" srcdoc="original"></iframe><iframe id="src" src="/initiator"></iframe>
+                <script>
+                    onload=()=>{
+                        const from=document.getElementById("src"), to=document.getElementById("dest");
+                        to.onload=()=>{
+                            const w=to.contentWindow, doc=w.document;
+                            const script=doc.createElement("script");
+                            script.textContent="window.executed=true";
+                            doc.body.append(script);
+                            document.querySelector("output").textContent=
+                                "message:"+[doc.baseURI===location.origin+"/first/",!!w.executed].join("|");
+                        };
+                        from.contentWindow.go(to.contentWindow);
+                        from.remove();
+                    };
+                </script>"#;
+            check_frame_message_at(html, "true|false", &format!("{}/parent", server.base)).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn about_blank_inherits_the_initiator_across_a_cross_origin_parent() {
+            // HTML #navigate, #determining-the-origin, #read-ua-inline.
+            // The initial srcdoc belongs to the middle frame. The top
+            // initiates a blank navigation and changes its base before
+            // commit. A URL alone cannot recreate the srcdoc resource.
+            let server = crate::http::referer_server::Server::start(|_| {
+                let middle = r#"<!doctype html><body><script>
+                    const frame=document.createElement("iframe");
+                    frame.srcdoc="original";
+                    frame.onload=()=>parent.postMessage("loaded","*");
+                    document.body.append(frame);
+                </script>"#;
+                (
+                    "text/html".into(),
+                    "Origin-Agent-Cluster: ?1\r\n".into(),
+                    middle.as_bytes().to_vec(),
+                )
+            })
+            .await;
+            let html = r#"<!doctype html><base href="/first/"><output>waiting</output><script>
+                const frame=document.createElement("iframe"), trace=[];
+                let nested, stage=0;
+                function access(){
+                    try { return nested.document.baseURI; } catch(e) { return e.name; }
+                }
+                onmessage=()=>{
+                    if(stage++===0) {
+                        nested=frame.contentWindow[0];
+                        trace.push(access());
+                        nested.location="about:blank";
+                        document.querySelector("base").href="/later/";
+                    } else if(stage===2) {
+                        trace.push(access(),nested.originAgentCluster,nested.origin);
+                        nested.location="about:srcdoc";
+                    } else {
+                        trace.push(access());
+                        document.querySelector("output").textContent="message:"+trace.join("|");
+                    }
+                };
+                frame.src="BASE/middle";
+                document.body.append(frame);
+            </script>"#
+                .replace("BASE", &server.base);
+            check_frame_message_at(
+                &html,
+                "SecurityError|http://127.0.0.1:1/first/|false|http://127.0.0.1:1|SecurityError",
+                "http://127.0.0.1:1/parent",
+            )
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn origin_agent_cluster_applies_to_document_domain_and_module_messages() {
             // Two ports on the same site. A document may initially be
             // site- or origin-keyed. Changing the header after destroying
@@ -22594,6 +22681,15 @@ fn host_history_binding<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let op = host_arg_string(ctx, args, 0);
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if op == "blankSource" {
+        let (Some(source), Some(record)) = (value.as_num_opt(), args.get(2)) else {
+            return Ok(Value::Undefined);
+        };
+        let owner = hold_weakly(ctx, record);
+        let state = ctx.host_mut::<HostState>().expect("history settings");
+        let id = document_domain::snapshot(state, source as u64, owner);
+        return Ok(Value::Num(id as f64));
+    }
     if op == "url" {
         // HTML #url-and-history-update-steps changes the URL synchronously.
         // Fetch's client referrer and cookie path must see that URL even in
@@ -27169,7 +27265,15 @@ fn host_create_window_realm<'s>(
     let parsed_url = url::Url::parse(&url).unwrap_or_else(|_| creator_url.clone());
     let inherits_origin =
         parsed_url.scheme() == "about" && matches!(parsed_url.path(), "blank" | "srcdoc");
-    let client_url = if inherits_origin {
+    let source = args
+        .get(14)
+        .and_then(Value::as_num_opt)
+        .filter(|_| inherits_origin && parsed_url.path() == "blank")
+        .and_then(|id| ctx.host::<HostState>()?.domains.source(id as u64));
+    let failed = matches!(args.get(16).map(Value::kind), Some(ValueKind::Bool(true)));
+    let client_url = if let Some(source) = &source {
+        source.creation.clone()
+    } else if inherits_origin && !failed {
         creator_url
     } else {
         parsed_url.clone()
@@ -27183,7 +27287,7 @@ fn host_create_window_realm<'s>(
             || dom.frame_sandbox(frame_id),
             |doc| dom.document_sandbox(doc),
         );
-        flags.contains(Sandbox::ORIGIN)
+        failed || flags.contains(Sandbox::ORIGIN)
     };
     let source_config = args.get(3).cloned().unwrap_or(Value::Undefined);
     let parent_window = args.get(4).cloned().unwrap_or(Value::Undefined);
@@ -27267,6 +27371,8 @@ fn host_create_window_realm<'s>(
             origin
         } else if cookie_opaque {
             url::Origin::new_opaque()
+        } else if let Some(source) = &source {
+            source.origin.clone()
         } else if inherits_origin {
             realm_origin(state, creator_context)
         } else {
@@ -27290,8 +27396,11 @@ fn host_create_window_realm<'s>(
                 context,
                 creator_context,
                 Some(frame_id),
-                inherits_origin && !cookie_opaque,
+                inherits_origin && !cookie_opaque && source.is_none(),
             );
+            if !cookie_opaque && let Some(source) = &source {
+                state.domains.inherit(context, source);
+            }
         }
         state.frame_contexts.insert(frame_id, context);
         state.window_parents.insert(context, creator_context);
@@ -27354,7 +27463,9 @@ fn host_create_window_realm<'s>(
         // a local URL's (about:, blob:, data:) clone the navigating Document's policy
         // container; another document creates one from its response. Then the parser
         // inserted the document's `<meta name=referrer>` elements (#meta-referrer).
-        let policy = if matches!(parsed_url.scheme(), "about" | "blob" | "data") {
+        let policy = if let Some(source) = &source {
+            source.policy
+        } else if matches!(parsed_url.scheme(), "about" | "blob" | "data") {
             environment_referrer_policy(state, creator_context)
         } else {
             response_policy.unwrap_or_default()
@@ -27440,6 +27551,12 @@ fn host_create_window_realm<'s>(
             if let Ok(value) = realm_ctx.member_get(&source_config, name) {
                 realm_ctx.member_set(&config, name, value)?;
             }
+        }
+        if source.is_some()
+            && !cookie_opaque
+            && let Some(inherited) = args.get(15)
+        {
+            realm_ctx.member_set(&config, "aboutSource", *inherited)?;
         }
         realm_ctx.member_set(&config, "cookieOpaque", Value::Bool(cookie_opaque))?;
         if matches!(args.get(13).map(Value::kind), Some(ValueKind::Bool(true))) {
@@ -40468,6 +40585,11 @@ fn host_load_frame<'s>(
         };
         let policies = match args.get(5).map(|v| v.kind()) {
             _ if previous.is_some() => previous.unwrap_or_default(),
+            Some(ValueKind::Num(id)) => ctx
+                .host::<HostState>()
+                .and_then(|state| state.domains.source(id as u64))
+                .map(|source| source.policies.clone())
+                .unwrap_or_default(),
             Some(ValueKind::Bool(true)) => dom.inherited_content_policies(frame),
             _ => args
                 .get(5)
@@ -57838,6 +57960,53 @@ mod tests {
         engine.host_mut::<HostState>().unwrap().test_hooks.internals = false;
         eval_platform_prelude(&mut engine).unwrap();
         engine
+    }
+
+    #[test]
+    fn about_blank_history_snapshot_lives_only_with_the_document_or_pending_navigation() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const target=document.createElement("iframe");
+            target.srcdoc="previous";
+            document.body.append(target);
+            __trust.hydrateFrames();
+            target.contentWindow.location="about:blank?next";
+            __trust.takeNavigationRequest();
+        "#,
+            "snapshot before task",
+        )
+        .unwrap();
+        engine.collect_garbage_at_idle();
+        assert_eq!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .domains
+                .source_count(),
+            1
+        );
+        drain_platform_tasks(&mut engine, "__trust");
+        eval(
+            &mut engine,
+            r#"
+            if(target.contentWindow.location.search!=="?next")throw Error("blank lost");
+            target.remove();
+        "#,
+            "release the navigable but retain the element",
+        )
+        .unwrap();
+        drain_platform_tasks(&mut engine, "__trust");
+        engine.collect_garbage_at_idle();
+        assert_eq!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .domains
+                .source_count(),
+            0
+        );
     }
 
     #[test]

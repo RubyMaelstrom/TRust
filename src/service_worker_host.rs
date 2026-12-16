@@ -1375,7 +1375,16 @@ fn initial_navigation<'s>(
                 .is_some_and(|doc| dom.document_sandbox(doc).contains(Sandbox::ORIGIN));
         installed || flags.contains(Sandbox::ORIGIN)
     };
-    let inherited_origin = inherited.then(|| realm_origin(state, parent));
+    let source = input["aboutSource"]
+        .as_u64()
+        .filter(|_| inherited && url.path() == "blank")
+        .and_then(|id| state.domains.source(id));
+    let inherited_origin = inherited.then(|| {
+        source.as_ref().map_or_else(
+            || realm_origin(state, parent),
+            |source| source.origin.clone(),
+        )
+    });
     let next_origin = reserved
         .as_ref()
         .map(|document| document.client().origin())
@@ -1383,8 +1392,12 @@ fn initial_navigation<'s>(
     // HTML #initialise-the-document-object tests same origin-domain.
     // about:blank and srcdoc share the creator's mutable origin, whereas
     // a network response starts with a null domain, even on the same host.
-    let allowed =
-        !sandboxed && origin == next_origin && (inherited || !state.domains.relaxed(context));
+    let allowed = !sandboxed
+        && origin == next_origin
+        && source.as_ref().map_or_else(
+            || inherited || !state.domains.relaxed(context),
+            |source| state.domains.same_domain(context, source),
+        );
     if input["check"].as_bool().unwrap_or(false) {
         return Ok(json!({"allowed":allowed}));
     }
@@ -1393,7 +1406,9 @@ fn initial_navigation<'s>(
             "Initial Window reuse requires the same origin",
         ));
     }
-    let creation = if inherited {
+    let creation = if let Some(source) = &source {
+        source.creation.clone()
+    } else if inherited {
         state
             .window_request_urls
             .get(&parent)
@@ -1417,7 +1432,16 @@ fn initial_navigation<'s>(
             .client
             .as_ref()
             .is_none_or(|parent| !crate::site_storage::same_site(parent, &origin_client));
-    document_domain::attach(state, context, parent, Some(node), inherited);
+    document_domain::attach(
+        state,
+        context,
+        parent,
+        Some(node),
+        inherited && source.is_none(),
+    );
+    if let Some(source) = &source {
+        state.domains.inherit(context, source);
+    }
     state.window_request_urls.insert(context, creation.clone());
     state
         .window_cookie_contexts
@@ -1426,7 +1450,9 @@ fn initial_navigation<'s>(
         .dom
         .borrow_mut()
         .set_frame_cookie_restriction(node, cookies.cross_site_ancestor);
-    let policy = if matches!(url.scheme(), "about" | "blob" | "data") {
+    let policy = if let Some(source) = &source {
+        source.policy
+    } else if matches!(url.scheme(), "about" | "blob" | "data") {
         environment_referrer_policy(state, parent)
     } else {
         input["policy"]
