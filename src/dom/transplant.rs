@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn template_contents_stay_with_their_template() {
+    fn explicitly_adopted_template_contents_retain_their_host() {
         // DOM #dom-document-adoptnode step 3 returns a DocumentFragment
         // whose host is non-null without adopting it, in one arena or across
         // arenas of a group.
@@ -575,17 +575,16 @@ mod tests {
         assert_eq!(source.fragment_host(contents), Some(template));
         let owner = source.owner_document(contents);
         let document = source.document();
-        assert_eq!(
-            source.adopt_node(document, contents),
-            Err(AdoptError::HostedFragment)
-        );
+        assert_eq!(source.adopt_node(document, contents), Ok(owner.unwrap()));
+        assert_eq!(source.owner_document(contents), Some(document));
+        assert_eq!(source.fragment_host(contents), Some(template));
         let target = into.document();
         assert_eq!(
             into.adopt_foreign_node(&mut source, target, contents),
             Err(AdoptError::HostedFragment)
         );
         assert!(!source.transplant_subtree(contents, &mut into, target));
-        assert_eq!(source.owner_document(contents), owner);
+        assert_eq!(source.owner_document(contents), Some(document));
         assert!(source.is_valid(contents) && !into.is_valid(contents));
         // A fragment that is no template's moves.
         let fragment = source.create_fragment();

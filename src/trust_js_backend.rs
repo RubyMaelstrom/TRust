@@ -32050,41 +32050,11 @@ fn follow_moved_media<'s>(ctx: &mut Ctx<'s>) {
 
 fn host_append<'s>(
     ctx: &mut Ctx<'s>,
-    _this: Value<'s>,
+    this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let foreign = foreign_node_argument(ctx, args, 1);
-    let moved = foreign.is_some();
-    let dom = host_dom(ctx);
-    let mut dom = dom.borrow_mut();
-    let Some(parent) = host_arg_node(&dom, args, 0) else {
-        return Ok(Value::Bool(true));
-    };
-    let child = match foreign {
-        Some((child, source)) => {
-            match adopt_foreign_insertion(&source, child, &mut dom, parent, None, &|_| false, true)
-            {
-                Ok(true) => child,
-                Ok(false) => return Ok(Value::Bool(true)),
-                Err(error) => return Ok(pre_insert_result(Err(error))),
-            }
-        }
-        None => {
-            let Some(child) = host_arg_node(&dom, args, 1) else {
-                return Ok(Value::Bool(true));
-            };
-            if let Err(error) = dom.ensure_pre_insert_validity(child, parent, None, &|_| false) {
-                return Ok(pre_insert_result(Err(error)));
-            }
-            child
-        }
-    };
-    dom.append(parent, child);
-    drop(dom);
-    if moved {
-        follow_moved_media(ctx);
-    }
-    Ok(Value::Bool(true))
+    // No reference child, ordinary pre-insertion.
+    host_insert_before(ctx, this, &args[..args.len().min(2)])
 }
 
 /// `__dom_insert_before(parent, node, child, mode)`: pre-insert `node` before
@@ -32115,41 +32085,44 @@ fn host_insert_before<'s>(
     let excluded = reference.filter(|_| mode == 1.0 || mode == 3.0);
     let exclude = |c| mode == 4.0 || Some(c) == excluded;
     let moved = foreign.is_some() && mode < 2.0;
-    let node = match foreign {
-        Some((node, source)) => {
-            match adopt_foreign_insertion(
-                &source,
-                node,
-                &mut dom,
-                parent,
-                reference,
-                &exclude,
-                mode < 2.0,
-            ) {
-                Ok(true) => node,
-                Ok(false) => return Ok(Value::Bool(true)),
-                Err(error) => return Ok(pre_insert_result(Err(error))),
+    let (result, adoptions) = dom.capture_adoptions(|dom| {
+        let node = match foreign {
+            Some((node, source)) => {
+                if !adopt_foreign_insertion(
+                    &source,
+                    node,
+                    dom,
+                    parent,
+                    reference,
+                    &exclude,
+                    mode < 2.0,
+                )? {
+                    return Ok(());
+                }
+                node
             }
-        }
-        None => {
-            let Some(node) = host_arg_node(&dom, args, 1) else {
-                return Ok(Value::Bool(true));
-            };
-            if let Err(error) = dom.ensure_pre_insert_validity(node, parent, reference, &exclude) {
-                return Ok(pre_insert_result(Err(error)));
+            None => {
+                let Some(node) = host_arg_node(dom, args, 1) else {
+                    return Ok(());
+                };
+                dom.ensure_pre_insert_validity(node, parent, reference, &exclude)?;
+                node
             }
-            node
+        };
+        if mode < 2.0 {
+            dom.insert_before(parent, node, reference);
         }
-    };
-    if mode >= 2.0 {
-        return Ok(Value::Bool(true));
-    }
-    dom.insert_before(parent, node, reference);
+        Ok(())
+    });
     drop(dom);
-    if moved {
+    if moved && result.is_ok() {
         follow_moved_media(ctx);
     }
-    Ok(Value::Bool(true))
+    if adoptions.is_empty() {
+        Ok(pre_insert_result(result))
+    } else {
+        Ok(host_ids_array(ctx, adoptions))
+    }
 }
 
 fn host_detach<'s>(
@@ -32203,21 +32176,18 @@ fn host_adopt<'s>(
     let Some(document) = host_arg_node(&dom, args, 0) else {
         return Ok(Value::Num(-1.0));
     };
-    let adopted = match foreign {
-        // Another traversable's node: the adoption crosses the group's arenas.
+    let (adopted, adoptions) = dom.capture_adoptions(|dom| match foreign {
         Some((node, source)) => {
             let Ok(mut source) = source.try_borrow_mut() else {
-                return Ok(Value::Num(-2.0));
+                return Err(AdoptError::InvalidNode);
             };
             dom.adopt_foreign_node(&mut source, document, node)
         }
         None => {
-            let Some(node) = host_arg_node(&dom, args, 1) else {
-                return Ok(Value::Num(-2.0));
-            };
+            let node = host_arg_node(dom, args, 1).ok_or(AdoptError::InvalidNode)?;
             dom.adopt_node(document, node)
         }
-    };
+    });
     let result = match adopted {
         Ok(old_document) => old_document as f64,
         Err(AdoptError::TargetNotDocument) => -3.0,
@@ -32230,7 +32200,11 @@ fn host_adopt<'s>(
     if moved && result >= 0.0 {
         follow_moved_media(ctx);
     }
-    Ok(Value::Num(result))
+    if adoptions.is_empty() {
+        Ok(Value::Num(result))
+    } else {
+        Ok(host_ids_array(ctx, adoptions))
+    }
 }
 
 fn host_parent<'s>(
@@ -33037,6 +33011,13 @@ fn host_custom_registry<'s>(
     match op.as_str() {
         "live" => {
             let mut live: Vec<u32> = dom.borrow().live_scoped_registries().into_iter().collect();
+            if let Some(state) = ctx.host::<HostState>() {
+                for (_, slot) in &state.traversables.parked {
+                    if let Ok(other) = slot.dom.try_borrow() {
+                        live.extend(other.live_scoped_registries());
+                    }
+                }
+            }
             live.sort_unstable();
             Ok(ctx.make_array(live.into_iter().map(|id| Value::Num(id as f64)).collect()))
         }
@@ -48899,6 +48880,128 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn custom_element_adoption_keeps_queue_order_and_template_owners() {
+        // DOM #concept-node-adopt and HTML #invoke-custom-element-reactions:
+        // the first element drains its own reactions before the next one.
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let log = string_value(
+                &mut engine,
+                r#"(() => {
+                const body = document.appendChild(document.createElement('html'));
+                const other = document.implementation.createHTMLDocument();
+                const template = document.createElement('template');
+                const inert = template.content.ownerDocument;
+                const otherInert = other.createElement('template').content.ownerDocument;
+                const docs = [document, other, inert, otherInert];
+                const log = [];
+                customElements.define('x-adopt', class extends HTMLElement {
+                    connectedCallback() { log.push(this.id + '+'); }
+                    disconnectedCallback() { log.push(this.id + '-'); }
+                    adoptedCallback(a,b) {
+                        log.push(this.id + docs.indexOf(a) + docs.indexOf(b));
+                        if (this.ownerDocument !== b) log.push('wrong');
+                    }
+                });
+                const make = id => {
+                    const n = document.createElement('x-adopt');
+                    n.id=id; return n;
+                };
+                const host=make('h'), shadow=host.attachShadow({mode:'closed'}), child=make('c');
+                host.append(child);
+                shadow.append(make('s'));
+                body.append(host);
+                const inner = document.createElement('template');
+                inner.content.append(make('i'));
+                template.content.append(inner);
+                body.append(template);
+                log.length=0;
+                other.body.append(host);
+                other.body.insertBefore(host, null);
+                other.body.replaceChild(template, host);
+                log.push(other.adoptNode(child)===child, child.parentNode===null);
+                body.appendChild(child);
+                const original = inner.content;
+                log.push(other.adoptNode(original)===original, inner.content===original);
+                log.push(original.firstChild.ownerDocument===other);
+                body.append(original);
+                log.push(original.ownerDocument===other);
+                return log.join('|');
+            })()"#,
+            );
+            assert_eq!(
+                log,
+                "h-|h01|h+|s-|s01|s+|c-|c01|c+|h-|h+|s-|s+|c-|c+|i23|h-|s-|c-|true|true|c10|c+|i31|true|true|true|i10|i+|true",
+                "{tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_element_adoption_preserves_queued_callbacks_during_reentry() {
+        let mut engine = platform_engine();
+        let log = string_value(
+            &mut engine,
+            r#"(() => {
+            const root = document.appendChild(document.createElement('html'));
+            const other = document.implementation.createHTMLDocument();
+            const log = [];
+            customElements.define('x-travel',class extends HTMLElement {
+                disconnectedCallback() { log.push('out'); }
+                adoptedCallback(a,b) {
+                    log.push(a===document?'away':'back');
+                    if (b===other) { root.append(this); log.push('returned'); }
+                }
+                connectedCallback() { log.push('in'); }
+            });
+            const el = root.appendChild(document.createElement('x-travel'));
+            const observer = new MutationObserver(()=>{});
+            observer.observe(root,{childList:true});
+            try { el.appendChild(root); } catch(e) { log.push(e.name); }
+            log.push(other.adoptNode(el)===el);
+            const records = observer.takeRecords();
+            log.push(records.length,records[0].removedNodes[0]===el,records[1].addedNodes[0]===el);
+            return log.join('|');
+        })()"#,
+        );
+        assert_eq!(
+            log,
+            "in|HierarchyRequestError|out|away|back|in|returned|true|2|true|true"
+        );
+    }
+
+    #[test]
+    fn custom_element_adoption_before_upgrade_uses_the_current_registry() {
+        let mut engine = platform_engine();
+        let log = string_value(
+            &mut engine,
+            r#"(() => {
+            const root = document.appendChild(document.createElement('html'));
+            const iframe = root.appendChild(document.createElement('iframe'));
+            const other = iframe.contentDocument, registry = iframe.contentWindow.customElements;
+            const log = [];
+            const appender = document.createElement('x-appender');
+            const element = document.createElement('x-next');
+            addEventListener('error', e => {log.push(e.error.name); e.preventDefault()});
+            customElements.define('x-appender',class extends HTMLElement {
+                connectedCallback() {other.body.append(element)}
+                adoptedCallback(a,b) { log.push(this===appender, a===document, b===other); }
+            });
+            class Next extends HTMLElement {}
+            customElements.define('x-next',Next);
+            root.append(appender,element);
+            log.push(element.ownerDocument===other,element.customElementRegistry===registry,
+                     element instanceof Next,element.matches(':defined'));
+            other.body.append(appender);
+            return log.join('|');
+        })()"#,
+        );
+        assert_eq!(log, "TypeError|true|true|false|false|true|true|true");
     }
 
     /// DOM #concept-node-remove enqueues disconnectedCallback for every custom

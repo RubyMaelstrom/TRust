@@ -465,8 +465,8 @@ pub enum AdoptError {
     InvalidNode,
     Document,
     ShadowRoot,
-    /// Not an error: DOM #dom-document-adoptnode returns a DocumentFragment
-    /// whose host is non-null (a template's contents) without adopting it.
+    /// A template and independently adopted contents span two arenas.
+    /// They need a shared node-document link for that transfer.
     HostedFragment,
 }
 
@@ -4844,10 +4844,32 @@ impl Dom {
                 continue;
             }
             let previous = std::mem::replace(&mut self.nodes[id].owner_document, document);
+            if let Some(adoptions) = &mut self.ce_registries.adoptions {
+                // A published subtree already has consistent ownership.
+                // DOM #concept-node-adopt does nothing further when the
+                // document did not change. In particular, moving a template
+                // within its document cannot readopt its contents.
+                if previous == document {
+                    continue;
+                }
+                if self
+                    .element_states
+                    .get(&id)
+                    .is_some_and(|s| s.defined == Some(true))
+                {
+                    adoptions.extend([id, previous, document]);
+                }
+            }
             if previous != document && !inert {
                 self.note_adopted_image(id);
             }
-            stack.extend(self.child_iter(id).map(|child| (child, document, inert)));
+            // Push light children last-to-first, then the shadow root,
+            // so the stack visits shadow-including tree order.
+            let mut child = self.nodes[id].last_child;
+            while let Some(next) = child {
+                stack.push((next, document, inert));
+                child = self.nodes[next].prev_sibling;
+            }
             let template_contents = match &self.nodes[id].data {
                 NodeData::Element {
                     template_contents: Some(contents),
@@ -5008,18 +5030,14 @@ impl Dom {
     }
 
     /// DOM #concept-documentfragment-host of `fragment`: a shadow root's
-    /// host, or the template whose contents it is. Template contents always
-    /// belong to an inert template contents owner document (HTML
-    /// #template-contents), so only fragments of one are searched for.
+    /// host, or the template whose contents it is. Explicit adoption
+    /// of the fragment can change its document without changing its host.
     pub(crate) fn fragment_host(&self, fragment: NodeId) -> Option<NodeId> {
         if let Some(&host) = self.shadow_hosts.get(&fragment) {
             return Some(host);
         }
         let node = self.nodes.get(fragment)?;
-        if !matches!(node.data, NodeData::Fragment)
-            || node.parent.is_some()
-            || !self.is_template_contents_owner(node.owner_document)
-        {
+        if !matches!(node.data, NodeData::Fragment) || node.parent.is_some() {
             return None;
         }
         self.nodes.ids().find(|&id| {
@@ -5651,9 +5669,6 @@ impl Dom {
         }
         if self.shadow_hosts.contains_key(&id) {
             return Err(AdoptError::ShadowRoot);
-        }
-        if self.fragment_host(id).is_some() {
-            return Err(AdoptError::HostedFragment);
         }
         let old_document = self.nodes[id].owner_document;
         let registry_context = self.registry_context_before_insertion(id);
@@ -13566,24 +13581,20 @@ impl Dom {
         out
     }
 
-    /// Push `id`'s composed children (light children, then shadow-root
-    /// children) onto `stack` in reverse, so a LIFO pop yields them in
-    /// document order (pre-order: a parent is processed before its children).
+    /// DOM #concept-shadow-including-tree-order. The shadow tree follows
+    /// its host immediately, before the host's light children.
     fn push_composed_children(&self, id: NodeId, stack: &mut Vec<NodeId>) {
-        let start = stack.len();
-        let mut c = self.nodes[id].first_child;
-        while let Some(cid) = c {
-            stack.push(cid);
-            c = self.nodes[cid].next_sibling;
-        }
-        if let Some(shadow) = self.shadow_root(id) {
-            let mut c = self.nodes[shadow].first_child;
-            while let Some(cid) = c {
-                stack.push(cid);
-                c = self.nodes[cid].next_sibling;
+        let mut push_children = |parent: NodeId| {
+            let mut child = self.nodes[parent].last_child;
+            while let Some(next) = child {
+                stack.push(next);
+                child = self.nodes[next].prev_sibling;
             }
+        };
+        push_children(id);
+        if let Some(shadow) = self.shadow_root(id) {
+            push_children(shadow);
         }
-        stack[start..].reverse();
     }
 
     /// Where innerHTML-ish operations land: a template's content

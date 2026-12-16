@@ -59,6 +59,9 @@ pub(super) struct RegistryContext {
 
 #[derive(Default)]
 pub(crate) struct State {
+    // Only during one JS-visible mutation. Triples of element, old and
+    // new Document feed the reaction stack after the arena borrow ends.
+    pub(super) adoptions: Option<Vec<NodeId>>,
     /// Elements whose registry differs from their context's default.
     elements: FxHashMap<NodeId, CeRegistry>,
     /// Documents whose registry differs from the default: null, or the
@@ -122,6 +125,19 @@ impl State {
 }
 
 impl Dom {
+    /// DOM #concept-node-adopt, HTML #template-adopting-steps. Observe the
+    /// actual changes in the owner-document walk, including nested inert
+    /// documents. No extra subtree traversal or JS call while mutating.
+    pub(crate) fn capture_adoptions<R>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Vec<NodeId>) {
+        debug_assert!(self.ce_registries.adoptions.is_none());
+        self.ce_registries.adoptions = Some(Vec::new());
+        let result = change(self);
+        (result, self.ce_registries.adoptions.take().unwrap())
+    }
+
     /// A Document's custom element registry: a Window's associated Document
     /// (the top-level Document, or a child navigable's active Document) has
     /// the Window's registry; other Documents start with null.

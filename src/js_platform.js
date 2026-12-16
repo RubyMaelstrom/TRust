@@ -9538,7 +9538,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Whether any custom element registry of this Realm has a definition:
     // until then no element can be upgraded or have reactions.
-    let ceDefined = false;
+    // HTML #custom-element-reactions: all Window realms in a similar-origin
+    // window agent can encounter the same upgraded node after adoption.
+    const ceAgent = internalsFor(internalSlots).customElements ||= {
+        __proto__: null, defined: false, nextRegistry: 1, pruneAt: 64, registries: new Map()
+    };
     // EventTarget is the root of the node + window hierarchy (Node and Window
     // both extend it), so the spec's listener methods live here ONCE and
     // everything inherits them. It must be declared before Node/Window (class
@@ -9624,10 +9628,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // changed (its old parent's removal included).
         if (effects & INSERT_TRACK) processTrackChanges();
         if (effects & INSERT_MEDIA) mediaSubtreeInserted(parent, node);
-        if (ceDefined) {
-            if (deferredCeReactions !== null) deferredCeReactions.push(() => ceScan(node));
-            else ceScan(node);
-        }
         // HTML #reset-the-form-owner: inserting an element with an ID can
         // change a form attribute's target.
         if (faceElements.size) faceIdTreeChanged();
@@ -9673,11 +9673,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (oldParent && liveNodeIterators.size) nodeIteratorsPreRemove(node);
         if (oldParent && MO.length) moAdoptRemove(parent, node, ref, oldParent, silent);
         const frames = oldParent !== null && removalDestroysNavigables(node);
-        preInsertResult(ref === null
+        const adopted = preInsertResult(ref === null
             ? __dom_append(nodeIds.get(parent), nodeIds.get(node))
             : __dom_insert_before(nodeIds.get(parent), nodeIds.get(node), nodeIds.get(ref), 0), false);
         if (frames) destroyFrameNavigablesIn(node);
-        insertedNodeSteps(parent, node, oldParent, oldIndex, silent);
+        const reactions = ceAgent.defined && ceInsertion(node, oldParent, adopted, null);
+        try { insertedNodeSteps(parent, node, oldParent, oldIndex, silent); }
+        finally { if (reactions) ceFlush(reactions); }
     }
     // DOM #concept-node-remove runs the HTML removing steps for each removed
     // node, also when an insertion adopts the node from its old parent: an
@@ -9726,10 +9728,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (effects & REMOVE_MEDIA) mediaSubtreeRemoved(c);
         // HTML #cereactions: disconnectedCallback runs once the removal is
         // complete (after an enclosing operation's, when one is deferring).
-        if (ceDefined) {
-            if (deferredCeReactions !== null) deferredCeReactions.push(() => ceDisconnect(c));
-            else ceDisconnect(c);
-        }
+        if (ceAgent.defined) ceReactions(() => ceDisconnect(c));
         if (faceElements.size) faceIdTreeChanged();
         scriptChildrenChanged(parent);
         return c;
@@ -9789,7 +9788,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         processTrackChanges();
         // Step 21.3's connectedMoveCallback reactions, and form-associated
         // custom elements' moving steps.
-        if (ceDefined) ceMoved(node, !!__dom_is_connected(parentId));
+        if (ceAgent.defined) ceMoved(node, !!__dom_is_connected(parentId));
         if (faceElements.size) faceIdTreeChanged();
     }
     const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
@@ -9875,7 +9874,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         baseHrefCache = null;
         scriptChildrenChanged(target);
         insertionResourceSteps(resources);
-        if (ceDefined) {
+        if (ceAgent.defined) {
             // The fragment parser enqueues upgrades during creation, before
             // replace-all queues disconnections. A disconnected destination
             // still gets the upgrades, including for customized built-ins.
@@ -9991,7 +9990,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     for (let i = 0; i < removedRoots.length; i++) slotCheckId(removedRoots[i]);
                 }
                 // DOM #string-replace-all removes each child (#concept-node-remove).
-                if (ceDefined) for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]);
+                if (ceAgent.defined) for (let i = 0; i < removedRoots.length; i++) ceDisconnect(removedRoots[i]);
                 if (removedRoots.length) processTrackChanges();
                 scriptChildrenChanged(this);
                 return;
@@ -10011,7 +10010,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 slotQueueCheck(this, true);
                 for (let i = 0; i < removed.length; i++) slotQueueCheck(removed[i]);
             }
-            if (ceDefined) for (let i = 0; i < removed.length; i++) ceDisconnect(removed[i]);
+            if (ceAgent.defined) for (let i = 0; i < removed.length; i++) ceDisconnect(removed[i]);
             if (removed.length) processTrackChanges();
             scriptChildrenChanged(this);
         }
@@ -10151,7 +10150,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Validity (DOM #concept-node-replace step 1) before any side
             // effect: the insert syscall refuses an invalid replacement.
             const adoptedFrames = oldParent !== null && removalDestroysNavigables(n);
-            preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(n), nodeIds.get(old), 1), true);
+            const adopted = preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(n), nodeIds.get(old), 1), true);
             // The adopted node's removing steps (see insertOneNode).
             if (adoptedFrames) destroyFrameNavigablesIn(n);
             rangesRemove(n, oldParent, oldIndex);
@@ -10162,7 +10161,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     previousSibling: prev, nextSibling: next });
                 // Its removal destroyed its navigables; the insertion's
                 // post-connection steps create new ones.
+                const reactions = ceAgent.defined && ceInsertion(n, oldParent, adopted, null);
                 if (adoptedFrames) maybeProcessInsertedFrames(n, this);
+                if (reactions) ceFlush(reactions);
                 return old;
             }
             // DOM #concept-node-replace removes the old child before the
@@ -10180,13 +10181,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (MO.length && moHasChildList) moNotify({ type: "childList", target: this, addedNodes: [n],
                 removedNodes: [old], previousSibling: prev, nextSibling: next });
             // Reactions in enqueue order once the replacement is complete.
-            if (ceDefined) { ceDisconnect(old); ceScan(n); }
+            const reactions = ceAgent.defined && ceInsertion(n, oldParent, adopted, old);
             processDetailsChanges(nodeIds.get(n));
             processSelectChanges(nodeIds.get(n));
             insertionResourceSteps(__dom_insertion_resources(nodeIds.get(n)));
             if (internalsFor(old).trustLN === "base") baseHrefCache = null;
             maybeProcessInsertedFrames(n, this);
             processTrackChanges();
+            if (reactions) ceFlush(reactions);
             return old;
         }
         // DOM #dom-childnode-remove: remove this from its parent, if any. The
@@ -10269,7 +10271,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // synchronous custom elements flag unset and the source's
             // registry: one defined there is upgraded (at the [CEReactions]
             // checkpoint), connected or not.
-            if (ceDefined) ceScan(clone, true);
+            if (ceAgent.defined) ceScan(clone, true);
             slotNoteNativeSignals();
             return clone;
         }
@@ -12334,7 +12336,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // tree order. Record the same sibling boundaries as those
                 // sequential removals, after native validation succeeds.
                 for (let i = 0; i < removed.length; i++) {
-                    if (ceDefined) ceDisconnect(removed[i]);
+                    if (ceAgent.defined) ceDisconnect(removed[i]);
                     destroyFrameNavigablesIn(removed[i]);
                     if (MO.length) moRetainTransient(sr, removed[i]);
                     if (MO.length && moHasChildList) moNotify({
@@ -12401,7 +12403,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 removedNodes: [this], previousSibling: prev, nextSibling: next });
             processSelectChanges(nodeIds.get(this));
             insertionResourceSteps(resources);
-            if (ceDefined) { ceDisconnect(this); ceScan(parent); }
+            if (ceAgent.defined) { ceDisconnect(this); ceScan(parent); }
             queueFrameNavigationsIn(parent);
             processTrackChanges();
         }
@@ -12436,7 +12438,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 slotQueueCheck(container, true);
                 processSelectChanges(nodeIds.get(this));
                 insertionResourceSteps(resources);
-                if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
+                if (ceAgent.defined) { const par = this.parentNode; ceScan(par || this); }
                 queueFrameNavigationsIn(container || this);
                 processTrackChanges();
                 return;
@@ -12450,7 +12452,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             moChildBulk(container, [], added);
             processSelectChanges(nodeIds.get(this));
             insertionResourceSteps(resources);
-            if (ceDefined) { const par = this.parentNode; ceScan(par || this); }
+            if (ceAgent.defined) { const par = this.parentNode; ceScan(par || this); }
             queueFrameNavigationsIn(container);
             processTrackChanges();
         }
@@ -19474,7 +19476,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         try {
             for (const [target, copy] of targets) {
                 const fragment = copy || wrap(__dom_input(id, "selected-fragment", null));
-                if (fragment && ceDefined) {
+                if (fragment && ceAgent.defined) {
                     // Cloning enqueues upgrades before replace-all enqueues
                     // disconnections. Invoke these after the new tree is whole.
                     const children = Array.from(fragment.childNodes);
@@ -19526,7 +19528,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function finishSelectedContent(select, parser, copies) {
         // Parser-created clone upgrades run from the backup element queue
         // at a microtask checkpoint, before the next script runs.
-        const reactions = parser && ceDefined ? [] : null;
+        const reactions = parser && ceAgent.defined ? [] : null;
         updateSelectedContent(select, reactions, true, copies);
         if (reactions && reactions.length) messageApply(microtaskThen, microtaskPromise,
             [() => { for (const reaction of reactions) reaction(); }]);
@@ -22172,31 +22174,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // pointer/owner-document transition; this layer exposes the specified
         // exceptions and invokes custom-element adoptedCallback steps.
         adoptNode(node) {
-            if (!(this instanceof Document)) {
+            const target = nodeIds.get(this);
+            if (target === undefined || __dom_node_type(target) !== 9)
                 throw new TypeError("Illegal invocation");
-            }
+            const attr = internalsOf(node).attrNode;
+            if (attr) { attr.document = this; return node; }
             const nodeId = __dom_node_identity(node);
-            if (nodeId === null) {
+            if (nodeId === null)
                 throw new TypeError("Failed to execute 'adoptNode': parameter 1 is not of type 'Node'");
-            }
-            if (__dom_node_type(nodeId) === 9) {
+            if (__dom_node_type(nodeId) === 9)
                 throw new DOMException("The node is a document", "NotSupportedError");
-            }
-            if (__dom_shadow_info(nodeId)) {
+            if (__dom_shadow_info(nodeId))
                 throw new DOMException("The node is a shadow root", "HierarchyRequestError");
+
+            // DOM #concept-node-adopt removes first. Ranges, iterators,
+            // mutation records and navigables observe a normal removal,
+            // and the reactions wait for the new node document.
+            const parent = nodeTreeParent(node);
+            const owner = parent && deferScriptRuns();
+            try {
+                if (parent) removeChildSteps(parent, node);
+                const result = __dom_adopt(target, nodeId);
+                if (typeof result === "number") {
+                    if (result === -6) return node;
+                    if (result < 0) throw new TypeError("The node is not valid");
+                } else ceReactions(() => ceAdopt(result));
+                syncWrapperSubtreeRetention(nodeId);
+            } finally {
+                if (owner) finishDeferredInsertion(takeDeferredScriptRuns(owner));
             }
-            const previous = __dom_owner_document(node);
-            const oldDocument = previous && typeof previous === "object" ? previous : wrap(previous);
-            const oldId = __dom_adopt(nodeIds.get(this), nodeId);
-            if (oldId === -3) throw new TypeError("Illegal invocation");
-            if (oldId === -4) throw new DOMException("The node is a document", "NotSupportedError");
-            if (oldId === -5) throw new DOMException("The node is a shadow root", "HierarchyRequestError");
-            // Step 3: a DocumentFragment whose host is non-null (a template's
-            // contents) is returned without being adopted.
-            if (oldId === -6) return node;
-            if (oldId < 0) throw new TypeError("The node is not valid");
-            syncWrapperSubtreeRetention(nodeIds.get(node));
-            if (oldDocument !== this) ceAdopt(node, oldDocument, this);
             return node;
         }
         get forms() {
@@ -22350,7 +22356,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // clone algorithm's reaction boundary: constructors run in tree
             // order, against the complete clone, but connectedCallback waits
             // until the still-detached result is inserted.
-            if (ceDefined) ceScan(clone, true);
+            if (ceAgent.defined) ceScan(clone, true);
             slotNoteNativeSignals();
             return clone;
         }
@@ -24214,7 +24220,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #concept-already-constructed-marker.
     const ALREADY_CONSTRUCTED = {};
     // HTML #active-custom-element-constructor-map: constructor → registry.
-    const activeConstructorRegistries = new Map();
+    const activeConstructorRegistries = ceAgent.activeConstructors ||= new Map();
     function definitionForName(state, name) {
         const ctor = state && state.defs.get(name);
         return ctor ? state.definitions.get(ctor) || null : null;
@@ -24243,19 +24249,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // `registryCode` assigns numbers lazily, and the map sheds registries no
     // node uses any more once it has grown (a registry keeps its number and
     // re-enters the map when associated again).
-    const scopedRegistries = new Map();
-    let nextScopedRegistry = 1, scopedRegistryPruneAt = 64;
+    const scopedRegistries = ceAgent.registries;
     function registryCode(registry) {
         if (registry === null || registry === undefined) return null;
         const slots = internalsOf(registry);
         if (!slots.scoped) return 0;
-        if (!slots.registryNumber) slots.registryNumber = nextScopedRegistry++;
+        if (!slots.registryNumber) slots.registryNumber = ceAgent.nextRegistry++;
         if (scopedRegistries.get(slots.registryNumber) !== registry) {
-            if (scopedRegistries.size >= scopedRegistryPruneAt) {
+            if (scopedRegistries.size >= ceAgent.pruneAt) {
                 const live = new Set(__dom_custom_registry("live", null, null));
                 for (const number of Array.from(scopedRegistries.keys()))
                     if (!live.has(number)) scopedRegistries.delete(number);
-                scopedRegistryPruneAt = Math.max(64, scopedRegistries.size * 2);
+                ceAgent.pruneAt = Math.max(64, scopedRegistries.size * 2);
             }
             scopedRegistries.set(slots.registryNumber, registry);
         }
@@ -24265,7 +24270,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function nodeDocumentForRegistry(node) {
         const id = nodeIds.get(node);
         if (id === undefined) return null;
-        return __dom_node_type(id) === 9 ? node : wrap(__dom_owner_document(id));
+        if (__dom_node_type(id) === 9) return node;
+        const doc = __dom_owner_document(node);
+        return doc && typeof doc === "object" ? doc : wrap(doc);
     }
     function registryFromCode(code, document) {
         if (code === null || code === undefined) return null;
@@ -24276,6 +24283,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // the Window's registry (a Document without a browsing context has none).
     function documentGlobalRegistry(document) {
         if (!document) return null;
+        const own = internalsOf(document).ceGlobalRegistry;
+        if (own) return own;
         const frame = internalsOf(document).frame;
         if (frame) return customElementRegistryForWindow(windowStateForFrame(frame), frame === realmRootFrame ? null : frame);
         if (!realmRootFrame && nodeIds.get(document) === topDocumentId) return customElementRegistryForWindow(topWindowState, null);
@@ -24485,19 +24494,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // queue. An attribute callback can run a nested [CEReactions] operation
     // that enqueues another reaction on the same element. The nested invoke
     // drains earlier source reactions before the newly enqueued one.
-    function enqueueParserReaction(queue, callbackName, callback, args) {
-        const reaction = { callbackName, callback, args, next: null };
+    function enqueueElementReaction(queue, callbackName, callback, args, report = reportException) {
+        const reaction = { callbackName, callback, args, report, next: null };
         if (queue.tail === null) queue.head = reaction;
         else queue.tail.next = reaction;
         queue.tail = reaction;
     }
-    function invokeParserReactionQueue(element, queue) {
+    function invokeElementReactions(element, queue) {
         while (queue.head !== null) {
             const reaction = queue.head;
             queue.head = reaction.next;
             if (queue.head === null) queue.tail = null;
             try { messageApply(reaction.callback, element, reaction.args); }
-            catch (error) { reportException(error, reaction.callbackName); }
+            catch (error) { reaction.report(error, reaction.callbackName); }
         }
     }
     function invokeParserAttributeReactions(element, attrs) {
@@ -24510,14 +24519,53 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let index = 0; index < attrs.length; index++) {
             const attr = attrs[index];
             if (definition.observedAttributes.has(attr[2]))
-                enqueueParserReaction(queue, callbackName, callback, [attr[2], null, attr[3], attr[0]]);
+                enqueueElementReaction(queue, callbackName, callback, [attr[2], null, attr[3], attr[0]]);
         }
         if (queue.head === null) return;
-        slots.parserReactionQueue = queue;
-        try { invokeParserReactionQueue(element, queue); }
-        finally { slots.parserReactionQueue = undefined; }
+        slots.ceReactionQueue = queue;
+        try { invokeElementReactions(element, queue); }
+        finally { slots.ceReactionQueue = undefined; }
     }
-    // HTML #enqueue-a-custom-element-callback-reaction, run synchronously:
+    // HTML #invoke-custom-element-reactions. The element queue belongs
+    // to the operation, while each element keeps one FIFO across nested
+    // operations and across Window realms. Take the callbacks now, before
+    // post-connection scripts and earlier reactions can edit the subtree.
+    let ceQueue = null;
+    function ceCollect(queue, steps) {
+        const previous = ceQueue;
+        ceQueue = queue;
+        try { steps(); } finally { ceQueue = previous; }
+    }
+    function ceEnqueue(element, name, callback, args, report) {
+        const slots = internalsFor(element);
+        let queue = slots.ceReactionQueue;
+        if (!queue && ceQueue === null) {
+            try { messageApply(callback, element, args); }
+            catch (error) { report(error, name); }
+            return;
+        }
+        if (!queue) queue = slots.ceReactionQueue = {head: null, tail: null};
+        enqueueElementReaction(queue, name, callback, args, report);
+        if (ceQueue === null) invokeElementReactions(element, queue);
+        else if (queue.owner !== ceQueue) {
+            queue.owner = ceQueue;
+            ceQueue.push(() => {
+                try { invokeElementReactions(element, queue); }
+                finally { if (slots.ceReactionQueue === queue) slots.ceReactionQueue = undefined; }
+            });
+        }
+    }
+    function ceReactions(steps) {
+        const queue = deferredCeReactions || [];
+        ceCollect(queue, steps);
+        if (deferredCeReactions === null) ceFlush(queue);
+    }
+    function ceUpgradeReaction(definition) {
+        // #concept-upgrade-an-element consults the current registry.
+        // Another reaction may have adopted this node after enqueue.
+        upgradeElement(this, definition);
+    }
+    // HTML #enqueue-a-custom-element-callback-reaction:
     // the definition's callback, invoked with the element as this; an
     // attributeChangedCallback only for an observed attribute.
     function ceInvoke(el, callbackName, args) {
@@ -24526,14 +24574,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const callback = definition ? definition.callbacks[callbackName] : null;
         if (!callback) return;
         if (callbackName === "attributeChangedCallback" && !definition.observedAttributes.has(args[0])) return;
-        const queue = slots.parserReactionQueue;
-        if (queue) {
-            enqueueParserReaction(queue, callbackName, callback, args);
-            invokeParserReactionQueue(el, queue);
-            return;
-        }
-        try { messageApply(callback, el, args); }
-        catch (e) { reportException(e, callbackName); }
+        ceEnqueue(el, callbackName, callback, args, definition.report);
     }
     // HTML #enqueue-a-custom-element-callback-reaction for
     // "connectedMoveCallback": without one, a moved custom element gets its
@@ -24584,9 +24625,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         internals.ceFailed = true;
         setCustomElementDefined(el, false);
         const ctor = definition.ctor;
-        // A parser-created built-in keeps its interface until its HTML
-        // constructor consumes the construction stack entry.
-        if (!parserCreation) Object.setPrototypeOf(el, ctor.prototype);
+        // HTML #html-element-constructors sets the prototype when super()
+        // consumes the construction stack entry. An earlier failure must
+        // leave the original interface intact.
         const changed = [];
         if (definition.callbacks.attributeChangedCallback && definition.observedAttributes.size) {
             const list = elementAttributeList(el);
@@ -24600,7 +24641,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         definition.constructionStack.push(el);
         const hadPrevious = activeConstructorRegistries.has(ctor);
         const previous = activeConstructorRegistries.get(ctor);
-        activeConstructorRegistries.set(ctor, registry);
+        if (registry === null) activeConstructorRegistries.delete(ctor);
+        else activeConstructorRegistries.set(ctor, registry);
         try {
             if (definition.disableShadow && __dom_shadow_root(elementIdentity(el)) !== null)
                 throw new DOMException("Shadow roots are disabled for this custom element", "NotSupportedError");
@@ -24616,7 +24658,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         if (failure) {
             internals.ceDefinition = null;
-            reportException(failure.error, "custom element ctor");
+            definition.report(failure.error, "custom element ctor");
             return;
         }
         internals.ceFailed = false;
@@ -24646,13 +24688,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // upgrade in it, and a scoped registry records the candidate's Document.
     // The clone path upgrades disconnected candidates as well
     // (DOM #concept-node-clone creates elements with their registry).
-    function ceScan(node, upgradeDisconnected = false, descendantsOnly = false) {
+    function ceScan(node, upgradeDisconnected = false, descendantsOnly = false, candidates = null) {
         if (!node || typeof node !== "object" || nodeIds.get(node) === undefined) return;
         // Rust returns just the custom-element candidates (valid custom
         // element names and `is` values) in the inserted subtree, shadow
         // roots included and the root itself, each with its registry — so we
         // wrap/visit only those, never the non-custom bulk of the subtree.
-        const entries = __dom_ce_candidates(nodeIds.get(node), true);
+        const entries = candidates || __dom_ce_candidates(nodeIds.get(node), true);
         if (!entries.length) return;
         const document = nodeDocumentForRegistry(node);
         for (let i = 0; i < entries.length; i += 2) {
@@ -24665,7 +24707,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!registry) continue;
                 if (connected && internalsOf(registry).scoped) noteScopedDocument(registry, document);
                 const definition = elementDefinitionLookup(el, registry);
-                if (definition) upgradeElement(el, definition, registry);
+                if (definition) ceEnqueue(el,"upgrade",ceUpgradeReaction,[definition],definition.report);
             } else faceTreeChanged(el);
             maybeConnect(el);
         }
@@ -24685,16 +24727,30 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (definition) upgradeElement(el, definition, registry);
         }
     }
-    function ceAdopt(node, oldDocument, newDocument) {
-        if (!node || oldDocument === newDocument || !ceDefined) return;
-        // `__dom_ce_candidates` follows the shadow-including tree and returns
-        // only custom-element candidates, matching the adoption algorithm's
-        // callback walk without wrapping every ordinary descendant.
-        const ids = __dom_ce_candidates(nodeIds.get(node), false);
-        for (let i = 0; i < ids.length; i++) {
-            const el = wrap(ids[i]);
-            if (internalsOf(el).ceUpgraded) ceInvoke(el, "adoptedCallback", [oldDocument, newDocument]);
+    // The arena's DOM #concept-node-adopt walk returns only custom
+    // elements that changed Document, in order. Template contents have
+    // separate old/new document pairs, even for a single insertion.
+    function ceAdopt(changes) {
+        for (let i = 0; i < changes.length; i += 3) {
+            const element = cachedWrapper(changes[i]);
+            if (element && internalsOf(element).ceUpgraded)
+                ceInvoke(element, "adoptedCallback", [wrap(changes[i+1]), wrap(changes[i+2])]);
         }
+    }
+    function ceInsertion(node, oldParent, adopted, replaced) {
+        const entries = __dom_ce_candidates(nodeIds.get(node), true);
+        if (!entries.length && !adopted && !replaced) return null;
+        const queue = deferredCeReactions || [];
+        ceCollect(queue, () => {
+            if (oldParent && entries.length) ceDisconnect(node, entries);
+            if (adopted) ceAdopt(adopted);
+            if (replaced) ceDisconnect(replaced);
+            if (entries.length) ceScan(node, false, false, entries);
+        });
+        return deferredCeReactions === null ? queue : null;
+    }
+    function ceFlush(queue) {
+        for (let i = 0; i < queue.length; ++i) queue[i]();
     }
     // DOM #concept-node-move step 21 for the shadow-including inclusive
     // descendants of a moved node: the HTML moving steps of a form-associated
@@ -24744,11 +24800,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // disconnectedCallback. Only a connected custom element's wrapper
     // carries `ceConnected`, so candidates without a wrapper are skipped
     // rather than created. `node` is a wrapper or a node id.
-    function ceDisconnect(node) {
+    function ceDisconnect(node, entries = null) {
         const id = typeof node === "number" ? node : node && typeof node === "object" ? nodeIds.get(node) : undefined;
         if (id === undefined) return;
-        const ids = __dom_ce_candidates(id);
-        for (let i = 0; i < ids.length; i++) {
+        const ids = entries || __dom_ce_candidates(id);
+        const stride = entries ? 2 : 1;
+        for (let i = 0; i < ids.length; i += stride) {
             const el = cachedWrapper(ids[i]);
             if (!el) continue;
             if (internalsOf(el).ceUpgraded) faceTreeChanged(el);
@@ -24885,12 +24942,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             const definition = {
                 name, localName, ctor, observedAttributes: new Set(observedAttributes), callbacks,
-                formAssociated, disableInternals, disableShadow, constructionStack: [],
+                formAssociated, disableInternals, disableShadow, constructionStack: [], report: reportException,
             };
             state.defs.set(name, ctor);
             state.tags.set(ctor, name);
             state.definitions.set(ctor, definition);
-            ceDefined = true;
+            ceAgent.defined = true;
             if (formAssociated && localName === name) formAssociatedNames.add(name);
             if (internalsOf(this).scoped) {
                 // Each Document of the scoped document set.
@@ -24948,7 +25005,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (arguments.length < 1) throw new TypeError("upgrade requires 1 argument");
             if (!root || typeof root !== "object" || (nodeIds.get(root) === undefined && !internalsOf(root).attrNode))
                 throw new TypeError("The argument is not a Node");
-            if (nodeIds.get(root) !== undefined && ceDefined) ceUpgradeIn(root, this);
+            if (nodeIds.get(root) !== undefined && ceAgent.defined) ceUpgradeIn(root, this);
         }
         // HTML #dom-customelementregistry-initialize.
         initialize(root) {
@@ -26811,7 +26868,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // A native insertion's validity result (see __dom_insert_before).
     function preInsertResult(result, replacing) {
-        if (result === true) return;
+        if (result === true) return null;
+        if (result && typeof result === "object") return result;
         if (result === -1) {
             throw new DOMException(replacing ? "The node to be replaced is not a child of this node."
                 : "The reference node is not a child of this node.", "NotFoundError");
@@ -32521,6 +32579,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         historyObject = newDocumentHistory();
         internalsFor(g.document).scriptsSandboxed = trust.sandboxedAutomaticFeatures();
         internalsFor(g.document).ttInputs = trustedInputs;
+        internalsFor(g.document).ceGlobalRegistry = customElementRegistryForWindow(topWindowState, null);
         watchDocumentStorage();
         // HTML #event-handler-attributes. A body in the replacement
         // Document sets its attributes on the reused Window. Its existing
@@ -37147,7 +37206,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.parserObserverKinds = function () {
         return (moHasChildList ? 1 : 0) | (moHasAttributes ? 2 : 0)
-            | (moHasCharacterData ? 4 : 0) | (ceDefined ? 8 : 0);
+            | (moHasCharacterData ? 4 : 0) | (ceAgent.defined ? 8 : 0);
     };
     trust.parserMutation = function (kind, id, ancestors, value, extra, nextId) {
         const target = wrap(id);
@@ -42159,7 +42218,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const element = wrap(id);
         attributesChanged(element);
         moAttr(element, "nonce", old);
-        if (ceDefined) ceAttrChanged(element, "nonce", old, "");
+        if (ceAgent.defined) ceAttrChanged(element, "nonce", old, "");
     };
     for (const C of [HTMLElement, SVGElement, g.MathMLElement]) {
         if (!C) continue;
@@ -42650,6 +42709,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trustedInputs.fragmentReaction = fragmentReaction;
     trustedInputs.stream = createMarkupStream;
     internalsFor(g.document).ttInputs = trustedInputs;
+    internalsFor(g.document).ceGlobalRegistry = customElementRegistryForWindow(topWindowState, null);
 
 
     function legacyMarkup(target, value, sink, runScripts=false) {
@@ -42741,7 +42801,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         parseMarkupInto(nodeIds.get(fragment), markup, id, true, config, parsed.runScripts);
         // Stage the entire fragment before post-connection steps. A script
         // can observe every sibling and can disconnect a later script.
-        const detached = ceDefined && !target.isConnected ? Array.from(fragment.childNodes) : null;
+        const detached = ceAgent.defined && !target.isConnected ? Array.from(fragment.childNodes) : null;
         if (position === "replaceWith") replaceWithFragment(target, fragment, receiver);
         else messageApply(markupInsert, target, [fragment, reference]);
         if (detached) for (const node of detached) ceScan(node, true);
