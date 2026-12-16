@@ -8,6 +8,37 @@
 use super::non_negative_integer;
 use super::{Dom, NodeId, StyleView};
 
+/// HTML #rules-for-parsing-integers applied before the CSS counter
+/// offset. Clamp only the final value to TRust's counter range.
+fn list_counter(value: &str, offset: i64) -> Option<i64> {
+    let (negative, digits) = super::input::integer_parts(value)?;
+    let n = digits.parse::<i128>().unwrap_or(i128::MAX);
+    let n = if negative { -n } else { n };
+    Some(
+        n.saturating_add(i128::from(offset))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+    )
+}
+
+fn list_type(tag: &str, value: &str) -> Option<&'static str> {
+    if matches!(tag, "ol" | "li") {
+        match value {
+            "1" => return Some("decimal"),
+            "a" => return Some("lower-alpha"),
+            "A" => return Some("upper-alpha"),
+            "i" => return Some("lower-roman"),
+            "I" => return Some("upper-roman"),
+            _ => {}
+        }
+    }
+    if matches!(tag, "ul" | "li") {
+        return ["none", "disc", "circle", "square"]
+            .into_iter()
+            .find(|name| value.eq_ignore_ascii_case(name));
+    }
+    None
+}
+
 /// Where a presentational hint's URL resolves (HTML #the-page: against the
 /// node document's base URL).
 #[derive(Clone)]
@@ -72,6 +103,31 @@ impl StyleView<'_> {
             _ => return,
         }
         let tag = self.tag_name(id).unwrap_or("");
+        // HTML Rendering #lists. These hints are below author rules;
+        // CSS Lists #list-item-counter applies the resulting declarations
+        // in the same order as any other counter reset or set.
+        if matches!(tag, "ol" | "li" | "ul") {
+            if let Some(marker) = self.attr(id, "type").and_then(|s| list_type(tag, s)) {
+                hint("list-style-type", marker.into());
+            }
+            if tag == "li"
+                && let Some(value) = self.attr(id, "value").and_then(|v| list_counter(v, 0))
+            {
+                hint("counter-set", format!("list-item {value}"));
+            }
+            if tag == "ol" {
+                let reversed = self.attr(id, "reversed").is_some();
+                let start = self
+                    .attr(id, "start")
+                    .and_then(|v| list_counter(v, if reversed { 1 } else { -1 }));
+                match (reversed, start) {
+                    (true, Some(n)) => hint("counter-reset", format!("reversed(list-item) {n}")),
+                    (true, None) => hint("counter-reset", "reversed(list-item)".into()),
+                    (false, Some(n)) => hint("counter-reset", format!("list-item {n}")),
+                    (false, None) => {}
+                }
+            }
+        }
         // HTML Rendering #br-wbr-content. These are author-overridable
         // presentational hints, matching ASCII case-insensitively.
         if tag == "br"

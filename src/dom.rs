@@ -10030,8 +10030,27 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             {
                 "monospace"
             }
-            "list-style-type" if matches!(tag, "ul" | "menu" | "dir") => self.ul_marker_default(id),
-            "list-style-type" if tag == "ol" => self.ol_marker_default(id),
+            "list-style-type"
+                if matches!(tag, "ul" | "menu" | "dir")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                self.ul_marker_default(id)
+            }
+            "list-style-type" if tag == "ol" && self.namespace_uri(id) == Some(HTML_NAMESPACE) => {
+                "decimal"
+            }
+            "counter-reset"
+                if matches!(tag, "ul" | "ol" | "menu")
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "list-item"
+            }
+            "list-style-position" if let Some(position) = self.ua_list_position(id, tag) => {
+                position
+            }
+            "text-align" if tag == "li" && self.namespace_uri(id) == Some(HTML_NAMESPACE) => {
+                "match-parent"
+            }
             // HTML #hidden-elements.
             "content-visibility"
                 if tag != "embed"
@@ -10257,14 +10276,30 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         })
     }
 
-    fn ol_marker_default(&self, id: NodeId) -> &'static str {
-        match self.attr(id, "type") {
-            Some("a") => "lower-alpha",
-            Some("A") => "upper-alpha",
-            Some("i") => "lower-roman",
-            Some("I") => "upper-roman",
-            _ => "decimal",
+    // HTML #lists. In quirks mode the inside/outside declarations
+    // only win outside dir/menu/ol/ul. Inside those lists the more
+    // specific unset rule inherits the parent's position.
+    fn ua_list_position(&self, id: NodeId, tag: &str) -> Option<&'static str> {
+        if !matches!(tag, "li" | "ol" | "menu" | "ul" | "dir")
+            || !self.in_quirks_mode(id)
+            || self.namespace_uri(id) != Some(HTML_NAMESPACE)
+        {
+            return None;
         }
+        let mut value = (tag == "li").then_some("inside");
+        let nodes = self.style_view().nodes;
+        let mut current = nodes.parent(id);
+        while let Some(parent) = current {
+            if self.namespace_uri(parent) == Some(HTML_NAMESPACE) {
+                match self.tag_name(parent) {
+                    Some("ol" | "menu" | "ul" | "dir") => return None,
+                    Some("li") if tag != "li" => value = Some("outside"),
+                    _ => {}
+                }
+            }
+            current = nodes.parent(parent);
+        }
+        value
     }
 }
 
@@ -10326,8 +10361,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         let nodes = self.style_view().nodes;
         let mut cur = nodes.parent(id);
         while let Some(c) = cur {
-            if matches!(self.tag_name(c), Some("dir" | "menu" | "ol" | "ul")) {
+            if matches!(self.tag_name(c), Some("dir" | "menu" | "ol" | "ul"))
+                && self.namespace_uri(c) == Some(HTML_NAMESPACE)
+            {
                 depth += 1;
+                if depth == 2 {
+                    return "square";
+                }
             }
             cur = nodes.parent(c);
         }

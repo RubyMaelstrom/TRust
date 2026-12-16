@@ -147,7 +147,7 @@ struct ComputationInput {
 enum UaContext {
     Ordinary,
     Link(bool),
-    List(&'static str),
+    List(&'static str, Option<&'static str>),
     Input(bool, Option<&'static str>),
     Summary(Option<bool>),
     Option(bool),
@@ -158,8 +158,10 @@ impl UaContext {
     fn of<B: StyleBackend + ?Sized>(dom: &ComputeView<'_, B>, id: NodeId, tag: &str) -> Self {
         match tag {
             "a" | "area" => Self::Link(dom.attr(id, "href").is_some()),
-            "ul" | "menu" | "dir" => Self::List(dom.ul_marker_default(id)),
-            "ol" => Self::List(dom.ol_marker_default(id)),
+            "ul" | "menu" | "dir" => {
+                Self::List(dom.ul_marker_default(id), dom.ua_list_position(id, tag))
+            }
+            "ol" | "li" => Self::List("", dom.ua_list_position(id, tag)),
             "input" => Self::Input(dom.ua_input_border_box(id), dom.ua_control_color(id, tag)),
             "option" => Self::Option(dom.hidden_selected_content_option(id)),
             "summary" => Self::Summary(dom.is_details_summary(id).then(|| {

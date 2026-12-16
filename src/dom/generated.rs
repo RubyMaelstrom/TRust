@@ -328,38 +328,11 @@ fn events(dom: &Dom) -> Vec<Event> {
                 vec![]
             }
         };
-        let mut reset = parse("counter-reset");
+        // HTML list defaults and presentational hints already took
+        // part in the cascade, including author overrides and revert.
+        let reset = parse("counter-reset");
         let increment = parse("counter-increment");
-        let mut set = parse("counter-set");
-        if pseudo.is_none() && boxed {
-            if matches!(dom.tag_name(id), Some("ol" | "ul" | "menu"))
-                && !dom.author_declares(id, "counter-reset")
-            {
-                let reversed = dom.tag_name(id) == Some("ol") && dom.attr(id, "reversed").is_some();
-                let start = dom
-                    .attr(id, "start")
-                    .and_then(|v| v.trim().parse::<i64>().ok());
-                reset.push(Change {
-                    name: "list-item".into(),
-                    reversed,
-                    value: if reversed {
-                        start.map(|n| n.saturating_add(1))
-                    } else {
-                        Some(start.unwrap_or(1).saturating_sub(1))
-                    },
-                });
-            }
-            if dom.tag_name(id) == Some("li")
-                && !dom.author_declares(id, "counter-set")
-                && let Some(n) = dom.attr(id, "value").and_then(|v| v.trim().parse().ok())
-            {
-                set.push(Change {
-                    name: "list-item".into(),
-                    value: Some(n),
-                    reversed: false,
-                });
-            }
-        }
+        let set = parse("counter-set");
         let index = result.len();
         let scope = parent.map_or_else(&mut new_scope, |p: usize| result[p].children_scope);
         // The principal box's own counter properties are outside its
@@ -1017,6 +990,52 @@ mod tests {
             "counter dependencies require full relayout"
         );
     }
+    #[test]
+    fn html_list_hints_and_counter_generation_use_the_same_cascade() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html>
+            <style>.override {counter-set: list-item 6; list-style-type: square}</style>
+            <ol id=o start="+10xyz" reversed type=A dir=rtl>
+            <li id=a dir=ltr></li><li id=b value="-3e10" type=i></li>
+            <li id=c class=override type=A value=9></li>
+            <li id=d></li></ol>
+            <ul id=u type=CiRclE><li id=bullet type=none></li></ul>"#,
+        );
+        let o = dom.get_by_id("o").unwrap();
+        let b = dom.get_by_id("b").unwrap();
+        let prop = |dom: &Dom, id: &str, key: &str| {
+            dom.computed_value_resolved(dom.get_by_id(id).unwrap(), key)
+                .unwrap_or_default()
+        };
+        assert_eq!(prop(&dom, "o", "counter-reset"), "reversed(list-item) 11");
+        assert_eq!(prop(&dom, "a", "list-style-type"), "upper-alpha");
+        assert_eq!(prop(&dom, "a", "text-align"), "right");
+        assert_eq!(prop(&dom, "b", "counter-set"), "list-item -3");
+        assert_eq!(prop(&dom, "b", "list-style-type"), "lower-roman");
+        assert_eq!(prop(&dom, "c", "list-style-type"), "square");
+        assert_eq!(prop(&dom, "u", "list-style-type"), "circle");
+        assert_eq!(prop(&dom, "bullet", "list-style-type"), "none");
+        for (id, n) in [("a", 10), ("b", -3), ("c", 6), ("d", 5)] {
+            assert_eq!(
+                dom.generated_values().list_items[&dom.get_by_id(id).unwrap()],
+                n,
+                "{id}"
+            );
+        }
+        dom.set_attr(o, "start", "  8.5");
+        dom.remove_attr(o, "reversed");
+        dom.set_attr(b, "value", "+14xyz");
+        assert_eq!(prop(&dom, "o", "counter-reset"), "list-item 7");
+        assert_eq!(dom.generated_values().list_items[&b], 14);
+        assert_eq!(
+            dom.generated_values().list_items[&dom.get_by_id("d").unwrap()],
+            7
+        );
+        let dom = Dom::parse_document("<li id=loose></li><ul><li id=inside></li></ul>");
+        assert_eq!(prop(&dom, "loose", "list-style-position"), "inside");
+        assert_ne!(prop(&dom, "inside", "list-style-position"), "inside");
+    }
+
     #[test]
     fn misnested_lists_do_not_lend_their_counter_to_following_items() {
         // CSS Lists 3 #list-item-counter and HTML #ordinal-value: the items
