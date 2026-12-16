@@ -624,8 +624,14 @@ impl Dom {
             return false;
         }
         let sanitized = self.sanitize_input_value(id, value);
-        let bad_input =
-            user && !value.is_empty() && sanitized.is_empty() && self.numeric_input(id).is_some();
+        let bad_input = user
+            && !value.is_empty()
+            && ((sanitized.is_empty() && self.numeric_input(id).is_some())
+                || (self.input_type(id) == "email"
+                    && crate::input::bad_email_domain(
+                        &sanitized,
+                        self.attr(id, "multiple").is_some(),
+                    )));
         let value_changed = self.input_value(id) != sanitized;
         let changed = value_changed || self.input_bad_input(id) != bad_input;
         let end = sanitized.encode_utf16().count() as u32;
@@ -736,6 +742,9 @@ impl Dom {
             if old_type == new_type {
                 return;
             }
+            if old_type == "file" || new_type == "file" {
+                self.set_input_files(id, Vec::new());
+            }
             let old_mode = Self::input_value_mode(&old_type);
             let new_mode = Self::input_value_mode(&new_type);
             if old_mode && !new_mode {
@@ -791,6 +800,9 @@ impl Dom {
                 .iter()
                 .any(|name| attr.eq_ignore_ascii_case(name));
         if (color_well
+            // HTML #email-state-(type=email): adding or removing
+            // multiple sanitizes the current value, even after a user edit.
+            || (attr.eq_ignore_ascii_case("multiple") && self.input_type(id)=="email")
             || (self.input_type(id) == "range"
                 && ["min", "max", "step"]
                     .iter()
@@ -1163,6 +1175,27 @@ impl<'a> StyleView<'a> {
 mod tests {
     use super::*;
     use crate::dom::DOCUMENT;
+    #[test]
+    fn email_idn_and_multiple_transitions_preserve_the_local_part() {
+        let mut dom = Dom::parse_document("<input type=email id=i value='Me+work@exämle.com'>");
+        let i = dom.get_by_id("i").unwrap();
+        assert_eq!(dom.input_value(i), "Me+work@xn--exmle-hra.com");
+        dom.set_input_value(i, "foo@test , bar@お.com", false);
+        dom.set_attr(i, "multiple", "");
+        assert_eq!(dom.input_value(i), "foo@test,bar@xn--t8j.com");
+        assert_eq!(
+            crate::input::email_display(&dom.input_value(i), true).as_deref(),
+            Some("foo@test,bar@お.com")
+        );
+        dom.remove_attr(i, "multiple");
+        assert_eq!(dom.input_value(i), "foo@test,bar@xn--t8j.com");
+        dom.set_input_value(i, "invalid@a\u{200d}b.test", true);
+        assert!(dom.input_bad_input(i));
+        dom.set_input_value(i, "test@EXAMPLE.COM", true);
+        assert!(!dom.input_bad_input(i));
+        assert_eq!(dom.input_value(i), "test@EXAMPLE.COM");
+    }
+
     #[test]
     fn numeric_input_state_survives_presentation_and_reset() {
         let mut dom = Dom::parse_document("<input type=number id=n value=0.2 step=0.5>");

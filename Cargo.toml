@@ -237,6 +237,8 @@ icu_normalizer = { version = "2.4.0", default-features = false, features = ["com
 # Inline layout finds soft wrap opportunities between inline boxes with the
 # rule-based line segmenter Parley already uses within text runs.
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# The URL library's UTS #46 implementation also handles email domains.
+idna = "1.1.0"
 url = { version = "2.5.9", features = ["serde"] }
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 # Accelerated implementation of the same renderer-neutral display list (Vello

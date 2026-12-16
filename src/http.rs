@@ -12120,6 +12120,8 @@ pub fn extract_forms_arena(
                         }
                     } else if let FieldKind::Range(range) = &a.kind {
                         a.value = range.sanitize(&b.value);
+                    } else if a.email.is_some() {
+                        a.set_editing_value(b.value.clone());
                     } else {
                         a.value.clone_from(&b.value);
                     }
@@ -12322,6 +12324,7 @@ fn walk_forms_arena(
                     selection: None,
                     live_node: live_node(dom, child),
                     submit: None,
+                    email: None,
                     picker: None,
                     select: None,
                     disabled: false,
@@ -12634,6 +12637,7 @@ fn field_from_arena(
                 selection: dom.control_selection(id),
                 live_node: live_node(dom, id),
                 submit: None,
+                email: None,
                 picker: None,
                 select: None,
                 disabled: dom.actually_disabled(id, tag),
@@ -12663,6 +12667,7 @@ fn field_from_arena(
                 live_node: live_node(dom, id),
                 submit: None,
                 disabled: select.disabled,
+                email: None,
                 picker: None,
                 select: Some(Box::new(select)),
             });
@@ -12692,6 +12697,16 @@ fn field_from_arena(
         } else {
             value.clone()
         },
+        email: (tag == "input"
+            && dom
+                .attr(id, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("email")))
+        .then(|| {
+            Box::new(crate::doc::EmailControl::new(
+                &value,
+                dom.attr(id, "multiple").is_some(),
+            ))
+        }),
         value,
         checked,
         default_checked,

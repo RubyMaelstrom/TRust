@@ -6087,9 +6087,17 @@ impl Dom {
             .eq_ignore_ascii_case("class")
             .then(|| self.attr(id, "class").unwrap_or("").to_owned());
         let old_input_type = (self.tag_name(id) == Some("input")
-            && ["type", "min", "max", "step", "alpha", "colorspace"]
-                .iter()
-                .any(|attr| name.eq_ignore_ascii_case(attr)))
+            && [
+                "type",
+                "min",
+                "max",
+                "step",
+                "alpha",
+                "colorspace",
+                "multiple",
+            ]
+            .iter()
+            .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
         let html_document =
             self.document_content_type(self.nodes[id].owner_document) == "text/html";
@@ -6291,9 +6299,17 @@ impl Dom {
             .eq_ignore_ascii_case("class")
             .then(|| self.attr(id, "class").unwrap_or("").to_owned());
         let old_input_type = (self.tag_name(id) == Some("input")
-            && ["type", "min", "max", "step", "alpha", "colorspace"]
-                .iter()
-                .any(|attr| name.eq_ignore_ascii_case(attr)))
+            && [
+                "type",
+                "min",
+                "max",
+                "step",
+                "alpha",
+                "colorspace",
+                "multiple",
+            ]
+            .iter()
+            .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
         let html_document =
             self.document_content_type(self.nodes[id].owner_document) == "text/html";

@@ -26477,6 +26477,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (topLayerOld !== undefined) topLayerAttributeChanged(element, lower, topLayerOld, v);
         if (handlerOld !== undefined) eventHandlerAttributeChanged(element, lower, handlerOld, v);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
+        if (localName === "input" && lower === "type") fileInputTypeChange(element);
         selectAttributeSteps(element, localName, lower);
         if (n === "href" && localName === "base") {
             baseHrefCache = null;
@@ -26540,6 +26541,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // an attribute that does not exist.
         if (handlerOld !== undefined && handlerOld !== null) eventHandlerAttributeChanged(element, lower, handlerOld, null);
         if (explicitAttrElements.has(element)) clearExplicitAttrElement(element, lower);
+        if (localName === "input" && lower === "type") fileInputTypeChange(element);
         selectAttributeSteps(element, localName, lower);
         if (n === "href" && localName === "base") {
             baseHrefCache = null;
@@ -30629,11 +30631,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // filename-mode value (#dom-input-value-filename, "C:\fakepath\" + the
     // first name). #dom-input-files returns one FileList until the selection
     // changes; setting it replaces the selection with the given list's files.
+    function fileInputTypeChange(element) {
+        // HTML #input-type-change. A transition back to File Upload
+        // starts with an empty selection, including after removeAttribute.
+        const slots = internalsOf(element);
+        if ((slots.selectedFiles || slots.fileList) && __dom_input(elementIdentity(element), "type", null) !== "file") {
+            slots.fileList = slots.fileListContents = slots.selectedFiles = null;
+            slots.webkitEntries = slots.webkitEntriesFiles = null;
+        }
+    }
     function inputSelectedFiles(input) { return internalsOf(input).selectedFiles || []; }
-    function setInputSelectedFiles(input, files) {
+    function setInputSelectedFiles(input, files, list = null) {
         const slots = internalsFor(input);
         slots.selectedFiles = files.slice();
-        slots.fileList = null;
+        // HTML #dom-input-files: assign the actual FileList. Keep the
+        // selected files independent of the source DataTransfer's next
+        // update (in particular the protected store at the end of drop).
+        slots.fileList = list;
+        slots.fileListContents = list ? files : null;
         __dom_input(elementIdentity(input), "files-set", files.map((file) => fileAPI.name(file)));
     }
     Object.defineProperty(g.HTMLInputElement.prototype, "files", {
@@ -30641,7 +30656,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             requireHTMLInterface(this, ["input"]);
             if (inputTypeOf(this) !== "file") return null;
             const slots = internalsFor(this);
-            if (!slots.fileList) slots.fileList = fileAPI.createFileList(inputSelectedFiles(this));
+            if (!slots.fileList || fileAPI.fileListFiles(slots.fileList) !== slots.fileListContents) {
+                slots.fileList = fileAPI.createFileList(inputSelectedFiles(this));
+                slots.fileListContents = fileAPI.fileListFiles(slots.fileList);
+            }
             return slots.fileList;
         },
         set(value) {
@@ -30650,7 +30668,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (value === undefined) value = null;
             if (value !== null && !fileAPI.isFileList(value)) throw new TypeError("files must be a FileList");
             if (inputTypeOf(this) !== "file" || value === null) return;
-            setInputSelectedFiles(this, fileAPI.fileListFiles(value));
+            setInputSelectedFiles(this, fileAPI.fileListFiles(value), value);
         },
         enumerable: true, configurable: true,
     });

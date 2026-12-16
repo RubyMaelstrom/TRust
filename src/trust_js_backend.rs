@@ -76248,6 +76248,30 @@ mod tests {
     }
 
     #[test]
+    fn file_input_assigns_the_actual_list_and_clears_on_type_change() {
+        let html = r#"<!doctype html><body><input type=file id=a><input type=file id=b><script>
+            const a=document.getElementById("a"),b=document.getElementById("b"),dt=new DataTransfer();
+            dt.items.add(new File(["abc"],"note.txt"));
+            const list=dt.files, checks=[];
+            a.files=list;
+            b.files=a.files;
+            a.files=null;
+            checks.push(a.files===list,b.files===list,a.files[0]===dt.files[0],a.value.endsWith("note.txt"));
+            a.type="text";
+            a.type="file";
+            checks.push(a.files.length===0,a.value==="",b.files===list,b.files.length===1);
+            b.removeAttribute("type");
+            b.type="file";
+            checks.push(b.files.length===0,b.value==="");
+            document.body.dataset.result=checks.every(Boolean);
+            </script>"#;
+        let (rendered, outcome) =
+            crate::js::transform(html, &crate::js::PageEnv::bare(DEFAULT_URL));
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(rendered.contains("data-result=\"true\""), "{rendered}");
+    }
+
+    #[test]
     fn file_inputs_expose_a_file_list_interface() {
         // File API #filelist-section and HTML #dom-input-files: FileList is
         // an exposed, non-constructible interface; a file input returns one

@@ -172,7 +172,15 @@ fn serialize(color: DynamicColor, alpha: bool, space: ColorSpace) -> String {
             )
         }
         ColorSpace::DisplayP3 => {
-            let p3 = color.convert(ColorSpaceTag::DisplayP3).components;
+            // CSS Color 4 #predefined: sRGB and Display P3 share a
+            // white point and transfer function. Their neutral axis is
+            // identical. Avoid round-off from two unnecessary matrices.
+            let [r, g, b, _] = color.components;
+            let p3 = if color.cs == ColorSpaceTag::Srgb && r == g && g == b {
+                color.components
+            } else {
+                color.convert(ColorSpaceTag::DisplayP3).components
+            };
             format!(
                 "color(display-p3 {} {} {}{})",
                 number(f64::from(p3[0])),
@@ -237,6 +245,19 @@ mod tests {
         // 127.5 rounds up (CSS Values 4 #combine-integers).
         assert_eq!(srgb("color(srgb 0.5 0 0)"), "#800000");
         assert_eq!(srgb("rgb(127.4 0 0)"), "#7f0000");
+    }
+
+    #[test]
+    fn neutral_axis_is_exact_in_display_p3() {
+        for (input, expected) in [
+            ("#fff", "color(display-p3 1 1 1)"),
+            (
+                "color(srgb 0.5 0.5 0.5 / 0.4)",
+                "color(display-p3 0.5 0.5 0.5 / 0.4)",
+            ),
+        ] {
+            assert_eq!(sanitize(input, true, ColorSpace::DisplayP3), expected);
+        }
     }
 
     #[test]

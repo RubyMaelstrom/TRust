@@ -504,6 +504,23 @@ pub struct ControlSelection {
     pub direction: i8,
 }
 
+/// A text editor displays the Unicode form of internationalized domain
+/// labels. The form's value and submitted entry remain ASCII domains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmailControl {
+    pub multiple: bool,
+    display: Option<String>,
+}
+
+impl EmailControl {
+    pub(crate) fn new(value: &str, multiple: bool) -> Self {
+        Self {
+            multiple,
+            display: crate::input::email_display(value, multiple),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
@@ -517,6 +534,7 @@ pub struct Field {
     pub label: String,
     pub kind: FieldKind,
     pub number: Option<NumberConstraints>,
+    pub email: Option<Box<EmailControl>>,
     pub selection: Option<ControlSelection>,
     /// Original DOM node id inside the living page actor, when this
     /// field came from a live JS render.
@@ -533,6 +551,9 @@ pub struct Field {
 
 impl Field {
     pub fn editing_value(&self) -> &str {
+        if let Some(display) = self.email.as_ref().and_then(|c| c.display.as_deref()) {
+            return display;
+        }
         self.number
             .as_ref()
             .and_then(|n| n.editing.as_deref())
@@ -540,6 +561,15 @@ impl Field {
     }
 
     pub fn set_editing_value(&mut self, value: String) {
+        if let Some(email) = &mut self.email {
+            self.value = crate::input::sanitize_address(
+                "email",
+                &value.replace(['\n', '\r'], ""),
+                email.multiple,
+            );
+            email.display = crate::input::email_display(&self.value, email.multiple);
+            return;
+        }
         if let Some(number) = &mut self.number {
             if !number.mutable {
                 return;
@@ -1419,6 +1449,7 @@ mod tests {
             selection: None,
             live_node: None,
             submit: None,
+            email: None,
             picker: None,
             select: None,
             disabled: false,

@@ -6,19 +6,95 @@ pub mod picker;
 
 const DAY: f64 = 86_400_000.0;
 
+/// HTML #email-state-(type=email). Preserve the local part byte for
+/// byte. UTS #46 §§4.2–4.3 and URL #concept-domain-to-unicode: convert
+/// only the domain, without treating the string as a URL or an IP host.
+fn address_domain(address: &str, display: bool) -> Result<std::borrow::Cow<'_, str>, ()> {
+    use std::borrow::Cow;
+    let Some((local, domain)) = address.split_once('@') else {
+        return Ok(Cow::Borrowed(address));
+    };
+    if domain.is_empty() || domain.contains('@') {
+        return Ok(Cow::Borrowed(address));
+    }
+    let domain = if display {
+        if !domain
+            .as_bytes()
+            .windows(4)
+            .any(|s| s.eq_ignore_ascii_case(b"xn--"))
+        {
+            return Ok(Cow::Borrowed(address));
+        }
+        let (unicode, status) = idna::domain_to_unicode(domain);
+        if status.is_err()
+            || !idna::domain_to_ascii_strict(&unicode).is_ok_and(|s| s.eq_ignore_ascii_case(domain))
+        {
+            return Ok(Cow::Borrowed(address));
+        }
+        unicode
+    } else {
+        if domain.is_ascii() {
+            return Ok(Cow::Borrowed(address));
+        }
+        idna::domain_to_ascii_strict(domain).map_err(|_| ())?
+    };
+    Ok(Cow::Owned(format!("{local}@{domain}")))
+}
+
 /// HTML #url-state-(type=url) and #email-state-(type=email), after
 /// removing line breaks. Infra split on commas adds no trailing token.
 pub(crate) fn sanitize_address(ty: &str, value: &str, multiple: bool) -> String {
-    let strip = |s: &str| s.trim_matches(['\t', '\n', '\x0c', '\r', ' ']).to_owned();
+    let mut output = String::with_capacity(value.len());
+    let mut append = |s: &str| {
+        let s = s.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        if ty == "email"
+            && !s.is_ascii()
+            && let Ok(converted) = address_domain(s, false)
+        {
+            output.push_str(&converted);
+        } else {
+            output.push_str(s);
+        }
+    };
     if ty == "email" && multiple {
-        value
-            .split_terminator(',')
-            .map(strip)
-            .collect::<Vec<_>>()
-            .join(",")
+        for (i, s) in value.split_terminator(',').enumerate() {
+            if i != 0 {
+                append(",");
+            }
+            append(s);
+        }
     } else {
-        strip(value)
+        append(value);
     }
+    output
+}
+
+pub(crate) fn email_display(value: &str, multiple: bool) -> Option<String> {
+    if !value
+        .as_bytes()
+        .windows(4)
+        .any(|s| s.eq_ignore_ascii_case(b"xn--"))
+    {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, s) in value
+        .splitn(if multiple { usize::MAX } else { 1 }, ',')
+        .enumerate()
+    {
+        if i != 0 {
+            out.push(',');
+        }
+        out.push_str(&address_domain(s, true).ok()?);
+    }
+    (out != value).then_some(out)
+}
+
+pub(crate) fn bad_email_domain(value: &str, multiple: bool) -> bool {
+    !value.is_ascii()
+        && value
+            .splitn(if multiple { usize::MAX } else { 1 }, ',')
+            .any(|s| address_domain(s, false).is_err())
 }
 
 /// HTML's parser deliberately accepts a numeric prefix. Value sanitization
