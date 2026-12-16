@@ -123,6 +123,9 @@ pub(super) struct ElementState {
     /// The URL, density and dimension source chosen when a live img's
     /// request was created. Changes to the base URL do not reselect it.
     pub(super) image: Option<Box<crate::responsive_image::SelectedImage>>,
+    /// HTML #script-force-async. The parser clears this on creation.
+    /// API creation and failed parser preparation initialize it explicitly.
+    pub(super) script_force_async: bool,
     /// HTML #attr-nonce. None reads the untouched content attribute.
     pub(super) nonce: Option<String>,
     pub(super) duplicate_attributes: bool,
@@ -197,6 +200,7 @@ impl ElementState {
     fn is_default(&self) -> bool {
         self.nonce.is_none()
             && !self.pending_overlay_removal
+            && !self.script_force_async
             && self.image.is_none()
             && !self.duplicate_attributes
             && !self.link_explicitly_enabled

@@ -782,11 +782,11 @@ impl BufferedParser {
         let edited = self.tree.take_script_changed(node);
         let dom = host_dom(ctx);
         let initial_kind = {
-            let dom = dom.borrow();
-            if dom.owner_document(node) != Some(self.document) || dom.script_started(node) {
+            let mut dom = dom.borrow_mut();
+            if dom.owner_document(node) != Some(self.document) {
                 return;
             }
-            let Some(kind) = dom.preparable_script(node) else {
+            let Some(kind) = dom.prepare_parser_script(node) else {
                 return;
             };
             kind
@@ -1326,7 +1326,7 @@ fn run_inactive_stream(ctx: &mut Ctx<'_>, identity: usize, text: Option<String>)
                 parser.tree.take_script_changed(node);
                 let dom = host_dom(ctx);
                 let mut dom = dom.borrow_mut();
-                if dom.preparable_script(node).is_some() {
+                if dom.prepare_parser_script(node).is_some() {
                     dom.mark_script_started(node);
                 }
             }

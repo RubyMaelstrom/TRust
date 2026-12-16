@@ -1839,9 +1839,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function scriptPolicyAllows(node, parser, source) {
         const id = nodeIds.get(node);
+        // HTML #prepare-the-script-element. Empty and unparseable
+        // sources fail *before* a fetch or pending parsing-blocking
+        // script exists. Their error task has no parser insertion point.
+        const script = nodeLocalName(node) === "script";
+        const raw = script ? scriptSource(node) : null;
+        if (raw !== null) {
+            const parsed = raw === "" ? null : encodingParseForNode(raw, node);
+            if (!parsed) {
+                __queue_dom_task(() => trust.scriptEvent(id, "error", false));
+                return false;
+            }
+            // Reuse the encoding-aware result on the immediate host call.
+            internalsFor(node).preparedScriptURL = parsed[0];
+        }
         if (__dom_script_policy(id, parser,undefined,false,source) === true) return true;
-        if (nodeLocalName(node) === "link" || scriptSource(node) !== null)
-            __queue_dom_task(() => trust.scriptEvent(nodeIds.get(node), "error", false));
+        if (!script || raw !== null)
+            __queue_dom_task(() => trust.scriptEvent(id, "error", false));
         return false;
     }
     function preloadLink(node, module) {
@@ -1919,14 +1933,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // *after* marking the element started. The classifier also gates
         // connectivity and reads native attributes without author getters.
         const kind = scriptKind(node,written);
-        if (kind === undefined) return;
+        if (kind === undefined) {
+            if (written) {
+                const id = nodeIds.get(node);
+                __dom_script_force_async(id, contentAttribute(id, "async") === null);
+            }
+            return;
+        }
         const source = !written && kind !== "suppressed" ? checkedScriptText(node) : undefined;
         if (source === false) return;
         markScriptStarted(node);
         if (kind !== "suppressed" && scriptPolicyAllows(node, written, source)) {
             // HTML #script-force-async lives in a private slot. Never
             // consult the author-replaceable async getter at preparation.
-            __dom_run_injected_script(nodeIds.get(node), written,source, internalsFor(node).trustForceAsync===true);
+            __dom_run_injected_script(nodeIds.get(node), written, source);
         }
     }
     function scriptChildrenChanged(parent) {
@@ -10445,7 +10465,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!runScripts) return result;
         for (const id of result[1]) {
             const record = internalsFor(wrap(id));
-            record.trustForceAsync = contentAttribute(id,"async") === null;
             record.ttScriptText = __dom_text(id,true);
         }
         return result[0];
@@ -10798,9 +10817,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // A later script-created parser inherits the document flag.
                 copy.allowShadowRoots = internalsOf(this).allowShadowRoots;
             }
-            // Cloning creates a fresh script element rather than a
-            // parser-inserted one, so its force-async flag starts true.
-            if (isElementOf(clone, HTML_NS, "script")) internalsFor(clone).trustForceAsync = true;
             // DOM #concept-node-clone creates each element with the
             // synchronous custom elements flag unset and the source's
             // registry: one defined there is upgraded (at the [CEReactions]
@@ -20532,10 +20548,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         get async() {
             const record = requireElementKind(this, "HTMLScriptElement");
-            return record.trustForceAsync === true || reflectedValue(this, "async", record) !== null;
+            return reflectedValue(this, "async", record) !== null || __dom_script_force_async(nodeIds.get(this));
         }
         set async(value) {
-            requireElementKind(this, "HTMLScriptElement").trustForceAsync = false;
+            requireElementKind(this, "HTMLScriptElement");
+            __dom_script_force_async(nodeIds.get(this), false);
             if (value) setReflectedValue(this, "async", ""); else removeReflectedValue(this, "async");
         }
         get text() {
@@ -22846,7 +22863,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // Step 7: clone into this Document. Cloning creates fresh script
             // elements, whose force-async flag starts true.
             const clone = wrapForDocument(this, __dom_clone(nodeIds.get(n), subtree, nodeIds.get(this), registryCode(registry)));
-            if (isElementOf(clone, HTML_NS, "script")) internalsFor(clone).trustForceAsync = true;
             // The clone has completed the whole subtree now, matching the
             // clone algorithm's reaction boundary: constructors run in tree
             // order, against the complete clone, but connectedCallback waits
@@ -23117,7 +23133,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Advancing the cursor to the last inserted node preserves input-stream
     // order across repeated writes, including writes that produce text and
     // multiple sibling elements. Dynamically-created scripts have no parser
-    // insertion point (`__trustForceAsync` is their creation-time marker), so
+    // insertion point when their force async flag is set, so
     // they retain the existing graceful append behavior until document.open's
     // script-created parser is modeled in full.
     //
@@ -23141,15 +23157,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const scripts = [];
         for (let node = first; node; node = node.nextSibling) {
             if (node.nodeType === 1) {
-                if (node.localName === "script" && node.namespaceURI === HTML_NS) scripts.push(node);
+                if (node.localName === "script" && (node.namespaceURI === HTML_NS || node.namespaceURI === SVG_NS))
+                    scripts.push(node);
                 const nested = node.querySelectorAll("script");
                 for (let i = 0; i < nested.length; i++)
-                    if (nested[i].namespaceURI === HTML_NS) scripts.push(nested[i]);
+                    if (nested[i].namespaceURI === HTML_NS || nested[i].namespaceURI === SVG_NS) scripts.push(nested[i]);
             }
             if (node === last) break;
         }
         for (const node of scripts) {
-            if (writtenScripts.length || node.hasAttribute("src")) writtenScripts.push(node);
+            // The materialized-tree path inserted the write as an inert
+            // fragment. These scripts belong to parser input, so undo the
+            // fragment's already-started flag before preparing each one.
+            __dom_script_started(nodeIds.get(node), false);
+            if (writtenScripts.length || scriptSource(node) !== null) writtenScripts.push(node);
             else maybeRunScript(node, true);
         }
     }
@@ -23341,7 +23362,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const rawCurrent = trust.currentScript;
         const script = typeof rawCurrent === "number" ? wrap(rawCurrent) : null;
         const ownerFrame = internalsOf(doc).frame || null;
-        if (script && script.localName === "script" && internalsFor(script).trustForceAsync !== true &&
+        if (script && script.localName === "script" && !__dom_script_force_async(nodeIds.get(script)) &&
             frameOwnerForNode(script) === ownerFrame && script.parentNode) {
             const parent = script.parentNode;
             let cursor = typeof internalsFor(script).trustWriteCursor === "number"
@@ -23457,9 +23478,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function frameResourceURL(node) {
         if (!node) return "";
-        const raw = nodeLocalName(node) === "script" ? scriptSource(node) || "" :
+        const script = nodeLocalName(node) === "script";
+        if (script) {
+            const record = internalsFor(node);
+            if (record.preparedScriptURL !== undefined) {
+                const url = record.preparedScriptURL;
+                record.preparedScriptURL = undefined;
+                return url;
+            }
+        }
+        const raw = script ? scriptSource(node) || "" :
             node.getAttribute("src") || node.getAttribute("href") || "";
-        if (!String(raw).trim()) return "";
+        if (raw === "") return "";
         // HTML #encoding-parsing-a-url: element resource URLs (img, script,
         // link, media, frame) parse relative to the node document with its
         // character encoding.
@@ -24181,7 +24211,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (frameOwnerForNode(script) !== frame || scriptHas(script)) continue;
                     parserImages(nodeIds.get(script));
                     const type = scriptKind(script);
-                    if (type === undefined) continue;
+                    if (type === undefined) {
+                        const id = nodeIds.get(script);
+                        __dom_script_force_async(id, contentAttribute(id, "async") === null);
+                        continue;
+                    }
                     if (type === "suppressed" || !scriptPolicyAllows(script, true)) { markScriptStarted(script); continue; }
                     if (type === "importmap" || type === "speculationrules") {
                         markScriptStarted(script);
@@ -24875,7 +24909,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             localName, namespace, prefix);
         setCreatedElementRegistry(element, registry, documentDefault);
         if (namespace === HTML_NS) {
-            if (localName === "script") internalsFor(element).trustForceAsync = true;
             if (is !== null) setElementIsValue(element, is);
             if (definition) upgradeElement(element, definition, registry);
             else if (is !== null) setCustomElementDefined(element, false);
@@ -27260,9 +27293,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
         }
-        // HTMLScriptElement's force-async flag is cleared when the async
-        // content attribute is added (HTML "prepare the script element").
-        if (lower === "async" && localName === "script") internalsFor(element).trustForceAsync = false;
         // DOM #handle-attribute-changes queues this record before reactions.
         // A custom element callback can mutate again or synchronously take it.
         moAttr(element, n, old);
@@ -31537,6 +31567,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         createSVGLength() { svgElementId(this, SVG_SVG_ELEMENTS); return createSVGLengthObject({type: 1, factor: 0, unit: ""}); },
         createSVGAngle() { svgElementId(this, SVG_SVG_ELEMENTS); return createSVGAngleObject({type: 1, factor: 0, unit: ""}); },
     });
+    // SVG 2 #InterfaceSVGScriptElement. The URL is reflected as an
+    // SVGAnimatedString above. Script metadata uses HTML reflection.
+    svgMembers(g.SVGScriptElement, {
+        get type() {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            return reflectedValue(this, "type") ?? "";
+        },
+        set type(value) {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            setReflectedValue(this, "type", idlDOMString(value));
+        },
+        get crossOrigin() {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            return enumeratedKeyword(CROSS_ORIGIN, reflectedValue(this, "crossorigin"));
+        },
+        set crossOrigin(value) {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            if (value == null) removeReflectedValue(this, "crossorigin");
+            else setReflectedValue(this, "crossorigin", idlDOMString(value));
+        },
+        get referrerPolicy() {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            return referrerPolicyAttributeState(this);
+        },
+        set referrerPolicy(value) {
+            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            setReflectedValue(this, "referrerpolicy", idlDOMString(value));
+        },
+    });
+
     // styling.html#InterfaceSVGStyleElement includes LinkStyle: an SVG style
     // element's sheet is created like an HTML one's (CSSOM #the-linkstyle-interface).
     svgMembers(g.SVGStyleElement, {
@@ -43992,7 +44052,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             const kind = scriptKind(node);
             if (kind === undefined) {
-                record.trustForceAsync = contentAttribute(scriptId,"async") === null;
+                __dom_script_force_async(scriptId, contentAttribute(scriptId, "async") === null);
                 return;
             }
             const source = edited && kind !== "suppressed" ? checkedScriptText(node) : undefined;

@@ -7259,8 +7259,8 @@ mod desktop {
             // Earlier scripts may change a later element before the parser
             // prepares it. The speculative scanner is never authoritative.
             let (kind, src, inline) = {
-                let dom = page.dom.borrow();
-                let Some(kind) = dom.preparable_script(node) else {
+                let mut dom = page.dom.borrow_mut();
+                let Some(kind) = dom.prepare_parser_script(node) else {
                     continue;
                 };
                 let src = dom.script_source(node).map(str::to_owned);
@@ -20622,6 +20622,49 @@ document.body.appendChild(injected);
             check_frame_parser_message(html, "new").await;
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn parser_script_retry_restores_force_async_on_early_return_only() {
+            // HTML #prepare-the-script-element. An empty or unsupported
+            // script can be re-prepared, including after document.write.
+            let html = r#"<!doctype html><output></output>
+                <script id=empty></script>
+                <script id=data type=text/plain src=ignored></script>
+                <script id=given type=text/plain async></script>
+                <script>
+                    const retry = document.getElementById("data");
+                    const explicit = document.getElementById("given");
+                    explicit.removeAttribute("async");
+                    document.write('<script id=written><\/script>');
+                    const flags = [document.getElementById("empty").async, retry.async,
+                        explicit.async, document.currentScript.async, document.getElementById("written").async];
+                    retry.removeAttribute("type");
+                    retry.removeAttribute("src");
+                    retry.textContent="flags.push(document.currentScript.async)";
+                    document.querySelector("output").textContent="message:"+flags.join("|");
+                </script>"#;
+            check_frame_parser_message(html, "true|true|false|false|true|true").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn parser_script_url_errors_queue_without_an_insertion_point() {
+            // HTML #parsing-main-incdata, #document-write-steps. An
+            // invalid source never becomes a pending parsing-blocking
+            // script. Writing from its error handler opens a new stream.
+            for src in ["", "http://not a valid host:-80/"] {
+                let html = format!(
+                    r#"<!doctype html><output></output>
+                    <script>
+                      window.addEventListener('message', event => {{
+                        document.querySelector('output').textContent='message:'+event.data;
+                      }});
+                    </script><iframe srcdoc="Some <script src='{src}'
+                        onerror=&quot;document.write('text'); document.close();
+                        parent.postMessage(document.documentElement.textContent,'*')&quot;></script>"></iframe>"#
+                );
+                check_frame_parser_message(&html, "text").await;
+            }
+        }
+
         async fn check_frame_parser_message(html: &str, expected: &str) {
             let mut env = PageEnv::bare(DEFAULT_URL);
             env.net = Some(tokio::runtime::Handle::current());
@@ -21687,6 +21730,7 @@ host_functions! {
     ("__dom_stream_html", 6, guarded_stream_html, [0,1]),
     ("__dom_run_injected_script", 1, guarded_run_injected_script, [0]),
     ("__dom_script_kind", 1, guarded_script_kind, [0]),
+    ("__dom_script_force_async", 2, guarded_script_force_async, [0]),
     ("__dom_script_policy", 2, guarded_script_policy, [0]),
     ("__trusted_type_policy", 1, guarded_trusted_types, [0]),
     ("__connect_policy", 2, guarded_connect_policy, [0]),
@@ -23082,6 +23126,7 @@ node_access_guards! {
     guarded_stream_html = desktop::host_stream_html, [0,1], Throw;
     guarded_run_injected_script = host_run_injected_script, [0], Invalidate;
     guarded_script_kind = host_script_kind, [0], Invalidate;
+    guarded_script_force_async = host_script_force_async, [0], Invalidate;
     guarded_script_policy = host_script_policy, [0], Invalidate;
     guarded_trusted_types = host_trusted_types, [0], Invalidate;
     guarded_connect_policy = host_connect_policy, [0], Invalidate;
@@ -28993,6 +29038,24 @@ fn host_script_kind<'s>(
         .map_or(Value::Undefined, |kind| ctx.str(kind.keyword())))
 }
 
+/// HTML #script-force-async. This private slot is shared by the
+/// parser, the async IDL attribute and the dynamic script scheduler.
+fn host_script_force_async<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let mut dom = dom.borrow_mut();
+    let Some(id) = host_arg_node(&dom, args, 0) else {
+        return Ok(Value::Bool(false));
+    };
+    if let Some(ValueKind::Bool(force)) = args.get(1).map(Value::kind) {
+        dom.set_script_force_async(id, force);
+    }
+    Ok(Value::Bool(dom.script_force_async(id)))
+}
+
 // HTML #attr-nonce. A write to the IDL attribute never changes the
 // content attribute. The connection steps use the same native slot so
 // cloning, CSS matching and a subsequent script fetch agree.
@@ -29364,8 +29427,8 @@ fn attach_script_policy(
     }));
 }
 
-/// HTML #already-started. Only the removing steps for a script with
-/// a speculation rules parse result pass false.
+/// HTML #already-started. Clear when removing a speculation rules result
+/// or preparing script input inserted with the materialized-tree writer.
 fn host_script_started<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -29375,7 +29438,7 @@ fn host_script_started<'s>(
     let mut dom = dom.borrow_mut();
     if let Some(id) = host_arg_node(&dom, args, 0) {
         if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(false))) {
-            dom.unregister_speculation_script(id);
+            dom.clear_script_started(id);
         } else {
             dom.mark_script_started(id);
         }
@@ -29540,13 +29603,13 @@ fn host_run_injected_script<'s>(
     // now. A later attribute change must not reorder these requests.
     if (has_src || module)
         && !parser_inserted
-        && matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(false)))
         && let Some(state) = ctx.host_mut::<HostState>()
         && state.task_events.is_some()
     {
         let dom = state.dom.clone();
         let dom = dom.borrow();
-        if dom.get_attribute_ns(node_id, None, "async").is_none()
+        if !dom.script_force_async(node_id)
+            && dom.get_attribute_ns(node_id, None, "async").is_none()
             && let Some(document) = dom.owner_document(node_id)
             && let Some(context) = node_window_context(state, &dom, node_id)
         {
@@ -33744,6 +33807,9 @@ fn host_create_element<'s>(
     let mut dom = dom.borrow_mut();
     let document = host_creation_document(&dom, args, 1);
     let id = dom.create_element(&tag);
+    if tag.eq_ignore_ascii_case("script") {
+        dom.initialize_dynamic_script(id);
+    }
     dom.initialize_node_document(id, document);
     Ok(host_id_value(Some(id)))
 }
@@ -33764,6 +33830,9 @@ fn host_create_element_ns<'s>(
         (!prefix.is_empty()).then_some(prefix.as_str()),
         &local_name,
     );
+    if local_name == "script" {
+        dom.initialize_dynamic_script(id);
+    }
     dom.initialize_node_document(id, document);
     Ok(host_id_value(Some(id)))
 }
@@ -36737,6 +36806,9 @@ fn host_set_inner_html<'s>(
                 true
             });
         }
+    }
+    for &script in &parsed_scripts {
+        dom.initialize_dynamic_script(script);
     }
     let handlers = fragment_window_handlers(&dom, id, context, &nodes);
     dom.replace_all_children(target, nodes);
@@ -46824,6 +46896,41 @@ mod tests {
         "#
             ),
             "2|ok|ok"
+        );
+    }
+
+    #[test]
+    fn script_force_async_follows_attribute_identity_and_cloned_subtrees() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const s=document.createElement('script'), p=document.createElement('div');
+            p.append(s);
+            const out=[s.async];
+            s.setAttributeNS("urn:foreign","async","");
+            s.removeAttributeNS("urn:foreign","async");
+            out.push(s.async);
+            s.setAttribute("ASYNC",""); s.removeAttribute("async");
+            out.push(s.async, p.cloneNode(true).firstChild.async);
+            s.async=true;
+            const copy=document.importNode(p,true).firstChild;
+            copy.removeAttribute('async');
+            out.push(copy.async);
+            s.async=false;
+            document.implementation.createHTMLDocument().adoptNode(s);
+            out.push(s.async);
+            const svg=document.createElementNS("http://www.w3.org/2000/svg","script");
+            svg.type='text/plain'; svg.crossOrigin="use-CREDENTIALS";
+            svg.referrerPolicy='NO-REFERRER';
+            out.push(svg.getAttribute('type'),svg.crossOrigin,svg.referrerPolicy);
+            svg.crossOrigin=null; svg.referrerPolicy='invalid';
+            out.push(svg.crossOrigin===null,svg.referrerPolicy==='');
+            return out.join("|");
+        })()"#
+            ),
+            "true|true|false|true|false|false|text/plain|use-credentials|no-referrer|true|true"
         );
     }
 
@@ -57229,7 +57336,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 329, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 330, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

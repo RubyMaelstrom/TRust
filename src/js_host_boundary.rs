@@ -225,6 +225,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_stream_html", 6),
     ("__dom_run_injected_script", 1),
     ("__dom_script_kind", 1),
+    ("__dom_script_force_async", 2),
     ("__dom_script_policy", 2),
     ("__trusted_type_policy", 1),
     ("__connect_policy", 2),

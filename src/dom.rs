@@ -4859,12 +4859,22 @@ impl Dom {
     fn prepare_inert_scripts(&mut self, document: NodeId) {
         let mut scripts = Vec::new();
         self.visit_shadow_including_subtree(document, |node| {
-            if self.tag_name(node) == Some("script") && self.preparable_script(node).is_some() {
+            if self.tag_name(node) == Some("script") {
                 scripts.push(node);
             }
             true
         });
-        self.started_scripts.extend(scripts);
+        let xml = self.is_xml_document(document);
+        for node in scripts {
+            // HTML #parsing-xhtml-documents. The XML parser without
+            // scripting support never sets a parser document.
+            if xml {
+                self.initialize_dynamic_script(node);
+            }
+            if self.prepare_parser_script(node).is_some() {
+                self.mark_script_started(node);
+            }
+        }
     }
 
     /// HTML §7.5.5 “Loading text documents”: a no-quirks HTML document with
@@ -5366,7 +5376,7 @@ impl Dom {
         }
     }
 
-    pub(crate) fn unregister_speculation_script(&mut self, id: NodeId) {
+    pub(crate) fn clear_script_started(&mut self, id: NodeId) {
         self.started_scripts.remove(&id);
     }
 
@@ -6536,6 +6546,17 @@ impl Dom {
         } else {
             name
         };
+        // HTML #script-force-async. Only addition of the null-namespace
+        // attribute clears the flag. A later removal does not restore it.
+        if index.is_none()
+            && (name == "async"
+                || (matches!(target, AttributeTarget::Qualified(_))
+                    && html_element
+                    && name.eq_ignore_ascii_case("async")))
+            && self.tag_name(id) == Some("script")
+        {
+            self.set_script_force_async(id, false);
+        }
         if name.eq_ignore_ascii_case("nonce")
             && match target {
                 AttributeTarget::Qualified(_) => {
@@ -15032,6 +15053,7 @@ impl Dom {
             self.radio_state_changed(copy);
         }
         // HTML #script-processing-model cloning steps: copy "already started".
+        self.initialize_dynamic_script(copy);
         if self.started_scripts.contains(&id) {
             self.started_scripts.insert(copy);
         }

@@ -179,6 +179,48 @@ impl Dom {
         Some(kind)
     }
 
+    /// HTML #script-force-async and SVG 2 #ScriptElement. This is a
+    /// property of the element, including across adoption and wrapping
+    /// in a different realm. No author-scripted accessor participates.
+    pub(crate) fn script_force_async(&self, id: NodeId) -> bool {
+        self.element_states
+            .get(&id)
+            .is_some_and(|s| s.script_force_async)
+    }
+
+    pub(crate) fn set_script_force_async(&mut self, id: NodeId, force: bool) {
+        if self.script_force_async(id) != force {
+            self.update_control_state(id, |state| state.script_force_async = force);
+        }
+    }
+
+    /// A non-parser-created script starts with force async set. Adding an
+    /// async attribute (including while cloning) clears it.
+    pub(crate) fn initialize_dynamic_script(&mut self, node: NodeId) {
+        if self.tag_name(node) == Some("script")
+            && matches!(
+                self.namespace_uri(node),
+                Some(HTML_NAMESPACE | SVG_NAMESPACE)
+            )
+        {
+            self.set_script_force_async(node, self.get_attribute_ns(node, None, "async").is_none());
+        }
+    }
+
+    /// HTML #prepare-the-script-element steps 1–12. If type, source or
+    /// connectivity prevents preparation, the parser association is lost
+    /// and the element can be prepared again as a dynamic script.
+    pub(crate) fn prepare_parser_script(&mut self, node: NodeId) -> Option<ScriptKind> {
+        if self.script_started(node) {
+            return None;
+        }
+        let kind = self.preparable_script(node);
+        if kind.is_none() {
+            self.initialize_dynamic_script(node);
+        }
+        kind
+    }
+
     /// Empty inline scripts and unsupported types do not acquire the
     /// already started flag. They can still be prepared by a later mutation.
     pub(crate) fn preparable_script(&self, node: NodeId) -> Option<ScriptKind> {
