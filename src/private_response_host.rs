@@ -342,6 +342,7 @@ pub(super) fn operation<'s>(
         network.pending_fetches.insert(
             id,
             TrustJsPendingFetch {
+                navigation_target: None,
                 connection: None,
                 context,
                 resolve: resolve_handle,

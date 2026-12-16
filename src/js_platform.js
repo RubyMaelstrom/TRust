@@ -6213,7 +6213,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             (sandbox===null || /(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox));
         if (parallel && navigateDocumentAsync) {
             // A later navigation of this frame supersedes the response.
-            const token = {};
+            const token = {__proto__:null, traversal:mode==="traverse"};
             internalsFor(frame).trustNavigationToken = token;
             let pending;
             try { pending = navigateDocumentAsync(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext, navigationURL?.navigationData?.post ?? restored?.post,mode,allowsDownload); }
@@ -6474,6 +6474,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.pendingFrameNavigationTasks = 0;
     trust.hasInitialFramesPending = function () {
         return trust.pendingFrameNavigationTasks > 0;
+    };
+    // #nav-stop. Frame attribute processing starts in the embedder,
+    // while document.open() and stop() execute in the active child.
+    // Traversals have an ongoing navigation of "traversal", never an ID.
+    trust.frameHasPendingNavigation = function(frame, cancel = false) {
+        const slot = internalsOf(frame);
+        const info = frameNavigationURLs.get(frame);
+        const queued = slot.trustNavigationQueued && !info?.canceled && info?.mode !== "traverse";
+        const fetching = slot.trustNavigationToken && !slot.trustNavigationToken.traversal;
+        if (!queued && !fetching) return false;
+        if (cancel) {
+            if (queued) {
+                frameNavigationURLs.set(frame,{canceled:true});
+                slot.frameAttributeChanged = false;
+                if (!info?.location) {
+                    // Later discovery sweeps must not restart the canceled
+                    // URL. An explicit attribute assignment still can.
+                    if (info) slot.loadedSrc = info.parsed[0];
+                    else slot.loadedSrcdoc = __dom_get_attr(nodeIds.get(frame),"srcdoc");
+                }
+            }
+            if (fetching) slot.trustNavigationToken = null;
+            slot.historyNavigation = undefined;
+        }
+        return true;
     };
     trust.cancelLocationNavigation = function(frame) {
         const info=frameNavigationURLs.get(frame);
@@ -22775,7 +22800,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const id = nodeIds.get(doc);
         const entryTrust = trustOf(entry);
         const entryURL = entryTrust?.parserRefreshDocumentURL();
-        const targets = __dom_buffered_parser_open(id, implicit);
+        const targets = __dom_buffered_parser_open(id, implicit, hasPendingNavigation());
         if (!targets) return targets;
         const generation = ++documentStreamGeneration;
         const flags = internalsFor(doc);
@@ -35126,7 +35151,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // aborted (#abort-a-document-and-its-descendants).
     g.stop = { stop() {
         if (navigableRecord.closed) return;
-        navigationController.interrupt();
         __stop_loading();
     } }.stop;
     // HTML #dom-window-moveto and siblings: each first returns unless the
@@ -45397,6 +45421,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             activation(){initialize();return currentActivation;},transition(){return currentTransition;},
             precommitCheck,redirect,scroll,initialize,activate,start,committed,remember,restore,
             reloadDocument,prune,interrupt,destroyed,leaving,snapshot,restoreWindow,publish,notRestoredReasons,
+            pendingLoad(){return !!ongoing && !ongoing.dest.same && !ongoing.committed &&
+                ongoing.phase === "none" && ongoing.fields.navigationType !== "traverse";},
             focusChanged(changed=true){if (ongoing) ongoing.focusChanged=changed;},
             reveal(){
                 if (revealed || !active()) return;
@@ -52733,9 +52759,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #nav-stop step 2 for this Window's navigable: set its ongoing
     // navigation to null, discarding the navigation this task requested.
     // Returns whether there was one.
+    function hasPendingNavigation() {
+        return !!(trust.navigation || scriptNavigation || navigationController.pendingLoad() ||
+            (realmRootFrame && trustOf(cfg.parentWindow)?.frameHasPendingNavigation(realmRootFrame)));
+    }
     trust.cancelNavigation = function () {
-        const pending = !!trust.navigation;
+        if (unloadCounter) return false;
+        const frame = realmRootFrame && trustOf(cfg.parentWindow)?.frameHasPendingNavigation(realmRootFrame,true);
+        const pending = !!(frame || trust.navigation || scriptNavigation || navigationController.pendingLoad());
+        navigationController.interrupt();
         trust.navigation = null; trust.navigationReplace = false; trust.navigationReload = false;
+        trust.navigationData = null;
+        trust.navigationReferrerPolicy = ""; trust.navigationSourceContext = null;
         return pending;
     };
     // HTML #abort-a-document step 2 for this Window's Document: abort its

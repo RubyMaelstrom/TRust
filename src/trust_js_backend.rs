@@ -805,6 +805,9 @@ struct TrustJsPendingFetch {
     /// Fetch's task destination: the environment whose global receives the
     /// networking task and owns the resulting Response/Body objects.
     context: u64,
+    /// A frame's navigation fetch delivers to the container's Window.
+    /// #nav-stop on the active child can cancel that specific fetch.
+    navigation_target: Option<u64>,
     resolve: Handle,
     /// HTML image requests retain their element until their networking task finishes.
     native_lease: Option<DomResourceLease>,
@@ -23594,9 +23597,14 @@ fn host_http_navigate_async<'s>(
     let resolve_handle = hold(ctx, &resolve);
     let context = ctx.host_job_context();
     let navigation = prepare_navigation_fetch(ctx, args);
+    let traversal = args.get(6).and_then(Value::as_text).as_deref() == Some("traverse");
     let dispatch = navigation.and_then(|navigation| {
         let state = ctx.host_mut::<HostState>()?;
         let events = state.task_events.clone()?;
+        let navigation_target = navigation
+            .node
+            .filter(|_| !traversal)
+            .and_then(|node| state.frame_contexts.get(&node).copied());
         let network = state.network.as_mut()?;
         let id = network.next_fetch_id;
         network.next_fetch_id += 1;
@@ -23604,6 +23612,7 @@ fn host_http_navigate_async<'s>(
             id,
             TrustJsPendingFetch {
                 connection: None,
+                navigation_target,
                 context,
                 resolve: resolve_handle,
                 native_lease: None,
@@ -24039,6 +24048,7 @@ fn host_http_fetch_async<'s>(
                 network.pending_fetches.insert(
                     id,
                     TrustJsPendingFetch {
+                        navigation_target: None,
                         connection,
                         context,
                         resolve: resolve_handle,
@@ -24540,13 +24550,31 @@ fn host_stop_loading<'s>(
 /// stop for the top-level navigable (`PageCmd::StopLoading`). Returns whether
 /// anything was loading.
 fn stop_loading_navigable<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
-    // Step 2: TRust's ongoing navigation of this navigable is the one its
-    // Window requested in the running task (the frontend starts it only after
-    // the task), so setting the ongoing navigation to null discards that
-    // request. TRust runs no unload steps in a live Document: its unload
-    // counter is 0.
+    // Step 2 covers queued work and navigation fetches already owned
+    // by a container. Forget the latter before invoking abort handlers
+    // so their late completions cannot replace a new Document or writer.
     let navigation = call_trust_in_context(ctx, context, "cancelNavigation", &[])
         .is_some_and(|value| ctx.to_boolean(&value));
+    if navigation
+        && let Some(network) = ctx
+            .host_mut::<HostState>()
+            .and_then(|state| state.network.as_mut())
+    {
+        let stopped: Vec<_> = network
+            .pending_fetches
+            .extract_if(|_, pending| pending.navigation_target == Some(context))
+            .map(|(_, pending)| pending)
+            .collect();
+        for pending in stopped {
+            if let Some(task) = pending.task {
+                task.abort();
+            }
+            // Settle the container's private promise to retire its load
+            // reservation. The canceled generation ignores the response.
+            let resolve = held(ctx, &pending.resolve);
+            let _ = ctx.invoke(resolve, Value::Undefined, &[Value::Null]);
+        }
+    }
     // Step 3, #abort-a-document-and-its-descendants: queue a global task on
     // the navigation and traversal task source to abort each descendant
     // navigable's active Document, then abort this Document.
@@ -24635,8 +24663,7 @@ fn abort_document<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
     // belongs to the worker being created, as a navigation's fetch belongs
     // to its navigable, and HTML #run-a-worker continues.
     // (Step 3 concerns WebDriver BiDi, which TRust does not implement.)
-    // Step 4: the active parser, which only a top-level Document's load
-    // runs.
+    // Step 4: abort the active parser in this navigable alone.
     if ctx
         .host::<HostState>()
         .is_some_and(|state| context == state.top_context)

@@ -516,6 +516,7 @@ pub(super) fn preload<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Result<Value
     network.pending_fetches.insert(
         id,
         TrustJsPendingFetch {
+            navigation_target: None,
             connection: None,
             context: 0,
             resolve: resolve_handle,

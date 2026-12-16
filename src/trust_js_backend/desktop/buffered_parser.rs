@@ -987,8 +987,9 @@ pub(in crate::trust_js_backend) fn retire_child_writer(
         .find(|key| key.0 == context)
         .copied();
     if let Some(previous) = key.and_then(|key| state.parser.child_writers.remove(&key)) {
+        let active = !previous.ended.get() && !previous.stopped();
         retire_writer(state, &previous);
-        true
+        active
     } else {
         false
     }
@@ -1359,7 +1360,7 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
             return Ok(Value::Null);
         }
     }
-    let previous = owner.parser(state).cloned();
+    let previous = owner.parser(state);
     // A nested parser script's open is ignored. Replacing the parser leaves
     // the Document's separate "active parser was aborted" state alone.
     // A parser that is presenting a prebuilt snapshot has no tokenizer
@@ -1375,8 +1376,17 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
     {
         return Ok(Value::Null);
     }
+    // #document-open-steps. Only after the parser and destructive-write
+    // guards, stop an ongoing navigation ID. Abort handlers can themselves
+    // remove the frame, open a stream or replace the active document.
+    if matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true))) {
+        stop_loading_navigable(ctx, owner.context);
+        if parser_owner(ctx, args.first().and_then(Value::as_num_opt)).is_none() {
+            return Ok(Value::Null);
+        }
+    }
     let state = ctx.host_mut::<HostState>().expect("current Document");
-    if let Some(previous) = previous {
+    if let Some(previous) = owner.parser(state).cloned() {
         retire_writer(state, &previous);
     }
     let writer = Rc::new(BufferedParser::new(

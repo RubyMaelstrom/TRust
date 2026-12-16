@@ -2471,6 +2471,80 @@ fn serve_stoppable(
 }
 
 #[test]
+fn document_open_cancels_queued_and_in_flight_navigation_in_one_frame() {
+    // HTML #document-open-steps, #nav-stop and #abort-a-document.
+    // A navigation response is delivered to the container's Realm,
+    // whereas the interrupted XHR and fetch belong to the active child.
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (server, arrived) = serve_stoppable(&runtime, listener, 4, released);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    eval(&mut engine,r#"
+        const body = document.createElement("body");
+        document.appendChild(document.createElement("html")).appendChild(body);
+        const sibling = body.appendChild(document.createElement("iframe"));
+        sibling.contentWindow.fetch(location.origin + "/keep").then(r => r.text()).then(s => log.push(s));
+        const queued = document.createElement("iframe");
+        queued.src = "javascript:'wrong'";
+        body.appendChild(queued);
+        queued.contentDocument.open();
+        queued.contentDocument.write("<p>queued</p>");
+        queued.contentDocument.close();
+        const frame = document.createElement("iframe");
+        frame.src = "/slow";
+        body.appendChild(frame);
+        const active = frame.contentWindow;
+        active.fetch(location.origin + "/pending").then(() => log.push("wrong"), e => log.push(e.name));
+        const xhr = new active.XMLHttpRequest();
+        xhr.open("GET", location.origin + "/xhr");
+        xhr.onabort = () => log.push("abort");
+        xhr.send();
+        "#,"start frame loads").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "true");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while arrived.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "requests reached the server: {:?}, {}",
+            arrived,
+            log(&mut engine)
+        );
+        run_for(&runtime, &mut engine, &mut tasks, Duration::from_millis(20));
+    }
+    eval(
+        &mut engine,
+        r#"
+        const retained = frame.contentDocument;
+        retained.open();
+        retained.write("<p>replacement</p>");
+        retained.close();
+        "#,
+        "replace one pending frame",
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('kept')");
+    assert_eq!(
+        runtime.block_on(server).unwrap(),
+        [
+            (String::from("/keep"), false),
+            (String::from("/pending"), true),
+            (String::from("/slow"), true),
+            (String::from("/xhr"), true),
+        ]
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            r#"[log.sort().join(","),frame.contentDocument===retained,
+        retained.body.textContent,queued.contentDocument.body.textContent,__trust.hasInitialFramesPending()].join("|")"#
+        ),
+        "AbortError,abort,kept|true|replacement|queued|false"
+    );
+}
+
+#[test]
 fn window_stop_aborts_the_documents_fetches() {
     // HTML #dom-window-stop → #nav-stop → #abort-a-document step 2: the
     // document's fetches are aborted (Fetch #fetch-controller-abort): a
