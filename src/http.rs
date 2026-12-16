@@ -382,6 +382,11 @@ pub(crate) struct WebRequestOptions {
     pub history_navigation: bool,
     pub replaces_client_id: String,
     pub response_body: ResponseBodyPolicy,
+    pub embedder_policy: cross_origin::EmbedderPolicy,
+    /// A distinct client from the initiator, only for navigations inside
+    /// an enforcing parent. Keep ordinary subresource requests small.
+    pub container: Option<Box<cross_origin::Container>>,
+    pub(crate) omit_no_cors_credentials: bool,
 }
 
 /// A browser consumption choice, separate from Fetch's request mode and
@@ -431,6 +436,9 @@ impl Default for WebRequestOptions {
             history_navigation: false,
             replaces_client_id: String::new(),
             response_body: ResponseBodyPolicy::default(),
+            embedder_policy: Default::default(),
+            container: None,
+            omit_no_cors_credentials: false,
         }
     }
 }
@@ -868,6 +876,9 @@ pub struct InternalResponse {
     pub body: Option<Vec<u8>>,
     pub url_list: Vec<Url>,
     pub range_requested: bool,
+    /// Fetch #response-request-includes-credentials, preserved through
+    /// Response.clone(), Cache entries and service worker interception.
+    pub request_includes_credentials: bool,
 }
 
 impl Response {
@@ -896,6 +907,7 @@ impl Response {
             body: opaque.then(|| std::mem::take(&mut self.body)),
             url_list: vec![self.url.clone()],
             range_requested: false,
+            request_includes_credentials: true,
         }));
         if opaque {
             self.status = 0;
@@ -3584,6 +3596,12 @@ async fn fetch_redirecting_inner(
     let mut timing_allowed = client.is_some();
     let mut cross_origin_response = false;
     for redirect_count in 0..=MAX_REDIRECTS {
+        request.web.omit_no_cors_credentials = request.web.embedder_policy.omits_credentials(
+            client.as_ref(),
+            &request.url,
+            mode,
+            cross_origin_response,
+        );
         // Fetch #main-fetch checks CSP before the cache, service worker
         // or network on each hop. Redirect targets ignore only the path.
         if request
@@ -3735,12 +3753,25 @@ async fn fetch_redirecting_inner(
                 client,
                 &response,
                 mode == "no-cors" && cross_origin_response,
+                request.web.embedder_policy,
+                credentials_included(&request),
             ) {
                 return Err(TimedFetchError::network(
                     "Response blocked by Cross-Origin-Resource-Policy".into(),
                     navigation_start,
                 ));
             }
+        }
+        if request
+            .web
+            .container
+            .as_ref()
+            .is_some_and(|container| !container.permits_response(&response))
+        {
+            return Err(TimedFetchError::network(
+                "Frame navigation blocked by Cross-Origin-Resource-Policy".into(),
+                navigation_start,
+            ));
         }
         navigation_tao_values.push(
             response
@@ -3760,6 +3791,17 @@ async fn fetch_redirecting_inner(
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case("location"))
         {
+            if request
+                .web
+                .container
+                .as_ref()
+                .is_some_and(|container| !container.permits_document(&response))
+            {
+                return Err(TimedFetchError::network(
+                    "Frame navigation blocked by Cross-Origin-Embedder-Policy".into(),
+                    navigation_start,
+                ));
+            }
             let mut response = response;
             // Fetch #main-fetch, CSP3 #should-block-response. A service
             // worker can supply a different response URL without an HTTP
@@ -3831,6 +3873,7 @@ async fn fetch_redirecting_inner(
                 !from_service_worker,
             )?;
             if !from_service_worker && let Some(internal) = response.internal.as_mut() {
+                internal.request_includes_credentials = credentials_included(&request);
                 internal.range_requested = request
                     .headers
                     .iter()
@@ -3862,6 +3905,11 @@ async fn fetch_redirecting_inner(
             if let Some(client) = &response.service_client {
                 if mode == "navigate" {
                     client.client().set_document_origin(response.url.origin());
+                    let environment = client.client();
+                    environment.set_embedder_policy(cross_origin::EmbedderPolicy::obtain(
+                        &response.headers,
+                        environment.secure_context(),
+                    ));
                     // Admit only a known native top-level environment. An
                     // inert nested sheet can have a synthesized cookie client
                     // before its frame is attached and must not pick a cache
@@ -4200,6 +4248,9 @@ fn cors_safelisted_response_header(name: &str) -> bool {
 }
 
 fn credentials_included(request: &Request) -> bool {
+    if request.web.omit_no_cors_credentials {
+        return false;
+    }
     let Some(policy) = &request.fetch_policy else {
         return true;
     };
@@ -8192,6 +8243,13 @@ async fn execute_js_with_presentation(
             &response.url,
             traversable,
         );
+        if let Some(document) = &response.service_client {
+            let client = document.client();
+            client.set_embedder_policy(cross_origin::EmbedderPolicy::obtain(
+                &response.headers,
+                client.secure_context(),
+            ));
+        }
     }
     if let Some(blank) = history.as_ref().and_then(|h| h.blank(&response.url)) {
         response.referrer_policy = Some(blank.policy);
@@ -8200,6 +8258,7 @@ async fn execute_js_with_presentation(
             client.set_document_origin(blank.origin.clone());
             client.set_storage_key(blank.origin.ascii_serialization());
             client.set_secure_context(true);
+            client.set_embedder_policy(blank.embedder_policy);
         }
         for policy in &blank.policies {
             let name = if policy.report_only {
@@ -11430,6 +11489,7 @@ pub(crate) struct BlankDocument {
     pub creation: Url,
     pub origin: url::Origin,
     pub policy: crate::referrer_policy::ReferrerPolicy,
+    pub embedder_policy: cross_origin::EmbedderPolicy,
     pub policies: Vec<embedding::ContentPolicy>,
     pub source_id: u64,
     pub source_agent: u64,
@@ -11451,6 +11511,7 @@ pub(crate) fn blank_response(url: &Url) -> Response {
 /// of the replaced Document's content policies.
 #[derive(Debug)]
 pub(crate) struct ScriptDocument {
+    pub(crate) embedder_policy: cross_origin::EmbedderPolicy,
     pub(crate) html: String,
     pub(crate) policies: Vec<embedding::ContentPolicy>,
     pub(crate) referrer: String,
@@ -11469,6 +11530,7 @@ impl ScriptDocument {
             self.referrer.clone(),
             policy,
         );
+        self.embedder_policy.inherit_into(&mut response);
         for p in &self.policies {
             let header = if p.report_only {
                 "content-security-policy-report-only"
@@ -11509,6 +11571,7 @@ pub struct NavigationInitiator {
     /// The source Document's policy container referrer policy, which a local
     /// URL's Document inherits (#determine-navigation-params-policy-container).
     pub policy_container: crate::referrer_policy::ReferrerPolicy,
+    pub(crate) embedder_policy: cross_origin::EmbedderPolicy,
     /// URL #concept-url-blob-entry: the entry a `blob:` target's URL parse
     /// resolved, which the navigation fetch obtains (Fetch #scheme-fetch).
     pub blob: Option<std::sync::Arc<crate::blob_url_store::BlobUrlEntry>>,
@@ -11529,6 +11592,7 @@ impl NavigationInitiator {
             referrer: url.origin().is_tuple().then(|| url.clone()),
             referrer_policy: policy,
             policy_container: policy,
+            embedder_policy: Default::default(),
             blob: None,
         }
     }
@@ -11553,6 +11617,7 @@ impl NavigationInitiator {
             document_aborted: false,
             referrer_policy: crate::referrer_policy::ReferrerPolicy::NoReferrer,
             policy_container: entry.referrer_policy,
+            embedder_policy: Default::default(),
             blob: Some(entry),
         }
     }
@@ -11648,7 +11713,7 @@ pub fn blob_navigation_response(
             initiator.referrer_policy.determine(source, url)
         })
         .map_or_else(String::new, String::from);
-    Ok(local_navigation_response(
+    let mut response = local_navigation_response(
         url,
         content_type,
         body,
@@ -11656,7 +11721,11 @@ pub fn blob_navigation_response(
         initiator.map_or(entry.referrer_policy, |initiator| {
             initiator.policy_container
         }),
-    ))
+    );
+    if let Some(source) = initiator {
+        source.embedder_policy.inherit_into(&mut response);
+    }
+    Ok(response)
 }
 
 fn local_navigation_response(

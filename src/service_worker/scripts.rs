@@ -61,6 +61,9 @@ impl Script {
     pub(crate) fn content_policies(&self) -> Vec<crate::http::embedding::ContentPolicy> {
         crate::http::embedding::ContentPolicy::headers(&self.headers)
     }
+    pub(crate) fn embedder_policy(&self) -> crate::http::cross_origin::EmbedderPolicy {
+        crate::http::cross_origin::EmbedderPolicy::obtain(&self.headers, true)
+    }
     pub(crate) fn referrer_policy(&self) -> Option<ReferrerPolicy> {
         ReferrerPolicy::from_headers(&self.headers)
     }

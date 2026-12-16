@@ -54746,6 +54746,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // A cached response, as a Response object whose headers are immutable.
     function cacheResponse(record) {
+        // Service Workers #cache-matchall checks every opaque result
+        // against the caller's embedder policy before returning a list.
+        if (record.type === "opaque" && !nativeCache("permits", record.privateToken))
+            throw new TypeError("Cached response blocked by Cross-Origin-Resource-Policy");
         const urlList = isArray(record.urlList) ? record.urlList.slice()
             : record.url ? (record.redirected ? [record.url, record.url] : [record.url]) : [];
         // Older entries stored binary strings; entries use the engine's

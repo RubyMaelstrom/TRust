@@ -501,6 +501,7 @@ mod tests {
             policies: vec![],
             policy: Default::default(),
             source_id: 7,
+            embedder_policy: Default::default(),
             source_agent: 5,
         });
         let mut cursor = Cursor::default();

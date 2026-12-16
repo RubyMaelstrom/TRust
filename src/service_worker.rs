@@ -498,6 +498,7 @@ struct Controller {
 }
 
 struct ClientState {
+    embedder_policy: crate::http::cross_origin::EmbedderPolicy,
     document_url: Option<Url>,
     document_origin: Option<url::Origin>,
     storage_key: Option<String>,
@@ -791,6 +792,9 @@ impl DocumentClient {
         let secure = parent.secure_context();
         let navigation = secure && matches!(url.scheme(), "http" | "https");
         let client = registry.reserve_client_with_origin(key, url, origin, navigation)?;
+        if !navigation {
+            client.set_embedder_policy(parent.embedder_policy());
+        }
         client.set_secure_context(secure);
         client.set_local_file_access(local_file_access);
         client.configure(ClientKind::Window, window);
@@ -950,6 +954,7 @@ impl Client {
                     source_state.secure,
                     source_state.local_file_access,
                     source_state.http_cache_reload,
+                    source_state.embedder_policy,
                 )
             });
             drop(source_state);
@@ -957,7 +962,15 @@ impl Client {
             let previous = if state.discarded {
                 None
             } else {
-                if let Some((url, origin, key, secure, local_file_access, cache_reload)) = document
+                if let Some((
+                    url,
+                    origin,
+                    key,
+                    secure,
+                    local_file_access,
+                    cache_reload,
+                    embedder_policy,
+                )) = document
                 {
                     state.document_url = Some(url);
                     state.document_origin = Some(origin);
@@ -965,6 +978,7 @@ impl Client {
                     state.secure = secure;
                     state.local_file_access = local_file_access;
                     state.http_cache_reload = cache_reload;
+                    state.embedder_policy = embedder_policy;
                     state.execution_ready = false;
                 }
                 std::mem::replace(&mut state.controller, controller)
@@ -1108,6 +1122,14 @@ impl Client {
             notify(Notice::FocusWindow);
         }
     }
+    pub(crate) fn embedder_policy(&self) -> crate::http::cross_origin::EmbedderPolicy {
+        self.state.lock().unwrap().embedder_policy
+    }
+
+    pub(crate) fn set_embedder_policy(&self, policy: crate::http::cross_origin::EmbedderPolicy) {
+        self.state.lock().unwrap().embedder_policy = policy;
+    }
+
     pub(crate) fn secure_context(&self) -> bool {
         self.state.lock().unwrap().secure
     }
@@ -1649,6 +1671,7 @@ impl Registry {
             creation_order: self.revision(),
             registry: Arc::downgrade(self),
             state: Mutex::new(ClientState {
+                embedder_policy: Default::default(),
                 document_url: None,
                 document_origin: None,
                 storage_key: None,

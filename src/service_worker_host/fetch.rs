@@ -118,6 +118,9 @@ impl Context {
     /// Fetch #populate-request-from-client, before CORS/credential checks.
     /// Preserve the creation URL's referrer and navigation cookie flags.
     pub(crate) fn apply_client_origin(&self, request: &mut Request) {
+        if let Some(client) = self.client.as_ref() {
+            request.web.embedder_policy = client.embedder_policy();
+        }
         let creation = request
             .timing_client
             .as_ref()
@@ -717,6 +720,9 @@ fn response_head<'s>(
             body: None,
             url_list: urls.clone(),
             range_requested,
+            request_includes_credentials: private
+                .as_ref()
+                .is_none_or(|p| p.internal.request_includes_credentials),
         })),
         _ => None,
     };

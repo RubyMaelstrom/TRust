@@ -313,6 +313,9 @@ pub(super) fn child_document(
         return;
     };
     client.set_secure_context(secure);
+    if !navigation {
+        client.set_embedder_policy(owner.client().embedder_policy());
+    }
     client.set_local_file_access(local_file_access_for_context(state, context));
     if !navigation && client.origin().is_tuple() && client.origin() == owner.client().origin() {
         // SW #control-and-use-window-client: an initial local blank/srcdoc
@@ -786,6 +789,8 @@ impl Profile {
             name: String::new(),
             script_blob: None,
             local_policies: Vec::new(),
+            owner_embedder: Default::default(),
+            local_embedder: Default::default(),
             blobs: self.blobs.clone(),
             referrer_source: Some(version.environment.client.clone()),
             referrer_policy: version.root.referrer_policy().unwrap_or_default(),
@@ -1488,6 +1493,13 @@ fn initial_navigation<'s>(
             && creator.origin() == origin
         {
             client.inherit_controller(&creator);
+        }
+        if inherited {
+            let embedder = source.as_ref().map_or_else(
+                || environment_embedder_policy(state, parent),
+                |s| s.embedder_policy,
+            );
+            client.set_embedder_policy(embedder);
         }
         client.set_document_url(url.clone());
         client.set_local_file_access(local_file_access_for_context(state, context));

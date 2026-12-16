@@ -113,6 +113,7 @@ impl BlobUrlEntry {
 struct Stored {
     blob: Arc<BlobUrlEntry>,
     policies: Arc<[crate::http::embedding::ContentPolicy]>,
+    embedder_policy: crate::http::cross_origin::EmbedderPolicy,
 }
 
 /// One page's ownership shard of the user agent's blob URL store.
@@ -146,7 +147,7 @@ impl BlobUrlStore {
 
     /// #add-an-entry: `url` is a freshly generated blob URL (#unicodeBlobURL).
     pub fn add(&self, url: String, entry: BlobUrlEntry) {
-        self.add_with_policies(url, entry, Vec::new());
+        self.add_with_policies(url, entry, Vec::new(), Default::default());
     }
 
     pub(crate) fn add_with_policies(
@@ -154,12 +155,14 @@ impl BlobUrlStore {
         url: String,
         entry: BlobUrlEntry,
         policies: Vec<crate::http::embedding::ContentPolicy>,
+        embedder_policy: crate::http::cross_origin::EmbedderPolicy,
     ) {
         self.lock().insert(
             url,
             Stored {
                 blob: Arc::new(entry),
                 policies: policies.into(),
+                embedder_policy,
             },
         );
     }
@@ -216,10 +219,11 @@ impl BlobUrlStore {
     ) -> Option<(
         Arc<BlobUrlEntry>,
         Vec<crate::http::embedding::ContentPolicy>,
+        crate::http::cross_origin::EmbedderPolicy,
     )> {
         self.stored(url)
             .filter(|entry| entry.blob.storage_key == key)
-            .map(|entry| (entry.blob, entry.policies.to_vec()))
+            .map(|entry| (entry.blob, entry.policies.to_vec(), entry.embedder_policy))
     }
 
     fn stored(&self, url: &str) -> Option<Stored> {

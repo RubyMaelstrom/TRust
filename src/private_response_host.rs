@@ -302,6 +302,25 @@ pub(super) fn operation<'s>(
             .and_then(Weak::upgrade)
             .filter(|payload| payload.owner == key)
     };
+    if op == "permits" {
+        // Service Workers #cache-matchall. The calling global can have a
+        // different policy from the one under which the response was put.
+        let context = ctx.host_job_context();
+        let creation = request_client_url(ctx);
+        let allowed = payload.as_ref().is_some_and(|p| {
+            if p.internal.kind != "opaque" {
+                return true;
+            }
+            let state = ctx.host_mut::<HostState>().expect("private response host");
+            let client = request_origin_for_context(state, context, &creation);
+            crate::http::cross_origin::permits_internal(
+                &client,
+                &p.internal,
+                environment_embedder_policy(state, context),
+            )
+        });
+        return Ok(Value::Bool(allowed));
+    }
     if op == "abort" {
         if let Some(payload) = payload
             && let Some(body) = &payload.body

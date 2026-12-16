@@ -822,10 +822,18 @@ mod tests {
         let cached = select(&mut second, None, Some(false)).unwrap();
         let other = Url::parse("https://other.test").unwrap();
         assert!(!crate::http::cross_origin::permits_subresource(
-            &other, &cached, true
+            &other,
+            &cached,
+            true,
+            crate::http::cross_origin::EmbedderPolicy::UnsafeNone,
+            false
         ));
         assert!(crate::http::cross_origin::permits_subresource(
-            &other, &cached, false
+            &other,
+            &cached,
+            false,
+            crate::http::cross_origin::EmbedderPolicy::UnsafeNone,
+            false
         ));
     }
 

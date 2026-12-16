@@ -8333,6 +8333,79 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_origin_embedder_policy_follows_worker_sources_and_local_documents() {
+        // HTML #initialize-worker-policy-container, #run-a-worker.
+        // Constructor URL resolution precedes revocation of a creator's
+        // Blob URLs. A module and a classic script both use their response.
+        let remote = crate::http::referer_server::Server::start(|_| {
+            ("text/plain".into(), String::new(), b"ok".to_vec())
+        })
+        .await;
+        let worker = format!(
+            r#"fetch("{}/request",{{mode:"no-cors"}})
+            .then(()=>postMessage("allowed"),()=>postMessage("blocked"));"#,
+            remote.base
+        );
+        let server = crate::http::referer_server::Server::start(move |path| {
+            const POLICY:&str = "Cross-Origin-Embedder-Policy: require-corp\r\n";
+            let (mime, fields, body) = match path {
+                "/none" | "/require" => ("text/html",
+                    if path == "/none" { "" } else { POLICY },
+                    r#"<!doctype html><body><script>
+                        const workers = [];
+                        function run(src, type = "classic") {
+                            return new Promise(resolve => {
+                                const w = new Worker(src,{type});
+                                workers.push(w);
+                                w.onerror = e => { e.preventDefault(); resolve("error"); };
+                                w.onmessage = e => resolve(e.data);
+                            });
+                        }
+                        const fromFrame = new Promise(resolve => {
+                            const frame = document.createElement("iframe");
+                            addEventListener("message", e => {
+                                if (e.source !== frame.contentWindow) return;
+                                resolve(run(e.data));
+                                frame.remove();
+                            });
+                            frame.src = "/creator";
+                            document.body.append(frame);
+                        });
+                        Promise.all([run("/plain.js"),run("/enforced.js"),
+                            run("/enforced.js","module"),fromFrame]).then(values=>{
+                            for(const w of workers) w.terminate();
+                            fetch("/result"+location.pathname+"/"+values.join("-"));
+                        });
+                    </script>"#.to_string()),
+                "/creator" => ("text/html", POLICY, format!(r#"<!doctype html><script>
+                    parent.postMessage(URL.createObjectURL(new Blob([{}],{{type:"text/javascript"}})),"*");
+                </script>"#, serde_json::to_string(&worker).unwrap())),
+                "/plain.js" => ("text/javascript", "", worker.clone()),
+                "/enforced.js" => ("text/javascript", POLICY, worker.clone()),
+                _ => ("text/plain","",String::new()),
+            };
+            (mime.into(),fields.into(),body.into_bytes())
+        }).await;
+        for (page, plain) in [("none", "allowed"), ("require", "error")] {
+            let viewport = CssSize::new(800., 600.);
+            let mut browser = BrowserController::new(Handle::current(), || {}, viewport);
+            browser.handle_action(UserAction::Navigate(format!("{}/{page}", server.base)));
+            let prefix = format!("/result/{page}/");
+            let result = observe_browser(&mut browser, "worker policy results", |_| {
+                server
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(url, _)| url.strip_prefix(&prefix).map(str::to_owned))
+            })
+            .await;
+            assert_eq!(result, format!("{plain}-blocked-blocked-blocked"), "{page}");
+            browser.close();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn service_worker_forwarded_navigation_keeps_url_and_commits_response_origin() {
         // HTML #initialise-the-document-object / #determining-the-origin:
         // creation URL comes from the request, origin from the response.

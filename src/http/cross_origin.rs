@@ -6,6 +6,125 @@
 use super::{Response, header_list_get, same_origin, site_domain};
 use url::{Host, Url};
 
+/// HTML #obtain-an-embedder-policy. Only the enforced value is used
+/// for the Fetch checks. A report-only header cannot grant isolation
+/// or change the credentials sent by a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EmbedderPolicy {
+    #[default]
+    UnsafeNone,
+    RequireCorp,
+    Credentialless,
+}
+
+pub(super) fn token(headers: &[(String, String)], name: &str) -> Option<sfv::Item> {
+    // Fetch #concept-header-list-get-structured-header, RFC 9651 §4.2.3.
+    // Parsing the entire Item rejects a second value or invalid parameter.
+    let item: sfv::Item = sfv::Parser::new(header_list_get(headers, name)?.as_ref())
+        .parse()
+        .ok()?;
+    item.bare_item.as_token()?;
+    Some(item)
+}
+
+impl EmbedderPolicy {
+    pub(crate) fn obtain(headers: &[(String, String)], secure: bool) -> Self {
+        if !secure {
+            return Self::UnsafeNone;
+        }
+        match token(headers, "cross-origin-embedder-policy")
+            .as_ref()
+            .and_then(|item| item.bare_item.as_token())
+            .map(|t| t.as_str())
+        {
+            Some("require-corp") => Self::RequireCorp,
+            Some("credentialless") => Self::Credentialless,
+            _ => Self::UnsafeNone,
+        }
+    }
+
+    /// HTML #determine-navigation-params-policy-container. Like CSP,
+    /// carry the inherited policy on a synthetic document response,
+    /// independently of its local URL's origin.
+    pub(super) fn inherit_into(self, response: &mut Response) {
+        let value = match self {
+            Self::RequireCorp => "require-corp",
+            Self::Credentialless => "credentialless",
+            Self::UnsafeNone => return,
+        };
+        response
+            .headers
+            .push(("cross-origin-embedder-policy".into(), value.into()));
+    }
+
+    pub(crate) fn compatible(self) -> bool {
+        self != Self::UnsafeNone
+    }
+
+    /// Fetch #cross-origin-embedder-policy-allows-credentials.
+    /// Once a redirect has crossed origins, returning to the original
+    /// origin does not restore the request's credentials.
+    pub(super) fn omits_credentials(
+        self,
+        client: Option<&Url>,
+        target: &Url,
+        mode: &str,
+        crossed: bool,
+    ) -> bool {
+        self == Self::Credentialless
+            && mode == "no-cors"
+            && client.is_some_and(|client| crossed || !same_origin(client, target))
+    }
+}
+
+/// HTML #create-navigation-params-by-fetching. Nested navigation checks
+/// always use the container's policy and origin. Its initiator can be
+/// a different Window, including the navigating frame itself.
+#[derive(Clone, Debug)]
+pub(crate) struct Container {
+    origin: Url,
+    policy: EmbedderPolicy,
+    secure: bool,
+}
+
+impl Container {
+    pub(crate) fn snapshot(
+        client: &crate::service_worker::Client,
+        origin: &Url,
+    ) -> Option<Box<Self>> {
+        let policy = client.embedder_policy();
+        policy.compatible().then(|| {
+            Box::new(Self {
+                origin: origin.clone(),
+                policy,
+                secure: client.secure_context(),
+            })
+        })
+    }
+
+    pub(super) fn permits_response(&self, response: &Response) -> bool {
+        !matches!(response.url.scheme(), "http" | "https")
+            || permits(
+                &self.origin,
+                &response.url,
+                &response.headers,
+                self.policy,
+                true,
+            )
+    }
+
+    /// HTML #check-a-navigation-response's-adherence-to-its-embedder-policy.
+    pub(super) fn permits_document(&self, response: &Response) -> bool {
+        matches!(response.status, 204 | 205)
+            || crate::download::response_is_attachment(response)
+            || EmbedderPolicy::obtain(
+                &response.headers,
+                self.secure && super::potentially_trustworthy(&response.url),
+            )
+            .compatible()
+    }
+}
+
 pub(super) fn same_site_hosts<S: AsRef<str> + PartialEq>(a: &Host<S>, b: &Host<S>) -> bool {
     match (a, b) {
         (Host::Domain(a), Host::Domain(b)) => site_domain(a.as_ref()) == site_domain(b.as_ref()),
@@ -16,18 +135,54 @@ pub(super) fn same_site_hosts<S: AsRef<str> + PartialEq>(a: &Host<S>, b: &Host<S
 /// Fetch #http-fetch. An intercepted response can be opaque even if
 /// the original URL had the client's origin. Test its internal URL and
 /// headers before exposing any part of it to the resource consumer.
-pub(super) fn permits_subresource(client: &Url, response: &Response, opaque: bool) -> bool {
+pub(super) fn permits_subresource(
+    client: &Url,
+    response: &Response,
+    opaque: bool,
+    embedder: EmbedderPolicy,
+    credentials: bool,
+) -> bool {
     let internal = response.internal.as_deref();
     if !opaque && internal.is_none_or(|i| i.kind != "opaque") {
         return true;
     }
-    let (target, headers) = internal.map_or((&response.url, &response.headers), |i| {
-        (i.url_list.last().unwrap_or(&response.url), &i.headers)
-    });
-    permits(client, target, headers)
+    if let Some(inner) = internal {
+        // The intercepted request might be same-origin and credentialed
+        // even though the worker fetched this response without credentials.
+        return permits_internal(client, inner, embedder);
+    }
+    permits(
+        client,
+        &response.url,
+        &response.headers,
+        embedder,
+        credentials,
+    )
 }
 
-fn permits(client: &Url, target: &Url, headers: &[(String, String)]) -> bool {
+pub(crate) fn permits_internal(
+    client: &Url,
+    response: &super::InternalResponse,
+    embedder: EmbedderPolicy,
+) -> bool {
+    response.url_list.last().is_some_and(|target| {
+        permits(
+            client,
+            target,
+            &response.headers,
+            embedder,
+            response.request_includes_credentials,
+        )
+    })
+}
+
+fn permits(
+    client: &Url,
+    target: &Url,
+    headers: &[(String, String)],
+    embedder: EmbedderPolicy,
+    credentials_or_navigation: bool,
+) -> bool {
     // This is a case-sensitive field value, not a token list or a
     // structured field. Duplicate lines combine into an invalid value.
     match header_list_get(headers, "cross-origin-resource-policy").as_deref() {
@@ -41,6 +196,12 @@ fn permits(client: &Url, target: &Url, headers: &[(String, String)]) -> bool {
                     .zip(target.host())
                     .is_some_and(|(a, b)| same_site_hosts(&a, &b))
         }
+        Some("cross-origin") => true,
+        _ if embedder == EmbedderPolicy::RequireCorp
+            || (embedder == EmbedderPolicy::Credentialless && credentials_or_navigation) =>
+        {
+            same_origin(client, target)
+        }
         _ => true,
     }
 }
@@ -49,6 +210,73 @@ fn permits(client: &Url, target: &Url, headers: &[(String, String)]) -> bool {
 mod tests {
     use super::*;
     use crate::http::{Request, fetch_script, referer_server::Server, set_fetch_metadata};
+
+    fn without_embedder(client: &Url, target: &Url, headers: &[(String, String)]) -> bool {
+        permits(client, target, headers, EmbedderPolicy::UnsafeNone, false)
+    }
+
+    #[test]
+    fn cross_origin_embedder_policy_uses_structured_tokens_only_in_secure_contexts() {
+        let field = |s: &str| ("Cross-Origin-Embedder-Policy".into(), s.to_owned());
+        let enforced = [field(r#"require-corp;report-to="default""#)];
+        assert_eq!(
+            EmbedderPolicy::obtain(&enforced, true),
+            EmbedderPolicy::RequireCorp
+        );
+        assert_eq!(
+            EmbedderPolicy::obtain(&enforced, false),
+            EmbedderPolicy::UnsafeNone
+        );
+        for value in [
+            "REQUIRE-CORP",
+            r#""require-corp""#,
+            "require-corp;bad=",
+            "require-corp, credentialless",
+        ] {
+            assert!(
+                !EmbedderPolicy::obtain(&[field(value)], true).compatible(),
+                "{value}"
+            );
+        }
+        assert!(
+            !EmbedderPolicy::obtain(&[field("require-corp"), field("require-corp")], true)
+                .compatible()
+        );
+        assert!(
+            !EmbedderPolicy::obtain(
+                &[(
+                    "cross-origin-embedder-policy-report-only".into(),
+                    "require-corp".into()
+                )],
+                true
+            )
+            .compatible()
+        );
+        assert_eq!(
+            EmbedderPolicy::obtain(&[field("credentialless")], true),
+            EmbedderPolicy::Credentialless
+        );
+    }
+
+    #[test]
+    fn cross_origin_embedder_policy_checks_credentialless_redirects_and_explicit_policies() {
+        let a = url("https://example.test");
+        let b = url("https://x.example.test");
+        let policy = EmbedderPolicy::Credentialless;
+        assert!(policy.omits_credentials(Some(&a), &b, "no-cors", false));
+        assert!(policy.omits_credentials(Some(&a), &a, "no-cors", true));
+        assert!(!policy.omits_credentials(Some(&a), &a, "no-cors", false));
+        assert!(!policy.omits_credentials(Some(&a), &b, "cors", false));
+        assert!(!policy.omits_credentials(Some(&a), &b, "navigate", false));
+        let same = [("cross-origin-resource-policy".into(), "same-origin".into())];
+        let cross = [("cross-origin-resource-policy".into(), "cross-origin".into())];
+        assert!(!permits(&a, &b, &[], EmbedderPolicy::RequireCorp, false));
+        assert!(permits(&a, &b, &cross, EmbedderPolicy::RequireCorp, true));
+        assert!(permits(&a, &b, &[], policy, false));
+        assert!(!permits(&a, &b, &same, policy, false));
+        assert!(!permits(&a, &b, &[], policy, true));
+        assert!(permits(&a, &a, &[], policy, true));
+    }
 
     fn url(value: &str) -> Url {
         Url::parse(value).unwrap()
@@ -61,24 +289,32 @@ mod tests {
         let http = url("http://a.example.org/");
         let field = |value: &str| ("Cross-Origin-Resource-Policy".to_owned(), value.to_owned());
         let protected = [field("same-origin")];
-        assert!(permits(&a, &a, &protected));
-        assert!(!permits(&a, &url("https://a.example.org:8000"), &protected));
+        assert!(without_embedder(&a, &a, &protected));
+        assert!(!without_embedder(
+            &a,
+            &url("https://a.example.org:8000"),
+            &protected
+        ));
         let by_site = [field("same-site")];
-        assert!(permits(&a, &host, &by_site));
-        assert!(!permits(&http, &host, &by_site));
-        assert!(permits(&a, &http, &by_site));
-        assert!(!permits(&a, &url("https://example.org."), &by_site));
-        assert!(!permits(
+        assert!(without_embedder(&a, &host, &by_site));
+        assert!(!without_embedder(&http, &host, &by_site));
+        assert!(without_embedder(&a, &http, &by_site));
+        assert!(!without_embedder(
+            &a,
+            &url("https://example.org."),
+            &by_site
+        ));
+        assert!(!without_embedder(
             &url("https://one.github.io"),
             &url("https://two.github.io"),
             &by_site
         ));
-        assert!(permits(
+        assert!(without_embedder(
             &url("http://[::1]:77"),
             &url("http://[::1]:78"),
             &by_site
         ));
-        assert!(!permits(
+        assert!(!without_embedder(
             &url("http://127.0.0.1"),
             &url("http://127.0.0.2"),
             &by_site
@@ -90,9 +326,9 @@ mod tests {
             "same-site;foo",
             "\"same-origin\"",
         ] {
-            assert!(permits(&a, &host, &[field(invalid)]));
+            assert!(without_embedder(&a, &host, &[field(invalid)]));
         }
-        assert!(permits(
+        assert!(without_embedder(
             &a,
             &host,
             &[field("same-origin"), field("same-origin")]
@@ -109,7 +345,25 @@ mod tests {
         reply.filter("opaque");
         reply.internal.as_mut().unwrap().url_list =
             vec![client.clone(), url("https://example.net/b")];
-        assert!(!permits_subresource(&client, &reply, false));
+        assert!(!permits_subresource(
+            &client,
+            &reply,
+            false,
+            EmbedderPolicy::UnsafeNone,
+            false
+        ));
+        let internal = reply.internal.as_mut().unwrap();
+        internal.headers.clear();
+        let policy = EmbedderPolicy::Credentialless;
+        assert!(!permits_internal(&client, internal, policy));
+        internal.request_includes_credentials = false;
+        assert!(permits_internal(&client, internal, policy));
+        assert!(!permits_internal(
+            &client,
+            internal,
+            EmbedderPolicy::RequireCorp
+        ));
+        assert!(permits_subresource(&client, &reply, false, policy, true));
     }
 
     #[tokio::test]

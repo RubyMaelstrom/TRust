@@ -9,6 +9,9 @@ use url::{Host, Origin};
 struct Domain {
     value: Rc<RefCell<Option<Host>>>,
     sandboxed: bool,
+    /// HTML #evaluate-a-javascript:-url carries the target Document's
+    /// policy container through the retirement of its old settings.
+    script_embedder: Option<EmbedderPolicy>,
 }
 
 /// No map allocation for a page without nested, inherited or relaxed origins.
@@ -28,6 +31,7 @@ pub(super) struct BlankSource {
     pub(super) origin: Origin,
     pub(super) creation: url::Url,
     pub(super) policy: crate::referrer_policy::ReferrerPolicy,
+    pub(super) embedder_policy: EmbedderPolicy,
     pub(super) policies: Vec<crate::http::embedding::ContentPolicy>,
     domain: Rc<RefCell<Option<Host>>>,
 }
@@ -59,6 +63,7 @@ pub(super) fn snapshot(state: &mut HostState, source: u64, owner: WeakHandle) ->
             .unwrap_or(&state.base)
             .clone(),
         policy: environment_referrer_policy(state, source),
+        embedder_policy: environment_embedder_policy(state, source),
         policies,
         domain: state
             .domains
@@ -88,6 +93,10 @@ impl Domains {
 
     pub(super) fn sweep(&mut self) {
         self.sources.retain(|_, (token, _)| !token.is_cleared());
+    }
+
+    pub(super) fn take_script_embedder(&mut self, context: u64) -> Option<EmbedderPolicy> {
+        self.documents.get_mut(&context)?.script_embedder.take()
     }
 
     pub(super) fn inherit(&mut self, context: u64, source: &BlankSource) {
@@ -145,7 +154,14 @@ impl Domains {
             } else {
                 Rc::default()
             };
-            self.documents.insert(context, Domain { value, sandboxed });
+            self.documents.insert(
+                context,
+                Domain {
+                    value,
+                    sandboxed,
+                    script_embedder: None,
+                },
+            );
         }
     }
 }
@@ -195,6 +211,13 @@ pub(super) fn prepare_script_origin(state: &mut HostState, target: u64, next: u6
         .get(&target)
         .is_some_and(|d| d.sandboxed);
     state.domains.attach(next, source, true, sandboxed);
+    let policy = environment_embedder_policy(state, target);
+    state
+        .domains
+        .documents
+        .entry(next)
+        .or_default()
+        .script_embedder = Some(policy);
     state.realm_origins.insert(next, origin);
 }
 
