@@ -193,7 +193,7 @@ impl VideoSink {
         self.changed.notify_all();
     }
 
-    fn wake_control(&self) {
+    pub(super) fn wake_control(&self) {
         let (flag, condvar) = &*self.need_data;
         *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
         condvar.notify_all();

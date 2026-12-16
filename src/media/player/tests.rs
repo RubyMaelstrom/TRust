@@ -264,3 +264,75 @@ fn cue_deadline_waits_for_playback_then_fires_once_and_can_be_replaced() {
         .collect();
     assert!(matches!(&times[..], [t] if *t >= 90_000), "{times:?}");
 }
+
+#[test]
+fn paused_video_only_seek_prerolls_more_than_one_packet_queue() {
+    // One small independently-decodable frame repeated on a longer
+    // timeline. The demuxer always seeks to the first frame. The decoder
+    // consumes several queues of packets with no presentation to wake
+    // the control loop. No audio sink, playback timer or interaction.
+    struct LongPreroll {
+        tracks: Vec<TrackInfo>,
+        sample: Packet,
+        position: Micros,
+    }
+    impl Demuxer for LongPreroll {
+        fn tracks(&self) -> &[TrackInfo] {
+            &self.tracks
+        }
+        fn duration(&self) -> Option<Micros> {
+            Some(2_000_000)
+        }
+        fn seekable(&self) -> bool {
+            true
+        }
+        fn seek(&mut self, _: Micros) -> Result<Micros, demux::Error> {
+            self.position = 0;
+            Ok(0)
+        }
+        fn read(&mut self, _: u32) -> Result<Option<Packet>, demux::Error> {
+            if self.position >= 2_000_000 {
+                return Ok(None);
+            }
+            let mut packet = self.sample.clone();
+            packet.pts = self.position;
+            packet.dts = self.position;
+            packet.duration = 20_000;
+            self.position += packet.duration;
+            Ok(Some(packet))
+        }
+    }
+    let mut source = demux::open(Box::new(MemorySource::new(fixture("av1.mp4"))), None).unwrap();
+    let tracks = source.tracks().to_vec();
+    let sample = source.read(tracks[0].id).unwrap().unwrap();
+    assert!(sample.keyframe);
+    let (sender, receiver) = channel();
+    let player = Player::new(
+        Input::Demuxer(Box::new(LongPreroll {
+            tracks,
+            sample,
+            position: 0,
+        })),
+        Options {
+            audio: AudioMode::Silent,
+        },
+        move |event| {
+            let _ = sender.send(event);
+        },
+    );
+    let mut seen = Vec::new();
+    wait_for(&receiver, &mut seen, Duration::from_secs(10), |e| {
+        matches!(
+            e,
+            Event::ReadyState(ReadyState::FutureData | ReadyState::EnoughData)
+        )
+    });
+    for target in [1_605_000, 825_000, 1_905_000] {
+        player.seek(target, false);
+        wait_for(&receiver, &mut seen, Duration::from_secs(10), |e| {
+            *e == Event::SeekDone(target)
+        });
+        let frame = player.surface().current().unwrap().0;
+        assert_eq!(frame.pts, target / 20_000 * 20_000);
+    }
+}

@@ -394,8 +394,17 @@ fn video_thread(
                 need_keyframe = false;
             }
             VideoMessage::Packet(generation_of_packet, packet) => {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                if generation_of_packet != current {
+                // HTML #seeking: reaching the target can require many
+                // packets without showing a frame. A paused, video-only
+                // player has no other wakeup while discarding preroll.
+                // Refill at low water, and when a short batch runs dry
+                // (including a channel also carrying flush messages).
+                let queued = in_flight.fetch_sub(1, Ordering::AcqRel) - 1;
+                if queued == VIDEO_PACKETS / 2 || queued == 0 {
+                    sink.wake_control();
+                }
+                if generation_of_packet != current || generation.load(Ordering::Acquire) != current
+                {
                     continue;
                 }
                 if need_keyframe && !packet.keyframe {
