@@ -27,6 +27,7 @@ pub(crate) enum Effect {
     StyleClosed(NodeId),
     MediaCreated(NodeId),
     MediaClosed(NodeId),
+    SlotChange,
     Mutation(Mutation),
     CustomInserted(NodeId),
     FormId(NodeId),

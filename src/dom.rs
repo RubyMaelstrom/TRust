@@ -30040,7 +30040,8 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                     return;
                 }
                 self.inherit_new_child_registry(dom, n, parent);
-                if dom.nodes[n].parent.is_some() {
+                let old_parent = dom.nodes[n].parent;
+                if old_parent.is_some() {
                     self.record_child(dom, n, false);
                     self.fragment_reaction(dom, n, false);
                 }
@@ -30049,6 +30050,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                 } else {
                     dom.append(parent, n);
                 }
+                if let Some(old) = old_parent {
+                    self.parser_slot_change(dom, old, n, false);
+                }
+                self.parser_slot_change(dom, parent, n, true);
                 self.record_child(dom, n, true);
                 if dom.tag_name(n) == Some("script")
                     && matches!(dom.namespace_uri(n), Some(HTML_NAMESPACE | SVG_NAMESPACE))
@@ -30158,6 +30163,35 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             }));
     }
 
+    // DOM #concept-node-insert and #concept-node-remove. Parser
+    // insertions can affect a shadow root created by a constructor
+    // or connectedCallback before any light children were available.
+    // Check only a host, changed fallback content, or a subtree which
+    // may itself carry slots. Ordinary leaves need no tree-scope walk.
+    fn parser_slot_change(&self, dom: &mut Dom, parent: NodeId, node: NodeId, added: bool) {
+        if dom.shadow_hosts.is_empty() {
+            return;
+        }
+        let may_have_slots =
+            dom.nodes[node].first_child.is_some() || dom.tag_name(node) == Some("slot");
+        if !may_have_slots
+            && dom.tag_name(parent) != Some("slot")
+            && dom.shadow_root(parent).is_none()
+        {
+            return;
+        }
+        let mut changed = dom.slot_mutation_check(parent, true);
+        if !added && may_have_slots {
+            changed |= dom.slot_mutation_check(node, false);
+        }
+        if changed && let Some(effects) = &self.live_effects {
+            effects
+                .items
+                .borrow_mut()
+                .push(html_parser::Effect::SlotChange);
+        }
+    }
+
     fn record_child(&self, dom: &Dom, node: NodeId, added: bool) {
         let relevant = if added {
             self.observing(html_parser::CHILD_LIST)
@@ -30198,7 +30232,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         }
     }
 
-    fn record_new_text(&self, dom: &Dom, node: NodeId) {
+    fn record_new_text(&self, dom: &mut Dom, node: NodeId) {
+        if let Some(parent) = dom.nodes[node].parent {
+            self.parser_slot_change(dom, parent, node, true);
+        }
         self.record_child(dom, node, true);
         if let Some(effects) = &self.live_effects {
             effects.pending_text.set(Some(node));
@@ -30627,7 +30664,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
             self.flush_pending_text_record();
             self.record_child(&dom, *target, false);
             self.fragment_reaction(&dom, *target, false);
-            dom.detach(*target);
+            if let Some(old) = dom.nodes[*target].parent {
+                dom.detach(*target);
+                self.parser_slot_change(&mut dom, old, *target, false);
+            }
         } else {
             dom.parser_detach(*target);
         }
@@ -30651,6 +30691,8 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
                 self.record_child(&dom, child, false);
                 self.fragment_reaction(&dom, child, false);
                 dom.append(*new_parent, child);
+                self.parser_slot_change(&mut dom, *node, child, false);
+                self.parser_slot_change(&mut dom, *new_parent, child, true);
                 self.record_child(&dom, child, true);
                 self.inserted(&dom, child);
             } else {

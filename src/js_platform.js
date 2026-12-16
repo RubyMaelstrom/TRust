@@ -24299,6 +24299,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function slotNoteNativeSignals() {
         if (__dom_slot_signals(false)) moEnqueue();
     }
+    trust.parserSlotChange = slotSignalled;
     function takeSlotSignals() {
         return __dom_slot_signals(false) ? __dom_slot_signals(true) : null;
     }

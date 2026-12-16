@@ -18558,6 +18558,54 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn live_parser_signals_slots_created_before_their_light_children() {
+            // DOM #concept-node-insert steps 7.4-6 and #notify-mutation-observers.
+            let html = r#"<!doctype html><output></output><script>
+                const changes = [];
+                function listen(host) {
+                    const root = host.attachShadow({mode:"open"});
+                    root.innerHTML='<slot></slot><slot name="n"></slot>';
+                    root.addEventListener('slotchange', e => {
+                        changes.push(host.id + e.target.name + e.target.assignedNodes().length);
+                    });
+                }
+                customElements.define("x-a", class extends HTMLElement {
+                    constructor() { super(); listen(this); }
+                });
+                customElements.define("x-b", class extends HTMLElement {
+                    connectedCallback() { listen(this); }
+                });
+                </script><x-a id="a">text<b></b><i slot="n"></i></x-a><x-b id="b">text</x-b><script>
+                document.querySelector('output').textContent=changes.join('|')+'|done';
+                </script>"#;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.into(),
+                PageEnv::bare(DEFAULT_URL),
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains("|done</output>") =>
+                        {
+                            return html;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("no parser result")
+            })
+            .await
+            .unwrap();
+            assert!(result.contains(">a2|an1|b1|done</output>"), "{result}");
+        }
+
+        #[tokio::test]
         async fn parser_custom_element_checkpoint_precedes_validation_only_on_an_empty_stack() {
             let html = r#"<!doctype html><output></output><script>
                 const log = [];

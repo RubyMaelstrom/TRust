@@ -516,7 +516,7 @@ impl BufferedParser {
             let mut nodes = HashSet::new();
             for effect in &effects {
                 match effect {
-                    Effect::Base | Effect::MetaRefresh(_) => {}
+                    Effect::Base | Effect::MetaRefresh(_) | Effect::SlotChange => {}
                     Effect::Link(node)
                     | Effect::Details(node)
                     | Effect::SelectInserted(node)
@@ -575,6 +575,7 @@ impl BufferedParser {
                 && !matches!(
                     effect,
                     Effect::Mutation(_)
+                        | Effect::SlotChange
                         | Effect::SelectInserted(_)
                         | Effect::SelectParsed(..)
                         | Effect::Details(_)
@@ -585,6 +586,9 @@ impl BufferedParser {
                 continue;
             }
             match effect {
+                Effect::SlotChange => {
+                    let _ = host_call_trust(ctx, "parserSlotChange", &[]);
+                }
                 Effect::Mutation(mutation) => deliver_mutation(ctx, mutation),
                 Effect::PatchRemove(ids) => {
                     let removed = host_ids_array(ctx, ids);
