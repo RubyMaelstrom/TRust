@@ -5889,7 +5889,7 @@ impl App {
         }
         // Images open the viewer. The sniff fallback covers servers
         // that serve pixels as octet-stream (or with no type at all).
-        if media.starts_with("image/")
+        if (response.rendered.is_none() && media.starts_with("image/"))
             || (media == "application/octet-stream" && img::sniff(&response.body).is_some())
         {
             http::settle_aborted_navigation(&mut response, self.current_service_client().as_ref());

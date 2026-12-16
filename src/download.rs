@@ -293,8 +293,8 @@ pub fn response_needs_download(response: &http::Response, supports_images: bool)
 }
 
 /// Types for which TRust has a safe top-level presentation model. HTML's
-/// "loading a document" algorithm treats JavaScript, JSON, CSS, plain text,
-/// VTT and XML as text/XML documents; TRust displays their source as text.
+/// "loading a document" routes XML MIME types to the XML parser. JavaScript,
+/// JSON, CSS, plain text and WebVTT have text document presentations.
 pub fn mime_is_renderable(mime: &str, supports_images: bool) -> bool {
     let essence = essence(mime);
     essence == "text/html"

@@ -1306,6 +1306,13 @@ pub fn render_html_for_environment(
 /// image scheduler. The original response URL remains the document URL.
 pub fn image_navigation_response(mut response: Response, mime: &str) -> Response {
     let essence = mime.split(';').next().unwrap_or("image/*").trim();
+    // HTML #loading-a-document and SVG 2 #processing-modes. A direct
+    // SVG navigation creates an XML document. Only image consumers
+    // (such as <img> and CSS) use the script-free SVG image decoder.
+    if essence.eq_ignore_ascii_case("image/svg+xml") {
+        response.content_type = mime.to_owned();
+        return response;
+    }
     let data_url = format!(
         "data:{essence};base64,{}",
         crate::img::base64_encode(&response.body)
@@ -8149,7 +8156,10 @@ async fn execute_js_with_presentation(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !(media == "text/html" || media == "application/xhtml+xml") {
+    // HTML #read-xml. Keep a document's XML namespace, encoding,
+    // parser and script boundary together throughout navigation.
+    let xml = crate::js::is_xml_mime_type(&media);
+    if media != "text/html" && !xml {
         return response;
     }
     // A Document owns its environment independently of the optional JS actor.
@@ -8214,7 +8224,7 @@ async fn execute_js_with_presentation(
     // initialization as for the streaming path.
     let policy_sensitive = may_have_policy_pragma(&html)
         || (static_policy.is_some() && discovered_resources.is_none());
-    let parse_live = media == "application/xhtml+xml"
+    let parse_live = xml
         || policy_sensitive
         || contains_start_tag_prefix(&html, b"script")
         || traversable.popup_sandbox.bits() != 0
@@ -15592,6 +15602,39 @@ mod tests {
             assert!(head.starts_with("get /"), "unexpected preflight: {head}");
             assert!(head.contains("referer: http://127.0.0.1:1/\r\n"), "{head}");
             assert!(!head.contains("access-control-request-headers:"), "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_svg_preserves_xml_script_timing_and_response_policy() {
+        let source = r##"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"
+          width="110" height="80"><rect id="box" width="110" height="80" fill="#982315"/>
+          <script><![CDATA[
+            if (document.contentType === 'image/svg+xml' &&
+                document.documentElement.namespaceURI === 'http://www.w3.org/2000/svg' &&
+                !document.getElementById('later'))
+                document.getElementById('box').setAttribute('fill','#234567');
+          ]]></script><g id="later"/></svg>"##;
+        for blocked in [false, true] {
+            let mut response = refresh_response("https://example.test/chart.svg", source);
+            if blocked {
+                response
+                    .headers
+                    .push(("Content-Security-Policy".into(), "script-src 'none'".into()));
+            }
+            let response = image_navigation_response(response, "image/svg+xml; charset=utf-8");
+            assert_eq!(response.body, source.as_bytes());
+            let response = execute_js(response, (440, 320), (1, 1), Default::default()).await;
+            let page = response.rendered.as_ref().expect("SVG document layout");
+            let svg = page
+                .image_urls
+                .iter()
+                .find_map(|url| crate::img::decode_data_url(url))
+                .unwrap();
+            let image = String::from_utf8(svg).unwrap();
+            let fill = if blocked { "#982315" } else { "#234567" };
+            assert!(image.contains(fill), "{image}");
+            assert!(!image.contains("<script"));
         }
     }
 
