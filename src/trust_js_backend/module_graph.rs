@@ -113,9 +113,9 @@ impl DynamicRequest {
         referrer: &str,
         kind: Option<&str>,
         policy: Fetch,
-    ) -> Option<Self> {
+    ) -> Result<Self, ModuleFailure> {
         let loader = Loader {
-            network: loader.network.clone()?,
+            network: loader.network.clone().ok_or(ModuleFailure::Fetch)?,
             env: loader.environment.clone(),
             map: loader.import_map.clone(),
             cookie_context: loader.cookie_context.clone(),
@@ -125,22 +125,22 @@ impl DynamicRequest {
         let base = Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
         let (url, integrity) = {
             let mut map = loader.map.lock().unwrap_or_else(|e| e.into_inner());
-            let url = map.resolve(specifier, &base)?;
+            let url = map
+                .resolve(specifier, &base)
+                .ok_or(ModuleFailure::Resolve)?;
             let integrity = map.integrity(&url).to_owned();
             (url, integrity)
         };
         if kind.is_some_and(|k| !matches!(k, "json" | "css" | "text")) {
-            return None;
+            return Err(ModuleFailure::Resolve);
         }
-        let started = loader
-            .start(Request {
-                key: (url, kind.map(str::to_owned)),
-                policy: loader.policy.clone(),
-                base,
-                integrity,
-            })
-            .ok()?;
-        Some(Self { loader, started })
+        let started = loader.start(Request {
+            key: (url, kind.map(str::to_owned)),
+            policy: loader.policy.clone(),
+            base,
+            integrity,
+        })?;
+        Ok(Self { loader, started })
     }
 
     async fn complete(mut self) -> Option<Box<DynamicResult>> {
@@ -420,7 +420,15 @@ impl Pending {
                 &decoded
             }
         };
-        let requests = ctx.prepare_module_requests(&key, name, source);
+        let line = if external {
+            0
+        } else {
+            super::host_dom(ctx)
+                .borrow()
+                .script_line(node)
+                .saturating_sub(1)
+        };
+        let requests = ctx.prepare_module_requests_at(&key, name, source, line);
         if requests.is_empty() {
             return None;
         }

@@ -80,7 +80,6 @@ pub(super) struct LiveEffects {
     pub fragment: Option<Fragment>,
     pub items: RefCell<Vec<Effect>>,
     pub observer_kinds: Cell<u8>,
-    pub current_line: Cell<u64>,
     /// Consecutive character writes to one Text share HTML's pending-text
     /// flush. Native text is already concatenated, and no script runs here,
     /// so one DOM record describes the resulting append at the boundary.
@@ -158,6 +157,7 @@ impl HtmlParser {
         let mut options = ParseOpts::default();
         options.tree_builder.sink_checks_form_attribute = true;
         let sink = Sink {
+            current_line: Default::default(),
             patches: Default::default(),
             dom,
             allow_declarative_shadow_roots: true,
@@ -207,6 +207,7 @@ impl HtmlParser {
             )
         };
         let sink = Sink {
+            current_line: Default::default(),
             patches: Default::default(),
             dom,
             allow_declarative_shadow_roots: true,

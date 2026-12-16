@@ -382,13 +382,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const ttAdapter = {
         slot: value => internalsApply(internalsWeakGet, internalSlotMap, [value]),
         required: () => policyCheck(null),
-        check(name,duplicate,sink,source) {
-            return reportPolicy(policyCheck(null,name,duplicate),name, sink, source);
+        check(name,duplicate,sink,source,sourceFile,lineNumber,columnNumber) {
+            return reportPolicy(policyCheck(null,name,duplicate),name, sink, source,sourceFile,lineNumber,columnNumber);
         },
     };
     WK.reportConnection = (policies,url) => reportPolicy(policies,undefined,"",url);
     function connectBlocked(url) {return reportPolicy(connectPolicy(null,url),undefined,"",url);}
-    function reportPolicy(encoded,name,sink,source) {
+    function reportPolicy(encoded,name,sink,source,sourceFile="",lineNumber=0,columnNumber=0) {
             if (!encoded) return false;
             const policies = workerJsonParse(encoded);
             let blocked = false;
@@ -402,7 +402,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 platformTasks.push(() => dispatchScopeEvent(trustedScopeEvent(htmlEventsAPI.SecurityPolicyViolationEvent,
                     "securitypolicyviolation",{bubbles:true, composed:true, documentURI:cfg.url,
                     blockedURI:name === false ? "eval" : name === undefined ? source.split("#")[0] : name === null ? "trusted-types-sink" : "trusted-types-policy",
-                    effectiveDirective:directive, violatedDirective:directive, sample,
+                    effectiveDirective:directive, violatedDirective:directive, sample, sourceFile,lineNumber,columnNumber,
                     originalPolicy:policy.text,disposition:policy.report_only ? "report" : "enforce"}),true));
             }
             return blocked;

@@ -722,6 +722,7 @@ mod tests {
         let expected = "<html><head></head><body><?note a?b?><?_x-3 ?><!--?XmL data?--><!--?a:b?--><!--?9bad--></body></html>";
         for cut in 0..=html.len() {
             let sink = super::super::Sink {
+                current_line: Default::default(),
                 patches: Default::default(),
                 dom: std::cell::RefCell::new(Dom::new()),
                 allow_declarative_shadow_roots: false,

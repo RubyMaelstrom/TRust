@@ -2291,23 +2291,11 @@ impl HostState {
         engine.set_string_compilation_hooks(host_eval_text, host_check_compilation);
         engine.set_import_base(self.base.as_str());
         if self.service_scope.is_some() {
-            // HTML #hostloadimportedmodule (e5071a20, 122439–122455):
-            // dynamic import in ServiceWorkerGlobalScope finishes with a
-            // TypeError before fetching, including in a classic worker.
-            if let Some(events) = self.task_events.clone() {
-                let pending = self.pending_dynamic_modules.clone();
-                engine.set_async_dynamic_module_loader_with_context(
-                    move |request_id, context, _, _, _| {
-                        pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let _ = events.send(TrustJsHostTask::DynamicModule {
-                            context,
-                            request_id,
-                            result: None,
-                        });
-                        true
-                    },
-                );
-            }
+            // HTML #hostloadimportedmodule rejects before fetching in
+            // a ServiceWorkerGlobalScope, including a classic worker.
+            engine.set_dynamic_import_hooks(module_policy::Active::capture, |_, _| {
+                trust_js::embed::ImportAction::Reject
+            });
             return;
         }
         if self.network.is_some() {
@@ -2383,7 +2371,14 @@ impl HostState {
                 module_type,
                 metadata,
             } = import;
-            pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            use trust_js::embed::ImportAction;
+            if module_type == Some("css")
+                && state
+                    .get::<HostState>()
+                    .is_some_and(|s| s.worker_self.is_some())
+            {
+                return ImportAction::Reject;
+            }
             let request = if let Some(loader) = early_imports.borrow().get(&context) {
                 let options = metadata
                     .and_then(|options| options.clone().downcast::<module_policy::Options>().ok())
@@ -2391,26 +2386,32 @@ impl HostState {
                 let policy = state
                     .get_mut::<HostState>()
                     .map(|state| module_policy::Fetch::new(state, context, options));
-                let Some(request) = policy.and_then(|policy| {
-                    module_graph::DynamicRequest::start(
-                        loader,
-                        specifier,
-                        referrer,
-                        module_type,
-                        policy,
-                    )
-                }) else {
-                    let _ = events.send(TrustJsHostTask::DynamicModule {
-                        context,
-                        request_id,
-                        result: None,
-                    });
-                    return true;
+                let Some(policy) = policy else {
+                    return ImportAction::Reject;
                 };
-                Some(Box::new(request))
+                match module_graph::DynamicRequest::start(
+                    loader,
+                    specifier,
+                    referrer,
+                    module_type,
+                    policy,
+                ) {
+                    Ok(request) => Some(Box::new(request)),
+                    Err(ModuleFailure::Resolve) => return ImportAction::Reject,
+                    Err(ModuleFailure::Fetch) => {
+                        pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = events.send(TrustJsHostTask::DynamicModule {
+                            context,
+                            request_id,
+                            result: None,
+                        });
+                        return ImportAction::Pending;
+                    }
+                }
             } else {
                 None
             };
+            pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = events.send(TrustJsHostTask::DynamicModuleStart {
                 request_id,
                 context,
@@ -2419,7 +2420,7 @@ impl HostState {
                 module_type: module_type.map(str::to_owned),
                 request,
             });
-            true
+            ImportAction::Pending
         });
     }
 }
@@ -18859,10 +18860,25 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn actor_reports_inline_module_line_on_the_document() {
+            let html = r#"<!doctype html>
+<output id="result"></output>
+<script>addEventListener("error", e=>{
+  e.preventDefault();
+  document.getElementById("result").textContent="done "+[e.error.name,e.lineno,e.filename].join("|");
+});</script>
+<script type="module">
+missingModuleBinding
+</script>"#;
+            let result = page_result(html, PageEnv::bare("https://example.test/inline")).await;
+            assert_eq!(result, "ReferenceError|8|https://example.test/inline");
+        }
+
+        #[tokio::test]
         async fn actor_stack_frames_name_inline_scripts_by_document_url() {
-            // Browsers report an inline script's frames at its document's URL (V8's frame
-            // format). TRust does not record where the element's text starts in the document,
-            // so lines count from the start of the script text.
+            // HTML #extract-error-information: a parser-created inline
+            // script starts on its source line in the Document. An injected
+            // script has independent text starting at line one.
             let html = r#"<!doctype html><html><head><base href="/"></head><body>
                 <output id="result"></output>
                 <script>
@@ -18895,7 +18911,7 @@ document.body.appendChild(injected);
             .expect("stack render timed out");
             assert!(
                 rendered.contains(
-                    "    at where (https://example.test/details/page:2:27)|    at https://example.test/details/page:3:49#    at https://example.test/details/page:1:56"
+                    "    at where (https://example.test/details/page:4:27)|    at https://example.test/details/page:5:49#    at https://example.test/details/page:1:56"
                 ),
                 "inline script frames do not report the document URL: {rendered}"
             );
@@ -26812,10 +26828,16 @@ fn host_eval_inline_classic<'s>(
         let current = classic_current_script(ctx, node_id);
         let _ = ctx.member_set(trust, "currentScript", current);
     }
-    // Error stacks name an inline script by its document's URL, as browsers do. The element's
-    // starting line within the document is not recorded, so lines count from the script text.
+    // HTML #extract-error-information. Inline code starts on the
+    // element's source line while its URL remains that of the Document.
     let document_url = element_request_client_url(ctx, node_id).to_string();
-    let origin = trust_js::SourceOrigin::new(&document_url);
+    let mut origin = trust_js::SourceOrigin::new(&document_url);
+    if parser {
+        origin.line = host_dom(ctx)
+            .borrow()
+            .script_line(node_id)
+            .saturating_sub(1);
+    }
     let context = ctx.host_job_context();
     let options = module_policy::Options::element(ctx, node_id, parser);
     let base = host_call_trust(ctx, "resourceBaseURL", &[Value::Num(node_id as f64)])
@@ -28025,6 +28047,25 @@ fn host_check_compilation<'s>(
         dom.content_policies(doc).is_empty()
     }) {
         return Ok(Value::Bool(true));
+    }
+    if let Some((url, line, column)) = ctx.script_location() {
+        let mut args: ValueList = args.iter().copied().collect();
+        // CSP3 #create-violation-for-global: do not expose paths of
+        // redirect targets. The Document URL is known for inline code.
+        let source = url::Url::parse(&url)
+            .ok()
+            .map_or_else(String::new, |source| {
+                let doc = request_context_url(ctx, context);
+                if source == doc {
+                    url
+                } else {
+                    source.origin().ascii_serialization()
+                }
+            });
+        args.push(ctx.string(source));
+        args.push(Value::Num(line.into()));
+        args.push(Value::Num(column.into()));
+        return host_call_trust(ctx, "checkCompilation", &args);
     }
     host_call_trust(ctx, "checkCompilation", args)
 }
@@ -29714,7 +29755,7 @@ fn queue_dynamic_module_load(
     policy: module_policy::Fetch,
 ) {
     if loader.network.is_some() {
-        if let Some(request) =
+        if let Ok(request) =
             module_graph::DynamicRequest::start(loader, specifier, referrer, module_type, policy)
         {
             request.schedule(loader.events.clone(), loader.context, request_id);
@@ -29932,8 +29973,9 @@ fn run_injected_classic_task(
         let _ = host_call_trust(cx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
         let current = classic_current_script(cx, node_id);
         let _ = cx.member_set(&trust, "currentScript", current);
-        let origin = trust_js::SourceOrigin::new(url);
+        let mut origin = trust_js::SourceOrigin::new(url);
         let inline = (name != url).then(|| {
+            origin.line = host_dom(cx).borrow().script_line(node_id).saturating_sub(1);
             let context = cx.host_job_context();
             let options = module_policy::Options::element(cx, node_id, true);
             module_policy::Active::enter(cx.op_state(), context, options, HashMap::new())

@@ -42363,15 +42363,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         parserOptions: (input, document=false) => htmlSanitizer(input, false, document),
         parserArgument: htmlSanitizer.argument,
         required: () => __trusted_type_policy(nodeIds.get(g.document)),
-        check(name, duplicate, sink, source) {
-            return reportPolicy(__trusted_type_policy(nodeIds.get(g.document),name,duplicate),name,sink,source);
+        check(name,duplicate,sink,source,sourceFile,lineNumber,columnNumber) {
+            return reportPolicy(__trusted_type_policy(nodeIds.get(g.document),name,duplicate),name,sink,source,sourceFile,lineNumber,columnNumber);
         }
     };
     trust.reportConnection = (policies,url) => reportPolicy(policies,undefined,"",url);
     function connectBlocked(url) {
         return reportPolicy(__connect_policy(nodeIds.get(g.document),url),undefined,"",url);
     }
-    function reportPolicy(encoded,name,sink,source) {
+    function reportPolicy(encoded,name,sink,source,sourceFile="",lineNumber=0,columnNumber=0) {
             const doc = g.document;
             if (!encoded) return false;
             const policies = parsePolicyList(encoded);
@@ -42390,7 +42390,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     dispatch(doc,createTrustedEvent(htmlEventsAPI.SecurityPolicyViolationEvent,
                         "securitypolicyviolation",{bubbles:true, composed:true, documentURI, referrer,
                         blockedURI:name === false ? "eval" : name === undefined ? reportURL(source) : name === null ? "trusted-types-sink" : "trusted-types-policy",
-                        effectiveDirective:directive, violatedDirective:directive, sample,
+                        effectiveDirective:directive, violatedDirective:directive, sample, sourceFile,lineNumber,columnNumber,
                         originalPolicy:policy.text, disposition:policy.report_only ? "report" : "enforce"}),false);
                 });
             }
@@ -42637,9 +42637,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // HTML HostGetCodeForEval, CSP3 EnsureCSPDoesNotBlockStringCompilation.
         // A default policy can authorize the original source only.
-        function checkCompilation(code, constructor, trusted) {
+        function checkCompilation(code, constructor, trusted,sourceFile,lineNumber,columnNumber) {
             if (!trusted && string(code,S,constructor ? "Function" : "eval") !== code) return false;
-            return !ttAdapter.check(false,false,"",code);
+            return !ttAdapter.check(false,false,"",code,sourceFile,lineNumber,columnNumber);
         }
         return {__proto__:null, string, parser, navigation, data, inputValue, urlValue, attribute, typeError,
             codeForEval:value=>data(value,S), checkCompilation, required:ttAdapter.required};

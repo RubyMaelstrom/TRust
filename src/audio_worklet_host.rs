@@ -98,6 +98,9 @@ impl AudioWorkletScope {
         let waker = setup.waker.clone();
         state.message_ports.wake = Wake::Callback(Arc::new(move || waker()));
         let mut engine = trust_js::Engine::new();
+        // WorkletGlobalScope rejects dynamic imports before fetching.
+        engine
+            .set_dynamic_import_hooks(|_, _, _| None, |_, _| trust_js::embed::ImportAction::Reject);
         // HTML #hostgetimportmetaproperties: worklets have module bases
         // but no Window import map or resolved module set.
         engine.set_import_meta_resolver(|_, _, base| {

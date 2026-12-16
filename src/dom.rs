@@ -4675,6 +4675,7 @@ impl Dom {
         sanitizer: Option<Arc<sanitizer::Config>>,
     ) -> Self {
         let sink = Sink {
+            current_line: Default::default(),
             patches: Default::default(),
             dom: RefCell::new(Dom::with_identity_source(ids)),
             filter: sanitizer.map(|c| sanitizer::ParserFilter::new(c, false)),
@@ -4716,6 +4717,7 @@ impl Dom {
     /// markup, character references, or script in the resource.
     fn parse_text_document(text: &str) -> Self {
         let sink = Sink {
+            current_line: Default::default(),
             patches: Default::default(),
             dom: RefCell::new(Dom::new()),
             allow_declarative_shadow_roots: false,
@@ -14558,6 +14560,7 @@ impl Dom {
         in_form: bool,
     ) -> Vec<NodeId> {
         let mut sink = Sink {
+            current_line: Default::default(),
             patches: Default::default(),
             filter: None,
             dom: RefCell::new(Dom::new()),
@@ -29449,6 +29452,7 @@ fn json_string(s: &str) -> String {
 // ---- html5ever integration ------------------------------------------
 
 struct Sink<A = RefCell<Dom>> {
+    current_line: Cell<u64>,
     dom: A,
     patches: RefCell<Vec<template_patch::Patch>>,
     allow_declarative_shadow_roots: bool,
@@ -29907,9 +29911,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
     }
 
     fn set_current_line(&self, line: u64) {
-        if let Some(effects) = &self.live_effects {
-            effects.current_line.set(line);
-        }
+        self.current_line.set(line);
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -29968,11 +29970,15 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         }
         if let Some(effects) = &self.live_effects {
             dom.nodes[node].owner_document = effects.document;
-            if dom.tag_name(node) == Some("script") && !dom.content_policies(node).is_empty() {
-                let line = effects.current_line.get().clamp(1, u32::MAX as u64) as u32;
-                dom.update_control_state(node, |s| s.script_line = line);
-            }
             effects.created.set(Some(node));
+        }
+        // #extract-error-information applies equally to a buffered document
+        // and to one that yielded to the page actor between parser tokens.
+        if dom.tag_name(node) == Some("script")
+            && (dom.script_source(node).is_none() || !dom.content_policies(node).is_empty())
+        {
+            let line = self.current_line.get().clamp(1, u32::MAX as u64) as u32;
+            dom.update_control_state(node, |s| s.script_line = line);
         }
         node
     }
