@@ -20676,6 +20676,67 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn queued_frame_traversals_use_the_last_successfully_loaded_document() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            // HTML #traverse-the-history-by-a-delta. The middle entry
+            // becomes a download on the first attempt to traverse to it.
+            // Only a document response advances the session history step.
+            for attachment in [false, true] {
+                let visits = AtomicUsize::new(0);
+                let server = crate::http::referer_server::Server::start(move |path| {
+                    let disposition = if attachment
+                        && path == "/2"
+                        && visits.fetch_add(1, Ordering::Relaxed) == 1
+                    {
+                        "Content-Disposition: attachment\r\n"
+                    } else {
+                        ""
+                    };
+                    (
+                        "text/html".into(),
+                        disposition.into(),
+                        b"<!doctype html>".to_vec(),
+                    )
+                })
+                .await;
+                let html = r#"<!doctype html><output>waiting</output><script>
+                    const frame=document.createElement("iframe"), loads=[];
+                    // Observe the Navigation API so this standalone page actor
+                    // owns traversal scheduling, without a UI controller.
+                    void window.navigation;
+                    frame.src="/start";
+                    frame.onload=()=>{
+                        const w=frame.contentWindow;
+                        loads.push(w.location.pathname);
+                        const count=loads.length;
+                        setTimeout(()=>{
+                            if (count<4) w.location.href="/"+count;
+                            if (count===4) {
+                                w.history.back();
+                                w.history.back();
+                                loads.push("sync"+w.location.pathname);
+                            }
+                            if (count===6)
+                                document.querySelector("output").textContent="message:"+loads.join("|");
+                        },0);
+                    };
+                    document.body.append(frame);
+                </script>"#;
+                let expected = if attachment {
+                    "/start|/1|/2|/3|sync/3|/2"
+                } else {
+                    "/start|/1|/2|/3|sync/3|/1"
+                };
+                check_frame_message_at(html, expected, &format!("{}/parent", server.base)).await;
+                let log = server.log.lock().unwrap();
+                assert_eq!(log.len(), 6, "{log:?}");
+                assert_eq!(log[4].0, "/2", "{log:?}");
+                assert_eq!(log[5].0, if attachment { "/2" } else { "/1" }, "{log:?}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn navigation_tasks_cannot_starve_a_ready_timer_or_the_load_task() {
             // A navigation that queues another navigation on each
             // turn must leave turns for other task sources.
@@ -20759,7 +20820,11 @@ document.body.appendChild(injected);
         }
 
         async fn check_frame_parser_message(html: &str, expected: &str) {
-            let mut env = PageEnv::bare(DEFAULT_URL);
+            check_frame_message_at(html, expected, DEFAULT_URL).await;
+        }
+
+        async fn check_frame_message_at(html: &str, expected: &str, url: &str) {
+            let mut env = PageEnv::bare(url);
             env.net = Some(tokio::runtime::Handle::current());
             let (_handle, mut events) = spawn_page(html.to_string(), env);
             tokio::time::timeout(Duration::from_secs(20), async {

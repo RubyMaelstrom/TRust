@@ -5871,6 +5871,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (index >= 0) pending.splice(index, 1);
         }
         releaseFrameDelay(reservation);
+        reservation.traversal?.finish();
     }
     function releaseFrameDelay(reservation) {
         if (reservation.released) return;
@@ -5921,6 +5922,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 internalsOf(document).writerGeneration !== streamGeneration) return;
             if (internalsOf(document).muteIframeLoad) {
                 retireFrameNavigation(frame, generation);
+                return;
+            }
+            const traversal=state.historyOwner?.pendingTraversal || internalsOf(document).traversalEvent;
+            if (traversal) {
+                // The next queued step may supersede this load. A no-content
+                // response resumes it. Never spin waiting for the response.
+                traversal.load=()=>queueFrameElementLoad(frame,generation,document,streamGeneration);
                 return;
             }
             const pendingTiming = frameResourceTimings.get(frame);
@@ -6032,6 +6040,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             queueFrameContainerLoad(frame, generation, document, streamGeneration);
         }, realmRootFrame || frame);
     }
+    // Commit before advancing the load generation. A superseded or
+    // aborted traversal leaves the displayed Document's load intact.
+    function commitFrameTraversal(frame) {
+        const slot=internalsFor(frame), commit=slot.historyNavigation?.data?.commit;
+        if (!commit || commit()) return true;
+        slot.historyNavigation=undefined;
+        return false;
+    }
     // Install markup as the frame's content navigable, then process any frames
     // nested inside it. The circular-navigation guard prevents only the
     // recursive URL cycle required by HTML; navigation itself has no arbitrary
@@ -6054,10 +6070,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const windowState = windowStateForFrame(frame);
         const owner = internalsFor(frame).historyOwner ||= {__proto__:null};
         owner.parent=historyOwner;
-        owner.load = (entry,commit) => queueFrameNavigation(frame, [entry.url, "traverse",
+        owner.load = (entry,commit,traversal) => queueFrameNavigation(frame, [entry.url, "traverse",
             nodeIds.get(frame), entry.base || nodeBaseHref(frame), frame.ownerDocument.URL,
             "", topWindowState.hostSettingsContext, entry,
-            {__proto__:null,beforeUnload:true,commit,post:entry.post}]);
+            {__proto__:null,beforeUnload:true,commit,traversal,post:entry.post}]);
         let childWindow;
         try {
             childWindow = __dom_create_window_realm(
@@ -6213,8 +6229,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             navigationTiming['legacy:domLoading'] = navigationFloorTime(loading);
         }
-        const pendingCommit=internalsOf(frame).historyNavigation?.data?.commit;
-        if (pendingCommit && !pendingCommit()) return;
         if (frameBlobOrigins.get(frame)?.url !== frameUrl) frameBlobOrigins.delete(frame);
         if (frameResponseOrigins.get(frame)?.url !== frameUrl) frameResponseOrigins.delete(frame);
         frameReferrers.set(frame, referrer);
@@ -6537,6 +6551,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             internalsFor(frame).loadedSrc = undefined;
             // about:srcdoc: the markup IS the document; base/origin inherit the
             // parent document.
+            if (!commitFrameTraversal(frame)) return;
             const generation = beginFrameLoad(frame, "about:srcdoc");
             loadFrameMarkup(frame, srcdoc, restored?.base || nodeBaseHref(frame), restored?.url || "about:srcdoc", generation);
             return;
@@ -6590,6 +6605,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (url.slice(0, 5).toLowerCase() === "data:") {
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
+            if (!commitFrameTraversal(frame)) return;
             const generation = beginFrameLoad(frame, url);
             // Fetch #data-url-processor excludes the fragment from the
             // bytes. Navigation keeps it for :target and fragment scroll.
@@ -6601,6 +6617,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (url.slice(0, 5).toLowerCase() === "blob:") {
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
+            if (!commitFrameTraversal(frame)) return;
             const generation = beginFrameLoad(frame, url);
             const entry = capturedURL
                 ? __blobURLParts(capturedURL.blob) : __resolveBlobURL(url);
@@ -6615,6 +6632,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (/^about:blank(?:[?#]|$)/.test(url)) {
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
+            if (!commitFrameTraversal(frame)) return;
             const generation = beginFrameLoad(frame, url);
             loadFrameMarkup(frame, "", locationNavigation ? navigationURL.base : nodeBaseHref(frame), url, generation);
             return;
@@ -6670,6 +6688,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // existing Document can finish loading and the queued reservation retires.
         if (r && (r[0] === 204 || r[0] === 205 || r.attachment===true)) {
             internalsFor(frame).historyNavigation=undefined;
+            if (r[8]) trust.recordResourceTiming(r[8]);
+            return;
+        }
+        if (r && !commitFrameTraversal(frame)) {
             if (r[8]) trust.recordResourceTiming(r[8]);
             return;
         }
@@ -6968,6 +6990,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     function queueFrameNavigation(frame, locationRequest = null, changedName = null, resuming = false) {
         if (!frame || !inNavigableTree(frame)) return false;
+        const pending=internalsOf(frame).historyOwner?.pendingTraversal;
+        if (pending && !pending.committed && locationRequest?.[8]?.traversal!==pending) return false;
         // HTML #the-iframe-element. An explicit attribute set (even to
         // the same URL) or removal initiates a new navigation. A later
         // discovery sweep or a getter alone must not repeat that load.
@@ -7033,13 +7057,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 }
             }
         }
-        if (internalsFor(frame).trustNavigationQueued) return false;
-        internalsFor(frame).trustNavigationQueued = true;
+        if (slot.trustNavigationQueued) {
+            // A traversal can supersede an ordinary queued navigation.
+            // Retain its completion even when reusing the pending task.
+            if (locationRequest?.[8]?.traversal)
+                slot.trustNavigationQueued.traversal=locationRequest[8].traversal;
+            return !!locationRequest?.[8]?.traversal;
+        }
         // #potentially-delays-the-load-event excludes a navigation
         // that was lazy loaded, even while its response is in flight.
         const lazy = !!slot.lazyNavigation;
         if (!lazy) trust.pendingFrameNavigationTasks++;
         const reservation = {__proto__:null, active:true, generation:null, released:lazy, lazy};
+        reservation.traversal=locationRequest?.[8]?.traversal;
+        slot.trustNavigationQueued=reservation;
         (internalsFor(frame).trustPendingNavigationReservations ||=
             []).push(reservation);
         queueNavigationTask(function () {
@@ -7061,9 +7092,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 try { loadFrameStyles(frame); }
                 catch (e) { ftrace("queueFrameNavigation styles threw " + ((e && e.message) || e)); }
                 const generation = internalsFor(frame).trustLoadGeneration || 0;
-                if (generation === previousGeneration)
+                const traversal=reservation.traversal;
+                reservation.traversal=null;
+                if (generation === previousGeneration || (traversal && !traversal.committed))
                     retireFrameNavigationReservation(frame, reservation);
                 else reservation.generation = generation;
+                traversal?.finish();
             };
             let pending;
             try {
@@ -33120,6 +33154,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
         }
+        // HTML #navigate handles fragments before checking for an
+        // ongoing traversal. No other URL can supersede that traversal.
+        const old = locState.href;
+        const same = !details?.formData && p[0].includes("#") && withoutHash(old)===withoutHash(p[0]);
+        if (!same && historyOwner.pendingTraversal && !historyOwner.pendingTraversal.committed) return;
         if (realmRootFrame) trustOf(cfg.parentWindow)?.cancelLazyFrame(realmRootFrame);
         if (p[1]==="javascript:") {
             queueScriptNavigation(p[0],incumbent);
@@ -33139,11 +33178,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
         }
-        const old = locState.href;
         // Only the hash setter suppresses an unchanged fragment (HTML
         // §7.2.4, location.hash). href/assign/replace must still navigate.
         if (hashOnly && p[7] === locState.hash) return;
-        const same = !details?.formData && p[0].includes("#") && withoutHash(old)===withoutHash(p[0]);
         // #location-object-navigate. Hyperlinks and navigation.navigate()
         // have their own history handling, including before load.
         const loading = !pageShowing && !(snapshot ? snapshot.activated : hasTransientActivation(topWindowState));
@@ -33309,11 +33346,61 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         __queue_dom_task(()=>trust.traverseHistory(null,delta,undefined,undefined,undefined,source));
         return true;
     };
-    trust.traverseHistory = function (url, delta, index, length, applied, source=null) {
+    // HTML #traverse-the-history-by-a-delta, #apply-the-history-step.
+    // A delta is relative to the step reached by the preceding traversal,
+    // including when a child must first fetch its document. Queue deltas,
+    // never speculative endpoints. Only the active change owns a load.
+    let changingFrame=null, firstDelta=null, lastDelta=null;
+    function shiftDelta() {
+        const request=firstDelta;
+        firstDelta=request.next;
+        if (!firstDelta) lastDelta=null;
+        return request;
+    }
+    function resumeTraversal() {
+        while (!changingFrame && firstDelta && !firstDelta.scheduled) {
+            // Select the next step as we leave the previous one. A
+            // subsequent synchronous push must not become its target
+            // (in particular after a frame has pruned all its entries).
+            const request=firstDelta, target=sessionPosition+request.delta;
+            if (target<0 || target>sessionSteps.length) {
+                shiftDelta().source?.reject("InvalidStateError");
+                continue;
+            }
+            const boundary=target && sessionSteps[target-1];
+            request.scheduled=true;
+            queueNavigationTask(()=>{
+                shiftDelta();
+                if (boundary && sessionSteps[target-1]!==boundary) request.source?.reject("InvalidStateError");
+                else trust.traverseHistory(null,target-sessionPosition,undefined,undefined,undefined,request.source,true);
+                resumeTraversal();
+            });
+        }
+    }
+    function waitForFrame(owner) {
+        const step={__proto__:null, committed:false, load:null, finish(){
+            if (changingFrame!==step) return;
+            changingFrame=owner.pendingTraversal=null;
+            resumeTraversal();
+            if (step.load) step.load();
+        }};
+        changingFrame=owner.pendingTraversal=step;
+        return step;
+    }
+    trust.traverseHistory = function (url, delta, index, length, applied, source=null, queued=false) {
         if (index !== undefined) trust.setSessionHistory(index, length, applied);
+        if (!queued && (changingFrame || firstDelta)) {
+            if (!source) listAppend(trust.historyUpdates,{delta:-delta});
+            const request={__proto__:null,delta,source,next:null,scheduled:false};
+            if (lastDelta) lastDelta.next=request;
+            else firstDelta=request;
+            lastDelta=request;
+            return;
+        }
         const destination = sessionPosition + delta;
         if (destination < 0 || destination > sessionSteps.length || !delta) {
             if (source) {source.reject("InvalidStateError");return;}
+            if (queued) return;
             // A preexisting frontend entry predates this actor's ledger.
             historyOwner.point.entry = {...historyOwner.point.entry, url, serialized:null};
             historyOwner.activate(historyOwner.point.entry);
@@ -33331,7 +33418,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // precedes every child. Do not mutate any endpoint until it commits,
         // including while an intercept precommit handler is pending.
         const top=messageApply(mapGet,targets,[historyOwner]);
-        let committed=false,reported=source===null;
+        let committed=false,reported=source===null && !queued;
         function canceled() {
             if (!committed && source) source.reject("AbortError");
         }
@@ -33356,16 +33443,30 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (owners.length===1 && !top && only.load) {
                 const target=messageApply(mapGet,targets,[only]);
                 if (target.entry.document!==only.document) {
-                    const load=()=>only.load(target.entry,()=>{
-                        if (sessionRevision!==revision || !only.activate) return false;
-                        only.previousEntry=only.point.entry;
-                        only.point=target;
-                        ++sessionRevision;
-                        sessionPosition=destination;
-                        if (!reported) listAppend(trust.historyUpdates,{delta});
-                        committed=true;
-                        return true;
-                    });
+                    const load=()=>{
+                        if (!only.load) { canceled(); return; }
+                        const step=waitForFrame(only);
+                        const started=only.load(target.entry,()=>{
+                            if (sessionRevision!==revision || !only.activate) return false;
+                            // A return to the still-displayed entry supersedes
+                            // this document before activation. Do this only
+                            // after the first response succeeds, and never
+                            // elide an observable or keyed traverse event.
+                            const next=firstDelta;
+                            if (next && !source && !next.source && next.delta===-delta && !only.observed) {
+                                shiftDelta();
+                                return false;
+                            }
+                            only.previousEntry=only.point.entry;
+                            only.point=target;
+                            ++sessionRevision;
+                            sessionPosition=destination;
+                            if (!reported) listAppend(trust.historyUpdates,{delta});
+                            committed=step.committed=true;
+                            return true;
+                        },step);
+                        if (!started) step.finish();
+                    };
                     if (only.navigationAPI) only.navigationAPI.restore(target.entry,load,canceled);
                     else load();
                     return;
@@ -33418,14 +33519,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (op && op.phase==="none" && entry.mode!=="manual" && entry.x!==undefined &&
             op.scrollGeneration===viewportScrollGeneration)
             windowScroll(entry.x,entry.y,false,2);
-        fireHistoryEvents(old,entry.url,record.state);
+        fireHistoryEvents(old,entry.url,record.state,true);
     }
-    function fireHistoryEvents(old, url, state) {
+    function fireHistoryEvents(old, url, state, traversing=false) {
         // HTML #update-document-for-history-step-application: popstate is
         // synchronous within this step. hashchange has its own task.
         dispatch(g, createTrustedEvent(PopStateEvent, "popstate", {state}), false);
-        if (old.slice(withoutHash(old).length) !== url.slice(withoutHash(url).length))
-            __queue_dom_task(() => fireHashChange(old, url));
+        if (old.slice(withoutHash(old).length) !== url.slice(withoutHash(url).length)) {
+            // A queued traversal can reach a new document before its
+            // container load event. Finish the step's DOM task first.
+            const document=traversing && realmRootFrame && internalsFor(g.document);
+            const task=document && (document.traversalEvent={__proto__:null});
+            __queue_dom_task(() => {
+                try { fireHashChange(old,url); }
+                finally {
+                    if (task && document.traversalEvent===task) document.traversalEvent=null;
+                    if (task && task.load) task.load();
+                }
+            });
+        }
     }
     trust.replaceInitialDocument = function (frameId, url, referrer = "", contentType = "text/html", navigationTiming = null, aboutBaseURL = null, responsePolicy = "") {
         if (!realmRootFrame || Number(frameId) !== nodeIds.get(realmRootFrame))
