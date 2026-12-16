@@ -174,6 +174,68 @@ fn watch(engine: &mut trust_js::Engine, element: &str) {
 }
 
 #[test]
+fn destroying_an_iframe_retires_only_its_own_media_players() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(&mut engine,&format!(r#"
+        globalThis.mainVideo = document.body.appendChild(document.createElement('video'));
+        globalThis.mediaFrame = document.body.appendChild(document.createElement('iframe'));
+        globalThis.otherVideo = mediaFrame.contentDocument.body.appendChild(mediaFrame.contentDocument.createElement('video'));
+        mainVideo.src='{base}/av1_mp3.mp4?main-player';
+        otherVideo.src='{base}/av1_mp3.mp4?frame-player';
+    "#),"video elements in two Documents").unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "mainVideo.readyState >= 1 && otherVideo.readyState >= 1",
+    );
+    assert_eq!(
+        engine
+            .host_mut::<HostState>()
+            .unwrap()
+            .media
+            .player_nodes()
+            .count(),
+        2
+    );
+    eval(
+        &mut engine,
+        "mediaFrame.remove(); mediaFrame=null; otherVideo=null;",
+        "destroy child Document",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        run_microtask_checkpoint(&mut engine);
+        engine.collect_garbage_at_idle();
+    }
+    assert_eq!(
+        engine
+            .host_mut::<HostState>()
+            .unwrap()
+            .media
+            .player_nodes()
+            .count(),
+        1
+    );
+    // The removal effects for an unrelated node must not walk a retired
+    // media identity. Detaching a live player is distinct from teardown.
+    assert_eq!(
+        string_value(
+            &mut engine,
+            r#"
+        document.body.appendChild(document.createElement('span')).remove();
+        mainVideo.remove();
+        mainVideo.readyState >= 1
+    "#
+        ),
+        "true"
+    );
+    assert!(engine.host_mut::<HostState>().unwrap().media.has_players());
+}
+
+#[test]
 fn a_video_loads_plays_and_ends() {
     let runtime = runtime();
     let base = serve(&runtime);

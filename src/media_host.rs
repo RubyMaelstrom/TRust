@@ -132,6 +132,10 @@ impl MediaHost {
         !self.players.is_empty()
     }
 
+    pub(super) fn has_element_state(&self) -> bool {
+        self.has_players() || !self.taps.is_empty()
+    }
+
     /// The media element player `id` plays for.
     pub(super) fn player_node(&self, id: u64) -> Option<usize> {
         self.players.get(&id).map(|entry| entry.node)
@@ -140,7 +144,21 @@ impl MediaHost {
     /// Stop the players of the elements `gone` names (their Documents were
     /// destroyed, HTML #destroy-a-document), and forget their audio taps.
     pub(super) fn release_elements(&mut self, gone: impl Fn(usize) -> bool) {
-        self.players.retain(|_, entry| !gone(entry.node));
+        self.players.retain(|&id, entry| {
+            if !gone(entry.node) {
+                return true;
+            }
+            // Media Source Extensions #mediasource-detach: the attachment
+            // must not outlive the element or point at a retired player.
+            if let Some(source) = entry.source
+                && let Some(state) = self.sources.get_mut(&source)
+                && state.player == Some(id)
+            {
+                state.source.detach();
+                state.player = None;
+            }
+            false
+        });
         self.taps.retain(|&node, _| !gone(node));
     }
 

@@ -1948,6 +1948,15 @@ impl HostState {
     fn release_window_settings(&mut self, context: u64) {
         script_order::retire(self, context);
         desktop::retire_child_writer(self, context);
+        // HTML #destroy-a-document stops its players. An element adopted
+        // into a different Window before teardown belongs to that Window.
+        if self.media.has_element_state()
+            && let Ok(dom) = self.dom.try_borrow()
+            && let Some(document) = window_document(self, &dom, context)
+        {
+            self.media
+                .release_elements(|node| dom.owner_document(node) == Some(document));
+        }
         if let Some((frame, _, _)) = self.window_cookie_contexts.get(&context)
             && !self.dom.borrow().is_connected(*frame)
         {
@@ -3478,6 +3487,12 @@ impl HostGc for HostState {
             if index == 0 {
                 removed = swept;
             }
+        }
+        // An inactive Window can also disappear through a joint sweep.
+        // Player identities belong to the agent, not the selected arena.
+        if self.media.has_element_state() && (!minor || !removed.is_empty()) {
+            self.media
+                .release_elements(|node| !arenas.iter().any(|(_, dom)| dom.is_valid(node)));
         }
         let dom = &arenas[0].1;
         self.dom_gc.young_owners.clear();
@@ -34579,12 +34594,18 @@ fn host_removal_effects<'s>(
     // HTML #playing-the-media-resource: a removed media element with a
     // player pauses once it stays out of the document.
     let media_removed = state.media.player_nodes().any(|media| {
-        let mut current = Some(media);
+        // Players span all traversables of the agent. Only a local
+        // element can belong to the removed subtree. A child Document's
+        // presentation edge does not connect its media to that subtree.
+        let mut current = dom.is_valid(media).then_some(media);
         while let Some(id) = current {
             if id == node {
                 return true;
             }
-            current = dom.node(id).parent;
+            if matches!(dom.node(id).data, NodeData::Document) {
+                break;
+            }
+            current = dom.parent_composed(id);
         }
         false
     });
