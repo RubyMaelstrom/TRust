@@ -142,6 +142,7 @@ fn fetch_metadata_preload_cache_keeps_authorization_context() {
         "script",
         Some(CredentialsMode::SameOrigin),
         CachedResp {
+            opaque: false,
             status: 200,
             status_text: String::new(),
             content_type: "text/javascript".into(),

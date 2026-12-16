@@ -1638,6 +1638,7 @@ pub struct LivePage {
 /// A successful GET response, cached for one page load.
 #[derive(Debug)]
 pub struct CachedResp {
+    pub(crate) opaque: bool,
     pub status: u16,
     /// `Response.status_text`.
     pub status_text: String,
@@ -2273,6 +2274,7 @@ impl PageCache {
                 match fetch_with_timing(&request, Default::default()).await {
                     Ok(details) => {
                         let mut r = details.response;
+                        let opaque = r.is_opaque();
                         r.unfilter();
                         // Fetch #fetch-finale: enqueue the real fetch's timing
                         // before a consumer can execute the completed script.
@@ -2280,6 +2282,7 @@ impl PageCache {
                             report(r.timing.clone());
                         }
                         Ok(std::sync::Arc::new(CachedResp {
+                            opaque,
                             status: r.status,
                             status_text: r.status_text,
                             content_type: r.content_type,
@@ -2542,6 +2545,7 @@ impl PageCache {
     ) {
         use futures::future::FutureExt as _;
         let resp = std::sync::Arc::new(CachedResp {
+            opaque: false,
             status,
             status_text: String::new(),
             headers,
@@ -7503,23 +7507,62 @@ pub(crate) fn module_response_allowed(
         }
 }
 
-/// Fetch's style-destination `nosniff` check, plus the ordinary OK-status
-/// requirement for obtaining an external stylesheet.
+/// HTML #link-type-stylesheet, CSS Cascade 4 #fetch-an-import,
+/// MIME Sniffing #supplied-mime-type-detection-algorithm. An absent or
+/// malformed type defaults to CSS. Fetch #should-response-to-request-be-blocked-due-to-nosniff
+/// runs first, even for same-origin styles in a quirks document.
 pub(crate) fn stylesheet_response_allowed(
     status: u16,
     content_type: &str,
     headers: &[(String, String)],
+    quirks_same_origin: bool,
 ) -> bool {
     if !(200..300).contains(&status) {
         return false;
     }
-    let essence = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    !has_nosniff(headers) || essence == "text/css"
+    // Keep the common case allocation-free.
+    let supplied = headers
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map_or(content_type, |(_, v)| v.as_str());
+    let is_css = |value: &str| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches([' ', '\t', '\r', '\n'])
+            .eq_ignore_ascii_case("text/css")
+    };
+    if has_nosniff(headers) {
+        // Fetch uses the last parseable, non-wildcard item of the combined
+        // list. A malformed last field is still absent for MIME Sniffing.
+        let mut fields = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str());
+        let first = fields.next().unwrap_or(content_type);
+        let accepted = if let Some(second) = fields.next() {
+            let mut list = String::from(first);
+            for field in std::iter::once(second).chain(fields) {
+                list.push(',');
+                list.push_str(field);
+            }
+            crate::document_encoding::extract_mime_type(&list)
+                .is_some_and(|(mime, _)| mime == "text/css")
+        } else if first.contains(',') {
+            crate::document_encoding::extract_mime_type(first)
+                .is_some_and(|(mime, _)| mime == "text/css")
+        } else {
+            is_css(first)
+        };
+        if !accepted {
+            return false;
+        }
+    }
+    quirks_same_origin
+        || is_css(supplied)
+        || crate::document_encoding::parse_mime_type(supplied).is_none()
 }
 
 /// External classic scripts prefetched in parallel for one page. A browser has
@@ -8248,12 +8291,22 @@ async fn execute_js_with_presentation(
                 document_encoding,
             )
             .ok()
-            .filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
+            .filter(|u| {
+                matches!(u.scheme(), "http" | "https" | "file")
+                    || (matches!(job.kind, Kind::Sheet) && u.scheme() == "data")
+            })
             // File symbols must not enter the origin-unpartitioned SVG
             // sprite cache (see dom::prime_sprite_sheet).
             .filter(|u| !matches!(job.kind, Kind::Sprite) || u.scheme() != "file")
-            .filter(|u| subresource_allowed(&page_url, u));
+            .filter(|u| u.scheme() == "data" || subresource_allowed(&page_url, u));
             let resp = match &resolved {
+                Some(u) if u.scheme() == "data" => data_stylesheet_response(u).map(|response| {
+                    Ok(FetchResponseDetails {
+                        response,
+                        url_list: vec![u.clone()],
+                        referrer: String::new(),
+                    })
+                }),
                 Some(u) => {
                     if std::env::var_os("TRUST_NET_TRACE").is_some() {
                         eprintln!("src: @{:>6}ms PREFETCH {u}", trace_ms());
@@ -8320,9 +8373,10 @@ async fn execute_js_with_presentation(
         match kind {
             Kind::Script | Kind::Preload => unreachable!("scripts belong to the page scheduler"),
             Kind::Sheet => {
-                if let (Some(url), Some((r, opaque))) =
-                    (resolved, resp.and_then(Response::filter_link_stylesheet))
-                {
+                if let (Some(url), Some((r, opaque))) = (
+                    resolved,
+                    resp.and_then(|r| r.filter_link_stylesheet(&response.url, job.quirks)),
+                ) {
                     // HTML #link-type-stylesheet: the environment encoding
                     // is the link's charset, else the document's encoding.
                     let environment = job
@@ -8341,7 +8395,7 @@ async fn execute_js_with_presentation(
                         css,
                         url.clone(),
                         r.url.clone(),
-                        response.url.clone(),
+                        StyleClient::new(response.url.clone(), job.quirks),
                         cors_mode,
                         encoding,
                         SheetReferrer::document(&response.url, referrer_policy)
@@ -8614,6 +8668,9 @@ pub struct FetchedStyleSheet {
     pub referrer_policy: Option<crate::referrer_policy::ReferrerPolicy>,
     /// Its imported sheets, in the order the imports first reached them.
     pub imports: Vec<PageSheet>,
+    /// Imports which ended in network errors, including MIME failures.
+    /// The parent sheet and its successful imports still supply style.
+    pub failed_imports: Vec<String>,
 }
 
 /// Referrer Policy #integration-with-css: the request referrer and referrer
@@ -8683,12 +8740,19 @@ impl SheetReferrer {
     }
 }
 
+/// The type quirk uses URL origins. A CORS success or a basic data:
+/// response by itself does not make the response URL same-origin.
+pub(crate) fn stylesheet_same_origin(client: &Url, response: &Url) -> bool {
+    let origin = client.origin();
+    origin.is_tuple() && response.origin() == origin
+}
+
 /// Fetch #concept-response-cors-same-origin for a style sheet response: a
 /// CORS-mode request that succeeded passed the CORS check; a no-cors
 /// response is CORS-same-origin only when neither the request nor the final
 /// response left the client's (tuple) origin.
 fn sheet_cors_same_origin(client: &Url, request: &Url, response: &Url, cors_mode: bool) -> bool {
-    if cors_mode {
+    if cors_mode || matches!(request.scheme(), "data" | "blob") {
         return true;
     }
     let origin = client.origin();
@@ -8816,10 +8880,11 @@ async fn fetch_page_sheets_for_client_recording_failures(
             let resolved =
                 crate::form_encoding::encoding_parse_dom_url(&job.source, Some(&base), encoding)
                     .ok()
-                    .filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
-                    .filter(|u| subresource_allowed(&origin, u));
+                    .filter(|u| matches!(u.scheme(), "http" | "https" | "file" | "data"))
+                    .filter(|u| u.scheme() == "data" || subresource_allowed(&origin, u));
             let cors_mode = job.cors_credentials().is_some();
             let resp = match &resolved {
+                Some(u) if u.scheme() == "data" => data_stylesheet_response(u),
                 Some(u) => {
                     let mut request =
                         Request::subresource(u.clone(), &origin, "style", job.cors_credentials());
@@ -8835,16 +8900,24 @@ async fn fetch_page_sheets_for_client_recording_failures(
                 }
                 None => None,
             };
-            (job.source, job.charset, resolved, resp, cors_mode)
+            (
+                job.source,
+                job.charset,
+                resolved,
+                resp,
+                cors_mode,
+                job.quirks,
+            )
         }
     }))
     .buffered(PREFETCH_CONCURRENCY)
     .collect::<Vec<_>>()
     .await
     .into_iter()
-    .filter_map(|(raw, charset, resolved, resp, cors_mode)| {
+    .filter_map(|(raw, charset, resolved, resp, cors_mode, quirks)| {
         let url = resolved?;
-        let Some((response, opaque)) = resp.and_then(Response::filter_link_stylesheet) else {
+        let Some((response, opaque)) = resp.and_then(|r| r.filter_link_stylesheet(&origin, quirks))
+        else {
             if let Some(failed) = &mut failed {
                 failed.push(url.to_string());
             }
@@ -8876,7 +8949,7 @@ async fn fetch_page_sheets_for_client_recording_failures(
         let imports = fetch_sheet_imports(
             sheet.text.clone(),
             response.url,
-            origin.clone(),
+            StyleClient::new(origin.clone(), quirks),
             vec![sheet.url.clone()],
             encoding,
             SheetReferrer::document(page_url, referrer_policy)
@@ -8887,12 +8960,17 @@ async fn fetch_page_sheets_for_client_recording_failures(
     })
     .collect::<Vec<_>>();
     let (mut sheets, imports): (Vec<_>, Vec<_>) = fetched.into_iter().unzip();
-    let imported: Vec<Vec<PageSheet>> = futures::stream::iter(imports)
+    let imported: Vec<SheetImports> = futures::stream::iter(imports)
         .buffered(PREFETCH_CONCURRENCY)
         .collect()
         .await;
-    for imported in imported {
-        push_imported_sheets(&mut sheets, imported);
+    for (index, batch) in imported.into_iter().enumerate() {
+        if !batch.failed.is_empty()
+            && let Some(failed) = &mut failed
+        {
+            failed.push(sheets[index].url.clone());
+        }
+        push_imported_sheets(&mut sheets, batch.sheets);
     }
     let inline = fetch_inline_style_imports_for_client(
         html,
@@ -8929,16 +9007,19 @@ async fn fetch_inline_style_imports_for_client(
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
 ) -> Vec<PageSheet> {
-    if !html.to_ascii_lowercase().contains("@import") {
+    if !crate::dom::cssom::contains_import(html) {
         return Vec::new();
     }
     let base = base_with_doc_base(html, page_url);
-    let styles = crate::dom::Dom::parse_document(html).inline_stylesheets();
-    let fetched: Vec<Vec<PageSheet>> = futures::stream::iter(styles.into_iter().map(|css| {
+    let (styles, quirks) = {
+        let dom = crate::dom::Dom::parse_document(html);
+        (dom.inline_stylesheets(), dom.in_quirks_mode(dom.document()))
+    };
+    let fetched: Vec<SheetImports> = futures::stream::iter(styles.into_iter().map(|css| {
         fetch_sheet_imports(
             css,
             base.clone(),
-            page_url.clone(),
+            StyleClient::new(page_url.clone(), quirks),
             Vec::new(),
             encoding,
             SheetReferrer::document(page_url, referrer_policy)
@@ -8950,27 +9031,28 @@ async fn fetch_inline_style_imports_for_client(
     .await;
     let mut sheets = Vec::new();
     for imported in fetched {
-        push_imported_sheets(&mut sheets, imported);
+        push_imported_sheets(&mut sheets, imported.sheets);
     }
     sheets
 }
 
 impl Response {
-    fn filter_stylesheet(self) -> Option<Self> {
-        stylesheet_response_allowed(self.status, &self.content_type, &self.headers).then_some(self)
+    pub(crate) fn is_opaque(&self) -> bool {
+        self.internal
+            .as_ref()
+            .is_some_and(|internal| matches!(internal.kind, "opaque" | "opaqueredirect"))
     }
 
     /// HTML #cors-cross-origin and #link-type-stylesheet: opaque responses
     /// can supply the CSS parser with bytes while their origin-clean flag
     /// stays unset, even if the response URL is same-origin with the link.
     /// Return the response and whether it was opaque before unfiltering.
-    fn filter_link_stylesheet(mut self) -> Option<(Self, bool)> {
-        let opaque = self
-            .internal
-            .as_ref()
-            .is_some_and(|internal| matches!(internal.kind, "opaque" | "opaqueredirect"));
+    fn filter_link_stylesheet(mut self, client: &Url, quirks: bool) -> Option<(Self, bool)> {
+        let opaque = self.is_opaque();
         self.unfilter();
-        self.filter_stylesheet().map(|response| (response, opaque))
+        let quirk = quirks && !opaque && stylesheet_same_origin(client, &self.url);
+        stylesheet_response_allowed(self.status, &self.content_type, &self.headers, quirk)
+            .then_some((self, opaque))
     }
 }
 
@@ -8995,17 +9077,13 @@ pub(crate) async fn fetched_stylesheet(
     css: String,
     request: Url,
     sheet_url: Url,
-    client: Url,
+    mut client: StyleClient,
     cors_mode: bool,
     encoding: &'static encoding_rs::Encoding,
     referrer: SheetReferrer,
     referrer_policy: Option<crate::referrer_policy::ReferrerPolicy>,
 ) -> FetchedStyleSheet {
-    let client = referrer
-        .service_worker
-        .as_ref()
-        .and_then(|context| context.client_url(&client))
-        .unwrap_or(client);
+    client.resolve_origin(&referrer);
     let text = absolutize_css_urls(&css, &sheet_url);
     let imports = fetch_sheet_imports(
         text.clone(),
@@ -9017,123 +9095,239 @@ pub(crate) async fn fetched_stylesheet(
     )
     .await;
     FetchedStyleSheet {
-        cors_same_origin: sheet_cors_same_origin(&client, &request, &sheet_url, cors_mode),
+        cors_same_origin: sheet_cors_same_origin(&client.url, &request, &sheet_url, cors_mode),
         base: sheet_url.to_string(),
         text,
         referrer_policy,
-        imports,
+        imports: imports.sheets,
+        failed_imports: imports.failed,
     }
 }
 
-/// CSS Cascade 4 #fetch-an-import for each valid `@import` of a sheet whose
-/// `@import` URLs resolve against `sheet_base`, recursively: every imported
-/// sheet, once per request URL, in the order the imports first reach it. An
-/// import whose `supports()` condition is false is not fetched; one naming a
-/// sheet in `ancestry` (the importing sheets) would be a cycle and loads
-/// nothing; a failed fetch contributes no sheet. `encoding` is the importing
-/// sheet's encoding, the environment encoding of the sheets it imports
-/// (CSS Cascade 5 #import-processing).
-fn fetch_sheet_imports(
-    css: String,
-    sheet_base: Url,
-    client: Url,
-    ancestry: Vec<String>,
-    encoding: &'static encoding_rs::Encoding,
-    referrer: SheetReferrer,
-) -> futures::future::BoxFuture<'static, Vec<PageSheet>> {
-    use futures::FutureExt as _;
-    async move {
-        let client = referrer
+/// An import is a no-CORS request from the owning Document, even if
+/// the importer is itself cross-origin or has a data: URL. A blob URL
+/// additionally needs that Document's non-storage partition key.
+#[derive(Clone)]
+pub(crate) struct StyleClient {
+    url: Url,
+    quirks: bool,
+    blobs: Option<(crate::js::BlobMap, String)>,
+}
+
+impl StyleClient {
+    pub(crate) fn new(url: Url, quirks: bool) -> Self {
+        Self {
+            url,
+            quirks,
+            blobs: None,
+        }
+    }
+
+    pub(crate) fn with_blobs(mut self, store: crate::js::BlobMap, key: String) -> Self {
+        self.blobs = Some((store, key));
+        self
+    }
+
+    fn resolve_origin(&mut self, referrer: &SheetReferrer) {
+        if let Some(url) = referrer
             .service_worker
             .as_ref()
-            .and_then(|context| context.client_url(&client))
-            .unwrap_or(client);
-        let mut sheets: Vec<PageSheet> = Vec::new();
-        for import in stylesheet_imports(&css) {
-            let Some(url) = sheet_base
-                .join(&import.url)
-                .ok()
-                .filter(|url| matches!(url.scheme(), "http" | "https" | "file"))
-                .filter(|url| subresource_allowed(&client, url))
-            else {
-                continue;
-            };
-            if ancestry.iter().any(|seen| seen == url.as_str())
-                || sheets.iter().any(|seen| seen.url == url.as_str())
-                || !import_supports_holds(&import.condition)
-            {
-                continue;
-            }
-            let fetched = fetch_imported_sheet(
-                url,
-                client.clone(),
-                ancestry.clone(),
-                encoding,
-                referrer.clone(),
-            )
-            .await;
-            push_imported_sheets(&mut sheets, fetched);
+            .and_then(|c| c.client_url(&self.url))
+        {
+            self.url = url;
         }
-        sheets
     }
-    .boxed()
 }
 
-/// CSS Cascade 4 #fetch-an-import steps 4-6 for one import URL: fetch it in
-/// no-cors mode for `client`, decode it with `encoding` as its environment
-/// encoding, and fetch its own imports. Returns the sheet followed by the
-/// sheets its imports reached; nothing when the fetch fails or the
-/// response is not a style sheet.
-/// `referrer` is the importing sheet's (Referrer Policy #integration-with-css).
-pub(crate) fn fetch_imported_sheet(
+fn data_stylesheet_response(url: &Url) -> Option<Response> {
+    let (mime, bytes) = crate::data_url::process(url.as_str())?;
+    Some(local_navigation_response(
+        url,
+        mime,
+        bytes,
+        String::new(),
+        Default::default(),
+    ))
+}
+
+#[derive(Default)]
+pub(crate) struct SheetImports {
+    pub(crate) sheets: Vec<PageSheet>,
+    pub(crate) failed: Vec<String>,
+}
+
+struct ImportRequest {
     url: Url,
-    client: Url,
+    encoding: &'static encoding_rs::Encoding,
+    referrer: SheetReferrer,
+}
+
+fn import_requests(
+    css: &str,
+    base: &Url,
+    encoding: &'static encoding_rs::Encoding,
+    referrer: &SheetReferrer,
+) -> Vec<ImportRequest> {
+    stylesheet_imports(css)
+        .into_iter()
+        .filter_map(|import| {
+            let url = base.join(&import.url).ok()?;
+            import_supports_holds(&import.condition).then(|| ImportRequest {
+                url,
+                encoding,
+                referrer: referrer.clone(),
+            })
+        })
+        .collect()
+}
+
+async fn fetch_sheet_imports(
+    css: String,
+    sheet_base: Url,
+    client: StyleClient,
     ancestry: Vec<String>,
     encoding: &'static encoding_rs::Encoding,
     referrer: SheetReferrer,
-) -> futures::future::BoxFuture<'static, Vec<PageSheet>> {
-    use futures::FutureExt as _;
-    async move {
-        let mut request = Request::subresource(url.clone(), &client, "style", None);
-        referrer.apply(&mut request);
-        let Some(response) = fetch(&request)
-            .await
-            .ok()
-            .and_then(Response::filter_stylesheet)
-        else {
-            return Vec::new();
-        };
-        let (child, child_encoding) = crate::document_encoding::decode_stylesheet(
-            &response.content_type,
-            &response.body,
-            Some(encoding),
-        );
-        let text = absolutize_css_urls(&child, &response.url);
-        let mut child_ancestry = ancestry;
-        child_ancestry.push(url.to_string());
-        let nested = fetch_sheet_imports(
-            text.clone(),
-            response.url.clone(),
-            client.clone(),
-            child_ancestry,
-            child_encoding,
-            referrer.sheet(&url, &response.headers),
+) -> SheetImports {
+    let requests = import_requests(&css, &sheet_base, encoding, &referrer);
+    drop(css);
+    if requests.is_empty() {
+        return SheetImports::default();
+    }
+    load_imports(client, requests, ancestry).await
+}
+
+pub(crate) async fn fetch_imported_sheet(
+    url: Url,
+    client: StyleClient,
+    encoding: &'static encoding_rs::Encoding,
+    referrer: SheetReferrer,
+) -> SheetImports {
+    load_imports(
+        client,
+        vec![ImportRequest {
+            url,
+            encoding,
+            referrer,
+        }],
+        Vec::new(),
+    )
+    .await
+}
+
+/// CSS Cascade #fetch-an-import and HTML #critical-subresources. Discover
+/// each request once, including failed and cyclic imports. Fetch siblings
+/// concurrently within the same pool limit as page styles; expose sheets
+/// in source order, independently of response order. Avoid recursive
+/// futures and repeated downloads in deep and diamond-shaped graphs.
+async fn load_imports(
+    mut client: StyleClient,
+    mut pending: Vec<ImportRequest>,
+    ancestry: Vec<String>,
+) -> SheetImports {
+    use std::collections::{HashMap, HashSet};
+    if let Some(first) = pending.first() {
+        client.resolve_origin(&first.referrer);
+    }
+    let mut seen: HashSet<String> = ancestry.into_iter().collect();
+    let mut result = SheetImports::default();
+    let mut order: Vec<String> = pending
+        .iter()
+        .rev()
+        .map(|item| item.url.to_string())
+        .collect();
+    let mut loaded = HashMap::new();
+    while !pending.is_empty() {
+        pending.retain(|item| seen.insert(item.url.to_string()));
+        let mut responses = futures::stream::iter(
+            std::mem::take(&mut pending)
+                .into_iter()
+                .map(|item| load_import(item, &client)),
         )
-        .await;
-        let mut sheets = vec![PageSheet {
+        .buffered(PREFETCH_CONCURRENCY);
+        while let Some(response) = responses.next().await {
+            match response {
+                Ok((sheet, children)) => {
+                    let next: Vec<_> = children
+                        .iter()
+                        .rev()
+                        .map(|item| item.url.to_string())
+                        .collect();
+                    pending.extend(children);
+                    loaded.insert(sheet.url.clone(), (sheet, next));
+                }
+                Err(url) => result.failed.push(url.into()),
+            }
+        }
+    }
+    while let Some(key) = order.pop() {
+        if let Some((sheet, next)) = loaded.remove(&key) {
+            result.sheets.push(sheet);
+            order.extend(next);
+        }
+    }
+    result
+}
+
+async fn load_import(
+    item: ImportRequest,
+    client: &StyleClient,
+) -> Result<(PageSheet, Vec<ImportRequest>), Url> {
+    let ImportRequest {
+        url,
+        encoding,
+        referrer,
+    } = item;
+    let response = match url.scheme() {
+        "data" => data_stylesheet_response(&url),
+        "blob" => client.blobs.as_ref().and_then(|(store, key)| {
+            let entry = store.obtain(url.as_str(), Some(key))?;
+            Some(local_navigation_response(
+                &url,
+                entry.content_type.clone(),
+                entry.read().ok()?,
+                String::new(),
+                Default::default(),
+            ))
+        }),
+        "http" | "https" | "file" if subresource_allowed(&client.url, &url) => {
+            let mut request = Request::subresource(url.clone(), &client.url, "style", None);
+            referrer.apply(&mut request);
+            fetch(&request).await.ok()
+        }
+        _ => None,
+    };
+    let Some((response, opaque)) =
+        response.and_then(|r| r.filter_link_stylesheet(&client.url, client.quirks))
+    else {
+        return Err(url);
+    };
+    let (child, child_encoding) = crate::document_encoding::decode_stylesheet(
+        &response.content_type,
+        &response.body,
+        Some(encoding),
+    );
+    let text = absolutize_css_urls(&child, &response.url);
+    let children = import_requests(
+        &text,
+        &response.url,
+        child_encoding,
+        &referrer.sheet(&url, &response.headers),
+    );
+    Ok((
+        PageSheet {
             link_href: None,
-            cors_same_origin: sheet_cors_same_origin(&client, &url, &response.url, false),
-            url: url.to_string(),
-            base: response.url.to_string(),
+            cors_same_origin: !opaque
+                && sheet_cors_same_origin(&client.url, &url, &response.url, false),
+            url: url.into(),
+            base: response.url.into(),
             text,
             referrer_policy: crate::referrer_policy::ReferrerPolicy::from_headers(
                 &response.headers,
             ),
-        }];
-        push_imported_sheets(&mut sheets, nested);
-        sheets
-    }
-    .boxed()
+        },
+        children,
+    ))
 }
 
 /// The parts of an `@import` rule's conditions after its URL (CSS Cascade 5
@@ -12983,6 +13177,141 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stylesheet_import_diamonds_are_loaded_once_even_on_failure() {
+        let server = referer_server::Server::start(|path| {
+            let (mime, body) = match path {
+                "/a.css" => (
+                    "text/css",
+                    "@import 'c.css'; @import 'wrong'; a{display:block}",
+                ),
+                "/b.css" => (
+                    "text/css",
+                    "@import 'c.css'; @import 'wrong'; b{display:block}",
+                ),
+                "/c.css" => (
+                    "text/css",
+                    "@import 'a.css'; @import 'top.css'; c{display:block}",
+                ),
+                "/wrong" => ("text/plain", "p{color:red}"),
+                _ => panic!("unexpected request {path}"),
+            };
+            (mime.into(), String::new(), body.as_bytes().to_vec())
+        })
+        .await;
+        let page = Url::parse(&format!("{}/index", server.base)).unwrap();
+        let top = page.join("top.css").unwrap();
+        let sheet = fetched_stylesheet(
+            "@import 'ignored' supports(not (display: block)); @import 'a.css'; @import 'b.css'"
+                .into(),
+            top.clone(),
+            top,
+            StyleClient::new(page.clone(), false),
+            false,
+            encoding_rs::UTF_8,
+            SheetReferrer::document(&page, Default::default()),
+            None,
+        )
+        .await;
+        assert_eq!(sheet.failed_imports, [page.join("wrong").unwrap().as_str()]);
+        assert_eq!(
+            sheet
+                .imports
+                .iter()
+                .map(|s| s.url.strip_prefix(&server.base).unwrap())
+                .collect::<Vec<_>>(),
+            ["/a.css", "/c.css", "/b.css"]
+        );
+        let mut paths: Vec<_> = server
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["/a.css", "/b.css", "/c.css", "/wrong"]);
+    }
+
+    #[tokio::test]
+    async fn stylesheet_imports_from_local_urls_use_the_document_partition() {
+        let page = Url::parse("https://a.test/").unwrap();
+        let blob = "blob:https://a.test/123";
+        let blobs = crate::js::BlobMap::default();
+        blobs.add_bytes(
+            blob,
+            b"@import 'data:text/css,p%7Bcolor:red%7D';".to_vec(),
+            "text/css",
+        );
+        for (origin, count) in [("https://a.test", 2), ("https://b.test", 0)] {
+            let client =
+                StyleClient::new(page.clone(), true).with_blobs(blobs.clone(), origin.into());
+            let batch = fetch_imported_sheet(
+                Url::parse(blob).unwrap(),
+                client,
+                encoding_rs::UTF_8,
+                SheetReferrer::document(&page, Default::default()),
+            )
+            .await;
+            assert_eq!(batch.sheets.len(), count);
+            if count == 0 {
+                assert_eq!(batch.failed, [blob]);
+            } else {
+                assert!(batch.failed.is_empty());
+                assert_eq!(batch.sheets[1].text, "p{color:red}");
+                assert!(batch.sheets.iter().all(|s| s.cors_same_origin));
+            }
+        }
+        let inert=fetch_page_sheets(
+            r#"<!doctype html>
+            <link rel=stylesheet href="data:text/css,@import%20'data:text/css,p%257Bcolor:blue%257D';">
+            <link rel=stylesheet href="data:text/plain,p%7Bcolor:red%7D">"#,
+            &page,encoding_rs::UTF_8,Default::default()
+        ).await;
+        assert_eq!(inert.len(), 2);
+        assert_eq!(inert[1].text, "p{color:blue}");
+    }
+
+    #[test]
+    fn stylesheet_response_metadata_respects_quirks_and_nosniff() {
+        let nosniff = [("X-Content-Type-Options".into(), "NoSniff".into())];
+        for mime in ["", "oops", "text /css", "text/", "text/<css>"] {
+            assert!(stylesheet_response_allowed(200, mime, &[], false), "{mime}");
+            assert!(
+                !stylesheet_response_allowed(200, mime, &nosniff, true),
+                "{mime}"
+            );
+        }
+        for mime in ["text/plain", "image/gif", "application/xml"] {
+            assert!(stylesheet_response_allowed(200, mime, &[], true));
+            assert!(!stylesheet_response_allowed(200, mime, &[], false));
+            assert!(!stylesheet_response_allowed(200, mime, &nosniff, true));
+        }
+        assert!(stylesheet_response_allowed(
+            200,
+            "text/plain, TEXT/CSS; x=1",
+            &nosniff,
+            false
+        ));
+        assert!(!stylesheet_response_allowed(
+            200,
+            "text/css, text/plain",
+            &nosniff,
+            true
+        ));
+        assert!(!stylesheet_response_allowed(404, "text/css", &[], true));
+        let page = Url::parse("https://example.test/").unwrap();
+        for (href, expected) in [
+            ("/local", true),
+            ("https://example.test:8000/x", false),
+            ("data:text/plain,", false),
+        ] {
+            let mut r = html_response(&page.join(href).unwrap(), vec![], "");
+            r.content_type = "text/plain".into();
+            assert_eq!(r.filter_link_stylesheet(&page, true).is_some(), expected);
+        }
+    }
+
     #[test]
     fn link_stylesheet_unwraps_opaque_bytes_and_retains_taint() {
         // HTML #cors-cross-origin and #link-type-stylesheet: a Service
@@ -12996,7 +13325,7 @@ mod tests {
                 response.filter("opaque");
                 assert!(response.body.is_empty());
             }
-            let (sheet, opaque) = response.filter_link_stylesheet().unwrap();
+            let (sheet, opaque) = response.filter_link_stylesheet(&url, false).unwrap();
             assert_eq!(sheet.url, url);
             assert_eq!(sheet.body, source.as_bytes());
             assert_eq!(opaque, filtered);
@@ -16537,12 +16866,18 @@ mod tests {
         ));
         assert!(!module_response_allowed(200, "text/css", Some("css")));
 
-        assert!(stylesheet_response_allowed(200, "text/plain", &[]));
-        assert!(!stylesheet_response_allowed(200, "text/plain", &nosniff));
+        assert!(!stylesheet_response_allowed(200, "text/plain", &[], false));
+        assert!(!stylesheet_response_allowed(
+            200,
+            "text/plain",
+            &nosniff,
+            true
+        ));
         assert!(stylesheet_response_allowed(
             200,
             "text/css; charset=utf-8",
-            &nosniff
+            &nosniff,
+            false
         ));
     }
 
@@ -17029,7 +17364,9 @@ mod tests {
             headers: Vec::new(),
             body: br#"<body><script>
                 const dataFrame = document.createElement('iframe');
-                dataFrame.src = 'data:text/html;base64,PGJvZHk+PHAgaWQ9ImRhdGEtY2hpbGQiPkRBVEEgRlJBTUUgQk9EWTwvcD48L2JvZHk+';
+                // Fetch #data-url-processor percent-decodes before base64
+                // conversion. The URL retains the fragment, the bytes omit it.
+                dataFrame.src = 'data:text/html; BASE64,PGJvZHk%2BPHAgaWQ9ImRhdGEtY2hpbGQiPkRBVEEgRlJBTUUgQk9EWTwvcD48L2JvZHk+#data-child';
                 document.body.appendChild(dataFrame);
                 const blobFrame = document.createElement('iframe');
                 const documentBlob = new Blob(['<body><p id="blob-child">BLOB FRAME BODY</p></body>'], {type:'text/html'});

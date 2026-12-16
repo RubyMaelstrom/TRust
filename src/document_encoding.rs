@@ -892,10 +892,15 @@ fn split_header_value(input: &str) -> Vec<String> {
 /// The `charset` parameter of the MIME type Fetch's "extract a MIME type"
 /// computes from a (possibly combined) `Content-Type` value.
 pub(crate) fn content_type_charset(content_type: &str) -> Option<String> {
+    extract_mime_type(content_type)?.1
+}
+
+/// Fetch #concept-header-extract-mime-type also supplies the MIME
+/// essence checked by the type-specific nosniff algorithms.
+pub(crate) fn extract_mime_type(content_type: &str) -> Option<(String, Option<String>)> {
     let mut charset: Option<String> = None;
     let mut essence: Option<String> = None;
     let mut mime_charset: Option<String> = None;
-    let mut found = false;
     for value in split_header_value(content_type) {
         let Some((temporary_essence, temporary_charset)) = parse_mime_type(&value) else {
             continue;
@@ -903,7 +908,6 @@ pub(crate) fn content_type_charset(content_type: &str) -> Option<String> {
         if temporary_essence == "*/*" {
             continue;
         }
-        found = true;
         mime_charset = temporary_charset;
         if essence.as_deref() != Some(temporary_essence.as_str()) {
             charset = mime_charset.clone();
@@ -912,7 +916,7 @@ pub(crate) fn content_type_charset(content_type: &str) -> Option<String> {
             mime_charset = charset.clone();
         }
     }
-    if found { mime_charset } else { None }
+    Some((essence?, mime_charset))
 }
 
 #[cfg(test)]

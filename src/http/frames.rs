@@ -804,7 +804,8 @@ fn prepared_stylesheet_results(
         .filter_map(|(href, candidate)| {
             let (node, attached) = candidate?;
             let obtained = results[href];
-            (obtained == attached).then(|| (node, (href.to_owned(), obtained)))
+            // A critical import can fail while the outer sheet remains attached.
+            (attached || !obtained).then(|| (node, (href.to_owned(), obtained)))
         })
         .collect()
 }
@@ -1174,7 +1175,14 @@ impl ActorFrames {
                 return None;
             }
             dom.attach_prepared_link(node, sheet);
-            return Some(true);
+            return Some(
+                !parsing
+                    .sheets
+                    .as_ref()?
+                    .failed
+                    .iter()
+                    .any(|failed| failed == url),
+            );
         }
         let (prepared_url, obtained) = record.prepared_sheets.remove(&node)?;
         (prepared_url == url).then_some(obtained)

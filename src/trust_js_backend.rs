@@ -531,7 +531,7 @@ enum TrustJsHostTask {
     StyleImportsDone {
         traversable: TraversableId,
         url: String,
-        sheets: Vec<crate::http::PageSheet>,
+        imports: crate::http::SheetImports,
     },
     /// A speculative parser fetch of traversable `traversable`'s Document
     /// finished (`http::prefetch_page_scripts`).
@@ -9413,11 +9413,7 @@ mod desktop {
             let client = page
                 .engine
                 .scope(|cx| element_request_client_url(cx, owner));
-            if !matches!(url.scheme(), "http" | "https" | "file")
-                || !crate::http::subresource_allowed(&client, &url)
-            {
-                continue;
-            }
+            let client = page.engine.scope(|cx| style_client(cx, owner, client));
             if let Some(state) = page.engine.host_mut::<HostState>() {
                 state.in_flight_imports.insert(key.clone());
             }
@@ -9425,13 +9421,12 @@ mod desktop {
             let referrer = sheet_owner_referrer(page, owner);
             let events = events.clone();
             cache.spawn(&handle, async move {
-                let sheets =
-                    crate::http::fetch_imported_sheet(url, client, Vec::new(), encoding, referrer)
-                        .await;
+                let imports =
+                    crate::http::fetch_imported_sheet(url, client, encoding, referrer).await;
                 let _ = events.send(TrustJsHostTask::StyleImportsDone {
                     traversable,
                     url: key,
-                    sheets,
+                    imports,
                 });
             });
         }
@@ -16676,6 +16671,7 @@ mod desktop {
             let cache = Arc::new(crate::http::PageCache::default());
             let url = String::from("https://example.com/page.png");
             let response = Arc::new(crate::http::CachedResp {
+                opaque: false,
                 status: 200,
                 status_text: String::new(),
                 content_type: String::from("image/png"),
@@ -16836,6 +16832,7 @@ mod desktop {
             let seed = |path: &str, status: u16, content_type: &str, body: Vec<u8>| {
                 let url = format!("https://example.com{path}");
                 let response = Arc::new(crate::http::CachedResp {
+                    opaque: false,
                     status,
                     status_text: String::new(),
                     content_type: String::from(content_type),
@@ -17097,6 +17094,7 @@ mod desktop {
                         String::from("Referrer-Policy: origin\r\n"),
                         b"@import '/s-import.css';".to_vec(),
                     ),
+                    "/s-import.css" => (String::from("text/css"), String::new(), b"body { color: blue }".to_vec()),
                     "/es" => (String::from("text/event-stream"), String::new(), b"data: hi\n\n".to_vec()),
                     "/frame" => (String::from("text/html"), String::new(), b"<p>frame</p>".to_vec()),
                     "/img1" | "/img2" => (
@@ -17233,6 +17231,66 @@ mod desktop {
             ] {
                 assert_eq!(server.referer(path), Some(expected), "{path}");
             }
+        }
+
+        #[tokio::test]
+        async fn stylesheet_failed_import_keeps_successful_rules_and_fires_one_error() {
+            // HTML #critical-subresources and CSS Cascade #fetch-an-import:
+            // the first failure cannot complete the link before its siblings.
+            let server = crate::http::referer_server::Server::start_async(|path| async move {
+                match path.as_str() {
+                    "/nested.css" => (
+                        "text/css".into(),
+                        String::new(),
+                        b"@import 'wrong.css'".to_vec(),
+                    ),
+                    "/wrong.css" => (
+                        "text/plain".into(),
+                        String::new(),
+                        b"body{display:none}".to_vec(),
+                    ),
+                    "/valid.css" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        (
+                            "text/css".into(),
+                            String::new(),
+                            b"body{position:relative}".to_vec(),
+                        )
+                    }
+                    _ => panic!("unexpected fetch {path}"),
+                }
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/index", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><body><output id=result></output>
+                <script>
+                 const link=document.createElement("link"), events=[];
+                 link.rel="stylesheet";
+                 link.href="data:text/css,"+encodeURIComponent(
+                    "@import '"+location.origin+"/nested.css'; @import '"+location.origin+"/valid.css';"
+                 );
+                 link.onload=link.onerror=e=>{
+                    const rules=link.sheet.cssRules;
+                    events.push(e.type,e.isTrusted,rules.length,
+                        rules[0].styleSheet.cssRules[0].styleSheet===null,
+                        getComputedStyle(document.body).position);
+                 };
+                 window.onload=()=>{
+                     document.getElementById("result").textContent="done "+events.join("/");
+                 };
+                 document.head.append(link);
+                </script>"#;
+            assert_eq!(page_result(html, env).await, "error/true/2/true/relative");
+            let mut paths: Vec<_> = server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(url, _)| url.clone())
+                .collect();
+            paths.sort();
+            assert_eq!(paths, ["/nested.css", "/valid.css", "/wrong.css"]);
         }
 
         #[tokio::test]
@@ -17972,6 +18030,7 @@ mod desktop {
             for path in ["/source.png", "/own.png", "/later.png"] {
                 let url = format!("https://example.com{path}");
                 let response = Arc::new(crate::http::CachedResp {
+                    opaque: false,
                     status: 200,
                     status_text: String::new(),
                     content_type: String::from("image/png"),
@@ -27393,6 +27452,7 @@ fn host_modulepreload_link<'s>(
         let response =
             local_module_response(ctx, node, &url).map(|(status, content_type, body, headers)| {
                 Arc::new(crate::http::CachedResp {
+                    opaque: false,
                     status,
                     status_text: "OK".into(),
                     content_type,
@@ -27677,6 +27737,20 @@ fn spawn_preload_fetch<'s>(
     true
 }
 
+fn style_client(ctx: &mut Ctx<'_>, node: usize, client: url::Url) -> crate::http::StyleClient {
+    let dom = host_dom(ctx);
+    let dom = dom.borrow();
+    let client = crate::http::StyleClient::new(client, dom.in_quirks_mode(node));
+    let Some(state) = ctx.host_mut::<HostState>() else {
+        return client;
+    };
+    let context = node_window_context(state, &dom, node).unwrap_or(state.top_context);
+    client.with_blobs(
+        state.blobs.clone(),
+        blob_storage_key(realm_origin_ref(state, context)),
+    )
+}
+
 fn spawn_resource_fetch<'s>(
     ctx: &mut Ctx<'s>,
     node_id: usize,
@@ -27751,13 +27825,22 @@ fn spawn_resource_fetch<'s>(
     else {
         return false;
     };
-    let shared = cache.consume_resource_for_client(
-        &request.url,
-        &client,
-        destination,
-        credentials,
-        request.service_worker.as_ref(),
-    );
+    let style = kind
+        .is_stylesheet()
+        .then(|| style_client(ctx, node_id, client.clone()));
+    let local = (style.is_some() && matches!(request.url.scheme(), "data" | "blob"))
+        .then(|| local_module_response(ctx, node_id, &request.url));
+    let shared = if local.is_some() {
+        None
+    } else {
+        cache.consume_resource_for_client(
+            &request.url,
+            &client,
+            destination,
+            credentials,
+            request.service_worker.as_ref(),
+        )
+    };
     let (shared, fetched_now) = if module {
         let integrity = module_integrity(ctx, node_id, context, &request.url);
         request.web.integrity.clone_from(&integrity);
@@ -27787,12 +27870,13 @@ fn spawn_resource_fetch<'s>(
     let watermark = ctx
         .host::<HostState>()
         .map_or(0, |state| state.parser.watermark);
-    let (environment, render_blocking) = {
+    let (environment, render_blocking, quirks) = {
         let dom = host_dom(ctx);
         let dom = dom.borrow();
         (
             dom_fallback_encoding(&dom, node_id),
             crate::js::resource_render_blocking(&dom, node_id, parser_inserted, watermark),
+            dom.in_quirks_mode(node_id),
         )
     };
     let cors_mode = credentials.is_some();
@@ -27833,69 +27917,82 @@ fn spawn_resource_fetch<'s>(
         let mut response_url = request.url.clone();
         let classic = matches!(kind, TrustJsResourceKind::ClassicScript);
         let mut muted = false;
-        let (result, mut timing) = match shared {
-            Some((shared, preloaded)) => match shared.await {
-                Ok(response) => {
-                    muted = classic && classic_script_errors_muted(&request, &response.url_list);
-                    let timing = if preloaded {
-                        None
-                    } else if fetched_now {
+        let mut opaque = false;
+        let (result, mut timing) = if let Some(result) = local {
+            (result, None)
+        } else {
+            match shared {
+                Some((shared, preloaded)) => match shared.await {
+                    Ok(response) => {
+                        opaque = response.opaque;
+                        muted =
+                            classic && classic_script_errors_muted(&request, &response.url_list);
+                        let timing = if preloaded {
+                            None
+                        } else if fetched_now {
+                            TrustJsResourceTiming::fetched(
+                                name.clone(),
+                                initiator,
+                                response.timing.clone(),
+                                started,
+                            )
+                        } else {
+                            TrustJsResourceTiming::cached(
+                                name.clone(),
+                                initiator,
+                                response.timing.as_deref(),
+                                started,
+                            )
+                        };
+                        if let Some(url) = response.url_list.last() {
+                            response_url = url.clone();
+                        }
+                        (
+                            Some((
+                                response.status,
+                                response.content_type.clone(),
+                                response.body.clone(),
+                                response.headers.clone(),
+                            )),
+                            timing,
+                        )
+                    }
+                    Err(()) => (None, None),
+                },
+                None => match crate::http::fetch_with_timing(&request, Default::default()).await {
+                    Ok(details) => {
+                        muted = classic && classic_script_errors_muted(&request, &details.url_list);
+                        let mut response = details.response;
+                        opaque = response.is_opaque();
+                        response.unfilter();
+                        let timing = TrustJsResourceTiming::fetched(
+                            name.clone(),
+                            initiator,
+                            response.timing,
+                            started,
+                        );
+                        response_url = response.url;
+                        (
+                            Some((
+                                response.status,
+                                response.content_type,
+                                response.body,
+                                response.headers,
+                            )),
+                            timing,
+                        )
+                    }
+                    Err(error) => (
+                        None,
                         TrustJsResourceTiming::fetched(
                             name.clone(),
                             initiator,
-                            response.timing.clone(),
+                            error.timing,
                             started,
-                        )
-                    } else {
-                        TrustJsResourceTiming::cached(
-                            name.clone(),
-                            initiator,
-                            response.timing.as_deref(),
-                            started,
-                        )
-                    };
-                    if let Some(url) = response.url_list.last() {
-                        response_url = url.clone();
-                    }
-                    (
-                        Some((
-                            response.status,
-                            response.content_type.clone(),
-                            response.body.clone(),
-                            response.headers.clone(),
-                        )),
-                        timing,
-                    )
-                }
-                Err(()) => (None, None),
-            },
-            None => match crate::http::fetch_with_timing(&request, Default::default()).await {
-                Ok(details) => {
-                    muted = classic && classic_script_errors_muted(&request, &details.url_list);
-                    let mut response = details.response;
-                    response.unfilter();
-                    let timing = TrustJsResourceTiming::fetched(
-                        name.clone(),
-                        initiator,
-                        response.timing,
-                        started,
-                    );
-                    response_url = response.url;
-                    (
-                        Some((
-                            response.status,
-                            response.content_type,
-                            response.body,
-                            response.headers,
-                        )),
-                        timing,
-                    )
-                }
-                Err(error) => (
-                    None,
-                    TrustJsResourceTiming::fetched(name.clone(), initiator, error.timing, started),
-                ),
-            },
+                        ),
+                    ),
+                },
+            }
         };
         // Check the actual response (including one returned by a preload
         // or a service worker) before decoding or evaluating its bytes.
@@ -27911,19 +28008,26 @@ fn spawn_resource_fetch<'s>(
         }
         let (text, sheet) = match &result {
             Some((status, content_type, body, headers))
-                if matches!(kind, TrustJsResourceKind::Stylesheet(_))
-                    && crate::http::stylesheet_response_allowed(*status, content_type, headers) =>
+                if let Some(style) = style
+                    && crate::http::stylesheet_response_allowed(
+                        *status,
+                        content_type,
+                        headers,
+                        quirks
+                            && !opaque
+                            && crate::http::stylesheet_same_origin(&client, &response_url),
+                    ) =>
             {
                 let (css, encoding) = crate::document_encoding::decode_stylesheet(
                     content_type,
                     body,
                     Some(environment),
                 );
-                let sheet = crate::http::fetched_stylesheet(
+                let mut sheet = crate::http::fetched_stylesheet(
                     css,
                     request.url.clone(),
                     response_url.clone(),
-                    client,
+                    style,
                     cors_mode,
                     encoding,
                     crate::http::SheetReferrer::located(&request.url, headers, document_policy)
@@ -27931,6 +28035,7 @@ fn spawn_resource_fetch<'s>(
                     crate::referrer_policy::ReferrerPolicy::from_headers(headers),
                 )
                 .await;
+                sheet.cors_same_origin &= !opaque;
                 (None, Some(Box::new(sheet)))
             }
             // The script's charset attribute and node document were read
@@ -27975,6 +28080,9 @@ fn spawn_resource_fetch<'s>(
                 None => eprintln!("[fetch-trace] resource-done url={name} FAILED"),
             }
         }
+        // The CSS result already includes decoded text and all import
+        // outcomes. Release the response bytes before queueing the task.
+        let result = if kind.is_stylesheet() { None } else { result };
         TrustJsHostTask::ResourceDone {
             context,
             traversable,
@@ -28879,6 +28987,28 @@ fn load_stylesheet(ctx: &mut Ctx<'_>, node_id: usize, href: String, parser_inser
     let kind = TrustJsResourceKind::Stylesheet(request);
     let local = href.trim_start();
     if local.starts_with("data:") || local.starts_with("blob:") {
+        // A local sheet can itself import network, data: or blob: sheets.
+        // Keep the same cancellation and script/load blockers for the
+        // complete fetch. A network-less embedding can still use local CSS.
+        if ctx
+            .host::<HostState>()
+            .is_some_and(|state| state.network.is_some())
+            && let Ok(url) = url::Url::parse(local)
+        {
+            let client = element_request_client_url(ctx, node_id);
+            let mut request = crate::http::Request::subresource(url, &client, "style", None);
+            let context = ctx
+                .host::<HostState>()
+                .and_then(|state| node_window_context(state, &state.dom.borrow(), node_id))
+                .unwrap_or_else(|| ctx.host_job_context());
+            if let Some(state) = ctx.host_mut::<HostState>() {
+                request.service_worker = service_worker_host::fetch::for_context(state, context);
+            }
+            if !spawn_resource_fetch(ctx, node_id, kind, request, parser_inserted) {
+                queue_resource_error(ctx, node_id, kind, href);
+            }
+            return;
+        }
         let result = if local.starts_with("data:") {
             data_resource_result(href.trim())
         } else {
@@ -31776,32 +31906,28 @@ fn run_resource_task(
                 fire_engine_script_event(engine, node_id, "error");
             }
         },
-        TrustJsResourceKind::Stylesheet(_) => match result {
-            Some((status, content_type, body, headers))
-                if crate::http::stylesheet_response_allowed(status, &content_type, &headers) =>
-            {
-                // CSS Values 4 #relative-urls: a fetched sheet arrives with
-                // its URLs resolved against its own response URL. Only an
-                // undelivered (`data:`) sheet is decoded here; Fetch's scheme
-                // fetch makes a data: response basic, so CORS-same-origin.
-                let sheet = sheet.map_or_else(
-                    || {
-                        let environment = element_fallback_encoding(engine, node_id);
-                        crate::http::FetchedStyleSheet {
-                            text: crate::document_encoding::decode_stylesheet(
-                                &content_type,
-                                &body,
-                                Some(environment),
-                            )
-                            .0,
-                            base: name.clone(),
-                            cors_same_origin: true,
-                            referrer_policy: None,
-                            imports: Vec::new(),
-                        }
-                    },
-                    |sheet| *sheet,
-                );
+        TrustJsResourceKind::Stylesheet(_) => {
+            let sheet = sheet.map(|s| *s).or_else(|| {
+                // Only the network-less embedding delivers undecoded bytes.
+                let (status, content_type, body, headers) = result?;
+                if !crate::http::stylesheet_response_allowed(status, &content_type, &headers, false)
+                {
+                    return None;
+                }
+                let environment = element_fallback_encoding(engine, node_id);
+                Some(crate::http::FetchedStyleSheet {
+                    text: crate::document_encoding::decode_stylesheet(
+                        &content_type,
+                        &body,
+                        Some(environment),
+                    )
+                    .0,
+                    base: name.clone(),
+                    cors_same_origin: true,
+                    ..Default::default()
+                })
+            });
+            if let Some(sheet) = sheet {
                 let dom = engine
                     .host_mut::<HostState>()
                     .expect("HostState installed before resource dispatch")
@@ -31821,12 +31947,15 @@ fn run_resource_task(
                     referrer_policy: sheet.referrer_policy,
                 });
                 let imports = sheet.imports.into_iter().map(to_engine).collect();
+                let success = sheet.failed_imports.is_empty();
+                dom.borrow().note_failed_imports(sheet.failed_imports);
                 dom.borrow_mut()
                     .attach_sheet_to_link(node_id, link, imports);
-                fire_link_event(engine, true);
+                fire_link_event(engine, success);
+            } else {
+                fire_link_event(engine, false);
             }
-            _ => fire_link_event(engine, false),
-        },
+        }
         // HTML #link-type-stylesheet "process the linked resource": the sheet
         // is already attached; only the element's event remains.
         TrustJsResourceKind::ParsedStylesheet { obtained, .. } => {
@@ -32194,7 +32323,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             dom.borrow_mut()
                 .install_document_font(document, &url, bytes);
         }
-        TrustJsHostTask::StyleImportsDone { url, sheets, .. } => {
+        TrustJsHostTask::StyleImportsDone { url, imports, .. } => {
             let dom = {
                 let state = engine
                     .host_mut::<HostState>()
@@ -32203,6 +32332,8 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 state.dom.clone()
             };
             // Decoded CSS is Rust text; CSSOM strings are DOM engine text.
+            let crate::http::SheetImports { sheets, failed } = imports;
+            dom.borrow().note_failed_imports(failed);
             let sheets = sheets
                 .into_iter()
                 .map(|sheet| crate::http::PageSheet {
@@ -60008,6 +60139,7 @@ mod tests {
                 format!("https://canvas.example/{name}")
             };
             let response = Arc::new(crate::http::CachedResp {
+                opaque: false,
                 status: 200,
                 status_text: String::new(),
                 content_type: "image/png".into(),
@@ -63189,6 +63321,7 @@ mod tests {
     ) {
         use futures::FutureExt as _;
         let response = Arc::new(crate::http::CachedResp {
+            opaque: false,
             status,
             status_text: String::new(),
             content_type,

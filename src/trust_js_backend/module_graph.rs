@@ -299,6 +299,7 @@ impl Loader {
                 )
             };
             let response = Arc::new(CachedResp {
+                opaque: false,
                 status,
                 status_text: "OK".into(),
                 content_type,

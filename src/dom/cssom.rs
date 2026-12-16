@@ -363,6 +363,15 @@ impl Dom {
         }
     }
 
+    /// The loader already attempted these, including indirect imports.
+    /// Record failures before splicing to avoid retrying an error during
+    /// style computation or when a script inspects the CSSImportRule.
+    pub(crate) fn note_failed_imports(&self, urls: Vec<String>) {
+        if !urls.is_empty() {
+            self.import_requests.borrow_mut().1.extend(urls);
+        }
+    }
+
     /// The pending `@import` requests, each returned once.
     pub(crate) fn take_import_requests(&self) -> Vec<(NodeId, String)> {
         std::mem::take(&mut self.import_requests.borrow_mut().0)
@@ -468,7 +477,7 @@ impl Dom {
 
 /// Fast rejection before tokenizing. An escaped at-keyword can still
 /// be an import; let the CSS Syntax parser decide in that case.
-pub(super) fn contains_import(css: &str) -> bool {
+pub(crate) fn contains_import(css: &str) -> bool {
     css.match_indices('@').any(|(i, _)| {
         let rest = &css.as_bytes()[i + 1..];
         rest.get(..6)

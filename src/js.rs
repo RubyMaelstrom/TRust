@@ -2503,6 +2503,8 @@ pub(crate) enum ExternalResourceKind {
 }
 
 pub(crate) struct ExternalResource {
+    /// The owning Document's mode at discovery (HTML #link-type-stylesheet).
+    pub quirks: bool,
     pub kind: ExternalResourceKind,
     pub source: String,
     pub cross_origin: Option<String>,
@@ -2682,6 +2684,7 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
                 && dom.script_kind(node) == Some(ScriptKind::Classic)
             {
                 scripts.push(ExternalResource {
+                    quirks: dom.in_quirks_mode(node),
                     kind: ExternalResourceKind::Script,
                     source: source.to_owned(),
                     cross_origin: dom.attr(node, "crossorigin").map(str::to_string),
@@ -2704,6 +2707,7 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
             })
         };
         let request = |kind, source: &str| ExternalResource {
+            quirks: dom.in_quirks_mode(node),
             kind,
             source: source.to_string(),
             cross_origin: dom.attr(node, "crossorigin").map(str::to_string),

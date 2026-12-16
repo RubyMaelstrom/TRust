@@ -6599,8 +6599,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (frameAncestorHasUrl(frame, url)) return;
             if (!locationNavigation) internalsFor(frame).loadedSrc = url;
             const generation = beginFrameLoad(frame, url);
-            const parts = __dataURLParts(url);
-            if (parts) loadFrameResource(frame, __latin1ToBytes(parts.bytes), parts.ctype, url, generation);
+            // Fetch #data-url-processor excludes the fragment from the
+            // bytes. Navigation keeps it for :target and fragment scroll.
+            const parts = fetchAPI.dataURLProcessor(url);
+            if (parts) loadFrameResource(frame, parts.body, fetchAPI.serializeMimeType(parts.mimeType), url, generation);
             else fireFrameLoad(frame, generation);
             return;
         }
@@ -6872,8 +6874,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!url || frameAncestorHasUrl(element,url)) { fallback(tag === "object"); return; }
                 if (/^about:blank(?:[?#]|$)/.test(url)) { received([200,"text/html",""]); return; }
                 if (parsed[1] === "data:") {
-                    const parts = __dataURLParts(withoutHash(url));
-                    received(parts ? [200, parts.ctype, "", __latin1ToBytes(parts.bytes)] : null);
+                    const parts = fetchAPI.dataURLProcessor(url);
+                    received(parts ? [200, fetchAPI.serializeMimeType(parts.mimeType), "", parts.body] : null);
                     return;
                 }
                 if (parsed[1] === "blob:") {
@@ -60076,31 +60078,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return dedicatedWorkerExited(id);
     };
 
-    // Decode a `data:` URL (RFC 2397) to response parts, or null on a
-    // malformed one: { ctype, text, bytes } — bytes as a latin1 string.
-    // base64 payloads go through the strict atob; percent-encoded payloads
-    // decode BYTEWISE (`%XX` → the byte; `+` stays literal — the trap the
-    // Instagram data:-script work pinned). Serves fetch()/XHR below, so a
-    // page's `fetch("data:…")` resolves in-realm instead of being rejected
-    // by the http(s)-only network syscall.
-    function __dataURLParts(u) {
-        const m = /^data:([^,]*),([\s\S]*)$/.exec(u);
-        if (!m) return null;
-        let meta = m[1];
-        let b64 = false;
-        if (/;base64$/i.test(meta)) { b64 = true; meta = meta.replace(/;base64$/i, ""); }
-        let bytes;
-        if (b64) {
-            try { bytes = g.atob(m[2].replace(/[\t\n\f\r ]+/g, "")); } catch (e) { return null; }
-        } else {
-            bytes = m[2].replace(/%([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-        }
-        return {
-            ctype: meta || "text/plain;charset=US-ASCII",
-            text: new g.TextDecoder().decode(__latin1ToBytes(bytes)),
-            bytes: bytes,
-        };
-    }
     // MIME Sniffing #parse-a-mime-type and #serialize-a-mime-type: the File
     // API block's shared implementation.
     function parseMimeType(input) { return fileAPI.parseMimeType(input); }
