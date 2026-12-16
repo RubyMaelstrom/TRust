@@ -57,6 +57,7 @@ mod module_graph;
 mod page_spare;
 #[path = "private_response_host.rs"]
 mod private_response_host;
+mod script_order;
 #[path = "service_worker_host.rs"]
 mod service_worker_host;
 #[path = "storage_event_host.rs"]
@@ -1310,6 +1311,7 @@ struct ParserProgress {
     /// The private algorithms own the token, never the other way around.
     fragments: HashMap<usize, (WeakHandle, Rc<desktop::BufferedParser>)>,
     fragment_deferred: HashMap<usize, DeferredFragmentScript>,
+    ordered: script_order::Scripts,
     /// Generation retired by document.open() while its native driver or
     /// an author callback may still hold it on the Rust stack.
     retired: Vec<std::rc::Weak<desktop::BufferedParser>>,
@@ -1912,6 +1914,7 @@ impl HostState {
     /// (HTML #destroy-a-document: its fetches, ports, databases, audio,
     /// blob URLs and dedicated workers go with it).
     fn release_window_settings(&mut self, context: u64) {
+        script_order::retire(self, context);
         desktop::retire_child_writer(self, context);
         if let Some((frame, _, _)) = self.window_cookie_contexts.get(&context)
             && !self.dom.borrow().is_connected(*frame)
@@ -3042,6 +3045,15 @@ impl RetainedMemory for HostState {
                 Rc::as_ptr(early_imports) as usize,
                 early_imports.borrow().capacity()
                     * std::mem::size_of::<(u64, TrustJsDynamicModuleLoader)>(),
+            ));
+        }
+        let ordered = parser.ordered.retained_bytes();
+        if ordered != 0 {
+            visitor.opaque_storage(); // Headers and shared graph responses.
+            visitor.allocation(RetainedManagedAllocation::new(
+                "trust.ordered-scripts",
+                &parser.ordered as *const _ as usize,
+                ordered,
             ));
         }
         if parser.abandoned.capacity() != 0 {
@@ -27215,6 +27227,23 @@ fn host_run_injected_script<'s>(
         );
         return Ok(Value::Undefined);
     }
+    // HTML #prepare-the-script-element. Both async flags are sampled
+    // now. A later attribute change must not reorder these requests.
+    if (has_src || module)
+        && !matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)))
+        && matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(false)))
+        && let Some(state) = ctx.host_mut::<HostState>()
+        && state.task_events.is_some()
+    {
+        let dom = state.dom.clone();
+        let dom = dom.borrow();
+        if dom.get_attribute_ns(node_id, None, "async").is_none()
+            && let Some(document) = dom.owner_document(node_id)
+            && let Some(context) = node_window_context(state, &dom, node_id)
+        {
+            state.parser.ordered.append(context, document, node_id);
+        }
+    }
     if std::env::var_os("TRUST_TRACE_FETCH").is_some() {
         eprintln!(
             "[fetch-trace] @{:>6}ms injected script src={src:?} module={module} node={node_id}",
@@ -30679,6 +30708,17 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
         entry.task = Some(Box::new(task));
         return Ok(());
     }
+    if let TrustJsHostTask::ResourceDone { node_id, .. } = &task
+        && let Some(context) = engine
+            .host::<HostState>()
+            .and_then(|state| state.parser.ordered.context(*node_id))
+    {
+        return script_order::ready(engine, context, *node_id, task);
+    }
+    dispatch_ready_task(engine, task)
+}
+
+fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> Result<(), String> {
     match task {
         TrustJsHostTask::NavigationTransferDone { timing } => {
             if engine.host_job_context() == 0 {

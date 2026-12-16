@@ -1841,7 +1841,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         markScriptStarted(node);
-        if (kind !== "suppressed" && scriptPolicyAllows(node, written, source)) __dom_run_injected_script(nodeIds.get(node), written,source);
+        if (kind !== "suppressed" && scriptPolicyAllows(node, written, source)) {
+            // HTML #script-force-async lives in a private slot. Never
+            // consult the author-replaceable async getter at preparation.
+            __dom_run_injected_script(nodeIds.get(node), written,source, internalsFor(node).trustForceAsync===true);
+        }
     }
     function scriptChildrenChanged(parent) {
         // #the-script-element. Run after an atomic child change, before

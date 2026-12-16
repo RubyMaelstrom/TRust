@@ -2851,6 +2851,64 @@ fn an_unreachable_streamed_body_still_cancels_its_transfer() {
 }
 
 #[test]
+fn dynamic_ordered_scripts_wait_for_the_head_without_serializing_fetches() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = runtime.spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_head(&mut socket).await;
+        rx.await.unwrap();
+        let body="log.push('first')";
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        head
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/doc"));
+    eval(&mut engine,r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        function script(type,url,ordered) {
+            let el=document.createElement('script');
+            el.type = type;
+            if (ordered) el.async=false;
+            if (url) el.src=url;
+            else el.textContent="log.push('inline')";
+            el.onerror=()=>log.push("failed");
+            head.append(el);
+            return el;
+        }
+        const first = script("text/javascript","/first.js",true);
+        first.async=true;
+        script("module","data:text/javascript,log.push('second')",true);
+        script("module","data:text/plain,not-js",true);
+        script("module",null,true);
+        script("text/javascript","data:text/javascript,log.push('last')",true);
+        script("text/javascript","data:text/javascript,log.push('independent')",false);
+    "#,"ordered dynamic scripts").unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "log.includes('independent')",
+    );
+    assert_eq!(log(&mut engine), "independent");
+    tx.send(()).unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length >= 6");
+    assert_eq!(
+        log(&mut engine),
+        "independent|first|second|failed|inline|last"
+    );
+    assert!(
+        runtime
+            .block_on(server)
+            .unwrap()
+            .starts_with("get /first.js ")
+    );
+    let state = engine.host::<HostState>().unwrap();
+    assert_eq!(state.pending_resources, 0);
+}
+
+#[test]
 fn inline_module_graph_resolves_each_edge_at_its_own_loading_step() {
     let runtime = runtime();
     let (listener, base) = listen(&runtime);
