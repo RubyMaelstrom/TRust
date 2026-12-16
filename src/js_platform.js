@@ -7257,7 +7257,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (interactiveLabelDescendant(node)) return false;
             }
             const control = labeledControl(t);
-            return control ? activateClick(control, !!(context && context.record), trusted) : false;
+            // HTML #the-label-element. A labelable control such as
+            // output need not be interactive. Its forwarded click can
+            // bubble to the same label. Suppress that recursion only.
+            if (!control || control === originalTarget || internalsOf(t).forwardingClick) return false;
+            const state = internalsFor(t);
+            state.forwardingClick = true;
+            try { return activateClick(control, !!(context && context.record), trusted); }
+            finally { state.forwardingClick = false; }
         }
         // HTML #the-input-element. Only File and Color have picker
         // activation behavior for synthetic clicks. For other types the
@@ -12751,7 +12758,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 ? __dom_input(elementIdentity(focusedArea), "focus-visible-get", null) : null;
             const requested = options ? options.focusVisible : undefined;
             const preventScroll = !!(options && options.preventScroll);
-            const target = focusableAreaFor(this, "other") || this;
+            // Platform label behavior: focus a focusable label itself.
+            // Otherwise forward an explicit focus request to its control.
+            const initial = htmlElementName(this) === "label" && !elementCanFocus(this)
+                ? labeledControl(this) || this : this;
+            const target = focusableAreaFor(initial, "other") || initial;
             focusElement(target, {preventScroll});
             if (focusedArea !== target) return;
             const indicate = requested !== undefined ? !!requested : previous;

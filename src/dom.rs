@@ -3269,9 +3269,12 @@ impl Dom {
 
     pub(crate) fn labeled_control(&self, label: NodeId) -> Option<NodeId> {
         self.labeled_control_with(label, |scope, target| {
-            self.descendants(scope).find(|&node| {
-                self.attr(node, "id") == Some(target) && self.tree_scope(node) == scope
-            })
+            std::iter::once(scope)
+                .chain(self.descendants(scope))
+                .find(|&node| {
+                    self.get_attribute_ns(node, None, "id") == Some(target)
+                        && self.tree_scope(node) == scope
+                })
         })
     }
 
@@ -3292,7 +3295,13 @@ impl Dom {
                     _ => self.ce_registries.form_controls.contains(&node),
                 }
         };
-        if let Some(target) = self.attr(label, "for") {
+        if let Some(target) = self.get_attribute_ns(label, None, "for") {
+            // DOM #concept-id: an empty id attribute supplies no ID.
+            // HTML #labeled-control uses implicit descendants only
+            // when the for attribute is absent.
+            if target.is_empty() {
+                return None;
+            }
             return by_id(self.tree_scope(label), target).filter(|&node| labelable(node));
         }
         let mut descendants = self.descendants(label);
@@ -17599,8 +17608,14 @@ impl<'a> StyleView<'a> {
         let mut current = Some(id);
         while let Some(node) = current {
             let parent = self.parent_composed(node)?;
-            if matches!(self.tag_name(parent), Some("iframe" | "frame"))
-                && self.frame_body(parent).is_some()
+            // Only a Document edge crosses a browsing context.
+            // Ordinary author children of an iframe remain in the
+            // embedding document (DOM #concept-event-dispatch).
+            if self.nodes.is_document(node)
+                && matches!(
+                    self.tag_name(parent),
+                    Some("iframe" | "frame" | "object" | "embed")
+                )
             {
                 return Some(parent);
             }

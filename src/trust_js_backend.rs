@@ -67431,6 +67431,46 @@ mod tests {
     }
 
     #[test]
+    fn labels_resolve_nonempty_ids_and_forward_click_and_focus_only_once() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const label=document.createElement("label"), log=[];
+            document.body.append(label);
+            label.innerHTML='<input id="">';
+            label.htmlFor="";
+            log.push(label.control===null);
+            label.removeAttribute("for");
+            label.focus();
+            log.push(document.activeElement===label.firstChild);
+            label.tabIndex=-1;
+            label.focus();
+            log.push(document.activeElement===label);
+            for(const tag of ["output","progress","meter"]) {
+                const el=document.createElement(tag);
+                label.replaceChildren(el);
+                let count=0;
+                el.addEventListener("click",()=>++count);
+                el.click();label.click();log.push(count);
+            }
+            const frame = document.createElement("iframe");
+            const span = document.createElement("span");
+            label.replaceChildren(frame);frame.append(span);
+            frame.addEventListener("click",()=>log.push("frame"));
+            label.addEventListener("click",()=>log.push("label"));
+            frame.contentWindow.addEventListener("click",()=>log.push("child"));
+            span.click();
+            frame.contentDocument.body.click();
+            return log.join("|");
+        })()"#
+            ),
+            "true|true|true|2|2|2|frame|label|child"
+        );
+    }
+
+    #[test]
     fn activation_uses_one_control_and_rechecks_radio_membership_after_listeners() {
         let mut engine = platform_engine_with_body();
         assert_eq!(
