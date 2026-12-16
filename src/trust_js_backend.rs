@@ -53,6 +53,7 @@ mod media_host;
 #[path = "message_port_host.rs"]
 mod message_port_host;
 mod module_graph;
+mod module_policy;
 #[path = "page_spare.rs"]
 mod page_spare;
 #[path = "private_response_host.rs"]
@@ -604,6 +605,7 @@ enum TrustJsHostTask {
         module_base: Option<String>,
         /// Resolutions and responses from #fetch-the-descendants-of-and-link-a-module-script.
         graph: module_graph::Completion,
+        script_options: Option<Arc<module_policy::Options>>,
         /// A fetched style sheet: its own text with its URLs resolved against
         /// the response URL, and the sheets its imports fetched
         /// (`http::fetched_stylesheet`).
@@ -611,6 +613,11 @@ enum TrustJsHostTask {
         timing: Option<TrustJsResourceTiming>,
         external: bool,
         child_load_delay: Option<desktop::ChildLoadDelay>,
+    },
+    ModuleViolation {
+        context: u64,
+        url: String,
+        policies: String,
     },
     DynamicModuleStart {
         request_id: u64,
@@ -621,12 +628,12 @@ enum TrustJsHostTask {
         module_type: Option<String>,
         /// One resolution per import(). A turn of the event loop can merge
         /// another import map or retire a failed fetch in the meantime.
-        request: Option<Box<DynamicModuleRequest>>,
+        request: Option<Box<module_graph::DynamicRequest>>,
     },
     DynamicModule {
         context: u64,
         request_id: u64,
-        result: Option<trust_js::FetchedModule>,
+        result: Option<Box<module_graph::DynamicResult>>,
     },
     WebSocket {
         id: usize,
@@ -808,12 +815,6 @@ struct TrustJsPendingFetch {
     task: Option<tokio::task::AbortHandle>,
 }
 
-struct DynamicModuleRequest {
-    url: url::Url,
-    integrity: String,
-    fetch: Option<crate::http::SharedFetch>,
-}
-
 #[derive(Clone)]
 struct TrustJsDynamicModuleNetwork {
     handle: tokio::runtime::Handle,
@@ -852,6 +853,8 @@ struct ModuleFetchRequest<'a> {
     referrer: &'a str,
     module_type: Option<&'a str>,
     integrity: &'a str,
+    options: Option<&'a module_policy::Options>,
+    guard: Option<Arc<crate::http::script_policy::RequestPolicy>>,
 }
 
 impl ModuleFetchEnvironment {
@@ -915,11 +918,22 @@ impl ModuleFetchEnvironment {
         referrer: &str,
         cookie_context: &crate::http::CookieContext,
     ) -> crate::http::Request {
+        self.configured_request(url, page, referrer, cookie_context, None)
+    }
+
+    fn configured_request(
+        &self,
+        url: url::Url,
+        page: &url::Url,
+        referrer: &str,
+        cookie_context: &crate::http::CookieContext,
+        options: Option<&module_policy::Options>,
+    ) -> crate::http::Request {
         let mut request = crate::http::Request::subresource(
             url,
             self.client(page),
             "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
+            Some(options.map_or(crate::http::CredentialsMode::SameOrigin, |o| o.credentials)),
         );
         request.cookie_context = Some(cookie_context.clone());
         request.service_worker = self.service_worker.clone();
@@ -927,7 +941,13 @@ impl ModuleFetchEnvironment {
             .ok()
             .filter(|source| source.origin().is_tuple())
             .unwrap_or_else(|| page.clone());
-        crate::http::set_request_referrer(&mut request, Some(&source), self.referrer_policy);
+        crate::http::set_request_referrer(
+            &mut request,
+            Some(&source),
+            options
+                .and_then(|o| o.policy)
+                .unwrap_or(self.referrer_policy),
+        );
         request
     }
 
@@ -956,8 +976,14 @@ impl ModuleFetchEnvironment {
             module.integrity.to_owned(),
             || {
                 let client = self.client(page);
-                let mut request =
-                    self.module_request(module.url.clone(), page, module.referrer, cookie_context);
+                let mut request = self.configured_request(
+                    module.url.clone(),
+                    page,
+                    module.referrer,
+                    cookie_context,
+                    module.options,
+                );
+                request.web.request_policy = module.guard;
                 crate::http::set_fetch_metadata(&mut request, client, destination, "cors");
                 request.web.integrity = module.integrity.to_owned();
                 cache.fetch_prepared_resource(
@@ -965,7 +991,11 @@ impl ModuleFetchEnvironment {
                     request,
                     client,
                     destination,
-                    Some(crate::http::CredentialsMode::SameOrigin),
+                    Some(
+                        module
+                            .options
+                            .map_or(crate::http::CredentialsMode::SameOrigin, |o| o.credentials),
+                    ),
                 )
             },
         ))
@@ -2343,41 +2373,53 @@ impl HostState {
                 .insert(self.top_context, loader);
         }
         let early_imports = self.early_imports.clone();
-        engine.set_async_dynamic_module_loader_with_context(
-            move |request_id, context, specifier, referrer, module_type| {
-                pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let request = if let Some(loader) = early_imports.borrow().get(&context) {
-                    let Some(mut request) = dynamic_module_request(loader, specifier, referrer)
-                    else {
-                        let _ = events.send(TrustJsHostTask::DynamicModule {
-                            context,
-                            request_id,
-                            result: None,
-                        });
-                        return true;
-                    };
-                    request.fetch = begin_dynamic_module_fetch(
+        engine.set_dynamic_import_hooks(module_policy::Active::capture, move |state, import| {
+            let trust_js::embed::DynamicImport {
+                id: request_id,
+                context,
+                specifier,
+                referrer,
+                module_type,
+                metadata,
+            } = import;
+            pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let request = if let Some(loader) = early_imports.borrow().get(&context) {
+                let options = metadata
+                    .and_then(|options| options.clone().downcast::<module_policy::Options>().ok())
+                    .unwrap_or_default();
+                let policy = state
+                    .get_mut::<HostState>()
+                    .map(|state| module_policy::Fetch::new(state, context, options));
+                let Some(request) = policy.and_then(|policy| {
+                    module_graph::DynamicRequest::start(
                         loader,
-                        &request.url,
-                        &request.integrity,
+                        specifier,
                         referrer,
                         module_type,
-                    );
-                    Some(Box::new(request))
-                } else {
-                    None
+                        policy,
+                    )
+                }) else {
+                    let _ = events.send(TrustJsHostTask::DynamicModule {
+                        context,
+                        request_id,
+                        result: None,
+                    });
+                    return true;
                 };
-                let _ = events.send(TrustJsHostTask::DynamicModuleStart {
-                    request_id,
-                    context,
-                    specifier: specifier.into(),
-                    referrer: referrer.into(),
-                    module_type: module_type.map(str::to_owned),
-                    request,
-                });
-                true
-            },
-        );
+                Some(Box::new(request))
+            } else {
+                None
+            };
+            let _ = events.send(TrustJsHostTask::DynamicModuleStart {
+                request_id,
+                context,
+                specifier: specifier.into(),
+                referrer: referrer.into(),
+                module_type: module_type.map(str::to_owned),
+                request,
+            });
+            true
+        });
     }
 }
 
@@ -7187,6 +7229,7 @@ mod desktop {
                         TrustJsResourceKind::ClassicScript,
                         result,
                         true,
+                        true,
                     )
                 });
             } else if let Err(message) = page.engine.scope(|cx| {
@@ -7433,6 +7476,7 @@ mod desktop {
                     TrustJsResourceKind::ParsedStylesheet { obtained, request },
                     None,
                     true,
+                    false,
                 )
             });
         } else if preload
@@ -14264,6 +14308,7 @@ mod desktop {
                             text: Some(format!("resource({})", index + 1)),
                             module_base: None,
                             graph: None,
+                            script_options: None,
                             sheet: None,
                             timing: None,
                             external: false,
@@ -25813,6 +25858,7 @@ fn send_resource_completion<'s>(
     kind: TrustJsResourceKind,
     result: TrustJsResourceResult,
     external: bool,
+    parser_inserted: bool,
 ) -> bool {
     let calling_context = ctx.host_job_context();
     let text = match (&kind, &result) {
@@ -25862,11 +25908,24 @@ fn send_resource_completion<'s>(
         discard_stylesheet_request(ctx, node_id, kind);
         return false;
     };
+    let script_options = matches!(
+        kind,
+        TrustJsResourceKind::ModuleScript | TrustJsResourceKind::ClassicScript
+    )
+    .then(|| module_policy::Options::element(ctx, node_id, parser_inserted));
     let pending = if matches!(kind, TrustJsResourceKind::ModuleScript)
         && let Some((status, mime, body, _)) = &result
         && crate::http::module_script_response_allowed(*status, mime)
     {
-        module_graph::Pending::local(ctx, context, node_id, &name, external, body)
+        module_graph::Pending::local(
+            ctx,
+            context,
+            node_id,
+            &name,
+            external,
+            body,
+            script_options.clone().unwrap_or_default(),
+        )
     } else {
         None
     };
@@ -25881,6 +25940,7 @@ fn send_resource_completion<'s>(
             text,
             module_base: None,
             graph,
+            script_options,
             sheet: None,
             timing: None,
             external,
@@ -25979,6 +26039,7 @@ fn host_preload_link<'s>(
             TrustJsResourceKind::Preload,
             result,
             true,
+            false,
         ) {
             host_fire_script_event(ctx, node_id, "error");
         }
@@ -26088,7 +26149,7 @@ fn host_modulepreload_link<'s>(
                 crate::http::module_response_allowed(*status, content_type, module_type)
                     && crate::import_maps::integrity_matches(&integrity, body)
             });
-        let _ = send_resource_completion(ctx, node, url.into(), kind, result, true);
+        let _ = send_resource_completion(ctx, node, url.into(), kind, result, true, false);
         return Ok(Value::Undefined);
     };
     let started = crate::performance::now_ms();
@@ -26200,6 +26261,7 @@ fn host_modulepreload_link<'s>(
             text,
             module_base,
             graph: None,
+            script_options: None,
             sheet: None,
             timing,
             external: true,
@@ -26374,6 +26436,7 @@ fn spawn_preload_fetch<'s>(
             text: None,
             module_base: None,
             graph: None,
+            script_options: None,
             sheet: None,
             timing,
             external: true,
@@ -26502,8 +26565,15 @@ fn spawn_resource_fetch<'s>(
         )
     };
     let cors_mode = credentials.is_some();
+    let script_options = matches!(
+        kind,
+        TrustJsResourceKind::ClassicScript | TrustJsResourceKind::ModuleScript
+    )
+    .then(|| module_policy::Options::element(ctx, node_id, parser_inserted));
     let module_graph = module
-        .then(|| module_graph::Loader::new(ctx, context))
+        .then(|| {
+            module_graph::Loader::new(ctx, context, script_options.clone().unwrap_or_default())
+        })
         .flatten();
     // Referrer Policy #integration-with-css: the sheet's imports use its
     // location and its own policy, else its document's.
@@ -26631,10 +26701,18 @@ fn spawn_resource_fetch<'s>(
             }
             _ => (None, None),
         };
-        let graph = if let (Some(loader), Some((status, content_type, body, _))) =
+        let script_options = script_options.map(|options| {
+            if module && let Some((_, _, _, headers)) = &result {
+                options.response(headers)
+            } else {
+                options
+            }
+        });
+        let graph = if let (Some(mut loader), Some((status, content_type, body, _))) =
             (module_graph, &result)
             && crate::http::module_script_response_allowed(*status, content_type)
         {
+            loader.policy.options = script_options.clone().unwrap_or_default();
             loader.external(&response_url, body).await
         } else {
             None
@@ -26659,6 +26737,7 @@ fn spawn_resource_fetch<'s>(
             text,
             module_base: module.then(|| response_url.into()),
             graph,
+            script_options,
             sheet,
             timing,
             external: true,
@@ -26674,7 +26753,7 @@ fn queue_resource_error<'s>(
     kind: TrustJsResourceKind,
     name: String,
 ) {
-    if !send_resource_completion(ctx, node_id, name, kind, None, true) {
+    if !send_resource_completion(ctx, node_id, name, kind, None, true, false) {
         host_fire_resource_event(ctx, node_id, "error", kind.is_stylesheet());
     }
 }
@@ -26703,7 +26782,12 @@ fn host_eval_inline_classic<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str, s
     // starting line within the document is not recorded, so lines count from the script text.
     let document_url = element_request_client_url(ctx, node_id).to_string();
     let origin = trust_js::SourceOrigin::new(&document_url);
-    match ctx.eval_classic_script_interruptible_with_origin(&source, Some(&origin)) {
+    let context = ctx.host_job_context();
+    let options = module_policy::Options::element(ctx, node_id, false);
+    let old = module_policy::Active::enter(ctx.op_state(), context, options, HashMap::new());
+    let evaluated = ctx.eval_classic_script_interruptible_with_origin(&source, Some(&origin));
+    module_policy::Active::restore(ctx.op_state(), old);
+    match evaluated {
         Ok(Ok(_)) => {}
         Ok(Err(EvalError::Throw(error))) => {
             let message = ctx
@@ -27177,6 +27261,7 @@ fn host_run_injected_script<'s>(
         (node_id, src, text, kind)
     };
     let module = kind == ScriptKind::Module;
+    let parser_inserted = matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
     if kind.is_metadata() && src.is_some() {
         // #prepare-the-script-element: external import maps and speculation
         // rules queue an error task. Never enter the classic fetch path.
@@ -27230,7 +27315,7 @@ fn host_run_injected_script<'s>(
     // HTML #prepare-the-script-element. Both async flags are sampled
     // now. A later attribute change must not reorder these requests.
     if (has_src || module)
-        && !matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)))
+        && !parser_inserted
         && matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(false)))
         && let Some(state) = ctx.host_mut::<HostState>()
         && state.task_events.is_some()
@@ -27276,6 +27361,7 @@ fn host_run_injected_script<'s>(
                 },
                 result,
                 true,
+                parser_inserted,
             ) {
                 host_fire_script_event(ctx, node_id, "error");
             }
@@ -27295,8 +27381,6 @@ fn host_run_injected_script<'s>(
         };
         match request {
             Some(request) => {
-                let parser_inserted =
-                    matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(true)));
                 if !spawn_resource_fetch(ctx, node_id, kind, request, parser_inserted) {
                     queue_resource_error(ctx, node_id, kind, src);
                 }
@@ -27322,6 +27406,7 @@ fn host_run_injected_script<'s>(
                 Vec::new(),
             )),
             false,
+            parser_inserted,
         ) {
             host_push_injected_error(ctx, "inline module could not enter the host task queue");
         }
@@ -27388,6 +27473,7 @@ fn host_load_injected_stylesheet<'s>(
             TrustJsResourceKind::ParsedStylesheet { obtained, request },
             None,
             true,
+            false,
         ) {
             host_fire_resource_event(ctx, node_id, if obtained { "load" } else { "error" }, true);
         }
@@ -27401,7 +27487,7 @@ fn host_load_injected_stylesheet<'s>(
         } else {
             blob_resource_result(ctx, node_id, &href)
         };
-        if !send_resource_completion(ctx, node_id, href.clone(), kind, result, true) {
+        if !send_resource_completion(ctx, node_id, href.clone(), kind, result, true, false) {
             host_fire_resource_event(ctx, node_id, "error", true);
         }
         return Ok(Value::Undefined);
@@ -29389,6 +29475,8 @@ fn fetch_resolved_module(
             referrer,
             module_type,
             integrity: &integrity,
+            options: None,
+            guard: None,
         },
     );
     let approved = module_fetch.is_some();
@@ -29500,299 +29588,61 @@ fn data_dynamic_module_result(
         })
 }
 
-/// Start one dynamic module fetch and report only Send data back to the owning page thread. Fetch
-/// and HTML module-script MIME checks happen off-thread; parsing, linking, evaluation, promise
-/// settlement, and the following microtask checkpoint remain serialized in the JS realm.
-fn dynamic_module_request(
-    loader: &TrustJsDynamicModuleLoader,
-    specifier: &str,
-    referrer: &str,
-) -> Option<DynamicModuleRequest> {
-    let base = url::Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
-    let mut map = loader
-        .import_map
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let url = map.resolve(specifier, &base)?;
-    let integrity = map.integrity(&url).to_owned();
-    Some(DynamicModuleRequest {
-        url,
-        integrity,
-        fetch: None,
-    })
-}
-
+/// Without a network runtime, only local schemes can provide a module.
+/// Keep the ordinary networking task boundary even for these ready results.
 fn queue_dynamic_module_load(
     loader: &TrustJsDynamicModuleLoader,
     request_id: u64,
     specifier: &str,
     referrer: &str,
     module_type: Option<&str>,
-    request: Option<DynamicModuleRequest>,
+    policy: module_policy::Fetch,
 ) {
-    let Some(DynamicModuleRequest {
-        url: resolved,
-        integrity,
-        fetch,
-    }) = request.or_else(|| dynamic_module_request(loader, specifier, referrer))
-    else {
-        let _ = loader.events.send(TrustJsHostTask::DynamicModule {
-            context: loader.context,
-            request_id,
-            result: None,
-        });
-        return;
-    };
-    let fetch = fetch.or_else(|| {
-        let context = loader.environment.module_context?;
-        loader
-            .network
-            .as_ref()?
-            .cache
-            .module_script_fetch(context, &resolved, module_type)
-    });
-    let local = matches!(resolved.scheme(), "data" | "blob");
-    if resolved.scheme() == "data" && fetch.is_none() {
-        let result = data_dynamic_module_result(&resolved, module_type).filter(|_| {
-            crate::img::decode_data_url(resolved.as_str())
-                .is_some_and(|bytes| crate::import_maps::integrity_matches(&integrity, &bytes))
-        });
-        let _ = loader.events.send(TrustJsHostTask::DynamicModule {
-            context: loader.context,
-            request_id,
-            result: result.map(Into::into),
-        });
-        return;
-    }
-    if resolved.scheme() == "blob" && fetch.is_none() {
-        // Resolving the specifier parsed the URL and resolved its blob URL entry now.
-        let result = loader
-            .environment
-            .blob_module(&resolved, &integrity, module_type);
-        let _ = loader.events.send(TrustJsHostTask::DynamicModule {
-            context: loader.context,
-            request_id,
-            result: result.map(Into::into),
-        });
-        return;
-    }
-    let Some(network) = loader.network.as_ref() else {
-        let _ = loader.events.send(TrustJsHostTask::DynamicModule {
-            context: loader.context,
-            request_id,
-            result: None,
-        });
-        return;
-    };
-    if !local
-        && (!matches!(resolved.scheme(), "http" | "https")
-            || !crate::http::subresource_allowed(
-                loader.environment.client(&loader.page),
-                &resolved,
-            ))
-    {
-        let _ = loader.events.send(TrustJsHostTask::DynamicModule {
-            context: loader.context,
-            request_id,
-            result: None,
-        });
-        return;
-    }
-
-    let approved = loader.environment.module_context.is_some();
-    let shared = if let Some(shared) = fetch {
-        shared
-    } else if let Some((shared, began)) = loader.environment.fetch_module(
-        &network.cache,
-        &network.handle,
-        &loader.page,
-        &loader.cookie_context,
-        ModuleFetchRequest {
-            url: &resolved,
-            referrer,
-            module_type,
-            integrity: &integrity,
-        },
-    ) {
-        if began {
-            network
-                .fetched
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        shared
-    } else if let Some(shared) = (!loader.cookie_context.cross_site_ancestor)
-        .then(|| {
-            network.cache.peek_resource_for_client(
-                &resolved,
-                loader.environment.client(&loader.page),
-                "script",
-                Some(crate::http::CredentialsMode::SameOrigin),
-                loader.environment.service_worker.as_ref(),
-            )
-        })
-        .flatten()
-    {
-        shared
-    } else {
-        // ECMA-262 HostLoadImportedModule plus HTML's module-script fetch do not permit a host to
-        // fail a required dynamic import merely because this Document made earlier requests.
-        network
-            .fetched
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let request = loader.environment.module_request(
-            resolved.clone(),
-            &loader.page,
-            referrer,
-            &loader.cookie_context,
-        );
-        network.cache.fetch_prepared_resource(
-            &network.handle,
-            request,
-            loader.environment.client(&loader.page),
-            "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
-        )
-    };
-    let events = loader.events.clone();
-    let context = loader.context;
-    let module_type = module_type.map(str::to_owned);
-    let cache = network.cache.clone();
-    network.cache.spawn(&network.handle, async move {
-        let result = shared.clone().await.ok().and_then(|response| {
-            (approved
-                || (crate::http::module_response_allowed(
-                    response.status,
-                    &response.content_type,
-                    module_type.as_deref(),
-                ) && crate::import_maps::integrity_matches(&integrity, &response.body)))
-            .then(|| fetched_module(&resolved, &response))
-        });
-        // HTML #fetch-a-single-module-script: a failed fetch or unsupported
-        // module response is retryable. Keep parse/evaluation errors in the
-        // engine's module map; this only retires the failed network response.
-        if result.is_none() && !approved {
-            cache.forget_fetch(&resolved, &shared);
-        }
-        let _ = events.send(TrustJsHostTask::DynamicModule {
-            context,
-            request_id,
-            result,
-        });
-    });
-}
-
-/// HTML #hostloadimportedmodule: import() fetches the imported module script
-/// at once ("fetch a single imported module script", whose network work runs
-/// in parallel); only processing its response waits for a task. The engine's
-/// loader queues `DynamicModuleStart` for the page thread, which can be busy
-/// for seconds (the parser's scripts, the first rendering) before it reaches
-/// that task. Start the same request here, as import() runs, so the task's
-/// `queue_dynamic_module_load` joins it in the page cache; its static graph
-/// is fetched as the response arrives.
-fn begin_dynamic_module_fetch(
-    loader: &TrustJsDynamicModuleLoader,
-    resolved: &url::Url,
-    integrity: &str,
-    referrer: &str,
-    module_type: Option<&str>,
-) -> Option<crate::http::SharedFetch> {
-    let network = loader.network.as_ref()?;
-    if let Some(context) = loader.environment.module_context
-        && let Some(shared) = network
-            .cache
-            .module_script_fetch(context, resolved, module_type)
-    {
-        return Some(shared);
-    }
-    if !matches!(resolved.scheme(), "http" | "https")
-        || !crate::http::subresource_allowed(loader.environment.client(&loader.page), resolved)
-    {
-        return None;
-    }
-    if loader.environment.module_context.is_none()
-        && !loader.cookie_context.cross_site_ancestor
-        && let Some(shared) = network.cache.peek_resource_for_client(
-            resolved,
-            loader.environment.client(&loader.page),
-            "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
-            loader.environment.service_worker.as_ref(),
-        )
-    {
-        return Some(shared);
-    }
-    if std::env::var_os("TRUST_NET_TRACE").is_some() {
-        eprintln!(
-            "trust-js: @{:>6}ms dynamic import {resolved}",
-            crate::http::trace_ms()
-        );
-    }
-    let shared = if let Some((shared, began)) = loader.environment.fetch_module(
-        &network.cache,
-        &network.handle,
-        &loader.page,
-        &loader.cookie_context,
-        ModuleFetchRequest {
-            url: resolved,
-            referrer,
-            module_type,
-            integrity,
-        },
-    ) {
-        if !began {
-            return Some(shared);
-        }
-        shared
-    } else {
-        let request = loader.environment.module_request(
-            resolved.clone(),
-            &loader.page,
-            referrer,
-            &loader.cookie_context,
-        );
-        network.cache.fetch_prepared_resource(
-            &network.handle,
-            request,
-            loader.environment.client(&loader.page),
-            "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
-        )
-    };
-    network
-        .fetched
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (page, handle, cache, fetched) = (
-        loader.page.clone(),
-        network.handle.clone(),
-        network.cache.clone(),
-        network.fetched.clone(),
-    );
-    let joined = shared.clone();
-    let resolved = resolved.clone();
-    let service_worker = loader.environment.service_worker.clone();
-    network.cache.spawn(&network.handle, async move {
-        let Ok(response) = shared.await else {
-            return;
-        };
-        if crate::http::module_script_response_allowed(response.status, &response.content_type)
-            && response
-                .url_list
-                .last()
-                .is_none_or(|base| base == &resolved)
-            && cache.claim_module_import_scan(&resolved)
+    if loader.network.is_some() {
+        if let Some(request) =
+            module_graph::DynamicRequest::start(loader, specifier, referrer, module_type, policy)
         {
-            speculate_module_graph(
-                page,
-                handle,
-                cache,
-                fetched,
-                resolved,
-                &response.body,
-                service_worker,
-            );
+            request.schedule(loader.events.clone(), loader.context, request_id);
+            return;
         }
+        let _ = loader.events.send(TrustJsHostTask::DynamicModule {
+            context: loader.context,
+            request_id,
+            result: None,
+        });
+        return;
+    }
+    let result = (|| {
+        let base = url::Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
+        let mut map = loader
+            .import_map
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let url = map.resolve(specifier, &base)?;
+        let integrity = map.integrity(&url).to_owned();
+        drop(map);
+        policy.check(&url, &integrity).ok()?;
+        let loaded = match url.scheme() {
+            "data" => data_dynamic_module_result(&url, module_type).filter(|_| {
+                crate::img::decode_data_url(url.as_str())
+                    .is_some_and(|bytes| crate::import_maps::integrity_matches(&integrity, &bytes))
+            })?,
+            "blob" => loader
+                .environment
+                .blob_module(&url, &integrity, module_type)?,
+            _ => return None,
+        };
+        Some(Box::new(module_graph::DynamicResult {
+            module: loaded.into(),
+            options: policy.options,
+            prepared: None,
+        }))
+    })();
+    let _ = loader.events.send(TrustJsHostTask::DynamicModule {
+        context: loader.context,
+        request_id,
+        result,
     });
-    Some(joined)
 }
 
 /// HTML §4.12.1 fetches a module script and its dependencies in parallel. TRust JS's graph loader
@@ -30101,9 +29951,17 @@ fn run_injected_classic_task(
         let current = classic_current_script(cx, node_id);
         let _ = cx.member_set(&trust, "currentScript", current);
         let origin = trust_js::SourceOrigin::new(url);
+        let inline = (name != url).then(|| {
+            let context = cx.host_job_context();
+            let options = module_policy::Options::element(cx, node_id, true);
+            module_policy::Active::enter(cx.op_state(), context, options, HashMap::new())
+        });
         let evaluated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cx.eval_value_interruptible_with_origin(source, Some(&origin))
         }));
+        if let Some(old) = inline {
+            module_policy::Active::restore(cx.op_state(), old);
+        }
         let muted = classic_script_errors_muted(cx, node_id, url);
         match evaluated {
             Ok(Ok(Ok(_))) => {}
@@ -30674,6 +30532,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         | TrustJsHostTask::CookieChanges { context, .. }
         | TrustJsHostTask::DocumentImageDone { context, .. }
         | TrustJsHostTask::DynamicModuleStart { context, .. }
+        | TrustJsHostTask::ModuleViolation { context, .. }
         | TrustJsHostTask::DynamicModule { context, .. }
         | TrustJsHostTask::AbortDocument { context } => *context,
         TrustJsHostTask::ImageDone { timing_context, .. } => *timing_context,
@@ -31091,6 +30950,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             text,
             module_base,
             graph,
+            script_options,
             sheet,
             timing,
             external,
@@ -31144,7 +31004,12 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     // this result. It cannot attach a sheet or fire an event.
                     return Ok(());
                 }
-                run_resource_task(
+                let mut graph = graph;
+                let old = script_options.map(|options| {
+                    let modules = module_graph::take_options(&mut graph);
+                    module_policy::Active::enter(engine.op_state(), context, options, modules)
+                });
+                let outcome = run_resource_task(
                     engine,
                     node_id,
                     name,
@@ -31155,7 +31020,11 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     graph,
                     sheet,
                     external,
-                )
+                );
+                if let Some(old) = old {
+                    module_policy::Active::restore(engine.op_state(), old);
+                }
+                outcome
             };
             if context == engine.host_job_context() {
                 run(engine)?;
@@ -31177,6 +31046,35 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 }
             }
         }
+        TrustJsHostTask::ModuleViolation {
+            context,
+            url,
+            policies,
+        } => {
+            run_in_context_realm(engine, context, "module violation", move |ctx| {
+                let Some(document) = ctx
+                    .host::<HostState>()
+                    .and_then(|state| window_document(state, &state.dom.borrow(), context))
+                else {
+                    return Ok(());
+                };
+                let policies = ctx.string(policies);
+                let url = ctx.string(url);
+                let sample = ctx.string(String::new());
+                let _ = host_call_trust(
+                    ctx,
+                    "reportScriptViolations",
+                    &[
+                        Value::Num(document as f64),
+                        policies,
+                        url,
+                        Value::Bool(false),
+                        sample,
+                    ],
+                );
+                Ok(())
+            })?;
+        }
         TrustJsHostTask::DynamicModuleStart {
             request_id,
             context,
@@ -31190,6 +31088,15 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     "trust-js: @{:>6}ms dynamic import task {specifier}",
                     crate::http::trace_ms()
                 );
+            }
+            if let Some(request) = request {
+                if let Some(events) = engine
+                    .host::<HostState>()
+                    .and_then(|state| state.task_events.clone())
+                {
+                    request.schedule(events, context, request_id);
+                }
+                return Ok(());
             }
             let cookie_context = engine.scope(|cx| cookie_context_for_id(cx, context));
             let page = engine.scope(|cx| request_context_url(cx, context));
@@ -31218,7 +31125,7 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     &specifier,
                     &referrer,
                     module_type.as_deref(),
-                    request.map(|request| *request),
+                    module_policy::Fetch::new(state, context, Arc::default()),
                 );
             }
         }
@@ -31234,8 +31141,36 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     |count| count.saturating_sub(1),
                 );
             }
-            install_context_module_loader(engine, context);
+            let mut active = None;
+            let result = result.map(|request| {
+                let module_graph::DynamicResult {
+                    module,
+                    options,
+                    mut prepared,
+                } = *request;
+                let modules = prepared
+                    .as_mut()
+                    .map(module_graph::Prepared::take_metadata)
+                    .unwrap_or_default();
+                active = Some(module_policy::Active::enter(
+                    engine.op_state(),
+                    context,
+                    options,
+                    modules,
+                ));
+                if let Some(graph) = prepared {
+                    engine.set_fetched_module_loader(move |specifier, referrer, kind| {
+                        graph.get(specifier, referrer, kind)
+                    });
+                } else {
+                    install_context_module_loader(engine, context);
+                }
+                module
+            });
             let _ = engine.finish_dynamic_fetched_module(request_id, result);
+            if let Some(old) = active {
+                module_policy::Active::restore(engine.op_state(), old);
+            }
             let top_context = engine
                 .host_mut::<HostState>()
                 .map_or(0, |state| state.top_context);

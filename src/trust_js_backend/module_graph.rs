@@ -4,10 +4,12 @@
 //! Waiting on those requests must leave the Document's task queues runnable.
 //! Hold only native data off the page thread. Linking and evaluation still
 //! take place once, in the responsible Realm.
+use super::module_policy::{Fetch, Options};
 use super::{
     Ctx, ModuleFailure, ModuleFetchEnvironment, ModuleFetchRequest, TrustJsDynamicModuleNetwork,
     fetched_module,
 };
+use super::{TrustJsDynamicModuleLoader, TrustJsHostTask};
 use crate::http::{CachedResp, CookieContext};
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,17 +20,29 @@ type Requests = Vec<(String, Option<String>)>;
 type Key = (Url, Option<String>);
 
 pub(super) type Completion = Option<Box<Result<Prepared, ModuleFailure>>>;
+pub(super) fn take_options(graph: &mut Completion) -> HashMap<String, Arc<Options>> {
+    graph
+        .as_deref_mut()
+        .and_then(|result| result.as_mut().ok())
+        .map(|plan| std::mem::take(&mut plan.options))
+        .unwrap_or_default()
+}
 
 /// The exact responses this graph joined. Release the extra references
 /// once the engine has consumed the graph. The authoritative module map
 /// lives in the settings object's page cache.
 #[derive(Default)]
 pub(super) struct Prepared {
+    options: HashMap<String, Arc<Options>>,
     urls: HashMap<String, HashMap<String, Url>>,
     responses: HashMap<Key, Arc<CachedResp>>,
 }
 
 impl Prepared {
+    pub fn take_metadata(&mut self) -> HashMap<String, Arc<Options>> {
+        std::mem::take(&mut self.options)
+    }
+
     pub(super) fn get(
         &self,
         specifier: &str,
@@ -44,12 +58,126 @@ impl Prepared {
 }
 
 struct Request {
+    policy: Fetch,
     key: Key,
     base: Url,
     integrity: String,
 }
 
+pub(super) struct DynamicResult {
+    pub module: trust_js::FetchedModule,
+    pub prepared: Option<Prepared>,
+    pub options: Arc<Options>,
+}
+
+struct Started {
+    key: Key,
+    policy: Fetch,
+    guard: Option<Arc<crate::http::script_policy::RequestPolicy>>,
+    fetch: crate::http::SharedFetch,
+}
+
+impl Started {
+    async fn finish(self) -> Result<(Key, Arc<CachedResp>, Fetch), ModuleFailure> {
+        let Self {
+            key,
+            policy,
+            guard,
+            fetch,
+        } = self;
+        let response = fetch.await.map_err(|_| ModuleFailure::Fetch)?;
+        if let Some(guard) = guard
+            && response
+                .url_list
+                .last()
+                .is_some_and(|url| !guard.permits(url, &key.0 != url))
+        {
+            return Err(ModuleFailure::Fetch);
+        }
+        let child = policy.response(&response.headers);
+        Ok((key, response, child))
+    }
+}
+
+pub(super) struct DynamicRequest {
+    loader: Loader,
+    started: Started,
+}
+
+impl DynamicRequest {
+    /// Resolve and join the fetch synchronously. No later host task may
+    /// reinterpret this request in a newly merged import map.
+    pub fn start(
+        loader: &TrustJsDynamicModuleLoader,
+        specifier: &str,
+        referrer: &str,
+        kind: Option<&str>,
+        policy: Fetch,
+    ) -> Option<Self> {
+        let loader = Loader {
+            network: loader.network.clone()?,
+            env: loader.environment.clone(),
+            map: loader.import_map.clone(),
+            cookie_context: loader.cookie_context.clone(),
+            page: loader.page.clone(),
+            policy,
+        };
+        let base = Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
+        let (url, integrity) = {
+            let mut map = loader.map.lock().unwrap_or_else(|e| e.into_inner());
+            let url = map.resolve(specifier, &base)?;
+            let integrity = map.integrity(&url).to_owned();
+            (url, integrity)
+        };
+        if kind.is_some_and(|k| !matches!(k, "json" | "css" | "text")) {
+            return None;
+        }
+        let started = loader
+            .start(Request {
+                key: (url, kind.map(str::to_owned)),
+                policy: loader.policy.clone(),
+                base,
+                integrity,
+            })
+            .ok()?;
+        Some(Self { loader, started })
+    }
+
+    async fn complete(mut self) -> Option<Box<DynamicResult>> {
+        let (key, response, policy) = self.started.finish().await.ok()?;
+        let options = policy.options.clone();
+        self.loader.policy = policy;
+        let prepared = if key.1.is_none() {
+            let base = response.url_list.last().unwrap_or(&key.0);
+            match self.loader.external(base, &response.body).await {
+                Some(graph) => Some((*graph).ok()?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        Some(Box::new(DynamicResult {
+            module: fetched_module(&key.0, &response),
+            prepared,
+            options,
+        }))
+    }
+
+    pub fn schedule(self, events: super::TrustJsTaskSender, context: u64, request_id: u64) {
+        let network = self.loader.network.clone();
+        network.cache.spawn(&network.handle, async move {
+            let result = self.complete().await;
+            let _ = events.send(TrustJsHostTask::DynamicModule {
+                context,
+                request_id,
+                result,
+            });
+        });
+    }
+}
+
 pub(super) struct Loader {
+    pub policy: Fetch,
     network: TrustJsDynamicModuleNetwork,
     env: ModuleFetchEnvironment,
     map: crate::import_maps::Handle,
@@ -58,7 +186,7 @@ pub(super) struct Loader {
 }
 
 impl Loader {
-    pub(super) fn new(ctx: &mut Ctx<'_>, context: u64) -> Option<Self> {
+    pub(super) fn new(ctx: &mut Ctx<'_>, context: u64, options: Arc<Options>) -> Option<Self> {
         let network = ctx.host::<super::HostState>()?.network.as_ref()?;
         let network = TrustJsDynamicModuleNetwork {
             handle: network.handle.clone(),
@@ -67,6 +195,7 @@ impl Loader {
         };
         Some(Self {
             network,
+            policy: Fetch::new(ctx.host_mut::<super::HostState>()?, context, options),
             env: ModuleFetchEnvironment::of(ctx, context),
             map: super::context_import_map(ctx, context),
             cookie_context: super::cookie_context_for_id(ctx, context),
@@ -74,13 +203,21 @@ impl Loader {
         })
     }
 
-    async fn fetch(&self, request: Request) -> Result<(Key, Arc<CachedResp>), ModuleFailure> {
+    async fn fetch(
+        &self,
+        request: Request,
+    ) -> Result<(Key, Arc<CachedResp>, Fetch), ModuleFailure> {
+        self.start(request)?.finish().await
+    }
+    fn start(&self, request: Request) -> Result<Started, ModuleFailure> {
         let Request {
+            policy,
             key,
             base,
             integrity,
         } = request;
         let (url, kind) = &key;
+        let guard = policy.check(url, &integrity)?;
         let cache = &self.network.cache;
         let handle = &self.network.handle;
         let context = self.env.module_context.ok_or(ModuleFailure::Fetch)?;
@@ -135,6 +272,8 @@ impl Loader {
                         referrer: base.as_str(),
                         module_type: kind,
                         integrity: &integrity,
+                        options: Some(&policy.options),
+                        guard: guard.clone(),
                     },
                 )
                 .ok_or(ModuleFailure::Fetch)?;
@@ -145,8 +284,12 @@ impl Loader {
             }
             shared
         };
-        let response = fetch.await.map_err(|_| ModuleFailure::Fetch)?;
-        Ok((key, response))
+        Ok(Started {
+            key,
+            policy,
+            guard,
+            fetch,
+        })
     }
 
     pub(super) async fn external(self, base: &Url, bytes: &[u8]) -> Completion {
@@ -184,6 +327,7 @@ struct Work {
 impl Work {
     fn resolve_all(
         &mut self,
+        policy: &Fetch,
         map: &crate::import_maps::Handle,
         base: &Url,
         requests: Requests,
@@ -209,6 +353,7 @@ impl Work {
             let key = (url, kind);
             if self.seen.insert(key.clone()) {
                 self.waiting.push_back(Request {
+                    policy: policy.clone(),
                     integrity: map.integrity(&key.0).to_owned(),
                     key,
                     base: base.clone(),
@@ -231,10 +376,13 @@ impl Work {
             let Some(next) = loading.next().await else {
                 break;
             };
-            let (key, response) = next?;
+            let (key, response, policy) = next?;
             if key.1.is_none() {
                 let base = response.url_list.last().unwrap_or(&key.0);
-                self.resolve_all(&loader.map, base, inspect(&response.body))?;
+                self.prepared
+                    .options
+                    .insert(key.0.to_string(), policy.options.clone());
+                self.resolve_all(&policy, &loader.map, base, inspect(&response.body))?;
             }
             self.prepared.responses.insert(key, response);
         }
@@ -250,7 +398,9 @@ pub(super) struct Pending {
 impl Pending {
     fn new(loader: Loader, base: &Url, requests: Requests) -> Self {
         let mut work = Work::default();
-        let work = work.resolve_all(&loader.map, base, requests).map(|()| work);
+        let work = work
+            .resolve_all(&loader.policy, &loader.map, base, requests)
+            .map(|()| work);
         Self { loader, work }
     }
 
@@ -264,6 +414,7 @@ impl Pending {
         name: &str,
         external: bool,
         body: &[u8],
+        options: Arc<Options>,
     ) -> Option<Self> {
         let base = Url::parse(name).ok()?;
         let key = if external {
@@ -284,7 +435,11 @@ impl Pending {
         if requests.is_empty() {
             return None;
         }
-        Some(Self::new(Loader::new(ctx, context)?, &base, requests))
+        Some(Self::new(
+            Loader::new(ctx, context, options)?,
+            &base,
+            requests,
+        ))
     }
 
     pub(super) async fn finish(self) -> Completion {

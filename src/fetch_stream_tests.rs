@@ -2851,6 +2851,102 @@ fn an_unreachable_streamed_body_still_cancels_its_transfer() {
 }
 
 #[test]
+fn mapped_module_policy_checks_the_destination_for_static_and_dynamic_imports() {
+    let runtime = runtime();
+    let (allowed, base) = listen(&runtime);
+    let (blocked, remote) = listen(&runtime);
+    let server = serve_each(&runtime, allowed, 1, |_| {
+        let body = "export default 'allowed';";
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page"));
+    {
+        let mut dom = engine.host::<HostState>().unwrap().dom.borrow_mut();
+        let doc = dom.document();
+        dom.add_content_policies(
+            doc,
+            vec![
+                crate::http::embedding::ContentPolicy::meta("script-src 'self' 'unsafe-inline'")
+                    .unwrap(),
+            ],
+        );
+    }
+    let source=r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        const map = document.createElement("script");
+        map.type="importmap";
+        map.textContent=JSON.stringify({imports:{
+            "/a":"REMOTE/blocked.js", "REMOTE/foreign.js":"/ok.js"
+        }});
+        head.append(map);
+        document.addEventListener("securitypolicyviolation",e=>{
+            if(e.isTrusted && e.blockedURI==="REMOTE/blocked.js")log.push("policy");
+        });
+        const s=document.createElement("script");
+        s.type="module";
+        s.textContent="import '/a'; log.push('wrong');";
+        s.onerror=()=>log.push("static");
+        head.append(s);
+        import("/a").then(()=>log.push("wrong"),error=>log.push(error.name));
+        import("REMOTE/foreign.js").then(m=>log.push(m.default),()=>log.push("blocked"));
+    "#.replace("REMOTE",&remote);
+    eval(&mut engine, &source, "CSP resolved module URL").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length >= 5");
+    assert_eq!(
+        string_value(&mut engine, "log.sort().join('|')"),
+        "TypeError|allowed|policy|policy|static"
+    );
+    assert!(runtime.block_on(server).unwrap()[0].starts_with("get /ok.js "));
+    assert!(
+        runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(100), blocked.accept()).await
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn delayed_imports_keep_per_script_policy_and_descendants_apply_response_policy() {
+    let runtime = runtime();
+    let (listener, base) = listen(&runtime);
+    let server = serve_each(&runtime, listener, 3, |head| {
+        let body = if head.starts_with("get /parent ") {
+            "import './child';export default 1"
+        } else {
+            "export default 2"
+        };
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nReferrer-Policy: foo, no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+    });
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/some/doc"));
+    eval(&mut engine,r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        for (const [name, policy] of [["one","no-referrer"],["two","origin"]]) {
+            const s=document.createElement("script");
+            s.referrerPolicy=policy;
+            s.textContent="window."+name+"=(url)=>import(url)";
+            head.append(s);
+            s.referrerPolicy="unsafe-url";
+            s.remove();
+        }
+        two('/parent').then(m=>{log.push(m.default);return one('/other')})
+            .then(m=>log.push(m.default),err=>log.push(err.name));
+    "#,"distinct script policies").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length >= 2");
+    assert_eq!(log(&mut engine), "1|2");
+    let heads = runtime.block_on(server).unwrap();
+    assert!(
+        heads[0].contains(&format!("referer: {base}/\r\n")),
+        "{}",
+        heads[0]
+    );
+    assert!(!heads[1].contains("referer:"), "{}", heads[1]);
+    assert!(!heads[2].contains("referer:"), "{}", heads[2]);
+}
+
+#[test]
 fn dynamic_ordered_scripts_wait_for_the_head_without_serializing_fetches() {
     let runtime = runtime();
     let (listener, base) = listen(&runtime);
