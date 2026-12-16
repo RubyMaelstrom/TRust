@@ -3993,10 +3993,17 @@ mod desktop {
         // resident event loop.
         for _ in 0..100_000 {
             if let Ok(task) = tasks.receiver.try_recv() {
-                if let Err(error) = dispatch_host_task(&mut page.engine, task) {
-                    page.outcome.errors.push(error);
-                }
-                checkpoint(&mut page, "host task");
+                // An external script can be waiting at a child parser's
+                // insertion point. Keep its completion with that parser,
+                // as the resident event loop does.
+                ParserTasks::dispatch(&mut page, task);
+                continue;
+            }
+            // HTML #stop-parsing: a child Document delays the embedding
+            // Document's load. A queued navigation can install a parser
+            // without queuing any other work (srcdoc and data: included).
+            if buffered_parser::run_child_turn(&mut page) {
+                checkpoint(&mut page, "one-shot child parser task");
                 continue;
             }
             if !lifecycle_complete
@@ -8224,7 +8231,8 @@ mod desktop {
         page.engine.host_mut::<HostState>().is_some_and(|state| {
             state.pending_resources != 0
                 || state.pending_preloads > 0
-                || (state.parser.buffered.is_some() && !state.in_flight_imports.is_empty())
+                || ((state.parser.buffered.is_some() || !state.parser.child_writers.is_empty())
+                    && !state.in_flight_imports.is_empty())
                 || state.pending_fonts > 0
                 || state.pending_document_images > 0
                 || state
@@ -54507,6 +54515,30 @@ mod tests {
     fn serialize_native(engine: &mut trust_js::Engine, node: usize) -> String {
         let state = engine.host_mut::<HostState>().unwrap();
         state.dom.borrow().serialize_js(node)
+    }
+
+    #[test]
+    fn one_shot_transform_runs_child_parser_tasks_before_load() {
+        // HTML #stop-parsing. The outer document has finished parsing
+        // before the frame navigation task creates the child's parser.
+        let html = r#"<!doctype html><body><output>pending</output>
+        <script>
+          const log=window.steps=[];
+          const f=document.createElement('iframe');
+          f.srcdoc="<script>parent.steps.push('begin')<\/script>"+
+              "<script src='data:text/javascript,parent.steps.push(%22external%22)'><\/script>"+
+              "<script>parent.steps.push('end')<\/script><p>child</p>";
+          f.onload=()=>log.push('frame');
+          document.body.appendChild(f);
+          onload=()=>{log.push('window');document.querySelector('output').textContent=log.join('|');};
+        </script>"#;
+        let (output, outcome) = crate::js::transform(html, &crate::js::PageEnv::bare(DEFAULT_URL));
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            output.contains("<output>begin|external|end|frame|window</output>"),
+            "{output}"
+        );
+        assert!(output.contains("<p>child</p>"), "{output}");
     }
 
     #[test]
