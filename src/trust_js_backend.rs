@@ -17087,6 +17087,74 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn lazy_iframe_captures_url_and_yields_to_navigation_without_delaying_load() {
+            // HTML #the-iframe-element, #navigate. Wait for the parent's
+            // load, replace one child directly and resume the other.
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("text/html".into(), String::new(), b"<p>child</p>".to_vec())
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/old/page", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r##"<!doctype html>
+              <button>keep</button><output>start</output>
+              <iframe id="first" hidden loading="lazy" src="one" referrerpolicy="no-referrer"></iframe>
+              <iframe id="second" hidden loading="LAZY" src="two"></iframe>
+              <iframe id="removed" hidden loading="lazy" src="unused"></iframe>
+              <script>
+                const a=document.querySelector("#first"), b=document.querySelector("#second");
+                const output=document.querySelector("output");
+                const results=[];
+                function loaded() {
+                  results.push(this.contentWindow.location.pathname);
+                  output.textContent=results.sort().join();
+                }
+                a.onload=b.onload=loaded;
+                onload=()=>{
+                  if (results.length || a.contentWindow.location.href !== "about:blank") return;
+                  history.pushState(null,"","/new/page");
+                  document.querySelector("#removed").remove();
+                  a.referrerPolicy="unsafe-url";
+                  a.removeAttribute("loading");
+                  b.contentWindow.location.replace("direct");
+                  b.hidden=false;
+                };
+              </script>"##;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let mut latest = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(12), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome } => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            latest = html;
+                            if latest.contains(">/new/direct,/old/one</output>") {
+                                return;
+                            }
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                panic!("page ended before load: {latest}");
+            })
+            .await;
+            let mut requests = server.log.lock().unwrap();
+            requests.sort_unstable();
+            assert!(result.is_ok(), "{requests:?} {latest}");
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert_eq!(requests[0].0, "/new/direct");
+            assert_eq!(requests[1], ("/old/one".into(), None));
+        }
+
+        #[tokio::test]
         async fn image_selection_precedes_lazy_resumption_and_requires_an_active_document() {
             let server = crate::http::referer_server::Server::start_async(|path| async move {
                 if path == "/hang.png" {

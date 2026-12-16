@@ -1,6 +1,39 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[tokio::test]
+async fn lazy_frames_wait_for_their_owning_document_even_in_prefetched_children() {
+    let server = crate::http::referer_server::Server::start(|path| {
+        let text = if path == "/parent" {
+            "<iframe src=/later loading=Lazy></iframe><iframe src=/now></iframe>"
+        } else {
+            "<p>loaded</p>"
+        };
+        ("text/html".into(), String::new(), text.as_bytes().to_vec())
+    })
+    .await;
+    let page = Url::parse(&format!("{}/doc", server.base)).unwrap();
+    let html = "<iframe src=/parent></iframe>";
+    for scripting in [true, false] {
+        let tree = prefetch_frame_documents(
+            html,
+            &page,
+            &page,
+            encoding_rs::UTF_8,
+            Default::default(),
+            None,
+            scripting,
+        )
+        .await;
+        assert_eq!(tree.needs_actor(), scripting);
+        assert_eq!(tree.records[&vec![0, 1]].url.path(), "/now");
+        assert_eq!(tree.records.contains_key(&vec![0, 0]), !scripting);
+        let mut calls = server.log.lock().unwrap();
+        assert_eq!(calls.iter().any(|(path, _)| path == "/later"), !scripting);
+        calls.clear();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_frames_keep_duplicate_responses_clients_and_document_sheets() {
     let requests = Arc::new(AtomicUsize::new(0));
@@ -147,6 +180,7 @@ async fn static_frames_srcdoc_base_and_occurrence_binding_survive_duplicate_urls
         encoding_rs::UTF_8,
         Default::default(),
         Some(&owner),
+        true,
     )
     .await;
     assert_eq!(records.records.len(), 4);

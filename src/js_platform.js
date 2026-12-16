@@ -3152,6 +3152,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         finally { state.destroyingNavigable = false; }
     }
     function discardFrameNavigable(frame) {
+        const slot = internalsFor(frame);
+        if (slot.waitingForIntersection) lazyRemove(lazyTargets, frame);
+        slot.waitingForIntersection = null;
+        slot.lazyNavigation = false;
         frameNavigationURLs.delete(frame);
         internalsFor(frame).trustNavigationQueued=false;
         abortFrameFetch(frame);
@@ -5995,7 +5999,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         flags.willRefresh = true;
         if (!header && flags.scriptsSandboxed) return;
         flags.refreshRequest = {__proto__:null,url,delay};
-        if (pageShowing) scheduleDeclarativeRefresh(doc, true);
+        // HTML #completely-finish-loading. The initial about:blank
+        // Document is already complete without an asynchronous pageshow.
+        if (pageShowing || isInitialDocument()) scheduleDeclarativeRefresh(doc, true);
     };
     function scheduleDeclarativeRefresh(doc, afterLoad = false) {
         const flags = internalsFor(doc), request = flags.refreshRequest;
@@ -6539,6 +6545,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const ln = frame.localName;
         if (ln !== "iframe" && ln !== "frame" && !(embeddedTag(frame) && frameNavigationURLs.get(frame)?.location)) return;
         const navigationURL = frameNavigationURLs.get(frame);
+        if (internalsOf(frame).waitingForIntersection && !navigationURL?.location) return;
         frameNavigationURLs.delete(frame);
         if (navigationURL?.canceled) return;
         const locationNavigation = !!navigationURL?.location;
@@ -6678,7 +6685,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return messageApply(platformPromiseThen, pending, [function (r) {
                 if (slot.trustNavigationToken!==token || !frame.isConnected) return;
                 slot.trustNavigationToken=null;
-                if (reservation?.released && reservation.active) {
+                if (reservation?.released && reservation.active && !reservation.lazy) {
                     reservation.released=false;
                     ++trust.pendingFrameNavigationTasks;
                 }
@@ -6972,14 +6979,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const info=frameNavigationURLs.get(frame);
         if (info?.location) frameNavigationURLs.set(frame,{canceled:true});
     };
-    function queueFrameNavigation(frame, locationRequest = null, changedName = null) {
+    function resumeLazyFrame(frame) {
+        // HTML #the-iframe-element. Resume after parsing the URL and
+        // capturing the referrer policy. A replacement navigation may
+        // have canceled these steps since the observer queued its task.
+        const slot = internalsFor(frame);
+        const pending = slot.waitingForIntersection;
+        if (!pending) return;
+        trust.cancelLazyFrame(frame);
+        if (pending.url) frameNavigationURLs.set(frame, pending.url);
+        else frameNavigationURLs.delete(frame);
+        slot.pendingIframePolicy = pending.policy;
+        slot.pendingSandbox = __dom_sandbox_flags(nodeIds.get(frame));
+        slot.frameAttributeChanged = pending.changed;
+        queueFrameNavigation(frame, null, null, true);
+    }
+    // HTML #navigate cancels the observer before the fragment and
+    // javascript: branches. #reload and history updates do not navigate.
+    trust.cancelLazyFrame = function (frame) {
+        const slot = internalsFor(frame);
+        if (!slot.waitingForIntersection) return;
+        slot.waitingForIntersection = null;
+        lazyRemove(lazyTargets, frame);
+    };
+    function queueFrameNavigation(frame, locationRequest = null, changedName = null, resuming = false) {
         if (!frame || !inNavigableTree(frame)) return false;
         // HTML #the-iframe-element. An explicit attribute set (even to
         // the same URL) or removal initiates a new navigation. A later
         // discovery sweep or a getter alone must not repeat that load.
         if (changedName === "src" && frame.hasAttribute("srcdoc")) return false;
         if (changedName !== null) internalsFor(frame).frameAttributeChanged = true;
-        if (changedName === null && !locationRequest && frame.getAttribute("src") === null && frame.getAttribute("srcdoc") === null)
+        if (!resuming && changedName === null && !locationRequest && frame.getAttribute("src") === null && frame.getAttribute("srcdoc") === null)
             return false;
         // HTML's iframe attribute processing parses the URL synchronously;
         // fetching/document creation follows later. URL #concept-url-blob-entry
@@ -6991,40 +7021,61 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #target-snapshot-params-iframe-referrer-policy. Revisiting
         // the frame during a discovery sweep cannot change this snapshot.
         const slot = internalsFor(frame);
-        if (locationRequest || changedName !== null || !slot.trustNavigationQueued) {
-            slot.pendingIframePolicy = iframeReferrerPolicy(frame);
-            slot.pendingSandbox = __dom_sandbox_flags(nodeIds.get(frame));
-        }
-        if (locationRequest || !internalsFor(frame).trustNavigationQueued || !previous || previous.source !== source) {
-            const initial = slot.initialFrameURL;
-            slot.initialFrameURL = undefined;
-            const parsed = locationRequest ? __url_parse(locationRequest[0], null) :
-                initial && initial.src === source ? initial.parsed :
-                reflectedValue(frame, "srcdoc") === null && source ? encodingParseForNode(source, frame) : null;
-            if (parsed) {
-                const url = parsed[0], hash = url.indexOf("#");
-                const key = hash < 0 ? url : url.slice(0, hash);
-                // A later navigation can supersede this one before its
-                // fetch task runs. Coalesce the I/O, but preserve the
-                // canceled navigation's completion steps. A discovery
-                // sweep of unchanged attributes isn't a navigation.
-                const superseded=slot.trustNavigationQueued && !!previous?.parsed &&
-                    previous.mode!=="traverse" && (!!locationRequest || changedName!==null);
-                frameNavigationURLs.set(frame, { source, parsed, location:!!locationRequest, superseded,
-                    mode:locationRequest ? locationRequest[1] : null,
-                    entry:locationRequest ? locationRequest[7] : null,
-                    navigationData:locationRequest?.[8],
-                    base:locationRequest ? locationRequest[3] : null,
-                    sourceURL:locationRequest ? locationRequest[4] : null,
-                    sourcePolicy:locationRequest ? locationRequest[5] : "",
-                    sourceContext:locationRequest ? locationRequest[6] : null,
-                    blob: parsed[1] === "blob:" ? blobURLEntry(key) : null });
-            } else frameNavigationURLs.delete(frame);
+        // Discovery sweeps must not start over after capture, even
+        // when a Location navigation has superseded the attribute URL.
+        if (!locationRequest && changedName === null && !resuming && slot.lazyNavigation)
+            return false;
+        if (changedName !== null) trust.cancelLazyFrame(frame);
+        if (!resuming) {
+            if (locationRequest || changedName !== null || !slot.trustNavigationQueued) {
+                slot.pendingIframePolicy = iframeReferrerPolicy(frame);
+                slot.pendingSandbox = __dom_sandbox_flags(nodeIds.get(frame));
+            }
+            if (locationRequest || !internalsFor(frame).trustNavigationQueued || !previous || previous.source !== source) {
+                const initial = slot.initialFrameURL;
+                slot.initialFrameURL = undefined;
+                const parsed = locationRequest ? __url_parse(locationRequest[0], null) :
+                    initial && initial.src === source ? initial.parsed :
+                    reflectedValue(frame, "srcdoc") === null && source ? encodingParseForNode(source, frame) : null;
+                if (parsed) {
+                    const url = parsed[0], hash = url.indexOf("#");
+                    const key = hash < 0 ? url : url.slice(0, hash);
+                    // A later navigation can supersede this one before its
+                    // fetch task runs. Coalesce the I/O, but preserve the
+                    // canceled navigation's completion steps. A discovery
+                    // sweep of unchanged attributes isn't a navigation.
+                    const superseded=slot.trustNavigationQueued && !!previous?.parsed &&
+                        previous.mode!=="traverse" && (!!locationRequest || changedName!==null);
+                    frameNavigationURLs.set(frame, { source, parsed, location:!!locationRequest, superseded,
+                        mode:locationRequest ? locationRequest[1] : null,
+                        entry:locationRequest ? locationRequest[7] : null,
+                        navigationData:locationRequest?.[8],
+                        base:locationRequest ? locationRequest[3] : null,
+                        sourceURL:locationRequest ? locationRequest[4] : null,
+                        sourcePolicy:locationRequest ? locationRequest[5] : "",
+                        sourceContext:locationRequest ? locationRequest[6] : null,
+                        blob: parsed[1] === "blob:" ? blobURLEntry(key) : null });
+                } else frameNavigationURLs.delete(frame);
+            }
+            if (!locationRequest) {
+                slot.lazyNavigation = htmlElementName(frame) === "iframe" && willLazyLoad(frame);
+                if (slot.lazyNavigation) {
+                    slot.waitingForIntersection = {__proto__:null, url:frameNavigationURLs.get(frame),
+                        policy:slot.pendingIframePolicy, changed:slot.frameAttributeChanged};
+                    frameNavigationURLs.delete(frame);
+                    slot.frameAttributeChanged = false;
+                    observeLazyTarget(frame);
+                    return true;
+                }
+            }
         }
         if (internalsFor(frame).trustNavigationQueued) return false;
         internalsFor(frame).trustNavigationQueued = true;
-        trust.pendingFrameNavigationTasks++;
-        const reservation = {__proto__:null, active:true, generation:null, released:false};
+        // #potentially-delays-the-load-event excludes a navigation
+        // that was lazy loaded, even while its response is in flight.
+        const lazy = !!slot.lazyNavigation;
+        if (!lazy) trust.pendingFrameNavigationTasks++;
+        const reservation = {__proto__:null, active:true, generation:null, released:lazy, lazy};
         (internalsFor(frame).trustPendingNavigationReservations ||=
             []).push(reservation);
         __queue_dom_task(function () {
@@ -20817,21 +20868,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // subresources are being obtained (#the-style-element).
         return trust.hasInitialFramesPending() || imageLoadDelays > 0 || styleSheetWaits.size > 0;
     };
-    // HTML #lazy-loading-attributes: this Document's lazy load intersection
+    // HTML #lazy-loading-attributes. This Document's lazy load intersection
     // observer. Its targets resume their requests from a task on the
     // intersection observer task source once they approach the viewport.
-    const lazyImages = new Set();
-    let lazyImageUpdatePending = false;
-    function imageWillLazyLoad(image) {
-        const loading = contentAttribute(nodeIds.get(image), "loading");
-        return loading !== null && loading.toLowerCase() === "lazy";
+    const lazyTargets = new Set();
+    const lazyAdd = Function.prototype.call.bind(Set.prototype.add);
+    const lazyHas = Function.prototype.call.bind(Set.prototype.has);
+    const lazyRemove = Function.prototype.call.bind(Set.prototype.delete);
+    const lazyEach = Function.prototype.call.bind(Set.prototype.forEach);
+    const lazyCount = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Set.prototype, "size").get);
+    let lazyLoadUpdatePending = false;
+    // HTML #will-lazy-load-element. Scripting-disabled documents
+    // fetch eagerly to avoid disclosing the user's approximate scroll.
+    function willLazyLoad(element) {
+        const loading = contentAttribute(nodeIds.get(element), "loading");
+        return loading !== null && loading.toLowerCase() === "lazy" &&
+            !(internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_SCRIPTS);
     }
-    function startLazyImage(image) {
-        lazyImages.add(image);
-        lazyImageUpdatePending = true;
+    function observeLazyTarget(element) {
+        lazyAdd(lazyTargets, element);
+        lazyLoadUpdatePending = true;
     }
     function resumeLazyImage(image) {
-        lazyImages.delete(image);
+        lazyRemove(lazyTargets, image);
         const state = imageState(image);
         const steps = state && state.lazy;
         if (!steps) return;
@@ -20879,7 +20938,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.selecting = generation;
         }
         if (state.lazy) {
-            lazyImages.delete(image);
+            lazyRemove(lazyTargets, image);
             state.lazy = null;
         }
         state.pending = true;
@@ -20958,7 +21017,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!source) { finish(null); if (previous) previous(); return; }
             // "Let delay load event be true if the img's lazy loading
             // attribute is in the Eager state" (scripting is enabled here).
-            const lazy = !environment && imageWillLazyLoad(image);
+            const lazy = !environment && willLazyLoad(image);
             const fetchImage = function () {
                 if (state.generation !== generation) return;
                 if (!lazy) { delayed = true; state.releaseDelay = release; imageLoadDelays++; }
@@ -20977,7 +21036,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             };
             if (lazy) {
                 state.lazy = fetchImage;
-                startLazyImage(image);
+                observeLazyTarget(image);
                 imageNative("lazy", source);
             } else {
                 fetchImage();
@@ -27237,6 +27296,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "img" && imageRelevantAttribute(lower)) updateImageData(element);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         if (lower === "loading" && localName === "img" && v.toLowerCase() !== "lazy") resumeLazyImage(element);
+        if (lower === "loading" && localName === "iframe" && v.toLowerCase() !== "lazy") resumeLazyFrame(element);
         if (lower === "src" && (localName === "video" || localName === "audio")) loadMediaElement(element);
         if ((lower === "preload" || lower === "autoplay") && element instanceof HTMLMediaElement) mediaPreloadChanged(element);
         if ((lower === "controls" || lower === "muted") && element instanceof HTMLMediaElement) {
@@ -27300,6 +27360,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "source") pictureSourceAttributeChanged(element, lower);
         // HTML #lazy-loading-attributes: the Eager state resumes a lazy load.
         if (lower === "loading" && localName === "img") resumeLazyImage(element);
+        if (lower === "loading" && localName === "iframe") resumeLazyFrame(element);
         if (localName === "track" && isTrackElement(element)) {
             if (lower === "src") trackSourceChanged(element);
             if (lower === "kind" || lower === "srclang" || lower === "label")
@@ -33054,6 +33115,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
         }
+        if (realmRootFrame) trustOf(cfg.parentWindow)?.cancelLazyFrame(realmRootFrame);
         if (p[1]==="javascript:") {
             queueScriptNavigation(p[0],incumbent);
             return;
@@ -38442,7 +38504,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             fixup = __dom_focus(nodeIds.get(g.document)) === nodeIds.get(focusedArea) && !elementCanFocus(focusedArea);
         }
         let pending = fixup || autofocusRenderingUpdate() || ioInitialUpdatePending || roInitialUpdatePending ||
-            lazyImageUpdatePending || smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
+            lazyLoadUpdatePending || smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
         for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
         // A child's insertion steps append to this Document's candidates.
         return pending || autofocusRenderingUpdate();
@@ -38453,7 +38515,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return false;
     };
     trust.hasIntersectionObserver = function () {
-        if (IO.length || lazyImages.size) return true;
+        if (IO.length || lazyCount(lazyTargets)) return true;
         for (const child of renderingChildren()) if (child.hasIntersectionObserver()) return true;
         return false;
     };
@@ -38590,28 +38652,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }});
     }
 
-    // HTML #lazy-load-root-margin is implementation-defined: two viewport
-    // heights above and below and one width beside, so images load before
+    // HTML #lazy-load-scroll-margin is implementation-defined. Use two viewport
+    // heights above and below and one width beside, so resources load before
     // they scroll into view (the frontends' presentation look-ahead).
-    function updateLazyImages() {
-        lazyImageUpdatePending = false;
-        if (!lazyImages.size) return 0;
+    function updateLazyLoads() {
+        lazyLoadUpdatePending = false;
+        if (!lazyCount(lazyTargets)) return 0;
         const sx = windowAttributes.scrollX, sy = windowAttributes.scrollY;
         const vw = windowViewportDimension("width"), vh = windowViewportDimension("height");
         const rL = sx - vw, rT = sy - 2 * vh, rR = sx + 2 * vw, rB = sy + 3 * vh;
         const resume = [];
-        for (const image of lazyImages) {
-            let dr = null;
-            try { dr = __dom_rect(nodeIds.get(image)); } catch (e) { dr = null; }
-            if (!dr) continue;
-            if (dr[0] + dr[2] >= rL && dr[0] <= rR && dr[1] + dr[3] >= rT && dr[1] <= rB) resume.push(image);
-        }
+        // Keep the document's observer independent of author hooks on
+        // Array and Set iterators (HTML #lazy-loading-attributes).
+        lazyEach(lazyTargets, function (target) {
+            const dr = __dom_rect(nodeIds.get(target));
+            if (dr && dr[0] + dr[2] >= rL && dr[0] <= rR && dr[1] + dr[3] >= rT && dr[1] <= rB)
+                listAppend(resume, target);
+        });
         if (!resume.length) return 0;
         // The observer's callback stops observing each intersecting target and
         // runs its lazy load resumption steps, in a notification task.
-        for (const image of resume) lazyImages.delete(image);
+        for (let i = 0; i < resume.length; ++i) lazyRemove(lazyTargets, resume[i]);
         intersectionTasks.push({ frame: trust.__activeFrame || null, windowState: activeWindowState(), fn: function () {
-            for (const image of resume) resumeLazyImage(image);
+            for (let i = 0; i < resume.length; ++i) {
+                const target = resume[i];
+                if (lazyHas(lazyTargets, target)) continue; // re-observed for a newer request
+                if (htmlElementName(target) === "iframe") resumeLazyFrame(target);
+                else resumeLazyImage(target);
+            }
         }});
         return resume.length;
     }
@@ -38681,7 +38749,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.updateIntersections = function (localOnly = false) {
         if (!localOnly) return updateDocumentObservers("updateIntersections");
         ioInitialUpdatePending = false;
-        const lazyQueued = updateLazyImages();
+        const lazyQueued = updateLazyLoads();
         if (!IO.length) return lazyQueued;
         let queued = lazyQueued;
         const ownViewport = intersectionViewport();

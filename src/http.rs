@@ -8308,6 +8308,7 @@ async fn execute_js_with_presentation(
                     document_encoding,
                     referrer_policy,
                     response.service_client.as_ref(),
+                    true,
                 )
                 .await,
             )
@@ -8315,7 +8316,7 @@ async fn execute_js_with_presentation(
             None
         };
         frames_need_live_dom = if let Some(frames) = &frames {
-            frames.scripted()
+            frames.needs_actor()
                 || frames
                     .has_auto_content_visibility(viewport, cell_px, device_pixel_ratio)
                     .await
@@ -10574,6 +10575,7 @@ async fn css_only_with_sheets(
                 document_encoding,
                 referrer_policy,
                 response.service_client.as_ref(),
+                false,
             )
             .await
         }

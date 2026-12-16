@@ -112,6 +112,9 @@ pub(super) struct FrameStyleSheets {
 /// re-layout and through the optional actor handoff.
 #[derive(Clone, Default)]
 pub(crate) struct FrameDocuments {
+    /// An explicit lazy iframe must not be fetched before the live
+    /// Document has an intersection observer for its container.
+    deferred: bool,
     records: BTreeMap<FramePath, Arc<FrameDocument>>,
 }
 
@@ -121,21 +124,22 @@ impl FrameDocuments {
         Self::default()
     }
 
-    pub(super) fn scripted(&self) -> bool {
-        self.records.values().any(|record| {
-            record.markup.to_ascii_lowercase().contains("<script")
-                || may_have_policy_pragma(&record.markup)
-                || record
-                    .response
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|details| has_policy_header(&details.response.headers))
-                || record
-                    .navigation_client
-                    .as_ref()
-                    .is_some_and(|owner| owner.client().controller().is_some())
-        })
+    pub(super) fn needs_actor(&self) -> bool {
+        self.deferred
+            || self.records.values().any(|record| {
+                record.markup.to_ascii_lowercase().contains("<script")
+                    || may_have_policy_pragma(&record.markup)
+                    || record
+                        .response
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|details| has_policy_header(&details.response.headers))
+                    || record
+                        .navigation_client
+                        .as_ref()
+                        .is_some_and(|owner| owner.client().controller().is_some())
+            })
     }
 
     pub(super) fn documents(
@@ -219,6 +223,7 @@ impl FrameDocuments {
         >,
     ) -> Self {
         Self {
+            deferred: false,
             records: entries
                 .into_iter()
                 .map(|(path, (url, markup, encoding, policy))| {
@@ -266,16 +271,27 @@ fn scan(
     ancestors: &[String],
     encoding: &'static encoding_rs::Encoding,
     restrictions: Sandbox,
-) -> Vec<Source> {
-    let dom = crate::dom::Dom::parse_group_document_with_scripting(
-        html,
-        None,
-        !restrictions.contains(Sandbox::SCRIPTS),
-    );
-    frame_nodes(&dom, dom.document())
+    scripting: bool,
+) -> (Vec<Source>, bool) {
+    let scripting = scripting && !restrictions.contains(Sandbox::SCRIPTS);
+    let mut deferred = false;
+    let dom = crate::dom::Dom::parse_group_document_with_scripting(html, None, scripting);
+    let found = frame_nodes(&dom, dom.document())
         .into_iter()
         .enumerate()
-        .map(|(ordinal, node)| {
+        .filter_map(|(ordinal, node)| {
+            // HTML #will-lazy-load-element uses the parent Document's
+            // scripting flag, not the flags of the new child. Assign
+            // the ordinal before filtering to keep later handoffs exact.
+            if scripting
+                && dom.tag_name(node) == Some("iframe")
+                && dom
+                    .attr(node, "loading")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
+            {
+                deferred = true;
+                return None;
+            }
             let attributes = Attributes::of(&dom, node);
             let url = if attributes.srcdoc.is_none() {
                 attributes
@@ -287,13 +303,14 @@ fn scan(
             } else {
                 None
             };
-            Source {
+            Some(Source {
                 ordinal,
                 attributes,
                 url,
-            }
+            })
         })
-        .collect()
+        .collect();
+    (found, deferred)
 }
 
 fn frame_nodes(dom: &crate::dom::Dom, document: usize) -> Vec<usize> {
@@ -420,6 +437,7 @@ pub(super) async fn prefetch_frame_documents(
     encoding: &'static encoding_rs::Encoding,
     policy: crate::referrer_policy::ReferrerPolicy,
     owner: Option<&DocumentClient>,
+    scripting: bool,
 ) -> FrameDocuments {
     let mut result = FrameDocuments::default();
     let mut queue = VecDeque::from([Pending {
@@ -437,14 +455,16 @@ pub(super) async fn prefetch_frame_documents(
         top_client: client_url(owner, page),
     }]);
     while let Some(parent) = queue.pop_front() {
-        let sources = scan(
+        let (sources, deferred) = scan(
             &parent.markup,
             &parent.base,
             page,
             &parent.ancestors,
             parent.encoding,
             parent.restrictions,
+            scripting,
         );
+        result.deferred |= deferred;
         let fetched = futures::stream::iter(sources.into_iter().map(|source| {
             let parent = &parent;
             async move { fetch_frame(source, parent).await }
