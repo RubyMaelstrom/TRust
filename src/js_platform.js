@@ -9249,7 +9249,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const post=isPost ? JSON.stringify(record) : undefined;
             const policy=hyperlinkReferrerPolicy(form);
             __queue_dom_task(()=>{
-                if (slots.preparedSubmission!==record || formCannotNavigate(form)) return;
+                // HTML #plan-to-navigate. The target was chosen after the
+                // last "cannot navigate" check, following formdata. Moving
+                // the form later does not cancel this queued task. A new
+                // submission on that form still supersedes the old one.
+                if (slots.preparedSubmission !== record) return;
+                if (!top) slots.preparedSubmission = null;
                 const accept=top ? ()=>topTrust().queueFormSubmit(nodeIds.get(form),submitterId) : null;
                 control.navigateFromElement(destination,g,policy,{__proto__:null,source:submitter || form,
                     entries:entrySnapshot,user,post,accept,replace});

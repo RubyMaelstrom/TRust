@@ -17087,6 +17087,69 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn planned_form_navigation_survives_adoption_after_formdata() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/html".into(),
+                    String::new(),
+                    b"<p>submitted</p>".to_vec(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output></output>
+                <iframe></iframe><script>
+                    const frame=document.querySelector("iframe"), doc=frame.contentDocument;
+                    const moved=new Document();
+                    const form=doc.createElement("form");
+                    doc.body.append(form);
+                    let events=0;
+                    form.onformdata=event=>{events++};
+                    frame.onload=()=>{
+                        document.querySelector("output").textContent=frame.contentWindow.location.pathname+":"+events;
+                    };
+                    form.action="/obsolete";
+                    form.submit();
+                    form.action="/final";
+                    form.submit();
+                    moved.prepend(form);
+                    form.action="/too-late";
+                    form.submit();
+                </script>"#;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let mut latest = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(12), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome } => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            latest = html;
+                            if latest.contains(">/final:2</output>") {
+                                return;
+                            }
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => {}
+                    }
+                }
+                panic!("page ended before submission: {latest}");
+            })
+            .await;
+            let requests = server.log.lock().unwrap();
+            assert!(result.is_ok(), "{requests:?} {latest}");
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0].0.trim_end_matches('?'), "/final");
+        }
+
+        #[tokio::test]
         async fn lazy_iframe_captures_url_and_yields_to_navigation_without_delaying_load() {
             // HTML #the-iframe-element, #navigate. Wait for the parent's
             // load, replace one child directly and resume the other.
