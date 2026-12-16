@@ -22554,9 +22554,8 @@ fn prepare_client_request(
     Some(prepared)
 }
 
-/// `prepare_client_request` without counting toward the page's speculative
-/// prefetch budget (`MAX_PAGE_FETCHES_WITH_SPECULATION`). Document image
-/// requests, which frontends used to make, keep that budget for scripts.
+/// `prepare_client_request` without adding browser-owned image requests
+/// to the script fetch counters.
 #[allow(clippy::too_many_arguments)]
 fn prepare_uncounted_client_request(
     state: &mut HostState,
@@ -29526,26 +29525,6 @@ fn fetch_resolved_module(
         }
         return None;
     };
-    // Only JavaScript can have imports. Leave redirected scripts' descendants
-    // to the ordinary loader, which resolves them with the referrer and map.
-    if module_type.is_none()
-        && !cookie_context.cross_site_ancestor
-        && response
-            .url_list
-            .last()
-            .is_none_or(|base| base == &resolved)
-        && cache.claim_module_import_scan(&resolved)
-    {
-        speculate_module_imports(
-            page,
-            handle,
-            cache,
-            fetched,
-            &resolved,
-            &response.body,
-            environment.service_worker.as_ref(),
-        );
-    }
     Some(fetched_module(&resolved, &response))
 }
 
@@ -29643,139 +29622,6 @@ fn queue_dynamic_module_load(
         request_id,
         result,
     });
-}
-
-/// HTML §4.12.1 fetches a module script and its dependencies in parallel. TRust JS's graph loader
-/// intentionally stays synchronous and atomic, so warm every statically named dependency in the
-/// shared page cache before that loader asks for them in source order.
-///
-/// This heuristic has no referring module's import map or fetch options.
-/// For a redirected script the ordinary loader resolves and fetches the
-/// descendants, so guessing at either base cannot add unauthorized requests.
-/// Returns each statically named dependency's shared fetch.
-fn speculate_module_imports(
-    page: &url::Url,
-    handle: &tokio::runtime::Handle,
-    cache: &Arc<crate::http::PageCache>,
-    fetched: &std::sync::atomic::AtomicUsize,
-    base: &url::Url,
-    body: &[u8],
-    service_worker: Option<&service_worker_host::fetch::Context>,
-) -> Vec<(url::Url, crate::http::SharedFetch)> {
-    let effective = service_worker.and_then(|context| context.client_url(page));
-    let client = effective.as_ref().unwrap_or(page);
-    let mut dependencies = Vec::new();
-    for specifier in crate::js::scan_module_imports(body)
-        .into_iter()
-        .take(crate::js::MAX_SPECULATIVE_IMPORTS)
-    {
-        let Some(resolved) = base
-            .join(&specifier)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-        else {
-            continue;
-        };
-        if let Some(shared) = cache.peek_resource_for_client(
-            &resolved,
-            client,
-            "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
-            service_worker,
-        ) {
-            dependencies.push((resolved, shared));
-            continue;
-        }
-        if !crate::http::subresource_allowed(client, &resolved)
-            || fetched
-                .try_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |count| {
-                        (count < crate::js::MAX_PAGE_FETCHES_WITH_SPECULATION).then_some(count + 1)
-                    },
-                )
-                .is_err()
-        {
-            continue;
-        }
-        if std::env::var_os("TRUST_NET_TRACE").is_some() {
-            eprintln!(
-                "trust-js: @{:>6}ms module prefetch {resolved}",
-                crate::http::trace_ms()
-            );
-        }
-        let mut request = crate::http::Request::subresource(
-            resolved.clone(),
-            client,
-            "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
-        );
-        crate::http::set_referrer(&mut request, page);
-        request.service_worker = service_worker.cloned();
-        let shared = cache.fetch_prepared_resource(
-            handle,
-            request,
-            client,
-            "script",
-            Some(crate::http::CredentialsMode::SameOrigin),
-        );
-        dependencies.push((resolved, shared));
-    }
-    dependencies
-}
-
-/// HTML #fetch-a-module-script-tree (local whatwg/html@e5071a2): as soon as a
-/// module script's own fetch completes, "fetch the descendants of and link"
-/// it fetches each of its static dependencies, and theirs in turn, in
-/// parallel with the parser and every other script; only linking waits for
-/// the whole graph. TRust JS's graph loader fetches and links when the module
-/// is about to run, which for a deferred module is after the parser's last
-/// script. Walk the static graph here instead, on the network runtime as each
-/// response arrives, so the loader finds every dependency already fetched.
-/// Each module is scanned once (`claim_module_import_scan`), within the
-/// speculative-fetch bounds of `speculate_module_imports`.
-pub(crate) fn speculate_module_graph(
-    page: url::Url,
-    handle: tokio::runtime::Handle,
-    cache: Arc<crate::http::PageCache>,
-    fetched: Arc<std::sync::atomic::AtomicUsize>,
-    base: url::Url,
-    body: &[u8],
-    service_worker: Option<service_worker_host::fetch::Context>,
-) {
-    for (url, shared) in speculate_module_imports(
-        &page,
-        &handle,
-        &cache,
-        &fetched,
-        &base,
-        body,
-        service_worker.as_ref(),
-    ) {
-        let (page, runtime, graph_cache, fetched) =
-            (page.clone(), handle.clone(), cache.clone(), fetched.clone());
-        let service_worker = service_worker.clone();
-        cache.spawn(&handle, async move {
-            let Ok(response) = shared.await else {
-                return;
-            };
-            if crate::http::module_script_response_allowed(response.status, &response.content_type)
-                && response.url_list.last().is_none_or(|base| base == &url)
-                && graph_cache.claim_module_import_scan(&url)
-            {
-                speculate_module_graph(
-                    page,
-                    runtime,
-                    graph_cache,
-                    fetched,
-                    url,
-                    &response.body,
-                    service_worker,
-                );
-            }
-        });
-    }
 }
 
 fn push_engine_error(engine: &mut trust_js::Engine, message: String) {

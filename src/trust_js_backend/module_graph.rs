@@ -293,28 +293,12 @@ impl Loader {
     }
 
     pub(super) async fn external(self, base: &Url, bytes: &[u8]) -> Completion {
-        let requests = inspect(bytes);
+        let requests = self.network.cache.module_requests(base, bytes);
         if requests.is_empty() {
             return None;
         }
         Pending::new(self, base, requests).finish().await
     }
-}
-
-// "import" and "export" cannot contain escaped characters. Avoid a
-// second parser pass on leaves. Ignore syntax errors here, leaving the
-// engine to create the actual exception in the target Realm.
-fn inspect(bytes: &[u8]) -> Requests {
-    if !bytes
-        .windows(6)
-        .any(|word| word == b"import" || word == b"export")
-    {
-        return Vec::new();
-    }
-    let text = crate::document_encoding::decode_utf8(bytes);
-    trust_js::inspect_module(&text)
-        .map(|module| module.requests)
-        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -367,7 +351,7 @@ impl Work {
         // Bound simultaneous fetches without truncating a required graph.
         let mut loading = FuturesUnordered::new();
         loop {
-            while loading.len() < crate::js::MAX_SPECULATIVE_IMPORTS {
+            while loading.len() < crate::js::MAX_CONCURRENT_MODULE_FETCHES {
                 let Some(request) = self.waiting.pop_front() else {
                     break;
                 };
@@ -382,7 +366,12 @@ impl Work {
                 self.prepared
                     .options
                     .insert(key.0.to_string(), policy.options.clone());
-                self.resolve_all(&policy, &loader.map, base, inspect(&response.body))?;
+                self.resolve_all(
+                    &policy,
+                    &loader.map,
+                    base,
+                    loader.network.cache.module_requests(&key.0, &response.body),
+                )?;
             }
             self.prepared.responses.insert(key, response);
         }

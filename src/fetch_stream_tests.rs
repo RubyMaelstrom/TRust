@@ -2690,36 +2690,62 @@ fn a_module_scripts_static_graph_is_fetched_as_its_responses_arrive() {
         response.extend_from_slice(body);
         response
     });
-    let page = url::Url::parse(&format!("{base}/page")).unwrap();
-    let cache = Arc::new(crate::http::PageCache::default());
-    speculate_module_graph(
-        page.clone(),
-        runtime.handle().clone(),
-        cache.clone(),
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        page.join("/a.js").unwrap(),
-        b"import {b} from \"./b.js\";\nimport('./dynamic.js');",
-        None,
-    );
+    let page_url = url::Url::parse(&format!("{base}/page")).unwrap();
+    let (mut engine, mut tasks) = page(&runtime, page_url.as_str());
+    let cache = engine
+        .host::<HostState>()
+        .unwrap()
+        .network
+        .as_ref()
+        .unwrap()
+        .cache
+        .clone();
+    // Stop the page thread completely while the real loader obtains the
+    // transitive graph. An import in a comment or function must stay inert.
+    eval(&mut engine,r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        const s=document.createElement('script');
+        s.type="module";
+        s.textContent="/* import './ghost.js' */import {b} from './b.js';function later(){import('./dynamic.js')}log.push(b)";
+        head.append(s);
+    "#,"module graph").unwrap();
     let heads = runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(10), server).await })
         .unwrap()
         .unwrap();
     assert!(heads[0].starts_with("get /b.js "), "{}", heads[0]);
     assert!(heads[1].starts_with("get /c.js "), "{}", heads[1]);
+    let context = engine.host_job_context();
+    let env = engine.scope(|ctx| ModuleFetchEnvironment::of(ctx, context));
     for module in ["/b.js", "/c.js"] {
+        let url = page_url.join(module).unwrap();
+        assert!(
+            cache.module_script_fetch(context, &url, None).is_some(),
+            "{module} belongs to the Window's module map"
+        );
         assert!(
             cache
-                .peek_resource(
-                    &page.join(module).unwrap(),
-                    &page,
+                .peek_resource_for_client(
+                    &url,
+                    env.client(&page_url),
                     "script",
                     Some(crate::http::CredentialsMode::SameOrigin),
+                    env.service_worker.as_ref()
                 )
                 .is_some(),
-            "{module} waits in the page cache for the graph loader"
+            "{module} waits in its client's page cache for the graph loader"
         );
     }
+    for other in ["/ghost.js", "/dynamic.js"] {
+        assert!(
+            cache.peek(&page_url.join(other).unwrap()).is_none(),
+            "{other} is not a static dependency"
+        );
+    }
+    assert_eq!(log(&mut engine), "");
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(log(&mut engine), "1");
 }
 
 #[test]

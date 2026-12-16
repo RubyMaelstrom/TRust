@@ -114,12 +114,9 @@ pub type BlobMap = std::sync::Arc<crate::blob_url_store::BlobUrlStore>;
 pub(crate) use crate::js_bootstrap::{PRELUDE, private_bootstrap};
 pub use crate::service_worker::DocumentClient;
 
-/// After this many actual or speculative cache-miss fetches, stop issuing additional optional
-/// module prefetches. Required Fetch/HTML requests must never consult this optimization threshold:
-/// Fetch Standard §5.6 calls Fetch for every valid `fetch()` request and only a network error
-/// rejects the resulting promise.
-pub(crate) const MAX_PAGE_FETCHES_WITH_SPECULATION: usize = 256;
-pub(crate) const MAX_SPECULATIVE_IMPORTS: usize = 64;
+/// Concurrency bound for the HTML module graph. A required import can
+/// wait for a slot but must never be dropped due to a fetch budget.
+pub(crate) const MAX_CONCURRENT_MODULE_FETCHES: usize = 64;
 
 pub(crate) fn host_boundary_signatures() -> impl Iterator<Item = (&'static str, usize)> {
     crate::js_host_boundary::HOST_BOUNDARY_SIGNATURES
@@ -373,59 +370,19 @@ impl PageEnv {
     }
 }
 
-/// Best-effort static-module import scanner used to overlap graph fetches.
-pub(crate) fn scan_module_imports(src: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
-    let mut index = 0;
-    while index < src.len() {
-        let keyword_len = if src[index..].starts_with(b"from") {
-            4
-        } else if src[index..].starts_with(b"import") {
-            6
-        } else {
-            index += 1;
-            continue;
-        };
-        if index > 0 && is_ident(src[index - 1]) {
-            index += 1;
-            continue;
-        }
-        let mut cursor = index + keyword_len;
-        while cursor < src.len() && (src[cursor] as char).is_whitespace() {
-            cursor += 1;
-        }
-        if keyword_len == 6 && src.get(cursor) == Some(&b'(') {
-            index += keyword_len;
-            continue;
-        }
-        if src
-            .get(cursor)
-            .is_some_and(|byte| matches!(byte, b'"' | b'\'' | b'`'))
-        {
-            let quote = src[cursor];
-            let start = cursor + 1;
-            let mut end = start;
-            while end < src.len() && src[end] != quote && src[end] != b'\n' {
-                end += 1;
-            }
-            if src.get(end) == Some(&quote) {
-                if let Ok(specifier) = std::str::from_utf8(&src[start..end]) {
-                    let path_like = specifier.starts_with('/')
-                        || specifier.starts_with("./")
-                        || specifier.starts_with("../")
-                        || specifier.starts_with("http");
-                    if path_like && !specifier.contains("${") {
-                        out.push(specifier.to_string());
-                    }
-                }
-                index = end + 1;
-                continue;
-            }
-        }
-        index += keyword_len;
+/// Parse static ModuleRequests only. Text inside a comment, a string or
+/// import() cannot start a fetch. The actual Realm creates and reports
+/// syntax errors when it consumes the module.
+pub(crate) fn module_requests(bytes: &[u8]) -> Vec<(String, Option<String>)> {
+    let text = crate::document_encoding::decode_utf8(bytes);
+    // Import and export declarations cannot escape their keywords. Avoid
+    // a parser pass on leaves that cannot possibly have dependencies.
+    if !text.contains("import") && !(text.contains("export") && text.contains("from")) {
+        return Vec::new();
     }
-    out
+    trust_js::inspect_module(&text)
+        .map(|module| module.requests)
+        .unwrap_or_default()
 }
 
 pub fn css_bake(

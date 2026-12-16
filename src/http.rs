@@ -1813,8 +1813,7 @@ pub struct PageCache {
     /// Resource Timing reports of speculative parser fetches that finished
     /// before the page actor could take them (`forward_speculative_timings`).
     speculative_timings: std::sync::Mutex<SpeculativeTimings>,
-    /// The document's fetch count, which bounds speculative fetches
-    /// (`js::MAX_PAGE_FETCHES_WITH_SPECULATION`); the page actor counts on.
+    /// The document's fetch count for diagnostics, shared with the page actor.
     fetched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -1837,9 +1836,11 @@ impl Default for PageCache {
     }
 }
 
+type ModuleRequests = std::sync::Arc<std::sync::OnceLock<Vec<(String, Option<String>)>>>;
+
 struct CachedFetch {
     future: SharedFetch,
-    module_imports_scanned: bool,
+    module_requests: Option<ModuleRequests>,
     preload_unclaimed: bool,
     resource_context: Option<ResourceCacheContext>,
 }
@@ -1888,7 +1889,7 @@ impl CachedFetch {
     fn new(future: SharedFetch) -> Self {
         Self {
             future,
-            module_imports_scanned: false,
+            module_requests: None,
             preload_unclaimed: false,
             resource_context: None,
         }
@@ -2429,19 +2430,31 @@ impl PageCache {
         self.map.lock().unwrap().insert(url, entry);
     }
 
-    /// Speculative descendant discovery is optional (HTML's fetch-a-
-    /// modulepreload-module-script-graph). Once a cached external module has
-    /// been scanned, revisiting it through another importing parent must not
-    /// rescan megabytes of identical source. This bit belongs to the response
-    /// entry, so replacement/cancellation resets it without another URL cache.
-    /// Inline modules intentionally do not use this: they can share a base URL
-    /// while containing different source. Required graph loading is unchanged.
-    pub(crate) fn claim_module_import_scan(&self, url: &Url) -> bool {
+    /// Parse a given response once, even if multiple graphs discover it
+    /// in parallel. The cache stores only the source's requested names and
+    /// types. URLs, integrity and permissions belong to the using settings
+    /// object and are determined separately by the module graph loader.
+    fn module_request_slot(&self, url: &Url, body: &[u8]) -> Option<ModuleRequests> {
         let mut map = self.map.lock().unwrap();
-        let Some(entry) = map.get_mut(url.as_str()) else {
-            return false;
+        let entry = map.get_mut(url.as_str())?;
+        let response = entry.future.peek()?.as_ref().ok()?;
+        if !std::ptr::eq(response.body.as_slice(), body) && response.body != body {
+            return None;
+        }
+        Some(
+            entry
+                .module_requests
+                .get_or_insert_with(Default::default)
+                .clone(),
+        )
+    }
+
+    pub(crate) fn module_requests(&self, url: &Url, body: &[u8]) -> Vec<(String, Option<String>)> {
+        let Some(slot) = self.module_request_slot(url, body) else {
+            return crate::js::module_requests(body);
         };
-        !std::mem::replace(&mut entry.module_imports_scanned, true)
+        slot.get_or_init(|| crate::js::module_requests(body))
+            .clone()
     }
 
     /// Block the calling (page) thread on a shared fetch. The module
@@ -7681,28 +7694,16 @@ pub(crate) fn prefetch_parser_scripts(
                 })),
             );
             if module {
-                // HTML #fetch-a-module-script-tree: its descendants are
-                // fetched as soon as the module script's own fetch completes.
-                let (cache, runtime, page) = (cache.clone(), handle.clone(), client.clone());
-                let service_worker = service_worker.clone();
+                // HTML #speculative-html-parsing. Parsing ahead is safe.
+                // Only the prepared script has the import map, credentials
+                // and policy needed to start descendant requests.
+                let cache = cache.clone();
                 cache.clone().spawn(handle, async move {
-                    let Ok(response) = shared.await else {
-                        return;
-                    };
-                    if module_script_response_allowed(response.status, &response.content_type)
-                        && response.url_list.last().is_none_or(|base| base == &url)
-                        && cache.claim_module_import_scan(&url)
+                    if let Ok(response) = shared.await
+                        && module_script_response_allowed(response.status, &response.content_type)
+                        && let Some(slot) = cache.module_request_slot(&url, &response.body)
                     {
-                        let fetched = cache.fetch_count();
-                        crate::trust_js_backend::speculate_module_graph(
-                            page,
-                            runtime,
-                            cache,
-                            fetched,
-                            url,
-                            &response.body,
-                            service_worker,
-                        );
+                        slot.get_or_init(|| crate::js::module_requests(&response.body));
                     }
                 });
             }
@@ -12944,45 +12945,57 @@ mod tests {
     fn cached_module_speculation_is_once_per_response_entry() {
         let cache = PageCache::default();
         let url = Url::parse("https://example.test/module.js").unwrap();
-        assert!(!cache.claim_module_import_scan(&url));
+        let body=br#"/* import './ignored' */ const x="from './ignored'";import("dynamic");export {x as out} from "pkg";"#;
+        assert!(cache.module_request_slot(&url, body).is_none());
         assert!(cache.peek(&url).is_none(), "a claim cannot create a fetch");
         cache.seed(
             url.to_string(),
             200,
             "text/javascript".into(),
-            b"export const x=1".to_vec(),
+            body.to_vec(),
         );
+        let response = PageCache::block_on_fetch(None, cache.peek(&url).unwrap()).unwrap();
         let winners = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    if cache.claim_module_import_scan(&url) {
+                    let slot = cache.module_request_slot(&url, &response.body).unwrap();
+                    slot.get_or_init(|| {
                         winners.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                        crate::js::module_requests(&response.body)
+                    });
                 });
             }
         });
         assert_eq!(winners.load(std::sync::atomic::Ordering::Relaxed), 1);
         for _ in 0..3 {
-            assert!(!cache.claim_module_import_scan(&url));
+            assert_eq!(cache.module_requests(&url, body), [("pkg".into(), None)]);
             let response = PageCache::block_on_fetch(None, cache.peek(&url).unwrap()).unwrap();
-            assert_eq!(
-                response.body, b"export const x=1",
-                "required consumers retain the source"
-            );
+            assert_eq!(response.body, body, "required consumers retain the source");
         }
+        let second = b"import './new';";
         cache.seed(
             url.to_string(),
             200,
             "text/javascript".into(),
-            b"export const x=2".to_vec(),
+            second.to_vec(),
         );
+        let _ = PageCache::block_on_fetch(None, cache.peek(&url).unwrap()).unwrap();
+        assert!(cache.module_request_slot(&url, body).is_none());
         assert!(
-            cache.claim_module_import_scan(&url),
+            cache
+                .module_request_slot(&url, second)
+                .unwrap()
+                .get()
+                .is_none(),
             "a new response needs discovery"
         );
+        assert_eq!(
+            cache.module_requests(&url, second),
+            [("./new".into(), None)]
+        );
         cache.cancel();
-        assert!(!cache.claim_module_import_scan(&url));
+        assert!(cache.module_request_slot(&url, second).is_none());
     }
 
     #[test]
@@ -19320,9 +19333,8 @@ mod tests {
         server.abort();
     }
 
-    /// The speculative-import-prefetch win: an entry module that STATICALLY
-    /// imports many chunks pulls them concurrently (the scanner fires them
-    /// ahead of a serial module loader) instead of one-RTT-at-a-time. Mirrors
+    /// An entry module that statically imports many chunks pulls them
+    /// concurrently before linking and evaluating the graph. Mirrors
     /// `page_fetches_run_concurrently` for the module graph.
     #[tokio::test]
     async fn static_module_graph_prefetches_concurrently() {
