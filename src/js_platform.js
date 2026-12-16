@@ -5758,6 +5758,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return !eventSlots.eventCanceled;
     }
     trust.fire = function (target, type, bubble) {
+        // HTML #the-end and Navigation Timing 2. A host entry can use
+        // either reference to this Window. Dispatch and time the load
+        // on the Window, then expose its proxy to the listeners.
+        if (isOwnWindow(target)) target = g;
         const phase = target === g && type === 'load' ? 'loadEvent' :
             target === g.document && type === 'DOMContentLoaded' ? 'domContentLoadedEvent' : null;
         if (phase && trust.performanceLifecycle) trust.performanceLifecycle(phase + 'Start');

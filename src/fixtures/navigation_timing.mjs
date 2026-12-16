@@ -92,7 +92,8 @@
         check(entry.domContentLoadedEventStart >= entry.domInteractive && entry.domContentLoadedEventEnd === 0, 'DOM dispatch boundary');
         navigationTimingLog.push('dom');
     });
-    addEventListener('load', () => {
+    addEventListener('load', function (event) {
+        check(event.target === document && event.currentTarget === window && this === window, 'Window load identity');
         check(document.readyState === 'complete' && entry.domComplete >= entry.domContentLoadedEventEnd, 'complete readiness');
         check(entry.loadEventStart >= entry.domComplete && entry.loadEventEnd === 0, 'load dispatch boundary');
         navigationTimingLog.push('load');
