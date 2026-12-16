@@ -10770,16 +10770,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.raw = __css_style("inline-update", String(nodeIds.get(element)), JSON.stringify(state.pairs));
         return state.raw;
     }
-    const inlineStyleAttribute = Symbol();
     function readInlineStyle(element) {
         // CSSOM declaration initialization and attribute change steps use
         // (null, "style"), independently of qualified getAttribute("style").
-        const record = internalsFor(element);
-        const cache = record.ac || (record.ac = Object.create(null));
-        const value = cache[inlineStyleAttribute];
-        return value === undefined
-            ? (cache[inlineStyleAttribute] = __dom_attr_ns(nodeIds.get(element), "get", null, "style", null, null))
-            : value;
+        return reflectedValue(element, "style");
     }
     function styleFor(el) {
         return declarationFor(() => readInlineStyle(el) || "", null, null, null,
@@ -12223,8 +12217,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // namespaced attributes) use their own cache.
         getAttribute(n) {
             const state = elementState(this);
-            if (!arguments.length) throw new ReceiverTypeError("Missing name");
-            return qualifiedAttribute(this, state, idlDOMString(n));
+            if (typeof n !== "string") {
+                if (!arguments.length) throw new ReceiverTypeError("Missing name");
+                n = idlDOMString(n);
+            }
+            if (state.attrName === n) return state.attrValue;
+            return qualifiedAttribute(this, state, n);
         }
         setAttribute(n, v) {
             if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
@@ -12281,7 +12279,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         hasAttribute(n) {
             const state = elementState(this);
             if (!arguments.length) throw new ReceiverTypeError("Missing name");
-            return qualifiedAttribute(this, state, idlDOMString(n)) !== null;
+            return qualifiedAttribute(this, state, typeof n === "string" ? n : idlDOMString(n)) !== null;
         }
         // DOM #dom-element-getattributens.
         getAttributeNS(namespace, localName) {
@@ -12841,29 +12839,35 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const removeAttributeByName = Element.prototype.removeAttribute;
     const setAttributeByName = Element.prototype.setAttribute;
     const removeAttributeByNamespace = Element.prototype.removeAttributeNS;
-    const contentCache = Symbol();
+    const readAttributeByName = Function.prototype.call.bind(Element.prototype.getAttribute);
     function contentAttribute(id, name) {
         return __dom_attr_ns(id, "get", null, name, null, null);
     }
+    const upperAttributeName = /[A-Z]/;
+    // The first qualified name lives on the slot record itself. Only
+    // querying more names allocates a bounded dictionary. A mixed-case
+    // name can change meaning on adoption between XML and HTML.
     function qualifiedAttribute(element, state, name) {
-        // Uppercase qualified names can start/stop matching on adoption
-        // into a different document type. Do not retain arbitrary misses.
-        const cache = state.ac || (state.ac = createNodeObject(null));
-        let value = cache[name];
-        if (value !== undefined) return value;
-        value = __dom_get_attr(nodeIds.get(element), name);
-        if (name.length <= 256 && !/[A-Z]/.test(name)) {
-            if ((state.attrQueries || 0) >= 64) {
-                state.ac = undefined;
-                state.attrQueries = 0;
+        if (state.attrName === name) return state.attrValue;
+        const cache = state.ac;
+        const cached = cache && cache[name];
+        if (cached !== undefined) return cached;
+        const value = __dom_get_attr(nodeIds.get(element), name);
+        if (name.length <= 256 && !upperAttributeName.test(name)) {
+            if (state.attrName === undefined) {
+                state.attrName = name;
+                state.attrValue = value;
             } else {
-                cache[name] = value;
-                state.attrQueries = (state.attrQueries || 0) + 1;
+                if (!cache || state.attrQueries >= 63) {
+                    state.ac = createNodeObject(null);
+                    state.attrQueries = 0;
+                }
+                state.ac[name] = value;
+                ++state.attrQueries;
             }
         }
         return value;
     }
-    const readAttributeByName = Function.prototype.call.bind(Element.prototype.getAttribute);
 
     // --- per-interface element prototypes (the DOM IDL hierarchy) -------------
     // Each type-specific IDL accessor (options on <select>, the media state on
@@ -27045,7 +27049,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function attributesChanged(element) {
         const record = internalsFor(element);
         record.ac = undefined;
-        record.attrQueries = 0;
+        record.reflected = undefined;
+        record.attrName = record.attrValue = undefined;
         record.attrMapStale = true;
         record.attrEntries = undefined;
     }
@@ -28949,8 +28954,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // qualified name. Never dispatch through an author override.
     function reflectedValue(element, name) {
         const record = elementState(element);
-        const cache = record.ac || (record.ac = createNodeObject(null));
-        const values = cache[contentCache] || (cache[contentCache] = createNodeObject(null));
+        const values = record.reflected || (record.reflected = createNodeObject(null));
         const value = values[name];
         return value === undefined ? (values[name] = contentAttribute(nodeIds.get(element), name)) : value;
     }
