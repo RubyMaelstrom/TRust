@@ -45,6 +45,113 @@ fn border_rect(frag: &Frag, transform: Affine2d) -> PxRect {
 /// Build once on the second distinct rectangle query, not once per element:
 /// N geometry reads after one layout must not perform N fragment-tree walks.
 /// The owner is the completed layout, never the mutable DOM or a global epoch.
+/// The initial SVG viewport and its enclosing CSS transform. The fragment
+/// tree stores one replaced box for a whole inline SVG. Index those boxes
+/// on the first geometry query for a descendant, once per retained layout.
+#[derive(Debug, Default)]
+pub(super) struct SvgViewports(FxHashMap<NodeId, (CssRect, Affine2d)>);
+
+impl SvgViewports {
+    pub(super) fn new(dom: &Dom, layout: &super::LayoutFragments) -> Self {
+        let mut result = Self::default();
+        let is_svg = |id| {
+            id != NO_NODE
+                && dom.tag_name(id) == Some("svg")
+                && dom.namespace_uri(id) == Some("http://www.w3.org/2000/svg")
+        };
+        for root in std::iter::once(&layout.root)
+            .chain(&layout.fixed)
+            .chain(layout.top_layer.iter().map(|top| &top.fragment))
+        {
+            let mut pending = vec![(std::slice::from_ref(root).iter(), Affine2d::IDENTITY)];
+            while let Some((children, parent)) = pending.last_mut() {
+                let Some(f) = children.next() else {
+                    pending.pop();
+                    continue;
+                };
+                if f.flow.hidden {
+                    continue;
+                }
+                let transform = parent.then(super::transform::matrix(f));
+                if let FragKind::Line(line) = &f.kind {
+                    for p in line.laid_pieces() {
+                        if p.replaced_box.is_some() && is_svg(p.item.node) {
+                            let viewport = CssRect::new(
+                                f.x + p.x + p.paint_x,
+                                f.y + p.y + p.paint_y,
+                                p.paint_width,
+                                p.paint_height,
+                            );
+                            result.0.insert(p.item.node, (viewport, transform));
+                        }
+                    }
+                } else if is_svg(f.node) && matches!(f.kind, FragKind::Block) {
+                    result.0.insert(f.node, (f.content_box(), transform));
+                }
+                if !f.children.is_empty() {
+                    pending.push((f.children.iter(), transform));
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<(NodeId, (CssRect, Affine2d))>()
+    }
+
+    /// CSSOM View #dom-element-getclientrects, SVG 2 #BoundingBoxes.
+    /// The SVG matrix maps to the outermost viewport. Apply its origin
+    /// and the CSS transforms of its ancestors before taking the bounds.
+    pub(super) fn client_box(&self, dom: &Dom, node: NodeId, root: NodeId) -> Option<PxRect> {
+        let &(viewport, css) = self.0.get(&root)?;
+        let mut current = node;
+        while current != root {
+            if matches!(
+                dom.tag_name(current),
+                Some(
+                    "defs"
+                        | "symbol"
+                        | "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "pattern"
+                        | "filter"
+                        | "title"
+                        | "desc"
+                        | "metadata"
+                        | "script"
+                        | "style"
+                )
+            ) || dom.computed_value(current, "display").as_deref() == Some("none")
+            {
+                return None;
+            }
+            current = dom.node(current).parent?;
+        }
+        let outer = (f64::from(viewport.width), f64::from(viewport.height));
+        let matrix = dom.svg_ctm(node, true, outer)?;
+        let rect = dom.svg_bbox(
+            node,
+            crate::dom::svg_geometry::BoundingBoxOptions::OBJECT,
+            outer,
+        );
+        let [x, y, w, h] = rect.map(|v| v as f32);
+        let m = css
+            .then(Affine2d::translate(viewport.x, viewport.y))
+            .then(Affine2d(matrix.map(|v| v as f32)));
+        let area = super::transform::bounds(m, CssRect::new(x, y, w, h));
+        Some(PxRect {
+            left: area.x.into(),
+            top: area.y.into(),
+            width: area.width.into(),
+            height: area.height.into(),
+            css_width: None,
+            css_height: None,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct SingleBoxIndex {
     boxes: rustc_hash::FxHashMap<NodeId, Option<PxRect>>,

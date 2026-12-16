@@ -43,6 +43,7 @@ pub(crate) struct LayoutFragments {
     pub(super) viewport: Viewport,
     pub(super) anchors: Vec<(NodeId, f32)>,
     single_boxes: OnceLock<measure::SingleBoxIndex>,
+    svg_viewports: OnceLock<measure::SvgViewports>,
     client_rects: OnceLock<rustc_hash::FxHashMap<NodeId, Vec<crate::render::CssRect>>>,
     range_text: OnceLock<range_text::Index>,
     layout_boxes: OnceLock<HashMap<NodeId, PxRect>>,
@@ -78,6 +79,7 @@ impl LayoutFragments {
                 viewport,
                 anchors,
                 single_boxes: OnceLock::new(),
+                svg_viewports: OnceLock::new(),
                 client_rects: OnceLock::new(),
                 range_text: OnceLock::new(),
                 layout_boxes: OnceLock::new(),
@@ -87,6 +89,12 @@ impl LayoutFragments {
                 scroll_areas: OnceLock::new(),
             })
         })
+    }
+
+    pub(crate) fn svg_client_box(&self, dom: &Dom, node: NodeId, root: NodeId) -> Option<PxRect> {
+        self.svg_viewports
+            .get_or_init(|| measure::SvgViewports::new(dom, self))
+            .client_box(dom, node, root)
     }
 
     pub(crate) fn single_border_box(&self, node: NodeId) -> Option<PxRect> {
@@ -406,6 +414,7 @@ impl LayoutFragments {
             viewport,
             anchors: anchors.to_vec(),
             single_boxes: OnceLock::new(),
+            svg_viewports: OnceLock::new(),
             client_rects: OnceLock::new(),
             range_text: OnceLock::new(),
             layout_boxes: OnceLock::new(),
@@ -480,6 +489,10 @@ impl LayoutFragments {
             + self.layout_boxes.get().map_or(0, |boxes| {
                 boxes.capacity() * std::mem::size_of::<(NodeId, PxRect)>()
             })
+            + self
+                .svg_viewports
+                .get()
+                .map_or(0, measure::SvgViewports::retained_bytes)
             + self
                 .single_boxes
                 .get()

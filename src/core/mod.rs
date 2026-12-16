@@ -6882,13 +6882,20 @@ mod tests {
         let mut browser =
             BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
         browser.handle_action(UserAction::Navigate(format!("{}/first", server.base)));
-        let result = observe_browser(&mut browser, "navigation API round trip", |_| {
+        let expected = format!("{}/first#fragment", server.base);
+        let result = observe_browser(&mut browser, "navigation API round trip", |browser| {
             let log = server.log.lock().unwrap();
             let seen = |name: &str| log.iter().any(|(s, _)| s == name);
             if let Some((error, _)) = log.iter().find(|(s, _)| s.starts_with("/observed/error-")) {
                 return Some(error.clone());
             }
-            (seen("/observed/swap") && seen("/observed/pass")).then(|| String::from("ok"))
+            // The page's fetch and its frontend update travel on different
+            // queues. Observe both sides of the round trip before inspecting
+            // the joint history, regardless of which queue wakes us first.
+            (seen("/observed/swap")
+                && seen("/observed/pass")
+                && browser.snapshot().address == expected)
+                .then(|| String::from("ok"))
         })
         .await;
         assert_eq!(result, "ok", "{:?}", server.log.lock().unwrap());

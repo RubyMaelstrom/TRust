@@ -389,6 +389,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.detachChildWindow = function (childWindow) {
         const childTrust = childWindow && trustOf(childWindow);
         if (childTrust) {
+            childTrust.cancelScrolls();
             childTrust.discardLinkedStylesheetWaits();
             childWindowTrusts.delete(childTrust);
             childActivationWindows.delete(childWindow);
@@ -11424,6 +11425,85 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // smooth animation on whether the UA honors the behavior), but completion
     // and event ordering remain the same.
     const PENDING_ELEMENT_SCROLLS = new Map();
+    // CSSOM View #perform-a-scroll, #scrolling-events. Each box has at
+    // most one ongoing smooth scroll. Sampling lives in the rendering
+    // update's scroll steps, with no independent timer or idle work.
+    const smoothScrolls = new Map();
+    function interruptScroll(node) {
+        const id = nodeIds.get(node);
+        const previous = smoothScrolls.get(id);
+        if (previous) {
+            smoothScrolls.delete(id);
+            previous.resolve(scrollResult(true));
+        }
+        const pending = PENDING_ELEMENT_SCROLLS.get(id);
+        if (pending && pending.resolvers.length) {
+            for (const done of pending.resolvers) done(scrollResult(true));
+            pending.resolvers.length = 0;
+        }
+    }
+    trust.cancelScrolls = function () {
+        for (const change of smoothScrolls.values()) change.resolve(scrollResult(true));
+        smoothScrolls.clear();
+        for (const pending of PENDING_ELEMENT_SCROLLS.values())
+            for (const done of pending.resolvers) done(scrollResult(true));
+        PENDING_ELEMENT_SCROLLS.clear();
+    };
+    function beginSmoothScroll(node, x, y, startX, startY, behavior) {
+        interruptScroll(node);
+        if (startX === x && startY === y) return resolvedPromise(scrollResult());
+        const style = node === g.document ? node.documentElement : node;
+        if (behavior !== "smooth" && !(behavior === "auto" && style &&
+            __dom_computed(nodeIds.get(style),"scroll-behavior") === "smooth")) return null;
+        const duration = Math.min(380, 110 + 4 * Math.sqrt(Math.max(Math.abs(x-startX), Math.abs(y-startY))));
+        return new PlatformPromise(resolve => {
+            smoothScrolls.set(nodeIds.get(node), {__proto__:null, node, startX, startY, x, y,
+                resolve, duration, start:__clockNow()});
+        });
+    }
+    function sampleSmoothScrolls() {
+        if (!smoothScrolls.size) return;
+        const now = __clockNow();
+        for (const [id, step] of smoothScrolls) {
+            const viewport = step.node === g.document;
+            if (!viewport && (!__dom_is_connected(id) || step.node.ownerDocument !== g.document)) {
+                smoothScrolls.delete(id);
+                step.resolve(scrollResult(true));
+                continue;
+            }
+            const t = Math.max(0, Math.min(1, (now - step.start) / step.duration));
+            // Ease out, but always land on the exact clamped destination.
+            const k = 1 - (1 - t) ** 3;
+            const x = t === 1 ? step.x : step.startX + (step.x - step.startX) * k;
+            const y = t === 1 ? step.y : step.startY + (step.y - step.startY) * k;
+            const moved = viewport ? moveViewport(x, y) : __dom_scroll_set(id, y, x);
+            if (moved) {
+                step.moved = true;
+                if (!viewport) queueElementScroll(step.node);
+            }
+            if (t === 1) {
+                smoothScrolls.delete(id);
+                // Layout may have shortened the range during the scroll.
+                // A last sample already at its limit emits only scrollend.
+                if (step.moved && !PENDING_ELEMENT_SCROLLS.has(id)) {
+                    queueElementScroll(step.node);
+                    PENDING_ELEMENT_SCROLLS.get(id).endOnly = true;
+                }
+                const pending = PENDING_ELEMENT_SCROLLS.get(id);
+                if (pending) pending.resolvers.push(step.resolve);
+                else step.resolve(scrollResult());
+            }
+        }
+    }
+    function moveViewport(x, y) {
+        const oldX = windowAttributes.scrollX, oldY = windowAttributes.scrollY;
+        trust.setScroll(x, y);
+        if (oldX === windowAttributes.scrollX && oldY === windowAttributes.scrollY) return false;
+        const frame = trust.__activeFrame || realmRootFrame;
+        if (frame) __dom_scroll_set(nodeIds.get(frame), windowAttributes.scrollY, windowAttributes.scrollX);
+        else viewportScrollRequest = [windowAttributes.scrollX, windowAttributes.scrollY];
+        return true;
+    }
     function queueElementScroll(el, resolve) {
         let pending = PENDING_ELEMENT_SCROLLS.get(nodeIds.get(el));
         if (pending) {
@@ -11448,17 +11528,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return runDocumentScrollSteps(records);
         }
         flushViewportAnchor();
+        sampleSmoothScrolls();
         const entries = Array.from(PENDING_ELEMENT_SCROLLS.values());
         PENDING_ELEMENT_SCROLLS.clear();
         for (const pending of entries) {
+            if (pending.endOnly) continue;
             try { runInFrame(pending.frame, () => dispatch(pending.element, createTrustedEvent(Event, "scroll", {bubbles:pending.element.nodeType === 9}), false)); }
             catch (e) { trust.errors.push("element scroll handler: " + ((e && e.message) || e)); }
         }
         for (const pending of entries) {
+            if (smoothScrolls.has(nodeIds.get(pending.element)) && !pending.resolvers.length) continue;
             try { runInFrame(pending.frame, () => dispatch(pending.element, createTrustedEvent(Event, "scrollend", {bubbles:pending.element.nodeType === 9}), false)); }
             catch (e) { trust.errors.push("element scrollend handler: " + ((e && e.message) || e)); }
             for (const done of pending.resolvers) {
-                try { done(); } catch (e) {}
+                try { done(scrollResult()); } catch (e) {}
             }
         }
         return entries.length;
@@ -11470,8 +11553,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
 
     function checkedScrollBehavior(options) {
-        const behavior = options && options.behavior !== undefined
-            ? String(options.behavior) : "auto";
+        const input = options?.behavior;
+        const behavior = input === undefined ? "auto" : idlDOMString(input);
         if (behavior !== "auto" && behavior !== "instant" && behavior !== "smooth") {
             throw new TypeError("Invalid ScrollBehavior value: " + behavior);
         }
@@ -11618,17 +11701,178 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const tag = element.localName;
         return tag === "html" || tag === "body" ? __dom_scroll_get(nodeIds.get(element), 11) : 0;
     }
+    // CSSOM View #determine-the-scroll-into-view-position. In physical
+    // coordinates nearest is symmetric in both directions. A target that
+    // already covers the optimal viewing region should not move.
+    function alignScrollAxis(min, max, low, high, kind, reverse) {
+        const before = min - low, after = max - high;
+        if (kind === "center") return (before + after) / 2;
+        if (kind === "start") return reverse ? after : before;
+        if (kind === "end") return reverse ? before : after;
+        if (before < 0 && after < 0) return Math.max(before, after);
+        if (after > 0 && before > 0) return Math.min(before, after);
+        return 0;
+    }
+    function scrollLength(node, property, basis) {
+        const v = __dom_computed(node, property);
+        if (!v || v === "auto") return 0;
+        return v.endsWith("%") ? parseFloat(v) * basis / 100 : parseFloat(v) || 0;
+    }
+    function scrollBoxIntoView(element, options, area, jobs) {
+        const doc = element.ownerDocument;
+        const root = doc.documentElement;
+        let position = __dom_computed(nodeIds.get(element), "position");
+        let a = flatTreeParentElement(element);
+        while (a) {
+            const id = nodeIds.get(a), flags = offsetStyle(id);
+            const viewport = a === root;
+            const contains = position === "fixed" ? (flags & 4) !== 0 :
+                position !== "absolute" || (flags & 7) !== 0 || viewport;
+            if (!contains) { a = flatTreeParentElement(a); continue; }
+            position = __dom_computed(id, "position");
+            const overflow = axis => {
+                const value = __dom_computed(id, "overflow-" + axis);
+                return value === "hidden" || value === "scroll" || value === "auto" || value === "overlay";
+            };
+            if (viewport || (viewportScrollTarget(a) === 0 && (overflow("x") || overflow("y")))) {
+                const frame = viewport ? null : clientBoxRect(a);
+                const x = frame ? frame.left + a.clientLeft : 0;
+                const y = frame ? frame.top + a.clientTop : 0;
+                const width = viewport ? windowViewportDimension("width") : a.clientWidth;
+                const height = viewport ? windowViewportDimension("height") : a.clientHeight;
+                const left = viewport ? windowAttributes.scrollX : a.scrollLeft;
+                const top = viewport ? windowAttributes.scrollY : a.scrollTop;
+                const writing = __dom_computed(id, "writing-mode") || "horizontal-tb";
+                const vertical = writing.startsWith("vertical-") || writing.startsWith("sideways-");
+                const rtl = __dom_computed(id, "direction") === "rtl";
+                const xReverse = vertical ? writing.endsWith("-rl") : rtl;
+                const yReverse = vertical && (rtl !== (writing === "sideways-lr"));
+                const xInset = scrollLength(id,"scroll-padding-left",width);
+                const yInset = scrollLength(id,"scroll-padding-top",height);
+                const dx = alignScrollAxis(area.left,area.right,x + xInset,
+                    x + width - scrollLength(id,"scroll-padding-right",width),
+                    vertical ? options.block : options.inline, xReverse);
+                const dy = alignScrollAxis(area.top,area.bottom,y + yInset,
+                    y + height - scrollLength(id,"scroll-padding-bottom",height),
+                    vertical ? options.inline : options.block, yReverse);
+                if (dx || dy) {
+                    if (viewport) {
+                        jobs.push(windowScroll(left + dx, top + dy, false, 2, options.behavior));
+                    } else {
+                        jobs.push(elementScrollToOptions.call(a, {left:left + dx,top:top + dy,
+                            behavior:options.behavior}, 0));
+                    }
+                    // For simultaneous smooth scrolls, outer boxes align
+                    // the target at the inner box's eventual position.
+                    const eventual = smoothScrolls.get(viewport ? nodeIds.get(doc) : id);
+                    const limit = (v, range, reverse) => reverse ?
+                        Math.max(-Math.max(0,range), Math.min(0,v)) :
+                        Math.min(Math.max(0,range), Math.max(0,v));
+                    const actualX = (eventual ? limit(eventual.x, a.scrollWidth - width, xReverse) :
+                        viewport ? windowAttributes.scrollX : a.scrollLeft) - left;
+                    const actualY = (eventual ? limit(eventual.y, a.scrollHeight - height, yReverse) :
+                        viewport ? windowAttributes.scrollY : a.scrollTop) - top;
+                    area.left -= actualX; area.right -= actualX;
+                    area.top -= actualY; area.bottom -= actualY;
+                }
+                if (options.nearest) return;
+            }
+            a = flatTreeParentElement(a);
+        }
+        // A fixed target can be fixed to the child viewport and still
+        // require an outer scroll. Stop at an origin boundary.
+        if (realmRootFrame && cfg.parentWindow && sameOriginWindow(cfg.parentWindow)) {
+            const parent = trustOf(cfg.parentWindow);
+            if (parent) parent.scrollFromChild(realmRootFrame, options, area, jobs);
+        }
+    }
+    trust.scrollFromChild = (frame, options, area, jobs) => {
+        const rect = frameContentClientRect(frame);
+        area.left += rect.left; area.right += rect.left;
+        area.top += rect.top; area.bottom += rect.top;
+        scrollBoxIntoView(frame, options, area, jobs);
+    };
+    function scrollResult(interrupted = false) {
+        return {interrupted};
+    }
+    function scrollElementIntoView(element, arg) {
+        const id = nodeIds.get(element);
+        if (id === undefined || nodeTypeOf(element) !== 1) throw new TypeError("Illegal invocation");
+        const options = {__proto__:null, block:"start", inline:"nearest", behavior:"auto", nearest:false};
+        if (arg != null && (typeof arg === "object" || typeof arg === "function")) {
+            const alignment = value => {
+                const name = idlDOMString(value);
+                if (name !== "start" && name !== "center" && name !== "end" && name !== "nearest")
+                    throw new TypeError("Invalid ScrollLogicalPosition");
+                return name;
+            };
+            options.behavior = checkedScrollBehavior(arg);
+            const block = arg.block;
+            if (block !== undefined) options.block = alignment(block);
+            const container = arg.container;
+            if (container !== undefined) {
+                const name = idlDOMString(container);
+                if (name !== "all" && name !== "nearest") throw new TypeError("Invalid ScrollIntoViewContainer");
+                options.nearest = name === "nearest";
+            }
+            const inline = arg.inline;
+            if (inline !== undefined) options.inline = alignment(inline);
+        } else if (arg != null && !arg) options.block = "end";
+        if (!element.isConnected || __dom_in_skipped_contents(id, false))
+            return resolvedPromise(scrollResult());
+        const rect = clientBoxRect(element);
+        if (!rect) return resolvedPromise(scrollResult());
+        const area = {__proto__:null,
+            left:rect.left - scrollLength(id, "scroll-margin-left", 0),
+            right:rect.right + scrollLength(id, "scroll-margin-right", 0),
+            top:rect.top - scrollLength(id, "scroll-margin-top", 0),
+            bottom:rect.bottom + scrollLength(id, "scroll-margin-bottom", 0)};
+        const jobs = [];
+        scrollBoxIntoView(element, options, area, jobs);
+        if (!jobs.length) return resolvedPromise(scrollResult());
+        return new PlatformPromise(resolve => {
+            let count = jobs.length, interrupted = false;
+            const settled = result => {
+                if (result && result.interrupted) interrupted = true;
+                if (!--count) resolve(scrollResult(interrupted));
+            };
+            for (const job of jobs) messageApply(platformPromiseThen, job, [settled, settled]);
+        });
+    }
+    function elementScrollAPI(element, args, relative) {
+        try {
+            if (nodeIds.get(element) === undefined || nodeTypeOf(element) !== 1)
+                throw new TypeError("Illegal invocation");
+            let behavior = "auto", x = args[0], y = args[1];
+            if (args.length < 2) {
+                const dict = x ?? {};
+                if (typeof dict !== "object" && typeof dict !== "function")
+                    throw new TypeError("ScrollToOptions must be a dictionary");
+                behavior = checkedScrollBehavior(dict);
+                x = dict.left; y = dict.top;
+            }
+            const left = x === undefined ? (relative ? 0 : element.scrollLeft) : normalizedScrollNumber(x);
+            const top = y === undefined ? (relative ? 0 : element.scrollTop) : normalizedScrollNumber(y);
+            return elementScrollToOptions.call(element, {__proto__:null, behavior,
+                left:relative ? element.scrollLeft + left : left,
+                top:relative ? element.scrollTop + top : top}, relative ? Math.sign(left) : 0);
+        } catch (error) { return rejectedPromise(error); }
+    }
     function elementScrollToOptions(options, direction) {
         checkedScrollBehavior(options);
         let left = options.left === undefined ? this.scrollLeft : normalizedScrollNumber(options.left);
         let top = options.top === undefined ? this.scrollTop : normalizedScrollNumber(options.top);
         const target = viewportScrollTarget(this);
-        if (target) return target < 0 ? resolvedPromise(undefined) : g.scrollTo(left, top);
+        if (target) return target < 0 ? resolvedPromise(scrollResult()) :
+            windowScroll(left, top, false, 2, options.behavior);
         // CSSOM View clamps against the native scrolling area, including
         // negative RTL/vertical ranges and non-scrollable overflow:clip.
         left = elementSnapInlinePosition.call(this, left, direction || 0);
+        if (!this.isConnected) return resolvedPromise(scrollResult());
+        const smooth = beginSmoothScroll(this, left, top, this.scrollLeft, this.scrollTop, options.behavior || "auto");
+        if (smooth) return smooth;
         const changed = __dom_scroll_set(nodeIds.get(this), top, left);
-        if (!changed) return resolvedPromise(undefined);
+        if (!changed) return resolvedPromise(scrollResult());
         const self = this;
         return new PlatformPromise(function (resolve) { queueElementScroll(self, resolve); });
     }
@@ -12236,65 +12480,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // dict. `scrollIntoView()` scrolls each ancestor scroll container so this
         // element is visible (the recursive CSSOM scroll). The root element /
         // scrollingElement still mirrors the page scroll (the terminal owns it).
-        scrollTo(x, y) {
-            const options = (x !== null && typeof x === "object") ? x : { left: x, top: y };
-            return elementScrollToOptions.call(this, options, 0);
-        }
-        scroll(x, y) { return this.scrollTo(x, y); }
-        scrollBy(x, y) {
-            const options = (x !== null && typeof x === "object")
-                ? { left: x.left, top: x.top, behavior: x.behavior }
-                : { left: x, top: y };
-            checkedScrollBehavior(options);
-            const dx = options.left === undefined ? 0 : normalizedScrollNumber(options.left);
-            const dy = options.top === undefined ? 0 : normalizedScrollNumber(options.top);
-            options.left = this.scrollLeft + dx;
-            options.top = this.scrollTop + dy;
-            return elementScrollToOptions.call(this, options, dx > 0 ? 1 : (dx < 0 ? -1 : 0));
-        }
+        scrollTo() { return elementScrollAPI(this, arguments, false); }
+        scroll() { return elementScrollAPI(this, arguments, false); }
+        scrollBy() { return elementScrollAPI(this, arguments, true); }
         scrollIntoView(arg) {
-            // Boolean legacy: true ⇒ align top ("start"), false ⇒ bottom ("end").
-            const block = (arg && typeof arg === "object" && arg.block) ? String(arg.block)
-                : (arg === false ? "end" : "start");
-            // CSS Containment 2 #cv-notes: hidden contents retain their
-            // explicitly queried geometry but are unavailable to scrolling.
-            if (__dom_in_skipped_contents(nodeIds.get(this), false)) return;
-            const top = elementDocumentRect.call(this).top, bottom = elementDocumentRect.call(this).bottom;
-            // CSSOM View #scroll-a-target-into-view scrolls the scrolling boxes
-            // that contain the target, i.e. those on its containing block chain
-            // (WPT css/cssom-view/scrollintoview-containingblock-chain.html):
-            // an absolutely positioned box skips scrollers below its containing
-            // block, and no scroller of its own document moves a fixed-position
-            // box (scrollIntoView-fixed.html). Focusing a fixed cookie banner
-            // therefore must not scroll the page.
-            let position = __dom_computed(nodeIds.get(this), "position");
-            let a = this.parentNode;
-            while (a && a.nodeType === 1) {
-                const flags = offsetStyle(nodeIds.get(a));
-                const contains = position === "fixed" ? (flags & 4) !== 0
-                    : position !== "absolute" || (flags & 7) !== 0 ||
-                        a === this.ownerDocument.documentElement;
-                if (!contains) { a = a.parentNode; continue; }
-                position = __dom_computed(nodeIds.get(a), "position");
-                // A real scroll container (content taller than its viewport): the
-                // element's offset within it is its rect minus the container's
-                // (both measured at scroll 0 in the inline flow), so that offset
-                // IS the scrollTop that brings it to the container's top.
-                const viewport = a === this.ownerDocument.documentElement;
-                const ch = viewport ? windowViewportDimension("height") : a.clientHeight;
-                if (a.scrollHeight > ch && (viewport || viewportScrollTarget(a) === 0)) {
-                    const edge = viewport ? 0 : elementDocumentRect.call(a).top;
-                    const offTop = top - edge, offBottom = bottom - edge;
-                    if (viewport) {
-                        const y = block === "end" ? offBottom - ch :
-                            block === "center" ? (offTop + offBottom - ch) / 2 : offTop;
-                        windowScroll(windowAttributes.scrollX, y, false, 2);
-                    } else if (block === "end") a.scrollTop = offBottom - ch;
-                    else if (block === "center") a.scrollTop = (offTop + offBottom) / 2 - ch / 2;
-                    else a.scrollTop = offTop; // "start"/"nearest" default
-                }
-                a = a.parentNode;
-            }
+            try { return scrollElementIntoView(this, arg); }
+            catch (e) { return rejectedPromise(e); }
         }
         // Canonical fragment geometry in CSS pixels, before terminal-cell
         // quantization. Coordinates use the element's own Document origin,
@@ -12355,6 +12546,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         set scrollTop(v) {
             v = normalizedScrollNumber(v);
+            interruptScroll(this);
             const target = viewportScrollTarget(this);
             if (target) { if (target > 0) g.scrollTo(windowAttributes.scrollX, v); return; }
             if (__dom_scroll_set(nodeIds.get(this), v, this.scrollLeft)) queueElementScroll(this);
@@ -12366,6 +12558,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         set scrollLeft(v) {
             v = normalizedScrollNumber(v);
+            interruptScroll(this);
             const target = viewportScrollTarget(this);
             if (target) { if (target > 0) g.scrollTo(v, windowAttributes.scrollY); return; }
             const direction = v > this.scrollLeft ? 1 : (v < this.scrollLeft ? -1 : 0);
@@ -21840,7 +22033,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!value || !entry || entry === g) return value;
             const owner = trustOf(entry);
             return owner ? owner.windowProxyFor(value) : value;
-        }, "get defaultView", 0, true)});
+        }, "get defaultView", 0)});
     // The engine supplies the entry global even when a parent calls a child
     // function, or borrows an operation from another same-origin Realm.
     for (const operation of ["open", "write", "writeln", "close"]) {
@@ -22764,13 +22957,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function enterFrame(frame) {
         frame = localFrame(frame);
+        // A native callback may already be in the requested Window.
+        // Retain a stack marker only. Restoring a copied Window in that
+        // case would discard changes to its scroll, Document or location.
+        if (trust.__activeFrame === frame) return null;
         const token = {
             state: captureFrameState(),
             active: trust.__activeFrame || null,
-            switchedWindow: trust.__activeFrame !== frame,
         };
         saveAnimationFrameMethods(token.active);
-        if (trust.__activeFrame === frame) return token;
         saveScopedWindowGlobals(activeWindowState());
         if (!frame) {
             if (!topFrameState) topFrameState = token.state;
@@ -22821,10 +23016,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function leaveFrame(token) {
         if (!token) return;
         saveAnimationFrameMethods(trust.__activeFrame || null);
-        if (token.switchedWindow) saveScopedWindowGlobals(activeWindowState());
+        saveScopedWindowGlobals(activeWindowState());
         restoreFrameState(token.state);
         trust.__activeFrame = token.active;
-        if (token.switchedWindow) restoreScopedWindowGlobals(activeWindowState());
+        restoreScopedWindowGlobals(activeWindowState());
         restoreAnimationFrameMethods(token.active);
         __dom_set_job_context(activeWindowState().hostSettingsContext);
     }
@@ -34030,36 +34225,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return request;
     };
     trust.nativeWheelViewport = function (dx, dy) {
+        interruptScroll(g.document);
         const x = windowAttributes.scrollX, y = windowAttributes.scrollY;
         trust.setScroll(x + dx, y + dy);
         if (x !== windowAttributes.scrollX || y !== windowAttributes.scrollY)
             viewportScrollRequest = [windowAttributes.scrollX, windowAttributes.scrollY];
     };
-    function windowScroll(x, y, relative, count) {
+    function windowScroll(x, y, relative, count, requested = undefined) {
         flushViewportAnchor();
         const options = count < 2 ? (x == null ? {} : x) : {left:x, top:y};
         if (typeof options !== "object" && typeof options !== "function")
             throw new TypeError("ScrollToOptions must be a dictionary");
-        checkedScrollBehavior(options);
+        const behavior = requested ?? checkedScrollBehavior(options);
         const left = options.left;
         const top = options.top;
         x = (relative ? windowAttributes.scrollX : 0) +
             (left === undefined ? (relative ? 0 : windowAttributes.scrollX) : normalizedScrollNumber(left));
         y = (relative ? windowAttributes.scrollY : 0) +
             (top === undefined ? (relative ? 0 : windowAttributes.scrollY) : normalizedScrollNumber(top));
-        const oldX = windowAttributes.scrollX, oldY = windowAttributes.scrollY;
-        trust.setScroll(x, y);
-        if (oldX === windowAttributes.scrollX && oldY === windowAttributes.scrollY) return resolvedPromise(undefined);
-        const frame = trust.__activeFrame || realmRootFrame;
-        if (frame) __dom_scroll_set(nodeIds.get(frame), windowAttributes.scrollY, windowAttributes.scrollX);
-        else viewportScrollRequest = [windowAttributes.scrollX, windowAttributes.scrollY];
+        const smooth = beginSmoothScroll(g.document, x, y, windowAttributes.scrollX, windowAttributes.scrollY, behavior);
+        if (smooth) return smooth;
+        if (!moveViewport(x, y)) return resolvedPromise(scrollResult());
         return new PlatformPromise(resolve => queueElementScroll(g.document, resolve));
+    }
+    function publicWindowScroll(args, relative) {
+        try { return windowScroll(args[0], args[1], relative, args.length); }
+        catch (error) { return rejectedPromise(error); }
     }
     // CSSOM View #dom-window-scroll: scroll and scrollTo are distinct operations
     // with the same steps.
-    g.scroll = {scroll() { return windowScroll(arguments[0], arguments[1], false, arguments.length); }}.scroll;
-    g.scrollTo = {scrollTo() { return windowScroll(arguments[0], arguments[1], false, arguments.length); }}.scrollTo;
-    g.scrollBy = {scrollBy() { return windowScroll(arguments[0], arguments[1], true, arguments.length); }}.scrollBy;
+    g.scroll = {scroll() { return publicWindowScroll(arguments, false); }}.scroll;
+    g.scrollTo = {scrollTo() { return publicWindowScroll(arguments, false); }}.scrollTo;
+    g.scrollBy = {scrollBy() { return publicWindowScroll(arguments, true); }}.scrollBy;
     // HTML #windowproxy. Keep the browsing context's identity across
     // navigations. Each operation consults the *active* Window and origin.
     // Scripts in same-origin ancestors share the embedding Window's view,
@@ -36291,7 +36488,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         styleLoadTask();
         refreshEmbedded();
         let pending = autofocusRenderingUpdate() || ioInitialUpdatePending || roInitialUpdatePending ||
-            lazyImageUpdatePending || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
+            lazyImageUpdatePending || smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
         for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
         // A child's insertion steps append to this Document's candidates.
         return pending || autofocusRenderingUpdate();

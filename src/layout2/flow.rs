@@ -864,7 +864,7 @@ impl Flow<'_> {
         }
         let (anchor_start, flush_start) = (cur.anchors.len(), cur.flush_log.len());
         let inputs = super::memo::ReadScope::new(self.dom, reuse);
-        let fragment = self.block_uncached(b, cb_x, cb_w, cb_h, cur, parent_inl, fc);
+        let fragment = self.block_uncached(b, cb_x, cb_w, cb_h, cur, parent_inl, fc, None);
         let inputs = inputs.finish();
         if reuse && fc.is_empty() {
             self.dom.layout_cache.borrow_mut().store_block(
@@ -894,6 +894,7 @@ impl Flow<'_> {
         cur: &mut Cursor,
         parent_inl: &InlineStyle,
         fc: &mut FloatCtx,
+        imposed_inline: Option<f32>,
     ) -> Frag {
         let _profile = super::diagnostics::enter(super::diagnostics::Op::BlockCompute);
         let s = &b.style;
@@ -1037,8 +1038,9 @@ impl Flow<'_> {
 
         // Definite heights (content-box px). A percentage against an
         // indefinite CB height is auto (§10.5).
-        let authored_h = self
-            .height_value(&s.height, b, bt, bb, cb_h, cb_w)
+        let authored_h = imposed_inline
+            .map(|size| (size - bt - bb).max(0.))
+            .or_else(|| self.height_value(&s.height, b, bt, bb, cb_h, cb_w))
             .or_else(|| self.iframe_auto_height(b, s, bt, bb));
         // CSS Sizing 4 §§4.1–4.2: with an automatic block size and a
         // preferred aspect ratio, transfer the definite used inline size
@@ -1180,6 +1182,103 @@ impl Flow<'_> {
                     }
                     // Ruby columns only occur inside the container's inline list.
                     Content::RubyColumn(_) => unreachable!("ruby column outside an inline context"),
+                    // CSS Writing Modes 4 #dimension-mapping. Definite
+                    // block sizes stack on the x axis in a vertical flow.
+                    // The inline size equation and overconstraint use the
+                    // containing block's direction on the y axis.
+                    Content::Blocks(kids)
+                        if s.vertical.is_some()
+                            && spec_h.is_some()
+                            && !kids.is_empty()
+                            && kids.iter().all(|child| {
+                                child.node != NO_NODE
+                                    && !child.style.position.out_of_flow()
+                                    && child.style.float.is_none()
+                                    && (!child.style.width.is_auto() || self.vertical_text(child))
+                            }) =>
+                    {
+                        let yb = *y_border.get_or_insert_with(|| cur.flush());
+                        let top = content_top_of(yb);
+                        let height = spec_h.unwrap().clamp(min_h, max_h.max(min_h));
+                        let leftward = s.vertical == Some(true);
+                        let upward = s.rtl
+                            ^ (self
+                                .dom
+                                .computed_value(style_node, "writing-mode")
+                                .as_deref()
+                                == Some("sideways-lr"));
+                        let mut edge = if leftward {
+                            content_x + h.content_w
+                        } else {
+                            content_x
+                        };
+                        let mut end_margin = 0_f32;
+                        for child in kids {
+                            let cs = &child.style;
+                            let (margin, auto) = self.margins_of(cs, height);
+                            let (start, end) = if leftward {
+                                (RIGHT, LEFT)
+                            } else {
+                                (LEFT, RIGHT)
+                            };
+                            let gap = margin[start].max(end_margin).max(0.)
+                                + margin[start].min(end_margin).min(0.);
+                            let mut flow = Cursor::default();
+                            let mut floats = FloatCtx::default();
+                            let mut frag = if cs.height.is_auto()
+                                && !matches!(child.content, Content::Atomic(_))
+                            {
+                                // An auto inline size fills the available
+                                // space. The imposed constraint is not a
+                                // cached block-size request.
+                                self.block_uncached(
+                                    child,
+                                    0.,
+                                    h.content_w,
+                                    Some(height),
+                                    &mut flow,
+                                    &inl,
+                                    &mut floats,
+                                    Some(height - margin[TOP] - margin[BOTTOM]),
+                                )
+                            } else {
+                                self.block(
+                                    child,
+                                    0.,
+                                    h.content_w,
+                                    Some(height),
+                                    &mut flow,
+                                    &inl,
+                                    &mut floats,
+                                )
+                            };
+                            let x = if leftward {
+                                edge - gap - frag.w
+                            } else {
+                                edge + gap
+                            };
+                            edge = if leftward { x } else { x + frag.w };
+                            end_margin = margin[end];
+                            let free = height - frag.h;
+                            let y = top
+                                + match (auto[TOP], auto[BOTTOM]) {
+                                    (true, true) => free * 0.5,
+                                    (true, false) => free - margin[BOTTOM],
+                                    (false, true) => margin[TOP],
+                                    _ if upward => free - margin[BOTTOM],
+                                    _ => margin[TOP],
+                                };
+                            let (rx, ry) =
+                                cs.paint_offset(h.content_w, Some(height), frag.w, frag.h);
+                            let dx = x + rx - frag.x;
+                            let dy = y + ry - frag.y;
+                            Self::offset_frag(&mut frag, dx, dy);
+                            cur.anchors
+                                .extend(flow.anchors.into_iter().map(|(id, y)| (id, y + dy)));
+                            children.push(frag);
+                        }
+                        cur.y = top + height;
+                    }
                     Content::Blocks(kids) => {
                         // A formatting-context root's child margins do not
                         // collapse through its boundary (CSS 2.2 §8.3.1 /

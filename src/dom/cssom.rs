@@ -747,7 +747,9 @@ fn expanded_in(property: &str, value: &str, quirks: bool) -> Vec<(String, String
                 && value.parse::<f64>() == Ok(0.)
             {
                 "0px".into()
-            } else if value.starts_with("calc(") && length_percentage_minimum(&name).is_some() {
+            } else if value.starts_with("calc(")
+                && length_percentage_minimum(logical_to_physical(&name).unwrap_or(&name)).is_some()
+            {
                 sorted_length_sum(&value).unwrap_or(value)
             } else {
                 declared_colors(&name, &value).unwrap_or(value)
@@ -1137,6 +1139,7 @@ pub(super) fn accepts_longhand(property: &str, value: &str) -> bool {
         }
         "overflow-x" | "overflow-y" => one_of("visible hidden clip scroll auto overlay"),
         "overflow-anchor" => one_of("auto none"),
+        "scroll-behavior" => one_of("auto smooth"),
         "overscroll-behavior-x" | "overscroll-behavior-y" => one_of("auto contain none chain"),
         "touch-action" => crate::touch::TouchAction::parse(value).is_some(),
         "overflow-wrap" => one_of("normal break-word anywhere"),

@@ -35945,7 +35945,7 @@ fn host_rect<'s>(
         .expect("HostState installed before any TRust JS host call")
         .geom_cache
         .clone();
-    let (id, epoch, presentation_epoch, top_level_frame, requested_box) = {
+    let (id, svg_node, epoch, presentation_epoch, top_level_frame, requested_box) = {
         let dom = dom_handle.borrow();
         let id = host_arg_node(&dom, args, 0);
         // CSSOM View #dom-element-getboundingclientrect and Resize Observer
@@ -35957,6 +35957,19 @@ fn host_rect<'s>(
         if id.is_none_or(|id| !dom.is_connected(id)) {
             return Ok(Value::Null);
         }
+        // SVG descendants use their outermost viewport's retained layout
+        // and scroll ancestry. CSS offset metrics still require a CSS box.
+        let svg = id.and_then(|node| {
+            if matches!(args.get(1).map(|v| v.kind()), Some(ValueKind::Bool(true)))
+                || args.get(1).and_then(Value::as_num_opt) == Some(2.)
+            {
+                return None;
+            }
+            dom.svg_outermost(node)
+                .filter(|&outer| outer != node)
+                .map(|outer| (outer, node))
+        });
+        let id = svg.map(|(outer, _)| outer).or(id);
         let top_level_frame =
             id.is_some_and(|id| dom.is_child_viewport(id) && dom.frame_owner(id).is_none());
         // A nested Document's node also projects its container's content-box
@@ -35972,6 +35985,7 @@ fn host_rect<'s>(
         });
         (
             id,
+            svg.map(|(_, node)| node),
             dom.epoch(),
             dom.layout_presentation_epoch(),
             top_level_frame,
@@ -36048,7 +36062,12 @@ fn host_rect<'s>(
     };
     let rect = id.and_then(|id| {
         let cached = cache.borrow();
-        let mut rect = if matches!(
+        let mut rect = if let Some(node) = svg_node {
+            cached
+                .fragments
+                .as_ref()?
+                .svg_client_box(&dom_handle.borrow(), node, id)?
+        } else if matches!(
             args.get(1).map(|value| value.kind()),
             Some(ValueKind::Bool(true))
         ) {
@@ -36112,7 +36131,7 @@ fn host_rect<'s>(
         // freshness, scroll and nested viewport decisions above. Only
         // number primitives cross this boundary. JS constructs a static
         // DOMRectList in the caller's realm.
-        let parts = if args.get(1).and_then(Value::as_num_opt) == Some(3.) {
+        let parts = if svg_node.is_none() && args.get(1).and_then(Value::as_num_opt) == Some(3.) {
             cached
                 .fragments
                 .as_ref()
@@ -40144,11 +40163,142 @@ mod tests {
             if(scrollX!==0 || scrollY!==0) return 'nonfinite';
             scrollTo(1e9,1e9);
             if(scrollY!==document.documentElement.scrollHeight-innerHeight) return 'clamp';
-            try { scrollTo({behavior:'bogus'});return 'behavior'; } catch(e) {if(!(e instanceof TypeError)) return 'type';}
+            // Web IDL #dfn-create-operation-function: conversion
+            // failures of Promise-returning operations reject the Promise.
+            globalThis.rejectedBehavior = false;
+            scrollTo({behavior:'bogus'}).catch(e => { rejectedBehavior = e instanceof TypeError; });
             return 'ok';
         })()"#
             ),
             "ok"
+        );
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "String(rejectedBehavior)"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_in_a_nested_parser_script_survives_return_to_host() {
+        // HTML #windowproxy / #dom-document-defaultview. A script runs
+        // with the child's own settings even during an embedding Realm's
+        // load. Scroll state must survive leaving the native callback.
+        let mut engine = platform_engine();
+        eval(&mut engine, r#"
+            const html = document.appendChild(document.createElement("html"));
+            const body = html.appendChild(document.createElement("body"));
+            globalThis.offsets = [];
+            addEventListener("message", e => offsets.push(e.data));
+            for (const sandboxed of [false, true]) {
+                const frame = document.createElement("iframe");
+                if (sandboxed) frame.sandbox = "allow-scripts";
+                frame.height = 200;
+                frame.srcdoc = '<!doctype html><body style="margin:0;height:1000px;padding-top:300px">' +
+                    '<div style="height:100px"></div><script>' +
+                    'document.querySelector("div").scrollIntoView({block:"center",container:"nearest"});' +
+                    'onload = () => parent.postMessage([document.defaultView === window,scrollY].join(), "*");' +
+                    '<\/script>';
+                body.appendChild(frame);
+                __trust.hydrateFrames();
+            }
+            for (let i = 0; i < 40 && __trust.hasPlatformTask(); ++i) __trust.runPlatformTask();
+            "#, "child scroll survives script return").unwrap();
+        assert_eq!(
+            string_value(&mut engine, "offsets.join('|')"),
+            "true,250|true,250"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_aligns_both_axes_in_the_nearest_scrollport_and_settles() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><style>body{height:3000px}section{overflow:scroll;width:100px;height:100px;
+             scroll-padding:5px 0 0 10px;margin-top:1200px}article{position:relative;width:600px;height:600px}
+             div{position:absolute;left:220px;top:160px;width:40px;height:40px;scroll-margin:15px 0 0 10px}</style>
+             <section><article><div></div></article></section>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        eval(
+            &mut engine,
+            r#"globalThis.results = [];
+            const target = document.querySelector("div"), port = document.querySelector("section");
+            target.scrollIntoView({block:"start",inline:"start",container:"nearest"}).then(r=>results.push(r.interrupted));
+            results.push(port.scrollLeft,port.scrollTop,window.scrollY);
+            __trust.runRenderingFrame(performance.now());"#,
+            "nearest scrollport",
+        ).unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "results.join()"),
+            "200,140,0,false"
+        );
+        eval(
+            &mut engine,
+            r#"{
+            const port = document.querySelector("section");
+            port.scrollBy({top:100,behavior:"smooth"}).then(r=>results.push(r.interrupted));
+            results.push(port.scrollTop);
+            port.scrollTop = 177;
+            results.push(port.scrollTop);
+        }"#,
+            "interrupted smooth scroll",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        assert_eq!(
+            string_value(&mut engine, "results.join()"),
+            "200,140,0,false,140,177,true"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_honors_vertical_block_and_inline_directions() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><style>section{width:300px;height:300px;overflow:auto;writing-mode:vertical-rl;direction:rtl}
+             article{position:relative;width:600px;height:600px}
+             div{position:absolute;top:200px;left:200px;width:200px;height:200px}</style>
+             <section><article><div></div></article></section>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const port = document.querySelector("section"), target = document.querySelector("div");
+            const result = [port.scrollWidth,port.scrollHeight];
+            target.scrollIntoView({block:"start",inline:"center"});
+            result.push(port.scrollLeft,port.scrollTop);
+            return result.join();
+        })()"#
+            ),
+            "600,600,-200,-150"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_uses_svg_client_boxes_in_document_coordinates() {
+        let dom = Rc::new(RefCell::new(Dom::parse_document(
+            "<!doctype html><body style='margin:0'><svg style='display:block' width=3200 height=3200>
+             <g transform='translate(220,900)'><rect x='30' y='10' width='50' height='20'/></g></svg>",
+        )));
+        let mut engine =
+            configured_engine(HostState::new(dom, Rc::new(RealmClock::new())), DEFAULT_URL);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const target = document.querySelector("rect");
+            const boxes = target.getClientRects(), before = target.getBoundingClientRect();
+            target.scrollIntoView({block:"start",inline:"start"});
+            const after = target.getBoundingClientRect();
+            return [boxes.length,before.x,before.y,before.width,before.height,
+                scrollX,scrollY,after.x,after.y,boxes[0].y].join();
+        })()"#
+            ),
+            "1,250,910,50,20,250,910,0,0,910"
         );
     }
 

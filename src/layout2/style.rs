@@ -2476,7 +2476,7 @@ pub(crate) fn heading_level(tag: &str) -> Option<u8> {
 fn vertical_mode(value: Option<&str>) -> Option<bool> {
     match value {
         Some("vertical-rl" | "sideways-rl") => Some(true),
-        Some("vertical-lr") => Some(false),
+        Some("vertical-lr" | "sideways-lr") => Some(false),
         _ => None,
     }
 }

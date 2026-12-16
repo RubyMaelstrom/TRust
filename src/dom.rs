@@ -21508,6 +21508,7 @@ const PROPS: &[PropDef] = &[
     // CSS Scroll Anchoring #propdef-overflow-anchor. Descendant scroll
     // containers establish their own anchor selection scope.
     prop("overflow-anchor", false, true),
+    prop("scroll-behavior", false, true),
     // CSS Scroll Snap 1 #scroll-padding and #scroll-margin.
     prop("scroll-padding-top", false, true),
     prop("scroll-padding-right", false, true),
