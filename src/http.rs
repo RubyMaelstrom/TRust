@@ -11339,6 +11339,13 @@ pub(crate) fn same_origin_for_host(a: &Url, b: &Url) -> bool {
 /// `Sec-Fetch-*` family merely because a page supplied a navigation context.
 pub(crate) fn potentially_trustworthy(url: &Url) -> bool {
     match url.scheme() {
+        // Secure Contexts #is-url-trustworthy and URL #concept-url-origin.
+        // Trust for a blob URL follows the creator's tuple origin. Never
+        // recurse through another blob: or grant trust to an opaque URL.
+        "blob" => Url::parse(url.path()).is_ok_and(|inner| {
+            matches!(inner.scheme(), "https" | "http") && potentially_trustworthy(&inner)
+        }),
+        "about" => about_blank(url) || url.as_str() == "about:srcdoc",
         "https" | "wss" => true,
         "http" => match url.host() {
             Some(Host::Domain(host)) => {
@@ -14283,6 +14290,26 @@ mod tests {
             request.referrer_policy,
             Some(crate::referrer_policy::ReferrerPolicy::SameOrigin)
         );
+    }
+
+    #[test]
+    fn blob_navigation_secure_context_uses_a_tuple_origin() {
+        for (value, expected) in [
+            ("blob:https://example.org/id", true),
+            ("blob:http://example.org/id", false),
+            ("blob:http://[::1]:8700/id", true),
+            ("blob:http://example.localhost/id", true),
+            ("blob:null/id", false),
+            ("blob:blob:https://example.org/id", false),
+            ("about:blank?test#here", true),
+            ("about:BLANK", false),
+        ] {
+            assert_eq!(
+                potentially_trustworthy(&Url::parse(value).unwrap()),
+                expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]

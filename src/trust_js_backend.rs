@@ -30789,19 +30789,7 @@ fn host_ws_close<'s>(
 }
 
 fn trust_js_potentially_trustworthy(url: &url::Url) -> bool {
-    match url.scheme() {
-        "https" | "wss" | "file" => true,
-        "http" => url.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .strip_suffix(".localhost")
-                    .is_some_and(|prefix| !prefix.is_empty())
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        }),
-        _ => false,
-    }
+    url.scheme() == "file" || crate::http::potentially_trustworthy(url)
 }
 
 fn worker_cookie_context_for_script(

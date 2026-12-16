@@ -8433,6 +8433,60 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blob_navigation_in_a_foreign_frame_survives_immediate_revocation() {
+        // File API #blob-url-resolve, #blob-url-obtain-object and
+        // Fetch #scheme-fetch. The parent is not the URL's creator.
+        let child = crate::http::referer_server::Server::start(|_| {
+            let html = r##"<!doctype html><script>
+                const markup = '<script>parent.postMessage([origin,isSecureContext,location.hash],"*")<\/script>';
+                const u = URL.createObjectURL(new Blob([markup],{type:"text/html"}));
+                location.href = u+"#selected";
+                URL.revokeObjectURL(u);
+            </script>"##;
+            ("text/html;charset=utf-8".into(), String::new(), html.as_bytes().to_vec())
+        }).await;
+        let origin = child.base.clone();
+        let parent = crate::http::referer_server::Server::start(move |path| {
+            let html = if path == "/main" {
+                format!(
+                    r##"<!doctype html><body><script>
+                    const f = document.createElement("iframe");
+                    window.onmessage = e => fetch("/observed/" +
+                        [e.source === f.contentWindow, e.origin === "{origin}",
+                         e.data[0] === e.origin, e.data[1], e.data[2] === "#selected",
+                         f.contentDocument === null].join("-"));
+                    f.src = "{origin}/creator";
+                    document.body.append(f);
+                </script>"##
+                )
+            } else {
+                String::new()
+            };
+            (
+                "text/html;charset=utf-8".into(),
+                String::new(),
+                html.into_bytes(),
+            )
+        })
+        .await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+        browser.handle_action(UserAction::Navigate(format!("{}/main", parent.base)));
+        let result = observe_browser(&mut browser, "frame's blob document", |_| {
+            parent
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path.starts_with("/observed/"))
+                .map(|(path, _)| path.clone())
+        })
+        .await;
+        assert_eq!(result, "/observed/true-true-true-true-true-true");
+        browser.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_origin_embedder_policy_follows_worker_sources_and_local_documents() {
         // HTML #initialize-worker-policy-container, #run-a-worker.
         // Constructor URL resolution precedes revocation of a creator's

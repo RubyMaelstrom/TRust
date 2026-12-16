@@ -7103,7 +7103,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         sourceURL:locationRequest ? locationRequest[4] : null,
                         sourcePolicy:locationRequest ? locationRequest[5] : "",
                         sourceContext:locationRequest ? locationRequest[6] : null,
-                        blob: parsed[1] === "blob:" ? blobURLEntry(key) : null });
+                        blob: parsed[1] !== "blob:" ? null : locationRequest?.[8]?.frameBlob !== undefined
+                            ? locationRequest[8].frameBlob : blobURLEntry(key) });
                 } else frameNavigationURLs.delete(frame);
             }
             if (!locationRequest) {
@@ -33267,6 +33268,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const inherit=initiator && !same && /^about:blank(?:[?#]|$)/.test(p[0]);
         const aboutSource=inherit ? blankSource(initiator) : null;
         const aboutBase=inherit ? initiator.apiBaseURL() : null;
+        // URL #concept-url-blob-entry and File API #blob-url-obtain-object.
+        // Capture the entry in the initiating Window before a navigation
+        // event can revoke it. The frame's container can be cross-origin.
+        const frameBlob = realmRootFrame && !same && p[1] === "blob:"
+            ? (trustOf(incumbent) || trust).navigationBlob(withoutHash(p[0])) : undefined;
         const normal = op => {
             if (same) {
                 const record = historyRecord(historyObject);
@@ -33291,6 +33297,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // document, and is independent of the target popup.
                 if (snapshot) trust.navigationData.sourceSandbox = snapshot.sandbox;
                 if (aboutSource) trust.navigationData.aboutSource=aboutSource;
+                if (frameBlob !== undefined) trust.navigationData.frameBlob = frameBlob;
                 trust.navigationSourceBase = aboutBase ?? (initiator ? initiator.apiBaseURL() : baseHref());
                 trust.navigationSourceURL = initiator ? initiator.documentURL() : g.document.URL;
                 // HTML #navigate: the source Document (its settings context) and
@@ -33298,7 +33305,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // blob: URL resolved its entry (URL #concept-url-blob-entry).
                 trust.navigationSourceContext = initiator ? initiator.settingsContext : topWindowState.hostSettingsContext;
                 trust.navigationReferrerPolicy = referrerPolicy;
-                if (p[1] === "blob:" && blobURLAPI) blobURLAPI.hold(p[0]);
+                if (!realmRootFrame && p[1] === "blob:" && blobURLAPI) blobURLAPI.hold(p[0]);
                 trust.navigationReload = false;
                 trust.navigationReplace = replace;
             }
@@ -50525,6 +50532,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // originKey}, or null (a network error at the call site). The entry passed
     // the same-partition check, so its creator's origin is this Window's: an
     // opaque one is this Window's own identity.
+    trust.navigationBlob = blobURLEntry;
     function blobURLEntry(u) {
         const entry = blobURLAPI.resolve(u);
         if (entry === null) return null;
