@@ -257,17 +257,7 @@ pub(crate) fn svg_data_url(svg: &str) -> String {
     )
 }
 
-/// The raw bytes of a `data:` URL — base64 or percent/plain payload. Lets the
-/// image loader render inline SVG (and any `data:image/*`) without a fetch.
-pub(crate) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    if meta.split(';').any(|t| t.eq_ignore_ascii_case("base64")) {
-        base64_decode(payload)
-    } else {
-        Some(percent_decode(payload))
-    }
-}
+pub(crate) use crate::data_url::decode_data_url;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -290,64 +280,6 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
         } else {
             '='
         });
-    }
-    out
-}
-
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let mut n = 0u32;
-        let mut pad = 0;
-        for i in 0..4 {
-            n <<= 6;
-            match chunk.get(i) {
-                Some(b'=') | None => pad += 1,
-                Some(&c) => n |= val(c)?,
-            }
-        }
-        out.push((n >> 16 & 0xff) as u8);
-        if pad < 2 {
-            out.push((n >> 8 & 0xff) as u8);
-        }
-        if pad < 1 {
-            out.push((n & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn percent_decode(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |c: u8| (c as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        // A `data:` URL body is percent-decoded only (RFC 2397 / WHATWG URL
-        // "data: URL processing"); `+` is a literal plus, NOT a space. The
-        // `+`→space rule belongs to application/x-www-form-urlencoded query
-        // strings, not here — converting it corrupts JS (`+=`, `'+x'`) and any
-        // SVG markup with a literal `+`.
-        out.push(bytes[i]);
-        i += 1;
     }
     out
 }
@@ -3212,7 +3144,10 @@ mod tests {
             b"hello, world",
             &[0u8, 255, 1, 254, 127, 128],
         ] {
-            assert_eq!(base64_decode(&base64_encode(sample)).unwrap(), sample);
+            assert_eq!(
+                decode_data_url(&format!("data:;base64,{}", base64_encode(sample))).unwrap(),
+                sample
+            );
         }
         // An inline-SVG data URL decodes back to the exact markup, and a
         // percent-encoded (non-base64) data URL is handled too.

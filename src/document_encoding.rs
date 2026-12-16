@@ -798,7 +798,7 @@ fn collect_http_quoted_string(input: &str, position: &mut usize, extract_value: 
 
 /// MIME Sniffing #parse-a-mime-type: the essence and the `charset`
 /// parameter, or `None` for failure.
-fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
     let input = input.trim_matches(is_http_whitespace);
     let (kind, rest) = input.split_once('/')?;
     if kind.is_empty() || !kind.chars().all(is_http_token) {

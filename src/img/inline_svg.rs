@@ -42,7 +42,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use super::{SVG_MIME, base64_decode, bounded_svg_data, looks_like_svg};
+use super::{SVG_MIME, bounded_svg_data, looks_like_svg};
 
 const MARKER: &str = "trust-document-svg";
 const DATA_PREFIX: &str = "data:image/svg+xml;base64,";
@@ -369,7 +369,7 @@ pub(crate) fn document_svg_image_requests(source: &str) -> Vec<String> {
     let mut chars = 128usize;
     let text = loop {
         let take = chars.min(payload.len()) / 4 * 4;
-        let Some(bytes) = base64_decode(&payload[..take]) else {
+        let Some(bytes) = crate::data_url::base64_bytes(payload.bytes().take(take), take) else {
             return Vec::new();
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -403,7 +403,7 @@ pub(crate) fn is_document_svg_source(source: &str) -> bool {
         return false;
     };
     let take = payload.len().min(128) / 4 * 4;
-    let Some(bytes) = base64_decode(&payload[..take]) else {
+    let Some(bytes) = crate::data_url::base64_bytes(payload.bytes().take(take), take) else {
         return false;
     };
     let text = String::from_utf8_lossy(&bytes);

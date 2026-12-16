@@ -26991,33 +26991,11 @@ fn host_fire_resource_event<'s>(
     let _ = host_call_trust(ctx, "restoreFrame", &[]);
 }
 
-/// The media type metadata of a `data:` URL. Fetch's data-URL processor defaults an omitted type
-/// to `text/plain;charset=US-ASCII`; module-script fetching subsequently rejects that default
-/// because it is not a JavaScript MIME type.
-fn data_url_content_type(url: &str) -> String {
-    let mut metadata = url
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(',').map(|(metadata, _)| metadata))
-        .unwrap_or_default()
-        .trim();
-    if metadata
-        .get(metadata.len().saturating_sub(";base64".len())..)
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(";base64"))
-    {
-        metadata = &metadata[..metadata.len() - ";base64".len()];
-    }
-    if metadata.is_empty() {
-        String::from("text/plain;charset=US-ASCII")
-    } else if metadata.starts_with(';') {
-        format!("text/plain{metadata}")
-    } else {
-        metadata.to_string()
-    }
-}
+use crate::data_url::data_url_content_type;
 
 fn data_resource_result(url: &str) -> TrustJsResourceResult {
-    crate::img::decode_data_url(url.trim())
-        .map(|body| (200, data_url_content_type(url), body, Vec::new()))
+    crate::data_url::process(url.trim())
+        .map(|(content_type, body)| (200, content_type, body, Vec::new()))
 }
 
 /// Fetch #scheme-fetch "blob" for an element's resource (a script, style sheet or preload),
@@ -40775,43 +40753,11 @@ fn host_base64_convert<'s>(
             ctx.string(crate::img::base64_encode(&bytes))
         }));
     }
-    // Decode in one pass without a second copy of the input. Padding
-    // is only valid at the end of a complete quartet after skipping
-    // Infra ASCII whitespace. Vertical tab is not ASCII whitespace.
     let mut output = String::with_capacity(text.len() / 4 * 3);
-    let (mut buffer, mut bits, mut padding) = (0u32, 0, 0);
-    for byte in text.bytes() {
-        if matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
-            continue;
-        }
-        if byte == b'=' && padding < 2 {
-            padding += 1;
-            continue;
-        }
-        if padding != 0 {
-            return Ok(Value::Null);
-        }
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Ok(Value::Null),
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            output.push(char::from(((buffer >> bits) & 255) as u8));
-        }
-    }
-    // 0, 2 or 3 digits modulo four leave 0, 4 or 2 bits.
-    // A single digit can never encode an octet.
-    if !matches!((bits, padding), (0, 0) | (4, 0 | 2) | (2, 0 | 1)) {
+    if !crate::data_url::forgiving_base64_decode(text.bytes(), |byte| output.push(char::from(byte)))
+    {
         return Ok(Value::Null);
     }
-    // Infra deliberately discards non-zero trailing bits (YR decodes to a).
     Ok(ctx.string(output))
 }
 

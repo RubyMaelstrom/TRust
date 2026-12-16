@@ -56,6 +56,7 @@ mod webgl;
 pub mod app;
 mod compression_host;
 pub mod cp437;
+mod data_url;
 pub mod doc;
 mod document_encoding;
 pub mod dom;
