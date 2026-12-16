@@ -406,8 +406,8 @@ commands.
 | `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
 | `--tap X,Y` | Primary touch tap at a viewport point | — |
 | `--key KEY` | Press and release a UI Events key such as `ArrowRight`, `F4`, `Enter`, `Escape` or a character | — |
-| `--drag X,Y,X,Y` | Primary pointer drag from the first point to the second | — |
-| `--drag-cancel X,Y,X,Y` | Drag to the second point and cancel with Escape before releasing | — |
+| `--drag X,Y,X,Y[,X,Y...]` | Hold the primary button through the listed points and release at the last one | — |
+| `--drag-cancel X,Y,X,Y[,X,Y...]` | Follow the same path and press Escape before releasing | — |
 | `--click-settle SECS` | Quiet period after each interaction | `--settle` |
 | `--site-data` | Load the saved profile's bookmarked-site cookies and storage (resolved through `XDG_DATA_HOME`) and write changes back to it. For profiling with a user's site permissions, point `XDG_DATA_HOME` at a copy of the profile. | off |
 | `-h`, `--help` | Print usage | — |

@@ -84,11 +84,7 @@ enum Settle {
 enum Interaction {
     Click(CssPoint),
     Tap(CssPoint),
-    Drag {
-        from: CssPoint,
-        to: CssPoint,
-        cancel: bool,
-    },
+    Drag { points: Vec<CssPoint>, cancel: bool },
     Key(String),
 }
 
@@ -132,8 +128,8 @@ usage: trust-headless [options] URL|FILE
                   desktop does, then settle again (repeatable; the dump and
                   snapshot show the final page)
   --tap X,Y       tap a viewport point with a primary touch contact
-  --drag X,Y,X,Y  drag from one viewport point to another, then release
-  --drag-cancel X,Y,X,Y  drag to a point, then press Escape before release
+  --drag X,Y,X,Y[,X,Y...]  drag through viewport points and release
+  --drag-cancel X,Y,X,Y[,X,Y...]  drag and press Escape before release
   --key KEY       press and release a UI Events key, e.g. F4, ArrowDown,
                   Enter, Escape or a single character (repeatable)
   --click-settle SECONDS  quiet period after each action (default: --settle)
@@ -144,6 +140,16 @@ command line, 3 when text was dumped but the page never stopped changing. A
 page that answers 404 or 500 still exits 0: the fetch worked, and what the
 server said is in the closing line for the caller to decide about.
 ";
+
+fn drag_points(raw: &str) -> Option<Vec<CssPoint>> {
+    let coordinate = |value: &str| value.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+    let mut points = Vec::new();
+    let mut coords = raw.split(',');
+    while let Some(x) = coords.next() {
+        points.push(CssPoint::new(coordinate(x)?, coordinate(coords.next()?)?));
+    }
+    (points.len() >= 2).then_some(points)
+}
 
 fn parse_args() -> Result<Option<Options>, String> {
     let mut address: Option<String> = None;
@@ -198,17 +204,12 @@ fn parse_args() -> Result<Option<Options>, String> {
                 });
             }
             "--drag" | "--drag-cancel" => {
-                let raw = string("--drag", &mut args)?;
-                let coords: Vec<f32> = raw
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
-                    .collect();
-                if coords.len() != 4 || raw.split(',').count() != 4 {
-                    return Err(format!("--drag needs X,Y,X,Y in CSS pixels, got {raw}"));
-                }
+                let raw = string(&argument, &mut args)?;
+                let points = drag_points(&raw).ok_or_else(|| {
+                    format!("{argument} needs at least two X,Y points in CSS pixels, got {raw}")
+                })?;
                 interactions.push(Interaction::Drag {
-                    from: CssPoint::new(coords[0], coords[1]),
-                    to: CssPoint::new(coords[2], coords[3]),
+                    points,
                     cancel: argument == "--drag-cancel",
                 });
             }
@@ -574,8 +575,7 @@ fn replay_click(
 async fn replay_drag(
     controller: &mut BrowserController,
     options: &Options,
-    from: CssPoint,
-    to: CssPoint,
+    points: &[CssPoint],
     cancel: bool,
     serial: u32,
 ) {
@@ -610,6 +610,10 @@ async fn replay_drag(
             },
         )
     };
+    let [from, .., to] = points else {
+        return;
+    };
+    let (from, to) = (*from, *to);
     let (actor, metadata) = hit(controller, from);
     let generation = controller.document_generation();
     controller.handle_action(UserAction::PointerMove(from));
@@ -620,23 +624,28 @@ async fn replay_drag(
         button: 0,
         metadata,
     });
-    let (actor, metadata) = hit(controller, to);
-    controller.handle_action(UserAction::PointerMove(to));
-    controller.handle_action(UserAction::PageHover {
-        actor,
-        position: to,
-        metadata,
-    });
-    let movement = Instant::now();
-    while movement.elapsed() < Duration::from_millis(240) {
-        controller.process_async_events();
-        if controller.document_generation() != generation {
-            return;
+    for &point in &points[1..] {
+        let (actor, metadata) = hit(controller, point);
+        controller.handle_action(UserAction::PointerMove(point));
+        controller.handle_action(UserAction::PageHover {
+            actor,
+            position: point,
+            metadata,
+        });
+        let movement = Instant::now();
+        while movement.elapsed() < Duration::from_millis(240) {
+            controller.process_async_events();
+            if controller.document_generation() != generation {
+                return;
+            }
+            if (controller.drag_feedback().is_some()
+                && movement.elapsed() >= Duration::from_millis(16))
+                || !controller.page_is_live()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(8)).await;
         }
-        if controller.drag_feedback().is_some() || !controller.page_is_live() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(8)).await;
     }
     if let Some(feedback) = controller.drag_feedback() {
         eprintln!(
@@ -735,13 +744,14 @@ async fn navigate_and_settle(
                 eprintln!("[{kind}] {},{} hit {target}", point.x, point.y);
                 format!("[{kind}] {},{}", point.x, point.y)
             }
-            Interaction::Drag { from, to, cancel } => {
+            Interaction::Drag { points, cancel } => {
+                let from = points.first().unwrap();
+                let to = points.last().unwrap();
                 if dialog.is_none() {
                     replay_drag(
                         controller,
                         options,
-                        *from,
-                        *to,
+                        points,
                         *cancel,
                         (index as u32).wrapping_add(1),
                     )
@@ -1531,6 +1541,25 @@ mod tests {
     };
     use trust::core::FetchedDocument;
 
+    #[test]
+    fn headless_drag_replays_ordered_waypoints_and_rejects_bad_pairs() {
+        for bad in [
+            "",
+            "1,2",
+            "1,2,,3",
+            "1,2,3",
+            "1,2,3,4,",
+            "1,2,NaN,4",
+            "1,2,3,-inf",
+        ] {
+            assert!(super::drag_points(bad).is_none(), "{bad}");
+        }
+        let points = super::drag_points(" 4,16, 22.5,-8,4,16 ").unwrap();
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0], points[2]);
+        assert_eq!(points[1], super::CssPoint::new(22.5, -8.));
+    }
+
     #[tokio::test]
     async fn headless_drag_targets_the_element_inside_the_child_document() {
         // HTML #drag-and-drop-processing-model. The destination frame
@@ -1575,8 +1604,10 @@ mod tests {
             super::replay_drag(
                 &mut controller,
                 &options,
-                super::CssPoint::new(30., 40.),
-                super::CssPoint::new(265., 40.),
+                &[
+                    super::CssPoint::new(30., 40.),
+                    super::CssPoint::new(265., 40.),
+                ],
                 cancel,
                 1,
             )
