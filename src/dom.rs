@@ -13364,10 +13364,9 @@ impl Dom {
     /// what `measure_boxes` needs so a shadow host's box (and the document's
     /// scrollable height) counts the content rendered into its shadow tree.
     pub fn composed_children(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = self.children(id);
-        if let Some(shadow) = self.shadow_root(id) {
-            out.extend(self.children(shadow));
-        }
+        let mut out = Vec::new();
+        self.push_composed_children(id, &mut out);
+        out.reverse();
         out
     }
 
@@ -13590,16 +13589,29 @@ impl Dom {
     /// DOM #concept-shadow-including-tree-order. The shadow tree follows
     /// its host immediately, before the host's light children.
     fn push_composed_children(&self, id: NodeId, stack: &mut Vec<NodeId>) {
-        let mut push_children = |parent: NodeId| {
+        self.push_composed_children_with(id, id, stack, |_, child| child);
+    }
+
+    /// Propagate an ancestor's state through the same traversal. Shadow
+    /// roots carry state to their children but do not yield an entry in
+    /// the presentation walk. Push in reverse order for a LIFO stack.
+    pub(crate) fn push_composed_children_with<T: Copy>(
+        &self,
+        id: NodeId,
+        inherited: T,
+        stack: &mut Vec<T>,
+        descend: impl Fn(T, NodeId) -> T,
+    ) {
+        let mut push_children = |parent: NodeId, state: T| {
             let mut child = self.nodes[parent].last_child;
             while let Some(next) = child {
-                stack.push(next);
+                stack.push(descend(state, next));
                 child = self.nodes[next].prev_sibling;
             }
         };
-        push_children(id);
+        push_children(id, inherited);
         if let Some(shadow) = self.shadow_root(id) {
-            push_children(shadow);
+            push_children(shadow, descend(inherited, shadow));
         }
     }
 

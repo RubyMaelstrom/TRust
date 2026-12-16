@@ -2113,19 +2113,12 @@ fn listening_walk(dom: &Dom, listeners: &std::collections::HashSet<usize>) -> Ve
         if node != dom.document() {
             walk.push((node, listening));
         }
-        let start = stack.len();
-        stack.extend(
-            dom.child_iter(node)
-                .map(|child| (child, listening || listens(child))),
+        dom.push_composed_children_with(
+            node,
+            (node, listening),
+            &mut stack,
+            |(_, ancestor), child| (child, ancestor || listens(child)),
         );
-        if let Some(shadow) = dom.shadow_root(node) {
-            let listening = listening || listens(shadow);
-            stack.extend(
-                dom.child_iter(shadow)
-                    .map(|child| (child, listening || listens(child))),
-            );
-        }
-        stack[start..].reverse();
     }
     walk
 }
@@ -2335,6 +2328,10 @@ mod interaction_set_tests {
         dom.append(wrap, slot);
         dom.append(root, wrap);
         let i = dom.get_by_id("i").unwrap();
+        assert_eq!(
+            dom.composed_children(host),
+            [wrap, dom.get_by_id("s").unwrap()]
+        );
         for listeners in [
             std::collections::HashSet::new(),
             std::collections::HashSet::from([root]),
