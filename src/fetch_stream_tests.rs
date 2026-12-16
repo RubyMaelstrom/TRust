@@ -2851,6 +2851,65 @@ fn an_unreachable_streamed_body_still_cancels_its_transfer() {
 }
 
 #[test]
+fn dynamic_module_resolution_is_fixed_when_import_is_called() {
+    let runtime = runtime();
+    let (mut engine, mut tasks) = page(&runtime, "https://test.invalid/page");
+    eval(&mut engine, r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        const missing = import("later").then(() => "wrong", err => err.name);
+        const url = "data:text/javascript,export default 1";
+        const started = import(url).then(ns => ns.default);
+        const map = document.createElement("script");
+        map.type = "importmap";
+        map.textContent = JSON.stringify({imports: {"later": "data:text/javascript,export default 2"},
+            integrity: {[url]: "sha256-bad"}});
+        head.append(map);
+        Promise.all([missing,started,import("later").then(ns => ns.default)]).then(
+            r => log.push(...r), err => log.push(err.name));
+    "#, "import before a new map").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(log(&mut engine), "TypeError|1|2");
+}
+
+#[test]
+fn module_script_reports_the_original_error_and_distinguishes_fetch_failure() {
+    let runtime = runtime();
+    let (mut engine, mut tasks) = page(&runtime, "https://test.invalid/page");
+    eval(&mut engine, r#"
+        const html = document.documentElement || document.appendChild(document.createElement('html'));
+        const head = document.head || html.appendChild(document.createElement('head'));
+        const errors = [];
+        addEventListener("error", event => {
+            event.preventDefault();
+            errors.push(event.error);
+            log.push(event.error.name || event.error.tag);
+        });
+        const script = (source, mime = "text/javascript") => new Promise(resolve => {
+            const s = document.createElement("script");
+            s.type = "module";
+            s.onload = () => {log.push("load");resolve()};
+            s.onerror = () => {log.push("fetch");resolve()};
+            s.src = "data:" + mime + "," + encodeURIComponent(source);
+            head.append(s);
+        });
+        (async () => {
+            await script("import 'unbound'");
+            await script("export default !"); await script("export default !");
+            await script("throw { tag:'own' }"); await script("throw { tag:'own' }");
+            await script("export default 7", "text/plain");
+            await script("import 'data:text/plain,1'");
+            log.push(errors[1] === errors[2], errors[3] === errors[4], "end");
+        })();
+    "#, "module element reporting").unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.includes('end')");
+    assert_eq!(
+        log(&mut engine),
+        "TypeError|load|SyntaxError|load|SyntaxError|load|own|load|own|load|fetch|fetch|true|true|end"
+    );
+}
+
+#[test]
 fn import_starts_its_fetch_before_the_page_thread_takes_its_task() {
     // HTML #hostloadimportedmodule fetches the imported module script as
     // import() runs; only processing the response waits for a task. The

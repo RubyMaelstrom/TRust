@@ -98,6 +98,14 @@ impl AudioWorkletScope {
         let waker = setup.waker.clone();
         state.message_ports.wake = Wake::Callback(Arc::new(move || waker()));
         let mut engine = trust_js::Engine::new();
+        // HTML #hostgetimportmetaproperties: worklets have module bases
+        // but no Window import map or resolved module set.
+        engine.set_import_meta_resolver(|_, _, base| {
+            let base = url::Url::parse(base).ok();
+            Box::new(move |specifier| {
+                crate::import_maps::url_like(specifier, base.as_ref()?).map(Into::into)
+            })
+        });
         let engine_clock = clock.clone();
         engine.set_wall_clock(move || engine_clock.now_ms());
         engine
@@ -200,7 +208,7 @@ impl Worklet for AudioWorkletScope {
             return Ok(String::from("[]"));
         }
         let launch = &self.launch;
-        let Some(trust_js::FetchedModule {
+        let Ok(trust_js::FetchedModule {
             request_url: resolved,
             response_url,
             source,
@@ -227,12 +235,14 @@ impl Worklet for AudioWorkletScope {
             launch.fetched.clone(),
             launch.environment.clone(),
         );
+        let failure = Rc::new(std::cell::Cell::new(None));
+        let failed = failure.clone();
         let outcome = self.engine.eval_fetched_module_interruptible(
             &source,
             &resolved,
             response_url.as_deref(),
             move |specifier, referrer, module_type| {
-                module_dependency_loader(
+                let result = module_dependency_loader(
                     &page,
                     &cookie_context,
                     &handle,
@@ -243,9 +253,23 @@ impl Worklet for AudioWorkletScope {
                     specifier,
                     referrer,
                     module_type,
-                )
+                );
+                result.map_err(|error| failed.set(Some(error))).ok()
             },
         );
+        // HTML #dom-worklet-addmodule: a null graph rejects with
+        // AbortError. Failure to resolve sets the script's error to rethrow.
+        match failure.get() {
+            Some(super::ModuleFailure::Fetch) => {
+                return Err(String::from(
+                    "AbortError:The imported module could not be fetched",
+                ));
+            }
+            Some(super::ModuleFailure::Resolve) => {
+                return Err(String::from("TypeError:Cannot resolve module specifier"));
+            }
+            None => {}
+        }
         match outcome {
             // #dom-worklet-addmodule: a script whose error to rethrow is set
             // rejects the promise with it.

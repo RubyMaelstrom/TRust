@@ -615,9 +615,9 @@ enum TrustJsHostTask {
         referrer: String,
         /// The import's `type` attribute (None for a JavaScript module).
         module_type: Option<String>,
-        /// The fetch joined when import() ran, before a response task can
-        /// retire a failed cache entry. Existing waiters share that outcome.
-        fetch: Option<(url::Url, crate::http::SharedFetch)>,
+        /// One resolution per import(). A turn of the event loop can merge
+        /// another import map or retire a failed fetch in the meantime.
+        request: Option<Box<DynamicModuleRequest>>,
     },
     DynamicModule {
         context: u64,
@@ -802,6 +802,12 @@ struct TrustJsPendingFetch {
     /// The network task delivering this fetch's response, which stopping the
     /// document aborts. None when the fetch shares another request (images).
     task: Option<tokio::task::AbortHandle>,
+}
+
+struct DynamicModuleRequest {
+    url: url::Url,
+    integrity: String,
+    fetch: Option<crate::http::SharedFetch>,
 }
 
 #[derive(Clone)]
@@ -2291,6 +2297,7 @@ impl HostState {
                     referrer,
                     module_type,
                 )
+                .ok()
             });
         }
 
@@ -2333,16 +2340,34 @@ impl HostState {
         engine.set_async_dynamic_module_loader_with_context(
             move |request_id, context, specifier, referrer, module_type| {
                 pending_dynamic_modules.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let fetch = early_imports.borrow().get(&context).and_then(|loader| {
-                    begin_dynamic_module_fetch(loader, specifier, referrer, module_type)
-                });
+                let request = if let Some(loader) = early_imports.borrow().get(&context) {
+                    let Some(mut request) = dynamic_module_request(loader, specifier, referrer)
+                    else {
+                        let _ = events.send(TrustJsHostTask::DynamicModule {
+                            context,
+                            request_id,
+                            result: None,
+                        });
+                        return true;
+                    };
+                    request.fetch = begin_dynamic_module_fetch(
+                        loader,
+                        &request.url,
+                        &request.integrity,
+                        referrer,
+                        module_type,
+                    );
+                    Some(Box::new(request))
+                } else {
+                    None
+                };
                 let _ = events.send(TrustJsHostTask::DynamicModuleStart {
                     request_id,
                     context,
                     specifier: specifier.into(),
                     referrer: referrer.into(),
                     module_type: module_type.map(str::to_owned),
-                    fetch,
+                    request,
                 });
                 true
             },
@@ -28352,10 +28377,10 @@ fn eval_trust_js_worker_module(
                 referrer,
                 module_type,
             );
-            if loaded.is_none() {
+            if matches!(loaded, Err(ModuleFailure::Fetch)) {
                 loader_missing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            loaded
+            loaded.ok()
         },
     ) {
         Err(error) => send_trust_js_worker_error(
@@ -29163,6 +29188,7 @@ fn install_context_module_loader(engine: &mut trust_js::Engine, context: u64) {
                 referrer,
                 module_type,
             )
+            .ok()
         });
     }
 }
@@ -29203,6 +29229,14 @@ fn context_import_map<'s>(ctx: &mut Ctx<'s>, context: u64) -> crate::import_maps
         .clone()
 }
 
+/// HTML #hostloadimportedmodule: failure to resolve sets ErrorToRethrow.
+/// A network, integrity or MIME failure yields a null script instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModuleFailure {
+    Resolve,
+    Fetch,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn module_dependency_loader(
     page: &url::Url,
@@ -29215,23 +29249,52 @@ fn module_dependency_loader(
     specifier: &str,
     referrer: &str,
     module_type: Option<&str>,
-) -> Option<trust_js::FetchedModule> {
+) -> Result<trust_js::FetchedModule, ModuleFailure> {
     let base = url::Url::parse(referrer).unwrap_or_else(|_| page.clone());
-    let resolved = if let Some(map) = import_map {
-        map.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resolve(specifier, &base)?
+    let (resolved, integrity) = if let Some(map) = import_map {
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        let url = map
+            .resolve(specifier, &base)
+            .ok_or(ModuleFailure::Resolve)?;
+        let metadata = map.integrity(&url).to_owned();
+        (url, metadata)
     } else {
-        resolve_module_specifier(page, specifier, referrer)?
+        (
+            crate::import_maps::url_like(specifier, &base).ok_or(ModuleFailure::Resolve)?,
+            String::new(),
+        )
     };
-    let integrity = import_map
-        .map(|m| {
-            m.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .integrity(&resolved)
-                .to_owned()
-        })
-        .unwrap_or_default();
+    if module_type.is_some_and(|kind| !matches!(kind, "json" | "css" | "text")) {
+        return Err(ModuleFailure::Resolve);
+    }
+    fetch_resolved_module(
+        page,
+        cookie_context,
+        handle,
+        cache,
+        fetched,
+        environment,
+        resolved,
+        referrer,
+        module_type,
+        integrity,
+    )
+    .ok_or(ModuleFailure::Fetch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_resolved_module(
+    page: &url::Url,
+    cookie_context: &crate::http::CookieContext,
+    handle: &tokio::runtime::Handle,
+    cache: &Arc<crate::http::PageCache>,
+    fetched: &std::sync::atomic::AtomicUsize,
+    environment: &ModuleFetchEnvironment,
+    resolved: url::Url,
+    referrer: &str,
+    module_type: Option<&str>,
+    integrity: String,
+) -> Option<trust_js::FetchedModule> {
     if matches!(resolved.scheme(), "data" | "blob")
         && let Some(shared) = environment
             .module_context
@@ -29369,15 +29432,8 @@ fn fetched_module(
 /// accepts URL-like specifiers here; a bare specifier is a failure rather than a path relative to
 /// the referrer. Workers use this URL-only path; Window loaders first apply their import map.
 fn resolve_module_specifier(page: &url::Url, specifier: &str, referrer: &str) -> Option<url::Url> {
-    if !(specifier.starts_with('/')
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || url::Url::parse(specifier).is_ok())
-    {
-        return None;
-    }
     let base = url::Url::parse(referrer).unwrap_or_else(|_| page.clone());
-    base.join(specifier).ok()
+    crate::import_maps::url_like(specifier, &base)
 }
 
 fn data_dynamic_module_result(
@@ -29399,20 +29455,38 @@ fn data_dynamic_module_result(
 /// Start one dynamic module fetch and report only Send data back to the owning page thread. Fetch
 /// and HTML module-script MIME checks happen off-thread; parsing, linking, evaluation, promise
 /// settlement, and the following microtask checkpoint remain serialized in the JS realm.
+fn dynamic_module_request(
+    loader: &TrustJsDynamicModuleLoader,
+    specifier: &str,
+    referrer: &str,
+) -> Option<DynamicModuleRequest> {
+    let base = url::Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
+    let mut map = loader
+        .import_map
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let url = map.resolve(specifier, &base)?;
+    let integrity = map.integrity(&url).to_owned();
+    Some(DynamicModuleRequest {
+        url,
+        integrity,
+        fetch: None,
+    })
+}
+
 fn queue_dynamic_module_load(
     loader: &TrustJsDynamicModuleLoader,
     request_id: u64,
     specifier: &str,
     referrer: &str,
     module_type: Option<&str>,
-    fetch: Option<(url::Url, crate::http::SharedFetch)>,
+    request: Option<DynamicModuleRequest>,
 ) {
-    let base = url::Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
-    let Some(resolved) = loader
-        .import_map
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .resolve(specifier, &base)
+    let Some(DynamicModuleRequest {
+        url: resolved,
+        integrity,
+        fetch,
+    }) = request.or_else(|| dynamic_module_request(loader, specifier, referrer))
     else {
         let _ = loader.events.send(TrustJsHostTask::DynamicModule {
             context: loader.context,
@@ -29421,23 +29495,14 @@ fn queue_dynamic_module_load(
         });
         return;
     };
-    let integrity = loader
-        .import_map
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .integrity(&resolved)
-        .to_owned();
-    let fetch = fetch
-        .filter(|(url, _)| *url == resolved)
-        .map(|(_, shared)| shared)
-        .or_else(|| {
-            let context = loader.environment.module_context?;
-            loader
-                .network
-                .as_ref()?
-                .cache
-                .module_script_fetch(context, &resolved, module_type)
-        });
+    let fetch = fetch.or_else(|| {
+        let context = loader.environment.module_context?;
+        loader
+            .network
+            .as_ref()?
+            .cache
+            .module_script_fetch(context, &resolved, module_type)
+    });
     let local = matches!(resolved.scheme(), "data" | "blob");
     if resolved.scheme() == "data" && fetch.is_none() {
         let result = data_dynamic_module_result(&resolved, module_type).filter(|_| {
@@ -29578,40 +29643,35 @@ fn queue_dynamic_module_load(
 /// is fetched as the response arrives.
 fn begin_dynamic_module_fetch(
     loader: &TrustJsDynamicModuleLoader,
-    specifier: &str,
+    resolved: &url::Url,
+    integrity: &str,
     referrer: &str,
     module_type: Option<&str>,
-) -> Option<(url::Url, crate::http::SharedFetch)> {
+) -> Option<crate::http::SharedFetch> {
     let network = loader.network.as_ref()?;
-    let base = url::Url::parse(referrer).unwrap_or_else(|_| loader.page.clone());
-    let resolved = loader
-        .import_map
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .resolve(specifier, &base)?;
     if let Some(context) = loader.environment.module_context
         && let Some(shared) = network
             .cache
-            .module_script_fetch(context, &resolved, module_type)
+            .module_script_fetch(context, resolved, module_type)
     {
-        return Some((resolved, shared));
+        return Some(shared);
     }
     if !matches!(resolved.scheme(), "http" | "https")
-        || !crate::http::subresource_allowed(loader.environment.client(&loader.page), &resolved)
+        || !crate::http::subresource_allowed(loader.environment.client(&loader.page), resolved)
     {
         return None;
     }
     if loader.environment.module_context.is_none()
         && !loader.cookie_context.cross_site_ancestor
         && let Some(shared) = network.cache.peek_resource_for_client(
-            &resolved,
+            resolved,
             loader.environment.client(&loader.page),
             "script",
             Some(crate::http::CredentialsMode::SameOrigin),
             loader.environment.service_worker.as_ref(),
         )
     {
-        return Some((resolved, shared));
+        return Some(shared);
     }
     if std::env::var_os("TRUST_NET_TRACE").is_some() {
         eprintln!(
@@ -29619,26 +29679,20 @@ fn begin_dynamic_module_fetch(
             crate::http::trace_ms()
         );
     }
-    let integrity = loader
-        .import_map
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .integrity(&resolved)
-        .to_owned();
     let shared = if let Some((shared, began)) = loader.environment.fetch_module(
         &network.cache,
         &network.handle,
         &loader.page,
         &loader.cookie_context,
         ModuleFetchRequest {
-            url: &resolved,
+            url: resolved,
             referrer,
             module_type,
-            integrity: &integrity,
+            integrity,
         },
     ) {
         if !began {
-            return Some((resolved, shared));
+            return Some(shared);
         }
         shared
     } else {
@@ -29665,7 +29719,8 @@ fn begin_dynamic_module_fetch(
         network.cache.clone(),
         network.fetched.clone(),
     );
-    let joined = (resolved.clone(), shared.clone());
+    let joined = shared.clone();
+    let resolved = resolved.clone();
     let service_worker = loader.environment.service_worker.clone();
     network.cache.spawn(&network.handle, async move {
         let Ok(response) = shared.await else {
@@ -29910,24 +29965,13 @@ fn host_finish_module<'s>(ctx: &mut Ctx<'s>, node_id: usize, external: bool) {
 /// top-level await. Retaining this as a pending resource also keeps the document load event behind
 /// parser-inserted module evaluation. Each reaction runs during the owning realm's microtask
 /// checkpoint and performs the element's success/failure steps exactly once.
-fn track_module_evaluation(
-    engine: &mut trust_js::Engine,
-    node_id: usize,
-    name: &str,
-    external: bool,
-) -> bool {
-    engine.scope(|ctx| track_module_evaluation_in(ctx, node_id, name, external))
-}
-
-fn track_module_evaluation_in<'s>(
+fn track_module_evaluation<'s>(
     ctx: &mut Ctx<'s>,
+    promise: Value<'s>,
     node_id: usize,
     name: &str,
     external: bool,
 ) -> bool {
-    let Some(promise) = ctx.module_evaluation_promise(name) else {
-        return false;
-    };
     let context = ctx.host_job_context();
     let Some(state) = ctx.host_mut::<HostState>() else {
         return false;
@@ -30118,75 +30162,79 @@ fn run_injected_module_task(
     engine.scope(|cx| {
         let _ = host_call_trust(cx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
     });
-    let result = (|| {
-        // The evaluator drains its script jobs. Element load listeners
-        // are dispatched afterward, outside the destructive-write guard.
-        let evaluated = resource_script_execution(engine, true, |engine| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some((page, handle, cache, fetched)) = snapshot {
-                    let loader_page = page.clone();
-                    engine.eval_fetched_module_interruptible(
-                        source,
-                        name,
-                        response_url,
-                        move |specifier, referrer, module_type| {
-                            module_dependency_loader(
-                                &loader_page,
-                                &cookie_context,
-                                &handle,
-                                &cache,
-                                &fetched,
-                                Some(&import_map),
-                                &environment,
-                                specifier,
-                                referrer,
-                                module_type,
-                            )
-                        },
-                    )
-                } else {
-                    engine.eval_fetched_module_interruptible(
-                        source,
-                        name,
-                        response_url,
-                        |_specifier, _referrer, _attributes| None,
-                    )
-                }
-            }))
+    let failed_fetch = Rc::new(Cell::new(false));
+    if let Some((page, handle, cache, fetched)) = snapshot {
+        let missing = failed_fetch.clone();
+        engine.set_fetched_module_loader(move |specifier, referrer, module_type| {
+            let result = module_dependency_loader(
+                &page,
+                &cookie_context,
+                &handle,
+                &cache,
+                &fetched,
+                Some(&import_map),
+                &environment,
+                specifier,
+                referrer,
+                module_type,
+            );
+            if matches!(result, Err(ModuleFailure::Fetch)) {
+                missing.set(true);
+            }
+            result.ok()
         });
-        match evaluated {
-            Ok(Ok(trust_js::ExecutionOutcome::Value(_))) => {
-                if !track_module_evaluation(engine, node_id, name, external) {
+    } else {
+        let missing = failed_fetch.clone();
+        engine.set_fetched_module_loader(move |_, _, _| {
+            missing.set(true);
+            None
+        });
+    }
+    // Attach rejection handling before the first checkpoint, while the
+    // original exception and the module's evaluation promise are still
+    // available. Only a failed fetch produces an element error event.
+    let url = response_url.unwrap_or(name);
+    let evaluated = resource_script_execution(engine, true, |engine| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.scope(|ctx| {
+                match ctx.eval_module_script_interruptible(source, name, response_url) {
+                    Ok(promise) => Ok(track_module_evaluation(
+                        ctx, promise, node_id, url, external,
+                    )),
+                    Err(EvalError::Interrupted(reason)) => Err(reason),
+                    Err(EvalError::Throw(error)) => {
+                        if !failed_fetch.get()
+                            && host_report_exception(ctx, error, url, false, Some((url, 1)))
+                        {
+                            let msg = describe_throw(ctx, error, "module");
+                            host_push_injected_error(ctx, format!("module {url}: {msg}"));
+                        }
+                        Ok(false)
+                    }
+                }
+            })
+        }))
+    });
+    let result = match evaluated {
+        Ok(Ok(tracked)) => {
+            if !tracked {
+                if failed_fetch.get() {
+                    fire_engine_script_event(engine, node_id, "error");
+                } else {
                     engine.scope(|ctx| host_finish_module(ctx, node_id, external));
                 }
-                engine.run_microtasks_interruptible().map_err(|reason| {
-                    format!("module {name} microtasks interrupted: {}", reason.message())
-                })?;
             }
-            Ok(Ok(trust_js::ExecutionOutcome::Throw { name: ty, message })) => {
-                push_engine_error(engine, format!("module {name}: {ty}: {message}"));
-                fire_engine_script_event(engine, node_id, "error");
-            }
-            Ok(Ok(trust_js::ExecutionOutcome::Interrupted { reason })) => {
-                return Err(format!("module {name} interrupted: {}", reason.message()));
-            }
-            Ok(Err(error)) => {
-                push_engine_error(
-                    engine,
-                    format!(
-                        "module {name} parse error at line {}: {}",
-                        error.line, error.message
-                    ),
-                );
-                fire_engine_script_event(engine, node_id, "error");
-            }
-            Err(_) => {
-                push_engine_error(engine, format!("module {name}: TRust JS engine panic"));
-                fire_engine_script_event(engine, node_id, "error");
-            }
+            engine.run_microtasks_interruptible().map_err(|reason| {
+                format!("module {url} microtasks interrupted: {}", reason.message())
+            })
         }
-        Ok(())
-    })();
+        Ok(Err(reason)) => Err(format!("module {url} interrupted: {}", reason.message())),
+        Err(_) => {
+            push_engine_error(engine, format!("module {url}: TRust JS engine panic"));
+            fire_engine_script_event(engine, node_id, "error");
+            Ok(())
+        }
+    };
     engine.scope(|cx| {
         let _ = host_call_trust(cx, "restoreFrame", &[]);
     });
@@ -31064,7 +31112,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
             specifier,
             referrer,
             module_type,
-            fetch,
+            request,
         } => {
             if std::env::var_os("TRUST_NET_TRACE").is_some() {
                 eprintln!(
@@ -31099,7 +31147,7 @@ fn dispatch_host_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> R
                     &specifier,
                     &referrer,
                     module_type.as_deref(),
-                    fetch,
+                    request.map(|request| *request),
                 );
             }
         }
@@ -54542,6 +54590,8 @@ mod tests {
                             return true;
                         }
                     }
+                    if (import.meta.resolve("https://example.test/a/../b") !== "https://example.test/b")
+                        throw new Error("worklet module resolution");
                     registerProcessor('gain', Gain);
                     class Broken extends AudioWorkletProcessor { process() { throw new RangeError('boom'); } }
                     registerProcessor('broken', Broken);
