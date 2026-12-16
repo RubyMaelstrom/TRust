@@ -1818,15 +1818,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // A <script> element runs when it is FIRST inserted into the document
     // (HTML "prepare a script") — the universal SDK-loader idiom
     // `document.body.appendChild(scriptEl)` (reCAPTCHA, lazy analytics, embeds).
-    // Tracked so re-insertion never re-runs it (the spec's "already started"
-    // flag). Classic and module scripts run; a non-JS `type` is left inert. Scripts
-    // parsed from innerHTML do NOT execute (spec), so this only fires for
-    // genuine element-node insertion through appendChild/insertBefore.
-    // HTML's already-started state belongs to the script object, not a global
-    // forever-growing ID census. The native graph preserves a live wrapper.
-    const SCRIPTS_STARTED = new WeakSet();
-    // The element's "already started" flag, also kept on the arena node so
-    // it outlives this wrapper and is seen when an ancestor is inserted.
+    // HTML #already-started is shared across same-agent Window Realms.
+    // The arena also tracks this bit for clones, parser-inert scripts and
+    // insertions of a whole subtree. The only reset is in the script
+    // removing steps for elements with a speculation rules parse result.
+    const SCRIPTS_STARTED = internalsFor(internalSlots).scriptsStarted ||= new WeakSet();
+    const scriptHas = WeakSet.prototype.has.bind(SCRIPTS_STARTED);
+    const scriptMark = WeakSet.prototype.add.bind(SCRIPTS_STARTED);
+    const scriptUnmark = WeakSet.prototype.delete.bind(SCRIPTS_STARTED);
+    const speculationAgent = internalsFor(internalSlots).speculationAgent ||= {used:false};
     // HTML #prepare-the-script-element and CSP3 #script-pre-request.
     // An inline CSP refusal is silent apart from the violation. A failed
     // external script fetch also queues an error on its element.
@@ -1851,7 +1851,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         else __dom_preload_link(nodeIds.get(node));
     }
     function markScriptStarted(script) {
-        SCRIPTS_STARTED.add(script);
+        scriptMark(script);
         __dom_script_started(nodeIds.get(script));
     }
     // DOM #concept-node-insert runs post-connection steps (preparing scripts)
@@ -1886,7 +1886,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const reaction of taken.reactions) reaction();
     }
     function scriptKind(node, written = false) {
-        if (!node || SCRIPTS_STARTED.has(node)) return undefined;
+        if (!node || scriptHas(node)) return undefined;
         return __dom_script_kind(nodeIds.get(node), written);
     }
     // Trusted Types #prepare-script-text. Undefined preserves the native
@@ -1932,7 +1932,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function scriptChildrenChanged(parent) {
         // #the-script-element. Run after an atomic child change, before
         // the post-connection steps of any nested script elements.
-        if (parent && internalsOf(parent).trustLN === "script" && !SCRIPTS_STARTED.has(parent)) {
+        if (parent && internalsOf(parent).trustLN === "script" && !scriptHas(parent)) {
             if (deferredScriptRuns !== null && deferredScriptRuns.includes(parent)) return;
             maybeRunScript(parent);
         }
@@ -7767,6 +7767,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Parser and live DOM insertion share HTML's already-started flag.
     trust.parserBaseChanged = function () {
         baseHrefCache = null;
+        if (speculationAgent.used) speculation.baseChanged(windowAttributes.document);
         return baseHref();
     };
     const parserDocumentURL = documentURLs.get.bind(documentURLs);
@@ -7782,7 +7783,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     trust.prepareParserScript = function (id, edited) {
         const node = wrap(id);
-        if (!node || !__dom_is_connected(id) || SCRIPTS_STARTED.has(node)) return false;
+        if (!node || !__dom_is_connected(id) || scriptHas(node)) return false;
         const source = edited ? checkedScriptText(node) : undefined;
         if (source === false) return false;
         markScriptStarted(node);
@@ -10125,8 +10126,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (deferredScriptRuns !== null) deferredScriptRuns.push(() => selectPostConnection(element));
                 else selectPostConnection(element);
             } else if (name === "base") {
-                baseHrefCache = null;
-                baseForDocument(__dom_owner_document(element));
+                changedBaseElement(element);
             }
         }
     }
@@ -10144,6 +10144,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const adopted = preInsertResult(ref === null
             ? __dom_append(nodeIds.get(parent), nodeIds.get(node))
             : __dom_insert_before(nodeIds.get(parent), nodeIds.get(node), nodeIds.get(ref), 0), false);
+        if (oldParent && speculationAgent.used) speculation.removed(oldParent,nodeIds.get(node));
         if (frames) destroyFrameNavigablesIn(node);
         const reactions = ceAgent.active && ceInsertion(parent, node, oldParent, adopted, null);
         try { insertedNodeSteps(parent, node, oldParent, oldIndex, silent); }
@@ -10181,6 +10182,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         else if (MO.length) moRetainTransient(parent, c);
         const id = nodeIds.get(c);
         __dom_detach(id);
+        if (speculationAgent.used) speculation.removed(parent,id);
         const effects = __dom_removal_effects(id, nodeIds.get(parent));
         if (effects & REMOVE_FRAMES) {
             destroyFrameNavigablesIn(c);
@@ -10248,6 +10250,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // ancestor select; a moved base element changes the base URL.
         processSelectChanges(nodeId);
         baseHrefCache = null;
+        if (speculationAgent.used) speculation.baseChanged(nodeDocumentOf(parent));
         // Steps 22–23.
         if (recording) {
             moNotify({__proto__:null, type: "childList", target: oldParent, removedNodes: [node],
@@ -10337,6 +10340,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (removedRoots.length) destroyFrameNavigableDescendantsIn(target);
         const removed = MO.length ? Array.from(target.childNodes) : null;
         const resources = parseMarkupInto(id, markup, undefined, declarative, sanitizer, runScripts);
+        if (removedRoots.length && speculationAgent.used) speculation.removed(target,removedRoots);
         processSelectChanges(id);
         processDetailsChanges(id);
         if (removed) moChildBulk(target, removed, Array.from(target.childNodes));
@@ -10426,6 +10430,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // Listener discovery changes only below a listener-bearing wrapper.
                 const listenerIds = removedRoots.length ? __dom_listener_subtree(id) : null;
                 __dom_set_text(id, v);
+                if (removedRoots.length && speculationAgent.used) speculation.removed(this,removedRoots);
                 if (removedRoots.length) processSelectChanges(id);
                 if (listenerIds !== null) {
                     for (let i = 0; i < removedRoots.length; i++)
@@ -10448,6 +10453,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (let i = 0; i < removed.length; i++)
                 destroyFrameNavigablesIn(removed[i]);
             __dom_set_text(nodeIds.get(this), v);
+            if (removed.length && speculationAgent.used) speculation.removed(this,removed);
             if (removed.length) processSelectChanges(nodeIds.get(this));
             for (let i = 0; i < removed.length; i++)
                 syncWrapperSubtreeRetention(nodeIds.get(removed[i]));
@@ -10606,6 +10612,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const adoptedFrames = oldParent !== null && removalDestroysNavigables(n);
             const adopted = preInsertResult(__dom_insert_before(nodeIds.get(this), nodeIds.get(n), nodeIds.get(old), 1), true);
             // The adopted node's removing steps (see insertOneNode).
+            if (oldParent && speculationAgent.used) speculation.removed(oldParent,nodeIds.get(n));
             if (adoptedFrames) destroyFrameNavigablesIn(n);
             rangesRemove(n, oldParent, oldIndex);
             const replacementIndex = rangeIndex(n);
@@ -10616,6 +10623,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // Its removal destroyed its navigables; the insertion's
                 // post-connection steps create new ones.
                 const reactions = ceAgent.active && ceInsertion(this, n, oldParent, adopted, null);
+                if (speculationAgent.used) insertionResourceSteps(__dom_insertion_resources(nodeIds.get(n)));
                 if (adoptedFrames) maybeProcessInsertedFrames(n, this);
                 if (reactions) ceFlush(reactions);
                 return old;
@@ -10628,6 +10636,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             syncWrapperSubtreeRetention(nodeIds.get(n));
             if (MO.length) moRetainTransient(this, old);
             __dom_detach(nodeIds.get(old));
+            if (speculationAgent.used) speculation.removed(this,nodeIds.get(old));
             destroyFrameNavigablesIn(old);
             syncWrapperSubtreeRetention(nodeIds.get(old));
             slotQueueCheck(this, true);
@@ -12847,6 +12856,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             rangesInsert(parent, index, rangeIndex(this) - index);
             if (MO.length) moRetainTransient(parent, this);
             __dom_detach(nodeIds.get(this));
+            if (speculationAgent.used) speculation.removed(parent,nodeIds.get(this));
             destroyFrameNavigablesIn(this);
             syncWrapperSubtreeRetention(nodeIds.get(this));
             slotQueueCheck(parent, true);
@@ -23215,18 +23225,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!/^about:(?:blank(?:\?[^#]*)?|srcdoc)(?:#|$)/.test(url)) return url;
         return internalsOf(document).fallbackBaseURL || (document === g.document && cfg.aboutBaseURL) || url;
     }
-    function baseForDocument(document) {
+    function baseForDocument(document, details=null) {
         const fallback = fallbackBaseURL(document);
-        const first = __dom_document_base(nodeIds.get(document), fallback, false);
+        let first = __dom_document_base(nodeIds.get(document), fallback, details ? 1 : false);
         if (first && typeof first !== "string") {
             // CSP3 #directive-base-uri sets a violation's resource to
             // "inline". Queue one event per policy on the owning Document.
-            const violations = initialNavigationParse(first[1]);
-            const owner = document.defaultView;
-            if (owner) trustOf(owner)?.reportBaseViolations(document, violations);
-            return first[0];
+            if (first[1]) {
+                const violations = initialNavigationParse(first[1]);
+                const owner = internalsOf(document).documentRealm;
+                if (owner) trustOf(owner)?.reportBaseViolations(document, violations);
+            }
+            if (details) { details.winner=first[2]; details.accepted=first[3]; }
+            first=first[0];
         }
         return first ?? internalsOf(document).baseURLOverride ?? fallback;
+    }
+    function changedBaseElement(element,changed=null) {
+        baseHrefCache=null;
+        if (!__dom_is_connected(nodeIds.get(element))) return;
+        const doc=__dom_owner_document(element);
+        const state=internalsOf(doc).speculation;
+        if (state) state.update(doc,changed,false);
+        else baseForDocument(doc);
     }
     function reportURL(value) {
         if (!value) return "";
@@ -24008,7 +24029,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!active()) return;
                 for (; index < scripts.length; index++) {
                     const script = scripts[index];
-                    if (frameOwnerForNode(script) !== frame || SCRIPTS_STARTED.has(script)) continue;
+                    if (frameOwnerForNode(script) !== frame || scriptHas(script)) continue;
                     parserImages(nodeIds.get(script));
                     const type = scriptKind(script);
                     if (type === undefined) continue;
@@ -27089,8 +27110,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "input" && lower === "type") fileInputTypeChange(element);
         selectAttributeSteps(element, localName, lower);
         if (n === "href" && localName === "base") {
-            baseHrefCache = null;
-            if (element.isConnected) baseForDocument(__dom_owner_document(element));
+            changedBaseElement(element,nodeIds.get(element));
         }
         if (ceAgent.formAssociated) faceAttributeChanged(element, lower);
         if (copiedValue && state.ceUpgraded) {
@@ -27162,8 +27182,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (localName === "input" && lower === "type") fileInputTypeChange(element);
         selectAttributeSteps(element, localName, lower);
         if (n === "href" && localName === "base") {
-            baseHrefCache = null;
-            if (element.isConnected) baseForDocument(__dom_owner_document(element));
+            changedBaseElement(element,nodeIds.get(element));
         }
         if (ceAgent.formAssociated) faceAttributeChanged(element, lower);
         ceAttrChanged(element, n, old, null);
@@ -32819,6 +32838,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (previous && previous !== p[0])
                 __dom_document_base(nodeIds.get(document), fallbackBaseURL(document), true);
             documentURLs.set(document, p[0]);
+            if (speculationAgent.used && previous!==p[0]) speculation.baseChanged(document,null,true);
         }
         baseHrefCache = null; // the base resolves against location.href
     };
@@ -50147,6 +50167,255 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         define(g,"URLPattern",{value:URLPattern,writable:true,configurable:true});
     })(globalThis);
     /*__URLPATTERN_END__*/
+
+    // HTML #parse-a-speculation-rule-set-string (WHATWG c4aab9ee4477).
+    // The JSON is private. Strip inherited keys from maps before reading
+    // them, including those supplied by author code on Object.prototype.
+    // Use the same URL Pattern and selector parsers as the public APIs.
+    const speculation = (() => {
+        const Pattern = g.URLPattern, Invalid = TypeError, keys = Object.keys;
+        const array = Array.isArray, prototype = Object.setPrototypeOf, code = String.prototype.charCodeAt;
+        const list = () => prototype([],null);
+        const map = input => input !== null && typeof input === "object" && !array(input) && prototype(input,null);
+        const patternKeys = {__proto__:null, baseURL:true, protocol:true, username:true,
+            password:true, hostname:true, port:true, pathname:true, search:true, hash:true};
+        const ruleKeys = {__proto__:null, source:true, urls:true, where:true, relative_to:true,
+            eagerness:true, referrer_policy:true, tag:true, requires:true,
+            expects_no_vary_search:true, target_hint:true};
+        const policies = {__proto__:null, "":true, "no-referrer":true, "no-referrer-when-downgrade":true,
+            "same-origin":true, "origin":true, "strict-origin":true, "origin-when-cross-origin":true,
+            "strict-origin-when-cross-origin":true, "unsafe-url":true};
+        function validTag(value) {
+            if (value===null) return true;
+            if (typeof value!=="string") return false;
+            for (let i=0;i<value.length;i++) {
+                const unit=messageApply(code,value,[i]);
+                if (unit<0x20 || unit>0x7e) return false;
+            }
+            return true;
+        }
+        function allowed(input, fields) {
+            const names=keys(input);
+            for (let i=0;i<names.length;i++) if (!fields[names[i]]) return false;
+            return true;
+        }
+        function relative(value) {
+            // Both bases for inline rule sets are the document base URL.
+            return value===undefined || value==="document" || value==="ruleset";
+        }
+        // URL Pattern #build-a-url-pattern-from-an-infra-value has stricter
+        // dictionary validation than Web IDL conversion (no unknown keys).
+        function pattern(input, base) {
+            if (typeof input==="string") return new Pattern(input,base);
+            if (!map(input)) return null;
+            const names=keys(input);
+            for (let i=0;i<names.length;i++) {
+                const key=names[i];
+                if (!patternKeys[key] || typeof input[key]!=="string") return null;
+            }
+            if (input.baseURL===undefined) input.baseURL=base;
+            return new Pattern(input);
+        }
+        function predicate(input, base) {
+            // Explicit work stack: even deeply nested and/or/not clauses
+            // need no recursive JavaScript calls. A bad leaf drops the rule.
+            const root=list(), pending=list();
+            pending[0]={input,output:root};
+            while (pending.length) {
+                const step=pending[pending.length-1];
+                --pending.length;
+                const item=map(step.input);
+                if (!item) return null;
+                const names=keys(item);
+                const kind=names[0]==="relative_to" ? names[1] : names[0];
+                if (kind==="href_matches") {
+                    if (names.length!==(item.relative_to===undefined ? 1 : 2) || !relative(item.relative_to)) return null;
+                } else if (names.length!==1) return null;
+                const raw=item[kind], clauses=list();
+                step.output[step.output.length]={kind,clauses};
+                if (kind==="not") pending[pending.length]={input:raw,output:clauses};
+                else if (kind==="and" || kind==="or") {
+                    if (!array(raw)) return null;
+                    for (let i=raw.length-1;i>=0;--i)
+                        pending[pending.length]={input:raw[i],output:clauses};
+                } else if (kind==="href_matches" || kind==="selector_matches") {
+                    const values=array(raw) ? raw : [raw];
+                    for (let i=0;i<values.length;i++) {
+                        let value=values[i];
+                        if (kind==="href_matches") {
+                            try { value=pattern(value,base); }
+                            catch (_) { return null; }
+                            if (!value) return null;
+                        } else if (typeof value!=="string" || !__css_supports_selector(value)) return null;
+                        clauses[i]=value;
+                    }
+                } else return null;
+            }
+            return root[0];
+        }
+        function rule(input, topTag, base) {
+            if (!map(input) || !allowed(input,ruleKeys)) return null;
+            const source=input.source!==undefined ? input.source :
+                input.urls!==undefined ? "list" : input.where!==undefined ? "document" : null;
+            const urls=list();
+            let where=null;
+            if (source==="list") {
+                if (input.where!==undefined || !relative(input.relative_to) || !array(input.urls)) return null;
+                const seen={__proto__:null};
+                for (let i=0;i<input.urls.length;i++) {
+                    const raw=input.urls[i];
+                    if (typeof raw!=="string") return null;
+                    const url=__url_parse(raw,base);
+                    if (!url || (url[1]!=="http:" && url[1]!=="https:") || seen[url[0]]) continue;
+                    seen[url[0]]=true;
+                    urls[urls.length]=url[0];
+                }
+            } else if (source==="document") {
+                if (input.urls!==undefined || input.relative_to!==undefined) return null;
+                where=input.where===undefined ? {kind:"and",clauses:list()} : predicate(input.where,base);
+                if (!where) return null;
+            } else return null;
+
+            const eagerness=input.eagerness===undefined ?
+                (source==="list" ? "immediate" : "conservative") : input.eagerness;
+            if (eagerness!=="immediate" && eagerness!=="eager" && eagerness!=="moderate" && eagerness!=="conservative")
+                return null;
+            const referrerPolicy=input.referrer_policy===undefined ? "" : input.referrer_policy;
+            if (typeof referrerPolicy!=="string" || !policies[referrerPolicy]) return null;
+            const tags=list();
+            if (topTag!==null) tags[0]=topTag;
+            if (input.tag!==undefined) {
+                if (!validTag(input.tag)) return null;
+                if (input.tag!==topTag) tags[tags.length]=input.tag;
+            }
+            if (!tags.length) tags[0]=null;
+            let anonymous=false;
+            if (input.requires!==undefined) {
+                if (!array(input.requires)) return null;
+                for (let i=0;i<input.requires.length;i++) {
+                    if (input.requires[i]!=="anonymous-client-ip-when-cross-origin") return null;
+                    anonymous=true;
+                }
+            }
+            const hint=input.expects_no_vary_search;
+            if (hint!==undefined && typeof hint!=="string") return null;
+            const variance=hint===undefined ? [true,false,[]] : __search_variance(hint);
+            return {urls,where,eagerness,referrerPolicy,tags,anonymous,variance};
+        }
+        function parse(source,base) {
+            const parsed=map(initialNavigationParse(source));
+            if (!parsed) throw new Invalid("A speculation rule set must be a JSON object");
+            const tag=parsed.tag===undefined ? null : parsed.tag;
+            if (!validTag(tag)) throw new Invalid("Invalid speculation rule set tag");
+            const prefetch=list();
+            // HTML permits a UA without prerendering to interpret these
+            // progressively enhanced requests as prefetches.
+            for (let i=0;i<2;i++) {
+                const rules=i ? parsed.prerender : parsed.prefetch;
+                if (!array(rules)) continue;
+                for (let j=0;j<rules.length;j++) {
+                    const record=rule(rules[j],tag,base);
+                    if (record) prefetch[prefetch.length]=record;
+                }
+            }
+            return prefetch;
+        }
+
+        // HTML #register-speculation-rules, #unregister-speculation-rules
+        // and #update-speculation-rules. Keep a Document's results (including
+        // errors) separate from its ordered list of valid sets. TRust's
+        // speculative traffic budget is zero: considering the candidates
+        // can never schedule a request. Skip the otherwise unobservable
+        // microtask and link scans, including during style recalculation.
+        const Registry=Map, get=Map.prototype.get, set=Map.prototype.set;
+        const remove=Map.prototype.delete, each=Map.prototype.forEach;
+        function install(state,node,source,base,queueErrors) {
+            const id=nodeIds.get(node);
+            let rules=null, error;
+            try { rules=parse(source,base); }
+            catch (exception) { error=exception; }
+            // Commit the result before reporting. A synchronous handler can
+            // remove the script and prepare it again with different text.
+            messageApply(set,state.results,[id,{node,rules,error}]);
+            if (rules) messageApply(set,state.sets,[id,rules]);
+            else if (queueErrors) __queue_dom_task(() => reportException(error,"speculation rules"));
+            else reportException(error,"speculation rules");
+        }
+        function register(doc,node,source) {
+            const slots=internalsFor(doc);
+            let state=slots.speculation;
+            if (!state) {
+                state=slots.speculation={__proto__:null,results:new Registry(),sets:new Registry(),update,count:0};
+                state.base=baseForDocument(doc,state);
+                speculationAgent.used=true;
+            }
+            ++state.count;
+            install(state,node,source,state.base,false);
+        }
+        trust.registerSpeculationRules=function(id,source) {
+            const node=wrap(id), doc=nodeDocumentForRegistry(node);
+            if (!doc) return;
+            const realm=internalsOf(doc).documentRealm;
+            if (realm && realm!==g) return trustOf(realm)?.installSpeculationRules(doc,node,source);
+            register(doc,node,source);
+        };
+        trust.installSpeculationRules=register;
+        // Private, read in conformance tests and available to a future
+        // resource scheduler. Never exported to the Window.
+        trust.speculationRuleSets=function(doc=g.document) {
+            const state=internalsOf(doc).speculation, sets=list();
+            if (state) messageApply(each,state.sets,[rules => { sets[sets.length]=rules; }]);
+            return sets;
+        };
+        function update(doc,changed,force) {
+            const state=internalsOf(doc).speculation;
+            if (!state) return;
+            const old=state.winner, oldBase=state.base, accepted=state.accepted;
+            const base=state.base=baseForDocument(doc,state);
+            // #set-the-frozen-base-url returns early on failure, including
+            // CSP refusal. Setting the Document URL runs the steps directly.
+            if (!force && (!state.accepted || (!accepted && state.winner===null) ||
+                (old===state.winner && base===oldBase && (old===null || old!==changed)))) return;
+            const ids=__dom_speculation_nodes(nodeIds.get(doc));
+            if (!ids) return;
+            for (let i=0;i<ids.length;i++) {
+                const id=ids[i], previous=messageApply(get,state.results,[id]);
+                if (!previous) continue;
+                messageApply(remove,state.sets,[id]);
+                install(state,previous.node,__dom_text(id,true),base,true);
+            }
+        }
+        function baseChanged(doc,changed=null,force=false) {
+            internalsOf(doc).speculation?.update(doc,changed,force);
+        }
+        // HTML script removing steps. Removing an ancestor also removes
+        // scripts in its shadow trees. Neither a clone with only the
+        // already-started flag nor an external/CSP failure has a result.
+        function removed(parent,roots) {
+            const doc=nodeDocumentOf(parent), slots=internalsOf(doc), state=slots.speculation;
+            if (!state) return;
+            let lostBase=false;
+            const single=typeof roots==="number";
+            for (let i=0;i<(single ? 1 : roots.length);i++) {
+                const root=single ? roots : roots[i];
+                const ids=__dom_speculation_nodes(typeof root==="number" ? root : nodeIds.get(root));
+                if (!ids) continue;
+                for (let j=0;j<ids.length;j++) {
+                    const id=ids[j];
+                    if (id===state.winner) lostBase=true;
+                    const previous=messageApply(get,state.results,[id]);
+                    if (!previous) continue;
+                    messageApply(remove,state.results,[id]);
+                    messageApply(remove,state.sets,[id]);
+                    scriptUnmark(previous.node);
+                    __dom_script_started(id,false);
+                    if (!--state.count) { slots.speculation=null; return; }
+                }
+            }
+            if (lostBase) state.update(doc,state.winner,false);
+        }
+        return {baseChanged,removed};
+    })();
 
     // HTML #api-base-url: the current base URL of the Window's associated
     // Document (of the active frame while a same-Realm frame runs script).

@@ -13,7 +13,7 @@ pub(in crate::dom) struct State {
     pub document_bases: FxHashMap<NodeId, url::Url>,
     pub sandbox: FxHashMap<NodeId, crate::http::sandbox::Sandbox>,
     pub content_policies: FxHashMap<NodeId, Vec<crate::http::embedding::ContentPolicy>>,
-    pub frozen_bases: FxHashMap<NodeId, (NodeId, url::Url)>,
+    pub frozen_bases: FxHashMap<NodeId, crate::dom::base_url::FrozenBase>,
     pub microdata_urls: FxHashMap<NodeId, String>,
     /// The raster resource currently represented by an HTML object or embed.
     pub embedded_images: FxHashMap<NodeId, (String, (u32, u32))>,
@@ -243,11 +243,12 @@ impl State {
                         + list.iter().map(|p| p.text.capacity()).sum::<usize>()
                 })
                 .sum::<usize>()
-            + self.frozen_bases.capacity() * std::mem::size_of::<(NodeId, NodeId, url::Url)>()
+            + self.frozen_bases.capacity()
+                * std::mem::size_of::<(NodeId, crate::dom::base_url::FrozenBase)>()
             + self
                 .frozen_bases
                 .values()
-                .map(|(_, u)| u.as_str().len())
+                .map(|base| base.url.as_str().len())
                 .sum::<usize>()
             + self.document_bases.capacity() * std::mem::size_of::<(NodeId, url::Url)>()
             + self

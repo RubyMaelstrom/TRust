@@ -37,6 +37,7 @@ pub(crate) mod navigation_stream;
 pub(crate) mod response_cache;
 pub(crate) mod sandbox;
 pub(crate) mod script_policy;
+pub(crate) mod search_variance;
 #[cfg(test)]
 use frames::install_page_frames;
 use frames::{FrameDocuments, install_page_frames_with_clients, prefetch_frame_documents};

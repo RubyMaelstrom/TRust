@@ -6,6 +6,16 @@ use super::{Dom, NodeId};
 use crate::http::embedding::ContentPolicy;
 use url::Url;
 
+/// #set-the-frozen-base-url. A failed or prohibited href freezes the
+/// fallback but skips "respond to base URL changes". A successful href
+/// which resolves to that very same URL still runs those steps.
+#[derive(Clone)]
+pub(crate) struct FrozenBase {
+    pub node: NodeId,
+    pub url: Url,
+    pub accepted: bool,
+}
+
 impl Dom {
     // HTML #attr-meta-http-equiv-content-security-policy takes a snapshot at
     // insertion. Removing or modifying the meta element cannot relax it.
@@ -96,20 +106,18 @@ impl Dom {
         &mut self,
         document: NodeId,
         fallback: &Url,
-    ) -> (Option<Url>, Vec<ContentPolicy>) {
+    ) -> (Option<FrozenBase>, Vec<ContentPolicy>) {
         if !self.properties.content_policies.contains_key(&document)
             || self.properties.frozen_bases.contains_key(&document)
         {
-            return (self.base_for_document(document, fallback), Vec::new());
+            return (self.base_record(document, fallback), Vec::new());
         }
         let Some(first) = self.first_base_href(document) else {
             return (None, Vec::new());
         };
         let mut reports = Vec::new();
         let base = self.resolve_first_base(document, first, fallback, Some(&mut reports));
-        self.properties
-            .frozen_bases
-            .insert(document, (first, base.clone()));
+        self.properties.frozen_bases.insert(document, base.clone());
         (Some(base), reports)
     }
 
@@ -142,9 +150,13 @@ impl Dom {
     /// Snapshot it before a history rewrite, even if nobody read baseURI yet.
     /// This avoids rescanning large trees during parsing or ordinary insertion.
     pub(crate) fn base_for_document(&self, document: NodeId, fallback: &Url) -> Option<Url> {
+        self.base_record(document, fallback).map(|base| base.url)
+    }
+
+    fn base_record(&self, document: NodeId, fallback: &Url) -> Option<FrozenBase> {
         let base = self.first_base_href(document)?;
-        if let Some((id, value)) = self.properties.frozen_bases.get(&document)
-            && *id == base
+        if let Some(value) = self.properties.frozen_bases.get(&document)
+            && value.node == base
         {
             return Some(value.clone());
         }
@@ -157,11 +169,11 @@ impl Dom {
         base: NodeId,
         fallback: &Url,
         mut reports: Option<&mut Vec<ContentPolicy>>,
-    ) -> Url {
+    ) -> FrozenBase {
         let href = self
             .get_attribute_ns(base, None, "href")
             .unwrap_or_default();
-        crate::form_encoding::encoding_parse_dom_url(
+        let parsed = crate::form_encoding::encoding_parse_dom_url(
             href,
             Some(fallback),
             self.document_encoding(document),
@@ -189,8 +201,12 @@ impl Dom {
                 }
             }
             true
-        })
-        .unwrap_or_else(|| fallback.clone())
+        });
+        FrozenBase {
+            node: base,
+            accepted: parsed.is_some(),
+            url: parsed.unwrap_or_else(|| fallback.clone()),
+        }
     }
 
     pub(crate) fn freeze_document_base(&mut self, document: NodeId, fallback: &Url) {
@@ -199,10 +215,10 @@ impl Dom {
                 .properties
                 .frozen_bases
                 .get(&document)
-                .is_none_or(|(id, _)| *id != base)
+                .is_none_or(|value| value.node != base)
         {
             let value = self.resolve_first_base(document, base, fallback, None);
-            self.properties.frozen_bases.insert(document, (base, value));
+            self.properties.frozen_bases.insert(document, value);
         }
     }
 
@@ -211,8 +227,8 @@ impl Dom {
             return;
         }
         let doc = self.nodes[root].owner_document;
-        if let Some(&(winner, _)) = self.properties.frozen_bases.get(&doc)
-            && self.is_host_including_inclusive_ancestor(root, winner)
+        if let Some(winner) = self.properties.frozen_bases.get(&doc)
+            && self.is_host_including_inclusive_ancestor(root, winner.node)
         {
             self.properties.frozen_bases.remove(&doc);
         }
@@ -221,8 +237,8 @@ impl Dom {
     // An inserted subtree can take precedence over a frozen base. Do not
     // unfreeze it for later bases, foreign elements or unrelated mutations.
     pub(super) fn check_base_precedence(&mut self, document: NodeId) {
-        if let Some(&(winner, _)) = self.properties.frozen_bases.get(&document)
-            && self.first_base_with(document, "href") != Some(winner)
+        if let Some(winner) = self.properties.frozen_bases.get(&document)
+            && self.first_base_with(document, "href") != Some(winner.node)
         {
             self.properties.frozen_bases.remove(&document);
         }
@@ -240,7 +256,7 @@ impl Dom {
             .properties
             .frozen_bases
             .get(&doc)
-            .is_some_and(|(winner, _)| *winner == id)
+            .is_some_and(|winner| winner.node == id)
         {
             self.properties.frozen_bases.remove(&doc);
             return true;

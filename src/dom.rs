@@ -1147,8 +1147,8 @@ pub struct Dom {
     dialog_elements: usize,
     /// `script` elements whose "already started" flag is true (HTML
     /// #already-started): set by the HTML fragment parser's Inert scripting
-    /// mode and when a script is prepared to run, copied by cloning, and
-    /// never cleared. A script whose subtree is inserted later is skipped.
+    /// mode and when a script is prepared to run, copied by cloning. Only
+    /// removing a script with a speculation rules parse result clears it.
     started_scripts: FxHashSet<NodeId>,
 }
 
@@ -5294,6 +5294,10 @@ impl Dom {
         if self.is_valid(id) {
             self.started_scripts.insert(id);
         }
+    }
+
+    pub(crate) fn unregister_speculation_script(&mut self, id: NodeId) {
+        self.started_scripts.remove(&id);
     }
 
     /// HTML #attr-meta-http-equiv-refresh applies on insertion into

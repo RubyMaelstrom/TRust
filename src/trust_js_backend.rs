@@ -20743,6 +20743,7 @@ host_functions! {
     ("__url_parse", 2, host_url_parse, []),
     ("__url_origin", 2, host_url_origin, []),
     ("__url_pattern", 3, url_pattern::operation, []),
+    ("__search_variance", 1, host_search_variance, []),
     ("__url_set", 3, host_url_set, []),
     ("__form_encode", 3, host_form_encode, []),
     ("__xpath", 4, host_xpath, []),
@@ -20782,7 +20783,8 @@ host_functions! {
     ("__trusted_type_policy", 1, guarded_trusted_types, [0]),
     ("__connect_policy", 2, guarded_connect_policy, [0]),
     ("__dom_nonce", 1, guarded_nonce, [0]),
-    ("__dom_script_started", 1, guarded_script_started, [0]),
+    ("__dom_script_started", 2, guarded_script_started, [0]),
+    ("__dom_speculation_nodes", 1, guarded_speculation_nodes, [0]),
     ("__dom_insertion_resources", 1, guarded_insertion_resources, [0]),
     ("__dom_run_classic_script", 3, guarded_run_classic_script, [0]),
     ("__dom_fetch_classic_script", 1, guarded_fetch_classic_script, [0]),
@@ -22176,6 +22178,7 @@ node_access_guards! {
     guarded_connect_policy = host_connect_policy, [0], Invalidate;
     guarded_nonce = host_nonce, [0], Invalidate;
     guarded_script_started = host_script_started, [0], Invalidate;
+    guarded_speculation_nodes = host_speculation_nodes, [0], Invalidate;
     guarded_insertion_resources = host_insertion_resources, [0], Invalidate;
     guarded_run_classic_script = host_run_classic_script, [0], Invalidate;
     guarded_fetch_classic_script = host_fetch_classic_script, [0], Invalidate;
@@ -28334,8 +28337,8 @@ fn attach_script_policy(
     }));
 }
 
-/// `__dom_script_started(script)`: set the element's "already started" flag
-/// (HTML #already-started) when the prelude prepares it to run.
+/// HTML #already-started. Only the removing steps for a script with
+/// a speculation rules parse result pass false.
 fn host_script_started<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -28344,9 +28347,40 @@ fn host_script_started<'s>(
     let dom = host_dom(ctx);
     let mut dom = dom.borrow_mut();
     if let Some(id) = host_arg_node(&dom, args, 0) {
-        dom.mark_script_started(id);
+        if matches!(args.get(1).map(Value::kind), Some(ValueKind::Bool(false))) {
+            dom.unregister_speculation_script(id);
+        } else {
+            dom.mark_script_started(id);
+        }
     }
     Ok(Value::Undefined)
+}
+
+/// HTML #dynamic-changes-to-base-urls. Gather possible holders of a parse
+/// result and bases in shadow-including tree order, on subtree removal
+/// and on an actual base change.
+/// Scripts may have changed type since being prepared.
+fn host_speculation_nodes<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let ids = {
+        let handle = host_dom(ctx);
+        let dom = handle.borrow();
+        let Some(root) = host_arg_node(&dom, args, 0) else {
+            return Ok(Value::Null);
+        };
+        let mut ids = Vec::new();
+        dom.visit_shadow_including_subtree(root, |id| {
+            if dom.script_started(id) || dom.tag_name(id) == Some("base") {
+                ids.push(id);
+            }
+            true
+        });
+        ids
+    };
+    Ok(host_ids_array(ctx, ids))
 }
 
 /// `__dom_insertion_resources(node)`: see [`Dom::connected_insertion_resources`].
@@ -28410,7 +28444,12 @@ fn host_run_injected_script<'s>(
         return Ok(Value::Undefined);
     }
     if kind == ScriptKind::SpeculationRules {
-        return Ok(Value::Undefined);
+        let source = ctx.string_from_engine_text(text);
+        return host_call_trust(
+            ctx,
+            "registerSpeculationRules",
+            &[Value::Num(node_id as f64), source],
+        );
     }
     if kind == ScriptKind::ImportMap {
         let context = host_call_trust(ctx, "resourceClientContext", &[Value::Num(node_id as f64)])
@@ -32704,13 +32743,24 @@ fn host_document_base<'s>(
         return Ok(Value::Undefined);
     }
     let (base, reports) = dom.borrow_mut().read_base_url(document, &fallback);
-    let value = base.map_or(Value::Null, |base| ctx.string(String::from(base)));
-    if reports.is_empty() {
+    let (value, first, accepted) = match base {
+        None => (Value::Null, Value::Null, true),
+        Some(base) => (
+            ctx.string(String::from(base.url)),
+            Value::Num(base.node as f64),
+            base.accepted,
+        ),
+    };
+    let details = args.get(2).and_then(Value::as_num_opt) == Some(1.);
+    if reports.is_empty() && !details {
         return Ok(value);
     }
-    let reports = serde_json::to_string(&reports).expect("base policy violations serialize");
-    let reports = ctx.string(reports);
-    Ok(ctx.make_array(vec![value, reports]))
+    let reports = if reports.is_empty() {
+        Value::Null
+    } else {
+        ctx.string(serde_json::to_string(&reports).expect("base policy violations serialize"))
+    };
+    Ok(ctx.make_array(vec![value, reports, first, Value::Bool(accepted)]))
 }
 
 /// DOM #dom-document-characterset: the name of a document's encoding.
@@ -36751,6 +36801,20 @@ fn host_url_origin<'s>(
     } else {
         Ok(ctx.string(url_origin_serialization(&url)))
     }
+}
+
+/// A speculation rule's expected query variance, independent of responses.
+fn host_search_variance<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let hint = crate::http::search_variance::SearchVariance::parse(&host_arg_usv(ctx, args, 0));
+    Ok(ctx.make_array(vec![
+        Value::Bool(hint.vary_on_key_order),
+        Value::Bool(hint.vary_only),
+        ctx.make_array(hint.keys.into_iter().map(|key| ctx.string(key)).collect()),
+    ]))
 }
 
 /// `__url_parse(url, base, encoding?)`: the URL parser, given an optional
@@ -55712,7 +55776,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 323, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 325, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -75300,6 +75364,220 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    fn speculation_fixture(source: &str) {
+        let mut realm = platform_engine_with_body();
+        let fixture = format!(
+            r#"
+            const sets=__trust.speculationRuleSets, errors=[];
+            const script=(input,parent=document.head) => {{
+                const node=document.createElement("script");
+                node.type="speculationrules";
+                node.text=typeof input==="string" ? input : JSON.stringify(input);
+                node.onerror=node.onload=()=>errors.push("element");
+                if (parent) parent.appendChild(node);
+                return node;
+            }};
+            window.addEventListener("error",e=>{{
+                e.preventDefault();
+                errors.push(e instanceof ErrorEvent && e.isTrusted && e.target===window ? e.error.name : "event");
+            }});
+            const drain=()=>{{ for (let i=0;i<32 && __trust.hasPlatformTask();i++) __trust.runPlatformTask(); }};
+            {source}
+        "#
+        );
+        eval(
+            &mut realm,
+            &wrap_platform_fixture(&fixture),
+            "speculation rules",
+        )
+        .unwrap();
+        assert_eq!(settle_fixture(&mut realm, false), "ok");
+    }
+
+    #[test]
+    fn speculation_rules_validate_lists_predicates_tags_and_hints_independently() {
+        // HTML #parse-a-speculation-rule-set-string, URL Pattern
+        // #build-a-url-pattern-from-an-infra-value, Referrer Policy §3.
+        speculation_fixture(
+            r##"
+            const req="anonymous-client-ip-when-cross-origin";
+            const rules=script({other:1,tag:"top",prefetch:[
+                {urls:["one","./one","https://a.test","data:,foo","http://["],tag:"top",
+                    requires:[req,req],referrer_policy:"no-referrer",expects_no_vary_search:'key-order, params=("a+b")'},
+                {source:"document",tag:null,target_hint:"_blank"},
+                {where:{and:[{not:{selector_matches:[".no, #ignore","a.hide"]}},
+                    {or:[{href_matches:["/users/:id",{pathname:"/file/*"}],relative_to:"document"}]}]},
+                    eagerness:"moderate",tag:"item"},
+                {urls:[],expects_no_vary_search:"invalid=",relative_to:"ruleset"},
+                {source:"invalid",urls:["abc"]}, {urls:[2]}, {urls:["url"],unknown:1},
+                {source:"document",relative_to:"document"}, {urls:[],where:{}}, {},
+                {urls:[],referrer_policy:"STRICT-ORIGIN"}, {urls:[],eagerness:null}, {urls:[],tag:"\t"},
+                {where:{not:{or:[]},and:[]}}, {where:{or:[{not:null}]}},
+                {where:{href_matches:{pathname:42}}}, {where:{href_matches:{unknown:""}}},
+                {where:{href_matches:"()"}}, {where:{selector_matches:["a","["]}},
+                {where:{selector_matches:[],relative_to:"document"}}, {where:{href_matches:"*",relative_to:null}},
+                {urls:[],requires:[req,"other"]}, {urls:[],expects_no_vary_search:false}, null
+            ],prerender:[{urls:[],eagerness:"eager"}]});
+            const p=sets()[0];
+            check(sets().length===1 && p.length===5 && !errors.length,"one set, five rules");
+            check(p[0].urls.length===2 && p[0].urls[0]==="https://example.com/one" &&
+                p[0].urls[1]==="https://a.test/" && p[0].tags.length===1 && p[0].tags[0]==="top" &&
+                p[0].eagerness==="immediate" && p[0].anonymous && p[0].referrerPolicy==="no-referrer","list");
+            check(p[0].variance.join()==="false,false,a b" && p[3].variance.join()==="true,false,","hints");
+            check(p[1].where.kind==="and" && !p[1].where.clauses.length && p[1].tags[1]===null &&
+                p[1].eagerness==="conservative","default document rule");
+            const clauses=p[2].where.clauses, patterns=clauses[1].clauses[0].clauses;
+            check(clauses[0].clauses[0].clauses[0]===".no, #ignore" &&
+                patterns[0].test("https://example.com/users/123") && patterns[1].test("https://example.com/file/a")
+                && p[2].tags[1]==="item" && p[4].eagerness==="eager","nested conditions");
+            script({prefetch:true,tag:null});
+            check(sets().length===2 && !sets()[1].length && !errors.length,"empty set");
+            rules.remove();
+            check(sets().length===1 && !sets()[0].length,"unregister only the removed set");
+        "##,
+        );
+    }
+
+    #[test]
+    fn speculation_rules_report_top_level_exceptions_and_reparse_at_base_changes() {
+        // HTML #dynamic-changes-to-base-urls, #register-speculation-rules
+        // and #update-speculation-rules. Infra delegates to %JSON.parse%.
+        speculation_fixture(
+            r#"
+            const a=script("{"), b=script("[]"), c=script({tag:"é"});
+            check(errors.join()==="SyntaxError,TypeError,TypeError" && !sets().length,"top errors "+errors);
+            a.remove(); b.remove();
+            c.text='{"prefetch":[{"urls":["file"]}]}';
+            const base=document.createElement("base");
+            base.href="/one/";
+            base.cloneNode();
+            drain();
+            check(errors.length===3 && !sets().length,"detached base");
+            const invalid=document.createElement("base");
+            invalid.href="javascript:0";
+            document.head.appendChild(invalid);
+            invalid.href="http://[";
+            invalid.remove();
+            drain();
+            check(errors.length===3 && !sets().length,"failed base URL stops before responding");
+            document.head.appendChild(base);
+            const url=()=>sets()[0][0].urls[0];
+            check(url()==="https://example.com/one/file","recovered");
+            const next=script({prefetch:[{urls:["next"]}]});
+            base.href="/two/";
+            check(sets().length===2 && url()==="https://example.com/two/file" &&
+                sets()[1][0].urls[0]==="https://example.com/two/next","refresh in tree order");
+            c.text="null";
+            base.href="/three/";
+            check(sets().length===1 && errors.length===3,"error queued");
+            c.remove();
+            drain();
+            check(errors.join()==="SyntaxError,TypeError,TypeError,TypeError","queued rethrow "+errors);
+            base.remove();
+            check(url()==="https://example.com/next","fallback");
+            history.replaceState(null,"","/new/path");
+            check(url()==="https://example.com/new/next","new document URL");
+            next.remove();
+            const fix=script("false",null);
+            window.addEventListener("error",e=>{
+                fix.remove(); fix.text="{}"; document.head.appendChild(fix);
+            },{once:true});
+            document.head.appendChild(fix);
+            check(sets().length===1 && errors.length===5,"synchronous reentrant repair");
+            fix.remove();
+            check(!sets().length,"reentrant cleanup");
+        "#,
+        );
+    }
+
+    #[test]
+    fn speculation_rules_removal_differs_from_atomic_move_and_inert_cloning() {
+        speculation_fixture(
+            r#"
+            const div=()=>document.createElement("div");
+            const container=div(), host=div();
+            document.body.append(container,host);
+            const tree=host.attachShadow({mode:"closed"});
+            const a=script({},tree);
+            const clone=a.cloneNode(true);
+            document.head.appendChild(clone);
+            clone.remove(); document.head.appendChild(clone);
+            check(sets().length===1,"clone has started flag only");
+            a.text="null";
+            container.moveBefore(host,null);
+            check(sets().length===1 && !errors.length,"atomic move");
+            container.appendChild(host);
+            check(!sets().length && errors.join()==="TypeError","ordinary reinsert");
+            a.remove(); a.text="{}"; tree.append(a);
+            host.remove();
+            check(!sets().length,"shadow host removed");
+            container.append(host);
+            check(sets().length===1,"shadow host reconnected");
+            container.textContent="";
+            check(!sets().length,"string replace all");
+            container.append(host);
+            container.innerHTML="<script type=speculationrules>{}</script>";
+            check(!sets().length,"inert replace all");
+            container.append(host);
+            container.replaceChild(div(),host);
+            check(!sets().length,"replaceChild");
+            container.append(host);
+            host.outerHTML="<p></p>";
+            check(!sets().length,"outerHTML");
+            container.append(host);
+            const d=document.implementation.createHTMLDocument();
+            d.adoptNode(host);
+            check(!sets().length,"adoptNode");
+            document.body.append(host);
+            check(sets().length===1,"adopt back");
+            a.type="text/javascript";
+            host.remove();
+            check(!sets().length,"removal depends on result, not live type");
+        "#,
+        );
+    }
+
+    #[test]
+    fn dom_gc_speculation_rule_sets_release_detached_scripts_and_replaced_documents() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"(() => {
+            function insert(doc) {
+                const script=doc.createElement("script");
+                script.type="speculationrules";
+                script.text='{"prefetch":[{"where":{"href_matches":"/foo/*"}}]}';
+                doc.head.append(script);
+                const rules=__trust.speculationRuleSets(doc);
+                return new WeakRef(rules[rules.length-1][0].where.clauses[0]);
+            }
+            globalThis.keep=insert(document);
+            globalThis.drop=insert(document);
+            document.head.lastChild.remove();
+            const frame=document.createElement("iframe");
+            document.body.append(frame);
+            globalThis.initial=insert(frame.contentDocument);
+            globalThis.oldDoc=new WeakRef(frame.contentDocument);
+            frame.srcdoc="<body>replacement</body>";
+            __trust.hydrateFrames();
+        })()"#,
+            "speculation rules lifetime",
+        )
+        .unwrap();
+        run_microtask_checkpoint(&mut engine);
+        for _ in 0..3 {
+            engine.collect_garbage_at_idle();
+            run_microtask_checkpoint(&mut engine);
+        }
+        assert_eq!(
+            string_value(
+                &mut engine,
+                "[keep.deref() instanceof URLPattern,drop.deref()===undefined,initial.deref()===undefined,oldDoc.deref()===undefined].join()"
+            ),
+            "true,true,true,true"
+        );
     }
 
     #[test]

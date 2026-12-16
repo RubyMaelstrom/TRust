@@ -245,6 +245,9 @@ url = { version = "2.5.9", features = ["serde"] }
 # URL Pattern component parsing uses the browser integration API. TRust JS
 # compiles the generated expressions with ECMAScript Unicode sets.
 urlpattern = "0.6"
+# RFC 9651 dictionaries and URL query key decoding for No-Vary-Search hints.
+sfv = "0.17"
+percent-encoding = "2.3.2"
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 # Accelerated implementation of the same renderer-neutral display list (Vello
 # GPU, formerly Vello Hybrid). Keep this synchronized with Vello CPU/Vello
