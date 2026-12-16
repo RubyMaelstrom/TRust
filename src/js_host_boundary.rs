@@ -259,6 +259,8 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__crypto_operation", 2),
     ("__compression_context", 4),
     ("__classic_script_run", 2),
+    ("__timer_script", 1),
+    ("__handler_function", 3),
     ("__text_encode", 1),
     ("__text_decode_utf8", 3),
     ("__text_encoding_name", 1),

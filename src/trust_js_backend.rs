@@ -2288,6 +2288,7 @@ impl HostState {
 
     fn configure_module_loading(&mut self, engine: &mut trust_js::Engine) {
         engine.set_import_meta_resolver(prepare_import_meta_resolver);
+        engine.set_string_compilation_hooks(host_eval_text, host_check_compilation);
         engine.set_import_base(self.base.as_str());
         if self.service_scope.is_some() {
             // HTML #hostloadimportedmodule (e5071a20, 122439–122455):
@@ -20307,6 +20308,8 @@ host_functions! {
     ("__crypto_operation", 2, host_crypto_operation, []),
     ("__compression_context", 4, host_compression_context, []),
     ("__classic_script_run", 2, host_classic_script_run, []),
+    ("__timer_script",1,host_timer_script,[]),
+    ("__handler_function",3,host_handler_function,[]),
     ("__text_encode", 1, host_text_encode, []),
     ("__text_decode_utf8", 3, host_text_decode_utf8, []),
     ("__text_encoding_name", 1, host_text_encoding_name, []),
@@ -20874,6 +20877,10 @@ fn host_listener_realm<'s>(
     Ok(global.unwrap_or(Value::Null))
 }
 
+/// String timers capture the active ScriptOrModule before entering any
+/// self-hosted frames. Its metadata contains only native immutable data.
+struct TimerOrigin(Option<(String, Option<trust_js::embed::ScriptMetadata>)>);
+
 /// Capture Web IDL callback context at the native API boundary, BEFORE the receiver Realm's
 /// self-hosted implementation is entered. In particular, otherWindow.setTimeout(boundNative)
 /// must retain the registering script's incumbent, not otherWindow or the native's own Realm.
@@ -20903,14 +20910,36 @@ fn host_callback_api<'s>(
             } else {
                 incumbent
             };
+            let timer = matches!(captures[2].kind(), ValueKind::Bool(true))
+                && args.first().is_some_and(|v| !v.is_callable());
+            let saved = timer.then(|| {
+                let origin = TimerOrigin(ctx.initiating_script());
+                let old = ctx.op_state().take::<TimerOrigin>();
+                ctx.op_state().put(origin);
+                old
+            });
             let arguments = ctx.make_array(args.to_vec());
-            ctx.invoke(
+            let result = ctx.invoke(
                 captures[0],
                 Value::Undefined,
                 &[source, this, arguments, incumbent],
-            )
+            );
+            if let Some(saved) = saved {
+                ctx.op_state().take::<TimerOrigin>();
+                if let Some(old) = saved {
+                    ctx.op_state().put(old);
+                }
+            }
+            result
         },
-        &[operation, Value::Bool(entry_settings)],
+        &[
+            operation,
+            Value::Bool(entry_settings),
+            Value::Bool(matches!(
+                args.get(4).map(Value::kind),
+                Some(ValueKind::Bool(true))
+            )),
+        ],
     ))
 }
 
@@ -26767,7 +26796,13 @@ fn classic_current_script<'s>(ctx: &mut Ctx<'s>, node_id: usize) -> Value<'s> {
     }
 }
 
-fn host_eval_inline_classic<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str, source: String) {
+fn host_eval_inline_classic<'s>(
+    ctx: &mut Ctx<'s>,
+    node_id: usize,
+    name: &str,
+    source: String,
+    parser: bool,
+) {
     let _ = host_call_trust(ctx, "bindFrameForNode", &[Value::Num(node_id as f64)]);
     let trust = host_trust(ctx).ok();
     let old_current = trust
@@ -26782,9 +26817,15 @@ fn host_eval_inline_classic<'s>(ctx: &mut Ctx<'s>, node_id: usize, name: &str, s
     let document_url = element_request_client_url(ctx, node_id).to_string();
     let origin = trust_js::SourceOrigin::new(&document_url);
     let context = ctx.host_job_context();
-    let options = module_policy::Options::element(ctx, node_id, false);
+    let options = module_policy::Options::element(ctx, node_id, parser);
+    let base = host_call_trust(ctx, "resourceBaseURL", &[Value::Num(node_id as f64)])
+        .ok()
+        .and_then(|value| value.as_text().map(|s| s.into_owned()))
+        .unwrap_or_else(|| document_url.clone());
+    let previous = ctx.replace_import_base(base);
     let old = module_policy::Active::enter(ctx.op_state(), context, options, HashMap::new());
     let evaluated = ctx.eval_classic_script_interruptible_with_origin(&source, Some(&origin));
+    ctx.replace_import_base(previous);
     module_policy::Active::restore(ctx.op_state(), old);
     match evaluated {
         Ok(Ok(_)) => {}
@@ -26846,7 +26887,7 @@ fn host_run_classic_script<'s>(
     // Script source is text for TRust JS's source entry point, not a DOM string.
     let source = host_arg_usv(ctx, args, 1);
     let name = host_arg_string(ctx, args, 2);
-    host_eval_inline_classic(ctx, node_id, &name, source);
+    host_eval_inline_classic(ctx, node_id, &name, source, true);
     Ok(Value::Undefined)
 }
 
@@ -27413,7 +27454,7 @@ fn host_run_injected_script<'s>(
         // A non-parser-inserted inline classic script executes immediately in the element's
         // post-connection steps. Its exception is reported, not rethrown from appendChild().
         let name = state_base(ctx);
-        host_eval_inline_classic(ctx, node_id, &name, text);
+        host_eval_inline_classic(ctx, node_id, &name, text, parser_inserted);
     }
     Ok(Value::Undefined)
 }
@@ -27960,6 +28001,87 @@ fn host_worker_self_post<'s>(
     Ok(Value::Undefined)
 }
 
+/// HTML HostGetCodeForEval. Only a private TrustedScript slot supplies
+/// code. A public stringifier, Symbol.toStringTag or prototype is irrelevant.
+fn host_eval_text<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    host_call_trust(ctx, "codeForEval", args)
+}
+
+/// CSP3 EnsureCSPDoesNotBlockStringCompilation. The engine maps policy
+/// exceptions and changed default-policy text to the callee Realm's EvalError.
+fn host_check_compilation<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let context = ctx.host_job_context();
+    if ctx.host::<HostState>().is_some_and(|state| {
+        let dom = state.dom.borrow();
+        let doc = window_document(state, &dom, context).unwrap_or_else(|| dom.document());
+        dom.content_policies(doc).is_empty()
+    }) {
+        return Ok(Value::Bool(true));
+    }
+    host_call_trust(ctx, "checkCompilation", args)
+}
+
+/// HTML #getting-the-current-value-of-the-event-handler. The element's
+/// inline policy was checked on assignment. The user-visible Function
+/// constructor has an independent string compilation policy.
+fn host_handler_function<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let parameters = host_arg_usv(ctx, args, 0);
+    let body = host_arg_usv(ctx, args, 1);
+    let base = host_arg_usv(ctx, args, 2);
+    ctx.compile_event_handler(&base, &parameters, &body)
+}
+
+/// HTML #timer-initialisation-steps. A string handler is a new classic
+/// script, with the initiating script's base, nonce, policy and credentials.
+/// No JavaScript values are captured by this native callback.
+fn host_timer_script<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let source = host_arg_usv(ctx, args, 0);
+    let (base, options) = ctx
+        .host::<TimerOrigin>()
+        .map_or_else(|| ctx.initiating_script(), |origin| origin.0.clone())
+        .map_or((None, Arc::default()), |(base, metadata)| {
+            let options = metadata
+                .and_then(|value| value.downcast::<module_policy::Options>().ok())
+                .map(|options| options.timer())
+                .unwrap_or_default();
+            (Some(base), options)
+        });
+    Ok(ctx.new_native_fn(
+        "",
+        1,
+        move |ctx, _, args| {
+            let url = base.clone().unwrap_or_else(|| host_arg_usv(ctx, args, 0));
+            let context = ctx.host_job_context();
+            let old = module_policy::Active::enter(
+                ctx.op_state(),
+                context,
+                options.clone(),
+                HashMap::new(),
+            );
+            let result = run_classic_source(ctx, &source, &url).map(|_| Value::Undefined);
+            module_policy::Active::restore(ctx.op_state(), old);
+            result
+        },
+        trust_js::embed::NativeCaptures::None,
+    ))
+}
+
 /// HTML #run-a-classic-script with "rethrow errors" set, for the platform's own script sources:
 /// `importScripts()` in workers and string TimerHandlers in both realms. The source is a
 /// ScriptEvaluation in the current Realm (global declarations and the global lexical scope
@@ -27981,9 +28103,20 @@ fn host_classic_script_run<'s>(
         source
     };
     let url = host_arg_string(ctx, args, 1);
-    let origin = trust_js::SourceOrigin::new(&url);
-    match ctx.eval_classic_script_interruptible_with_origin(&source, Some(&origin)) {
-        Ok(Ok(value)) => Ok(if script_url { value } else { Value::Undefined }),
+    run_classic_source(ctx, &source, &url).map(|v| if script_url { v } else { Value::Undefined })
+}
+
+fn run_classic_source<'s>(
+    ctx: &mut Ctx<'s>,
+    source: &str,
+    url: &str,
+) -> Result<Value<'s>, Value<'s>> {
+    let origin = trust_js::SourceOrigin::new(url);
+    let previous = ctx.replace_import_base(url.to_owned());
+    let result = ctx.eval_classic_script_interruptible_with_origin(source, Some(&origin));
+    ctx.replace_import_base(previous);
+    match result {
+        Ok(Ok(value)) => Ok(value),
         Ok(Err(EvalError::Throw(error))) => Err(error),
         Ok(Err(EvalError::Interrupted(reason))) => Err(ctx.make_error("Error", reason.message())),
         Err(error) => Err(ctx.make_error(
@@ -28008,6 +28141,9 @@ fn host_worker_self_close<'s>(
 }
 
 fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
+    engine.define_global("__callback_api", 3, host_callback_api);
+    engine.set_string_compilation_hooks(host_eval_text, host_check_compilation);
+    engine.define_global("__timer_script", 1, host_timer_script);
     engine.define_global("__cookie_store", 5, cookie_store_host::operation);
     engine.define_global("__service_worker", 3, service_worker_host::operation);
     engine.define_global("__private_response", 2, private_response_host::operation);
@@ -44237,6 +44373,88 @@ mod tests {
     }
 
     #[test]
+    fn trusted_eval_and_dynamic_functions_follow_the_compilation_policy() {
+        for mut engine in [platform_engine_with_body(), worker_platform_engine()] {
+            {
+                let mut dom = engine.host::<HostState>().unwrap().dom.borrow_mut();
+                let doc = dom.document();
+                dom.add_content_policies(
+                    doc,
+                    vec![
+                        crate::http::embedding::ContentPolicy::meta(
+                            "require-trusted-types-for 'script'; script-src 'trusted-types-eval'",
+                        )
+                        .unwrap(),
+                    ],
+                );
+            }
+            let observed = string_value(
+                &mut engine,
+                r#"(() => {
+                const make=trustedTypes.createPolicy('p',{createScript:s=>s});
+                const v=make.createScript("secret+2");
+                const body=make.createScript("return arg+1");
+                const parameter=make.createScript("arg");
+                TrustedScript.prototype.toString=()=>{throw new Error('public stringifier')};
+                const secret=40;
+                const plain={toString(){throw new Error('coerced')}};
+                const outcomes=[eval(v),eval(plain)===plain,Function(parameter,body)(6)];
+                const capture=op=>{try{op();outcomes.push("unexpected")}catch(error){outcomes.push(error.name)}};
+                capture(()=>eval("4"));
+                capture(()=>Function("arg",body));
+                capture(()=>new Function(parameter,"return 7"));
+                capture(()=>(0,eval)("!"));
+                capture(()=>Object.getPrototypeOf(async()=>{}).constructor("return 3"));
+                const sinks=[];
+                trustedTypes.createPolicy("default",{createScript(s,t,n) {
+                    sinks.push(t+":"+n);
+                    if(s==="throw")throw 1;
+                    return s==="change"?"42":s;
+                }});
+                outcomes.push(eval("secret+3"),Function("return 9")());
+                capture(()=>eval("change"));
+                capture(()=>eval("throw"));
+                return outcomes.join("|")+"|"+sinks.join("|");
+            })()"#,
+            );
+            assert_eq!(
+                observed,
+                concat!(
+                    "42|true|7|EvalError|EvalError|EvalError|EvalError|EvalError|43|9|",
+                    "EvalError|EvalError|TrustedScript:eval|TrustedScript:Function|TrustedScript:eval|TrustedScript:eval"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn inline_handlers_have_independent_policy_from_string_compilation() {
+        let mut engine = platform_engine_with_body();
+        let observed = string_value(
+            &mut engine,
+            r#"(() => {
+            const m=document.createElement("meta");
+            m.httpEquiv="Content-Security-Policy";
+            m.content="script-src 'unsafe-inline';script-src-elem 'none'";
+            document.head.append(m);
+            const b=document.createElement("button");
+            document.body.append(b);
+            b.setAttribute("onclick","this.value='ran'");
+            let blocked=[];
+            try {eval("1")}catch(e){blocked.push(e.name)}
+            try {Function("return 1")}catch(e){blocked.push(e.name)}
+            const old=globalThis.Function;
+            try {
+                globalThis.Function=()=>{throw new Error("author code")};
+                b.click();
+            } finally {globalThis.Function=old}
+            return [b.value,...blocked].join("|");
+        })()"#,
+        );
+        assert_eq!(observed, "ran|EvalError|EvalError");
+    }
+
+    #[test]
     fn trusted_types_factories_hold_private_strings_in_windows_and_workers() {
         for mut engine in [platform_engine_with_body(), worker_platform_engine()] {
             assert_eq!(
@@ -52005,7 +52223,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 308, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 310, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

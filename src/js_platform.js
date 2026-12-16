@@ -4930,7 +4930,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parameters = onerror ? "event, source, lineno, colno, error" : "event";
         // The body must parse as a FunctionBody on its own; a syntax error
         // nulls the value (without deactivating) and is reported.
-        try { new Function(parameters, body); }
+        const handlerBase = baseForDocument(owner);
+        try { __handler_function(parameters,body,handlerBase); }
         catch (error) {
             record.value = null;
             reportException(error, "on" + name + " compile");
@@ -4947,7 +4948,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         let source = "return function on" + name + "(" + parameters + ") {\n" + body + "\n};";
         for (let i = scopes.length - 1; i >= 0; i--) source = "with (arguments[" + i + "]) {" + source + "}";
-        const callback = Reflect.apply(new Function(source), undefined, scopes);
+        const callback = Reflect.apply(__handler_function("",source,handlerBase), undefined, scopes);
         record.value = callback;
         return callback;
     }
@@ -42405,6 +42406,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const typeError = TypeError, wf = String.prototype.toWellFormed;
         const setHas = Set.prototype.has, setAdd = Set.prototype.add;
         const lower = String.prototype.toLowerCase;
+        const ttSlice=String.prototype.slice, ttStartsWith=String.prototype.startsWith;
+        function sampleFor(type,sink,value) {
+            if (type===S && sink==="Function") {
+                for (const prefix of ["function anonymous","async function anonymous",
+                        "function* anonymous","async function* anonymous"]) {
+                    if (apply(ttStartsWith,value,[prefix])) return apply(ttSlice,value,[prefix.length]);
+                }
+            }
+            return value;
+        }
         const html = "http://www.w3.org/1999/xhtml", svg = "http://www.w3.org/2000/svg";
         const math = "http://www.w3.org/1998/Math/MathML", xlink = "http://www.w3.org/1999/xlink";
         const handlerNames = new Set(["onencrypted","onwaitingforkey"]);
@@ -42583,7 +42594,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const result = issue(policyState(state.defaultPolicy),type,value,[type,sink],false);
                 if (result !== null) return data(result,type);
             }
-            if (state.check(null,false,sink,value)) throw new exception("This assignment requires " + type);
+            if (state.check(null,false,sink,sampleFor(type,sink,value))) throw new exception("This assignment requires " + type);
             return value;
         }
         function urlValue(value) {return data(value,U) === undefined ? text(value,U) : value;}
@@ -42624,9 +42635,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return state.check(null,false,sink,source) ? null : url;
         }
-        return {__proto__:null, string, parser, navigation, data, inputValue, urlValue, attribute, typeError, required:ttAdapter.required};
+        // HTML HostGetCodeForEval, CSP3 EnsureCSPDoesNotBlockStringCompilation.
+        // A default policy can authorize the original source only.
+        function checkCompilation(code, constructor, trusted) {
+            if (!trusted && string(code,S,constructor ? "Function" : "eval") !== code) return false;
+            return !ttAdapter.check(false,false,"",code);
+        }
+        return {__proto__:null, string, parser, navigation, data, inputValue, urlValue, attribute, typeError,
+            codeForEval:value=>data(value,S), checkCompilation, required:ttAdapter.required};
     })();
     /*__TRUSTED_TYPES_END__*/
+    trust.codeForEval=trustedInputs.codeForEval;
+    trust.checkCompilation=trustedInputs.checkCompilation;
     trustedInputs.fragmentReaction = fragmentReaction;
     trustedInputs.stream = createMarkupStream;
     internalsFor(g.document).ttInputs = trustedInputs;
@@ -43138,7 +43158,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const sink = "Window " + (repeat ? "setInterval" : "setTimeout");
         const source = trustedInputs.string(handler,"TrustedScript",sink);
         if (reportPolicy(__trusted_type_policy(nodeIds.get(g.document),false), false, "", source)) return null;
-        return function () { __classic_script_run(source, baseHref()); };
+        const run=__timer_script(source);
+        return function () { run(baseHref()); };
     }
     function timerArgument(handler) {
         if (typeof handler === "function" || trustedInputs.data(handler,"TrustedScript") !== undefined) return handler;
@@ -43188,20 +43209,34 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Function handlers receive the trailing arguments. String handlers ignore
     // them when their prepared classic script runs, as the standard requires.
-    g.setTimeout = makeCallbackAPI(function (source, receiver, argumentList) {
+    // Web IDL #dfn-create-operation-function. Borrowing a method changes
+    // the receiver's task queue, policy and timer IDs, never the initiating
+    // script whose fetch options are captured by the native entry.
+    function timerOwner(receiver) {
+        if (receiver===undefined || receiver===null || receiver===g) return trust;
+        const state=windowMessageState(receiver);
+        if (!state) throw new TypeError("Illegal Window invocation");
+        if (!sameOriginDomain(state,windowMessageState(g)))
+            throw new DOMException("Cross-origin Window access","SecurityError");
+        return trustOf(state.window);
+    }
+    trust.scheduleTimer = function(source, argumentList, repeat) {
         let fn = argumentList[0], d = argumentList[1];
         if (!argumentList.length) throw new TypeError("Missing timer handler");
         fn = timerArgument(fn);
         const timeout = timerTimeout(d);
         if (typeof fn !== "function") {
             source = undefined;
-            fn = prepareTimerHandler(fn,false);
+            fn = prepareTimerHandler(fn,repeat);
             if (fn === null) return 0;
         }
         const args = Array.prototype.slice.call(argumentList, 2);
-        return addTimer(fn, timeout, args, false, undefined, timers.activeNesting,
+        return addTimer(fn, timeout, args, repeat, undefined, timers.activeNesting,
             undefined, undefined, source);
-    }, "setTimeout", 1);
+    };
+    g.setTimeout = makeCallbackAPI(function (source, receiver, args) {
+        return timerOwner(receiver).scheduleTimer(source,args,false);
+    }, "setTimeout", 1, false, true);
     // Fetch/XHR response processing and HTML web messaging use runnable task
     // sources, not the timer task source. Keep networking and DOM manipulation
     // separate from the immediately-enabled message FIFO so source selection
@@ -43243,20 +43278,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 windowState: activeWindowState() });
         }
     };
-    g.setInterval = makeCallbackAPI(function (source, receiver, argumentList) {
-        let fn = argumentList[0], d = argumentList[1];
-        if (!argumentList.length) throw new TypeError("Missing timer handler");
-        fn = timerArgument(fn);
-        const timeout = timerTimeout(d);
-        if (typeof fn !== "function") {
-            source = undefined;
-            fn = prepareTimerHandler(fn,true);
-            if (fn === null) return 0;
-        }
-        const args = Array.prototype.slice.call(argumentList, 2);
-        return addTimer(fn, timeout, args, true, undefined, timers.activeNesting,
-            undefined, undefined, source);
-    }, "setInterval", 1);
+    g.setInterval = makeCallbackAPI(function (source, receiver, args) {
+        return timerOwner(receiver).scheduleTimer(source,args,true);
+    }, "setInterval", 1, false, true);
     // HTML #dom-cleartimeout and #dom-clearinterval: distinct operations that
     // clear the same map of active timers.
     function clearTimer(id) {
@@ -43267,8 +43291,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             (timer) => timer.windowState !== windowState || timer.id !== id
         );
     }
-    g.clearTimeout = {clearTimeout(id = 0) { clearTimer(id); }}.clearTimeout;
-    g.clearInterval = {clearInterval(id = 0) { clearTimer(id); }}.clearInterval;
+    trust.cancelTimer = clearTimer;
+    g.clearTimeout = {clearTimeout(id = 0) { timerOwner(this).cancelTimer(id); }}.clearTimeout;
+    g.clearInterval = {clearInterval(id = 0) { timerOwner(this).cancelTimer(id); }}.clearInterval;
     // A browser host invokes a queued timer handler as the entry point of its
     // task, with no platform JavaScript execution context underneath it
     // (ECMA-262 §9.5 and HTML §8.7). These two hooks let the TRust JS host perform

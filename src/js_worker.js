@@ -144,7 +144,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const sink = "WorkerGlobalScope " + (repeat ? "setInterval" : "setTimeout");
         const source = trustedInputs.string(handler,"TrustedScript",sink);
         if (reportPolicy(policyCheck(null,false), false, "", source)) return null;
-        return function () { __classic_script_run(source, lp[0]); };
+        const run=__timer_script(source);
+        return function () { run(lp[0]); };
     }
     function timerArgument(handler) {
         if (typeof handler === "function" || trustedInputs.data(handler,"TrustedScript") !== undefined) return handler;
@@ -407,6 +408,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return blocked;
     }
     /*__TRUSTED_TYPES_SHARED__*/
+    WK.codeForEval=trustedInputs.codeForEval;
+    WK.checkCompilation=trustedInputs.checkCompilation;
 
     for (const C of [Event,g.CustomEvent]) {
         scopeDefine(C,'length',{value:1,configurable:true});
@@ -690,10 +693,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // --- timers / microtasks / performance ---
     // HTML #timers and #microtask-queuing: distinct non-constructor operations
     // with Web IDL lengths (the shortest overload's required arguments).
-    g.setTimeout = {setTimeout(fn) { return addTimer(fn, arguments[1], Array.prototype.slice.call(arguments, 2), false); }}.setTimeout;
-    g.setInterval = {setInterval(fn) { return addTimer(fn, arguments[1], Array.prototype.slice.call(arguments, 2), true); }}.setInterval;
-    g.clearTimeout = {clearTimeout(id = 0) { removeTimer(id); }}.clearTimeout;
-    g.clearInterval = {clearInterval(id = 0) { removeTimer(id); }}.clearInterval;
+    function workerTimerReceiver(receiver) {
+        if (receiver!=null && receiver!==g) throw new TypeError("Illegal WorkerGlobalScope invocation");
+    }
+    function scheduleWorkerTimer(receiver,args,repeat) {
+        workerTimerReceiver(receiver);
+        if (!args.length) throw new TypeError("Missing timer handler");
+        return addTimer(args[0],args[1],Array.prototype.slice.call(args,2),repeat);
+    }
+    g.setTimeout = __callback_api((_,self,args)=>scheduleWorkerTimer(self,args,false),"setTimeout",1,false,true);
+    g.setInterval = __callback_api((_,self,args)=>scheduleWorkerTimer(self,args,true),"setInterval",1,false,true);
+    g.clearTimeout = {clearTimeout(id=0){workerTimerReceiver(this);removeTimer(id);}}.clearTimeout;
+    g.clearInterval = {clearInterval(id=0){workerTimerReceiver(this);removeTimer(id);}}.clearInterval;
     // Captured intrinsics keep the microtask queue independent of later
     // writes to globalThis.Promise, as in a Window.
     const microtaskPromise = Promise.resolve(), microtaskThen = Promise.prototype.then;

@@ -418,7 +418,13 @@ impl BufferedParser {
                         let script = self.blocked.borrow_mut().take().expect("inline script");
                         let _insertion = self.insertion_point();
                         if let BlockedSource::Inline(source) = script.source {
-                            host_eval_inline_classic(ctx, script.node, "written script", source);
+                            host_eval_inline_classic(
+                                ctx,
+                                script.node,
+                                "written script",
+                                source,
+                                true,
+                            );
                         }
                     }
                 }

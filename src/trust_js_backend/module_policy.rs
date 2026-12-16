@@ -31,6 +31,13 @@ impl Default for Options {
     }
 }
 impl Options {
+    pub fn timer(&self) -> Arc<Self> {
+        Arc::new(Self {
+            parser: false,
+            ..self.clone()
+        })
+    }
+
     pub fn element(ctx: &mut Ctx<'_>, node: usize, parser: bool) -> Arc<Self> {
         let dom = super::host_dom(ctx);
         let dom = dom.borrow();
