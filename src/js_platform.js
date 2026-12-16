@@ -20907,12 +20907,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // router-slot reads m.pathname) lives on <a> and <area>; href + the URL
     // components are installed via installUrlParts below.
     class HTMLAnchorElement extends HTMLElement {
-        get relList() { return relListFor(this, HYPERLINK_REL_SUPPORTED); }
-        set relList(v) { this.relList.value = String(v); }
+        get relList() { checkHyperlink(this, HTMLAnchorElement); return relListFor(this, HYPERLINK_REL_SUPPORTED); }
+        set relList(v) { checkHyperlink(this, HTMLAnchorElement); relListFor(this, HYPERLINK_REL_SUPPORTED).value = v; }
     }
     class HTMLAreaElement extends HTMLElement {
-        get relList() { return relListFor(this, HYPERLINK_REL_SUPPORTED); }
-        set relList(v) { this.relList.value = String(v); }
+        get relList() { checkHyperlink(this, HTMLAreaElement); return relListFor(this, HYPERLINK_REL_SUPPORTED); }
+        set relList(v) { checkHyperlink(this, HTMLAreaElement); relListFor(this, HYPERLINK_REL_SUPPORTED).value = v; }
     }
     // contentDocument/contentWindow (the nested browsing context) on <iframe>/
     // <frame>; installed below so both share one body.
@@ -20993,8 +20993,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class HTMLLinkElement extends HTMLElement {
         // HTML §4.2.4: SameObject DOMTokenList reflecting the rel attribute.
         // MSN uses this for feature detection before initializing its app.
-        get relList() { return relListFor(this, LINK_REL_SUPPORTED); }
-        set relList(v) { this.relList.value = String(v); }
+        get relList() { requireHTMLInterface(this, ["link"]); return relListFor(this, LINK_REL_SUPPORTED); }
+        set relList(v) { requireHTMLInterface(this, ["link"]); relListFor(this, LINK_REL_SUPPORTED).value = v; }
         get sheet() { return elementSheet(this); }
 
     }
@@ -21426,38 +21426,48 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // #6 hygiene). An href-less hyperlink has a null URL: protocol is ":" and
     // the other decomposition members are empty; setters are no-ops.
     function checkHyperlink(receiver, C) {
-        const slots = internalsOf(receiver);
-        const valid = elementIdentity(receiver) !== undefined && (C === MathMLAnchorElement
-            ? slots.trustNS === MATHML_NS && slots.trustLN === "a"
-            : slots.trustNS === HTML_NS && slots.trustLN === (C === HTMLAreaElement ? "area" : "a"));
-        if (!valid) throw new TypeError("Illegal invocation");
+        const ns = C === MathMLAnchorElement ? MATHML_NS :
+            C === svgWrappers.SVGAElement ? SVG_NS : HTML_NS;
+        if (!isElementOf(receiver, ns, C === HTMLAreaElement ? "area" : "a"))
+            throw new ReceiverTypeError("Expected a hyperlink element");
+    }
+    // SVG 2 #InterfaceSVGAElement: use the legacy namespace only
+    // when the ordinary href is absent. An empty href takes precedence.
+    function hyperlinkContent(element, C) {
+        const raw = reflectedValue(element, "href");
+        return raw === null && C === svgWrappers.SVGAElement ?
+            __dom_attr_ns(elementIdentity(element), "get", XLINK_NS, "href", null, null) : raw;
+    }
+    function updateHyperlink(element, C, value) {
+        if (C === svgWrappers.SVGAElement && reflectedValue(element, "href") === null &&
+            __dom_attr_ns(elementIdentity(element), "get", XLINK_NS, "href", null, null) !== null)
+            writeNamespacedAttribute(element, XLINK_NS, "xlink", "href", value);
+        else setReflectedValue(element, "href", value);
     }
     function urlPartDesc(i, readOnly, C) {
         const d = { configurable: true, enumerable: true,
             get() {
                 checkHyperlink(this, C);
-                const raw = reflectedValue(this, "href");
+                const raw = hyperlinkContent(this, C);
                 if (raw === null) return i === 1 ? ":" : "";
                 // HTML #concept-hyperlink-url-set: encoding-parse relative to
                 // the element's node document.
-                const document = this.ownerDocument;
-                const u = encodingParseURL(raw, document ? document.baseURI : baseHref(), document);
+                const u = encodingParseForNode(raw, this);
                 return u ? u[i] : (i === 1 ? ":" : "");
             } };
         if (!readOnly) {
             d.set = function (value) {
                 checkHyperlink(this, C);
                 value = idlUSVString(value);
-                const raw = reflectedValue(this, "href");
+                const raw = hyperlinkContent(this, C);
                 if (raw === null) return;
-                const document = this.ownerDocument;
-                const u = encodingParseURL(raw, document ? document.baseURI : baseHref(), document);
+                const u = encodingParseForNode(raw, this);
                 if (!u) return;
                 const updated = __url_set(u[0], [
                     "", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin",
                     "username", "password",
                 ][i], value);
-                if (updated) setReflectedValue(this, "href", updated[0]);
+                if (updated) updateHyperlink(this, C, updated[0]);
             };
         }
         return d;
@@ -21469,8 +21479,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
         const raw = reflectedValue(this, "href");
         if (raw === null) return "";
-        const document = this.ownerDocument;
-        const parsed = encodingParseURL(raw, document ? document.baseURI : baseHref(), document);
+        const parsed = encodingParseForNode(raw, this);
         return parsed ? parsed[0] : raw;
     }
     function installUrlParts(Cls, math = false) {
@@ -21482,6 +21491,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             } }.href});
         if (!math) Object.defineProperty(Cls.prototype, "toString", {enumerable: true, configurable: true, writable: true,
             value: { toString() { checkHyperlink(this, Cls); return Reflect.apply(hyperlinkHref, this, []); } }.toString});
+        installHyperlinkComponents(Cls);
+    }
+    function installHyperlinkComponents(Cls) {
         Object.defineProperty(Cls.prototype, "protocol", urlPartDesc(1, false, Cls));
         Object.defineProperty(Cls.prototype, "host", urlPartDesc(2, false, Cls));
         Object.defineProperty(Cls.prototype, "hostname", urlPartDesc(3, false, Cls));
@@ -23209,12 +23221,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #hyperlink-referrer-policy: "no-referrer" for a noreferrer link,
     // else the state of its referrerpolicy attribute (#referrer-policy-attributes).
     function hyperlinkReferrerPolicy(subject) {
-        const rel = subject.getAttribute("rel");
+        const rel = reflectedValue(subject, "rel");
         if (rel !== null && asciiLower(rel).split(/[\t\n\f\r ]+/).includes("noreferrer")) return "no-referrer";
         return referrerPolicyAttributeState(subject);
     }
     function referrerPolicyAttributeState(element) {
-        const raw = element.getAttribute("referrerpolicy");
+        const raw = reflectedValue(element, "referrerpolicy");
         const value = raw === null ? "" : asciiLower(raw);
         return Object.prototype.hasOwnProperty.call(REFERRER_POLICY_KEYWORDS, value) ? REFERRER_POLICY_KEYWORDS[value] : "";
     }
@@ -23228,13 +23240,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // "<" (a dangling-markup injection) is "_blank".
     function elementTarget(element, target = null) {
         if (target === null) {
-            target = element.getAttribute("target");
+            target = reflectedValue(element, "target");
             if (target === null) {
                 const document = element.ownerDocument;
                 const bases = document && Document.prototype.querySelectorAll.call(document, "base[target]");
                 for (let i = 0; bases && i < bases.length; ++i) {
                     if (bases[i].namespaceURI !== HTML_NS) continue;
-                    target = bases[i].getAttribute("target");
+                    target = reflectedValue(bases[i], "target");
                     break;
                 }
             }
@@ -23314,7 +23326,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     trust.downloadsBlocked = sandboxedDownloads();
     function followHyperlink(anchor, newTab = null, suffix = "",user=false,returnURL=false) {
-        const raw = anchor.namespaceURI===SVG_NS ? svgLinkURL(anchor) : anchor.getAttribute("href");
+        const raw = anchor.namespaceURI===SVG_NS ? svgLinkURL(anchor) : reflectedValue(anchor, "href");
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
         // resolves to the document's current base URL.
         if (raw === null) return null;
@@ -23325,7 +23337,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!parsed) return null;
         if (!parsed[0]) return null;
         const url = String(parsed[0]) + suffix;
-        if (anchor.hasAttribute("download")) {
+        if (reflectedValue(anchor, "download") !== null) {
             // HTML #downloading-resources. Retain the resource now: an
             // immediate URL.revokeObjectURL() must not lose a started read.
             if (!trust.downloadsBlocked && documentFullyActive(anchor.ownerDocument)
@@ -29433,6 +29445,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         SVG_GEOMETRY_LENGTH_CONTEXT = 10, SVG_GEOMETRY_CHAR_EXTENT = 11;
     const svgGetAttribute = Element.prototype.getAttribute;
     const svgSetAttribute = Element.prototype.setAttribute;
+    const svgSetAttributeNS = Element.prototype.setAttributeNS;
     function svgInterface(name, Base) {
         const C = {[name]: class extends Base {}}[name];
         svgWrappers[name] = C;
@@ -30599,10 +30612,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return state;
     }
     function svgAttr(state) {
-        return Reflect.apply(svgGetAttribute, state.element, [state.attribute]);
+        return reflectedValue(state.element, state.attribute);
     }
     function svgSetAttr(state, value) {
-        Reflect.apply(svgSetAttribute, state.element, [state.attribute, value]);
+        setReflectedValue(state.element, state.attribute, value);
     }
     function svgInitial(state) {
         return typeof state.initial === "function" ? state.initial(state.element) : state.initial;
@@ -30705,7 +30718,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return lower === "use-credentials" ? "use-credentials" : "anonymous";
         }
         if (value === null && state.xlink) {
-            const deprecated = Element.prototype.getAttributeNS.call(state.element, XLINK_NS, "href");
+            const deprecated = __dom_attr_ns(elementIdentity(state.element), "get", XLINK_NS, "href", null, null);
             if (deprecated !== null) return deprecated;
         }
         return value === null ? state.initial || "" : value;
@@ -30716,8 +30729,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const state = svgAnimatedSlot(this);
             value = domString(value);
             if (state.xlink && svgAttr(state) === null &&
-                Element.prototype.hasAttributeNS.call(state.element, XLINK_NS, "href")) {
-                Element.prototype.setAttributeNS.call(state.element, XLINK_NS, "xlink:href", value);
+                __dom_attr_ns(elementIdentity(state.element), "get", XLINK_NS, "href", null, null) !== null) {
+                messageApply(svgSetAttributeNS, state.element, [XLINK_NS, "xlink:href", value]);
                 return;
             }
             svgSetAttr(state, value);
@@ -31060,6 +31073,41 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         svgMembers(C, members);
     }
+    // SVG 2 #InterfaceSVGAElement includes HyperlinkElementUtils,
+    // preserving the animated href and target of SVGURIReference.
+    const svgAnchor = svgWrappers.SVGAElement;
+    installHyperlinkComponents(svgAnchor);
+    for (const name of ["download", "ping", "rel", "hreflang", "type"]) {
+        svgMembers(svgAnchor, {
+            get [name]() {
+                checkHyperlink(this, svgAnchor);
+                const raw = reflectedValue(this, name) || "";
+                return name === "ping" ? idlUSVString(raw) : raw;
+            },
+            set [name](value) {
+                checkHyperlink(this, svgAnchor);
+                setReflectedValue(this, name, name === "ping" ? idlUSVString(value) : idlDOMString(value));
+            },
+        });
+    }
+    svgMembers(svgAnchor, {
+        get referrerPolicy() {
+            checkHyperlink(this, svgAnchor);
+            return referrerPolicyAttributeState(this);
+        },
+        set referrerPolicy(value) {
+            checkHyperlink(this, svgAnchor);
+            setReflectedValue(this, "referrerpolicy", idlDOMString(value));
+        },
+        get relList() {
+            checkHyperlink(this, svgAnchor);
+            return relListFor(this, HYPERLINK_REL_SUPPORTED);
+        },
+        set relList(value) {
+            checkHyperlink(this, svgAnchor);
+            relListFor(this, HYPERLINK_REL_SUPPORTED).value = value;
+        },
+    });
     // Interface constants.
     svgConstants(g.SVGMarkerElement, {SVG_MARKERUNITS_UNKNOWN: 0, SVG_MARKERUNITS_USERSPACEONUSE: 1,
         SVG_MARKERUNITS_STROKEWIDTH: 2, SVG_MARKER_ORIENT_UNKNOWN: 0, SVG_MARKER_ORIENT_AUTO: 1,

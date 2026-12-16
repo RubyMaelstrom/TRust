@@ -67562,6 +67562,43 @@ mod tests {
     }
 
     #[test]
+    fn svg_link_components_update_the_active_href_and_keep_the_animated_wrapper() {
+        // SVG 2 #InterfaceSVGAElement, HTML #api-for-hyperlink-elements.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            const SVG="http://www.w3.org/2000/svg", X="http://www.w3.org/1999/xlink";
+            const a=document.createElementNS(SVG,"a"), href=a.href, list=a.relList;
+            const log=[href instanceof SVGAnimatedString,a.protocol,a.hostname];
+            a.pathname="absent";
+            log.push(a.hasAttributes());
+            a.setAttributeNS(X,"legacy:href","https://user@example.org:8443/a");
+            a.pathname="/b";a.search="q=1";
+            log.push(a.origin,a.username,a.href===href,href.baseVal,a.hasAttribute("href"),
+                a.getAttributeNodeNS(X,"href").prefix);
+            a.setAttribute("href","https://example.test/c");
+            a.hash="d";
+            log.push(a.getAttribute("href"),a.getAttributeNS(X,"href"));
+            a.setAttribute("href","");
+            log.push(href.baseVal);
+            a.removeAttribute("href");
+            log.push(href.baseVal);
+            a.referrerPolicy="ORIGIN"; a.relList="noopener noreferrer";
+            a.ping="a\ud800b"; a.download="file"; a.type="text/plain"; a.hreflang="en";
+            log.push(a.referrerPolicy,list===a.relList,list.supports("NOOPENER"),list.length,
+                a.ping,a.getAttribute("ping"),a.download,a.type,a.hreflang);
+            const getter=Object.getOwnPropertyDescriptor(SVGAElement.prototype,"hostname").get;
+            try { getter.call(document.createElement("a"));log.push("accepted") } catch(e){log.push(e.name)}
+            return log.join("|");
+        })()"##
+            ),
+            "true|:||false|https://example.org:8443|user|true|https://user@example.org:8443/b?q=1|false|legacy|https://example.test/c#d|https://user@example.org:8443/b?q=1||https://user@example.org:8443/b?q=1|origin|true|true|2|a�b|a�b|file|text/plain|en|TypeError"
+        );
+    }
+
+    #[test]
     fn hyperlink_url_components_update_href_with_url_setter_semantics() {
         // HTML §4.6.3 (HyperlinkElementUtils): component setters parse with the
         // URL state override and then update the href content attribute. SCM
