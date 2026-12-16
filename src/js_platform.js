@@ -2797,8 +2797,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const lists = privateSlots(), handlers = privateSlots();
         for (const slots of [lists, handlers])
             Object.defineProperty(slots, "delete", {value: WeakMap.prototype.delete});
-        return {__proto__: null, lists, handlers, captures: 0};
+        return {__proto__: null, lists, handlers, captures: 0, globals: 0};
     })();
+    // This is monotonic. A retained listener can outlive its iframe.
+    ++listenerAgent.globals;
     const LS = listenerAgent.lists;
     function getListenerMap(target) { return LS.get(target); }
     function setListenerMap(target, map) { return LS.set(target, map); }
@@ -3196,9 +3198,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // when absent so the "default passive value" can apply.
     // AbortSignal is the shared ABORT block's interface.
     function isAbortSignalObject(value) { return abortAPI.isSignal(value); }
+    const captureOff = {__proto__:null, capture:false, once:false, passive:null, signal:null, flattened:true};
+    const captureOn = {__proto__:null, capture:true, once:false, passive:null, signal:null, flattened:true};
     function lsOpts(options) {
         if (options === null || options === undefined || (typeof options !== "object" && typeof options !== "function"))
-            return { capture: !!options, once: false, passive: null, signal: null, flattened: true };
+            return options ? captureOn : captureOff;
         const capture = !!options.capture, once = !!options.once;
         const passiveValue = options.passive, signalValue = options.signal;
         const passive = passiveValue === undefined ? null : !!passiveValue;
@@ -3208,7 +3212,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 throw new TypeError("AddEventListenerOptions.signal must be an AbortSignal");
             signal = signalValue;
         }
-        return { capture, once, passive, signal, flattened: true };
+        return { __proto__:null, capture, once, passive, signal, flattened:true };
     }
     // DOM #default-passive-value: touchstart, touchmove, wheel and
     // mousewheel listeners on a Window, or on a node whose document, document
@@ -3220,8 +3224,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const document = target.nodeType === 9 ? target : target.ownerDocument;
         return !!document && (target === document || target === document.documentElement || target === document.body);
     }
-    // The one "add an event listener" implementation (DOM §2.7), shared by
-    // EventTarget.prototype and the window's bound wrappers. Dedup is by
+    // DOM §2.7, shared by all EventTargets including the global. Dedup is by
     // (callback, capture) — a re-add with different once/passive is ignored,
     // per spec. An already-aborted signal means never add; a live signal
     // removes the listener when it aborts.
@@ -3249,7 +3252,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const realm=listenerRealm(callback);
         return realm && realm!==g ? trustOf(realm) || null : null;
     }
-    function addL(target, type, fn, options) {
+    function listenerOwner(callback) {
+        if (listenerAgent.globals === 1) return null;
+        const realm = listenerRealm(callback, true);
+        return realm && realm !== g ? trustOf(realm) || null : null;
+    }
+    function addL(target, type, fn, options, handler = null, source = g) {
         if (fn === null || (typeof fn !== "function" && typeof fn !== "object")) return;
         const o = options && options.flattened ? options : lsOpts(options);
         if (o.signal && abortAPI.aborted(o.signal)) return;
@@ -3259,7 +3267,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Remember the document whose global was current when the
         // listener was registered; dispatch restores that document before
         // invoking the callback.
-        const entry = { fn: fn, owner:foreignListenerOwner(fn), invoke:invokeEventListener, capture: o.capture, once: o.once, removed: false,
+        const entry = { fn, handler, source, owner:handler ? null : listenerOwner(fn),
+                        invoke:invokeEventListener, capture:o.capture, once:o.once, removed:false,
                         passive: o.passive === null ? defaultPassiveValue(t, target) : o.passive,
                         frame: trust.__activeFrame || null };
         if (t === "wheel" && !entry.passive) {
@@ -3308,7 +3317,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // to false. Keep that bit in an unexposed WeakSet so page code cannot forge
     // trusted input by passing a non-standard constructor option or assigning
     // to the readonly `isTrusted` attribute.
-    const trustedEvents = new WeakSet();
+    const trustedEvents = internalsFor(internalSlots).trustedEvents ||= new WeakSet();
     const trustedEventHas = WeakSet.prototype.has, trustedEventAdd = WeakSet.prototype.add;
     const trustedEventDelete = WeakSet.prototype.delete;
     // DOM §2.7 gives every EventTarget an internal "get the parent"
@@ -3319,7 +3328,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // DOM's dispatch algorithm has one legacy exception-reporting output used
     // exclusively by IndexedDB. Listener exceptions remain reported normally,
     // while this unexposed flag lets IndexedDB abort the associated transaction.
-    const eventsWithListenerExceptions = new WeakSet();
+    const eventsWithListenerExceptions = internalsFor(internalSlots).eventsWithListenerExceptions ||= new WeakSet();
     const pointerEventSlots = g.__pointer_event_slots(new WeakMap());
     delete g.__pointer_event_slots;
     const nativeMouseConstruction = {};
@@ -3367,8 +3376,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function isWindowObject(value) { return value === g || !!windowMessageState(value); }
     function isEventTargetObject(value) {
-        return value !== null && (typeof value === "object" || typeof value === "function") &&
-            (value instanceof EventTarget || nodeIds.get(value) !== undefined || isWindowObject(value));
+        if (value === g || nodeIds.get(value) !== undefined) return true;
+        const slots = internalsOf(value);
+        return !!(slots.eventTargetOwner || slots.attrNode || windowMessageState(value));
+    }
+    // Web IDL #dfn-create-operation-function. Nullish receivers use
+    // the operation's global, which implements EventTarget.
+    function eventTargetReceiver(value) {
+        if (value === g || value === null || value === undefined) return g;
+        if (nodeIds.get(value) !== undefined) return value;
+        const slots = internalsOf(value);
+        if (slots.eventTargetOwner || slots.attrNode) return value;
+        const window = windowMessageState(value);
+        if (!window) throw new ReceiverTypeError("Expected EventTarget");
+        if (!sameOriginDomain(window, messageWindowState))
+            throw new DOMException("Cross-origin Window access", "SecurityError");
+        return window.window;
     }
     const idlWindow = idlImplements("Window", isWindowObject);
     const idlEventTarget = idlImplements("EventTarget", isEventTargetObject);
@@ -3408,49 +3431,59 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // required member; `ABSENT` leaves an `any` member without a default
     // at its attribute's initial value.
     const REQUIRED = {}, ABSENT = {};
-    const eventDictionaries = new Map();
-    const eventAttributeDefaults = new Map();
-    // Platform conversion paths never use the author-modifiable array
-    // iteration protocol or Array.prototype methods.
-    function eventInterfaceChain(C) {
-        const reversed = [];
-        for (let current = C; current && current !== Function.prototype; current = Object.getPrototypeOf(current))
-            if (eventDictionaries.has(current)) listAppend(reversed, current);
-        const chain = [];
-        for (let i = reversed.length - 1; i >= 0; i--) listAppend(chain, reversed[i]);
-        return chain;
+    const eventDictionaries = privateSlots(), eventChains = privateSlots();
+    const eventNames = internalsFor(internalSlots).eventNames ||= privateSlots();
+    // Web IDL #es-interfaces. Install the real inheritance chain once.
+    // A changed prototype or an unrelated newTarget cannot grant the
+    // event additional initialized dictionaries. Foreign Window getters
+    // accept exactly the same interfaces.
+    function registerEventDictionary(C, levels, name = C.name) {
+        eventDictionaries.set(C, levels);
+        eventNames.set(C, name);
+        const base = eventChains.get(Object.getPrototypeOf(C));
+        eventChains.set(C, base ? [...base, C] : [C]);
     }
-    function convertEventInit(chain, init, name) {
-        if (init !== undefined && init !== null && typeof init !== "object" && typeof init !== "function")
-            throw new TypeError(name + "Init must be a dictionary");
-        const members = Object.create(null);
-        for (let c = 0; c < chain.length; c++) {
-            const levels = eventDictionaries.get(chain[c]);
-            for (let l = 0; l < levels.length; l++) {
-                const level = levels[l];
-                for (let m = 0; m < level.length; m++) {
-                    const member = level[m][0], convert = level[m][1], fallback = level[m][2];
-                    const value = init === undefined || init === null ? undefined : init[member];
-                    if (value === undefined) {
-                        if (fallback === REQUIRED) throw new TypeError(name + "Init requires " + member);
-                        if (fallback !== ABSENT) members[member] = fallback;
-                    } else members[member] = convert(value);
-                }
+    function hasEventInterface(record, C) {
+        const chain = record.eventChain;
+        if (!chain) return false;
+        const name = eventNames.get(C);
+        for (let i = 0; i < chain.length; ++i)
+            if (chain[i] === C || name !== undefined && eventNames.get(chain[i]) === name) return true;
+        return false;
+    }
+    function convertEventLevel(C, init, members) {
+        const levels = eventDictionaries.get(C);
+        for (let l = 0; l < levels.length; l++) {
+            const level = levels[l];
+            for (let m = 0; m < level.length; m++) {
+                const key = level[m][0], convert = level[m][1], fallback = level[m][2];
+                const value = init === undefined || init === null ? undefined : init[key];
+                if (value === undefined) {
+                    if (fallback === REQUIRED)
+                        throw new ReceiverTypeError(eventNames.get(C) + "Init requires " + key);
+                    if (fallback !== ABSENT) members[key] = fallback;
+                } else members[key] = convert(value);
             }
         }
-        return members;
+    }
+    function extendEvent(event, C, init) {
+        const record = eventRecord(event);
+        convertEventLevel(C, init, record.eventMembers);
+        record.eventChain = eventChains.get(C);
+        if (record.eventMembers.relatedTarget !== undefined)
+            record.eventRelatedTarget = record.eventMembers.relatedTarget;
     }
     // DOM #concept-event: the event's flags and attributes are internal
     // slots; interface members live in `members`. `chain` lists the
     // implemented event interfaces for the attribute getters' brand checks.
     function eventRecord(event) {
         const record = internalsOf(event);
-        if (record.eventInitialized === undefined) throw new TypeError("Illegal invocation");
+        if (record.eventInitialized === undefined) throw new ReceiverTypeError("Illegal invocation");
         return record;
     }
     function eventMembers(event, C) {
         const record = internalsOf(event);
-        if (!record.eventChain || record.eventChain.indexOf(C) < 0) throw new TypeError("Illegal invocation");
+        if (!hasEventInterface(record, C)) throw new ReceiverTypeError("Illegal invocation");
         return record.eventMembers;
     }
     // DOM #inner-event-creation-steps, shared by the constructors and by the
@@ -3481,13 +3514,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return record;
     }
     const eventDefine = Object.defineProperty;
-    const eventTrustedGetter = {get isTrusted() { return messageApply(trustedEventHas, trustedEvents, [this]); }};
+    const eventTrustedGetter = {get isTrusted() {
+        eventRecord(this);
+        return messageApply(trustedEventHas, trustedEvents, [this]);
+    }};
     const getEventTrusted = Object.getOwnPropertyDescriptor(eventTrustedGetter, "isTrusted").get;
     // DOM #concept-event-create for a UA-created event, without converting a
     // JavaScript dictionary: `init` holds already-typed member values.
     function createPlatformEvent(C, type, init) {
         const event = Object.create(C.prototype);
-        const chain = eventInterfaceChain(C);
+        const chain = eventChains.get(C);
         const members = Object.create(null);
         for (let c = 0; c < chain.length; c++) {
             const levels = eventDictionaries.get(chain[c]);
@@ -3519,7 +3555,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function createTrustedEvent(C, type, opts) {
         const ev = C === PointerEvent ? createPlatformPointerEvent(type, opts)
             : C === MouseEvent ? createPlatformMouseEvent(type, opts, MouseEvent.prototype)
-            : eventDictionaries.has(C) ? createPlatformEvent(C, type, opts)
+            : eventDictionaries.get(C) ? createPlatformEvent(C, type, opts)
             : C === MessageEvent ? htmlEventsAPI.platformMessageEvent(type, opts) : new C(type, opts);
         messageApply(trustedEventAdd, trustedEvents, [ev]);
         if (ev instanceof MouseEvent && opts && opts.pageX !== undefined) {
@@ -3538,9 +3574,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         constructor(type, eventInitDict = undefined) {
             if (arguments.length < 1) throw new TypeError("Event constructor requires a type");
             type = idlDOMString(type);
-            const chain = eventInterfaceChain(new.target);
-            const members = convertEventInit(chain, eventInitDict, chain[chain.length - 1].name);
-            initializeEventRecord(this, type, members, chain);
+            if (eventInitDict != null && typeof eventInitDict !== "object" && typeof eventInitDict !== "function")
+                throw new ReceiverTypeError("EventInit must be a dictionary");
+            const members = {__proto__:null};
+            convertEventLevel(Event, eventInitDict, members);
+            initializeEventRecord(this, type, members, eventChains.get(Event));
         }
         get type() { return eventRecord(this).eventType; }
         // DOM #dom-event-composedpath: non-empty only during dispatch, ordered
@@ -3607,7 +3645,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         record.eventBubbles = bubbles;
         record.eventCancelable = cancelable;
     }
-    eventDictionaries.set(Event, [[["bubbles", idlBoolean, false], ["cancelable", idlBoolean, false],
+    registerEventDictionary(Event, [[["bubbles", idlBoolean, false], ["cancelable", idlBoolean, false],
         ["composed", idlBoolean, false]]]);
     // Event-phase constants (DOM §2.2), on the interface object AND the
     // prototype per Web IDL #es-constants.
@@ -3660,6 +3698,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 
     // DOM §2.4 #interface-customevent.
     class CustomEvent extends Event {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("CustomEvent requires a type");
+            super(type, init);
+            extendEvent(this, CustomEvent, init);
+        }
         get detail() { return eventMembers(this, CustomEvent).detail; }
         initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
             const record = eventRecord(this);
@@ -3671,18 +3714,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             record.eventMembers.detail = detail;
         }
     }
-    eventDictionaries.set(CustomEvent, [[["detail", idlAny, null]]]);
+    registerEventDictionary(CustomEvent, [[["detail", idlAny, null]]]);
     enumerableMembers(CustomEvent);
     // UI Events #interface-uievent and the legacy `which` supplement.
     class UIEvent extends Event {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("UIEvent requires a type");
+            super(type, init);
+            extendEvent(this, UIEvent, init);
+        }
         get view() { return eventMembers(this, UIEvent).view; }
         get detail() { return eventMembers(this, UIEvent).detail; }
         // UI Events #dom-uievent-which: button + 1 for a MouseEvent, keyCode
         // for a KeyboardEvent, otherwise the initialized value.
         get which() {
-            const members = eventMembers(this, UIEvent), chain = internalsOf(this).eventChain;
-            if (chain.indexOf(MouseEvent) >= 0) return members.button + 1;
-            if (chain.indexOf(KeyboardEvent) >= 0) return members.keyCode;
+            const members = eventMembers(this, UIEvent), record = internalsOf(this);
+            if (hasEventInterface(record, MouseEvent)) return members.button + 1;
+            if (hasEventInterface(record, KeyboardEvent)) return members.keyCode;
             return members.which;
         }
         // UI Events #dom-uievent-inituievent.
@@ -3707,7 +3755,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const owner = trustOf(caller);
             return owner ? owner.windowProxyFor(view) : view;
         }, "get view", 0)});
-    eventDictionaries.set(UIEvent, [[["detail", idlLong, 0], ["view", idlNullable(idlWindow), null],
+    registerEventDictionary(UIEvent, [[["detail", idlLong, 0], ["view", idlNullable(idlWindow), null],
         ["which", idlUnsignedLong, 0]]]);
     enumerableMembers(UIEvent);
     // UI Events #dictdef-eventmodifierinit: the modifier members of mouse,
@@ -3805,7 +3853,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // (#extensions-to-the-mouseevent-interface) and Pointer Lock's movement.
     class MouseEvent extends UIEvent {
         constructor(type, eventInitDict = undefined, internal = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("MouseEvent requires a type");
             super(type, eventInitDict);
+            extendEvent(this, MouseEvent, eventInitDict);
             // PointerEvent installs the complete inherited slots itself.
             if (internal === nativeMouseConstruction && new.target === PointerEvent) return;
             messageApply(messageWeakSet, pointerEventSlots, [this,
@@ -3870,7 +3920,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
     }
-    eventDictionaries.set(MouseEvent, [MODIFIER_MEMBERS, [["button", idlShort, 0],
+    registerEventDictionary(MouseEvent, [MODIFIER_MEMBERS, [["button", idlShort, 0],
         ["buttons", idlUnsignedShort, 0], ["clientX", idlDouble, 0], ["clientY", idlDouble, 0],
         ["movementX", idlDouble, 0], ["movementY", idlDouble, 0],
         ["relatedTarget", idlNullable(idlEventTarget), null], ["screenX", idlDouble, 0],
@@ -4125,25 +4175,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // UI Events #interface-wheelevent.
     class WheelEvent extends MouseEvent {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("WheelEvent requires a type");
+            super(type, init);
+            extendEvent(this, WheelEvent, init);
+        }
         get deltaX() { return eventMembers(this, WheelEvent).deltaX; }
         get deltaY() { return eventMembers(this, WheelEvent).deltaY; }
         get deltaZ() { return eventMembers(this, WheelEvent).deltaZ; }
         get deltaMode() { return eventMembers(this, WheelEvent).deltaMode; }
     }
-    eventDictionaries.set(WheelEvent, [[["deltaMode", idlUnsignedLong, 0], ["deltaX", idlDouble, 0],
+    registerEventDictionary(WheelEvent, [[["deltaMode", idlUnsignedLong, 0], ["deltaX", idlDouble, 0],
         ["deltaY", idlDouble, 0], ["deltaZ", idlDouble, 0]]]);
     eventConstants(WheelEvent, [["DOM_DELTA_PIXEL", 0], ["DOM_DELTA_LINE", 1], ["DOM_DELTA_PAGE", 2]]);
     enumerableMembers(WheelEvent);
     // HTML #the-dragevent-interface.
     class DragEvent extends MouseEvent {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("DragEvent requires a type");
+            super(type, init);
+            extendEvent(this, DragEvent, init);
+        }
         get dataTransfer() { return eventMembers(this, DragEvent).dataTransfer; }
     }
-    eventDictionaries.set(DragEvent, [[["dataTransfer", idlNullable(idlDataTransfer), null]]]);
+    registerEventDictionary(DragEvent, [[["dataTransfer", idlNullable(idlDataTransfer), null]]]);
     enumerableMembers(DragEvent);
     // UI Events #interface-keyboardevent, with the legacy charCode/keyCode.
     class KeyboardEvent extends UIEvent {
         constructor(type, eventInitDict = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("KeyboardEvent requires a type");
             super(type, eventInitDict);
+            extendEvent(this, KeyboardEvent, eventInitDict);
             messageApply(messageWeakSet, pointerEventSlots, [this,
                 modifierStateRecord(internalsOf(this).eventMembers, "keyboard")]);
         }
@@ -4177,7 +4239,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (state) state.modifiers = (members.shiftKey?1:0)|(members.ctrlKey?2:0)|(members.altKey?4:0)|(members.metaKey?8:0);
         }
     }
-    eventDictionaries.set(KeyboardEvent, [MODIFIER_MEMBERS, [["charCode", idlUnsignedLong, 0],
+    registerEventDictionary(KeyboardEvent, [MODIFIER_MEMBERS, [["charCode", idlUnsignedLong, 0],
         ["code", idlDOMString, ""], ["isComposing", idlBoolean, false], ["key", idlDOMString, ""],
         ["keyCode", idlUnsignedLong, 0], ["location", idlUnsignedLong, 0], ["repeat", idlBoolean, false]]]);
     eventConstants(KeyboardEvent, [["DOM_KEY_LOCATION_STANDARD", 0], ["DOM_KEY_LOCATION_LEFT", 1],
@@ -4185,9 +4247,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     enumerableMembers(KeyboardEvent);
     // UI Events #interface-focusevent.
     class FocusEvent extends UIEvent {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("FocusEvent requires a type");
+            super(type, init);
+            extendEvent(this, FocusEvent, init);
+        }
         get relatedTarget() { eventMembers(this, FocusEvent); return eventRecord(this).eventRelatedTarget; }
     }
-    eventDictionaries.set(FocusEvent, [[["relatedTarget", idlNullable(idlEventTarget), null]]]);
+    registerEventDictionary(FocusEvent, [[["relatedTarget", idlNullable(idlEventTarget), null]]]);
     enumerableMembers(FocusEvent);
     // UI Events #interface-inputevent and Input Events 2 #interface-InputEvent.
     const idlStaticRange = idlImplements("StaticRange", (value) => {
@@ -4195,6 +4262,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return !!state && !state.live;
     });
     class InputEvent extends UIEvent {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("InputEvent requires a type");
+            super(type, init);
+            extendEvent(this, InputEvent, init);
+        }
         get data() { return eventMembers(this, InputEvent).data; }
         get isComposing() { return eventMembers(this, InputEvent).isComposing; }
         get inputType() { return eventMembers(this, InputEvent).inputType; }
@@ -4204,12 +4276,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // agent's editing operation will affect.
         getTargetRanges() { return copyList(eventMembers(this, InputEvent).targetRanges); }
     }
-    eventDictionaries.set(InputEvent, [[["data", idlNullable(idlDOMString), null],
+    registerEventDictionary(InputEvent, [[["data", idlNullable(idlDOMString), null],
         ["dataTransfer", idlNullable(idlDataTransfer), null], ["inputType", idlDOMString, ""],
         ["isComposing", idlBoolean, false], ["targetRanges", idlSequence(idlStaticRange), []]]]);
     enumerableMembers(InputEvent);
     // UI Events #interface-compositionevent.
     class CompositionEvent extends UIEvent {
+        constructor(type, init = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("CompositionEvent requires a type");
+            super(type, init);
+            extendEvent(this, CompositionEvent, init);
+        }
         get data() { return eventMembers(this, CompositionEvent).data; }
         initCompositionEvent(typeArg, bubblesArg = false, cancelableArg = false, viewArg = null, dataArg = "") {
             const record = eventRecord(this);
@@ -4223,15 +4300,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             members.view = viewArg; members.data = dataArg;
         }
     }
-    eventDictionaries.set(CompositionEvent, [[["data", idlDOMString, ""]]]);
+    registerEventDictionary(CompositionEvent, [[["data", idlDOMString, ""]]]);
     enumerableMembers(CompositionEvent);
     // UI Events #legacy-textevent-events: TextEvent has no constructor; it
     // is created by createEvent("TextEvent") and initTextEvent().
     const TEXT_EVENT_TOKEN = {};
     class TextEvent extends UIEvent {
-        constructor(token) {
+        constructor(token = undefined) {
             if (token !== TEXT_EVENT_TOKEN) throw new TypeError("Illegal constructor");
             super("");
+            extendEvent(this, TextEvent, undefined);
         }
         get data() { return eventMembers(this, TextEvent).data; }
         initTextEvent(type, bubbles = false, cancelable = false, view = null, data = "undefined") {
@@ -4246,7 +4324,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             members.view = view; members.data = data;
         }
     }
-    eventDictionaries.set(TextEvent, [[["data", idlDOMString, ""]]]);
+    registerEventDictionary(TextEvent, [[["data", idlDOMString, ""]]]);
     enumerableMembers(TextEvent);
     // Touch Events #touch-interface / #touchlist-interface /
     // #touchevent-interface (local w3c/touch-events).
@@ -4319,7 +4397,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const idlTouch = idlImplements("Touch", (value) => !!internalsOf(value).touch);
     class TouchEvent extends UIEvent {
         constructor(type, eventInitDict = undefined) {
+            if (!arguments.length) throw new ReceiverTypeError("TouchEvent requires a type");
             super(type, eventInitDict);
+            extendEvent(this, TouchEvent, eventInitDict);
             const members = internalsOf(this).eventMembers;
             members.touches = createTouchList(members.touches);
             members.targetTouches = createTouchList(members.targetTouches);
@@ -4335,14 +4415,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get shiftKey() { return eventMembers(this, TouchEvent).shiftKey; }
         getModifierState(key) { return eventModifierState(this, key, "keyboard", arguments.length); }
     }
-    eventDictionaries.set(TouchEvent, [MODIFIER_MEMBERS, [["changedTouches", idlSequence(idlTouch), []],
+    registerEventDictionary(TouchEvent, [MODIFIER_MEMBERS, [["changedTouches", idlSequence(idlTouch), []],
         ["targetTouches", idlSequence(idlTouch), []], ["touches", idlSequence(idlTouch), []]]]);
     enumerableMembers(TouchEvent);
     // Define an event interface whose members are readonly attributes
     // initialized from its dictionary (DOM #constructing-events).
     function simpleEvent(name, Base, members) {
-        const C = {[name]: class extends Base {}}[name];
-        eventDictionaries.set(C, [members.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)]);
+        const required = members.some(member => member[2] === REQUIRED) ? 2 : 1;
+        const C = {[name]: class extends Base {
+            constructor(type, init = undefined) {
+                if (arguments.length < required) throw new ReceiverTypeError("Missing " + name + " argument");
+                super(type, init);
+                extendEvent(this, C, init);
+            }
+        }}[name];
+        if (required === 2) eventDefine(C, "length", {value:2});
+        registerEventDictionary(C, [members.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)], name);
         eventAttributes(C, members.map((member) => member[0]));
         return C;
     }
@@ -4712,6 +4800,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         constructor(type, init = undefined) {
             if (!arguments.length) throw new TypeError("StorageEvent requires a type");
             super(type, init);
+            extendEvent(this, StorageEvent, init);
         }
         get key() { return eventMembers(this, StorageEvent).key; }
         get oldValue() { return eventMembers(this, StorageEvent).oldValue; }
@@ -4735,7 +4824,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     const idlStorage = idlImplements("Storage", (value) => !!g.Storage && value instanceof g.Storage);
-    eventDictionaries.set(StorageEvent, [[["key", idlNullable(idlDOMString), null],
+    registerEventDictionary(StorageEvent, [[["key", idlNullable(idlDOMString), null],
         ["newValue", idlNullable(idlDOMString), null], ["oldValue", idlNullable(idlDOMString), null],
         ["storageArea", idlNullable(idlStorage), null], ["url", idlUSVString, ""]]]);
     enumerableMembers(StorageEvent);
@@ -4756,19 +4845,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // initially the empty string and returns the last value set.
     const BEFORE_UNLOAD_TOKEN = {};
     class BeforeUnloadEvent extends Event {
-        constructor(token) {
+        constructor(token = undefined) {
             if (token !== BEFORE_UNLOAD_TOKEN) throw new TypeError("Illegal constructor");
             super("");
+            extendEvent(this, BeforeUnloadEvent, undefined);
         }
         get returnValue() { return eventMembers(this, BeforeUnloadEvent).returnValue; }
         set returnValue(value) { eventMembers(this, BeforeUnloadEvent).returnValue = idlDOMString(value); }
     }
-    eventDictionaries.set(BeforeUnloadEvent, [[["returnValue", idlDOMString, ""]]]);
+    registerEventDictionary(BeforeUnloadEvent, [[["returnValue", idlDOMString, ""]]]);
     enumerableMembers(BeforeUnloadEvent);
     // DOM #dom-document-createevent's interface table. The created event's
     // initialized flag is unset until initEvent() (or a legacy init method).
     const EVENT_INTERFACES = {
-        beforeunloadevent: BeforeUnloadEvent, compositionevent: CompositionEvent, customevent: CustomEvent,
+        __proto__:null, beforeunloadevent: BeforeUnloadEvent, compositionevent: CompositionEvent, customevent: CustomEvent,
         dragevent: DragEvent, event: Event, events: Event, focusevent: FocusEvent,
         hashchangeevent: HashChangeEvent, htmlevents: Event, keyboardevent: KeyboardEvent,
         messageevent: MessageEvent, mouseevent: MouseEvent, mouseevents: MouseEvent,
@@ -4958,7 +5048,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const listener = function (event) { return eventHandlerProcessing(target, name, event); };
         record.listener = listener;
         record.frame = trust.__activeFrame || null;
-        addL(target, eventHandlerType(name), listener, false);
+        addL(target, eventHandlerType(name), listener, false, record);
     }
     // HTML #event-handler-attributes: the IDL attribute setter. Web IDL
     // [LegacyTreatNonObjectAsNull]: a non-object value is null.
@@ -5065,19 +5155,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const currentTarget = slots.eventCurrentTarget;
         const special = htmlEventsAPI.isErrorEvent(event) && slots.eventType === "error" &&
             isWindowObject(currentTarget);
-        const owner=foreignListenerOwner(callback);
-        const receiver=owner && currentTarget===g ? owner.windowProxyFor(currentTarget) : currentTarget;
-        const swap=owner && !slots.invocationInShadowTree;
-        const previous=swap ? owner.swapCurrentEvent(event) : null;
-        let returnValue;
-        try {
-            returnValue = special
-                ? invokeCallback(callback, receiver, [event.message, event.filename, event.lineno, event.colno, event.error], g)
-                : invokeCallback(callback, receiver, [event], g);
-        } finally {
-            if (swap) owner.swapCurrentEvent(previous);
-        }
-        if (slots.eventChain.indexOf(BeforeUnloadEvent) >= 0 && slots.eventType === "beforeunload") {
+        const owner = listenerOwner(callback);
+        if (owner && !owner.listenerActive()) return;
+        const receiver = owner && currentTarget === g ? owner.windowProxyFor(currentTarget) : currentTarget;
+        const returnValue = special
+            ? invokeCallback(callback, receiver, [event.message, event.filename, event.lineno, event.colno, event.error], g)
+            : invokeCallback(callback, receiver, [event], g);
+        if (hasEventInterface(slots, BeforeUnloadEvent) && slots.eventType === "beforeunload") {
             // OnBeforeUnloadEventHandler returns DOMString?.
             if (returnValue === null || returnValue === undefined) return;
             const text = idlDOMString(returnValue);
@@ -5155,48 +5239,79 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         reportException(e, "reportError");
     } }.reportError;
     // HTML #dom-window-event: the Window's current event.
-    let windowCurrentEvent = undefined;
+    let windowCurrentEvent;
     trust.swapCurrentEvent = function(event) {
         const previous=windowCurrentEvent;
         windowCurrentEvent=event;
         return previous;
     };
-    Object.defineProperty(g, "event", {configurable: true, enumerable: false,
-        get: { event() { return windowCurrentEvent; } }.event,
+    trust.currentWindowEvent = () => windowCurrentEvent;
+    function targetWindow(value) {
+        if (value === g || value === null || value === undefined) return g;
+        const state = windowMessageState(value);
+        if (!state) throw new ReceiverTypeError("Expected Window");
+        if (!sameOriginDomain(state, messageWindowState))
+            throw new DOMException("Cross-origin Window access", "SecurityError");
+        return state.window;
+    }
+    Object.defineProperty(g, "event", {configurable: true, enumerable: true,
+        get: Object.getOwnPropertyDescriptor({get event() {
+            return trustOf(targetWindow(this)).currentWindowEvent();
+        }}, "event").get,
         // [Replaceable].
-        set: { event(value) { Object.defineProperty(g, "event", {value, writable: true, enumerable: false, configurable: true}); } }.event});
-    // DOM #concept-event-listener-inner-invoke for one listener (or the
-    // implicitly activated handler): the Window's current event, the
-    // passive flag, exception reporting.
-    function invokeEventListener(cur, ev, eventSlots, callback, passive, frame, owner = null) {
-        const changeCurrent = !eventSlots.invocationInShadowTree;
-        let previousEvent;
-        if (changeCurrent) {
-            if (owner) previousEvent=owner.swapCurrentEvent(ev);
-            else {previousEvent=windowCurrentEvent;windowCurrentEvent=ev;}
+        set: Object.getOwnPropertyDescriptor({set event(value) {
+            eventDefine(targetWindow(this), "event", {value,writable:true,enumerable:true,configurable:true});
+        }}, "event").set});
+    // DOM #concept-event-listener-inner-invoke. Check both globals
+    // for each invocation, after once removal. A preceding listener
+    // can move the target into a different document or remove a frame.
+    trust.listenerActive = () => !internalsOf(g.document).destroyed &&
+        (!realmRootFrame || documentFullyActive(g.document));
+    function targetListenerGlobal(target) {
+        if (target === g) return trust;
+        const slots = internalsOf(target);
+        if (slots.eventTargetOwner) return slots.eventTargetOwner;
+        if (nodeIds.get(target) !== undefined || slots.attrNode) {
+            const doc = slots.attrNode ? attrState(target).document : nodeDocumentOf(target);
+            const realm = internalsOf(doc).documentRealm;
+            return realm && realm !== g ? trustOf(realm) || trust : trust;
         }
+        return trustOf(target) || trust;
+    }
+    // Web IDL #call-a-user-objects-operation. Lookup and errors
+    // belong to the callback object, even if its handleEvent method
+    // or the code that registered the listener came from another Realm.
+    trust.callListener = function (callback, receiver, ev, source) {
+        if (typeof callback === "function") return invokeCallback(callback, receiver, [ev], source);
+        const handleEvent = callback.handleEvent;
+        if (typeof handleEvent !== "function")
+            throw new ReceiverTypeError("The listener's handleEvent is not callable");
+        return invokeCallback(handleEvent, callback, [ev], source);
+    };
+    trust.reportListenerError = (error, type) => reportException(error, type + " handler");
+    function invokeEventListener(cur, ev, eventSlots, callback, passive, frame, owner = null, handler = null, source = g) {
+        const target = listenerAgent.globals === 1 ? trust : targetListenerGlobal(cur);
+        if (!target.listenerActive()) return;
+        // HTML #the-event-handler-processing-algorithm obtains the
+        // current callback when the stable handler listener runs.
+        if (handler && typeof handler.value === "function") owner = listenerOwner(handler.value);
+        const listener = owner || trust;
+        if (listener !== target && !listener.listenerActive()) return;
+        const changeCurrent = !eventSlots.invocationInShadowTree;
+        const previous = changeCurrent ? listener.swapCurrentEvent(ev) : undefined;
         if (passive) eventSlots.eventPassive = true;
         try {
-            runInFrame(frame, () => {
-                if (typeof callback === "function") {
-                    const receiver=owner && cur===g ? owner.windowProxyFor(cur) : cur;
-                    invokeCallback(callback, receiver, [ev], g);
-                }
-                else {
-                    const handleEvent = callback.handleEvent;
-                    if (typeof handleEvent !== "function") throw new TypeError("The listener's handleEvent is not callable");
-                    invokeCallback(handleEvent, callback, [ev], g);
-                }
-            });
-        }
-        catch (e) {
-            eventsWithListenerExceptions.add(ev);
-            reportException(e, eventSlots.eventType + " handler");
-        }
-        eventSlots.eventPassive = false;
-        if (changeCurrent) {
-            if (owner) owner.swapCurrentEvent(previousEvent);
-            else windowCurrentEvent=previousEvent;
+            const receiver = owner && cur === g ? owner.windowProxyFor(cur) : cur;
+            if (frame === trust.__activeFrame) {
+                if (typeof callback === "function" && !owner) invokeCallback(callback, receiver, [ev], source);
+                else listener.callListener(callback, receiver, ev, source);
+            } else runInFrame(frame, () => listener.callListener(callback, receiver, ev, source));
+        } catch (e) {
+            messageApply(trustedEventAdd, eventsWithListenerExceptions, [ev]);
+            listener.reportListenerError(e, eventSlots.eventType);
+        } finally {
+            eventSlots.eventPassive = false;
+            if (changeCurrent) listener.swapCurrentEvent(previous);
         }
     }
     // DOM #concept-event-listener-inner-invoke. The listener pass is distinct
@@ -5227,7 +5342,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const implicit = name && implicitEventHandler(cur, name);
             if (implicit) {
                 invokeEventListener(cur, ev, eventSlots,
-                    function (event) { return eventHandlerProcessing(cur, name, event); }, false, implicit.frame);
+                    function (event) { return eventHandlerProcessing(cur, name, event); }, false, implicit.frame, null, implicit);
                 if (eventSlots.stopNow) return;
             }
         }
@@ -5242,7 +5357,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (cur === g && eventSlots.windowTargetSet && entry.frame !== eventSlots.frameTarget) continue;
             if (entry.capture !== capture) continue;
             if (entry.once) removeL(cur, type, entry.fn, { capture: entry.capture });
-            entry.invoke(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame, entry.owner);
+            entry.invoke(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame, entry.owner, entry.handler, entry.source);
             if (eventSlots.stopNow) break;
         }
     }
@@ -5320,7 +5435,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const targetOverride = legacyTargetOverride ? g.document : target;
         // DOM #concept-event-dispatch step 1: set event's dispatch flag.
         eventSlots.eventDispatching = true;
-        eventsWithListenerExceptions.delete(ev);
+        messageApply(trustedEventDelete, eventsWithListenerExceptions, [ev]);
         // Each browsing context owns a distinct Window/EventTarget. TRust
         // currently multiplexes those Window objects through one engine global,
         // so retain the active nested navigable as part of the logical target.
@@ -9706,33 +9821,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // (`lsFor`/`dispatch` are hoisted function declarations, defined above.)
     // DOM #dom-eventtarget-eventtarget: EventTarget is constructible.
     class EventTarget {
-        // DOM #dom-eventtarget-addeventlistener: `callback` is a nullable
-        // EventListener callback interface — functions AND `{ handleEvent }`
-        // objects (Lit's EventParts register themselves) — and a primitive
-        // is a TypeError. `addL` honors the flattened options.
-        addEventListener(type, fn, options) {
-            if (arguments.length < 2) throw new TypeError("addEventListener requires 2 arguments");
-            type = idlDOMString(type);
-            fn = eventListenerArgument(fn);
-            const flat = lsOpts(options);
-            if (fn === null) return;
-            addL(this, type, fn, flat);
-            // A per-element `scroll` listener (an inner-scroll region's un-pin
-            // handler) keeps the page resident so the wheel write-back can
-            // fire it (see `trust.hasScrollWork`). Window/document scroll is
-            // tracked separately via the listener map.
-            if (type === "scroll" && this !== g.document)
-                activeWindowState().hasElementScrollListener = true;
-        }
-        removeEventListener(type, fn, options) {
+        constructor() { internalsFor(this).eventTargetOwner = trust; }
+        removeEventListener(type, fn, options = undefined) {
+            const target = eventTargetReceiver(this);
             if (arguments.length < 2) throw new TypeError("removeEventListener requires 2 arguments");
             type = idlDOMString(type);
             fn = eventListenerArgument(fn);
-            const flat = lsOpts(options);
-            if (fn !== null) removeL(this, type, fn, flat);
+            // DOM #concept-flatten-options: EventListenerOptions
+            // contains only capture. No once, passive or signal reads.
+            const capture = options !== null && (typeof options === "object" || typeof options === "function")
+                ? !!options.capture : !!options;
+            if (fn !== null) removeL(target, type, fn, capture ? captureOn : captureOff);
         }
-        dispatchEvent(ev) { return dispatchEventSteps(this, ev, arguments.length); }
+        dispatchEvent(ev) { return dispatchEventSteps(eventTargetReceiver(this), ev, arguments.length); }
     }
+    // Web IDL #js-callback-interface and HTML #incumbent-settings-object.
+    // Capture before entering this operation. A bound native callback
+    // can have no author script of its own (e.g. bound postMessage).
+    Object.defineProperty(EventTarget.prototype, "addEventListener", {
+        enumerable:true, configurable:true, writable:true,
+        value:makeCallbackAPI((source, receiver, rawType, listener, options, count) => {
+            const target = eventTargetReceiver(receiver);
+            if (count < 2) throw new ReceiverTypeError("addEventListener requires 2 arguments");
+            const type = idlDOMString(rawType), fn = eventListenerArgument(listener);
+            const flat = lsOpts(options);
+            if (fn === null) return;
+            addL(target, type, fn, flat, null, source || g);
+            if (type === "scroll" && target !== g.document)
+                activeWindowState().hasElementScrollListener = true;
+        }, "addEventListener", 2, false, false, true),
+    });
     for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"])
         Object.defineProperty(EventTarget.prototype, name, {enumerable: true});
     // Web IDL #es-callback-interface: an EventListener is any object.
@@ -12910,7 +13028,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         4: "The media resource is not supported",
     };
     class MediaError {
-        constructor(token, code, message) {
+        constructor(token = undefined, code, message) {
             if (token !== mediaErrorToken) throw new TypeError("Illegal constructor");
             mediaErrors.set(this, {code, message});
         }
@@ -14147,7 +14265,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function createTrackList(C, items) {
         const target = Reflect.construct(EventTarget, [], C);
-        const list = indexedObject(target, items);
+        const list = shareInternals(indexedObject(target, items), target);
         const record = {kind: C.name, items};
         trackSlots.set(target, record);
         trackSlots.set(list, record);
@@ -15889,7 +16007,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function createSourceBufferList(items) {
         const target = Reflect.construct(EventTarget, [], SourceBufferList);
-        const list = indexedObject(target, items);
+        const list = shareInternals(indexedObject(target, items), target);
         const record = {type: "SourceBufferList", items};
         mseRecords.set(target, record);
         mseRecords.set(list, record);
@@ -25353,7 +25471,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const VALIDITY_STATE_FLAGS = ["badInput", "customError", "patternMismatch", "rangeOverflow",
         "rangeUnderflow", "stepMismatch", "tooLong", "tooShort", "typeMismatch", "valueMissing"];
     class ElementInternals {
-        constructor(token) { if (token !== ELEMENT_INTERNALS_TOKEN) throw new TypeError("Illegal constructor"); }
+        constructor(token = undefined) { if (token !== ELEMENT_INTERNALS_TOKEN) throw new TypeError("Illegal constructor"); }
         // HTML #dom-elementinternals-shadowroot.
         get shadowRoot() {
             const target = internalsTarget(this);
@@ -31533,7 +31651,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #dom-datatransferitemlist-add: (DOMString data, DOMString type)
         // or (File data), chosen by argument count (Web IDL overload
         // resolution).
-        add(data, type) {
+        add(data, type = undefined) {
             const state = internalsOf(this).dataTransferItemList;
             if (!state) throw new TypeError("Illegal invocation");
             if (arguments.length < 1) throw new TypeError("add requires at least 1 argument");
@@ -35088,8 +35206,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             owner.point.entry.mode=value;
             owner.navigationAPI.publish(owner.point.entry);
         }
-        pushState(s, unused, u) { updateHistoryState(this, s, unused, u, false, arguments.length); }
-        replaceState(s, unused, u) { updateHistoryState(this, s, unused, u, true, arguments.length); }
+        pushState(s, unused, u = null) { updateHistoryState(this, s, unused, u, false, arguments.length); }
+        replaceState(s, unused, u = null) { updateHistoryState(this, s, unused, u, true, arguments.length); }
         back() { deltaTraverse(this, -1); }
         forward() { deltaTraverse(this, 1); }
         go(delta = 0) { historyRecord(this); deltaTraverse(this, (+delta) | 0); }
@@ -35572,13 +35690,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // "must do nothing" (obsolete).
     class External {
         constructor() { throw new TypeError("Illegal constructor"); }
-        AddSearchProvider() {}
-        IsSearchProviderInstalled() {}
+        AddSearchProvider() { requireExternal(this); }
+        IsSearchProviderInstalled() { requireExternal(this); }
     }
     for (const name of ["AddSearchProvider", "IsSearchProviderInstalled"])
         Object.defineProperty(External.prototype, name, {enumerable: true});
     Object.defineProperty(External.prototype, Symbol.toStringTag, {value: "External", configurable: true});
     const windowExternal = Object.create(External.prototype);
+    internalsFor(windowExternal).external = true;
+    function requireExternal(value) {
+        if (!internalsOf(value).external) throw new ReceiverTypeError("Expected External");
+    }
     Object.defineProperty(g, "external", {configurable: true, enumerable: true,
         get: { external() { return windowExternal; } }.external,
         set: { external(value) { Object.defineProperty(g, "external", {value, writable: true, enumerable: true, configurable: true}); } }.external});
@@ -40034,21 +40156,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__CRYPTO_END__*/
     installAudioContexts();
 
-    // Bound wrappers (installEventHandlers calls them unbound), routing
-    // through the shared options-aware registry.
-    g.addEventListener = { addEventListener(type, fn, options) {
-        if (arguments.length < 2) throw new TypeError("addEventListener requires 2 arguments");
-        type = idlDOMString(type); fn = eventListenerArgument(fn);
-        const flat = lsOpts(options);
-        if (fn !== null) addL(g, type, fn, flat);
-    } }.addEventListener;
-    g.removeEventListener = { removeEventListener(type, fn, options) {
-        if (arguments.length < 2) throw new TypeError("removeEventListener requires 2 arguments");
-        type = idlDOMString(type); fn = eventListenerArgument(fn);
-        const flat = lsOpts(options);
-        if (fn !== null) removeL(g, type, fn, flat);
-    } }.removeEventListener;
-    g.dispatchEvent = { dispatchEvent(ev) { return dispatchEventSteps(g, ev, arguments.length); } }.dispatchEvent;
+    // EventTarget's inherited operations handle both member calls and
+    // unqualified calls through the Web IDL global fallback.
     // HTML "window post message steps": capture sender independently of the
     // receiving Window, serialize at send time, check targetOrigin at delivery,
     // then deserialize in the receiving Realm. The shared private slots are
@@ -43689,6 +43798,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     // HR Time #the-performance-attribute: [Replaceable]. The Performance block
     // below gives this object its interface.
+    internalsFor(windowPerformance).eventTargetOwner = trust;
     defineWindowAttribute("performance", "replaceable", () => windowPerformance);
 
     // Storage maps retain storage-key boundaries (`storageKeyFor`): an embed
@@ -45093,7 +45203,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return slot;
         };
         function make(C, kind, record) {
-            const object = create(C.prototype);
+            const object = kind === "Navigation" || kind === "NavigationHistoryEntry"
+                ? reflectConstruct(EventTarget, [], C) : create(C.prototype);
             record.kind = kind;
             internalsFor(object).navigationSlot = record;
             return object;
@@ -45265,8 +45376,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             get navigationType() {return t(this).type;}
             get from() {return t(this).from;}
             get to() {return t(this).to;}
-            get committed() {return t(this).committed.promise;}
-            get finished() {return t(this).finished.promise;}
+            get committed() {
+                try { return t(this).committed.promise; }
+                catch (error) { return rejectedPromise(error); }
+            }
+            get finished() {
+                try { return t(this).finished.promise; }
+                catch (error) { return rejectedPromise(error); }
+            }
         }
         class NavigationActivation {
             constructor() {throw new TypeError("Illegal constructor");}
@@ -45309,7 +45426,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         function eventOp(event) {
             const slot=eventRecord(event);
             if (slot.navigationEvent) return slot.navigationEvent;
-            if (!slot.eventChain.some(C=>C === NavigateEvent)) throw new TypeError("Illegal invocation");
+            if (!hasEventInterface(slot, NavigateEvent)) throw new TypeError("Illegal invocation");
             return null;
         }
         function check(op) {

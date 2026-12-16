@@ -21377,6 +21377,32 @@ fn host_callback_api<'s>(
     let operation = args.first().cloned().unwrap_or(Value::Undefined);
     let name = host_arg_string(ctx, args, 1);
     let length = args.get(2).and_then(Value::as_num_opt).unwrap_or(0.) as usize;
+    // The listener binding converts at most three arguments. Capture
+    // the incumbent at the same native boundary without copying an
+    // unbounded rest into a temporary JavaScript Array for every call.
+    if matches!(args.get(5).map(Value::kind), Some(ValueKind::Bool(true))) {
+        return Ok(ctx.new_native_fn_with_captures(
+            &name,
+            length,
+            |ctx, this, args, captures| {
+                let source = ctx.script_caller_global();
+                let argument = |n: usize| args.get(n).copied().unwrap_or(Value::Undefined);
+                ctx.invoke(
+                    captures[0],
+                    Value::Undefined,
+                    &[
+                        source,
+                        this,
+                        argument(0),
+                        argument(1),
+                        argument(2),
+                        Value::Num(args.len() as f64),
+                    ],
+                )
+            },
+            &[operation],
+        ));
+    }
     let entry_settings = matches!(
         args.get(3).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
@@ -43832,6 +43858,80 @@ mod tests {
             include_str!("fixtures/event_target_listener_phases.mjs"),
         );
         assert_eq!(failures, "[]");
+    }
+
+    #[test]
+    fn event_operations_check_receivers_and_use_the_declared_constructor() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const target = new EventTarget, log = [], fn = () => log.push('unexpected');
+            const other = Reflect.construct(Event, ["x"], CustomEvent);
+            const detail = Object.getOwnPropertyDescriptor(CustomEvent.prototype,"detail").get;
+            const trusted = Object.getOwnPropertyDescriptor(other,"isTrusted").get;
+            log.push(CustomEvent.length, DragEvent.length, FormDataEvent.length, NavigateEvent.length,
+                history.pushState.length, history.replaceState.length,
+                EventTarget.prototype.addEventListener.length, EventTarget.prototype.removeEventListener.length);
+            const bad=Object.create(target);
+            for (const f of [()=>bad.addEventListener({toString(){throw Error()}},fn),
+                ()=>bad.removeEventListener("x",fn),()=>bad.dispatchEvent(other),
+                ()=>trusted.call({}),()=>detail.call(other),()=>new MouseEvent(),
+                ()=>new FormDataEvent({toString(){throw Error()}}),
+                ()=>document.createEvent("constructor")]){
+                try {f();log.push("accepted");}catch(e){log.push(e.name)}
+            }
+            Object.setPrototypeOf(target,null);
+            const {addEventListener:add,removeEventListener:remove,dispatchEvent:fire}=EventTarget.prototype;
+            add.call(target,"x",fn,true);
+            remove.call(target,"x",fn,{get capture(){log.push("capture");return true;},
+                get once(){throw Error()},get passive(){throw Error()},get signal(){throw Error()}});
+            fire.call(target,other);
+            const frame=document.createElement("iframe");document.body.append(frame);
+            const child=frame.contentWindow, event=new child.CustomEvent("foo",{detail:42});
+            Object.setPrototypeOf(event,null);
+            log.push(detail.call(event),trusted.call(event));
+            const receive=e=>log.push(e.type);
+            add.call(null,"from-global",receive,{once:true});
+            dispatchEvent(new Event("from-global"));
+            dispatchEvent(new Event("from-global"));
+            return log.join("|");
+        })()"#
+            ),
+            "1|1|2|2|2|2|2|2|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|NotSupportedError|capture|42|false|from-global"
+        );
+    }
+
+    #[test]
+    fn event_listener_callback_owner_reports_errors_and_rechecks_liveness() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const log=[], frame=document.createElement('iframe');
+            document.body.append(frame);
+            const child=frame.contentWindow, target=new EventTarget, owner=child.document;
+            const foreign=new child.Object;
+            child.addEventListener("error",e=>{log.push("foreign",e.error instanceof child.TypeError);e.preventDefault()});
+            target.addEventListener("x",foreign);
+            target.dispatchEvent(new Event("x"));
+            const retained=new child.EventTarget;
+            retained.addEventListener("y",()=>log.push("target"));
+            target.addEventListener("y",child.Function("top.staleListener=true"));
+            const node=document.createElement("i");
+            node.addEventListener("y",()=>{owner.body.append(node);frame.remove();log.push("moved")});
+            node.addEventListener("y",()=>log.push("unexpected"),{once:true});
+            node.dispatchEvent(new Event("y"));
+            target.dispatchEvent(new Event("y"));
+            retained.dispatchEvent(new Event("y"));
+            log.push(window.staleListener===undefined);
+            return log.join("|");
+        })()"#
+            ),
+            "foreign|true|moved|true"
+        );
     }
 
     #[test]
