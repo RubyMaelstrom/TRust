@@ -35,7 +35,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_traversal_enabled", 0),
     ("__dom_node_identity", 1),
     ("__dom_observer_targets", 2),
-    ("__live_range_register", 1),
+    ("__live_range_register", 3),
     ("__live_range_snapshot", 0),
     ("__pointer_event_slots", 1),
     ("__canvas_2d", 4),

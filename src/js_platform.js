@@ -10437,7 +10437,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     updateLiveRanges((container, position) =>
                         rangeSame(container, current) ? [node, position + length]
                             : rangeSame(container, parent) && position === index ? [node, length]
-                                : [container, position]);
+                                : [container, position], snapshotLiveRanges(current, parent));
                     length += current.data.length;
                 }
                 for (const current of contiguous) Node.prototype.removeChild.call(parent, current);
@@ -21864,7 +21864,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     if (rangeSame(node,this) && position > offset) return [tail, position - offset];
                     if (rangeSame(node,parent) && position === index + 1) return [parent, position + 1];
                     return [node, position];
-                });
+                }, snapshotLiveRanges(this, parent));
             }
             replaceCharacterData(this, offset, old.length - offset, "");
             return tail;
@@ -36016,18 +36016,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // WeakRef.prototype edge, and the temporary snapshot owns its values until
     // this mutation finishes. Destroying a navigable does not delete a live
     // retained Range or stop updates to its detached Document.
-    function updateLiveRanges(boundary, ranges = snapshotLiveRanges()) {
+    function updateLiveRanges(boundary, ranges) {
         if (!ranges) return;
-        for (const range of ranges) {
-            const state = internalsOf(range).rangeBoundary;
+        for (let i = 0; i < ranges.length; i++) {
+            const range = ranges[i], state = internalsOf(range).rangeBoundary;
             if (!state) continue;
             const start = boundary(state.startNode, state.startOffset);
             const end = boundary(state.endNode, state.endOffset);
             if (start[0] === state.startNode && start[1] === state.startOffset &&
                 end[0] === state.endNode && end[1] === state.endOffset) continue;
-            [state.startNode, state.startOffset] = start;
-            [state.endNode, state.endOffset] = end;
-            rangeChanged(range);
+            const moved = state.startNode !== start[0] || state.endNode !== end[0];
+            state.startNode = start[0]; state.startOffset = start[1];
+            state.endNode = end[0]; state.endOffset = end[1];
+            if (moved) rangeChanged(range);
+            else rangeOffsetsChanged(range);
         }
     }
     // Each adjustment below first takes the snapshot: with no live Range
@@ -36035,15 +36037,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // closure is computed. The closures live in separate functions so the
     // common no-Range call stays a plain call without a captured activation.
     function liveRangesExist() {
-        return snapshotLiveRanges() !== undefined;
+        return snapshotLiveRanges(true) !== undefined;
     }
     function rangesReplaceData(node, offset, count, length) {
-        const ranges = snapshotLiveRanges();
+        const ranges = snapshotLiveRanges(node);
         if (ranges) replaceDataInRanges(ranges, node, offset, count, length);
     }
     function replaceDataInRanges(ranges, node, offset, count, length) {
-        updateLiveRanges((container, position) => [container, !rangeSame(container,node) || position <= offset
-            ? position : position <= offset + count ? offset : position + length - count], ranges);
+        // DOM #concept-cd-replace changes offsets only. A single edit
+        // can span many annotations, so avoid allocating endpoint pairs
+        // or touching the container index in this inner loop.
+        const last = offset + count, delta = length - count;
+        for (let i = 0; i < ranges.length; ++i) {
+            const range = ranges[i], state = internalsOf(range).rangeBoundary;
+            const a = state.startOffset, b = state.endOffset;
+            if (a > offset && rangeSame(state.startNode, node))
+                state.startOffset = a <= last ? offset : a + delta;
+            if (b > offset && rangeSame(state.endNode, node))
+                state.endOffset = b <= last ? offset : b + delta;
+            if (state.startOffset !== a || state.endOffset !== b) rangeOffsetsChanged(range);
+        }
     }
     // DOM #concept-node-remove steps 4–7. `index` is the removed node's
     // index, or the node itself while it is still in `parent`.
@@ -36051,7 +36064,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!parent) return;
         // DOM #concept-node-remove step 8, while the node is still a child.
         if (liveNodeIterators.size && typeof index !== "number") nodeIteratorsPreRemove(node);
-        const ranges = snapshotLiveRanges();
+        const ranges = snapshotLiveRanges(node, parent, true);
         if (!ranges) return;
         removeFromRanges(ranges, node, parent, typeof index === "number" ? index : rangeIndex(index));
     }
@@ -36063,7 +36076,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM #concept-node-insert's live range adjustments only need
         // a position when a live Range exists. Append-heavy construction must
         // not rescan an ever-growing sibling list for an empty observer set.
-        const ranges = snapshotLiveRanges();
+        const ranges = snapshotLiveRanges(parent);
         if (!ranges) return;
         insertIntoRanges(ranges, parent, typeof index === "number" ? index : rangeIndex(index),
             count === undefined ? 1 : count);
@@ -36080,7 +36093,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         // DOM string/fragment replace-all removes each old child before
         // inserting the replacement. Every old child boundary becomes zero.
-        const ranges = snapshotLiveRanges();
+        const ranges = snapshotLiveRanges(parent, null, true);
         if (ranges) replaceChildrenInRanges(ranges, parent);
     }
     function replaceChildrenInRanges(ranges, parent) {
@@ -36218,6 +36231,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // #dfn-selection: mutating the selection's range schedules
     // selectionchange).
     function rangeChanged(range) {
+        const state = internalsOf(range).rangeBoundary;
+        registerLiveRange(range, nodeIds.get(state.startNode), nodeIds.get(state.endNode));
+        rangeOffsetsChanged(range);
+    }
+    function rangeOffsetsChanged(range) {
         const selection = selectionRangeOwner(range);
         if (selection) {
             queueSelectionChange();
@@ -36277,11 +36295,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function nodeChildren(node) { return Array.from(node.childNodes); }
     function newRangeFor(document, startNode, startOffset, endNode, endOffset) {
-        const range = createLiveRange(document);
-        const state = rangeState(range);
-        state.startNode = startNode; state.startOffset = startOffset;
-        state.endNode = endNode; state.endOffset = endOffset;
-        return range;
+        return createLiveRange(document, startNode, startOffset, endNode, endOffset);
     }
     function rangeNodeDocument(node) { return node.nodeType === 9 ? node : node.ownerDocument; }
     // DOM #concept-node-clone without its subtree, and a CharacterData clone
@@ -36388,11 +36402,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             rangeChanged(range);
         }
     }
-    function createLiveRange(document) {
-        const range = Object.create(Range.prototype);
-        internalsFor(range).rangeBoundary = {startNode: document, startOffset: 0,
-            endNode: document, endOffset: 0, live: true};
-        registerLiveRange(range);
+    function createLiveRange(document, startNode = document, startOffset = 0, endNode = document, endOffset = 0) {
+        const range = createNodeObject(Range.prototype);
+        internalsFor(range).rangeBoundary = {startNode, startOffset, endNode, endOffset, live: true};
+        registerLiveRange(range, nodeIds.get(startNode), nodeIds.get(endNode));
         return range;
     }
     class Range extends NodeRange {
@@ -36401,7 +36414,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             super(ABSTRACT_RANGE_TOKEN);
             internalsFor(this).rangeBoundary = {startNode: g.document, startOffset: 0,
                 endNode: g.document, endOffset: 0, live: true};
-            registerLiveRange(this);
+            const id = nodeIds.get(g.document);
+            registerLiveRange(this, id, id);
         }
         get commonAncestorContainer() { return rangeCommonAncestor(liveRangeState(this)); }
         setStart(node, offset) {

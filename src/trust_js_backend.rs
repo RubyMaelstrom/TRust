@@ -20488,7 +20488,7 @@ host_functions! {
     ("__dom_install_element_properties", 6, host_install_element_properties, [2]),
     ("__dom_node_identity", 1, host_node_identity, [0]),
     ("__dom_observer_targets", 2, host_dom_observer_targets, []),
-    ("__live_range_register", 1, host_live_range_register, []),
+    ("__live_range_register", 3, host_live_range_register, []),
     ("__live_range_snapshot", 0, host_live_range_snapshot, []),
     ("__pointer_event_slots", 1, host_pointer_event_slots, []),
     ("__canvas_2d", 4, guarded_canvas_2d, [0]),
@@ -20925,34 +20925,66 @@ fn host_live_range_register<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    let Some(range) = args.first().filter(|value| value.as_obj().is_some()) else {
+    let Some(identity) = args
+        .first()
+        .and_then(|range| range.as_obj())
+        .map(|o| o.addr())
+    else {
         return Err(ctx.make_error("TypeError", "Expected a Range object"));
     };
-    let range = hold_weakly(ctx, range);
-    ctx.host_mut::<HostState>()
-        .expect("Range bindings require HostState")
+    let points = [1, 2].map(|i| {
+        args.get(i)
+            .and_then(Value::as_num_opt)
+            .map_or(usize::MAX, |n| n as usize)
+    });
+    if !ctx
+        .host_mut::<HostState>()
+        .expect("DOM host")
         .live_ranges
-        .register(range);
+        .retarget(identity, points)
+    {
+        let handle = hold_weakly(ctx, &args[0]);
+        ctx.host_mut::<HostState>()
+            .expect("DOM host")
+            .live_ranges
+            .register(identity, handle, points);
+    }
     Ok(Value::Undefined)
 }
 
 fn host_live_range_snapshot<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
-    _args: &[Value<'s>],
+    args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
-    // The registry is read without a host borrow: it is out of the host state meanwhile.
-    let mut registry = std::mem::take(
-        &mut ctx
-            .host_mut::<HostState>()
-            .expect("Range bindings require HostState")
-            .live_ranges,
-    );
-    let ranges = registry.snapshot(ctx);
-    ctx.host_mut::<HostState>()
-        .expect("Range bindings require HostState")
-        .live_ranges = registry;
-    // The common no-Range DOM mutation does not allocate an empty JS array.
+    let state = ctx
+        .host::<HostState>()
+        .expect("Range bindings require HostState");
+    let registry = &state.live_ranges;
+    if !registry.may_have_ranges() {
+        return Ok(Value::Undefined);
+    }
+    // The optional boolean probe needs no snapshot and no JS array.
+    if matches!(args.first().map(Value::kind), Some(ValueKind::Bool(true))) {
+        return Ok(Value::Bool(true));
+    }
+    let ranges = if args.is_empty() {
+        registry.snapshot(ctx)
+    } else {
+        let node = state.dom_gc.node_identity(&args[0]).unwrap_or(usize::MAX);
+        let other = args
+            .get(1)
+            .and_then(|value| state.dom_gc.node_identity(value))
+            .unwrap_or(usize::MAX);
+        if matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true))) && node != usize::MAX
+        {
+            registry.affected(ctx, node, other, Some(&arena_holding(state, node).borrow()))
+        } else {
+            registry.affected(ctx, node, other, None)
+        }
+    };
+    // Allocation can collect. Snapshot values are scoped, and no
+    // host or arena borrow remains while constructing the array.
     Ok(if ranges.is_empty() {
         Value::Undefined
     } else {
@@ -77994,6 +78026,39 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "childObserverOrder.join(',')"),
             "promise,first:true:true,second"
+        );
+    }
+
+    #[test]
+    fn live_range_index_tracks_moving_endpoints_and_subtree_removals() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const host = document.createElement('div'), text = document.createTextNode('abc');
+            const parent = document.createElement('p'), outer = document.createElement('article');
+            parent.append(text);outer.append(parent);host.append('a',outer,'b');
+            const r = new Range(), copy = (r.selectNodeContents(text), r.cloneRange());
+            const staticRange = new StaticRange({startContainer:text,startOffset:0,endContainer:text,endOffset:3});
+            r.setEnd(host,3);
+            const s = text.splitText(1);
+            const out=[r.endOffset, copy.endContainer===s, copy.endOffset];
+            parent.normalize();
+            out.push(copy.endContainer===text,copy.endOffset);
+            outer.remove();
+            for (const live of [r,copy])
+                out.push(live.startContainer===host,live.startOffset,live.endContainer===host,live.endOffset);
+            parent.append(...Array.from({length:80},()=>document.createElement("i")));
+            host.append(parent);
+            copy.selectNodeContents(parent.lastChild);
+            host.replaceChildren();
+            out.push(copy.startContainer===host,copy.endContainer===host,copy.collapsed,
+                staticRange.endContainer===text,staticRange.endOffset);
+            return out.join("|");
+        })()"#
+            ),
+            "3|true|2|true|3|true|1|true|2|true|1|true|1|true|true|true|true|3"
         );
     }
 
