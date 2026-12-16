@@ -42,6 +42,24 @@ struct Index {
     items: Vec<Item>,
     by_node: FxHashMap<NodeId, usize>,
     out_of_flow: Vec<NodeId>,
+    batches: Vec<Batch>,
+    styles: std::cell::RefCell<AnchorStyles>,
+}
+
+// Only the current fragment tree owns this data. Repeated scrolls in
+// one rendering update share the ancestor suppression triggers; focus,
+// editable state and the scroll offsets themselves are still sampled live.
+#[derive(Default)]
+struct AnchorStyles {
+    generation: [u64; 3],
+    hashes: FxHashMap<NodeId, u64>,
+    scopes: FxHashMap<NodeId, Option<Scope>>,
+}
+
+const BATCH: usize = 32;
+struct Batch {
+    bounds: CssRect,
+    end: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +100,24 @@ impl Index {
         }
         for top in &fragments.top_layer {
             index.collect(dom, &top.fragment);
+        }
+        // A long flat list has no subtree covering the skipped siblings.
+        // An empty batch must jump to the furthest subtree end, even when
+        // it straddles the boundary of the batch (clipped descendants).
+        if index.items.len() >= BATCH * 4 {
+            index.batches = index
+                .items
+                .chunks_exact(BATCH)
+                .map(|items| {
+                    let mut bounds = items[0].bounds;
+                    let mut end = items[0].end;
+                    for item in &items[1..] {
+                        bounds = union(bounds, item.bounds);
+                        end = end.max(item.end);
+                    }
+                    Batch { bounds, end }
+                })
+                .collect();
         }
         index
     }
@@ -205,6 +241,20 @@ impl Index {
     }
 
     fn scope(&self, dom: &Dom, fragments: &LayoutFragments, node: NodeId) -> Option<Scope> {
+        let generation = dom.presentation_style_key();
+        let mut styles = self.styles.borrow_mut();
+        if styles.generation != generation {
+            styles.generation = generation;
+            styles.scopes.clear();
+            styles.hashes.clear();
+        }
+        *styles
+            .scopes
+            .entry(node)
+            .or_insert_with(|| self.build_scope(dom, fragments, node))
+    }
+
+    fn build_scope(&self, dom: &Dom, fragments: &LayoutFragments, node: NodeId) -> Option<Scope> {
         let (port, start, end, style, document) = if node == dom.document() {
             let vp = fragments.viewport;
             (
@@ -307,6 +357,7 @@ impl Index {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Scope {
     node: NodeId,
     document: NodeId,
@@ -405,6 +456,14 @@ impl Scope {
     ) -> Option<&'a Item> {
         let mut fallback = None;
         while at < end {
+            if at.is_multiple_of(BATCH)
+                && end - at >= BATCH
+                && let Some(batch) = index.batches.get(at / BATCH)
+                && !intersects(batch.bounds, area)
+            {
+                at = batch.end;
+                continue;
+            }
             let item = &index.items[at];
             if !intersects(item.bounds, area) || self.excluded(dom, fragments, item) {
                 at = item.end;
@@ -480,30 +539,39 @@ impl Scope {
                 {
                     return None;
                 }
-                for name in [
-                    "top",
-                    "right",
-                    "bottom",
-                    "left",
-                    "margin-top",
-                    "margin-right",
-                    "margin-bottom",
-                    "margin-left",
-                    "padding-top",
-                    "padding-right",
-                    "padding-bottom",
-                    "padding-left",
-                    "width",
-                    "height",
-                    "min-width",
-                    "min-height",
-                    "max-width",
-                    "max-height",
-                    "position",
-                    "transform",
-                ] {
-                    dom.computed_value(id, name).hash(&mut hash);
-                }
+                let mut styles = index.styles.borrow_mut();
+                styles
+                    .hashes
+                    .entry(id)
+                    .or_insert_with(|| {
+                        let mut values = FxHasher::default();
+                        for name in [
+                            "top",
+                            "right",
+                            "bottom",
+                            "left",
+                            "margin-top",
+                            "margin-right",
+                            "margin-bottom",
+                            "margin-left",
+                            "padding-top",
+                            "padding-right",
+                            "padding-bottom",
+                            "padding-left",
+                            "width",
+                            "height",
+                            "min-width",
+                            "min-height",
+                            "max-width",
+                            "max-height",
+                            "position",
+                            "transform",
+                        ] {
+                            dom.computed_value(id, name).hash(&mut values);
+                        }
+                        values.finish()
+                    })
+                    .hash(&mut hash);
             }
             if id == self.node || id == self.document {
                 break;
@@ -522,6 +590,10 @@ impl Anchoring {
                     + tree.items.capacity() * std::mem::size_of::<Item>()
                     + tree.by_node.capacity() * std::mem::size_of::<(NodeId, usize)>()
                     + tree.out_of_flow.capacity() * std::mem::size_of::<NodeId>()
+                    + tree.batches.capacity() * std::mem::size_of::<Batch>()
+                    + tree.styles.borrow().hashes.capacity() * std::mem::size_of::<(NodeId, u64)>()
+                    + tree.styles.borrow().scopes.capacity()
+                        * std::mem::size_of::<(NodeId, Option<Scope>)>()
             })
     }
 

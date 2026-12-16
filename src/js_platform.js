@@ -11452,9 +11452,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function beginSmoothScroll(node, x, y, startX, startY, behavior) {
         interruptScroll(node);
         if (startX === x && startY === y) return resolvedPromise(scrollResult());
-        const style = node === g.document ? node.documentElement : node;
-        if (behavior !== "smooth" && !(behavior === "auto" && style &&
-            __dom_computed(nodeIds.get(style),"scroll-behavior") === "smooth")) return null;
+        if (behavior !== "smooth") {
+            if (behavior !== "auto") return null;
+            const style = node === g.document ? node.documentElement : node;
+            if (!style || __dom_computed(nodeIds.get(style), "scroll-behavior") !== "smooth") return null;
+        }
         const duration = Math.min(380, 110 + 4 * Math.sqrt(Math.max(Math.abs(x-startX), Math.abs(y-startY))));
         return new PlatformPromise(resolve => {
             smoothScrolls.set(nodeIds.get(node), {__proto__:null, node, startX, startY, x, y,
@@ -36959,12 +36961,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // here lands the viewport on the true bottom — where an infinite-scroll
         // sentinel sits — instead of a few rows short of it.
         const de = g.document.documentElement;
-        if (de) {
-            const maxY = Math.max(0, de.scrollHeight - windowViewportDimension("height"));
-            if (y > maxY) y = maxY;
-            const maxX = Math.max(0, de.scrollWidth - windowViewportDimension("width"));
-            if (x > maxX) x = maxX;
-        }
+        // Zero is in every range. In particular a vertical scroll
+        // doesn't need the full inline overflow measurement as well.
+        if (de && y > 0) y = Math.min(y, Math.max(0, de.scrollHeight - windowViewportDimension("height")));
+        if (de && x > 0) x = Math.min(x, Math.max(0, de.scrollWidth - windowViewportDimension("width")));
         trust.setUsedViewportScroll(x, y);
     };
     // CSS Scroll Anchoring #scroll-adjustment is a scroll, but it is

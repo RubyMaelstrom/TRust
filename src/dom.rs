@@ -3341,6 +3341,13 @@ impl Dom {
         self.style_epoch
     }
 
+    /// Generation of the inputs used for scroll anchoring suppression
+    /// triggers and WebVTT cue styles, including changes outside layout.
+    pub(crate) fn presentation_style_key(&self) -> [u64; 3] {
+        self.flush_style_invalidations();
+        [self.epoch, self.style_epoch, self.style_value_epoch]
+    }
+
     pub(crate) fn font_source_scopes(&self, document: NodeId) -> Vec<NodeId> {
         self.shadow_including_subtree(document)
             .into_iter()
