@@ -1457,14 +1457,14 @@ pub async fn fetch_graphical_image_with_cookie_policy(
     restricted: bool,
 ) -> Result<Vec<u8>, String> {
     if let Some((url, credentials)) = crate::img::cors_image_target(source) {
-        return fetch_cors_page_image(page, url, credentials, restricted)
+        return fetch_cors_page_image(page, url, credentials, restricted, None)
             .await
             .map(|(_, bytes)| bytes);
     }
     // An inline SVG's `<image>` loads as an ordinary page image of its URL;
     // the outcome is also recorded for the SVG decoder (`img::inline_svg`).
     let Some(document_image) = crate::img::document_svg_image_target(source) else {
-        return fetch_page_image(page, source, blobs, restricted, Default::default())
+        return fetch_page_image(page, source, blobs, restricted, Default::default(), None)
             .await
             .map(|(_, bytes)| bytes);
     };
@@ -1474,6 +1474,7 @@ pub async fn fetch_graphical_image_with_cookie_policy(
         blobs,
         restricted,
         Default::default(),
+        None,
     )
     .await;
     crate::img::record_document_svg_image(
@@ -1515,7 +1516,7 @@ pub async fn fetch_presentation_image(
                 crate::page_images::Presentation::Unavailable => {}
             }
         }
-        return fetch_cors_page_image(page, url, credentials, restricted)
+        return fetch_cors_page_image(page, url, credentials, restricted, images)
             .await
             .map(|(_, bytes)| std::sync::Arc::from(bytes));
     }
@@ -1554,9 +1555,6 @@ pub(crate) async fn presentation_page_image(
     restricted: bool,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
 ) -> Result<(bool, std::sync::Arc<[u8]>), String> {
-    if images.is_some_and(|store| store.local_refused(source)) {
-        return Err(String::from("the document refused this local image"));
-    }
     if let Some(images) = images
         && !source.starts_with("data:")
         && !source.starts_with("blob:")
@@ -1571,7 +1569,7 @@ pub(crate) async fn presentation_page_image(
             crate::page_images::Presentation::Unavailable => {}
         }
     }
-    fetch_page_image(page, source, blobs, restricted, referrer_policy)
+    fetch_page_image(page, source, blobs, restricted, referrer_policy, images)
         .await
         .map(|(ok, bytes)| (ok, std::sync::Arc::from(bytes)))
 }
@@ -1584,7 +1582,11 @@ async fn fetch_page_image(
     blobs: Option<&crate::js::BlobMap>,
     restricted: bool,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
+    images: Option<&crate::page_images::PageImages>,
 ) -> Result<(bool, Vec<u8>), String> {
+    if images.is_some_and(|store| store.local_refused(source)) {
+        return Err(String::from("the document refused this local image"));
+    }
     if source.starts_with("data:") {
         return crate::img::decode_data_url(source)
             .map(|bytes| (true, bytes))
@@ -1607,6 +1609,7 @@ async fn fetch_page_image(
         ));
     }
     let mut request = Request::subresource(url, page, "image", None);
+    request.web.request_policy = images.and_then(|images| images.presentation_policy(&request.url));
     request.cookie_context.as_mut().unwrap().cross_site_ancestor = restricted;
     set_image_accept(&mut request);
     set_request_referrer(&mut request, Some(page), referrer_policy);
@@ -1623,9 +1626,10 @@ async fn fetch_cors_page_image(
     source: &str,
     credentials: CredentialsMode,
     restricted: bool,
+    images: Option<&crate::page_images::PageImages>,
 ) -> Result<(bool, Vec<u8>), String> {
     if source.starts_with("data:") {
-        return fetch_page_image(page, source, None, restricted, Default::default()).await;
+        return fetch_page_image(page, source, None, restricted, Default::default(), images).await;
     }
     let url = Url::parse(source).map_err(|error| format!("invalid image URL: {error}"))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -1637,6 +1641,7 @@ async fn fetch_cors_page_image(
         ));
     }
     let mut request = Request::subresource(url, page, "image", Some(credentials));
+    request.web.request_policy = images.and_then(|images| images.presentation_policy(&request.url));
     request.cookie_context.as_mut().unwrap().cross_site_ancestor = restricted;
     set_image_accept(&mut request);
     set_referrer(&mut request, page);
@@ -5046,6 +5051,7 @@ mod cookie_policy_tests {
             &StaticFontData::new(),
             std::sync::Arc::default(),
             None,
+            None,
         );
         assert!(
             String::from_utf8(body)
@@ -7923,8 +7929,8 @@ fn contains_start_tag_prefix(html: &str, tag: &[u8]) -> bool {
 /// The static path fetches a document's CSS before it has built its
 /// presentation tree. CSP needs the policy container at *insertion*
 /// (including meta pragmas with character references in their value).
-/// Use the parser for a response header or a possible pragma. A false
-/// positive costs a parser pass but cannot authorize an early fetch.
+/// A response header is available before resource discovery. Meta
+/// policies use the parser's insertion steps even for scriptless input.
 fn has_policy_header(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, _)| {
         name.eq_ignore_ascii_case("content-security-policy")
@@ -7962,7 +7968,8 @@ impl CompleteNavigationPlan {
         body: &[u8],
         window: crate::core::WindowEnvironment,
     ) -> Option<Self> {
-        if has_policy_header(&response.headers)
+        if window.traversable.popup_sandbox.bits() != 0
+            || sandbox::Sandbox::headers(&response.headers).bits() != 0
             || response.headers.iter().any(|(name, _)| {
                 name.eq_ignore_ascii_case("refresh") || name.eq_ignore_ascii_case("link")
             })
@@ -7976,6 +7983,16 @@ impl CompleteNavigationPlan {
             return None;
         }
         let (viewport, device_pixel_ratio) = window.page_geometry();
+        let resources = Self::discover(response, &decoded, viewport, device_pixel_ratio)?;
+        Some(Self { decoded, resources })
+    }
+
+    fn discover(
+        response: &Response,
+        decoded: &crate::document_encoding::DecodedDocument,
+        viewport: crate::layout2::Viewport,
+        device_pixel_ratio: f32,
+    ) -> Option<Vec<crate::js::ExternalResource>> {
         let mut dom = crate::js::css_prepare_css(&decoded.text, viewport);
         dom.set_doc_url(Some(response.url.clone()));
         dom.set_device_pixel_ratio(device_pixel_ratio);
@@ -7988,6 +8005,7 @@ impl CompleteNavigationPlan {
                 // Children have their own script and loading lifecycles. A
                 // base or meta policy can also change parser-time requests.
                 "script" | "iframe" | "frame" | "object" | "embed" | "base" => true,
+                "svg" | "template" => has_policy_header(&response.headers),
                 "meta" => {
                     dom.attr(node, "http-equiv").is_some()
                         || dom
@@ -8051,8 +8069,7 @@ impl CompleteNavigationPlan {
         if crate::js::needs_live_dom(&dom) || crate::js::has_media_elements(&dom) {
             return None;
         }
-        let resources = crate::js::external_resources_in(&dom);
-        Some(Self { decoded, resources })
+        Some(crate::js::external_resources_in(&dom))
     }
 
     pub(crate) async fn present(
@@ -8163,6 +8180,26 @@ async fn execute_js_with_presentation(
             None,
         ),
     };
+    let static_policy = ResourcePolicies::from_headers(&response);
+    let discovered_resources = discovered_resources.or_else(|| {
+        // Whole-body navigations can use the same eligibility checks as
+        // complete streaming responses. A CSP supplied by an HTTP header
+        // is known before the first request. Keep parser-sensitive cases
+        // (including duplicate links with independent nonces) on the actor.
+        if static_policy.is_none()
+            || media != "text/html"
+            || group.is_some()
+            || contains_start_tag_prefix(&decoded.text, b"script")
+            || service_worker.as_ref().is_some_and(|c| c.controlled())
+        {
+            return None;
+        }
+        let vp = crate::layout2::Viewport::new(
+            f32::from(viewport.0) * f32::from(cell_px.0.max(1)),
+            f32::from(viewport.1) * f32::from(cell_px.1.max(1)),
+        );
+        CompleteNavigationPlan::discover(&response, &decoded, vp, device_pixel_ratio)
+    });
     let (html, document_encoding) = (decoded.text, decoded.encoding);
     // HTML #parsing-main-incdata, #insertion-point and #document-write-steps.
     // Resolving a response's encoding before parsing (including file URLs
@@ -8175,7 +8212,8 @@ async fn execute_js_with_presentation(
     // A response sandbox also affects noscript parsing and a document's
     // origin, even if it contains no author script. Use the same document
     // initialization as for the streaming path.
-    let policy_sensitive = has_policy_header(&response.headers) || may_have_policy_pragma(&html);
+    let policy_sensitive = may_have_policy_pragma(&html)
+        || (static_policy.is_some() && discovered_resources.is_none());
     let parse_live = media == "application/xhtml+xml"
         || policy_sensitive
         || contains_start_tag_prefix(&html, b"script")
@@ -8233,7 +8271,10 @@ async fn execute_js_with_presentation(
             referrer_policy,
             service_worker.clone(),
             None,
-            discovered_resources,
+            SheetDiscovery {
+                resources: discovered_resources,
+                policy: static_policy.clone(),
+            },
         )
         .await;
         // This probe is the original root's first parse. Re-layout and a
@@ -8244,6 +8285,9 @@ async fn execute_js_with_presentation(
             let mut probe = crate::js::css_prepare(&html, viewport, cell_px);
             probe.set_doc_url(Some(response.url.clone()));
             probe.set_device_pixel_ratio(device_pixel_ratio);
+            if let Some(policy) = &static_policy {
+                policy.initialize(&mut probe, &response.url);
+            }
             probe.attach_external_sheets(&sheets);
             crate::js::needs_live_dom(&probe)
                 // HTML #media-elements: a graphical frontend plays media
@@ -8322,7 +8366,7 @@ async fn execute_js_with_presentation(
         .filter(|job| match job.kind {
             Kind::Script | Kind::Preload => false,
             Kind::Sheet => prefetched_sheets.is_none(),
-            Kind::Sprite => true,
+            Kind::Sprite => static_policy.is_none(),
         })
         .collect()
     };
@@ -8535,6 +8579,7 @@ async fn execute_js_with_presentation(
             document_encoding,
             referrer_policy,
             service_worker.clone(),
+            static_policy.clone(),
         )
         .await;
         push_imported_sheets(&mut sheets, inline);
@@ -8677,6 +8722,7 @@ async fn fetch_svg_sprite_sheets(
     document_base: &Url,
     page_url: &Url,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
+    policy: Option<&std::sync::Arc<ResourcePolicies>>,
 ) {
     if !html.contains("<use") {
         return;
@@ -8697,6 +8743,8 @@ async fn fetch_svg_sprite_sheets(
                 return;
             }
             let mut request = Request::subresource(abs.clone(), &page_url, "image", None);
+            request.web.request_policy =
+                policy.and_then(|p| p.guard(&abs, script_policy::Directive::Image, ""));
             set_request_referrer(&mut request, Some(&page_url), referrer_policy);
             if let Ok(r) = fetch(&request).await
                 && (200..300).contains(&r.status)
@@ -8935,6 +8983,7 @@ async fn fetch_page_sheets(
     fetch_page_sheets_for_client(html, page_url, encoding, referrer_policy, None).await
 }
 
+#[cfg(test)]
 async fn fetch_page_sheets_for_client(
     html: &str,
     page_url: &Url,
@@ -8949,7 +8998,7 @@ async fn fetch_page_sheets_for_client(
         referrer_policy,
         service_worker,
         None,
-        None,
+        SheetDiscovery::default(),
     )
     .await
 }
@@ -8961,14 +9010,15 @@ async fn fetch_page_sheets_for_client_recording_failures(
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
     mut failed: Option<&mut Vec<String>>,
-    discovered_resources: Option<Vec<crate::js::ExternalResource>>,
+    discovery: SheetDiscovery,
 ) -> Vec<PageSheet> {
     let base = base_with_doc_base(html, page_url);
     let origin = service_worker
         .as_ref()
         .and_then(|context| context.client_url(page_url))
         .unwrap_or_else(|| page_url.clone());
-    let jobs = discovered_resources
+    let SheetDiscovery { resources, policy } = discovery;
+    let jobs = resources
         .unwrap_or_else(|| crate::js::external_resources(html))
         .into_iter()
         .filter(|job| job.kind == crate::js::ExternalResourceKind::Sheet);
@@ -8977,6 +9027,7 @@ async fn fetch_page_sheets_for_client_recording_failures(
         let page_url = page_url.clone();
         let origin = origin.clone();
         let service_worker = service_worker.clone();
+        let policy = policy.clone();
         async move {
             // HTML #link-type-stylesheet fetches the encoding-parsed href.
             let resolved =
@@ -8985,12 +9036,21 @@ async fn fetch_page_sheets_for_client_recording_failures(
                     .filter(|u| matches!(u.scheme(), "http" | "https" | "file" | "data"))
                     .filter(|u| u.scheme() == "data" || subresource_allowed(&origin, u));
             let cors_mode = job.cors_credentials().is_some();
+            let guard = resolved.as_ref().and_then(|u| {
+                policy.as_ref()?.guard(
+                    u,
+                    script_policy::Directive::Style,
+                    job.nonce.as_deref().unwrap_or(""),
+                )
+            });
             let resp = match &resolved {
+                Some(u) if guard.as_ref().is_some_and(|p| !p.permits(u, false)) => None,
                 Some(u) if u.scheme() == "data" => data_stylesheet_response(u),
                 Some(u) => {
                     let mut request =
                         Request::subresource(u.clone(), &origin, "style", job.cors_credentials());
                     request.service_worker = service_worker;
+                    request.web.request_policy = guard;
                     // HTML #referrer-policy-attributes: the link's policy, else
                     // the Document's (Fetch #main-fetch step 7).
                     set_request_referrer(
@@ -9051,7 +9111,7 @@ async fn fetch_page_sheets_for_client_recording_failures(
         let imports = fetch_sheet_imports(
             sheet.text.clone(),
             response.url,
-            StyleClient::new(origin.clone(), quirks),
+            StyleClient::for_static_document(origin.clone(), quirks, policy.clone()),
             vec![sheet.url.clone()],
             encoding,
             SheetReferrer::document(page_url, referrer_policy)
@@ -9080,6 +9140,7 @@ async fn fetch_page_sheets_for_client_recording_failures(
         encoding,
         referrer_policy,
         service_worker,
+        policy,
     )
     .await;
     push_imported_sheets(&mut sheets, inline);
@@ -9108,20 +9169,24 @@ async fn fetch_inline_style_imports_for_client(
     encoding: &'static encoding_rs::Encoding,
     referrer_policy: crate::referrer_policy::ReferrerPolicy,
     service_worker: Option<crate::trust_js_backend::service_worker_fetch::Context>,
+    policy: Option<std::sync::Arc<ResourcePolicies>>,
 ) -> Vec<PageSheet> {
     if !crate::dom::cssom::contains_import(html) {
         return Vec::new();
     }
     let base = base_with_doc_base(html, page_url);
     let (styles, quirks) = {
-        let dom = crate::dom::Dom::parse_document(html);
+        let mut dom = crate::dom::Dom::parse_document(html);
+        if let Some(policy) = &policy {
+            policy.initialize(&mut dom, page_url);
+        }
         (dom.inline_stylesheets(), dom.in_quirks_mode(dom.document()))
     };
     let fetched: Vec<SheetImports> = futures::stream::iter(styles.into_iter().map(|css| {
         fetch_sheet_imports(
             css,
             base.clone(),
-            StyleClient::new(page_url.clone(), quirks),
+            StyleClient::for_static_document(page_url.clone(), quirks, policy.clone()),
             Vec::new(),
             encoding,
             SheetReferrer::document(page_url, referrer_policy)
@@ -9206,12 +9271,77 @@ pub(crate) async fn fetched_stylesheet(
     }
 }
 
-/// CSS Cascade 4 #fetch-an-import: an imported request uses the
-/// document policy independently, without inheriting a link nonce.
-struct StylePolicy {
+/// The initiating document's policy container, shared across subresource
+/// fetches. Only a live document can dispatch events back to its Window.
+pub(crate) struct ResourcePolicies {
     origin: url::Origin,
     policies: Vec<embedding::ContentPolicy>,
     reporter: Option<script_policy::Reporter>,
+}
+
+impl ResourcePolicies {
+    fn from_headers(response: &Response) -> Option<std::sync::Arc<Self>> {
+        let policies = embedding::ContentPolicy::headers(&response.headers);
+        (!policies.is_empty()).then(|| {
+            std::sync::Arc::new(Self {
+                origin: response.url.origin(),
+                policies,
+                reporter: None,
+            })
+        })
+    }
+
+    pub(crate) fn guard(
+        &self,
+        url: &Url,
+        directive: script_policy::Directive,
+        nonce: &str,
+    ) -> Option<std::sync::Arc<script_policy::RequestPolicy>> {
+        script_policy::RequestPolicy::resource(
+            self.origin.clone(),
+            &self.policies,
+            directive,
+            nonce,
+            url.as_str(),
+            self.reporter.clone(),
+        )
+        .map(std::sync::Arc::new)
+    }
+
+    pub(crate) fn permits_local_image(&self, source: &str) -> bool {
+        if crate::img::is_document_svg_source(source) {
+            return true;
+        }
+        // Avoid parsing a potentially large local payload more than once.
+        let source = if source.starts_with("data:") {
+            "data:,"
+        } else {
+            source
+        };
+        Url::parse(source).is_ok_and(|url| {
+            self.policies.iter().all(|p| {
+                p.report_only
+                    || p.permits_resource(
+                        script_policy::Directive::Image,
+                        &url,
+                        &self.origin,
+                        false,
+                    )
+            })
+        })
+    }
+
+    fn initialize(&self, dom: &mut crate::dom::Dom, url: &Url) {
+        let doc = dom.document();
+        dom.update_document_url(doc, url.clone());
+        dom.add_content_policies(doc, self.policies.clone());
+    }
+}
+
+#[derive(Default)]
+struct SheetDiscovery {
+    resources: Option<Vec<crate::js::ExternalResource>>,
+    policy: Option<std::sync::Arc<ResourcePolicies>>,
 }
 
 /// An import is a no-CORS request from the owning Document, even if
@@ -9219,20 +9349,28 @@ struct StylePolicy {
 /// additionally needs that Document's non-storage partition key.
 #[derive(Clone)]
 pub(crate) struct StyleClient {
-    policy: Option<std::sync::Arc<StylePolicy>>,
+    policy: Option<std::sync::Arc<ResourcePolicies>>,
     url: Url,
     quirks: bool,
     blobs: Option<(crate::js::BlobMap, String)>,
 }
 
 impl StyleClient {
-    pub(crate) fn new(url: Url, quirks: bool) -> Self {
+    fn for_static_document(
+        url: Url,
+        quirks: bool,
+        policy: Option<std::sync::Arc<ResourcePolicies>>,
+    ) -> Self {
         Self {
             url,
             quirks,
-            policy: None,
             blobs: None,
+            policy,
         }
+    }
+
+    pub(crate) fn new(url: Url, quirks: bool) -> Self {
+        Self::for_static_document(url, quirks, None)
     }
 
     pub(crate) fn with_style_policy(
@@ -9241,7 +9379,7 @@ impl StyleClient {
         policies: Vec<embedding::ContentPolicy>,
         reporter: Option<script_policy::Reporter>,
     ) -> Self {
-        self.policy = Some(std::sync::Arc::new(StylePolicy {
+        self.policy = Some(std::sync::Arc::new(ResourcePolicies {
             origin,
             policies,
             reporter,
@@ -9249,17 +9387,12 @@ impl StyleClient {
         self
     }
 
+    // CSS Cascade 4 #fetch-an-import. Imports are separate requests
+    // and do not inherit the nonce on the owning link.
     fn request_policy(&self, url: &Url) -> Option<std::sync::Arc<script_policy::RequestPolicy>> {
-        let policy = self.policy.as_ref()?;
-        script_policy::RequestPolicy::resource(
-            policy.origin.clone(),
-            &policy.policies,
-            script_policy::Directive::Style,
-            "",
-            url.as_str(),
-            policy.reporter.clone(),
-        )
-        .map(std::sync::Arc::new)
+        self.policy
+            .as_ref()?
+            .guard(url, script_policy::Directive::Style, "")
     }
 
     pub(crate) fn with_blobs(mut self, store: crate::js::BlobMap, key: String) -> Self {
@@ -10362,12 +10495,17 @@ async fn css_only_for_device(
         .service_client
         .as_ref()
         .and_then(crate::trust_js_backend::service_worker_fetch::for_document);
-    let sheets = fetch_page_sheets_for_client(
+    let sheets = fetch_page_sheets_for_client_recording_failures(
         &html,
         &response.url,
         decoded.encoding,
         referrer_policy,
         service_worker,
+        None,
+        SheetDiscovery {
+            resources: None,
+            policy: ResourcePolicies::from_headers(&response),
+        },
     )
     .await;
     css_only_with_sheets(
@@ -10397,6 +10535,18 @@ async fn css_only_with_sheets(
 ) -> Response {
     let decoded = decode_document_body(&response.url, &response.content_type, &response.body);
     let (html, document_encoding) = (decoded.text, decoded.encoding);
+    let policy = ResourcePolicies::from_headers(&response);
+    if let Some(policy) = &policy
+        && policy
+            .policies
+            .iter()
+            .any(embedding::ContentPolicy::controls_images)
+        && response.images.is_none()
+    {
+        response.images = Some(std::sync::Arc::new(
+            crate::page_images::PageImages::for_static_page(policy.clone()),
+        ));
+    }
     // HTML #meta-referrer: the policy container referrer policy the parsed
     // document leaves for its requests and the frontend's navigations.
     let referrer_policy = document_referrer_policy(&html, response_referrer_policy(&response));
@@ -10404,7 +10554,14 @@ async fn css_only_with_sheets(
     crate::img::begin_document_svg_navigation();
     crate::font_system::install_page_fonts(Vec::new());
     let base = base_with_doc_base(&html, &response.url);
-    fetch_svg_sprite_sheets(&html, &base, &response.url, referrer_policy).await;
+    fetch_svg_sprite_sheets(
+        &html,
+        &base,
+        &response.url,
+        referrer_policy,
+        policy.as_ref(),
+    )
+    .await;
     // Each child navigable retains its own response and reserved environment.
     // DOM parsing stays synchronous; only owned records cross an await.
     let frames = match frames {
@@ -10450,6 +10607,7 @@ async fn css_only_with_sheets(
             fonts,
             font_demands.clone(),
             response.service_client.as_ref(),
+            policy.as_deref(),
         )
     };
     // CSS Fonts 4 #font-style-matching: only actual text usage starts a
@@ -10457,7 +10615,7 @@ async fn css_only_with_sheets(
     // fallback after a missing glyph). Each document/URL is attempted once.
     let (rendered, body) = loop {
         let (rendered, body, svg, fonts) = render(&font_data);
-        let svg_changed = fetch_svg_resource_documents(svg, &response.url).await;
+        let svg_changed = fetch_svg_resource_documents(svg, &response.url, policy.as_deref()).await;
         let requested = fonts
             .iter()
             .any(|(font, _, _)| !font_data.contains_key(&(font.document, font.url.to_string())));
@@ -10471,8 +10629,10 @@ async fn css_only_with_sheets(
                 faces.iter().rev().find(|face| face.sources.iter().any(|source| matches!(source, DocumentFontSource::Url(url) if *url == font.url)))
             }).map(|face| face.referrer.clone()).unwrap_or_else(|| SheetReferrer::document(&client, referrer_policy));
             let top = response.url.clone();
+            let policy = policy.as_deref().filter(|_| client == top);
             async move {
                 let mut request = Request::subresource(font.url.clone(), &client, "font", Some(CredentialsMode::SameOrigin));
+                request.web.request_policy = policy.and_then(|p| p.guard(&font.url, script_policy::Directive::Font, ""));
                 referrer.apply(&mut request);
                 let mut cookies = CookieContext::subresource(&top);
                 cookies.cross_site_ancestor = restricted;
@@ -10504,6 +10664,7 @@ async fn css_only_with_sheets(
         env.prefetched_frames = frames;
         env.document_encoding = document_encoding;
         env.content_type = response.content_type.clone();
+        env.content_policies = embedding::ContentPolicy::headers(&response.headers);
         env.referrer_policy = referrer_policy;
         env.referrer = response.referrer.clone();
         env.last_modified = document_last_modified(&response.url, &response.headers);
@@ -10541,6 +10702,7 @@ fn css_only_render(
     fonts: &StaticFontData,
     font_demands: std::sync::Arc<crate::font_system::FontDemands>,
     service_client: Option<&crate::js::DocumentClient>,
+    policy: Option<&ResourcePolicies>,
 ) -> (
     RenderedPage,
     Vec<u8>,
@@ -10555,6 +10717,9 @@ fn css_only_render(
     dom.use_font_demands(font_demands);
     let document = dom.document();
     dom.set_document_encoding(document, document_encoding);
+    if let Some(policy) = policy {
+        policy.initialize(&mut dom, page_url);
+    }
     // As in a graphical page actor: media elements are players there, an
     // external player's link only in the terminal.
     dom.set_inline_media(!terminal_presentation);
@@ -10606,6 +10771,7 @@ fn css_only_render(
 async fn fetch_svg_resource_documents(
     requests: Vec<crate::dom::ExternalSvgRequest>,
     page_url: &Url,
+    policy: Option<&ResourcePolicies>,
 ) -> bool {
     let partition = page_url.origin().ascii_serialization();
     let requests: Vec<_> = requests
@@ -10628,6 +10794,8 @@ async fn fetch_svg_resource_documents(
                 "image",
                 Some(CredentialsMode::SameOrigin),
             );
+            fetch_request.web.request_policy =
+                policy.and_then(|p| p.guard(&request.url, script_policy::Directive::Image, ""));
             if let Some(cookies) = fetch_request.cookie_context.as_mut() {
                 cookies.cross_site_ancestor |= request.key.restricted;
             }
@@ -13498,6 +13666,88 @@ mod tests {
             "Content-Security-Policy-Report-Only".into(),
             "style-src *".into()
         )]));
+    }
+
+    #[tokio::test]
+    async fn stylesheet_policy_static_navigation_keeps_nonce_import_font_and_image_checks() {
+        let server = referer_server::Server::start(|path|{
+            let css=match path{
+                "/allowed.css"=>"@import '/nested.css'; @import '/other.css'; @font-face{font-family:F;src:url(/font.woff)} p{font-family:F}",
+                "/nested.css"=>"p{color:rgb(12,34,56)}",
+                _=>"p{display:none!important}",
+            };
+            ("text/css".into(),String::new(),css.as_bytes().to_vec())
+        }).await;
+        let base = server.base.replace("127.0.0.1", "localhost");
+        let page = Url::parse(&format!("{base}/doc")).unwrap();
+        let html = r#"<!doctype html><link rel="stylesheet" href="/allowed.css" nonce="test">
+            <link rel="stylesheet" href="/refused.css">
+            <style>@import '/nested.css?inline';p{display:none}</style>
+            <p style="color:red">Protected</p><img src="/image.png">"#;
+        let headers = vec![(
+            "Content-Security-Policy".into(),
+            format!("default-src 'none'; style-src 'nonce-test' {base}/nested.css"),
+        )];
+        let response = execute_js_for_window(
+            html_response(&page, headers, html),
+            (640, 384),
+            (1, 1),
+            1.,
+            (0, 0),
+            Default::default(),
+            true,
+            crate::js::TraversableState::SHOWN,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            response.live.is_none() && response.js.is_none(),
+            "simple header policy should not need a page actor"
+        );
+        let rendered = response.rendered.as_ref().expect("static rendering");
+        let check = |page: &RenderedPage| {
+            assert!(page.layout.paint.primitives.iter().any(|command|matches!(command,
+                crate::render::DisplayCommand::GlyphRun{shaped,color:crate::render::PaintColor::Rgba(12,34,56,255), ..} if shaped.text=="Protected")));
+            assert!(page.image_urls.is_empty());
+        };
+        check(rendered);
+        check(
+            &render_html_for_environment(
+                &response,
+                crate::layout2::Viewport::new(780., 384.),
+                1.,
+                None,
+                &Default::default(),
+            )
+            .unwrap(),
+        );
+        let store = response.images.as_deref().unwrap();
+        assert!(store.local_refused("data:image/png;base64,AA=="));
+        assert!(store.local_refused("blob:https://example.test/local"));
+        let source = page.join("/image.png").unwrap();
+        assert!(
+            presentation_page_image(
+                &page,
+                source.as_str(),
+                None,
+                Some(store),
+                false,
+                Default::default()
+            )
+            .await
+            .is_err()
+        );
+        let mut requests: Vec<_> = server
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        requests.sort_unstable();
+        assert_eq!(requests, ["/allowed.css", "/nested.css"]);
     }
 
     #[test]

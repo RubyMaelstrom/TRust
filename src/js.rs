@@ -2503,6 +2503,7 @@ pub(crate) enum ExternalResourceKind {
 }
 
 pub(crate) struct ExternalResource {
+    pub(crate) nonce: Option<String>,
     /// The owning Document's mode at discovery (HTML #link-type-stylesheet).
     pub quirks: bool,
     pub kind: ExternalResourceKind,
@@ -2754,6 +2755,7 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
                 && dom.script_kind(node) == Some(ScriptKind::Classic)
             {
                 scripts.push(ExternalResource {
+                    nonce: None,
                     quirks: dom.in_quirks_mode(node),
                     kind: ExternalResourceKind::Script,
                     source: source.to_owned(),
@@ -2777,6 +2779,10 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
             })
         };
         let request = |kind, source: &str| ExternalResource {
+            nonce: (kind == ExternalResourceKind::Sheet)
+                .then(|| dom.script_nonce(node))
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned),
             quirks: dom.in_quirks_mode(node),
             kind,
             source: source.to_string(),

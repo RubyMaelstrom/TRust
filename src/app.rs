@@ -11847,6 +11847,7 @@ async fn load_page_image(
     // and most boorus, plenty of others) hotlink-protect and 302/403 a
     // refererless request to a placeholder instead of the file.
     let mut req = http::Request::subresource(parsed, page, "image", None);
+    req.web.request_policy = images.and_then(|images| images.presentation_policy(&req.url));
     req.cookie_context.as_mut().unwrap().cross_site_ancestor = restricted;
     http::set_image_accept(&mut req);
     // Fetch #determine-requests-referrer under the Document's policy.

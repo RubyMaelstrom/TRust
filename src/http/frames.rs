@@ -173,7 +173,7 @@ impl FrameDocuments {
             record.policy,
             context,
             Some(&mut failed),
-            None,
+            SheetDiscovery::default(),
         )
         .await;
         let sheets = Arc::new(FrameStyleSheets { sheets, failed });

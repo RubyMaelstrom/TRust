@@ -240,6 +240,7 @@ impl Inner {
 
 /// Per-page image request store; see the module documentation.
 pub struct PageImages {
+    policy: Option<Arc<crate::http::ResourcePolicies>>,
     inner: Arc<Mutex<Inner>>,
     tasks: Arc<PageTaskScope>,
     origins: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
@@ -259,11 +260,28 @@ impl std::fmt::Debug for PageImages {
 }
 
 impl PageImages {
+    pub(crate) fn for_static_page(policy: Arc<crate::http::ResourcePolicies>) -> Self {
+        Self {
+            policy: Some(policy),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn presentation_policy(
+        &self,
+        url: &Url,
+    ) -> Option<Arc<crate::http::script_policy::RequestPolicy>> {
+        self.policy
+            .as_ref()?
+            .guard(url, crate::http::script_policy::Directive::Image, "")
+    }
+
     /// A store whose fetches belong to the document's task scope: aborting the
     /// document (HTML #abort-a-document) aborts its image fetches too.
     pub(crate) fn new(tasks: Arc<PageTaskScope>) -> Self {
         Self {
             inner: Default::default(),
+            policy: None,
             tasks,
             origins: Default::default(),
         }
@@ -487,6 +505,9 @@ impl PageImages {
     pub(crate) fn local_refused(&self, url: &str) -> bool {
         if !url.starts_with("data:") && !url.starts_with("blob:") {
             return false;
+        }
+        if let Some(policy) = &self.policy {
+            return !policy.permits_local_image(url);
         }
         let inner = self.inner.lock().unwrap();
         !inner.denied_local.is_empty()
