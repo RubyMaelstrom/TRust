@@ -93,43 +93,36 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // position and device pixel ratio. Internal code reads and writes these,
     // never the global's properties, which author code may replace.
     const windowAttributes = Object.assign(Object.create(null), {scrollX: 0, scrollY: 0});
-    // Web IDL #js-attributes and #Replaceable for an attribute of the [Global]
-    // Window interface: an own enumerable accessor of the global whose getter
-    // is a non-constructor builtin named "get <name>" and whose setter, for a
-    // [Replaceable] attribute, creates an own data property on the receiver
-    // (CreateDataPropertyOrThrow). A [LegacyUnforgeable] attribute is not
-    // configurable; a readonly one has no setter. The receiver is this Window
-    // (undefined and null stand for it); a borrowed accessor reads another
-    // same-origin Window's own attribute and refuses a cross-origin one. The
-    // single-global frame model's contentWindow facades inherit from this
-    // global and read its values, as they did its former data properties.
-    const windowAttributeIsPrototypeOf = Object.prototype.isPrototypeOf;
-    function defineWindowAttribute(name, kind, read) {
-        const receiver = function (value) {
-            if (value === undefined || value === null || value === g) return g;
-            const state = windowMessageState(value);
-            if (state) {
-                if (!sameOriginDomain(state, windowMessageState(g)))
-                    throw new DOMException("Cross-origin Window access", "SecurityError");
-                return state.window;
-            }
-            if (Reflect.apply(windowAttributeIsPrototypeOf, g, [value])) return g;
-            throw new TypeError("Illegal Window invocation");
-        };
+    // Web IDL #js-attributes and #Replaceable. Borrowing a getter
+    // selects the receiving Window's original steps even if a script has
+    // since shadowed, replaced or deleted the corresponding property.
+    const windowDefine = Object.defineProperty;
+    const windowReaders = Object.create(null), windowWriters = Object.create(null);
+    function defineWindowAttribute(name, kind, read, write) {
+        windowReaders[name] = read;
+        if (write) windowWriters[name] = write;
         const accessors = {
             ["get " + name]() {
-                const target = receiver(this);
-                return target === g ? read() : Reflect.get(target, name);
+                if (this === g || this === undefined || this === null) return read();
+                const target = targetWindow(this, name);
+                const value = trustOf(target).windowReaders[name]();
+                return value && (name === "window" || name === "frames" || name === "self" ||
+                    name === "parent" || name === "top" || name === "opener") ? windowProxyFor(value) : value;
             },
             ["set " + name](value) {
-                receiver(this);
-                Object.defineProperty(this === undefined || this === null ? g : this, name,
-                    {value, writable: true, enumerable: true, configurable: true});
+                const target = targetWindow(this);
+                if (kind === "replaceable") {
+                    windowDefine(target, name, {value, writable: true, enumerable: true, configurable: true});
+                } else {
+                    const converted = kind === "string" ? idlDOMString(value) : value;
+                    if (target === g) write(converted);
+                    else trustOf(target).windowWriters[name](converted);
+                }
             },
         };
-        Object.defineProperty(g, name, {
+        windowDefine(g, name, {
             get: accessors["get " + name],
-            set: kind === "replaceable" ? accessors["set " + name] : undefined,
+            set: kind === "replaceable" || write ? accessors["set " + name] : undefined,
             enumerable: true, configurable: kind !== "unforgeable",
         });
     }
@@ -319,6 +312,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // property (HTML #origin: a page must not reach another origin's Realm).
     const platformControls = __platform_slots("controls", new WeakMap());
     messageApply(messageWeakSet, platformControls, [g, trust]);
+    trust.windowReaders = windowReaders;
+    trust.windowWriters = windowWriters;
     function trustOf(window) {
         const direct = messageApply(messageWeakGet, platformControls, [window]);
         if (direct || !windowMessageSlots) return direct;
@@ -5278,12 +5273,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return previous;
     };
     trust.currentWindowEvent = () => windowCurrentEvent;
-    function targetWindow(value) {
+    // HTML #integration-with-idl / #crossoriginproperties. Only
+    // explicitly permitted getters and operations may cross origins.
+    function targetWindow(value, accessible = "") {
         if (value === g || value === null || value === undefined) return g;
         const state = windowMessageState(value);
         if (!state) throw new ReceiverTypeError("Expected Window");
-        if (!sameOriginDomain(state, messageWindowState))
-            throw new DOMException("Cross-origin Window access", "SecurityError");
+        if (!sameOriginDomain(state, messageWindowState) &&
+            (!accessible || !isCrossOriginWindowName(accessible))) throw crossOriginSecurityError();
         return state.window;
     }
     Object.defineProperty(g, "event", {configurable: true, enumerable: true,
@@ -23564,7 +23561,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function captureFrameState() {
         return {
             document: windowAttributes.document,
-            location: Object.getOwnPropertyDescriptor(g, "location"),
+            location: windowAttributes.location,
             parent: windowAttributes.parent, top: windowAttributes.top,
             frames: windowAttributes.frames, frameElement: frameElementState,
             cfgUrl: cfg.url,
@@ -23574,7 +23571,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function restoreFrameState(state) {
         windowAttributes.document = state.document;
-        if (state.location) Object.defineProperty(g, "location", state.location);
+        windowAttributes.location = state.location;
         windowAttributes.parent = state.parent; windowAttributes.top = state.top;
         windowAttributes.frames = state.frames;
         frameElementState = state.frameElement;
@@ -23616,19 +23613,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!topFrameState && !trust.__activeFrame) topFrameState = token.state;
         const parentFrame = frameParentFrame(frame);
         const parentLocation = frameLocationObject(parentFrame, g.location);
-        const topLocation = topFrameState && topFrameState.location
-            ? topFrameState.location.get.call(g) : g.location;
+        const topLocation = topFrameState?.location || windowAttributes.location;
         const url = frameURLFor(frame);
         const sameOrigin = frameSameOriginWithParent(frame, parentLocation);
         const frameLocation = makeFrameLocation(frame, parentLocation);
         const frameWidth = frameViewportDimension(frame, "width");
         const frameHeight = frameViewportDimension(frame, "height");
         rememberFrameViewport(frame, frameWidth, frameHeight);
-        Object.defineProperty(g, "location", {
-            configurable: true, enumerable: true,
-            get() { return frameLocation; },
-            set(v) { frameLocation.assign(v); },
-        });
+        windowAttributes.location = frameLocation;
         windowAttributes.document = frameDocument(frame);
         const topWindow = internalsOf(frame).trustTopWindow || makeParentWindow(topLocation, frame,
             frameSameOriginWithParent(frame, topLocation), null, null);
@@ -26557,29 +26549,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // (HTMLInputElement/HTMLSelectElement/… are defined with their real per-
     // interface bodies right after Element, above — not empty stubs anymore.)
 
-    // Standard DOM node interfaces real browsers expose as global
-    // constructors. Code and polyfills (webcomponentsjs walks
-    // `["Text","Comment","CDATASection","ProcessingInstruction"]` and reads
-    // `window[name].prototype`) reference them and check `instanceof`. We
-    // model the common node types on `Node`/`Text`/`Element`; expose the rest
-    // with a roughly-correct chain so the constructors and prototypes exist.
-    // The global is a `Window` in real browsers: code references the bare
-    // `Window` interface (a ReferenceError without it — webcomponentsjs does
-    // this) and checks `window instanceof Window`. Window IS an EventTarget.
-    class Window extends EventTarget {}
-    // Web IDL attributes are accessor properties on the interface prototype;
-    // readonly attributes have a getter but no setter. This is the Window
-    // `frameElement` binding from HTML §7.2.2, not a writable expando used as
-    // scratch storage by the frame scheduler.
-    Object.defineProperty(Window.prototype, "frameElement", {
-        configurable: true, enumerable: false,
-        // HTML #dom-frameelement: null when the container's node document is
-        // not same origin-domain with the current settings object.
-        get() {
-            if (frameElementState && frameElementState === realmRootFrame && cfg.parentWindow &&
-                !sameOriginDomain(messageWindowState, windowMessageState(cfg.parentWindow))) return null;
-            return frameElementState;
-        },
+    // HTML #the-window-object. The interface is exposed, without a
+    // constructor operation. The host locks its prototype chain after
+    // installing WindowProperties below.
+    class Window extends EventTarget {
+        constructor() { throw new ReceiverTypeError("Illegal constructor"); }
+    }
+    // HTML #dom-frameelement. [Global] attributes belong on the
+    // global object, and a removed navigable has no container.
+    defineWindowAttribute("frameElement", "readonly", () => {
+        if (navigableRecord.closed) return null;
+        if (frameElementState === realmRootFrame && cfg.parentWindow &&
+            !sameOriginDomain(messageWindowState, windowMessageState(cfg.parentWindow))) return null;
+        return frameElementState;
     });
     class CDATASection extends Text {
         constructor() { throw new ReceiverTypeError("Illegal constructor"); }
@@ -27987,7 +27969,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     g.RadioNodeList = RadioNodeList;
     g.HTMLFormControlsCollection = HTMLFormControlsCollection;
     g.NamedNodeMap = NamedNodeMap;
-    g.EventTarget = EventTarget; g.Window = Window; g.CharacterData = CharacterData;
+    g.EventTarget = EventTarget; g.CharacterData = CharacterData;
+    windowDefine(g, "Window", {value: Window, writable: true, configurable: true});
     g.CDATASection = CDATASection; g.ProcessingInstruction = ProcessingInstruction;
     g.DocumentType = DocumentType; g.Attr = Attr;
     const nodeConstructors = {Document, Text, Comment, DocumentFragment, ProcessingInstruction, DOMParser, XMLSerializer};
@@ -32524,14 +32507,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     defineWindowAttribute("self", "replaceable", () => g);
     // HTML #dom-window-closed: a destroyed navigable, or a top-level
     // traversable that window.close() is closing.
-    Object.defineProperty(g, "closed", {configurable: true, enumerable: true,
-        get: Object.getOwnPropertyDescriptor({get closed() {
-            const target = this === undefined || this === null ? g : this;
-            const control = target === g ? trust : trustOf(target);
-            if (!control || typeof control.navigableClosed !== "function")
-                throw new TypeError("Illegal Window invocation");
-            return control.navigableClosed();
-        }}, "closed").get});
+    defineWindowAttribute("closed", "readonly", () => trust.navigableClosed());
     // HTML #dom-top ([LegacyUnforgeable]) and #dom-parent ([Replaceable]).
     windowAttributes.top = cfg.topWindow || g;
     defineWindowAttribute("top", "unforgeable", () => windowAttributes.top);
@@ -32547,11 +32523,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     defineWindowAttribute("frames", "replaceable", () => windowAttributes.frames);
     // HTML #dom-name / #creating-a-new-nested-browsing-context. A target name
     // belongs to the navigable, not its current Document or iframe attribute.
-    Object.defineProperty(g, "name", {
-        configurable: true, enumerable: true,
-        get() { return navigableName(frameElementState); },
-        set(value) { navigableName(frameElementState, `${value}`, true); },
-    });
+    defineWindowAttribute("name", "string",
+        () => navigableRecord.closed ? "" : navigableName(frameElementState),
+        value => { if (!navigableRecord.closed) navigableName(frameElementState, value, true); });
     g.DOMTokenList = DOMTokenList;
     g.DOMStringMap = DOMStringMap;
     // HTML #dom-document-2: [LegacyUnforgeable].
@@ -33159,11 +33133,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function locationNavigationAPI(replace, setter, forwarded = false) {
         return makeCallbackAPI(function(source, receiver, args, incumbent) {
             // Window.location's [PutForwards=href] setter runs on the Window.
-            if (!forwarded) locationOwner(receiver);
+            if (forwarded) {
+                const target = targetWindow(receiver, "location");
+                if (target !== g) return trustOf(target).setLocation(args[0], source, incumbent);
+                if (windowAttributes.location !== loc) return windowAttributes.location.assign(args[0]);
+            } else locationOwner(receiver);
             if (!setter && !args.length) throw new TypeError("Location navigation requires a URL");
             navigateLoc(args[0], false, replace, source, incumbent);
         }, forwarded ? "set location" : setter ? "set href" : replace ? "replace" : "assign", 1, true);
     }
+    trust.setLocation = (value, source, incumbent) =>
+        navigateLoc(idlUSVString(value), false, false, source, incumbent);
     const setLocationHref = locationNavigationAPI(false, true);
     locationOperations.assign = locationNavigationAPI(false, false);
     locationOperations.replace = locationNavigationAPI(true, false);
@@ -33199,9 +33179,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         preventExtensions() { return false; },
     });
     internalsFor(loc).locationObject = true;
-    Object.defineProperty(g, "location", {
-        configurable: true, enumerable: true,
-        get() { return loc; },
+    windowAttributes.location = loc;
+    windowDefine(g, "location", {
+        configurable: false, enumerable: true,
+        get: Object.getOwnPropertyDescriptor({get location() {
+            const target = targetWindow(this, "location");
+            return target === g ? windowAttributes.location : locationForRealm(target);
+        }}, "location").get,
         set: locationNavigationAPI(false, true, true),
     });
     // Secure Contexts §3.1–§3.2: the Rust loader supplies the result for
@@ -33222,12 +33206,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // tests. HTML's realm creation steps delete SharedArrayBuffer from the
     // globals of an agent cluster that is not cross-origin isolated.
     const crossOriginIsolatedCapability = cfg.crossOriginIsolated === true;
-    Object.defineProperty(g, "crossOriginIsolated", {
-        configurable: true, enumerable: true,
-        get: Object.getOwnPropertyDescriptor({
-            get crossOriginIsolated() { return crossOriginIsolatedCapability; },
-        }, "crossOriginIsolated").get,
-    });
+    defineWindowAttribute("crossOriginIsolated", "readonly", () => crossOriginIsolatedCapability);
     if (!crossOriginIsolatedCapability) delete g.SharedArrayBuffer;
     if (secureContext) pointerDefine(PointerEvent.prototype, "getCoalescedEvents", {
         value:pointerOperations.getCoalescedEvents, writable:true, enumerable:true, configurable:true
@@ -33567,9 +33546,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         setPrototypeOf(target, prototype) { return prototype === Object.getPrototypeOf(target); },
     });
     Object.setPrototypeOf(Window.prototype, windowProperties);
-    Object.defineProperty(g, 'length', {
-        configurable:true, enumerable:true,
-        get() { refreshWindowNames(); return windowFrames.length; },
+    defineWindowAttribute("length", "replaceable", () => {
+        refreshWindowNames();
+        return windowFrames.length;
     });
     // WHATWG HTML §NavigatorLanguage: languages is a stable FrozenArray and
     // language is its first (most-preferred) entry.
@@ -35407,12 +35386,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
     };
     g.CSS = CSS;
-    g.alert = {alert() {}}.alert;
-    g.confirm = {confirm() { return false; }}.confirm;
-    g.prompt = {prompt() { return null; }}.prompt;
-    // HTML #dom-print: this user agent cannot print, so the printing steps
-    // end without a dialog. This replaces the engine's Test262 `print` hook.
-    g.print = { print() {} }.print;
+    // HTML #simple-dialogs and #printing. This user agent declines the
+    // prompts. Web IDL still converts each supplied argument in order.
+    g.alert = { alert() {
+        targetWindow(this);
+        if (arguments.length) idlDOMString(arguments[0]);
+    } }.alert;
+    g.confirm = { confirm(message = "") {
+        targetWindow(this);
+        idlDOMString(message);
+        return false;
+    } }.confirm;
+    g.prompt = { prompt(message = "", initial = "") {
+        targetWindow(this);
+        idlDOMString(message);
+        idlDOMString(initial);
+        return null;
+    } }.prompt;
+    // Replaces the engine's non-enumerable Test262 print hook.
+    windowDefine(g, "print", {value: { print() { targetWindow(this); } }.print,
+        writable: true, enumerable: true, configurable: true});
     // HTML #dom-window-focus: run the focusing steps with this Window's
     // navigable when the allow focus steps permit it. The
     // "focus-without-user-activation" feature's default allowlist is 'self'
@@ -35420,11 +35413,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // allowed; a cross-origin child needs transient activation. Focusing a
     // child navigable makes its container the parent's focused area.
     g.focus = makeCallbackAPI(function (source, receiver, args, incumbent) {
-        const target = receiver === undefined || receiver === null ? g : receiver;
-        const control = target === g ? trust : trustOf(target);
-        if (!control || typeof control.focusWindow !== "function")
-            throw new TypeError("Illegal Window invocation");
-        control.focusWindow(incumbent);
+        trustOf(targetWindow(receiver, "focus")).focusWindow(incumbent);
     }, "focus", 0);
     trust.focusWindow = function (incumbent) {
         if (navigableRecord.closed) return;
@@ -35446,15 +35435,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if(op==="navigate")Reflect.apply(locationOperations.assign,loc,[url]);
     };
     // HTML #dom-window-blur: "The blur() method steps are to do nothing."
-    g.blur = { blur() {} }.blur;
+    g.blur = { blur() { targetWindow(this, "blur"); } }.blur;
     // HTML #dom-window-close, run on the Window whose navigable is
     // thisTraversable, with the caller's global as the incumbent.
     g.close = makeCallbackAPI(function (source, receiver, args, incumbent) {
-        const target = receiver === undefined || receiver === null ? g : receiver;
-        const control = target === g ? trust : trustOf(target);
-        if (!control || typeof control.closeWindow !== "function")
-            throw new TypeError("Illegal Window invocation");
-        control.closeWindow(incumbent);
+        trustOf(targetWindow(receiver, "close")).closeWindow(incumbent);
     }, "close", 0);
     // The top-level Document's active sandboxing flag set, which a top-level
     // Document only gets from a CSP `sandbox` directive (HTML
@@ -35590,15 +35575,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // otherwise stop loading it (#nav-stop), which the host runs: its ongoing
     // navigation ends and its active Document and their descendants' are
     // aborted (#abort-a-document-and-its-descendants).
-    g.stop = { stop() {
-        if (navigableRecord.closed) return;
-        __stop_loading();
-    } }.stop;
+    trust.stopLoading = function () {
+        if (!navigableRecord.closed) __stop_loading();
+    };
+    g.stop = { stop() { trustOf(targetWindow(this)).stopLoading(); } }.stop;
     // HTML #dom-window-moveto and siblings: each first returns unless the
     // browsing context is an auxiliary one created by script. TRust creates
     // no auxiliary browsing contexts, so these always end at that step.
     for (const name of ["moveTo", "moveBy", "resizeTo", "resizeBy"]) {
         const method = {[name](x, y) {
+            targetWindow(this);
             if (arguments.length < 2) throw new TypeError(name + " requires 2 arguments");
             x = +x | 0; y = +y | 0; // Web IDL long conversion precedes the steps.
         }}[name];
@@ -35606,56 +35592,54 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // HTML #dom-window-captureevents / #dom-window-releaseevents: "must do
     // nothing" (obsolete).
-    g.captureEvents = { captureEvents() {} }.captureEvents;
-    g.releaseEvents = { releaseEvents() {} }.releaseEvents;
+    g.captureEvents = { captureEvents() { targetWindow(this); } }.captureEvents;
+    g.releaseEvents = { releaseEvents() { targetWindow(this); } }.releaseEvents;
     // HTML #dom-window-status: the last string it was set to; it does not do
     // anything else.
     let windowStatus = "";
-    Object.defineProperty(g, "status", {configurable: true, enumerable: true,
-        get() { return windowStatus; }, set(value) { windowStatus = domString(value); }});
+    defineWindowAttribute("status", "string", () => windowStatus, value => { windowStatus = value; });
     // HTML #dom-opener: the WindowProxy of this top-level traversable's
     // opener browsing context, unless it was disowned (setting null) or is
     // gone. Any other value replaces the attribute with an ordinary data
     // property.
-    Object.defineProperty(g, "opener", {configurable: true, enumerable: true,
-        get: { opener() {
-            const record = traversableRecord;
-            if (!record || navigableRecord.closed || record.disowned) return null;
-            const opener = record.opener;
-            if (!opener || windowClosed(opener)) return null;
-            return windowProxyFor(opener);
-        } }.opener,
-        set: { opener(value) {
-            if (value === null) {
-                if (traversableRecord && !navigableRecord.closed) traversableRecord.disowned = true;
-                return;
-            }
-            Object.defineProperty(g, "opener", {value, writable: true, enumerable: true, configurable: true});
-        } }.opener});
+    defineWindowAttribute("opener", "any", () => {
+        const record = traversableRecord;
+        if (!record || navigableRecord.closed || record.disowned) return null;
+        const opener = record.opener;
+        if (!opener || windowClosed(opener)) return null;
+        return windowProxyFor(opener);
+    }, value => {
+        if (value === null) {
+            if (traversableRecord && !navigableRecord.closed) traversableRecord.disowned = true;
+            return;
+        }
+        windowDefine(g, "opener", {value, writable: true, enumerable: true, configurable: true});
+    });
     // HTML #dom-originagentcluster. TRust keys ordinary agents by site.
-    Object.defineProperty(g, "originAgentCluster", {configurable: true, enumerable: true,
-        get() { return crossOriginIsolatedCapability; }});
+    defineWindowAttribute("originAgentCluster", "readonly", () => crossOriginIsolatedCapability);
     // HTML #barprop: visible is the negation of the top-level browsing
     // context's "is popup" (true for a browsing context gone).
     class BarProp {
         constructor() { throw new TypeError("Illegal constructor"); }
         get visible() {
-            if (!internalsOf(this).barProp) throw new TypeError("Illegal invocation");
-            if (navigableRecord.closed) return true;
-            const top = topTrust();
-            const record = top && top.traversableRecord ? top.traversableRecord() : null;
-            return !(record && record.popup);
+            const owner = internalsOf(this).barProp;
+            if (!owner) throw new ReceiverTypeError("Expected BarProp");
+            return owner();
         }
+    }
+    function barsVisible() {
+        if (navigableRecord.closed) return true;
+        const top = topTrust();
+        const record = top && top.traversableRecord ? top.traversableRecord() : null;
+        return !(record && record.popup);
     }
     Object.defineProperty(BarProp.prototype, "visible", {enumerable: true});
     Object.defineProperty(BarProp.prototype, Symbol.toStringTag, {value: "BarProp", configurable: true});
     Object.defineProperty(g, "BarProp", {value: BarProp, writable: true, configurable: true});
     for (const name of ["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"]) {
         const bar = Object.create(BarProp.prototype);
-        internalsFor(bar).barProp = true;
-        Object.defineProperty(g, name, {configurable: true, enumerable: true, get: {[name]() { return bar; }}[name],
-            // [Replaceable]: assignment shadows the attribute with a data property.
-            set: {[name](value) { Object.defineProperty(g, name, {value, writable: true, enumerable: true, configurable: true}); }}[name]});
+        internalsFor(bar).barProp = barsVisible;
+        defineWindowAttribute(name, "replaceable", () => bar);
     }
     // HTML #external: AddSearchProvider() and IsSearchProviderInstalled()
     // "must do nothing" (obsolete).
@@ -35672,9 +35656,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function requireExternal(value) {
         if (!internalsOf(value).external) throw new ReceiverTypeError("Expected External");
     }
-    Object.defineProperty(g, "external", {configurable: true, enumerable: true,
-        get: { external() { return windowExternal; } }.external,
-        set: { external(value) { Object.defineProperty(g, "external", {value, writable: true, enumerable: true, configurable: true}); } }.external});
+    defineWindowAttribute("external", "replaceable", () => windowExternal);
     // CSSOM View #dom-window-scroll / #dom-window-scrollby. The actor owns
     // the CSS-pixel offset; the frontends receive the latest requested offset.
     // Scroll events are coalesced at the rendering update, before rAF.
@@ -36112,6 +36094,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // tabs choose the current navigable for a new top-level traversable.
     const stringToWellFormed = String.prototype.toWellFormed;
     g.open = { open(url = "", target = "_blank", features = "") {
+        targetWindow(this);
         return windowOpenSteps(url === undefined ? "" : messageApply(stringToWellFormed, `${url}`, []),
             target === undefined ? "_blank" : domString(target),
             features === undefined || features === null ? "" : domString(features));
@@ -46058,7 +46041,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return false;
         };
         historyOwner.navigationAPI=controller;
-        defineWindowAttribute("navigation","readonly",()=>{
+        defineWindowAttribute("navigation","replaceable",()=>{
             historyOwner.observed=true;
             return navigation;
         });

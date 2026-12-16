@@ -25415,6 +25415,24 @@ fn platform_prelude_snapshot() -> Result<&'static [u8], String> {
     }
 }
 
+/// Web IDL #dfn-interface-prototype-object, HTML #windowproxy-setprototypeof
+/// and #windowproxy-preventextensions. Lock the [Global] and inherited
+/// interface prototypes after bootstrap. WindowProperties enforces the same
+/// rule in its named-properties trap. Only the global must stay extensible.
+fn install_window_invariants(cx: &mut Ctx<'_>) -> bool {
+    let global = cx.global_this();
+    let window = cx.prototype_of(&global);
+    let Ok(event_target) = cx
+        .member_get(&global, "EventTarget")
+        .and_then(|constructor| cx.member_get(&constructor, "prototype"))
+    else {
+        return false;
+    };
+    cx.set_host_object_invariants(&window, true, false)
+        && cx.set_host_object_invariants(&event_target, true, false)
+        && cx.set_host_object_invariants(&global, true, true)
+}
+
 fn eval_platform_prelude(engine: &mut trust_js::Engine) -> Result<(), String> {
     let snapshot = platform_prelude_snapshot()?;
     #[cfg(test)]
@@ -25423,13 +25441,7 @@ fn eval_platform_prelude(engine: &mut trust_js::Engine) -> Result<(), String> {
         TrustValue::read(cx, config)
     });
     eval_bootstrap_snapshot(engine, snapshot, "TRust platform prelude")?;
-    // HTML #windowproxy-setprototypeof / #windowproxy-preventextensions:
-    // initialization may set the Window prototype; author scripts may not
-    // replace it or make the Window non-extensible afterward.
-    let installed = engine.scope(|cx| {
-        let global = cx.global_this();
-        cx.set_host_object_invariants(&global, true, true)
-    });
+    let installed = engine.scope(install_window_invariants);
     if !installed {
         return Err("Unable to install Window object invariants".into());
     }
@@ -25942,8 +25954,7 @@ fn host_create_window_realm<'s>(
         let bootstrap_result = realm_ctx.eval_shared_classic_snapshot_interruptible(snapshot);
         match bootstrap_result {
             Ok(Ok(_)) => {
-                let global = realm_ctx.global_this();
-                if !realm_ctx.set_host_object_invariants(&global, true, true) {
+                if !install_window_invariants(realm_ctx) {
                     return Err(realm_ctx
                         .make_error("TypeError", "Unable to install Window object invariants"));
                 }
@@ -55976,33 +55987,27 @@ mod tests {
                     const html = document.createElement('html'), body = document.createElement('body');
                     document.appendChild(html); html.appendChild(body);
                     const element = document.createElement('b'); element.id = 'supportedName'; body.appendChild(element);
-                    const global = Window.prototype, prototype = Object.getPrototypeOf(global);
-                    const properties = prototype;
-                    const get = Object.getOwnPropertyDescriptor, set = Object.setPrototypeOf;
-                    let calls = 0, absent, present, hidden, revoke = false;
-                    const target = Object.create(prototype);
-                    const probe = new Proxy(target, {
-                        getOwnPropertyDescriptor(t, key) {
-                            calls++;
-                            if (revoke && key === 'supportedName') { revoke = false; element.removeAttribute('id'); }
-                            return get(t, key);
-                        }
-                    });
-                    try {
-                        set(global, probe);
-                        absent = get(properties, 'unsupportedName');
-                        if (absent !== undefined || calls !== 0) throw Error('unsupported name traversed prototypes');
-                        present = get(properties, 'supportedName');
-                        if (!present || present.value !== element || calls === 0) throw Error('supported name visibility');
-                        Object.defineProperty(target, 'supportedName', {value: 42, configurable: true});
-                        hidden = get(properties, 'supportedName');
-                        if (hidden !== undefined) throw Error('prototype property must mask the named value');
-                        delete target.supportedName; revoke = true;
-                        const removed = get(properties, 'supportedName');
-                        if (!removed || !(removed.value instanceof HTMLCollection) || removed.value.length !== 0)
-                            throw Error('named getter must observe removal during prototype visibility');
-                        if (get(properties, 'supportedName') !== undefined) throw Error('later lookup must see unsupported name');
-                    } finally { set(global, prototype); }
+                    const properties = Object.getPrototypeOf(Window.prototype);
+                    const get = Object.getOwnPropertyDescriptor;
+                    const set = Reflect.setPrototypeOf;
+                    // Web IDL fixes the entire global prototype chain. Test
+                    // masking with ordinary own properties on each supported
+                    // prototype instead of inserting a Proxy into that chain.
+                    for (const target of [window, Window.prototype, properties, EventTarget.prototype]) {
+                        const parent = Object.getPrototypeOf(target);
+                        if (!set(target, parent) || set(target, {}) || Object.getPrototypeOf(target) !== parent)
+                            throw Error("global prototype must remain immutable");
+                        if (target === properties) continue;
+                        if (get(properties, "unsupportedName") !== undefined) throw Error("unsupported name");
+                        if (get(properties, "supportedName")?.value !== element) throw Error("name missing");
+                        Object.defineProperty(target, "supportedName", {
+                            get() { throw Error("visibility called an accessor"); }, configurable: true
+                        });
+                        if (get(properties, "supportedName") !== undefined) throw Error("name not masked");
+                        delete target.supportedName;
+                    }
+                    element.removeAttribute("id");
+                    if (get(properties, "supportedName") !== undefined) throw Error("stale name");
                     return 'window-named-visibility-ok';
                 })()"##
                 ),
@@ -63900,6 +63905,53 @@ mod tests {
             check(Object.prototype.toString.call(e) === "[object DOMException]", "class string");
             throws(() => new DOMException(Symbol()), "TypeError", "DOMString conversion");
             "#,
+        );
+    }
+
+    #[test]
+    fn window_members_apply_original_steps_to_the_receiving_realm() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const get=Object.getOwnPropertyDescriptor, frame=document.createElement('iframe');
+            document.body.append(frame);
+            const w=frame.contentWindow, checks=[], bad={toString(){throw Error("converted");}};
+            const reject=(fn,label)=>{try{fn();throw Error("accepted "+label)}
+                catch(e){if(!(e instanceof TypeError))throw e}};
+            reject(()=>new Window(),"new Window");
+            for (const key of ["window","self","length","document","frames","name","originAgentCluster","navigation",
+                "opener","frameElement","location","toolbar","statusbar","status","history","external","crossOriginIsolated"]) {
+                const d=get(window,key);
+                if (!d || !d.enumerable || !d.get || key in Window.prototype) throw Error("descriptor "+key);
+                reject(()=>d.get.call(Object.create(window)),key);
+                if (d.set) reject(()=>d.set.call({},bad),key);
+            }
+            for (const key of ["stop","alert","prompt","print","confirm","open","blur","releaseEvents","captureEvents"])
+                reject(()=>window[key].call({},bad),key);
+            const status=get(window,"status"), bar=get(window,"toolbar"), len=get(window,"length");
+            status.set.call(w,"iframe");
+            const savedBar=w.toolbar;
+            bar.set.call(w,7);
+            len.set.call(w,11);
+            const out=[window.status,status.get.call(w),w.status,bar.get.call(w)===savedBar,w.toolbar,w.length,len.get.call(w),
+                get(window,"frameElement").get.call(w)===frame, get(window,"window").get.call(w)===w,
+                get(window,"location").get.call(w)===w.location, get(window,"document").get.call(w)===w.document];
+            const make=n=>({toString(){checks.push(n);return "x";}});
+            alert(make(1));confirm(make(2));prompt(make(3),make(4));
+            out.push(checks.join(),get(window,"location").configurable,
+                Reflect.deleteProperty(window,"location"),Reflect.defineProperty(window,"location",{value:"bad"}));
+            const nav=get(window,"navigation");
+            const original=w.navigation;
+            nav.set.call(w,null);
+            out.push(w.navigation===null,nav.get.call(w)===original);
+            frame.remove();
+            out.push(w.closed,w.frameElement===null);
+            return out.join("|");
+        })()"#
+            ),
+            "|iframe|iframe|true|7|11|0|true|true|true|true|1,2,3,4|false|false|false|true|true|true|true"
         );
     }
 
