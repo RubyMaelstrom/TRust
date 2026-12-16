@@ -117,6 +117,9 @@ pub(super) struct InputValue {
 /// creation (DOM #concept-element-is-value) that serialization writes.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ElementState {
+    /// CSS Position 4 #pending-top-layer-removals. The UA overlay
+    /// rule has gone but a transition can keep this element rendered.
+    pub(super) pending_overlay_removal: bool,
     /// The URL, density and dimension source chosen when a live img's
     /// request was created. Changes to the base URL do not reselect it.
     pub(super) image: Option<Box<crate::responsive_image::SelectedImage>>,
@@ -193,6 +196,7 @@ pub(super) const MUTED_DEPENDENCY: &str = "\0muted";
 impl ElementState {
     fn is_default(&self) -> bool {
         self.nonce.is_none()
+            && !self.pending_overlay_removal
             && self.image.is_none()
             && !self.duplicate_attributes
             && !self.link_explicitly_enabled

@@ -37,6 +37,8 @@ pub(in crate::dom) enum Kind {
     Visibility,
     /// CSS Containment 2 #content-visibility-animation.
     ContentVisibility,
+    /// CSS Position 4 #overlay.
+    Overlay,
     /// Filter Effects 1 `<filter-value-list>`.
     Filter,
     /// CSS Transforms 1 #interpolation-of-transforms `<transform-list>`.
@@ -116,6 +118,7 @@ impl Kind {
             "font-weight" => Self::FontWeight,
             "visibility" => Self::Visibility,
             "content-visibility" => Self::ContentVisibility,
+            "overlay" => Self::Overlay,
             "filter" | "backdrop-filter" => Self::Filter,
             "transform" => Self::Transform,
             _ => Self::Discrete,
@@ -693,7 +696,7 @@ impl Value {
                 vp,
             )
             .map(Self::Transform),
-            Kind::Visibility | Kind::ContentVisibility | Kind::Discrete => None,
+            Kind::Visibility | Kind::ContentVisibility | Kind::Overlay | Kind::Discrete => None,
         };
         parsed.unwrap_or_else(|| Self::Other(trimmed.to_string()))
     }
@@ -795,7 +798,22 @@ pub(super) fn interpolate(
     interpolated(kind, start, end, t, current).unwrap_or_else(|| discrete(kind, start, end, t))
 }
 
-fn discrete_endpoint<'a>(kind: Kind, start: &'a Value, end: &'a Value, t: f32) -> &'a Value {
+pub(in crate::dom) fn discrete_endpoint<'a>(
+    kind: Kind,
+    start: &'a Value,
+    end: &'a Value,
+    t: f32,
+) -> &'a Value {
+    // CSS Position 4 #overlay. The top-layer value occupies the open
+    // interval, including the final visible frame of a dismissal.
+    if kind == Kind::Overlay && t > 0. && t < 1. {
+        if matches!(start, Value::Other(v) if v == "auto") {
+            return start;
+        }
+        if matches!(end, Value::Other(v) if v == "auto") {
+            return end;
+        }
+    }
     // CSS Containment 2 #content-visibility-animation keeps the non-hidden
     // value strictly between the endpoints when one endpoint is hidden.
     if kind == Kind::ContentVisibility && t > 0.0 && t < 1.0 {

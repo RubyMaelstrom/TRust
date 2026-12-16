@@ -282,12 +282,7 @@ fn events(dom: &Dom) -> Vec<Event> {
             Some(p) => dom.pseudo_layout_value(id, p, "display"),
             None => dom.effective_display(id),
         };
-        if display.as_deref() == Some("none")
-            || (pseudo.is_none()
-                && dom.attr(id, "popover").is_some()
-                && !dom.is_popover_showing(id)
-                && !(dom.tag_name(id) == Some("dialog") && dom.attr(id, "open").is_some()))
-        {
+        if display.as_deref() == Some("none") {
             continue;
         }
         let value = |p| match pseudo {

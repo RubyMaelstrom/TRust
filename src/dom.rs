@@ -1139,9 +1139,8 @@ pub struct Dom {
     /// the subsequence of its own elements; the last one paints on top. The
     /// `__dom_popover`, `__dom_dialog_modal` and `__dom_fullscreen` syscalls
     /// run the "add to"/"remove from the top layer" steps for their features.
-    /// TRust has no `overlay` transitions, so a requested removal is
-    /// processed at once (CSS Position 4 #process-top-layer-removals finds
-    /// `overlay: none` at the next rendering update).
+    /// Retain a closing entry's ordinal while its exit transition
+    /// still computes to overlay:auto (CSS Position 4 #top-manip).
     top_layer: Vec<NodeId>,
     /// `dialog` elements whose "is modal" flag is true (HTML §4.11.4), written
     /// by `showModal()`/close through the `__dom_dialog_modal` syscall and
@@ -2610,27 +2609,38 @@ impl Dom {
     /// CSS Position 4 #add-an-element-to-the-top-layer: an element already
     /// contained (pending removal) is removed first, then appended last.
     fn top_layer_add(&mut self, id: NodeId) {
+        if let Some(state) = self.element_states.get_mut(&id) {
+            state.pending_overlay_removal = false;
+        }
         self.top_layer.retain(|&node| node != id);
         self.top_layer.push(id);
     }
 
-    /// CSS Position 4 #remove-an-element-from-the-top-layer-immediately. TRust
-    /// has no `overlay` transitions, so "request an element to be removed from
-    /// the top layer" also lands here: its pending removal would be processed
-    /// at the next rendering update with `overlay` already `none`.
+    /// CSS Position 4 #request-an-element-to-be-removed-from-the-top-layer.
+    /// The UA rule is removed now. A transition can still keep the entry
+    /// rendered in its existing position until a subsequent style update.
+    fn request_top_layer_removal(&mut self, id: NodeId) {
+        if self.transitions.watched_overlay(id) && self.top_layer.contains(&id) {
+            self.element_states
+                .entry(id)
+                .or_default()
+                .pending_overlay_removal = true;
+        } else {
+            self.top_layer_remove(id);
+        }
+    }
+
+    /// CSS Position 4 #remove-an-element-from-the-top-layer-immediately.
     fn top_layer_remove(&mut self, id: NodeId) -> bool {
+        self.transitions.discard_overlay(id);
+        if let Some(state) = self.element_states.get_mut(&id) {
+            state.pending_overlay_removal = false;
+        }
         let before = self.top_layer.len();
         self.top_layer.retain(|&node| node != id);
         before != self.top_layer.len()
     }
 
-    /// Set/clear an element's popover SHOWING state (HTML §the popover
-    /// attribute): the show popover algorithm adds the element to the top
-    /// layer before setting its visibility state to showing, and hiding
-    /// removes it again. Bumps the main epoch on change — the UA hide rule and
-    /// `:popover-open` both read this, so hidden/match memos must refresh —
-    /// and marks the document dirty. Never touches `style_epoch`: the sheet
-    /// set is unchanged.
     /// HTML #dom-marquee-stop / #dom-marquee-start: stop or resume the
     /// marquee's scrolling at document-timeline time `now` (seconds). The
     /// time spent stopped is excluded from the scroll position.
@@ -2670,7 +2680,14 @@ impl Dom {
         }
     }
 
+    /// HTML #the-popover-attribute. Showing updates the visibility
+    /// state immediately. A normal dismissal can transition out of the
+    /// top layer. The eventless hiding steps remove the entry immediately.
     pub fn set_popover_open(&mut self, id: NodeId, open: bool) {
+        self.set_popover_visibility(id, open, true);
+    }
+
+    pub(crate) fn set_popover_visibility(&mut self, id: NodeId, open: bool, fire_events: bool) {
         let changed = if open {
             let inserted = self.popover_open.insert(id);
             if inserted {
@@ -2680,7 +2697,11 @@ impl Dom {
         } else {
             let removed = self.popover_open.remove(&id);
             if removed {
-                self.top_layer_remove(id);
+                if fire_events {
+                    self.request_top_layer_removal(id);
+                } else {
+                    self.top_layer_remove(id);
+                }
             }
             removed
         };
@@ -2701,11 +2722,10 @@ impl Dom {
     /// paint the layer in order. Presentation arenas read the marker carrying
     /// the live arena's ordered-set index.
     pub fn top_layer_order(&self, id: NodeId) -> Option<usize> {
-        self.style_view().top_layer_order(id)
+        StyleBackend::top_layer_order(self, id)
     }
 
-    /// CSS Position 4 #rendered-in-the-top-layer (TRust has no `overlay`
-    /// transitions, so this is also "in the top layer").
+    /// CSS Position 4 #rendered-in-the-top-layer, including transition values.
     pub fn in_top_layer(&self, id: NodeId) -> bool {
         self.top_layer_order(id).is_some()
     }
@@ -2715,6 +2735,12 @@ impl Dom {
         self.top_layer
             .iter()
             .copied()
+            .filter(|id| {
+                !self
+                    .element_states
+                    .get(id)
+                    .is_some_and(|e| e.pending_overlay_removal)
+            })
             .filter(|&id| {
                 self.nodes
                     .get(id)
@@ -2730,7 +2756,11 @@ impl Dom {
     pub fn set_dialog_modal(&mut self, id: NodeId, modal: bool) {
         let changed = if modal {
             let inserted = self.modal_dialogs.insert(id);
-            let added = !self.top_layer.contains(&id);
+            let added = !self.top_layer.contains(&id)
+                || self
+                    .element_states
+                    .get(&id)
+                    .is_some_and(|e| e.pending_overlay_removal);
             if added {
                 self.top_layer_add(id);
             }
@@ -2738,7 +2768,7 @@ impl Dom {
         } else {
             let removed = self.modal_dialogs.remove(&id);
             if removed {
-                self.top_layer_remove(id);
+                self.request_top_layer_removal(id);
             }
             removed
         };
@@ -7098,19 +7128,6 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
 impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
     fn box_generation_inner(&self, id: NodeId) -> BoxGeneration {
         let _timer = StyleTimer::start();
-        // HTML Popover: hidePopover removes the element from the top layer AND
-        // applies display:none. This is visibility state, not an ordinary UA
-        // declaration which author `display:block` can override. Tooltip
-        // libraries commonly retain that inline display while hidden; allowing
-        // it to win resurrects every closed menu in the presentation snapshot.
-        // HTML #flow-content-3 exempts an open dialog shown with show():
-        // `[popover]:not(:popover-open):not(dialog[open]) { display:none }`.
-        if !self.is_popover_showing(id)
-            && self.attr(id, "popover").is_some()
-            && !(self.tag_name(id) == Some("dialog") && self.attr(id, "open").is_some())
-        {
-            return BoxGeneration::HIDDEN;
-        }
         // `display:none` generates NO box (the element and subtree occupy no
         // space). `visibility:hidden` is NOT here — like `opacity:0` it is
         // paint suppression (laid out, painted blank), routed through
@@ -7161,15 +7178,7 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         ) {
             return false;
         }
-        if self.computed_display(id).as_deref() == Some("none") {
-            return true;
-        }
-        // A non-showing popover is in the UA's display:none state regardless
-        // of a retained inline display declaration; showing state is separate
-        // from the content attribute and author cascade.
-        !self.is_popover_showing(id)
-            && self.attr(id, "popover").is_some()
-            && !(self.tag_name(id) == Some("dialog") && self.attr(id, "open").is_some())
+        self.computed_display(id).as_deref() == Some("none")
     }
 }
 
@@ -7494,17 +7503,30 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
             return Some("none".into());
         }
         let hidden = self.attr(id, "hidden");
-        if hidden.is_none() && self.tag_name(id) != Some("dialog") {
+        let dialog = self.tag_name(id) == Some("dialog");
+        let popover = self.attr(id, "popover").is_some();
+        if !(dialog || popover || hidden.is_some())
+            || self.namespace_uri(id) != Some(HTML_NAMESPACE)
+        {
             return None;
         }
-        if self.namespace_uri(id) != Some(HTML_NAMESPACE) {
-            return None;
+        // HTML #flow-content-3. Both popover rules are ordinary UA
+        // declarations. A closed popover can still produce a box when
+        // an author supplies display, for example during an exit.
+        if popover {
+            if self.is_popover_showing(id) {
+                if dialog {
+                    return Some("block".into());
+                }
+            } else if !(dialog && self.attr(id, "open").is_some()) {
+                return Some("none".into());
+            }
         }
-        if self.tag_name(id) == Some("embed") {
+        if hidden.is_some() && self.tag_name(id) == Some("embed") {
             return Some("inline".into());
         }
         (hidden.is_some_and(|value| !value.eq_ignore_ascii_case("until-found"))
-            || (self.tag_name(id) == Some("dialog") && self.attr(id, "open").is_none()))
+            || (dialog && self.attr(id, "open").is_none()))
         .then(|| "none".into())
     }
 
@@ -14417,12 +14439,12 @@ impl Dom {
     /// and hit testing read them: the ordered-set position lets layout
     /// generate the box as a root sibling and paint it after the document
     /// (CSS Position 4 #top-layer); `data-trust-blocking`/`data-trust-blocked`
-    /// carry HTML #blocked-by-a-modal-dialog for inertness. Child navigables
-    /// are flattened into the parent's presentation, so only the top-level
-    /// Document's top layer is promoted there.
+    /// carry HTML #blocked-by-a-modal-dialog for inertness. The serialized
+    /// child viewport wrapper retains a separate top layer, so its
+    /// descendants also need their original relative ordering.
     fn write_top_layer_markers(&self, id: NodeId, out: &mut String) {
-        if self.nodes[id].owner_document == self.document()
-            && let Some(order) = self.top_layer.iter().position(|&node| node == id)
+        if !self.top_layer.is_empty()
+            && let Some(order) = self.top_layer_order(id)
         {
             out.push_str(&format!(" data-trust-top-layer=\"{order}\""));
         }
@@ -40172,6 +40194,23 @@ mod tests {
         let parsed = Dom::parse_document("<div inert><p id=q>t</p></div><p id=r>u</p>");
         assert!(parsed.is_inert(parsed.get_by_id("q").unwrap()));
         assert!(!parsed.is_inert(parsed.get_by_id("r").unwrap()));
+    }
+
+    #[test]
+    fn closed_popover_display_uses_the_ua_cascade_and_dialog_open_exception() {
+        let mut dom = Dom::parse_document(
+            r#"<div popover id=a></div><div popover id=b style="display:block"></div>
+            <div popover id=c style="display:revert"></div><dialog id=d popover></dialog>
+            <dialog popover open id=e></dialog>"#,
+        );
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|name| dom.get_by_id(name).unwrap());
+        assert!(dom.is_hidden(a) && !dom.is_hidden(b) && dom.is_hidden(c));
+        assert!(dom.is_hidden(d) && !dom.is_hidden(e));
+        assert_eq!(dom.effective_display(a).as_deref(), Some("none"));
+        dom.set_popover_open(d, true);
+        assert_eq!(dom.effective_display(d).as_deref(), Some("block"));
+        dom.set_popover_open(d, false);
+        assert!(dom.is_hidden(d));
     }
 
     #[test]

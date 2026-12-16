@@ -21793,7 +21793,7 @@ host_functions! {
     ("__body_buffer", 1, host_body_buffer, []),
     ("__base64_convert", 2, host_base64_convert, []),
     ("__console_inspect", 1, host_console_inspect, []),
-    ("__dom_popover", 2, guarded_popover, [0]),
+    ("__dom_popover", 3, guarded_popover, [0]),
     ("__dom_marquee", 3, guarded_marquee, [0]),
     ("__dom_dialog_modal", 2, guarded_dialog_modal, [0]),
     ("__dom_fullscreen", 2, guarded_fullscreen, [0]),
@@ -41816,7 +41816,7 @@ fn host_base64_convert<'s>(
     Ok(ctx.string(output))
 }
 
-/// `__dom_popover(node[, showing])`: optionally set the popover visibility
+/// `__dom_popover(node[, showing[, fireEvents]])`: optionally set the popover visibility
 /// state (adding the element to, or removing it from, the top layer), then
 /// return whether it is showing.
 fn host_dom_popover<'s>(
@@ -41830,7 +41830,11 @@ fn host_dom_popover<'s>(
         return Ok(Value::Bool(false));
     };
     if let Some(ValueKind::Bool(open)) = args.get(1).map(|value| value.kind()) {
-        dom.set_popover_open(id, open);
+        let fire_events = !matches!(
+            args.get(2).map(|value| value.kind()),
+            Some(ValueKind::Bool(false))
+        );
+        dom.set_popover_visibility(id, open, fire_events);
     }
     Ok(Value::Bool(dom.is_popover_showing(id)))
 }

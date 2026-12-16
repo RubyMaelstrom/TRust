@@ -156,7 +156,22 @@ pub(super) trait StyleBackend {
         self.style_view().is_modal(id)
     }
     fn top_layer_order(&self, id: NodeId) -> Option<usize> {
-        self.style_view().top_layer_order(id)
+        let view = self.style_view();
+        let order = view.top_layer_order(id)?;
+        // CSS Position 4 #rendered-in-the-top-layer. Transition sampling
+        // temporarily suppresses the transition origin while computing
+        // the after-change style, exposing the new UA rule.
+        let auto = self.transition_value(id, "overlay").map_or_else(
+            || {
+                !view
+                    .state
+                    .element_states
+                    .get(&id)
+                    .is_some_and(|e| e.pending_overlay_removal)
+            },
+            |sample| sample == "auto",
+        );
+        auto.then_some(order)
     }
 }
 

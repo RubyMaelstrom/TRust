@@ -15841,6 +15841,36 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn nested_dialog_stays_centered_after_a_static_relayout() {
+        let mut live = Dom::parse_document(
+            r#"<!doctype html><body style="margin:0"><iframe id=f style="display:block;width:50%;height:160px;border:0"></iframe>"#,
+        );
+        let frame = live.get_by_id("f").unwrap();
+        live.install_frame_document(frame,r#"<!doctype html><body style="margin:0"><dialog id=d open style="width:60px;height:40px;border:0;padding:0">ok</dialog></body>"#,"https://frame.test/").unwrap();
+        let id = live.get_by_id("d").unwrap();
+        live.set_dialog_modal(id, true);
+        let snapshot =
+            Dom::parse_document(&live.serialize_live(crate::dom::DOCUMENT, &Default::default()));
+        let base = Url::parse("https://top.test/").unwrap();
+        for (dom, width) in [(&live, 500.), (&snapshot, 700.)] {
+            let layout = lay_out_graphical(
+                dom,
+                &base,
+                Viewport::new(width, 400.),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+            let dialog = layout.boxes[&dom.get_by_id("d").unwrap()];
+            assert!(layout.paint.top_layer.is_empty());
+            assert_eq!(
+                (dialog.left, dialog.top),
+                (f64::from(width) * 0.25 - 30., 60.)
+            );
+        }
+    }
+
+    #[test]
     fn nested_dialog_and_backdrop_stay_in_the_child_viewport() {
         use crate::render::{CssRect, DisplayCommand, PaintBrush, PaintColor, PaintShape};
         // CSS Position 4 #top-styling. The nested document's top layer

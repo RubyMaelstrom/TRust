@@ -45,7 +45,7 @@ impl Animated {
             (Self::Value(kind, a), Self::Value(_, b)) => Self::Value(
                 *kind,
                 values::mix_value(*kind, a, b, t, current)
-                    .unwrap_or_else(|| if t < 0.5 { a.clone() } else { b.clone() }),
+                    .unwrap_or_else(|| values::discrete_endpoint(*kind, a, b, t).clone()),
             ),
             _ => unreachable!("transition endpoints have matching animation types"),
         }
@@ -88,9 +88,9 @@ pub(super) const PROPERTIES: [&str; 20] = [
     "opacity",
     "transform",
 ];
-/// The other interpolable properties: Web Animations 1 #animation-types
-/// other than discrete, by the animation value model (`values::Kind`).
-pub(super) const EXTENDED: [&str; 46] = [
+/// Additional transition endpoints, including discrete pairs when an
+/// author opts in (CSS Transitions 2 #transition-behavior-property).
+pub(super) const EXTENDED: [&str; 47] = [
     "color",
     "background-color",
     "border-top-color",
@@ -139,6 +139,7 @@ pub(super) const EXTENDED: [&str; 46] = [
     "stroke-opacity",
     "font-weight",
     "visibility",
+    "overlay",
 ];
 /// Every transitioned property: `PROPERTIES`, then `EXTENDED`.
 const COUNT: usize = PROPERTIES.len() + EXTENDED.len();
@@ -567,6 +568,7 @@ pub(super) fn valid_longhand(name: &str, value: &str) -> bool {
 
 #[derive(Clone)]
 struct Parameters {
+    allow_discrete: bool,
     duration: f64,
     delay: f64,
     easing: Easing,
@@ -606,6 +608,7 @@ fn parameters(dom: &Dom, target: StyleTarget) -> [Option<Parameters>; COUNT] {
         for (j, p) in PROPERTIES.iter().chain(EXTENDED.iter()).enumerate() {
             if property == "all" || names.iter().any(|name| name == p) {
                 out[j] = Some(Parameters {
+                    allow_discrete: value(4).trim() == "allow-discrete",
                     duration,
                     delay,
                     easing: easing.clone(),
@@ -859,6 +862,24 @@ impl State {
         self.all_invalid.set(true);
         self.invalid.borrow_mut().clear();
     }
+    /// CSS Position 4 #remove-an-element-from-the-top-layer-immediately.
+    /// Do not retain a transition or a sampled value across removal.
+    pub(super) fn discard_overlay(&mut self, id: NodeId) {
+        let key = ((id, None), property_index("overlay").unwrap());
+        self.cancel(key, self.now);
+        self.completed.remove(&key);
+        if self.values.remove(&key).is_some() {
+            self.update_sampled_value_scope();
+        }
+    }
+    pub(super) fn watched_overlay(&self, id: NodeId) -> bool {
+        let target = (id, None);
+        self.before_extended.contains_key(&target)
+            || self
+                .snapshots
+                .get(&target)
+                .is_some_and(|s| s[property_index("overlay").unwrap() - PROPERTIES.len()].is_some())
+    }
     /// No transition is running or holds a transition-origin value.
     pub(super) fn idle(&self) -> bool {
         self.running.is_empty() && self.values.is_empty()
@@ -883,7 +904,10 @@ impl State {
     }
 
     pub(super) fn affects_computation(&self, name: &str) -> bool {
-        self.sampled_property_index(name).is_some()
+        // #top-styling also changes the computed position of the box.
+        // Do not store that temporary adjustment in the base style row.
+        self.sampled_property_index(if name == "position" { "overlay" } else { name })
+            .is_some()
     }
     pub(super) fn value(&self, id: NodeId, name: &str) -> Option<String> {
         let property = self.sampled_property_index(name)?;
@@ -1455,8 +1479,11 @@ impl Dom {
                 let Some(start) = start else {
                     continue;
                 };
-                if !start.compatible(&end, &color)
+                if !(start.compatible(&end, &color)
+                    || (p.allow_discrete && matches!(start, Animated::Value(..))))
                     || start == end
+                    || (matches!(start, Animated::Value(Kind::Overlay, _))
+                        && !self.top_layer.contains(&id))
                     || p.duration + p.delay <= 0.
                     || state.completed.get(&key) == Some(&end)
                 {
@@ -1756,6 +1783,24 @@ impl Dom {
                 self.mark_presentation_dirty();
             }
         }
+        // CSS Position 4 #process-top-layer-removals. Removing an
+        // element and dismissing one have distinct lifetimes.
+        self.top_layer.retain(|node| {
+            let Some(element) = self.element_states.get_mut(node) else {
+                return true;
+            };
+            if !element.pending_overlay_removal {
+                return true;
+            }
+            if values
+                .get(&((*node, None), property_index("overlay").unwrap()))
+                .is_some_and(|v| v == "auto")
+            {
+                return true;
+            }
+            element.pending_overlay_removal = false;
+            false
+        });
         state.values = values;
         state.update_sampled_value_scope();
         state.now = now;
@@ -2618,6 +2663,100 @@ mod tests {
                 (a, "height", "transitionend"),
             ]
         );
+    }
+
+    #[test]
+    fn overlay_respects_entry_delay_and_keeps_an_exiting_backdrop_at_its_ordinal() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>
+              [popover]{display:block;position:relative}
+              .motion [popover]{transition:overlay 1s step-end allow-discrete}
+            </style><main><div popover id=a></div><div popover id=b></div></main>"#,
+        );
+        let a = dom.get_by_id("a").unwrap();
+        let b = dom.get_by_id("b").unwrap();
+        let parent = dom.node(a).parent.unwrap();
+        dom.set_popover_open(a, true);
+        dom.update_css_transitions(0.);
+        dom.set_attr(parent, "class", "motion");
+        dom.update_css_transitions(1.);
+        dom.set_popover_open(a, false);
+        dom.set_popover_open(b, true);
+        dom.update_css_transitions(2.);
+        dom.update_css_transitions(2.75);
+        assert_eq!(dom.document_top_layer(dom.document()), vec![b]);
+        assert_eq!(dom.computed_value(a, "overlay").as_deref(), Some("auto"));
+        assert_eq!(dom.computed_value(b, "overlay").as_deref(), Some("none"));
+        assert_eq!(
+            dom.computed_value(a, "position").as_deref(),
+            Some("absolute")
+        );
+        assert_eq!(
+            dom.computed_value(b, "position").as_deref(),
+            Some("relative")
+        );
+        assert!(dom.pseudo_generated(a, PseudoEl::Backdrop));
+        assert!(!dom.pseudo_generated(b, PseudoEl::Backdrop));
+        dom.update_css_transitions(3.);
+        assert!(!dom.in_top_layer(a));
+        assert_eq!(dom.top_layer_order(b), Some(0));
+        assert_eq!(
+            dom.computed_value(a, "position").as_deref(),
+            Some("relative")
+        );
+        assert_eq!(
+            dom.computed_value(b, "position").as_deref(),
+            Some("absolute")
+        );
+        assert!(dom.pseudo_generated(b, PseudoEl::Backdrop));
+        assert!(!dom.css_transitions_active());
+    }
+
+    #[test]
+    fn overlay_eventless_hiding_and_reopening_do_not_leave_stale_entries() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>[popover]{display:block;transition:overlay 1s linear allow-discrete}</style>
+            <div popover id=a></div><div popover id=b></div>"#,
+        );
+        let [a, b] = ["a", "b"].map(|name| dom.get_by_id(name).unwrap());
+        dom.set_popover_open(a, true);
+        dom.set_popover_open(b, true);
+        dom.update_css_transitions(0.);
+        dom.set_popover_open(a, false);
+        dom.update_css_transitions(1.);
+        dom.update_css_transitions(1.25);
+        assert_eq!(dom.top_layer_order(a), Some(0));
+        dom.set_popover_open(a, true);
+        dom.update_css_transitions(1.5);
+        assert_eq!(dom.document_top_layer(dom.document()), vec![b, a]);
+        assert_eq!(dom.top_layer_order(a), Some(1));
+        dom.set_popover_visibility(a, false, false);
+        assert!(!dom.in_top_layer(a));
+        dom.update_css_transitions(1.75);
+        assert!(!dom.in_top_layer(a));
+        assert_eq!(dom.computed_value(a, "overlay").as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn overlay_keeps_auto_between_endpoints_and_removal_is_immediate() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html>
+            <div popover id=box style="display:block;transition:overlay 1s linear allow-discrete"></div>"#,
+        );
+        let id = dom.get_by_id("box").unwrap();
+        dom.update_css_transitions(0.);
+        dom.set_popover_open(id, true);
+        dom.update_css_transitions(1.);
+        assert!(!dom.in_top_layer(id));
+        dom.update_css_transitions(1.1);
+        assert!(dom.in_top_layer(id));
+        dom.update_css_transitions(2.);
+        dom.set_popover_open(id, false);
+        dom.update_css_transitions(3.);
+        dom.update_css_transitions(3.9);
+        assert!(dom.in_top_layer(id));
+        dom.detach(id);
+        assert!(!dom.in_top_layer(id));
     }
 
     #[test]

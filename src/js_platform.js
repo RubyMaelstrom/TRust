@@ -42119,12 +42119,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     return;
                 }
             }
-            // Request removal from the top layer (fireEvents) or remove it
-            // immediately; without `overlay` transitions both remove now.
-            // The visibility state becomes "hidden" with it.
+            // Eventless hiding removes the top-layer entry immediately.
+            // A normal dismissal can keep it rendered during a transition.
             record.popoverTrigger = null;
             record.openedInPopoverMode = null;
-            __dom_popover(nodeIds.get(element), false);
+            __dom_popover(nodeIds.get(element), false, fireEvents);
             if (element === documentState.hintStackParent || !showingPopoverList(document, "hint").length)
                 documentState.hintStackParent = null;
             if (fireEvents) queuePopoverToggleEventTask(element, "open", "closed", source);
