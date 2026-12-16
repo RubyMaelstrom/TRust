@@ -29,6 +29,56 @@ impl Dom {
         self.focused_areas.get(&document).copied()
     }
 
+    pub(crate) fn has_focused_area(&self) -> bool {
+        !self.focused_areas.is_empty()
+    }
+
+    fn delegates_focus(&self, id: NodeId) -> bool {
+        self.shadow_root(id)
+            .and_then(|root| self.shadow_data.get(&root))
+            .is_some_and(|data| data.delegates_focus)
+    }
+
+    fn default_focusable(&self, node: NodeId, tag: &str) -> bool {
+        match tag {
+            "a" | "area" => self.attr(node, "href").is_some(),
+            "button" | "select" | "textarea" | "iframe" | "frame" | "object" => true,
+            "audio" | "video" => self.attr(node, "controls").is_some(),
+            "input" => !self
+                .attr(node, "type")
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden")),
+            "summary" => self.is_details_summary(node),
+            "details" => self.has_default_summary(node),
+            _ => self.is_contenteditable_host(node),
+        }
+    }
+
+    /// HTML #table-fa, #get-the-focusable-area and CSS Display #invisible.
+    /// Image map shapes need the rendered image's geometry, which the
+    /// caller checks separately. A delegating host is never its own target.
+    pub(crate) fn element_can_focus(&self, node: NodeId) -> bool {
+        let Some(tag) = self.tag_name(node) else {
+            return false;
+        };
+        if !(self.has_tabindex(node)
+            || self.default_focusable(node, tag)
+            || self.nodes[node]
+                .parent
+                .is_some_and(|parent| matches!(self.nodes[parent].data, NodeData::Document)))
+            || self.delegates_focus(node)
+            || self.actually_disabled(node, tag)
+            || self.is_inert(node)
+            || self.inside_hidden_contents(node)
+            || self.visibility_hidden(node)
+        {
+            return false;
+        }
+        if tag == "area" {
+            return self.is_connected(node);
+        }
+        crate::layout2::rendered_text::in_rendered_tree(self, node, true)
+    }
+
     pub(crate) fn focus_css_affects_rendering(&self) -> bool {
         self.style_index().has_focus_rules
     }
@@ -372,22 +422,17 @@ impl Dom {
                     ));
                 }
             }
-            let default = match tag {
-                "a" => self.attr(node, "href").is_some(),
-                "button" | "select" | "textarea" | "iframe" | "frame" | "object" => true,
-                "input" => !self
-                    .attr(node, "type")
-                    .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden")),
-                "summary" => self.is_details_summary(node),
-                "details" => self.has_default_summary(node),
-                _ => self.is_contenteditable_host(node),
-            };
-            let focusable = (index.is_some() || default || subwidgets.contains(&node))
+            let focusable = (index.is_some()
+                || self.default_focusable(node, tag)
+                || subwidgets.contains(&node))
                 && !(blocked && self.is_inert(node))
                 && !self.actually_disabled(node, tag)
-                && boxes.contains_key(&node)
+                && !self.delegates_focus(node)
                 && !self.visibility_hidden(node)
-                && !self.is_hidden(node);
+                && !self.is_hidden(node)
+                && !self.inside_hidden_contents(node)
+                && (boxes.contains_key(&node)
+                    || crate::layout2::rendered_text::in_rendered_tree(self, node, true));
             if focusable || scope {
                 scopes
                     .entry(owner)

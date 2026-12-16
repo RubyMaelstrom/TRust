@@ -9035,6 +9035,14 @@ mod desktop {
             observed = true;
             let _ = trust_number(page, "prepareRenderingFonts");
         }
+        // HTML #focus-fixup-rule, after the ResizeObserver loop. Removal
+        // already cleared native focus synchronously and silently. Losing
+        // focusability here instead runs the ordinary focus update steps.
+        let focused = page.dom.borrow().has_focused_area();
+        if focused && trust_bool(page, "fixupFocus") {
+            observed = true;
+            checkpoint(page, "rendering focus");
+        }
         // Observer callbacks may have changed the activation and hover sets.
         let interaction = if observed {
             install_interaction_metadata(page)
@@ -33344,6 +33352,11 @@ fn host_input<'s>(
                 .collect(),
         ));
     }
+    if op == "focusable" {
+        return Ok(Value::Bool(
+            host_arg_node(&dom, args, 0).is_some_and(|id| dom.element_can_focus(id)),
+        ));
+    }
     if op == "disabled" {
         return Ok(Value::Bool(host_arg_node(&dom, args, 0).is_some_and(
             |id| {
@@ -47452,6 +47465,66 @@ mod tests {
             .await
             .expect("focus menus stalled");
         }
+    }
+
+    #[test]
+    fn focus_delegation_respects_shadow_including_focus_and_empty_inline_boxes() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                customElements.define("x-focus", class extends HTMLElement { static formAssociated = true; });
+                document.body.innerHTML = "<x-focus tabindex=0></x-focus><x-focus disabled><input></x-focus>";
+                const [empty,host] = document.querySelectorAll("x-focus");
+                const log=[];
+                empty.focus();
+                log.push(document.activeElement===empty);
+                const root=host.attachShadow({mode:"open",delegatesFocus:true});
+                root.innerHTML = "<input><button>a</button><slot></slot>";
+                host.addEventListener("focus",()=>log.push("focus"));
+                host.addEventListener("focusout",()=>log.push("out"));
+                host.focus();
+                log.push(document.activeElement===host,root.activeElement===root.firstChild);
+                root.children[1].focus();
+                host.focus();
+                log.push(root.activeElement===root.children[1]);
+                host.blur();
+                log.push(root.activeElement===null);
+                host.firstChild.focus();
+                host.blur();
+                log.push(document.activeElement===host.firstChild);
+                return log.join();
+            })()"#
+            ),
+            "true,focus,true,true,true,out,true,true"
+        );
+    }
+
+    #[test]
+    fn focus_fixup_at_rendering_blurs_disabled_controls_but_removal_is_silent() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+                document.body.innerHTML = "<fieldset><fieldset><input></fieldset></fieldset>";
+                const el = document.querySelector("input"), outer = document.querySelector("fieldset");
+                const log = [];
+                el.onblur=()=>log.push("blur");
+                el.addEventListener("focusout",()=>log.push("out"));
+                el.focus();
+                outer.disabled=true;
+                log.push(document.activeElement===el,__trust.fixupFocus(),document.activeElement===document.body);
+                outer.disabled=false;
+                el.focus();
+                el.remove();
+                log.push(document.activeElement===document.body,__trust.fixupFocus());
+                return log.join();
+            })()"#
+            ),
+            "blur,out,true,true,true,true,false"
+        );
     }
 
     #[test]

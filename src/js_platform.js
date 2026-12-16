@@ -2062,6 +2062,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // getter does. Keep the focused DOM anchor itself when an element owns
     // focus so modal/focus-restoration code never observes `undefined`.
     let focusedArea = null, spaceDisclosure = null;
+    let focusCheckedEpoch = -1;
     // Whether this child navigable's Document is in the focus chain. A
     // top-level Document always is while its window has focus.
     let inFocusChain = !cfg.parentWindow;
@@ -2404,6 +2405,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (spaceDisclosure !== el) spaceDisclosure = null;
         if (focusedArea!==el && historyOwner.navigationAPI) historyOwner.navigationAPI.focusChanged();
         focusedArea = el;
+        focusCheckedEpoch = -1;
         // CSS :focus / :focus-within observe the same focused area as
         // activeElement, including inside synchronous blur/focus listeners.
         __dom_focus(nodeIds.get(g.document), el ? nodeIds.get(el) : -1);
@@ -2413,13 +2415,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function activeElementFor(root) {
         if (focusedArea) {
-            // Focus-fixup: once the focused element leaves its document, the
-            // viewport is the surviving focusable area. The activeElement
-            // getter must not return a detached stale wrapper. An element made
-            // inert (a modal dialog now blocks its Document) is no longer a
-            // focusable area either (HTML #focus-fixup-rule).
-            if (!focusedArea.isConnected || __dom_focus(nodeIds.get(g.document)) !== nodeIds.get(focusedArea)
-                || (!internalsOf(focusedArea).contentRealmWindow && __dom_inert(nodeIds.get(focusedArea))))
+            // HTML removing steps clear focus synchronously and without
+            // events. Changes to inertness, disabledness and box generation
+            // are handled at the rendering opportunity (#focus-fixup-rule).
+            if (__dom_focus(nodeIds.get(g.document)) !== nodeIds.get(focusedArea))
                 setFocusedArea(null);
         }
         if (!focusedArea) return root.nodeType === 9 ? viewportFocusAnchor(root) : null;
@@ -2466,50 +2465,37 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return __dom_input(elementIdentity(el), "disabled", null);
     }
     function elementCanFocus(el) {
-        if (!el || !el.isConnected || isActuallyDisabled(el)) return false;
-        // HTML #inert-subtrees: inert nodes, including everything outside a
-        // modal dialog blocking the Document, cannot be focused.
-        if (__dom_inert(nodeIds.get(el)) || __dom_in_skipped_contents(nodeIds.get(el), false)) return false;
-        // HTML #table-fa / #the-popover-attribute: hidden popover contents
-        // are not rendered and cannot take focus. Walk through shadow roots
-        // and slot assignment, which also carry inherited inertness.
-        for (let p = el; p; p = assignedSlotInternal(p) || p.parentNode || p.host) {
-            if (p.nodeType !== 1) continue;
-            if (readAttributeByName(p, "inert") !== null) return false;
-            if (readAttributeByName(p, "popover") !== null && !p.matches(":popover-open")
-                && !(p.localName === "dialog" && readAttributeByName(p, "open") !== null)) return false;
-        }
-        const tag = el.localName;
-        const candidate = el === g.document.documentElement || parsedTabIndex(el) !== null
-            || ((tag === "a" || tag === "area") && readAttributeByName(el, "href") !== null)
-            || (tag === "input" && String(el.type || "").toLowerCase() !== "hidden")
-            || ((tag === "audio" || tag === "video") && readAttributeByName(el, "controls") !== null)
-            || tag === "button" || tag === "select" || tag === "textarea"
-            || tag === "iframe" || (tag === "summary" && defaultTabIndex(el) === 0)
-            || (tag === "details" && hasDefaultDisclosureSummary(el)) || ceHost(el);
-        if (!candidate) return false;
-        if (tag === "area") return __dom_image_map(nodeIds.get(el)) !== null;
-        // HTML #table-fa and CSS Display #invisible: focus needs rendered
-        // content, not merely a connected node with a tabindex. Checking the
-        // current fragments also observes synchronous style/container changes.
-        const rects = el.getClientRects();
-        const style = g.getComputedStyle(el);
-        if (style.visibility === "hidden" || style.visibility === "collapse") return false;
-        if (rects.length) return true;
-        // HTML also admits display:contents and relevant canvas fallback.
-        // Neither off-screen placement nor opacity:0 removes focusability.
-        const contents = style.display === "contents";
-        for (let p = assignedSlotInternal(el) || el.parentNode; p; p = assignedSlotInternal(p) || p.parentNode || p.host) {
-            if (p.nodeType !== 1) continue;
-            if (p.localName === "canvas" && p.getClientRects().length) return true;
-            if (contents && p.getClientRects().length) return true;
-            if (contents && g.getComputedStyle(p).display !== "contents") return false;
-        }
-        return false;
+        const id = el && elementIdentity(el);
+        if (id == null || !__dom_input(id, "focusable", null)) return false;
+        return nodeLocalName(el) !== "area" || __dom_image_map(id) !== null;
     }
+    // HTML #focus-fixup-rule runs after resize observation. Removal has
+    // already cleared the native focused area without firing events.
+    trust.fixupFocus = function (local = false) {
+        if (!local) {
+            let changed = false;
+            const records = [];
+            trust.collectRenderingDocuments(records, () => true);
+            for (const [page, active] of records)
+                if (active() && page.fixupFocus(true)) changed = true;
+            return changed;
+        }
+        const old = focusedArea;
+        if (!old) return false;
+        focusCheckedEpoch = __dom_epoch();
+        if (__dom_focus(nodeIds.get(g.document)) !== nodeIds.get(old) || elementCanFocus(old)) return false;
+        if (focusedChildFrame === old) leaveChildNavigable();
+        else blurElement(old);
+        if (historyOwner.navigationAPI) historyOwner.navigationAPI.focusChanged(false);
+        return true;
+    };
     function focusElement(el, options) {
         activeElementFor(g.document);
-        if (focusedArea === el || !elementCanFocus(el)) return;
+        if (focusedArea === el) return;
+        if (!elementCanFocus(el)) {
+            el = el && focusableAreaFor(el,"other");
+            if (!el || focusedArea === el) return;
+        }
         if (internalsOf(el).contentRealmWindow) {
             // HTML focusing steps: focusing a navigable container focuses its
             // content navigable's Document.
@@ -2625,10 +2611,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (let target = hit; target; target = target.parentNode || target.host || null) {
             if (target.nodeType !== 1) continue;
             if (target === g.document.documentElement && parsedTabIndex(target) === null) break;
-            if (elementCanFocus(target)) {
+            const area = elementCanFocus(target) ? target : focusableAreaFor(target, "click");
+            if (area) {
                 const editor = pointerCaret && editingHostOf(hit);
-                if (editor === target) focusPointerEditor(hit,editor);
-                else focusElement(target, { preventScroll: true });
+                if (editor === area) focusPointerEditor(hit,editor);
+                else focusElement(area, { preventScroll: true });
                 return;
             }
         }
@@ -12516,12 +12503,22 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const previous = focusedArea && focusedArea.nodeType === 1
                 ? __dom_input(elementIdentity(focusedArea), "focus-visible-get", null) : null;
             const requested = options ? options.focusVisible : undefined;
-            focusElement(this, options || {});
-            if (focusedArea !== this) return;
+            const preventScroll = !!(options && options.preventScroll);
+            const target = focusableAreaFor(this, "other") || this;
+            focusElement(target, {preventScroll});
+            if (focusedArea !== target) return;
             const indicate = requested !== undefined ? !!requested : previous;
-            if (typeof indicate === "boolean") __dom_input(elementIdentity(this), "focus-visible", indicate);
+            if (typeof indicate === "boolean") __dom_input(elementIdentity(target), "focus-visible", indicate);
         }
-        blur() { blurElement(this); }
+        blur() {
+            // HTML #unfocusing-steps. A slotted child is outside the
+            // delegating root, even when the host contains that child.
+            if (!focusedArea) return;
+            const root = shadowRootForFocus(this);
+            const target = root && internalsOf(root).delegatesFocus && shadowInclusiveContains(root, focusedArea)
+                ? focusedArea : this;
+            if (!__dom_inert(elementIdentity(target))) blurElement(target);
+        }
         get tabIndex() {
             const parsed = parsedTabIndex(this);
             return parsed === null ? defaultTabIndex(this) : parsed;
@@ -37365,7 +37362,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.hasRenderingUpdate = function () {
         styleLoadTask();
         refreshEmbedded();
-        let pending = autofocusRenderingUpdate() || ioInitialUpdatePending || roInitialUpdatePending ||
+        // A blur or observer callback can focus another area after its
+        // Document's fixup step. Request a further rendering opportunity
+        // only if the new area actually needs the viewport fallback.
+        let fixup = false;
+        if (focusedArea && focusCheckedEpoch !== __dom_epoch()) {
+            focusCheckedEpoch = __dom_epoch();
+            fixup = __dom_focus(nodeIds.get(g.document)) === nodeIds.get(focusedArea) && !elementCanFocus(focusedArea);
+        }
+        let pending = fixup || autofocusRenderingUpdate() || ioInitialUpdatePending || roInitialUpdatePending ||
             lazyImageUpdatePending || smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
         for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
         // A child's insertion steps append to this Document's candidates.
@@ -40233,7 +40238,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // host delegating focus yields its focus delegate.
     function focusableAreaFor(element, trigger) {
         const root = shadowRootForFocus(element);
-        if (root && internalsOf(root).delegatesFocus) return focusDelegate(element, trigger);
+        if (root && internalsOf(root).delegatesFocus) {
+            if (focusedArea && shadowInclusiveContains(element, focusedArea)) return focusedArea;
+            return focusDelegate(element, trigger);
+        }
         return null;
     }
     // HTML #autofocus-delegate.
@@ -45268,7 +45276,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             activation(){initialize();return currentActivation;},transition(){return currentTransition;},
             precommitCheck,redirect,scroll,initialize,activate,start,committed,remember,restore,
             reloadDocument,prune,interrupt,destroyed,leaving,snapshot,restoreWindow,publish,notRestoredReasons,
-            focusChanged(){if (ongoing) ongoing.focusChanged=true;},
+            focusChanged(changed=true){if (ongoing) ongoing.focusChanged=changed;},
             reveal(){
                 if (revealed || !active()) return;
                 revealed=true;

@@ -133,7 +133,10 @@ fn unassigned(dom: &Dom, id: NodeId) -> bool {
 
 // Children of an unrendered root use the DOM textContent getter. A hidden
 // descendant of a rendered root instead contributes no rendered text.
-fn rendered_root(dom: &Dom, root: NodeId) -> bool {
+// HTML #table-fa also admits a display:contents element, an empty
+// inline (CSS2 §10.8) and relevant canvas fallback. The line may have no
+// paint fragments at all. Check box generation rather than positive area.
+pub(crate) fn in_rendered_tree(dom: &Dom, root: NodeId, for_focus: bool) -> bool {
     if !dom.is_connected(root) {
         return false;
     }
@@ -142,13 +145,21 @@ fn rendered_root(dom: &Dom, root: NodeId) -> bool {
         if dom.is_hidden(node)
             || dom.effective_display(node).as_deref() == Some("none")
             || unassigned(dom, node)
-            || (node != root && replaced(dom, node, tag))
+            || (node != root && replaced(dom, node, tag) && !(for_focus && tag == "canvas"))
         {
             return false;
         }
         let Some(parent) = dom.parent_flat(node) else {
             break;
         };
+        if for_focus
+            && dom.tag_name(parent) == Some("details")
+            && dom.is_html_element(parent)
+            && dom.attr(parent, "open").is_none()
+            && !dom.is_details_summary(node)
+        {
+            return false;
+        }
         node = parent;
     }
     true
@@ -585,7 +596,7 @@ fn collect_text(
     fragments: Option<&LayoutFragments>,
     clip: Option<&Clip>,
 ) -> Option<String> {
-    if !rendered_root(dom, root) {
+    if !in_rendered_tree(dom, root, false) {
         return None;
     }
     let mut collector = Collector {
