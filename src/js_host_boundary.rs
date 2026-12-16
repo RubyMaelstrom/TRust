@@ -185,6 +185,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__html_all_collection", 5),
     ("__url_parse", 2),
     ("__url_origin", 2),
+    ("__url_pattern", 3),
     ("__form_encode", 3),
     ("__xpath", 4),
     ("__url_set", 3),

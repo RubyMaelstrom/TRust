@@ -64,6 +64,7 @@ mod script_order;
 mod service_worker_host;
 #[path = "storage_event_host.rs"]
 mod storage_event_host;
+mod url_pattern;
 pub(crate) use service_worker_host::document as prepare_service_worker_document;
 pub(crate) use service_worker_host::fetch as service_worker_fetch;
 pub(crate) use service_worker_host::forget_http_cache_site;
@@ -20741,6 +20742,7 @@ host_functions! {
     ("__html_all_collection", 5, host_html_all_collection, []),
     ("__url_parse", 2, host_url_parse, []),
     ("__url_origin", 2, host_url_origin, []),
+    ("__url_pattern", 3, url_pattern::operation, []),
     ("__url_set", 3, host_url_set, []),
     ("__form_encode", 3, host_form_encode, []),
     ("__xpath", 4, host_xpath, []),
@@ -29470,6 +29472,7 @@ fn install_trust_js_worker_boundary(engine: &mut trust_js::Engine) {
         ("__clock_now", 0, host_clock_now as NativeFn),
         ("__url_parse", 2, host_url_parse as NativeFn),
         ("__url_origin", 2, host_url_origin as NativeFn),
+        ("__url_pattern", 3, url_pattern::operation as NativeFn),
         ("__url_set", 3, host_url_set as NativeFn),
         ("__http_fetch", 5, host_http_fetch as NativeFn),
         (
@@ -55709,7 +55712,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 322, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 323, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()
@@ -75297,6 +75300,61 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn url_pattern_compilation_and_matching_in_both_globals() {
+        // URL Pattern #urlpattern-class / #compile-a-component, Web IDL
+        // #js-dictionary and #js-record. Test the actual JS matcher.
+        platform_fixture_in_window_and_worker(
+            "URLPattern",
+            r##"
+            const P=URLPattern;
+            check(P.length===0 && P.prototype.test.length===0 && P.prototype.exec.length===0 &&
+                !Object.getOwnPropertyDescriptor(self,"URLPattern").enumerable &&
+                Object.getOwnPropertyDescriptor(P.prototype,"pathname").enumerable &&
+                Object.prototype.toString.call(new P())==="[object URLPattern]", "IDL descriptors");
+            const calls=[];
+            const init=new Proxy({pathname:"/:p+"},{get(o,k) {calls.push(k);return o[k];}});
+            const p=new P(init);
+            check(calls.join()==="baseURL,hash,hostname,password,pathname,port,protocol,search,username",
+                "member conversion "+calls);
+            check(p.exec("https://example.org/a/b/c").pathname.groups.p==="a/b/c","repeated segment");
+            throws(()=>new P("relative"),"TypeError","no base");
+            throws(()=>new P({pathname:"/foo"},"https://example.org/"),"TypeError","base with init");
+            throws(()=>new P({pathname:"/:id/:id"}),"TypeError","duplicate name");
+            throws(()=>new P({pathname:"()"}),"TypeError","empty group");
+            throws(()=>p.test({},"https://example.org/"),"TypeError","unexpected match base");
+            throws(()=>p.exec(1n,Symbol()),"TypeError","symbol");
+            throws(()=>P.prototype.test.call({}),"TypeError","brand");
+            throws(()=>structuredClone(p),"DataCloneError","nonserializable");
+            const pattern=new P("../part/:item(\\d+)/:sub?", "https://EXAMPLE.org:443/a/b/c");
+            check(pattern.hasRegExpGroups && pattern.hostname==="example.org" && pattern.port==="", "components");
+            const r=pattern.exec("../part/22","https://example.org/a/b/c");
+            check(r && r.pathname.groups.item==="22" && r.pathname.groups.sub===undefined &&
+                Object.hasOwn(r.pathname.groups,"sub") && r.inputs.length===2,"optional");
+            const base="https://example.org/a*/:id/page?q=*&x=()";
+            const hashPattern=new P("#foo",base);
+            check(hashPattern.search==="q=\\*&x=\\(\\)" && hashPattern.test(base+"#foo"),"escaped literal");
+            const relative=new P("next",base);
+            check(relative.test("https://example.org/a*/:id/next") &&
+                !relative.test("https://example.org/abc/name/next"),"literal base directory");
+            const object={hostname:"BÜCHER.DE",pathname:"/ABC",foo:42};
+            const m=new P({hostname:"xn--bcher-kva.de",pathname:"/abc"},{ignoreCase:true}).exec(object);
+            check(m && m.hostname.input==="xn--bcher-kva.de" && m.inputs[0]!==object &&
+                !("foo" in m.inputs[0]) && m.inputs[0].hostname==="BÜCHER.DE","canonical dictionary snapshot");
+            const special = new P({pathname:"/:__proto__"}).exec({pathname:"/id"}).pathname.groups;
+            check(Object.getPrototypeOf(special)===Object.prototype && special.__proto__==="id","own data key");
+            const exec=RegExp.prototype.exec;
+            let matched;
+            try {
+                RegExp.prototype.exec=()=>{throw Error("overridden exec")};
+                p.exec=()=>{throw Error("overridden pattern exec")};
+                matched=p.test("https://example.org/path");
+            } finally { RegExp.prototype.exec=exec; }
+            check(matched,"intrinsic exec");
+        "##,
+        );
     }
 
     #[test]

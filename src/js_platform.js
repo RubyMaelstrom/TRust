@@ -50027,176 +50027,125 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // URL Standard: [LegacyWindowAlias=webkitURL] on Window only.
     Object.defineProperty(g, "webkitURL", { value: URL, writable: true, configurable: true });
 
-    // --- URLPattern (URL Pattern Standard, https://urlpattern.spec.whatwg.org/) ---
-    // A spec-aligned implementation of the common syntax: literal text, named
-    // groups (:name) with the component's default segment wildcard, the full
-    // wildcard (*), custom regex groups ((re) and :name(re)), the {…} grouping,
-    // and the ? optional modifier with path-to-regexp's automatic-prefix rule (a
-    // `/` before an optional pathname group is itself made optional). Each of the
-    // eight components compiles to an anchored RegExp + an ordered group-name
-    // list; test()/exec() parse the input (a URL string via __url_parse, or an
-    // init object) into components and run each regex. Honest deferrals (NOT
-    // faked): the +/* REPEAT modifiers compile to a functional (?:prefix(seg))+
-    // form whose captured value is the last iteration (not path-to-regexp's whole-
-    // run capture); the string constructor's authority parser handles
-    // scheme://[user[:pass]@]host[:port]/path?search#hash but not every exotic
-    // userinfo/`:port`-vs-`:group` ambiguity; a custom regex containing its OWN
-    // capturing groups can misalign the named-group map. These are rarely-used
-    // edges of an API most code drives with a single :name or * pathname pattern.
-    // Wrapped as a self-contained block (its own `g`) + markers so the WORKER
-    // realm reuses the SAME source — URLPattern is exposed in Workers (see
-    // worker_prelude()); only __url_parse/RegExp (both present in both realms)
-    // are referenced from outside.
     /*__URLPATTERN_BEGIN__*/
-    (function (g) {
-    const internalsForMap = __platform_slots("internals", new WeakMap());
-    function internalsFor(object) {
-        // Internal slots shared with the platform, in Window and Worker realms.
-        const map = internalsForMap;
-        let record = Reflect.apply(WeakMap.prototype.get, map, [object]);
-        if (record === undefined) {
-            record = Object.create(null);
-            if ((typeof object === "object" && object !== null) || typeof object === "function")
-                Reflect.apply(WeakMap.prototype.set, map, [object, record]);
+    // URL Pattern Standard (WHATWG 737de6289d). The host parses component
+    // patterns and canonicalizes match input. Compile with this Realm's
+    // ECMAScript RegExpCreate and run the built-in matcher directly.
+    (function(g) {
+        "use strict";
+        const slots = __platform_slots("internals", new WeakMap());
+        const apply = Reflect.apply, define = Object.defineProperty;
+        const getOwn = Object.getOwnPropertyDescriptor, create = Object.create;
+        const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
+        const wellFormed = String.prototype.toWellFormed, ConversionError = TypeError;
+        const Expression = RegExp, exec = RegExp.prototype.exec;
+        const names = ["protocol","username","password","hostname","port","pathname","search","hash"];
+        // Web IDL dictionaries are converted in lexicographic order.
+        const order = [7,3,5,4,6,0,2,1];
+        const initKeys = ["baseURL","hash","hostname","password","pathname","port","protocol","search","username"];
+        const object = v => v!==null && (typeof v==="object" || typeof v==="function");
+        function usv(value) {
+            if (typeof value!=="string") value=`${value}`;
+            return apply(wellFormed,value,[]);
         }
-        return record;
-    }
-    const UP_COMPONENTS = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"];
-    function upSeg(comp) { return comp === "pathname" ? "[^/]+?" : comp === "hostname" ? "[^.]+?" : ".+?"; }
-    function upSepChar(comp) { return comp === "pathname" ? "/" : comp === "hostname" ? "." : ""; }
-    function upEscRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
-    function upStripLead(s, ch) { return s && s.charAt(0) === ch ? s.slice(1) : s; }
-    // Compile one component pattern into a shared state (names/unnamed/hasReg),
-    // returning the anchored-body regex source. Recurses for {…} groups.
-    function upCompileInto(pattern, seg, sep, st) {
-        let re = "", lit = "", i = 0;
-        const n = pattern.length;
-        const flush = function () { if (lit) { re += upEscRe(lit); lit = ""; } };
-        // Peel a trailing separator from the pending literal to use as a group's
-        // automatic prefix (so `/books/:id?` makes the leading `/` optional too).
-        const peel = function () {
-            if (sep && lit.length && lit.charAt(lit.length - 1) === sep) { lit = lit.slice(0, -1); flush(); return sep; }
-            flush(); return "";
-        };
-        const emit = function (prefix, body, name, mod) {
-            st.names.push(name === null ? String(st.unnamed++) : name);
-            const cap = "(" + body + ")", p = upEscRe(prefix);
-            if (mod === "?") re += "(?:" + p + cap + ")?";
-            else if (mod === "*") re += "(?:" + p + cap + ")*";
-            else if (mod === "+") re += "(?:" + p + cap + ")+";
-            else re += p + cap;
-        };
-        const readName = function () { let s = ""; while (i < n && /[A-Za-z0-9_$]/.test(pattern.charAt(i))) { s += pattern.charAt(i); i++; } return s; };
-        const readParen = function () { let depth = 0, s = ""; for (; i < n; i++) { const c = pattern.charAt(i); if (c === "\\") { s += c + (pattern.charAt(i + 1) || ""); i++; continue; } if (c === "(") { depth++; if (depth === 1) continue; } else if (c === ")") { depth--; if (depth === 0) { i++; break; } } s += c; } return s; };
-        const readBrace = function () { let depth = 0, s = ""; for (; i < n; i++) { const c = pattern.charAt(i); if (c === "\\") { s += c + (pattern.charAt(i + 1) || ""); i++; continue; } if (c === "{") { depth++; if (depth === 1) continue; } else if (c === "}") { depth--; if (depth === 0) { i++; break; } } s += c; } return s; };
-        const readMod = function () { const c = pattern.charAt(i); if (c === "?" || c === "+" || c === "*") { i++; return c; } return ""; };
-        while (i < n) {
-            const c = pattern.charAt(i);
-            if (c === "\\") { lit += pattern.charAt(i + 1) || ""; i += 2; continue; }
-            if (c === ":") { i++; const nm = readName(); const pre = peel(); let body = seg; if (pattern.charAt(i) === "(") { body = readParen(); st.hasReg = true; } emit(pre, body, nm, readMod()); continue; }
-            if (c === "(") { const pre = peel(); const body = readParen(); st.hasReg = true; emit(pre, body, null, readMod()); continue; }
-            if (c === "*") { i++; const pre = peel(); emit(pre, ".*", null, readMod()); continue; }
-            if (c === "{") { const pre = peel(); const inner = readBrace(); const mod = readMod(); const sub = upCompileInto(inner, seg, sep, st); const p = upEscRe(pre); if (mod === "?") re += "(?:" + p + sub + ")?"; else if (mod === "*") re += "(?:" + p + sub + ")*"; else if (mod === "+") re += "(?:" + p + sub + ")+"; else re += p + "(?:" + sub + ")"; continue; }
-            lit += c; i++;
+        function data(target,key,value) {
+            define(target,key,{__proto__:null,value,enumerable:true,writable:true,configurable:true});
         }
-        flush();
-        return re;
-    }
-    function upCompile(pattern, comp) {
-        const st = { names: [], unnamed: 0, hasReg: false };
-        const src = upCompileInto(String(pattern), upSeg(comp), upSepChar(comp), st);
-        return { source: "^" + src + "$", names: st.names, hasReg: st.hasReg };
-    }
-    // A parsed URL's 11-part __url_parse array → the eight URLPattern components
-    // (protocol without its trailing `:`, search/hash without their `?`/`#`).
-    function upFromParsed(p) {
-        if (!p) return null;
-        return {
-            protocol: (p[1] || "").replace(/:$/, ""), username: p[9] || "", password: p[10] || "",
-            hostname: p[3] || "", port: p[4] || "", pathname: p[5] || "",
-            search: upStripLead(p[6] || "", "?"), hash: upStripLead(p[7] || "", "#"),
-        };
-    }
-    function upResolveInput(input, base) {
-        if (typeof input === "string") return upFromParsed(__url_parse(input, base != null ? String(base) : null));
-        if (input && typeof input === "object") { const o = {}; for (const cc of UP_COMPONENTS) o[cc] = input[cc] !== undefined ? String(input[cc]) : ""; return o; }
-        return null;
-    }
-    // Split a PATTERN STRING into its component patterns; omitted components
-    // default to the wildcard "*" (or, with a baseURL, the leading components come
-    // from the base). Hash/search are peeled first, then scheme://authority.
-    function upParsePatternStr(str, base) {
-        const out = { protocol: "*", username: "*", password: "*", hostname: "*", port: "*", pathname: "*", search: "*", hash: "*" };
-        let s = String(str);
-        const h = s.indexOf("#"); if (h >= 0) { out.hash = s.slice(h + 1); s = s.slice(0, h); }
-        const q = s.indexOf("?"); if (q >= 0) { out.search = s.slice(q + 1); s = s.slice(0, q); }
-        const pm = s.match(/^([^\/:{()}\\]+):\/\//);
-        if (pm) {
-            out.protocol = pm[1];
-            s = s.slice(pm[0].length);
-            const slash = s.indexOf("/");
-            let authority = slash >= 0 ? s.slice(0, slash) : s;
-            const rest = slash >= 0 ? s.slice(slash) : "";
-            const at = authority.lastIndexOf("@");
-            if (at >= 0) { const ui = authority.slice(0, at); authority = authority.slice(at + 1); const cix = ui.indexOf(":"); if (cix >= 0) { out.username = ui.slice(0, cix); out.password = ui.slice(cix + 1); } else out.username = ui; }
-            const portm = authority.match(/:([0-9*][^\/]*)$/);
-            if (portm) { out.port = portm[1]; out.hostname = authority.slice(0, authority.length - portm[0].length); }
-            else out.hostname = authority;
-            if (rest) out.pathname = rest;
-        } else if (base) {
-            const bp = upFromParsed(__url_parse(String(base), null));
-            if (bp) { out.protocol = bp.protocol; out.username = bp.username || "*"; out.password = bp.password || "*"; out.hostname = bp.hostname; out.port = bp.port || "*"; }
-            out.pathname = s || "*";
-        } else out.pathname = s || "*";
-        return out;
-    }
-    class URLPattern {
-        constructor(input, a, b) {
-            let options = {}, base;
-            if (typeof input === "string") {
-                if (typeof a === "string") { base = a; options = b || {}; } else options = a || {};
-                internalsFor(this).parts = upParsePatternStr(input, base);
-            } else if (input && typeof input === "object") {
-                options = a || {};
-                const bp = input.baseURL ? upFromParsed(__url_parse(String(input.baseURL), null)) : null;
-                internalsFor(this).parts = {};
-                for (const cc of UP_COMPONENTS) internalsFor(this).parts[cc] = input[cc] !== undefined ? String(input[cc]) : (bp ? bp[cc] : "*");
-            } else { internalsFor(this).parts = {}; for (const cc of UP_COMPONENTS) internalsFor(this).parts[cc] = "*"; }
-            internalsFor(this).ic = !!(options && options.ignoreCase);
-            internalsFor(this).re = {}; internalsFor(this).hasReg = false;
-            for (const cc of UP_COMPONENTS) {
-                const cm = upCompile(internalsFor(this).parts[cc], cc);
-                internalsFor(this).re[cc] = { rx: new RegExp(cm.source, internalsFor(this).ic ? "i" : ""), names: cm.names };
-                if (cm.hasReg) internalsFor(this).hasReg = true;
+        function inputOf(value) {
+            if (value!=null && !object(value)) return usv(value);
+            const init=create(null);
+            if (value!=null) for (let i=0;i<initKeys.length;i++) {
+                const key=initKeys[i], member=value[key];
+                if (member!==undefined) init[key]=usv(member);
             }
+            return init;
         }
-        get protocol() { return internalsFor(this).parts.protocol; }
-        get username() { return internalsFor(this).parts.username; }
-        get password() { return internalsFor(this).parts.password; }
-        get hostname() { return internalsFor(this).parts.hostname; }
-        get port() { return internalsFor(this).parts.port; }
-        get pathname() { return internalsFor(this).parts.pathname; }
-        get search() { return internalsFor(this).parts.search; }
-        get hash() { return internalsFor(this).parts.hash; }
-        get hasRegExpGroups() { return internalsFor(this).hasReg; }
-        test(input, base) { return this.exec(input, base) !== null; }
-        exec(input, base) {
-            const parts = upResolveInput(input, base);
-            if (!parts) return null;
-            const out = { inputs: base != null ? [input, base] : [input] };
-            for (const cc of UP_COMPONENTS) {
-                const rc = internalsFor(this).re[cc], val = parts[cc] || "";
-                const m = rc.rx.exec(val);
-                if (!m) return null;
-                const groups = {};
-                for (let k = 0; k < rc.names.length; k++) groups[rc.names[k]] = m[k + 1];
-                out[cc] = { input: val, groups: groups };
+        function record(value) {
+            const own=apply(weakGet,slots,[value]);
+            const state=own && getOwn(own,"urlPattern")?.value;
+            if (!state) throw new ConversionError("Expected URLPattern");
+            return state;
+        }
+        function match(pattern,input,base,details) {
+            const state=record(pattern);
+            const value=inputOf(input);
+            if (base!==undefined) {
+                base=usv(base);
+                if (typeof value!=="string") throw new ConversionError("Unexpected base URL with URLPatternInit");
             }
-            return out;
+            const parts=__url_pattern(value,base);
+            if (!parts) return details ? null : false;
+            const components=details ? create(null) : null;
+            for (let i=0;i<8;i++) {
+                const component=state[i];
+                // Literal components need no regular expression or match
+                // array. A full wildcard only captures its entire input.
+                const text=parts[i];
+                let captures;
+                if (component.literal!==undefined) {
+                    if (text!==component.literal) return details ? null : false;
+                } else if (component.rx) {
+                    captures=apply(exec,component.rx,[text]);
+                    if (!captures) return details ? null : false;
+                }
+                if (details) {
+                    const groups={};
+                    for (let j=0;component.groups && j<component.groups.length;j++)
+                        data(groups,component.groups[j],captures ? captures[j+1] : text);
+                    components[i]={groups,input:text};
+                }
+            }
+            if (!details) return true;
+            const result={};
+            for (let i=0;i<order.length;i++) {
+                if (i===2) data(result,"inputs",base===undefined ?
+                    [typeof value==="string" ? value : {...value}] : [value,base]);
+                const index=order[i];
+                data(result,names[index],components[index]);
+            }
+            return result;
         }
-    }
-    g.URLPattern = URLPattern;
-    })(typeof globalThis !== "undefined" ? globalThis : this);
+        class URLPattern {
+            constructor(input=undefined, baseOrOptions=undefined, options=undefined) {
+                const value=inputOf(input);
+                let base;
+                if (arguments.length>=3 || (baseOrOptions!=null && !object(baseOrOptions)))
+                    base=usv(baseOrOptions);
+                else options=baseOrOptions;
+                if (options!=null && !object(options)) throw new ConversionError("Expected URLPatternOptions");
+                const ignoreCase=!!options?.ignoreCase;
+                if (base!==undefined && typeof value!=="string")
+                    throw new ConversionError("Unexpected base URL with URLPatternInit");
+                const parts=__url_pattern(value,base,ignoreCase);
+                if (!parts) throw new ConversionError("Invalid URL pattern");
+                const state=create(null);
+                state.hasRegExpGroups=false;
+                for (let i=0;i<8;i++) {
+                    const text=parts[4*i], source=parts[4*i+1], groups=parts[4*i+2];
+                    const folded=ignoreCase && i>=5;
+                    const component=state[i]={__proto__:null,text,groups};
+                    if (parts[4*i+3]) state.hasRegExpGroups=true;
+                    if (groups===null) component.literal=source;
+                    else if (text!=="*" || parts[4*i+3]) {
+                        try { component.rx=new Expression(source,folded?"vi":"v"); }
+                        catch (_) { throw new ConversionError("Invalid "+names[i]+" pattern"); }
+                    }
+                }
+                apply(weakSet,slots,[this,{__proto__:null,urlPattern:state}]);
+            }
+            test(input=undefined,base=undefined) { return match(this,input,base,false); }
+            exec(input=undefined,base=undefined) { return match(this,input,base,true); }
+            get hasRegExpGroups() { return record(this).hasRegExpGroups; }
+        }
+        for (let i=0;i<8;i++) {
+            const key=names[i];
+            define(URLPattern.prototype,key,getOwn({get [key]() {return record(this)[i].text;}},key));
+        }
+        for (const key of ["test","exec","hasRegExpGroups"])
+            define(URLPattern.prototype,key,{enumerable:true});
+        define(URLPattern.prototype,Symbol.toStringTag,{value:"URLPattern",configurable:true});
+        define(g,"URLPattern",{value:URLPattern,writable:true,configurable:true});
+    })(globalThis);
     /*__URLPATTERN_END__*/
 
     // HTML #api-base-url: the current base URL of the Window's associated
@@ -57814,7 +57763,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     ownSlot(platformSlots, "rectListItems") || ownSlot(platformSlots, "domStringList") ||
                     ownSlot(platformSlots, "timeRanges") || ownSlot(platformSlots, "mediaQueryList") ||
                     ownSlot(platformSlots, "mediaQueryListEvent") || ownSlot(platformSlots, "locationObject") ||
-                    ownSlot(platformSlots, "navigationSlot") || ownSlot(platformSlots, "originObject")))
+                    ownSlot(platformSlots, "navigationSlot") || ownSlot(platformSlots, "originObject") ||
+                    ownSlot(platformSlots, "urlPattern")))
                 throw dce("A platform object");
             // Of the WebAssembly interfaces only Module is [Serializable]
             // (Web API #serialization); Instance, Memory, Table, Global, Tag
