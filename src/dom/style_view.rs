@@ -150,13 +150,38 @@ impl<'a> NodesRef<'a> {
     /// The renderer's historical ASCII case-insensitive attribute lookup.
     #[inline]
     pub(super) fn attr(self, id: NodeId, name: &str) -> Option<&'a str> {
-        match &self.0.get(id)?.data {
-            NodeData::Element { attrs, .. } => attrs
+        let NodeData::Element {
+            name: element,
+            attrs,
+            ..
+        } = &self.0.get(id)?.data
+        else {
+            return None;
+        };
+        // HTML #terminology: unqualified content attributes have no
+        // namespace. An unrelated attribute with the same local name
+        // cannot set input type, assign a slot or activate a resource.
+        // SVG 2 #XLinkRefAttrs and HTML #language still consult the
+        // corresponding namespaced attributes, irrespective of prefix.
+        if name == "xml:lang" {
+            return attrs
                 .iter()
-                .find(|a| str::eq_ignore_ascii_case(&a.name.local, name))
-                .map(|a| &*a.value),
-            _ => None,
+                .find(|a| a.name.ns == ns!(xml) && &*a.name.local == "lang")
+                .map(|a| &*a.value);
         }
+        if let Some(a) = attrs
+            .iter()
+            .find(|a| a.name.ns.is_empty() && str::eq_ignore_ascii_case(&a.name.local, name))
+        {
+            return Some(&a.value);
+        }
+        if element.ns == ns!(svg) && matches!(name, "href" | "xlink:href") {
+            return attrs
+                .iter()
+                .find(|a| a.name.ns == ns!(xlink) && &*a.name.local == "href")
+                .map(|a| &*a.value);
+        }
+        None
     }
 
     #[inline]

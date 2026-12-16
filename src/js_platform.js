@@ -1596,8 +1596,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return upper;
     }
     function cacheElementName(element) {
-        const parts = __dom_element_name(nodeIds.get(element)) || ["", null, null];
+        const id = elementIdentity(element);
+        if (id === undefined) throw new ReceiverTypeError("Expected Element");
+        const parts = __dom_element_name(id);
         return seedElementName(element, parts[0], parts[1], parts[2]);
+    }
+    // Only element allocation and the checked cache fill above seed
+    // an expanded name. Use the same private slot for fast receiver
+    // validation even after adoption or prototype replacement.
+    function elementState(element) {
+        const record = internalSlots.get(element);
+        if (record !== undefined && record.trustLN !== undefined) return record;
+        cacheElementName(element);
+        return internalSlots.get(element);
     }
     function constructElementWrapper(id, localName, namespace) {
         const C = classFor(localName, namespace);
@@ -2028,7 +2039,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (frame === realmRootFrame && cfg.parentWindow)
             return trustOf(cfg.parentWindow).frameTargetName(nodeIds.get(frame), value, write);
         if (!frameNavigableNames.has(frame))
-            frameNavigableNames.set(frame, __dom_get_attr(nodeIds.get(frame), "name") || "");
+            frameNavigableNames.set(frame, contentAttribute(nodeIds.get(frame), "name") || "");
         if (write) { frameNavigableNames.set(frame, value); navigableNamesRevision++; }
         return frameNavigableNames.get(frame);
     }
@@ -6638,7 +6649,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     // Later discovery sweeps must not restart the canceled
                     // URL. An explicit attribute assignment still can.
                     if (info) slot.loadedSrc = info.parsed[0];
-                    else slot.loadedSrcdoc = __dom_get_attr(nodeIds.get(frame),"srcdoc");
+                    else slot.loadedSrcdoc = contentAttribute(nodeIds.get(frame),"srcdoc");
                 }
             }
             if (fetching) slot.trustNavigationToken = null;
@@ -9993,7 +10004,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!runScripts) return result;
         for (const id of result[1]) {
             const record = internalsFor(wrap(id));
-            record.trustForceAsync = __dom_get_attr(id,"async") === null;
+            record.trustForceAsync = contentAttribute(id,"async") === null;
             record.ttScriptText = __dom_text(id,true);
         }
         return result[0];
@@ -10873,98 +10884,130 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (Object.prototype.hasOwnProperty.call(HTML_ELEMENT_INTERFACES, name)) return HTML_ELEMENT_INTERFACES[name];
         return isValidCustomElementName(name) ? "HTMLElement" : "HTMLUnknownElement";
     }
-    // A real DOMTokenList (https://dom.spec.whatwg.org/#interface-domtokenlist)
-    // backs `element.classList` (and `relList`). It MUST be a class with a
-    // shared prototype, not a bare object literal: legacy classList polyfills
-    // (W3Schools' common-deps, html5shiv-era shims) feature-detect a method on
-    // an instance, then patch `DOMTokenList.prototype` — so the global has to
-    // exist AND prototype patches have to reach every instance. The methods read
-    // the live `class` attribute through `__el` so the list stays in sync with
-    // direct attribute writes. `blocking` supplies its supported-token set;
-    // lists such as classList with no supported tokens throw from supports().
-    // DOM #concept-ordered-set-parser: split on ASCII whitespace only and
-    // keep the first occurrence of each token.
-    function tokenListGet() {
-        const value = internalsFor(this).el.getAttribute(internalsFor(this).attr);
-        const tokens = [];
-        if (value === null) return tokens;
-        for (const token of value.split(/[\t\n\f\r ]+/))
-            if (token && !tokens.includes(token)) tokens.push(token);
-        return tokens;
-    }
-    // DOM #concept-dtl-update: nothing to do for a missing attribute and an
-    // empty set; otherwise write the ordered set serialization.
-    function tokenListSet(l) {
-        const record = internalsFor(this);
-        if (!l.length && !record.el.hasAttribute(record.attr)) return;
-        record.el.setAttribute(record.attr, l.join(" "));
-    }
-    // DOM add(), remove(), toggle() and replace(): an empty token is a
-    // SyntaxError and one containing ASCII whitespace an InvalidCharacterError.
-    function tokenListValidate(tokens) {
-        for (const token of tokens) {
-            if (token === "") throw new DOMException("The token must not be empty.", "SyntaxError");
-            if (/[\t\n\f\r ]/.test(token))
-                throw new DOMException("The token must not contain ASCII whitespace.", "InvalidCharacterError");
-        }
-        return tokens;
-    }
+    // DOM #interface-domtokenlist. Store the associated element/name
+    // privately and derive the ordered set once per distinct raw value.
+    // This avoids splitting and deduplicating once per indexed read.
     const DOM_TOKEN_LIST_TOKEN = {};
+    const tokenIncludes = Function.prototype.call.bind(Array.prototype.includes);
+    const tokenJoin = Function.prototype.call.bind(Array.prototype.join);
+    function tokenListRecord(list) {
+        const record = internalsOf(list).tokenList;
+        if (!record) throw new ReceiverTypeError("Expected DOMTokenList");
+        return record;
+    }
+    function tokenListGet(record) {
+        const raw = reflectedValue(record.element, record.name);
+        if (raw === record.raw) return record.tokens;
+        const seen = createNodeObject(null), tokens = [];
+        if (raw) {
+            for (const token of raw.split(/[\t\n\f\r ]+/)) {
+                if (!token || seen[token]) continue;
+                seen[token] = true;
+                tokens.push(token);
+            }
+        }
+        record.raw = raw;
+        record.tokens = tokens;
+        record.seen = seen;
+        return tokens;
+    }
+    function tokenListSet(record, tokens) {
+        if (!tokens.length && reflectedValue(record.element, record.name) === null) return;
+        writeNamespacedAttribute(record.element, null, null, record.name, tokenJoin(tokens, " "));
+    }
+    function tokenListValidate(token) {
+        if (token === "") throw new DOMException("The token must not be empty.", "SyntaxError");
+        if (/[\t\n\f\r ]/.test(token))
+            throw new DOMException("The token must not contain ASCII whitespace.", "InvalidCharacterError");
+    }
+    function tokenListArguments(tokens) {
+        for (let i = 0; i < tokens.length; ++i) tokens[i] = idlDOMString(tokens[i]);
+        for (let i = 0; i < tokens.length; ++i) tokenListValidate(tokens[i]);
+    }
+    function tokenListValue(list) {
+        const record = tokenListRecord(list);
+        return reflectedValue(record.element, record.name) || "";
+    }
     class DOMTokenList {
-        constructor(token) { if (token !== DOM_TOKEN_LIST_TOKEN) throw new TypeError("Illegal constructor"); }
+        constructor(token = undefined) { if (token !== DOM_TOKEN_LIST_TOKEN) throw new ReceiverTypeError("Illegal constructor"); }
         add(...tokens) {
-            tokenListValidate(tokens = tokens.map(domString));
-            const l = tokenListGet.call(this);
-            for (const token of tokens) if (!l.includes(token)) l.push(token);
-            tokenListSet.call(this, l);
+            const record = tokenListRecord(this);
+            tokenListArguments(tokens);
+            const result = tokenListGet(record).slice();
+            const added = createNodeObject(null);
+            for (const token of tokens) {
+                if (record.seen[token] || added[token]) continue;
+                added[token] = true;
+                result.push(token);
+            }
+            tokenListSet(record, result);
         }
         remove(...tokens) {
-            tokenListValidate(tokens = tokens.map(domString));
-            tokenListSet.call(this, tokenListGet.call(this).filter((token) => !tokens.includes(token)));
+            const record = tokenListRecord(this);
+            tokenListArguments(tokens);
+            const removed = createNodeObject(null);
+            for (const token of tokens) removed[token] = true;
+            tokenListSet(record, tokenListGet(record).filter(t => !removed[t]));
         }
-        toggle(token, force) {
-            if (arguments.length < 1) throw new TypeError("toggle requires a token");
-            token = domString(token);
-            tokenListValidate([token]);
-            const l = tokenListGet.call(this);
-            if (l.includes(token)) {
-                if (force === undefined || !force) { tokenListSet.call(this, l.filter((t) => t !== token)); return false; }
-                return true;
-            }
-            if (force === undefined || force) { l.push(token); tokenListSet.call(this, l); return true; }
-            return false;
+        toggle(token, force = undefined) {
+            const record = tokenListRecord(this);
+            if (!arguments.length) throw new ReceiverTypeError("toggle requires a token");
+            token = idlDOMString(token);
+            tokenListValidate(token);
+            const tokens = tokenListGet(record);
+            const present = !!record.seen[token];
+            if (force !== undefined && !!force === present) return present;
+            tokenListSet(record, present ? tokens.filter(t => t !== token) : tokens.concat(token));
+            return !present;
         }
-        // DOM #concept-ordered-set-replace: the first of token or newToken
-        // becomes newToken and later occurrences of either are removed.
         replace(token, newToken) {
-            if (arguments.length < 2) throw new TypeError("replace requires two tokens");
-            token = domString(token); newToken = domString(newToken);
-            tokenListValidate([token, newToken]);
-            const l = tokenListGet.call(this);
-            if (!l.includes(token)) return false;
+            const record = tokenListRecord(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("replace requires two tokens");
+            token = idlDOMString(token);
+            newToken = idlDOMString(newToken);
+            // Either empty argument takes priority over whitespace.
+            if (newToken === "") tokenListValidate(newToken);
+            tokenListValidate(token);
+            tokenListValidate(newToken);
+            const tokens = tokenListGet(record);
+            if (!record.seen[token]) return false;
             const result = [];
             let placed = false;
-            for (const t of l) {
+            for (const t of tokens) {
                 if (t !== token && t !== newToken) result.push(t);
                 else if (!placed) { result.push(newToken); placed = true; }
             }
-            tokenListSet.call(this, result);
+            tokenListSet(record, result);
             return true;
         }
-        contains(c) { return tokenListGet.call(this).includes(domString(c)); }
-        item(i) { return tokenListGet.call(this)[+i >>> 0] ?? null; }
-        supports(token) {
-            if (!internalsFor(this).supported) throw new TypeError("DOMTokenList has no supported tokens");
-            // DOM §interface-DOMTokenList: supported-token matching first
-            // ASCII-lowercases the argument. The supported-token lists below
-            // are ASCII-lowercase, as are the HTML link-type keywords.
-            return internalsFor(this).supported.includes(String(token).replace(/[A-Z]/g, (c) =>
-                String.fromCharCode(c.charCodeAt(0) + 0x20)));
+        contains(token) {
+            const record = tokenListRecord(this);
+            if (!arguments.length) throw new ReceiverTypeError("contains requires a token");
+            token = idlDOMString(token);
+            tokenListGet(record);
+            return !!record.seen[token];
         }
-        get length() { return tokenListGet.call(this).length; }
-        get value() { return internalsFor(this).el.getAttribute(internalsFor(this).attr) || ""; }
-        set value(v) { internalsFor(this).el.setAttribute(internalsFor(this).attr, String(v)); }
-        toString() { return internalsFor(this).el.getAttribute(internalsFor(this).attr) || ""; }
+        item(index) {
+            const record = tokenListRecord(this);
+            if (!arguments.length) throw new ReceiverTypeError("item requires an index");
+            index >>>= 0;
+            const tokens = tokenListGet(record);
+            return index < tokens.length ? tokens[index] : null;
+        }
+        supports(token) {
+            const record = tokenListRecord(this);
+            if (!arguments.length) throw new ReceiverTypeError("supports requires a token");
+            token = idlDOMString(token);
+            if (!record.supported) throw new ReceiverTypeError("DOMTokenList has no supported tokens");
+            return tokenIncludes(record.supported, asciiLower(token));
+        }
+        get length() { return tokenListGet(tokenListRecord(this)).length; }
+        get value() { return tokenListValue(this); }
+        set value(v) {
+            const record = tokenListRecord(this);
+            writeNamespacedAttribute(record.element, null, null, record.name, idlDOMString(v));
+        }
+        toString() { return tokenListValue(this); }
         get [Symbol.toStringTag]() { return "DOMTokenList"; }
     }
     for (const name of Object.getOwnPropertyNames(DOMTokenList.prototype))
@@ -10976,19 +11019,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // indices are those of its token set (Web IDL #legacy-platform-objects).
     function createDOMTokenList(el, attr, supported) {
         const target = new DOMTokenList(DOM_TOKEN_LIST_TOKEN);
-        const record = internalsFor(target);
-        record.el = el; record.attr = attr || "class"; record.supported = supported || null;
+        requireElementReceiver(el);
+        const record = internalsFor(target).tokenList =
+            {__proto__: null, element: el, name: attr || "class", supported: supported || null};
         const tokenAt = (property) => {
             const index = nodeListArrayIndex(property);
             if (index < 0) return undefined;
-            const tokens = tokenListGet.call(target);
+            const tokens = tokenListGet(record);
             return index < tokens.length ? tokens[index] : undefined;
         };
         const proxy = new Proxy(target, {
             get(t, p, receiver) { const token = tokenAt(p); return token === undefined ? Reflect.get(t, p, receiver) : token; },
             has(t, p) { return tokenAt(p) !== undefined || Reflect.has(t, p); },
             ownKeys(t) {
-                const keys = tokenListGet.call(t).map((_, i) => String(i));
+                const keys = tokenListGet(record).map((_, i) => String(i));
                 return keys.concat(Reflect.ownKeys(t));
             },
             getOwnPropertyDescriptor(t, p) {
@@ -11014,6 +11058,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "dns-prefetch", "modulepreload", "preconnect", "prefetch", "preload", "stylesheet",
     ];
     const HYPERLINK_REL_SUPPORTED = ["noopener", "noreferrer", "opener"];
+    function elementTokenList(element, name, slot) {
+        const state = elementState(element);
+        return state[slot] || (state[slot] = createDOMTokenList(element, name));
+    }
     function relListFor(element, supported) {
         return internalsFor(element).trustRelList
             || (internalsFor(element).trustRelList = createDOMTokenList(element, "rel", supported));
@@ -12127,47 +12175,29 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // is false) and prevents code that tests for ParentNode from treating
         // an inserted text node as an element.
         getElementsByTagName(t) {
+            requireElementReceiver(this);
             if (!arguments.length) throw new TypeError("getElementsByTagName requires a name");
             return tagNameCollection(this, domString(t));
         }
         getElementsByTagNameNS(namespace, name) {
+            requireElementReceiver(this);
             if (arguments.length < 2) throw new TypeError("getElementsByTagNameNS requires two arguments");
-            return tagNameCollection(this, domString(name), namespace == null ? null : domString(namespace));
+            const ns = namespace === null || namespace === undefined ? null : domString(namespace);
+            return tagNameCollection(this, domString(name), ns);
         }
         getElementsByClassName(names) {
+            requireElementReceiver(this);
             if (!arguments.length) throw new TypeError("getElementsByClassName requires class names");
             return classNameCollection(this, domString(names));
         }
-        // nodeType and the tag are IMMUTABLE for a node: `wrap()` already
-        // dispatched this class BY node type, and an element's local name never
-        // changes. So return a constant nodeType (no `__dom_node_type` syscall)
-        // and lazily cache the tag — killing the per-access syscalls that
-        // jQuery's `each`/`data`/`add` pound (profile-directed: `nodeType`/
-        // `nodeName`/`tagName` getters were ~8% of Steam's settle phase; a
-        // getter-hammering micro-bench runs ~25% faster). The Web IDL brand
-        // check is one internal-slot lookup, still no syscall.
-        // Cached localName. NAMESPACED `__trustLN` (not the obvious `__ln`)
-        // because page code writes its OWN expandos onto our node wrappers and a
-        // 2-char name collides: YouTube/Polymer stores a MutationObserver
-        // linked-list node in `node.__ln` (`kgv`: `k.__ln = {value,previous,next}`)
-        // — sharing `__ln` clobbered our cached tag AND made YT read our string
-        // where it expected its object (`"div".next = …` → "cannot set
-        // non-writable property"). Keep every per-node internal field `__trust*`.
-        get localName() {
-            const slots = internalsFor(this);
-            if (slots.trustLN === undefined) cacheElementName(this);
-            return slots.trustLN;
-        }
-        get prefix() {
-            const slots = internalsFor(this);
-            if (slots.trustPrefix === undefined) cacheElementName(this);
-            return slots.trustPrefix;
-        }
+        get localName() { return elementState(this).trustLN; }
+        get prefix() { return elementState(this).trustPrefix; }
         get tagName() { return elementTagName(this); }
         // DOM Slottable.assignedSlot: finding a slot with the `open` flag
         // hides slots whose root is closed, while event dispatch uses the
         // unfiltered internal relation above.
         get assignedSlot() {
+            requireElementReceiver(this);
             const slot = assignedSlotInternal(this);
             if (!slot) return null;
             const root = rootOfNode(slot);
@@ -12178,11 +12208,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // inline SVG/MathML their own. Vue 3 hydration reads
         // `el.namespaceURI.includes("svg")`, so a missing value threw on every
         // SSR Vue/Nuxt page (joinpeertube).
-        get namespaceURI() {
-            const slots = internalsFor(this);
-            if (slots.trustNS === undefined) cacheElementName(this);
-            return slots.trustNS;
-        }
+        get namespaceURI() { return elementState(this).trustNS; }
         // NOTE: type-SPECIFIC IDL surfaces (HTMLMediaElement media state on
         // <video>/<audio>, the <canvas> 2d context, HTMLSelectElement options,
         // HTMLInputElement value/checked/type, anchor URL parts, iframe
@@ -12193,25 +12219,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // the same name is a plain writable expando and `"options" in div` is
         // false. See `class HTMLElement` and the per-interface classes after
         // Element, plus `defineReflected` for the multi-interface reflectors.
-        // getAttribute is hammered by every framework's traversal/normalisation
-        // (jQuery's .attr/.hasClass, event delegation, and the value/checked/id/
-        // class IDL getters below all route here). A per-element read cache
-        // (`__ac`) elides the repeat `__dom_get_attr` syscalls. It's a null-proto
-        // bag so attribute names like "constructor"/"__proto__" stay plain keys;
-        // the syscall only ever returns a string or null, so a cached `undefined`
-        // uniquely means "not cached yet".
-        // CORRECTNESS: every attribute write on the live page funnels through
-        // setAttribute/removeAttribute (style/dataset/classList/className/value/
-        // checked all route here; nothing mutates an attr Rust-side mid-page), so
-        // those two are the only invalidation points. Because Rust matches
-        // attribute names case-INSENSITIVELY, a write DROPS the whole bag instead
-        // of patching one raw-cased key (cheap, and immune to mixed-case access).
+        // DOM #dom-element-getattribute: qualified names (including
+        // namespaced attributes) use their own cache.
         getAttribute(n) {
-            n = String(n);
-            const c = internalsFor(this).ac || (internalsFor(this).ac = Object.create(null));
-            const v = c[n];
-            if (v !== undefined) return v;
-            return (c[n] = __dom_get_attr(nodeIds.get(this), n));
+            const state = elementState(this);
+            if (!arguments.length) throw new ReceiverTypeError("Missing name");
+            return qualifiedAttribute(this, state, idlDOMString(n));
         }
         setAttribute(n, v) {
             if (elementIdentity(this) === undefined) throw new TypeError("Illegal invocation");
@@ -12238,7 +12251,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             writeNamespacedAttribute(this,ns,prefix,localName,value);
         }
         removeAttribute(n) {
-            n = String(n);
+            requireElementReceiver(this);
+            if (!arguments.length) throw new ReceiverTypeError("Missing name");
+            n = idlDOMString(n);
             const id = nodeIds.get(this);
             const entry = attributeEntryByName(this, n);
             if (!entry) return;
@@ -12251,6 +12266,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         // DOM #dom-element-removeattributens.
         removeAttributeNS(namespace, localName) {
+            requireElementReceiver(this);
             if (arguments.length < 2) throw new TypeError("2 arguments required");
             const ns = namespace == null || namespace === "" ? null : domString(namespace);
             localName = domString(localName);
@@ -12262,67 +12278,81 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 __dom_attr_ns(id, "remove", ns, localName, null, null);
             }, ns);
         }
-        hasAttribute(n) { return this.getAttribute(n) !== null; }
+        hasAttribute(n) {
+            const state = elementState(this);
+            if (!arguments.length) throw new ReceiverTypeError("Missing name");
+            return qualifiedAttribute(this, state, idlDOMString(n)) !== null;
+        }
         // DOM #dom-element-getattributens.
         getAttributeNS(namespace, localName) {
+            requireElementReceiver(this);
             if (arguments.length < 2) throw new TypeError("2 arguments required");
             return __dom_attr_ns(nodeIds.get(this), "get",
                 namespace == null || namespace === "" ? null : domString(namespace), domString(localName), null, null);
         }
         // DOM #dom-element-hasattributens.
         hasAttributeNS(namespace, localName) {
+            requireElementReceiver(this);
             if (arguments.length < 2) throw new TypeError("2 arguments required");
             return __dom_attr_ns(nodeIds.get(this), "get",
                 namespace == null || namespace === "" ? null : domString(namespace), domString(localName), null, null) !== null;
         }
-        getAttributeNames() { return __dom_attr_names(nodeIds.get(this)); }
-        hasAttributes() { return __dom_attr_names(nodeIds.get(this)).length > 0; }
+        getAttributeNames() { requireElementReceiver(this); return __dom_attr_names(nodeIds.get(this)); }
+        hasAttributes() { requireElementReceiver(this); return __dom_attr_names(nodeIds.get(this)).length > 0; }
         // Attr-node accessors (DOM §4.9.2). React DOM's property commit reads
         // getAttributeNode then removeAttributeNode.
         getAttributeNode(n) {
+            requireElementReceiver(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
             return attributeNodeByName(this, domString(n));
         }
         getAttributeNodeNS(namespace, localName) {
+            requireElementReceiver(this);
             if (arguments.length < 2) throw new TypeError("2 arguments required");
             return attributeNodeByNamespace(this, namespace == null || namespace === "" ? null : domString(namespace),
                 domString(localName));
         }
         setAttributeNode(attr) {
+            requireElementReceiver(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
             return setAttributeNode(this, attr);
         }
         setAttributeNodeNS(attr) {
+            requireElementReceiver(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
             return setAttributeNode(this, attr);
         }
         removeAttributeNode(attr) {
+            requireElementReceiver(this);
             if (arguments.length < 1) throw new TypeError("1 argument required");
             return removeAttributeNode(this, attr);
         }
         // DOM #dom-element-attributes: the [SameObject] live NamedNodeMap.
         get attributes() {
+            requireElementReceiver(this);
             const record = internalsFor(this);
             return record.attrMap || (record.attrMap = createNamedNodeMap(this));
         }
         // DOM #dom-element-toggleattribute; Lit's ?attr= boolean bindings
         // commit through this. An existing attribute keeps its value.
-        toggleAttribute(name, force) {
-            name = String(name);
+        toggleAttribute(name, force = undefined) {
+            const state = elementState(this);
+            if (!arguments.length) throw new ReceiverTypeError("Missing name");
+            name = idlDOMString(name);
             if (!VALID_ATTRIBUTE_LOCAL_NAME.test(name))
                 throw new DOMException("The name is not a valid attribute local name.", "InvalidCharacterError");
-            if (this.hasAttribute(name)) {
-                if (force === undefined || !force) { this.removeAttribute(name); return false; }
+            if (qualifiedAttribute(this, state, name) !== null) {
+                if (force === undefined || !force) { messageApply(removeAttributeByName, this, [name]); return false; }
                 return true;
             }
             if (force !== undefined && !force) return false;
-            this.setAttribute(name, "");
+            messageApply(setAttributeByName, this, [name, ""]);
             return true;
         }
-        get id() { return this.getAttribute("id") || ""; }
-        set id(v) { this.setAttribute("id", v); }
-        get className() { return this.getAttribute("class") || ""; }
-        set className(v) { this.setAttribute("class", v); }
+        get id() { return reflectedValue(this, "id") || ""; }
+        set id(v) { setReflectedValue(this, "id", v); }
+        get className() { return reflectedValue(this, "class") || ""; }
+        set className(v) { setReflectedValue(this, "class", v); }
         // `name`, `value`, `checked`, `selected`, `multiple`, `disabled` and the
         // <select>/<option> surfaces moved to their owning interfaces (see below).
         // Reflected string IDL attributes (HTML spec): the getter returns the
@@ -12337,11 +12367,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         set dir(v) { this.setAttribute("dir", String(v)); }
         get title() { return this.getAttribute("title") || ""; }
         set title(v) { this.setAttribute("title", String(v)); }
-        get slot() { return this.getAttribute("slot") || ""; }
-        set slot(v) { this.setAttribute("slot", String(v)); }
+        get slot() { return reflectedValue(this, "slot") || ""; }
+        set slot(v) { setReflectedValue(this, "slot", v); }
         // `type`/`href`/`src` and the anchor URL components moved to their
         // owning interfaces (HTMLInputElement, HTMLAnchorElement, …) below.
-        get innerHTML() { return fragmentMarkup(__dom_inner_html(nodeIds.get(this))); }
+        get innerHTML() { requireElementReceiver(this); return fragmentMarkup(__dom_inner_html(nodeIds.get(this))); }
         set innerHTML(v) {
             legacyInnerHTML(this,v,"Element");
         }
@@ -12350,6 +12380,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // element has no `content` property, so a framework's `.content = …`
         // property binding (lit's PropertyPart) now sets a plain expando here.
         attachShadow(init) {
+            requireElementReceiver(this);
             if (arguments.length < 1) throw new TypeError("Failed to execute 'attachShadow': 1 argument required");
             // Web IDL ShadowRootInit: members convert in lexicographic order;
             // `mode` is required. customElementRegistry accepts undefined (not
@@ -12424,6 +12455,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return sr;
         }
         get shadowRoot() {
+            requireElementReceiver(this);
             const root = internalsOf(this).sr || wrap(__dom_shadow_root(nodeIds.get(this)));
             return root && internalsFor(root).mode === "open" ? root : null;
         }
@@ -12432,7 +12464,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (nodeIds.get(this) === undefined) throw new TypeError("Illegal invocation");
             return elementRegistry(this);
         }
-        get outerHTML() { return fragmentMarkup(__dom_outer_html(nodeIds.get(this))); }
+        get outerHTML() { requireElementReceiver(this); return fragmentMarkup(__dom_outer_html(nodeIds.get(this))); }
         // HTML #dom-element-outerhtml setter steps: fragment-parse in the
         // parent's context and replace this element with the result. As with
         // innerHTML, the fragment parser leaves its script elements inert.
@@ -12533,17 +12565,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             processTrackChanges();
         }
         insertAdjacentElement(p, el) {
-            const pos = String(p).toLowerCase();
-            if (pos === "beforeend") this.appendChild(el);
-            else if (pos === "afterbegin") this.insertBefore(el, this.firstChild);
-            // beforebegin/afterend with no parent: return null, no insertion (spec).
-            else if (pos === "beforebegin") { if (!this.parentNode) return null; this.parentNode.insertBefore(el, this); }
-            else if (pos === "afterend") { if (!this.parentNode) return null; this.parentNode.insertBefore(el, this.nextSibling); }
-            else throw new DOMException("Failed to execute 'insertAdjacentElement': The value provided ('" + pos + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", "SyntaxError");
-            return el;
+            requireElementReceiver(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("Two arguments required");
+            const where = asciiLower(idlDOMString(p));
+            requireElementReceiver(el);
+            return insertAdjacent(this, where, el);
         }
         insertAdjacentText(p, text) {
-            this.insertAdjacentElement(String(p).toLowerCase(), document.createTextNode(String(text)));
+            requireElementReceiver(this);
+            if (arguments.length < 2) throw new ReceiverTypeError("Two arguments required");
+            const where = asciiLower(idlDOMString(p));
+            const data = idlDOMString(text);
+            const node = messageApply(treeCreateText, nodeDocumentOf(this), [data]);
+            insertAdjacent(this, where, node);
         }
         get style() { if (!internalsFor(this).style) internalsFor(this).style = styleFor(this); return internalsFor(this).style; }
         // CSSOM #dom-elementcssinlinestyle-style and Web IDL
@@ -12623,19 +12657,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return internalsFor(this).ds;
         }
-        get classList() {
-            if (!internalsFor(this).cl) internalsFor(this).cl = createDOMTokenList(this);
-            return internalsFor(this).cl;
-        }
-        // DOM #dom-element-classlist is [PutForwards=value].
-        set classList(value) { this.classList.value = value; }
+        get classList() { return elementTokenList(this, "class", "cl"); }
+        set classList(value) { elementTokenList(this, "class", "cl").value = value; }
         // CSS Shadow Parts #idl: the [SameObject, PutForwards=value]
         // DOMTokenList of the `part` attribute (no supported tokens).
-        get part() {
-            if (!internalsFor(this).partList) internalsFor(this).partList = createDOMTokenList(this, "part");
-            return internalsFor(this).partList;
-        }
-        set part(value) { this.part.value = value; }
+        get part() { return elementTokenList(this, "part", "partList"); }
+        set part(value) { elementTokenList(this, "part", "partList").value = value; }
         matches(s) { return matchSelector(this, s, arguments.length, false); }
         webkitMatchesSelector(s) { return matchSelector(this, s, arguments.length, false); }
         closest(s) { return matchSelector(this, s, arguments.length, true); }
@@ -12811,6 +12838,31 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     const elementGetAttributeNS = Element.prototype.getAttributeNS;
+    const removeAttributeByName = Element.prototype.removeAttribute;
+    const setAttributeByName = Element.prototype.setAttribute;
+    const removeAttributeByNamespace = Element.prototype.removeAttributeNS;
+    const contentCache = Symbol();
+    function contentAttribute(id, name) {
+        return __dom_attr_ns(id, "get", null, name, null, null);
+    }
+    function qualifiedAttribute(element, state, name) {
+        // Uppercase qualified names can start/stop matching on adoption
+        // into a different document type. Do not retain arbitrary misses.
+        const cache = state.ac || (state.ac = createNodeObject(null));
+        let value = cache[name];
+        if (value !== undefined) return value;
+        value = __dom_get_attr(nodeIds.get(element), name);
+        if (name.length <= 256 && !/[A-Z]/.test(name)) {
+            if ((state.attrQueries || 0) >= 64) {
+                state.ac = undefined;
+                state.attrQueries = 0;
+            } else {
+                cache[name] = value;
+                state.attrQueries = (state.attrQueries || 0) + 1;
+            }
+        }
+        return value;
+    }
     const readAttributeByName = Function.prototype.call.bind(Element.prototype.getAttribute);
 
     // --- per-interface element prototypes (the DOM IDL hierarchy) -------------
@@ -15084,14 +15136,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const id = nodeIds.get(element);
         if (field === "trackKind") {
             // #attr-track-kind: missing → subtitles, invalid → metadata.
-            const kind = __dom_get_attr(id, "kind");
+            const kind = contentAttribute(id, "kind");
             if (kind === null) return "subtitles";
             const lower = asciiLower(kind);
             return TEXT_TRACK_KINDS.includes(lower) ? lower : "metadata";
         }
-        if (field === "label") return __dom_get_attr(id, "label") || "";
-        if (field === "language") return __dom_get_attr(id, "srclang") || "";
-        return __dom_get_attr(id, "id") || "";
+        if (field === "label") return contentAttribute(id, "label") || "";
+        if (field === "language") return contentAttribute(id, "srclang") || "";
+        return contentAttribute(id, "id") || "";
     }
     // #list-of-text-tracks.
     function mediaTextTracks(element, state) {
@@ -15129,7 +15181,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const record = trackSlots.get(track);
             const kind = textTrackField(record, "trackKind");
             if ((kind === "chapters" || kind === "metadata") && record.element &&
-                __dom_get_attr(nodeIds.get(record.element), "default") !== null && record.mode === "disabled")
+                contentAttribute(nodeIds.get(record.element), "default") !== null && record.mode === "disabled")
                 setTextTrackMode(track, record, "hidden");
         }
         state.didPerformTrackSelection = true;
@@ -15142,7 +15194,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (candidates.some(track => trackSlots.get(track).mode === "showing")) return;
         for (const track of candidates) {
             const record = trackSlots.get(track);
-            if (record.element && __dom_get_attr(nodeIds.get(record.element), "default") !== null &&
+            if (record.element && contentAttribute(nodeIds.get(record.element), "default") !== null &&
                 record.mode === "disabled") {
                 setTextTrackMode(track, record, "showing");
                 return;
@@ -15183,7 +15235,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function trackURL(element) {
         const state = trackElementState(element);
         if (state.url === null) {
-            const value = __dom_get_attr(nodeIds.get(element), "src");
+            const value = contentAttribute(nodeIds.get(element), "src");
             const parsed = value === null || value === "" ? null : encodingParseForNode(value, element);
             state.url = parsed ? parsed[0] : "";
         }
@@ -15231,7 +15283,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const parent = element.parentNode;
             let cors = "No CORS";
             if (isMediaElement(parent)) {
-                const value = __dom_get_attr(nodeIds.get(parent), "crossorigin");
+                const value = contentAttribute(nodeIds.get(parent), "crossorigin");
                 if (value !== null) cors = asciiLower(value) === "use-credentials" ? "Use Credentials" : "Anonymous";
             }
             state.fetchURL = url;
@@ -20570,7 +20622,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const lazyImages = new Set();
     let lazyImageUpdatePending = false;
     function imageWillLazyLoad(image) {
-        const loading = __dom_get_attr(nodeIds.get(image), "loading");
+        const loading = contentAttribute(nodeIds.get(image), "loading");
         return loading !== null && loading.toLowerCase() === "lazy";
     }
     function startLazyImage(image) {
@@ -20649,8 +20701,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 else if (!state.current) replaceImageCurrentRequest(state, "unavailable");
                 attachEarlyImageDecodes(image, state);
             }
-            const hasSource = __dom_get_attr(id, "src") !== null ||
-                __dom_get_attr(id, "srcset") !== null || imageInPicture(image);
+            const hasSource = contentAttribute(id, "src") !== null ||
+                contentAttribute(id, "srcset") !== null || imageInPicture(image);
             if (!state.current) state.url = source;
             let delayed = false;
             // A newer src assignment supersedes old completions, including
@@ -20725,8 +20777,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const relevant = !!(adopted && adopted[i]);
             const image = wrap(id);
             if (!image) continue;
-            if ((!relevant && imageState(image)) || (!relevant && __dom_get_attr(id, "src") === null &&
-                __dom_get_attr(id, "srcset") === null && !imageInPicture(image))) {
+            if ((!relevant && imageState(image)) || (!relevant && contentAttribute(id, "src") === null &&
+                contentAttribute(id, "srcset") === null && !imageInPicture(image))) {
                 // No update: an element without a source has a broken request.
                 attachEarlyImageDecodes(image, imageState(image));
                 continue;
@@ -20744,7 +20796,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const image = images[i];
             const state = imageState(image);
             if (!state || state.pending || !state.current) continue;
-            if (__dom_get_attr(nodeIds.get(image), "srcset") === null && !imageInPicture(image)) continue;
+            if (contentAttribute(nodeIds.get(image), "srcset") === null && !imageInPicture(image)) continue;
             updateImageData(image, true);
         }
         for (const child of renderingChildren()) child.reactToImageEnvironment();
@@ -20830,14 +20882,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // it for the next checkpoint instead, the call waits for it.
             const id = nodeIds.get(image);
             const updatePending = imageNative("queued", id) || (!imageState(image) &&
-                (__dom_get_attr(id, "src") !== null || __dom_get_attr(id, "srcset") !== null ||
+                (contentAttribute(id, "src") !== null || contentAttribute(id, "srcset") !== null ||
                     imageInPicture(image)));
             imageMicrotask(function () {
                 if (waiter.settled) return;
                 if (!imageDocumentFullyActive(image)) { finishImageDecode(waiter, false); return; }
                 const state = imageState(image);
                 if (updatePending && (imageNative("queued", id) || (state ? state.selecting !== 0 :
-                    __dom_get_attr(id, "src") !== null || __dom_get_attr(id, "srcset") !== null ||
+                    contentAttribute(id, "src") !== null || contentAttribute(id, "srcset") !== null ||
                     imageInPicture(image)))) {
                     const early = imageApply(imageGet, imageEarlyDecodes, [image]);
                     if (early) early.push(waiter);
@@ -21040,8 +21092,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function htmlElementName(element) {
         const id = elementIdentity(element);
         if (id === undefined) return "";
-        const name = __dom_element_name(id);
-        return name && name[1] === HTML_NS ? name[0] : "";
+        const record = elementState(element);
+        return record.trustNS === HTML_NS ? record.trustLN : "";
     }
     function requireHTMLInterface(element, names) {
         if (!names.includes(htmlElementName(element))) throw new TypeError("Illegal invocation");
@@ -22533,7 +22585,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         getElementsByTagNameNS(namespace, name) {
             documentReceiver(this);
             if (arguments.length < 2) throw new TypeError("getElementsByTagNameNS requires two arguments");
-            return tagNameCollection(this, domString(name), namespace == null ? null : domString(namespace));
+            const ns = namespace === null || namespace === undefined ? null : domString(namespace);
+            return tagNameCollection(this, domString(name), ns);
         }
         getElementsByClassName(names) {
             documentReceiver(this);
@@ -23254,7 +23307,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // loaded Document. Removing sandbox does not change the active flags.
     function sandboxedDownloads() {
         if (!realmRootFrame) return false;
-        const sandbox = __dom_get_attr(nodeIds.get(realmRootFrame), "sandbox");
+        const sandbox = contentAttribute(nodeIds.get(realmRootFrame), "sandbox");
         if (sandbox !== null && !/(?:^|[\t\n\f\r ])allow-downloads(?:$|[\t\n\f\r ])/i.test(sandbox)) return true;
         const parent = cfg.parentWindow && trustOf(cfg.parentWindow);
         return !!(parent && parent.downloadsBlocked);
@@ -25312,7 +25365,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const id = nodeIds.get(parent);
         faceIdTreeChanged(id);
         // A different first legend changes which descendants are disabled.
-        if (htmlElementName(parent) === "fieldset" && __dom_get_attr(id, "disabled") !== null)
+        if (htmlElementName(parent) === "fieldset" && contentAttribute(id, "disabled") !== null)
             faceFieldsetChanged(parent);
         if (oldParent && oldParent !== parent) faceTreeMutation(oldParent);
     }
@@ -26777,11 +26830,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // even when policy selection took us to a different global.
         return trustedForNode(element).string(value,type,sink,undefined,trustedInputs.typeError);
     }
-    function writeNamespacedAttribute(element,ns,prefix,localName,value) {
+    function writeNamespacedAttribute(element,ns,prefix,localName,value,replace = false) {
         const id = nodeIds.get(element);
         const read = () => __dom_attr_ns(id,"get",ns,localName,null,null);
         const write = () => {
-            __dom_attr_ns(id,"set",ns,localName,prefix,value);
+            __dom_attr_ns(id,replace ? "replace" : "set",ns,localName,prefix,value);
             return value;
         };
         if (ns === null) return setAttributeSteps(element,localName,value,read,write);
@@ -26980,6 +27033,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function attributesChanged(element) {
         const record = internalsFor(element);
         record.ac = undefined;
+        record.attrQueries = 0;
         record.attrMapStale = true;
         record.attrEntries = undefined;
     }
@@ -27026,7 +27080,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cache.delete(key);
     }
     function htmlAttributeNames(element) {
-        return element.namespaceURI === HTML_NS && element.ownerDocument.contentType === "text/html";
+        return isElementOf(element, HTML_NS) && __dom_html_uppercased(elementIdentity(element));
     }
     // DOM #dom-node-comparedocumentposition steps 2-10 when an Attr is
     // involved: Attrs compare through their elements, and two Attrs of one
@@ -27087,6 +27141,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 preInsertResult(-1, operation === "replaceChild");
         }
         preInsertResult(false, false);
+    }
+    // DOM #insert-adjacent. Use the original tree operations even
+    // when the element overrides its public mutation methods.
+    function insertAdjacent(element, where, node) {
+        if (where === "afterbegin" || where === "beforeend")
+            return messageApply(treeInsertBefore, element, [node, where === "afterbegin" ? traversalFirstChild(element) : null]);
+        if (where !== "beforebegin" && where !== "afterend")
+            throw new DOMException("Invalid adjacent position", "SyntaxError");
+        const parent = nodeTreeParent(element);
+        return parent ? messageApply(treeInsertBefore, parent, [node, where === "beforebegin" ? element : traversalNext(element)]) : null;
     }
     const treeInsertBefore = Node.prototype.insertBefore;
     const treeCreateText = Document.prototype.createTextNode;
@@ -27171,7 +27235,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         cache.set(attrKey(state.namespace, state.localName), attr);
         state.element = element;
         state.document = element.ownerDocument;
-        writeAttrNode(state, state.value);
+        // DOM #concept-element-attributes-replace also takes the
+        // incoming prefix, retaining the original attribute list order.
+        writeNamespacedAttribute(element,state.namespace,state.prefix,state.localName,state.value,true);
         return old;
     }
     // DOM #dom-element-removeattributenode.
@@ -27620,8 +27686,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (name === "") return null;
         for (const element of list) {
             // A form's named getter can shadow .id and .getAttribute.
-            if (__dom_get_attr(nodeIds.get(element), "id") === name ||
-                (internalsFor(element).trustNS === HTML_NS && __dom_get_attr(nodeIds.get(element), "name") === name))
+            if (contentAttribute(nodeIds.get(element), "id") === name ||
+                (internalsFor(element).trustNS === HTML_NS && contentAttribute(nodeIds.get(element), "name") === name))
                 return element;
         }
         return null;
@@ -27745,8 +27811,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const list = resolve(), keys = [];
                 for (let i = 0; i < list.length; i++) keys.push(String(i));
                 for (const element of list) {
-                    const names = [__dom_get_attr(nodeIds.get(element), "id")];
-                    if (internalsFor(element).trustNS === HTML_NS) names.push(__dom_get_attr(nodeIds.get(element), "name"));
+                    const names = [contentAttribute(nodeIds.get(element), "id")];
+                    if (internalsFor(element).trustNS === HTML_NS) names.push(contentAttribute(nodeIds.get(element), "name"));
                     for (const name of names) {
                         if (name && nodeListArrayIndex(name) < 0 && !Reflect.has(t, name) && !keys.includes(name)) keys.push(name);
                     }
@@ -27796,7 +27862,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!data.radio) throw new TypeError("Illegal invocation");
             for (const id of data.ids) {
                 if (__dom_input(id, "type", null) === "radio" && __dom_input(id, "checked-get", null))
-                    return __dom_get_attr(id, "value") ?? "on";
+                    return contentAttribute(id, "value") ?? "on";
             }
             return "";
         }
@@ -27804,7 +27870,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!nodeListData(this).radio) throw new TypeError("Illegal invocation");
             value = domString(value);
             for (const id of nodeListData(this).ids) {
-                if (__dom_input(id, "type", null) === "radio" && (__dom_get_attr(id, "value") ?? "on") === value) {
+                if (__dom_input(id, "type", null) === "radio" && (contentAttribute(id, "value") ?? "on") === value) {
                     __dom_input(id, "checked-set", [true, true]);
                     return;
                 }
@@ -27817,7 +27883,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (name === "") return null;
         const match = el => {
             const id = elementIdentity(el);
-            return __dom_get_attr(id, "id") === name || __dom_get_attr(id, "name") === name;
+            return contentAttribute(id, "id") === name || contentAttribute(id, "name") === name;
         };
         let first = null;
         for (const element of list) {
@@ -28866,19 +28932,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return keyword === undefined || !Object.prototype.hasOwnProperty.call(definition.keywords, asciiLower(value))
             ? definition.invalid : keyword;
     }
-    const reflectGetAttribute = Element.prototype.getAttribute, reflectSetAttribute = Element.prototype.setAttribute;
-    const reflectRemoveAttribute = Element.prototype.removeAttribute, reflectHasAttribute = Element.prototype.hasAttribute;
+    // HTML #reflecting-content-attributes-in-idl-attributes: use
+    // (null, local name) even when a namespaced Attr has the same
+    // qualified name. Never dispatch through an author override.
     function reflectedValue(element, name) {
-        if (elementIdentity(element) === undefined) throw new TypeError("Illegal invocation");
-        return Reflect.apply(reflectGetAttribute, element, [name]);
+        const record = elementState(element);
+        const cache = record.ac || (record.ac = createNodeObject(null));
+        const values = cache[contentCache] || (cache[contentCache] = createNodeObject(null));
+        const value = values[name];
+        return value === undefined ? (values[name] = contentAttribute(nodeIds.get(element), name)) : value;
     }
     function setReflectedValue(element, name, value) {
-        if (elementIdentity(element) === undefined) throw new TypeError("Illegal invocation");
-        Reflect.apply(reflectSetAttribute, element, [name, value]);
+        requireElementReceiver(element);
+        const text = verifiedAttribute(element, name, null, attributeArgument(value), false);
+        writeNamespacedAttribute(element, null, null, name, text);
     }
     function removeReflectedValue(element, name) {
-        if (elementIdentity(element) === undefined) throw new TypeError("Illegal invocation");
-        Reflect.apply(reflectRemoveAttribute, element, [name]);
+        messageApply(removeAttributeByNamespace, element, [null, name]);
     }
     // The URL-reflection getter: encoding-parse-and-serialize relative to
     // the element's node document.
@@ -33445,7 +33515,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // container's name attribute. A child-chosen name alone must
                 // not expose it. See https://github.com/whatwg/html/issues/12663.
                 if (frameSameOrigin(frameURLFor(element), element) ||
-                    __dom_get_attr(nodeIds.get(element), 'name') === name) namedFrames.set(name, element);
+                    contentAttribute(nodeIds.get(element), 'name') === name) namedFrames.set(name, element);
             }
         }
     }
@@ -35348,7 +35418,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.navigationSandbox=(()=>{
         if (!realmRootFrame) return topLevelSandboxingFlags;
         const parent=trustOf(cfg.parentWindow).navigationSandbox;
-        const value=__dom_get_attr(nodeIds.get(realmRootFrame),"sandbox");
+        const value=contentAttribute(nodeIds.get(realmRootFrame),"sandbox");
         if (value===null) return parent;
         const tokens=asciiLower(value).split(/[\t\n\f\r ]+/);
         const top=tokens.includes("allow-top-navigation");
@@ -40838,7 +40908,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // this navigable's container or an ancestor navigable's.
     trust.sandboxedAutomaticFeatures = function () {
         if (!realmRootFrame) return false;
-        const sandbox = __dom_get_attr(nodeIds.get(realmRootFrame), "sandbox");
+        const sandbox = contentAttribute(nodeIds.get(realmRootFrame), "sandbox");
         if (sandbox !== null && !sandbox.replace(/[A-Z]/g, (c) => c.toLowerCase())
                 .split(/[\t\n\f\r ]+/).includes("allow-scripts"))
             return true;
@@ -43329,7 +43399,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             const kind = scriptKind(node);
             if (kind === undefined) {
-                record.trustForceAsync = __dom_get_attr(scriptId,"async") === null;
+                record.trustForceAsync = contentAttribute(scriptId,"async") === null;
                 return;
             }
             const source = edited && kind !== "suppressed" ? checkedScriptText(node) : undefined;
@@ -43338,8 +43408,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (kind === "suppressed" || !scriptPolicyAllows(node,true,source)) return;
             const module = kind === "module";
             const external = scriptSource(node) !== null;
-            if ((module || (kind === "classic" && external)) && __dom_get_attr(scriptId,"async") === null) {
-                if (module || __dom_get_attr(scriptId,"defer") !== null) {
+            if ((module || (kind === "classic" && external)) && contentAttribute(scriptId,"async") === null) {
+                if (module || contentAttribute(scriptId,"defer") !== null) {
                     // Begin fetching now. The result remains in the actor
                     // until close has fulfilled and it is this script's turn.
                     call(5,scriptId);
@@ -45017,10 +45087,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const data={__proto__:null,src:null,id:null,name:null,url:null,reasons:null,children:null};
             if (frame && htmlElementName(frame)==="iframe") {
                 const node=nodeIds.get(frame);
-                const src=__dom_get_attr(node,"src");
+                const src=contentAttribute(node,"src");
                 data.src=src===null ? "" : encodingParseForNode(src,frame)?.[0] ?? src;
-                data.name=__dom_get_attr(node,"name") || "";
-                data.id=__dom_get_attr(node,"id") || "";
+                data.name=contentAttribute(node,"name") || "";
+                data.id=contentAttribute(node,"id") || "";
             }
             if (messageWindowState.originKey!==topOrigin) return data;
             data.url=locState.href;

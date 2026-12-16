@@ -6011,9 +6011,10 @@ impl Dom {
         crate::layout2::paint_audit_read(id, "attr");
         match self.nodes.get(id).map(|node| &node.data) {
             Some(NodeData::Element { attrs, .. }) => attrs.iter().any(|attribute| {
-                names
-                    .iter()
-                    .any(|name| str::eq_ignore_ascii_case(&attribute.name.local, name))
+                attribute.name.ns.is_empty()
+                    && names
+                        .iter()
+                        .any(|name| str::eq_ignore_ascii_case(&attribute.name.local, name))
             }),
             _ => false,
         }
@@ -6060,7 +6061,7 @@ impl Dom {
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        self.write_attribute(id, AttributeTarget::Qualified(name), value);
+        self.write_attribute(id, AttributeTarget::Qualified(name), value, false);
     }
 
     /// Return the actual attribute identity if a qualified write matched a
@@ -6071,7 +6072,7 @@ impl Dom {
         name: &str,
         value: &str,
     ) -> Option<QualName> {
-        self.write_attribute(id, AttributeTarget::Qualified(name), value)
+        self.write_attribute(id, AttributeTarget::Qualified(name), value, false)
     }
 
     /// DOM #concept-element-attributes-set-value: change the attribute with
@@ -6091,7 +6092,29 @@ impl Dom {
             prefix,
             local,
         };
-        self.write_attribute(id, target, value);
+        self.write_attribute(id, target, value, false);
+    }
+
+    /// DOM #concept-element-attributes-replace. Unlike setAttributeNS,
+    /// replacing an Attr replaces its prefix too, at the same list index.
+    pub(crate) fn set_attribute_node(
+        &mut self,
+        id: NodeId,
+        namespace: Option<&str>,
+        prefix: Option<&str>,
+        local: &str,
+        value: &str,
+    ) {
+        self.write_attribute(
+            id,
+            AttributeTarget::Namespaced {
+                namespace: namespace.unwrap_or(""),
+                prefix,
+                local,
+            },
+            value,
+            true,
+        );
     }
 
     /// DOM #concept-element-attributes-get-by-namespace; None is the null namespace.
@@ -6205,6 +6228,7 @@ impl Dom {
         id: NodeId,
         target: AttributeTarget<'_>,
         value: &str,
+        replace_node: bool,
     ) -> Option<QualName> {
         if !self.is_valid(id) {
             return None;
@@ -6215,6 +6239,50 @@ impl Dom {
             }
             _ => None,
         };
+        // DOM #concept-element-attributes-get-by-name selects the first
+        // qualified name, even if that attribute has a namespace. HTML
+        // content attributes have no namespace. Resolve once before any
+        // input, canvas, details or resource side effects.
+        let html_document =
+            self.document_content_type(self.nodes[id].owner_document) == "text/html";
+        let NodeData::Element {
+            name: qname, attrs, ..
+        } = &mut self.nodes[id].data
+        else {
+            return None;
+        };
+        let html_element = qname.ns == ns!(html) && html_document;
+        let resolved = target.folded(html_element);
+        let index = attrs.iter().position(|a| resolved.matches(&a.name));
+        let foreign = match target {
+            AttributeTarget::Qualified(_) => index.is_some_and(|i| !attrs[i].name.ns.is_empty()),
+            AttributeTarget::Namespaced { namespace, .. } => !namespace.is_empty(),
+        };
+        if foreign {
+            let name = if let Some(i) = index {
+                let attr = &mut attrs[i];
+                let replacement = if replace_node {
+                    resolved.new_name()
+                } else {
+                    attr.name.clone()
+                };
+                if attr.name == replacement && attr.value.as_ref() == value {
+                    return different_identity(&attr.name);
+                }
+                attr.name = replacement.clone();
+                attr.value = StrTendril::from(value);
+                replacement
+            } else {
+                let name = resolved.new_name();
+                attrs.push(Attribute {
+                    name: name.clone(),
+                    value: StrTendril::from(value),
+                });
+                name
+            };
+            self.touch_attr(id, &name.local);
+            return different_identity(&name);
+        }
         // Renderer-side effects observe attributes by qualified name.
         let qualified = target.qualified_name();
         let name = qualified.as_ref();
@@ -6239,8 +6307,6 @@ impl Dom {
             .iter()
             .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
-        let html_document =
-            self.document_content_type(self.nodes[id].owner_document) == "text/html";
         let invalidated_attribute = name;
         // HTML canvas bitmap dimensions reset even for an idempotent write.
         let canvas_reset = self.tag_name(id) == Some("canvas")
@@ -6276,69 +6342,53 @@ impl Dom {
         {
             self.set_nonce(id, None);
         }
-        let prior_select = if matches!(target, AttributeTarget::Namespaced { namespace, .. } if !namespace.is_empty())
-        {
-            None
-        } else {
-            self.select_before_attribute(id, select_name)
-        };
-        if let NodeData::Element {
-            name: qname, attrs, ..
-        } = &mut self.nodes[id].data
-        {
-            // DOM setAttribute folds the name to lowercase ONLY for elements
-            // in the HTML namespace; SVG/MathML attributes are case-sensitive
-            // (`viewBox`, `preserveAspectRatio`). Folding unconditionally
-            // pushed a duplicate lowercase attr beside the parser's cased one
-            // and left reads (case-insensitive, first match) on the stale
-            // value — a D3-style `setAttribute("viewBox", …)` never took.
-            let html_element = qname.ns == ns!(html) && html_document;
-            let target = target.folded(html_element);
-            let (identity, form_attribute, custom_data_value_only) =
-                if let Some(a) = attrs.iter_mut().find(|a| target.matches(&a.name)) {
-                    let identity = different_identity(&a.name);
-                    let cssom_reset = is_inline_style_attribute(&a.name)
-                        && self.cssom_inline.remove(&id).is_some();
-                    // Idempotent writes are free: no dirty, no redraw.
-                    if *a.value == *value
-                        && !canvas_reset
-                        && !cssom_reset
-                        && !input_reset
-                        && !base_reset
-                        && !(prior_select.is_some() && select_name == "size")
-                    {
-                        return identity;
-                    }
-                    // Keep namespaced, newly inserted and internal snapshot
-                    // attributes on the ordinary DOM-revision path.
-                    let custom_data_value_only = self.render_live
-                        && html_element
-                        && matches!(target, FoldedAttributeTarget::Qualified(_))
-                        && a.name.ns.is_empty()
-                        && a.name.prefix.is_none()
-                        && a.name.local.strip_prefix("data-").is_some_and(|suffix| {
-                            !suffix.is_empty()
-                                && !suffix.starts_with("trust-")
-                                && suffix.bytes().all(
-                                    |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'),
-                                )
-                        });
-                    a.value = StrTendril::from(value);
-                    (
-                        identity,
-                        a.name.ns.is_empty() && &*a.name.local == "form",
-                        custom_data_value_only,
-                    )
-                } else {
-                    let name = target.new_name();
-                    let identity = different_identity(&name);
-                    let form_attribute = name.ns.is_empty() && &*name.local == "form";
-                    attrs.push(Attribute {
-                        name,
-                        value: StrTendril::from(value),
+        let prior_select = self.select_before_attribute(id, select_name);
+        if let NodeData::Element { attrs, .. } = &mut self.nodes[id].data {
+            let (identity, form_attribute, custom_data_value_only) = if let Some(i) = index {
+                let a = &mut attrs[i];
+                let identity = different_identity(&a.name);
+                let cssom_reset =
+                    is_inline_style_attribute(&a.name) && self.cssom_inline.remove(&id).is_some();
+                // Idempotent writes are free: no dirty, no redraw.
+                if *a.value == *value
+                    && !canvas_reset
+                    && !cssom_reset
+                    && !input_reset
+                    && !base_reset
+                    && !(prior_select.is_some() && select_name == "size")
+                {
+                    return identity;
+                }
+                // Keep namespaced, newly inserted and internal snapshot
+                // attributes on the ordinary DOM-revision path.
+                let custom_data_value_only = self.render_live
+                    && html_element
+                    && matches!(resolved, FoldedAttributeTarget::Qualified(_))
+                    && a.name.ns.is_empty()
+                    && a.name.prefix.is_none()
+                    && a.name.local.strip_prefix("data-").is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && !suffix.starts_with("trust-")
+                            && suffix
+                                .bytes()
+                                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
                     });
-                    (identity, form_attribute, false)
-                };
+                a.value = StrTendril::from(value);
+                (
+                    identity,
+                    a.name.ns.is_empty() && &*a.name.local == "form",
+                    custom_data_value_only,
+                )
+            } else {
+                let name = resolved.new_name();
+                let identity = different_identity(&name);
+                let form_attribute = name.ns.is_empty() && &*name.local == "form";
+                attrs.push(Attribute {
+                    name,
+                    value: StrTendril::from(value),
+                });
+                (identity, form_attribute, false)
+            };
             if !self.properties.frozen_bases.is_empty()
                 && name.eq_ignore_ascii_case("href")
                 && self.tag_name(id) == Some("base")
@@ -6399,38 +6449,32 @@ impl Dom {
         self.remove_attribute(id, target);
     }
 
-    /// The qualified name a removal's side effects observe: a by-name removal
-    /// keeps its argument (even when absent, as before); a namespaced one names
-    /// the attribute it removes, or None when there is none.
-    fn removed_attribute_name(&self, id: NodeId, target: AttributeTarget<'_>) -> Option<String> {
-        match target {
-            AttributeTarget::Qualified(name) => Some(name.to_owned()),
-            AttributeTarget::Namespaced { .. } => {
-                let NodeData::Element { attrs, .. } = &self.nodes[id].data else {
-                    return None;
-                };
-                attrs
-                    .iter()
-                    .find(|attr| target.matches(&attr.name))
-                    .map(|attr| match &attr.name.prefix {
-                        Some(prefix) => format!("{prefix}:{}", attr.name.local),
-                        None => attr.name.local.to_string(),
-                    })
-            }
-        }
-    }
-
     fn remove_attribute(&mut self, id: NodeId, target: AttributeTarget<'_>) {
         if !self.is_valid(id) {
             return;
         }
-        let Some(name) = self.removed_attribute_name(id, target) else {
+        let html_document =
+            self.document_content_type(self.nodes[id].owner_document) == "text/html";
+        let NodeData::Element {
+            name: qname, attrs, ..
+        } = &mut self.nodes[id].data
+        else {
             return;
         };
-        let name = name.as_str();
-        if name == "nonce"
-            && !matches!(target,AttributeTarget::Namespaced{namespace,..} if !namespace.is_empty())
-        {
+        // DOM #concept-element-attributes-remove-by-name: remove
+        // the first matching attribute and preserve all its namesakes.
+        let resolved = target.folded(qname.ns == ns!(html) && html_document);
+        let Some(index) = attrs.iter().position(|attr| resolved.matches(&attr.name)) else {
+            return;
+        };
+        if !attrs[index].name.ns.is_empty() {
+            let removed = attrs.remove(index);
+            self.touch_attr(id, &removed.name.local);
+            return;
+        }
+        let local = attrs[index].name.local.clone();
+        let name = local.as_ref();
+        if name == "nonce" {
             self.set_nonce(id, None);
         }
         let prior_details = self.details_before_change(id, name);
@@ -6452,54 +6496,37 @@ impl Dom {
             .iter()
             .any(|attr| name.eq_ignore_ascii_case(attr)))
         .then(|| (self.input_type(id), self.input_value(id)));
-        let html_document =
-            self.document_content_type(self.nodes[id].owner_document) == "text/html";
         let sheet_el = matches!(self.tag_name(id), Some("style" | "link"));
         let scheme_meta = self.color_scheme_meta_attribute(id, name);
-        if let NodeData::Element {
-            name: qname, attrs, ..
-        } = &mut self.nodes[id].data
-        {
-            // DOM #concept-element-attributes-remove-by-name removes only the
-            // first attribute with the qualified name; other namespaces may
-            // repeat it.
-            let target = target.folded(qname.ns == ns!(html) && html_document);
-            let removed = attrs
-                .iter()
-                .position(|a| target.matches(&a.name))
-                .map(|index| attrs.remove(index));
-            // Idempotent removes are free (like `set_attr`): a redundant
-            // `removeAttribute` must not dirty the page or bust the epoch
-            // caches — frameworks call it unconditionally per render pass.
-            if let Some(removed) = removed {
-                if is_inline_style_attribute(&removed.name) {
-                    self.cssom_inline.remove(&id);
-                }
-                if removed.name.ns.is_empty() && &*removed.name.local == "form" {
-                    self.reset_form_attribute(id);
-                    self.refresh_input_form_reference(id);
-                }
-                if sheet_el {
-                    self.note_cssom_sheet_attribute(id, name);
-                    self.touch_style_at(id);
-                } else if scheme_meta {
-                    self.touch_style_at(id);
-                }
-                self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
-                self.input_attribute_changed(id, name, old_input_type);
-                self.note_property_url(id, Some(name));
-                self.radio_attribute_changed(id, name);
-                if let Some(prior) = prior_select {
-                    self.select_after_attribute(id, name, prior);
-                }
-                if let Some(open) = prior_details {
-                    self.details_changed(id, open);
-                }
-                if self.tag_name(id) == Some("canvas")
-                    && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
-                {
-                    self.reset_canvas(id);
-                }
+        if let NodeData::Element { attrs, .. } = &mut self.nodes[id].data {
+            let removed = attrs.remove(index);
+            if is_inline_style_attribute(&removed.name) {
+                self.cssom_inline.remove(&id);
+            }
+            if removed.name.ns.is_empty() && &*removed.name.local == "form" {
+                self.reset_form_attribute(id);
+                self.refresh_input_form_reference(id);
+            }
+            if sheet_el {
+                self.note_cssom_sheet_attribute(id, name);
+                self.touch_style_at(id);
+            } else if scheme_meta {
+                self.touch_style_at(id);
+            }
+            self.touch_attr_with_old_class(id, name, old_class.as_deref(), false);
+            self.input_attribute_changed(id, name, old_input_type);
+            self.note_property_url(id, Some(name));
+            self.radio_attribute_changed(id, name);
+            if let Some(prior) = prior_select {
+                self.select_after_attribute(id, name, prior);
+            }
+            if let Some(open) = prior_details {
+                self.details_changed(id, open);
+            }
+            if self.tag_name(id) == Some("canvas")
+                && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
+            {
+                self.reset_canvas(id);
             }
         }
     }
@@ -18343,7 +18370,7 @@ impl<'a> StyleView<'a> {
     pub(super) fn inherited_lang(&self, id: NodeId) -> Option<&'a str> {
         let mut cur = Some(id);
         while let Some(n) = cur {
-            if let Some(l) = self.attr(n, "lang").or_else(|| self.attr(n, "xml:lang")) {
+            if let Some(l) = self.attr(n, "xml:lang").or_else(|| self.attr(n, "lang")) {
                 return Some(l);
             }
             cur = self.style_parent(n);
@@ -31157,6 +31184,34 @@ mod tests {
         );
         let (_bytes, _opaque, unavailable) = styled.retained_memory();
         assert_eq!(unavailable, 0);
+    }
+
+    #[test]
+    fn attribute_content_namespaces_preserve_svg_and_xml_fallbacks() {
+        let mut dom = Dom::parse_document("<p id=p lang=en></p><svg><use id=u /></svg>");
+        let p = dom.get_by_id("p").unwrap();
+        let u = dom.get_by_id("u").unwrap();
+        dom.set_attribute_ns(u, Some("urn:x"), None, "href", "wrong");
+        assert_eq!(dom.attr(u, "href"), None);
+        dom.set_attribute_ns(
+            u,
+            Some("http://www.w3.org/1999/xlink"),
+            Some("x"),
+            "href",
+            "#a",
+        );
+        assert_eq!(dom.attr(u, "href"), Some("#a"));
+        dom.set_attribute_ns(u, None, None, "href", "#b");
+        assert_eq!(dom.attr(u, "href"), Some("#b"));
+        dom.set_attribute_ns(
+            p,
+            Some("http://www.w3.org/XML/1998/namespace"),
+            Some("xml"),
+            "lang",
+            "es",
+        );
+        assert!(dom.matches(p, &SelectorList::parse(":lang(es)").unwrap()));
+        assert!(!dom.matches(p, &SelectorList::parse(":lang(en)").unwrap()));
     }
 
     #[test]

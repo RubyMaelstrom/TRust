@@ -34392,12 +34392,28 @@ fn host_attr_ns<'s>(
                 .map(|value| ctx.string_from_engine_text(value.to_owned()))
                 .unwrap_or(Value::Null))
         }
-        "set" => {
+        "set" | "replace" => {
             let prefix = optional(ctx, 4);
             let value = host_arg_string(ctx, args, 5);
             let mut dom = dom.borrow_mut();
             if let Some(id) = host_arg_node(&dom, args, 0) {
-                dom.set_attribute_ns(id, namespace.as_deref(), prefix.as_deref(), &local, &value);
+                if op == "replace" {
+                    dom.set_attribute_node(
+                        id,
+                        namespace.as_deref(),
+                        prefix.as_deref(),
+                        &local,
+                        &value,
+                    );
+                } else {
+                    dom.set_attribute_ns(
+                        id,
+                        namespace.as_deref(),
+                        prefix.as_deref(),
+                        &local,
+                        &value,
+                    );
+                }
             }
             Ok(Value::Undefined)
         }
@@ -46449,6 +46465,122 @@ mod tests {
     }
 
     #[test]
+    fn element_attribute_members_reject_spoofing_and_use_the_correct_lookup() {
+        // DOM #interface-element, Web IDL #dfn-create-operation-function.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const p=Element.prototype, failures=[];
+            const alien=Object.assign(Object.create(null), {nodeType:1,localName:"div",getAttribute(){return "bad"}});
+            const poison={toString(){failures.push("converted");return "id"}};
+            function reject(target, key, fn) {
+                try {fn.call(target,poison,poison);failures.push(key)}
+                catch(e){if(!(e instanceof TypeError))failures.push(key+" "+e.name)}
+            }
+            for(const target of [alien,Object.create(p),document,new Proxy(document.body,{}),new Text()]) {
+                for(const key of ["id","localName","prefix","namespaceURI","slot","className","classList","attributes",
+                    "assignedSlot","innerHTML","outerHTML","shadowRoot","getAttribute","getAttributeNode","getAttributeNS",
+                    "setAttribute","hasAttribute","hasAttributes","hasAttributeNS","toggleAttribute","removeAttribute",
+                    "removeAttributeNS","insertAdjacentElement","insertAdjacentText","getElementsByTagNameNS"]) {
+                    const d=Object.getOwnPropertyDescriptor(p,key);
+                    reject(target,key,d.get||d.value);
+                    if(d.set)reject(target,key,d.set);
+                }
+            }
+            const div=document.createElement("div");
+            div.setAttributeNS("urn:test","id","other");
+            div.setAttributeNS("urn:test","class","other");
+            div.setAttributeNS("urn:test","slot","other");
+            if (div.id || div.className || div.slot || div.classList.length) failures.push("foreign");
+            div.getAttribute=div.setAttribute=div.hasAttribute=()=>{throw "overridden"};
+            div.id="mine";div.slot="slot";div.classList="one one two";
+            if(div.id!=="mine" || div.slot!=="slot" || div.className!=="one one two" ||
+                p.getAttribute.call(div,"id")!=="other" || div.getAttributeNS(null,"id")!=="mine")failures.push("local");
+            const xml=new Document();
+            if(p.getAttribute.call(div,"SLOT")!=="other")failures.push("HTML");
+            xml.adoptNode(div);
+            if(p.getAttribute.call(div,"SLOT")!==null)failures.push("XML");
+            div.insertBefore=div.appendChild=div.insertAdjacentElement=()=>{throw "overridden"};
+            div.insertAdjacentText("afterbegin","first");
+            const child=xml.createElement("b");
+            if(p.insertAdjacentElement.call(div,"beforeEND",child)!==child ||
+                div.firstChild.ownerDocument!==xml || div.lastChild!==child)failures.push("adjacent");
+            return failures.join("|")||"ok";
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn dom_token_list_reads_are_live_and_validate_before_reading_tokens() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const el=document.createElement("div"), list=el.classList;
+            el.className="__proto__ constructor a a b";
+            const log=[list.length,list.contains("__proto__"),list.item(1)];
+            el.getAttribute=el.setAttribute=el.hasAttribute=()=>{throw "override"};
+            log.push(list.item({valueOf(){el.className="c d";return 1}}));
+            log.push(list.contains({toString(){el.className="x";return "x"}}));
+            list.add("y","z","y"); log.push([...list].join(","));
+            list.toggle("z");list.remove("x");log.push(list.value);
+            el.removeAttributeNS(null,"class");
+            list.remove("x");log.push(list.length,el.hasAttributeNS(null,"class"));
+            const poison={toString(){log.push("converted");return "x"}};
+            for(const call of [()=>list.replace(" ",""),()=>list.item(),()=>list.contains(),
+                ()=>list.add(Symbol()),()=>{list.value=Symbol()},()=>DOMTokenList.prototype.add.call({},poison)]) {
+                try {call();log.push("accepted")}
+                catch(e){log.push(e.name)}
+            }
+            return log.join("|");
+        })()"#
+            ),
+            "4|true|constructor|d|true|x,y,z|y|0|false|SyntaxError|TypeError|TypeError|TypeError|TypeError|TypeError"
+        );
+    }
+
+    #[test]
+    fn attribute_replacement_preserves_order_and_only_null_namespace_has_html_effects() {
+        // DOM #concept-element-attributes-replace, HTML #terminology.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            const ns="urn:test", input=document.createElement("input"), list=[];
+            input.value="hello";
+            input.setAttributeNS(ns,"type","file");
+            list.push(input.type,input.value,input.getAttribute("type"));
+            input.setAttribute("type","password");
+            list.push(input.type,input.value,input.getAttributeNS(ns,"type"));
+            input.setAttributeNS(ns,"p:type","password");
+            const old=input.attributes[0];
+            list.push(old.name);
+            input.setAttributeNS(null,"type","number");
+            const replacement=document.createAttributeNS(ns,"q:type");
+            replacement.value="password";
+            list.push(input.setAttributeNode(replacement)===old,old.ownerElement===null);
+            list.push(input.getAttributeNames().join(","),input.type,input.getAttribute("q:type"));
+            input.removeAttributeNS(ns,"type");
+            list.push(input.getAttribute("type"));
+            const canvas=document.createElement("canvas"), ctx=canvas.getContext("2d");
+            ctx.fillStyle="#ff0000";ctx.fillRect(0,0,1,1);
+            canvas.setAttributeNS(ns,"width","1");
+            canvas.removeAttribute("width");
+            list.push(ctx.getImageData(0,0,1,1).data[0]);
+            return list.join("|");
+        })()"##
+            ),
+            "text|hello|file|text|hello|password|type|true|true|q:type,type|number|password|number|255"
+        );
+    }
+
+    #[test]
     fn namespaced_attributes_follow_dom() {
         // DOM #dom-element-getattributens, -setattributens, -removeattributens
         // and -hasattributens over #concept-element-attributes-get-by-namespace,
@@ -48228,7 +48360,8 @@ mod tests {
         // the HTMLOrSVGOrMathMLElement mixin's members are on every including
         // interface with their own function objects (Web IDL #es-operations),
         // an Attr is no ChildNode, and the mixins' [Unscopable] members are
-        // listed on each including prototype.
+        // listed on each including prototype. Fullscreen #api additionally
+        // lists Document.fullscreen as [Unscopable].
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();
             engine.set_tier(tier);
@@ -48282,7 +48415,7 @@ mod tests {
                  function,function,undefined,-1,-1|2,x,color: red;|true,0,focus,get tabIndex,true|\
                  undefined,undefined,undefined,#comment,11,,t,true,x,1|\
                  slot prepend append replaceChildren before after replaceWith remove/\
-                 prepend append replaceChildren/prepend append replaceChildren/\
+                 prepend append replaceChildren fullscreen/prepend append replaceChildren/\
                  before after replaceWith remove/before after replaceWith remove/-",
                 "{tier:?}"
             );
