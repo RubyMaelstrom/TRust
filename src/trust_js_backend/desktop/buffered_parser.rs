@@ -458,6 +458,10 @@ impl BufferedParser {
     }
 
     fn apply_effects(&self, ctx: &mut Ctx<'_>) {
+        self.apply_document_effects(ctx, true);
+    }
+
+    fn apply_document_effects(&self, ctx: &mut Ctx<'_>, active: bool) {
         let effects = self.tree.take_effects();
         if effects.is_empty() {
             return;
@@ -518,6 +522,22 @@ impl BufferedParser {
         for effect in effects {
             if self.aborted.get() {
                 break;
+            }
+            // An inactive Document has no navigable, linked resource
+            // pipeline or Window load to drive. Its DOM observers, option
+            // state and disclosure groups still see each parsed token.
+            if !active
+                && !matches!(
+                    effect,
+                    Effect::Mutation(_)
+                        | Effect::SelectInserted(_)
+                        | Effect::SelectParsed(..)
+                        | Effect::Details(_)
+                        | Effect::FormId(_)
+                        | Effect::PatchRemove(_)
+                )
+            {
+                continue;
             }
             match effect {
                 Effect::Mutation(mutation) => deliver_mutation(ctx, mutation),
@@ -1090,11 +1110,126 @@ pub(in crate::trust_js_backend) fn host_stream_html<'s>(
     }
 }
 
+fn document_open_targets(ctx: &Ctx<'_>, root: usize) -> Vec<usize> {
+    let state = ctx.host::<HostState>().expect("current Document");
+    let mut dom = state.dom.borrow_mut();
+    let mut wrappers = Vec::new();
+    for id in dom.shadow_including_subtree(root) {
+        // The arena also contains the Documents of descendant
+        // navigables, which are separate DOM trees.
+        if (id == root || dom.owner_document(id) == Some(root))
+            && (dom.deactivate_handler_attributes(id) || state.dom_gc.listener_nodes.contains(&id))
+        {
+            wrappers.push(id);
+        }
+    }
+    wrappers
+}
+
+// HTML #document-open-steps and #document-write-steps also apply to
+// Documents without a browsing context. Keep a tokenizer across writes,
+// owned by a private token in the Document's slots. The weak stream table
+// already traces parser handles conditionally on that token. Neither a
+// new Window nor a permanently rooted Document is needed.
+fn open_inactive_stream<'s>(
+    ctx: &mut Ctx<'s>,
+    args: &[Value<'s>],
+    token: &Value<'s>,
+    identity: usize,
+) -> Result<Value<'s>, Value<'s>> {
+    let dom = host_dom(ctx);
+    let Some(document) = host_arg_node(&dom.borrow(), args, 0)
+        .filter(|&id| matches!(dom.borrow().node(id).data, NodeData::Document))
+    else {
+        return Ok(Value::Bool(false));
+    };
+    let allow_roots = matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(true)));
+    let owner = hold_weakly(ctx, token);
+    let tree = HtmlParser::document_stream(dom.clone(), document, false, allow_roots);
+    let parser = BufferedParser::with_tree(
+        tree,
+        Rc::as_ptr(&dom) as usize,
+        document,
+        None,
+        BufferQueue::default(),
+        true,
+        None,
+        None,
+    );
+    if let Some((_, old)) = ctx
+        .host_mut::<HostState>()
+        .unwrap()
+        .parser
+        .fragments
+        .insert(identity, (owner, Rc::new(parser)))
+    {
+        old.abort_stream();
+    }
+    let nodes = document_open_targets(ctx, document);
+    Ok(host_ids_array(ctx, nodes))
+}
+
+fn run_inactive_stream(ctx: &mut Ctx<'_>, identity: usize, text: Option<String>) -> bool {
+    let Some(parser) = ctx
+        .host::<HostState>()
+        .and_then(|state| state.parser.fragments.get(&identity))
+        .map(|(_, p)| p.clone())
+    else {
+        return false;
+    };
+    if parser.stopped() || parser.ended.get() {
+        return false;
+    }
+    if let Some(text) = text {
+        parser
+            .input
+            .push_back(StrTendril::from(dom_text_in(&text).as_ref()));
+    } else {
+        parser.close_requested.set(true);
+    }
+    // No synchronous constructor/script execution or microtask checkpoint
+    // on this path. A disabled script reaches "already started" before
+    // preparation stops (HTML #script-processing-noscript).
+    parser
+        .tree
+        .set_observer_kinds(BufferedParser::observed_mutations(ctx) & !PARSER_CUSTOM_ELEMENT);
+    while !parser.stopped() {
+        let boundary = parser.tree.step(&parser.input);
+        parser.apply_document_effects(ctx, false);
+        match boundary {
+            Boundary::Effects => (),
+            Boundary::Script(node) => {
+                let dom = host_dom(ctx);
+                let mut dom = dom.borrow_mut();
+                if dom.preparable_script(node).is_some() {
+                    dom.mark_script_started(node);
+                }
+            }
+            Boundary::InputNeeded => break,
+        }
+    }
+    if !parser.stopped() && parser.close_requested.get() && !parser.ended.replace(true) {
+        parser.tree.end();
+        parser.apply_document_effects(ctx, false);
+        let streams = &mut ctx.host_mut::<HostState>().unwrap().parser.fragments;
+        if streams
+            .get(&identity)
+            .is_some_and(|(_, p)| Rc::ptr_eq(p, &parser))
+        {
+            streams.remove(&identity);
+        }
+    }
+    true
+}
+
 pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
+    if let Some(identity) = args.get(2).and_then(Value::as_obj).map(|o| o.addr()) {
+        return open_inactive_stream(ctx, args, &args[2], identity);
+    }
     let Some(owner) = parser_owner(ctx, args.first().and_then(Value::as_num_opt)) else {
         return Ok(Value::Bool(false));
     };
@@ -1108,9 +1243,6 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
         .get(1)
         .is_some_and(|value| matches!(value.kind(), ValueKind::Bool(true)));
     if implicit {
-        if !resident {
-            return Ok(Value::Bool(false));
-        }
         let suppress = if owner.child {
             state
                 .parser
@@ -1126,13 +1258,18 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
     let previous = owner.parser(state).cloned();
     // A nested parser script's open is ignored. Replacing the parser leaves
     // the Document's separate "active parser was aborted" state alone.
+    // A parser that is presenting a prebuilt snapshot has no tokenizer
+    // to suspend here. A standalone Document still supports a synchronous
+    // stream in embedders without a resident event loop.
+    if !owner.child && state.parser.active && previous.is_none() {
+        return Ok(Value::Bool(false));
+    }
     if (!owner.child && state.parser.aborted)
-        || (previous.is_none() && !resident)
         || previous
             .as_ref()
             .is_some_and(|parser| parser.stopped() || parser.insertion_depth.get() > 0)
     {
-        return Ok(Value::Bool(false));
+        return Ok(Value::Null);
     }
     let state = ctx.host_mut::<HostState>().expect("current Document");
     if let Some(previous) = previous {
@@ -1155,23 +1292,7 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
         state.parser.watermark = 0;
     }
 
-    let nodes = {
-        let state = ctx.host::<HostState>().expect("current Document");
-        let mut dom = state.dom.borrow_mut();
-        let root = owner.document;
-        let mut wrappers = Vec::new();
-        for id in dom.shadow_including_subtree(root) {
-            // The arena also contains the Documents of descendant
-            // navigables, which are separate DOM trees.
-            if (id == root || dom.owner_document(id) == Some(root))
-                && (dom.deactivate_handler_attributes(id)
-                    || state.dom_gc.listener_nodes.contains(&id))
-            {
-                wrappers.push(id);
-            }
-        }
-        wrappers
-    };
+    let nodes = document_open_targets(ctx, owner.document);
     Ok(host_ids_array(ctx, nodes))
 }
 
@@ -1180,6 +1301,14 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_reset<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
+    if args.get(2).is_some_and(|v| v.as_obj().is_some()) {
+        let dom = host_dom(ctx);
+        let mut dom = dom.borrow_mut();
+        if let Some(document) = host_arg_node(&dom, args, 0) {
+            dom.reset_document_mode(document);
+        }
+        return Ok(Value::Undefined);
+    }
     let Some(owner) = parser_owner(ctx, args.first().and_then(Value::as_num_opt)) else {
         return Ok(Value::Undefined);
     };
@@ -1221,6 +1350,10 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_write<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
+    if let Some(identity) = args.get(2).and_then(Value::as_obj).map(|o| o.addr()) {
+        let text = host_arg_string(ctx, args, 1);
+        return Ok(Value::Bool(run_inactive_stream(ctx, identity, Some(text))));
+    }
     let Some(parser) = document_parser(ctx, args.first().and_then(Value::as_num_opt)) else {
         return Ok(Value::Bool(false));
     };
@@ -1239,6 +1372,9 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_close<'s>(
     _this: Value<'s>,
     args: &[Value<'s>],
 ) -> Result<Value<'s>, Value<'s>> {
+    if let Some(identity) = args.get(1).and_then(Value::as_obj).map(|o| o.addr()) {
+        return Ok(Value::Bool(run_inactive_stream(ctx, identity, None)));
+    }
     let Some(parser) = document_parser(ctx, args.first().and_then(Value::as_num_opt)) else {
         return Ok(Value::Undefined);
     };

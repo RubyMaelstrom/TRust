@@ -1339,8 +1339,8 @@ struct ParserProgress {
     /// A child parser belongs to the current Document of its Window Realm.
     child_writers: std::collections::BTreeMap<(u64, usize), Rc<desktop::BufferedParser>>,
     child_destructive_writes: HashMap<u64, usize>,
-    /// One independently suspended tree builder per HTML WritableStream.
-    /// The private algorithms own the token, never the other way around.
+    /// One independently suspended tree builder per HTML WritableStream
+    /// or detached Document writer. Their private slots own the token.
     fragments: HashMap<usize, (WeakHandle, Rc<desktop::BufferedParser>)>,
     fragment_deferred: HashMap<usize, DeferredFragmentScript>,
     ordered: script_order::Scripts,
@@ -44628,6 +44628,137 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "log.join('|')"),
             "Atail|start|end|AtailB|3|true"
+        );
+    }
+
+    #[test]
+    fn document_open_erases_cross_realm_shadow_listeners_and_preserves_windowless_handlers() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const child=document.body.appendChild(document.createElement("iframe"));
+            const frameDocument=child.contentDocument;
+            const target=document.createElement("div"), log=[];
+            const add=child.contentWindow.EventTarget.prototype.addEventListener;
+            const dispatch=child.contentWindow.EventTarget.prototype.dispatchEvent;
+            function note(){ log.push("seen"); }
+            target.addEventListener("x",note,true);
+            add.call(target,"x",note,true);
+            target.onclick=()=>log.push("click");
+            frameDocument.body.attachShadow({mode:"closed"}).append(target);
+            dispatch.call(target,new Event("x"));
+            frameDocument.open();
+            target.dispatchEvent(new Event("x"));
+            log.push(target.onclick===null,frameDocument.childNodes.length);
+            frameDocument.close();
+            const inert=document.implementation.createHTMLDocument();
+            addEventListener("keep",note);
+            inert.open(); inert.close();
+            window.dispatchEvent(new Event("keep"));
+            return log.join();
+        })()"#
+            ),
+            "seen,true,0,seen"
+        );
+    }
+
+    #[test]
+    fn detached_document_writers_have_separate_live_parsers_and_no_scripting() {
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const doc = document.implementation.createHTMLDocument("old");
+            const log=[], original=document.body, old = doc.body;
+            doc.addEventListener("stale",()=>log.push("stale doc"));
+            old.addEventListener("stale",()=>log.push("stale element"));
+            window.addEventListener("alive",()=>log.push("live"));
+            log.push(doc.open()===doc,doc.childNodes.length,doc.readyState);
+            doc.dispatchEvent(new Event("stale")); old.dispatchEvent(new Event("stale"));
+            window.dispatchEvent(new Event("alive"));
+            doc.write("<!doctype html><p>a&amp");
+            log.push(doc.body.firstChild.textContent);
+            (() => {
+                const disposable = new DOMParser().parseFromString("old","text/html");
+                disposable.write("<section>");
+            })();
+        "#,
+            "inactive writers",
+        )
+        .unwrap();
+        // The first collection releases parser allocation leases, then
+        // unreachable Document slots can lose their weak writer token.
+        for _ in 0..3 {
+            run_microtask_checkpoint(&mut engine);
+            engine.collect_garbage_at_idle();
+        }
+        assert_eq!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .parser
+                .fragments
+                .len(),
+            1
+        );
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            doc.writeln(";b</p><noscript><b>fallback</b></noscript>");
+            doc.write("<script>log.push('ran')</script><span");
+            doc.write(" id=mark>hello");
+            log.push(doc.querySelector("p").textContent,doc.querySelector("noscript b").textContent,
+                doc.getElementById("mark").textContent,doc.readyState);
+            doc.close();
+            log.push(doc.readyState,doc.compatMode);
+            document.body.append(doc.querySelector("script"));
+            log.push(document.body===original);
+            doc.write("");
+            log.push(doc.childNodes.length,doc.readyState);
+            doc.close();
+            log.push(doc.body.localName);
+            log.join("|")
+        "#
+            ),
+            "true|0|loading|live|a|a&b|fallback|hello|loading|interactive|CSS1Compat|true|0|loading|body"
+        );
+        assert!(
+            engine
+                .host_mut::<HostState>()
+                .unwrap()
+                .parser
+                .fragments
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn detached_document_open_checks_the_overload_and_preserves_the_shadow_root_setting() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const log=[], xml=new Document();
+            const parser=new DOMParser().parseFromString("","text/html");
+            const permitted=Document.parseHTMLUnsafe("");
+            for (const doc of [xml,parser,permitted]) {
+                try { doc.open("url","name","features"); } catch(e) { log.push(e.name); }
+                try { doc.open({toString(){log.push("arg");return ""}}); } catch(e) { log.push(e.name); }
+                if (doc===xml) continue;
+                doc.write("<div><template shadowrootmode=open><b>test</b></template></div>");
+                doc.close();
+                log.push(!!doc.querySelector("div").shadowRoot);
+            }
+            try { Document.prototype.write.call({}, {toString(){log.push("bad");return ""}}); }
+            catch(e) { log.push(e.name); }
+            return log.join();
+        })()"#
+            ),
+            "InvalidAccessError,arg,InvalidStateError,InvalidAccessError,arg,false,InvalidAccessError,arg,true,TypeError"
         );
     }
 

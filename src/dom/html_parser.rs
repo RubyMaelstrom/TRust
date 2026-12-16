@@ -151,17 +151,27 @@ impl HtmlParser {
     /// owner Document, even when the native arena also contains the frame's
     /// ancestors (local HTML c4aab9ee and DOM e4f4f4f0).
     pub(crate) fn for_document(dom: Rc<RefCell<Dom>>, document: NodeId) -> Self {
+        Self::document_stream(dom, document, true, true)
+    }
+
+    pub(crate) fn document_stream(
+        dom: Rc<RefCell<Dom>>,
+        document: NodeId,
+        scripting: bool,
+        allow_declarative_shadow_roots: bool,
+    ) -> Self {
         debug_assert!(matches!(
             dom.borrow().node(document).data,
             super::NodeData::Document
         ));
         let mut options = ParseOpts::default();
+        options.tree_builder.scripting_enabled = scripting;
         options.tree_builder.sink_checks_form_attribute = true;
         let sink = Sink {
             current_line: Default::default(),
             patches: Default::default(),
             dom,
-            allow_declarative_shadow_roots: true,
+            allow_declarative_shadow_roots,
             filter: None,
             live_effects: Some(LiveEffects {
                 document,

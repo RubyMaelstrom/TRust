@@ -2703,7 +2703,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // --- events: listener registry + synchronous capture/target/bubble dispatch ---
     // Each list entry is { fn, capture, once, removed } (DOM §"event listener").
     // `removed` is the spec's removed flag: a listener removed mid-dispatch (or
-    // consumed by `once`) is skipped by the in-flight snapshot. `captureCount`
+    // consumed by `once`) is skipped by the in-flight snapshot. `listenerAgent.captures`
     // tracks whether ANY capture listener exists, so the common no-capture page
     // pays nothing for the capture phase (no ancestor walk on non-bubbling
     // events, no extra pass).
@@ -2711,8 +2711,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // strong table roots even a target -> callback -> target cycle forever,
     // including Documents of destroyed navigables visited by another Realm.
     // Connectedness affects presentation discovery, never listener lifetime.
-    const LS = privateSlots();
-    Object.defineProperty(LS, "delete", { value: WeakMap.prototype.delete });
+    // A listener list and event handler map belong to the target, even
+    // when the target is adopted into another Window. Keep the weak
+    // associations on the agent. The Realm that registered a list still
+    // owns its discovery record, finalizer and native wheel accounting.
+    const listenerAgent = internalsFor(internalSlots).listeners ||= (() => {
+        const lists = privateSlots(), handlers = privateSlots();
+        for (const slots of [lists, handlers])
+            Object.defineProperty(slots, "delete", {value: WeakMap.prototype.delete});
+        return {__proto__: null, lists, handlers, captures: 0};
+    })();
+    const LS = listenerAgent.lists;
     function getListenerMap(target) { return LS.get(target); }
     function setListenerMap(target, map) { return LS.set(target, map); }
     function deleteListenerMap(target) { return LS.delete(target); }
@@ -2742,7 +2751,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const deleteHoverTarget = hoverTargets.delete.bind(hoverTargets);
     const deleteNativeInputTarget = nativeInputTargets.delete.bind(nativeInputTargets);
     function releaseListenerLifetime(record) {
-        captureCount -= record.captures;
+        listenerAgent.captures -= record.captures;
         record.captures = 0;
         if (record.blockingWheels) {
             __dom_change_wheel_listener_count(-record.blockingWheels);
@@ -2755,6 +2764,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const listenerFinalizer = new FinalizationRegistry(releaseListenerLifetime);
     const registerListenerLifetime = listenerFinalizer.register.bind(listenerFinalizer);
     const unregisterListenerLifetime = listenerFinalizer.unregister.bind(listenerFinalizer);
+    function releaseListenerList(target, listeners) {
+        releaseListenerLifetime(listeners.lifetime);
+        unregisterListenerLifetime(listeners.lifetime);
+        deleteListenerMap(target);
+    }
     function discoveryMembership(targets, record, present) {
         if (targets.has(record) === present) return false;
         if (present) targets.add(record); else targets.delete(record);
@@ -2768,6 +2782,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!click && !hover && !nativeInput) return;
         const listeners = getListenerMap(target);
         if (!listeners) return;
+        if (listeners.discover !== updateListenerDiscovery) return listeners.discover(target, type);
         const record = listeners.lifetime;
         if (record.id === undefined) {
             // Native identity works across Realms and does not invoke author
@@ -2809,6 +2824,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function detachListenerTarget(target) {
         const listeners = target && getListenerMap(target);
         if (!listeners) return;
+        if (listeners.detach !== detachListenerTarget) return listeners.detach(target);
         const record = listeners.lifetime;
         if (deleteClickableTarget(record)) clickableListenerIds = null;
         if (deleteHoverTarget(record)) hoverListenerIds = null;
@@ -2819,7 +2835,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Diagnostic-only scalar census: no heap walk, wrapper exposure or timer.
     trust.listenerRegistryState = function () {
-        return [captureCount, clickableTargets.size, hoverTargets.size];
+        return [listenerAgent.captures, clickableTargets.size, hoverTargets.size];
     };
     // UI Events keyboard dispatch and Clipboard API #copy-action can invoke
     // a document's listeners long after loading, as can native wheel input.
@@ -2894,9 +2910,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         linkedStylesheetWaits.delete(internalsOf(frame).contentDoc);
         const listeners = getListenerMap(state.listenerTarget);
         if (listeners) {
-            releaseListenerLifetime(listeners.lifetime);
-            unregisterListenerLifetime(listeners.lifetime);
-            deleteListenerMap(state.listenerTarget);
+            listeners.release(state.listenerTarget, listeners);
         }
         animationFrames.q = animationFrames.q.filter(
             (entry) => entry.windowState !== state
@@ -3069,13 +3083,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function listenerRegistryTarget(target) {
         return target === g ? activeWindowState().listenerTarget : target;
     }
-    let captureCount = 0;
     function lsFor(target, type, create) {
         const registryTarget = listenerRegistryTarget(target);
         let m = getListenerMap(registryTarget);
         if (!m) {
             if (!create) return EMPTY_LISTENERS;
             m = new Map();
+            m.discover = updateListenerDiscovery;
+            m.detach = detachListenerTarget;
+            m.release = releaseListenerList;
             m.lifetime = { id: undefined, nodeId: null, captures: 0, blockingWheels: 0 };
             registerListenerLifetime(registryTarget, m.lifetime, m.lifetime);
             setListenerMap(registryTarget, m);
@@ -3164,7 +3180,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Remember the document whose global was current when the
         // listener was registered; dispatch restores that document before
         // invoking the callback.
-        const entry = { fn: fn, owner:foreignListenerOwner(fn), capture: o.capture, once: o.once, removed: false,
+        const entry = { fn: fn, owner:foreignListenerOwner(fn), invoke:invokeEventListener, capture: o.capture, once: o.once, removed: false,
                         passive: o.passive === null ? defaultPassiveValue(t, target) : o.passive,
                         frame: trust.__activeFrame || null };
         if (t === "wheel" && !entry.passive) {
@@ -3177,7 +3193,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!l.fns) { l.fns = []; l.caps = []; l.capN = 0; }
         l.push(entry); l.fns.push(fn); l.caps.push(o.capture);
         updateListenerDiscovery(listenerRegistryTarget(target), t);
-        if (o.capture) { captureCount++; l.capN++; l.lifetime.captures++; }
+        if (o.capture) { listenerAgent.captures++; l.capN++; l.lifetime.captures++; }
         // DOM #add-an-event-listener step 6: the signal's abort steps
         // remove this listener.
         if (o.signal) abortAPI.add(o.signal, function () {
@@ -3191,7 +3207,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const i = lsFind(l, fn, capture);
         if (i < 0) return;
         l[i].removed = true; // in-flight dispatch snapshots skip it (spec)
-        if (l[i].capture) { captureCount--; l.capN--; l.lifetime.captures--; }
+        if (l[i].capture) { listenerAgent.captures--; l.capN--; l.lifetime.captures--; }
         if (t === "wheel" && !l[i].passive) {
             l.lifetime.blockingWheels--;
             __dom_change_wheel_listener_count(-1);
@@ -3203,9 +3219,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const listeners = getListenerMap(registryTarget);
             listeners.delete(t);
             if (!listeners.size) {
-                releaseListenerLifetime(listeners.lifetime);
-                unregisterListenerLifetime(listeners.lifetime);
-                deleteListenerMap(registryTarget);
+                listeners.release(registryTarget, listeners);
             }
         }
     }
@@ -4738,7 +4752,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // a callback object, or an internal raw uncompiled handler) and the
     // listener that runs the event handler processing algorithm. Window
     // handlers belong to the active Window state of this Realm's navigable.
-    const eventHandlerMaps = new WeakMap();
+    const eventHandlerMaps = listenerAgent.handlers;
     function eventHandlerKey(target) { return target === g ? activeWindowState() : target; }
     // HTML #determining-the-target-of-an-event-handler.
     function eventHandlerTarget(object, name) {
@@ -5113,7 +5127,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (cur === g && eventSlots.windowTargetSet && entry.frame !== eventSlots.frameTarget) continue;
             if (entry.capture !== capture) continue;
             if (entry.once) removeL(cur, type, entry.fn, { capture: entry.capture });
-            invokeEventListener(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame, entry.owner);
+            entry.invoke(cur, ev, eventSlots, entry.fn, entry.passive, entry.frame, entry.owner);
             if (eventSlots.stopNow) break;
         }
     }
@@ -5235,7 +5249,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         eventSlots.eventTarget = targetOverride;
         const isActivationEvent = eventSlots.eventType === "click" && ev instanceof MouseEvent;
         let path = null; // Target first; h and c record shadow membership and a closed root, s a closed slot.
-        if (forceBubble || eventSlots.eventBubbles || eventSlots.eventComposed || captureCount > 0
+        if (forceBubble || eventSlots.eventBubbles || eventSlots.eventComposed || listenerAgent.captures > 0
             || isActivationEvent || lsFor(target, eventSlots.eventType).length
             || implicitEventHandler(target, eventSlots.eventType)) {
             let n = target, t = targetOverride;
@@ -5398,7 +5412,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
         }
         const inputActivation = inputLegacyPreActivation(activationTarget);
-        if (path && captureCount > 0) {
+        if (path && listenerAgent.captures > 0) {
             for (let i = path.length - 1; i >= 0 && !eventSlots.stop; i--) {
                 const item = path[i];
                 eventSlots.eventPhase = i === 0 || item.n === item.t ? 2 : 1;
@@ -21957,6 +21971,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class Document extends Node {
         constructor(id) {
             super(id === undefined ? __dom_create_document("application/xml") : id);
+            internalsFor(this).markupSteps = documentMarkup;
             internalsFor(this).originDomain = activeDomain;
             Object.defineProperty(this, "location", {
                 get: getDocumentLocation, set: setDocumentLocation,
@@ -22017,10 +22032,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             else messageApply(documentAppend, root, [value]);
         }
         get head() { return documentPart(this, 1); }
-        // HTML #current-document-readiness is initially "complete"; only the
-        // Window's document is loaded by a navigation's parser. DOMParser,
-        // createDocument and createHTMLDocument documents keep the default.
-        get readyState() { return this === g.document ? trust.readyState : "complete"; }
+        // HTML #current-document-readiness is initially complete. Even an
+        // inactive HTML Document can acquire a script-created parser.
+        get readyState() { return this === g.document ? trust.readyState : internalsOf(this).documentReadiness || "complete"; }
         // DOM #concept-document-content-type is fixed when the Document is
         // created; createElement reads it on every call, so cache it in the
         // slots (cleared when the platform records a Window's content type).
@@ -22342,29 +22356,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get prerendering() { return false; }
         get wasDiscarded() { return wasDiscardedOf(this); }
         get visibilityStates() { return ["visible"]; }
-        write(...text) { documentWrite(this, text, false); }
-        writeln(...text) { documentWrite(this, text, true); }
-        // HTML #dom-document-open and #dom-document-close.
-        open(...args) {
-            rejectXMLDocumentWrite(this);
-            if (this === g.document && !realmRootFrame) {
-                // The three-argument overload is the Window opening API.
-                if (args.length >= 3) {
-                    if (!cfg.bufferedNavigationParser) return this;
-                    if (navigableRecord.closed)
-                        throw new DOMException("The Document is not fully active.", "InvalidAccessError");
-                    return windowOpenSteps(messageApply(stringToWellFormed, domString(args[0]), []),
-                        domString(args[1]), args[2] == null ? "" : domString(args[2]));
-                }
-                openDocumentStream(this);
-            }
-            return this;
-        }
-        close() {
-            rejectXMLDocumentWrite(this);
-            if (this === g.document && !realmRootFrame)
-                __dom_buffered_parser_close(nodeIds.get(this));
-        }
     }
 
     // HTML child navigables have distinct Documents and Window Realms. Their
@@ -22470,17 +22461,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The engine supplies the entry global even when a parent calls a child
     // function, or borrows an operation from another same-origin Realm.
     for (const operation of ["open", "write", "writeln", "close"]) {
-        const ordinary = Document.prototype[operation];
         Object.defineProperty(Document.prototype, operation, {
             value: makeCallbackAPI(function (entry, receiver, args) {
-                const frame = internalsOf(receiver).frame;
-                if (!frame) return messageApply(ordinary, receiver, args);
-                const state = internalsOf(frame);
-                const owner = trustOf(state.contentRealmWindow);
-                if (owner && state.contentDoc === receiver)
-                    return owner.frameDocumentMarkup(operation, entry, receiver, args);
-                rejectXMLDocumentWrite(receiver);
-                return operation === "open" ? receiver : undefined;
+                const flags = internalsOf(receiver);
+                if (!flags.markupSteps || __dom_node_type(nodeIds.get(receiver)) !== 9)
+                    throw new TypeError("Illegal invocation");
+                const state = flags.frame && internalsOf(flags.frame);
+                const owner = state && state.contentDoc === receiver && trustOf(state.contentRealmWindow);
+                const steps = owner ? owner.documentMarkup : flags.markupSteps;
+                return steps(operation, entry || g, receiver, args);
             }, operation, 0, true),
             writable: true, configurable: true,
         });
@@ -22650,7 +22639,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // an XML document's parser cannot be written to, opened or closed.
     const parserMarkupCounters = new Map();
     function rejectXMLDocumentWrite(doc) {
-        if (isXmlMime(doc.contentType))
+        if (isXmlMime(documentContentTypes.get(doc) || __dom_document_content_type(nodeIds.get(doc))))
             throw new DOMException("The operation is not supported for XML documents.", "InvalidStateError");
         if (messageApply(mapGet, parserMarkupCounters, [nodeIds.get(doc)]))
             throw new DOMException("A parser custom element is being constructed.", "InvalidStateError");
@@ -22668,28 +22657,85 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const id = trust.currentScript;
         return typeof id === "number" && internalsOf(wrap(id)).legacyFrameParserBlocking === true;
     }
-    trust.frameDocumentMarkup = function (operation, entry, doc, args) {
-        if (doc !== g.document || !realmRootFrame) return;
-        rejectXMLDocumentWrite(doc);
-        const source = windowMessageState(entry);
-        if (!source || source.originKey !== windowMessageState(g).originKey)
+    function checkOpenOrigin(entry) {
+        const source = windowMessageState(entry), here = windowMessageState(g);
+        if (entry !== g && (!source || !here || source.originKey !== here.originKey))
             throw new DOMException("Blocked access to a cross-origin Document", "SecurityError");
+    }
+    // HTML #dom-document-open. Resolve the overload before running the
+    // document open steps. XML and parser counters apply to the stream
+    // operation alone. The entry Window supplies the origin and URL.
+    function documentMarkup(operation, entry, doc, args) {
+        if (operation === "open" && args.length >= 3) {
+            const url = messageApply(stringToWellFormed, domString(args[0]), []);
+            const name = domString(args[1]), features = domString(args[2]);
+            if (doc !== g.document || navigableRecord.closed || !documentFullyActive(doc))
+                throw new DOMException("The Document is not fully active.", "InvalidAccessError");
+            return windowOpenSteps(url, name, features);
+        }
+        if (operation === "write" || operation === "writeln")
+            return documentWrite(doc, args, operation === "writeln", entry);
         if (operation === "open") {
-            if (args.length >= 3) {
-                if (navigableRecord.closed)
-                    throw new DOMException("The Document is not fully active.", "InvalidAccessError");
-                return windowOpenSteps(messageApply(stringToWellFormed, domString(args[0]), []),
-                    domString(args[1]), args[2] == null ? "" : domString(args[2]));
-            }
-            if (!legacyFrameParserScript()) openDocumentStream(doc, false, entry);
+            for (let i=0;i<args.length;++i) if (args[i] !== undefined) domString(args[i]);
+        }
+        rejectXMLDocumentWrite(doc);
+        if (operation === "open") {
+            checkOpenOrigin(entry);
+            if (inactiveWriter(doc)) openInactiveDocument(doc);
+            else if (!legacyFrameParserScript()) openDocumentStream(doc, false, entry);
             return doc;
         }
-        if (operation === "close") {
-            __dom_buffered_parser_close(nodeIds.get(doc));
-            return;
+        if (inactiveWriter(doc)) closeInactiveDocument(doc);
+        else __dom_buffered_parser_close(nodeIds.get(doc));
+    }
+    trust.documentMarkup = documentMarkup;
+    function inactiveWriter(doc) {
+        return doc !== g.document || (!!realmRootFrame && !documentFullyActive(doc));
+    }
+    function eraseDocumentTree(doc, targets) {
+        for (const nodeId of targets) {
+            const target = wrap(nodeId);
+            if (target) eraseEventListenersAndHandlers(target);
         }
-        documentWrite(doc, args, operation === "writeln", entry);
-    };
+        if (doc === g.document) eraseEventListenersAndHandlers(g);
+        const removed = __dom_children(nodeIds.get(doc)).map(wrap);
+        for (const child of removed) removeChildSteps(doc, child, true);
+        if (removed.length && MO.length && moHasChildList)
+            moNotify({type:"childList", target:doc, addedNodes:[], removedNodes:removed,
+                previousSibling:null, nextSibling:null});
+    }
+    function openInactiveDocument(doc) {
+        const id = nodeIds.get(doc), flags = internalsFor(doc);
+        const token = flags.writerToken || {__proto__:null};
+        const targets = __dom_buffered_parser_open(id, false, token, !!(flags.allowShadowRoots || flags.frame));
+        if (!targets) return null;
+        flags.writerToken = token;
+        flags.writerGeneration = (flags.writerGeneration || 0) + 1;
+        const owner = deferScriptRuns();
+        try {
+            eraseDocumentTree(doc, targets);
+            __dom_buffered_parser_reset(id, null, token);
+            flags.documentReadiness = "loading";
+        } finally { finishDeferredInsertion(takeDeferredScriptRuns(owner)); }
+        return token;
+    }
+    function closeInactiveDocument(doc) {
+        const flags = internalsFor(doc), token = flags.writerToken;
+        if (!token || !__dom_buffered_parser_close(nodeIds.get(doc), token)) return;
+        flags.writerToken = null;
+        const generation = flags.writerGeneration;
+        flags.documentReadiness = "interactive";
+        trust.fire(doc, "readystatechange", false);
+        __queue_dom_task(() => {
+            if (generation !== flags.writerGeneration) return;
+            trust.fire(doc, "DOMContentLoaded", true);
+            __queue_dom_task(() => {
+                if (generation !== flags.writerGeneration) return;
+                flags.documentReadiness = "complete";
+                trust.fire(doc, "readystatechange", false);
+            });
+        });
+    }
     // HTML #document-open-steps. Replacing the input stream retains the
     // current Document, Window, and history entry in this navigable.
     function openDocumentStream(doc, implicit = false, entry = g) {
@@ -22708,24 +22754,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (flags.iframeLoadInProgress) flags.muteIframeLoad = true;
         }
 
-        for (const nodeId of targets) {
-            const target = wrap(nodeId);
-            if (target) eraseEventListenersAndHandlers(target);
-        }
-        eraseEventListenersAndHandlers(g);
-
         const owner = deferScriptRuns();
         try {
-            // DOM #concept-node-replace-all with null. The removing steps
-            // retain transient MutationObserver registrations and queue one
-            // record for the whole replacement.
-            const removed = __dom_children(id).map(wrap);
             baseHrefCache = null;
-            for (const child of removed) removeChildSteps(doc, child, true);
-            if (removed.length && MO.length && moHasChildList)
-                moNotify({type: "childList", target: doc, addedNodes: [],
-                    removedNodes: removed, previousSibling: null, nextSibling: null});
-
+            eraseDocumentTree(doc, targets);
             if (generation !== documentStreamGeneration) return true;
             if (realmRootFrame) {
                 const frame = internalsFor(realmRootFrame);
@@ -22766,10 +22798,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // active parser was aborted (window.stop() while it was parsing).
         if (doc === g.document && trust.activeParserWasAborted) return;
 
+        if (inactiveWriter(doc)) {
+            let token = internalsOf(doc).writerToken;
+            if (!token) {
+                checkOpenOrigin(entry);
+                token = openInactiveDocument(doc);
+            }
+            if (token) __dom_buffered_parser_write(nodeIds.get(doc), markup, token);
+            return;
+        }
+
         if (doc === g.document) {
             const id = nodeIds.get(doc);
             if (__dom_buffered_parser_write(id, markup)) return;
             const legacyInserting = realmRootFrame && legacyFrameParserScript();
+            if (!legacyInserting) checkOpenOrigin(entry);
             const opened = legacyInserting ? false : openDocumentStream(doc, true, entry);
             if (opened !== false) {
                 if (opened) __dom_buffered_parser_write(id, markup);
@@ -42966,6 +43009,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             : trustedInputs.parser(html,options,"Document parseHTMLUnsafe",false,true);
         const id = __dom_parse_document(markup, "text/html", undefined, true, parsed.config);
         const document = rememberWrapper(id, new Document(id), false);
+        internalsFor(document).allowShadowRoots = true;
         documentURLs.set(document, "about:blank");
         slotNoteNativeSignals();
         return document;
