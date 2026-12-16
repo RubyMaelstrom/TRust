@@ -1752,11 +1752,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return result.length ? wrap(result[0]) : null;
     }
-    function selectorMatchesResult(result) {
+    // DOM #dom-element-closest, #dom-element-matches. Convert once,
+    // then test the live tree with this scoping root for every candidate.
+    function matchSelector(element, selector, count, closest) {
+        const id = elementIdentity(element);
+        if (id === undefined) throw new ReceiverTypeError("Expected Element");
+        if (!count) throw new ReceiverTypeError("Missing selector");
+        const result = __dom_matches(id, idlDOMString(selector), closest);
         if (result === null) {
             throw new DOMException("The selector is not valid", "SyntaxError");
         }
-        return !!result;
+        return closest ? wrap(result) : result;
     }
     // Diagnostic-only census for focused host GC tests. The public DOM never
     // exposes the cache or its arena ids.
@@ -12630,9 +12636,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return internalsFor(this).partList;
         }
         set part(value) { this.part.value = value; }
-        matches(s) { return selectorMatchesResult(__dom_matches(nodeIds.get(this), String(s))); }
-        webkitMatchesSelector(s) { return this.matches(s); }
-        closest(s) { let e = this; while (e && e.nodeType === 1) { if (e.matches(s)) return e; e = e.parentNode; } return null; }
+        matches(s) { return matchSelector(this, s, arguments.length, false); }
+        webkitMatchesSelector(s) { return matchSelector(this, s, arguments.length, false); }
+        closest(s) { return matchSelector(this, s, arguments.length, true); }
         // HTML `HTMLElement.click()`: fire a synthetic, non-trusted `click`
         // event (bubbles to React's delegated root listener) + run activation.
         // Was a no-op, so any programmatic click (consent "Accept" buttons,

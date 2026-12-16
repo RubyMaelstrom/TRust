@@ -351,6 +351,7 @@ impl StyleView<'_> {
             .then(|| RefCell::new(rule_index::AncestorMatches::new(id, shadow_host)));
         let context = SelectorContext {
             scope: None,
+            relative_anchor: None,
             shadow_host,
             memo: Some(&memo),
             memo_prefixes: false,

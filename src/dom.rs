@@ -17072,6 +17072,12 @@ impl Dom {
     /// querySelector(All): match descendants of `root` against a
     /// selector list, document order.
     pub fn query(&self, root: NodeId, selectors: &SelectorList, first_only: bool) -> Vec<NodeId> {
+        let scope = if matches!(self.nodes[root].data, NodeData::Document) {
+            self.child_iter(root)
+                .find(|&id| self.tag_name(id).is_some())
+        } else {
+            Some(root)
+        };
         let mut out = Vec::new();
         for d in self.descendants(root) {
             if self.nodes[d].owner_document != self.nodes[root].owner_document {
@@ -17089,7 +17095,7 @@ impl Dom {
                 continue;
             }
             // `:scope` in the selector resolves to this query root.
-            if self.matches_scoped(d, selectors, Some(root)) {
+            if self.matches_scoped(d, selectors, scope) {
                 out.push(d);
                 if first_only {
                     break;
@@ -17100,15 +17106,33 @@ impl Dom {
     }
 
     pub fn matches(&self, id: NodeId, selectors: &SelectorList) -> bool {
-        self.matches_scoped(id, selectors, None)
+        self.matches_scoped(id, selectors, Some(id))
+    }
+
+    /// DOM #dom-element-closest: keep the original scoping root, even
+    /// when testing an ancestor. A frame or shadow boundary ends the walk.
+    pub(crate) fn closest(&self, start: NodeId, selectors: &SelectorList) -> Option<NodeId> {
+        let mut current = start;
+        loop {
+            let tag = self.tag_name(current)?;
+            if selectors.might_match_subject_tag(tag)
+                && self.matches_scoped(current, selectors, Some(start))
+            {
+                return Some(current);
+            }
+            current = self.nodes[current].parent?;
+        }
     }
 
     fn matches_scoped(&self, id: NodeId, selectors: &SelectorList, scope: Option<NodeId>) -> bool {
         let context = self.selector_context(id, scope);
-        selectors
-            .0
-            .iter()
-            .any(|c| self.matches_complex_in(id, &c.0, context))
+        selectors.0.iter().any(|c| {
+            // DOM APIs only return Elements. A valid pseudo-element branch
+            // may match a pseudo-element, never its originating element.
+            !c.0.last()
+                .is_some_and(|(_, subject)| subject.has_pseudo_element())
+                && self.matches_complex_in(id, &c.0, context)
+        })
     }
 
     fn matches_complex(
@@ -17196,6 +17220,7 @@ impl<'a> StyleView<'a> {
     ) -> SelectorContext<'c> {
         SelectorContext {
             scope,
+            relative_anchor: None,
             memo: None,
             memo_prefixes: false,
             ancestors: None,
@@ -17564,6 +17589,7 @@ impl<'a> StyleView<'a> {
             c,
             SelectorContext {
                 scope: None,
+                relative_anchor: None,
                 shadow_host: Some(host),
                 memo: None,
                 memo_prefixes: false,
@@ -17714,6 +17740,12 @@ impl<'a> StyleView<'a> {
         {
             return context.shadow_host;
         }
+        if Some(parent) == context.scope
+            && !self.nodes.is_element(parent)
+            && !self.nodes.is_document(parent)
+        {
+            return Some(parent);
+        }
         self.selector_parent(id)
     }
 
@@ -17837,16 +17869,32 @@ impl<'a> StyleView<'a> {
         if c.never {
             return false;
         }
+        // Selectors 4 #the-scope-pseudo: an ordinary DocumentFragment
+        // can be a featureless parent, never a result. CSS Shadow 1
+        // #host-element-in-tree replaces a ShadowRoot with its host.
+        if scope.scope == Some(id) && !self.nodes.is_element(id) {
+            return c.allows_featureless(true, true)
+                && c.selects.iter().all(|(group, _)| {
+                    group
+                        .iter()
+                        .any(|cx| self.matches_complex_in(id, &cx.0, scope))
+                })
+                && c.nots.iter().all(|group| {
+                    !group
+                        .iter()
+                        .any(|cx| self.matches_complex_in(id, &cx.0, scope))
+                });
+        }
         // CSS Shadow 1 #host-element-in-tree: replace the shadow root with
         // its featureless host while matching in that tree. Selectors 4
         // #featureless-elements also applies inside logical pseudo-classes.
         if scope.shadow_host == Some(id) {
             // The relative-selector anchor inserted for :has() is not an
             // author simple selector on the featureless host.
-            if c.relative_anchor && scope.scope == Some(id) {
-                return true;
+            if c.relative_anchor {
+                return scope.relative_anchor == Some(id);
             }
-            if !c.allows_shadow_host() {
+            if !c.allows_featureless(false, scope.scope.is_none()) {
                 return false;
             }
             if c.host_inner
@@ -17888,8 +17936,28 @@ impl<'a> StyleView<'a> {
                 return false;
             }
         }
-        // `:scope` matches only the query root (None in the cascade → never).
-        if c.scope && scope.scope != Some(id) {
+        // Selectors 4 #root-pseudo and #the-scope-pseudo. The root is
+        // the document element in any namespace. With no scoping root,
+        // :scope represents :root (or :host within a shadow tree).
+        let root = || {
+            self.nodes
+                .parent(id)
+                .is_some_and(|p| self.nodes.is_document(p))
+                || (self.state.cue_phases.is_some() && self.tag_name(id) == Some(""))
+        };
+        if c.scope {
+            let matches = if c.relative_anchor {
+                scope.relative_anchor == Some(id)
+            } else if let Some(scope) = scope.scope {
+                scope == id
+            } else {
+                scope.shadow_host.map_or_else(root, |host| host == id)
+            };
+            if !matches {
+                return false;
+            }
+        }
+        if c.root && !root() {
             return false;
         }
         // Live `:hover`: on the chain under the terminal's pointer. The
@@ -17916,10 +17984,6 @@ impl<'a> StyleView<'a> {
         let Some(tag) = self.tag_name(id) else {
             return false;
         };
-        // `:root` is the document root element (`<html>` in HTML).
-        if c.root && tag != "html" && !(self.state.cue_phases.is_some() && tag.is_empty()) {
-            return false;
-        }
         if !matches!(c.namespace, SelectorNamespace::Any)
             && !c.namespace.matches(self.namespace_uri(id).unwrap_or(""))
         {
@@ -18507,12 +18571,12 @@ impl<'a> StyleView<'a> {
     /// Does `subject` satisfy one `:has()` relative argument? Search the subject
     /// SUBTREE (descendant/child leading combinator) or the following-sibling
     /// forest (`+`/`~`), testing each candidate against the `:scope`-anchored
-    /// relative complex with `scope = subject`. Iterative (no deep recursion),
+    /// relative complex anchored at the subject. Iterative (no deep recursion),
     /// early-exits on the first match. Selectors 4 #relational requires the
     /// complete finite candidate set: a cache/work budget must never silently
     /// turn a late match into false. Nested :has() is rejected by the parser.
     fn matches_has(&self, subject: NodeId, h: &HasArg, mut scope: SelectorContext<'_>) -> bool {
-        scope.scope = Some(subject);
+        scope.relative_anchor = Some(subject);
         let mut stack: Vec<NodeId> = if h.sibling {
             if scope.shadow_host == Some(subject) {
                 return false;
@@ -19004,6 +19068,9 @@ fn has_substitution_function(value: &str) -> bool {
 #[derive(Clone, Copy)]
 struct SelectorContext<'a> {
     scope: Option<NodeId>,
+    // The anchor of a relative selector is independent of the scoping
+    // root of the outer selector (Selectors 4 #relational, #the-scope-pseudo).
+    relative_anchor: Option<NodeId>,
     shadow_host: Option<NodeId>,
     memo: Option<&'a RefCell<rule_index::MatchMemo>>,
     memo_prefixes: bool,
@@ -19253,8 +19320,7 @@ struct Compound {
     /// `:scope`: matches the element a rooted query (`querySelectorAll`/
     /// jQuery `.find()`) was called on. jQuery rewrites context-rooted comma/
     /// complex selectors to `:scope X, :scope Y`, so without this they match
-    /// nothing (it silently broke deselection-style code). Inert in the
-    /// stylesheet cascade (no query root there).
+    /// nothing. Without a scoping root this represents the tree root.
     scope: bool,
     /// Internal :has() anchor, distinct from an authored :scope selector.
     relative_anchor: bool,
@@ -19830,8 +19896,14 @@ impl Compound {
     }
 
     fn allows_shadow_host(&self) -> bool {
-        let subject_allowed =
-            |cx: &Complex| cx.0.last().is_some_and(|(_, c)| c.allows_shadow_host());
+        self.allows_featureless(false, true)
+    }
+
+    fn allows_featureless(&self, fragment: bool, allow_scope: bool) -> bool {
+        let subject_allowed = |cx: &Complex| {
+            cx.0.last()
+                .is_some_and(|(_, c)| c.allows_featureless(fragment, allow_scope))
+        };
         self.tag.is_none()
             && self.id.is_none()
             && self.classes.is_empty()
@@ -19843,11 +19915,12 @@ impl Compound {
             && !self.inert_pseudo_element
             && self.structural.is_empty()
             && self.states.is_empty()
-            && !self.scope
+            && (!self.scope || allow_scope)
+            && (!fragment || (!self.host && self.has.is_empty() && !self.has_pseudo_element()))
             && !self.root
             && self.slotted.is_none()
             && self.part.is_none()
-            && (self.host || !self.selects.is_empty() || !self.nots.is_empty())
+            && (self.host || self.scope || !self.selects.is_empty() || !self.nots.is_empty())
             && self
                 .selects
                 .iter()
@@ -20415,15 +20488,43 @@ fn selector_qualified_name(
     Some((ns, first))
 }
 
+// CSS Syntax 3 #input-preprocessing. DOM strings store unpaired
+// UTF-16 code units and high-plane pairs in engine form.
+fn selector_input(input: &str) -> Cow<'_, str> {
+    let input = replace_lone_surrogates(input);
+    if !input
+        .as_bytes()
+        .iter()
+        .any(|&c| matches!(c, 0 | b'\r' | 0x0c))
+    {
+        return input;
+    }
+    let mut result = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                result.push('\n');
+            }
+            '\x0c' => result.push('\n'),
+            '\0' => result.push('\u{fffd}'),
+            _ => result.push(c),
+        }
+    }
+    Cow::Owned(result)
+}
+
 impl SelectorList {
     pub fn parse(input: &str) -> Option<SelectorList> {
         Self::parse_in(input, &SelectorNamespaces::default())
     }
     fn parse_in(input: &str, namespaces: &SelectorNamespaces) -> Option<SelectorList> {
-        let input = strip_css_comments(input);
+        let filtered = selector_input(input);
+        let input = strip_css_comments(&filtered);
         let mut list = Vec::new();
         for part in split_top_level(input.as_ref(), ',') {
-            list.push(parse_resolved_complex(part.trim(), namespaces, false)?);
+            list.push(parse_resolved_complex(part, namespaces, false)?);
         }
         if list.is_empty() {
             None
@@ -20472,12 +20573,17 @@ impl SelectorList {
         }
         SELECTOR_MEMO.with(|m| {
             let mut m = m.borrow_mut();
-            if m.len() > 1024 {
-                m.clear();
+            if let Some(cached) = m.get(input) {
+                return cached.clone();
             }
-            m.entry(input.to_string())
-                .or_insert_with(|| SelectorList::parse(input).map(std::rc::Rc::new))
-                .clone()
+            let parsed = SelectorList::parse(input).map(std::rc::Rc::new);
+            if input.len() <= 8192 {
+                if m.len() >= 1024 {
+                    m.clear();
+                }
+                m.insert(input.to_string(), parsed.clone());
+            }
+            parsed
         })
     }
 }
@@ -20646,11 +20752,11 @@ fn parse_compound(
         match c {
             '#' => {
                 chars.next();
-                compound.id = Some(take_name(chars)?);
+                compound.id = Some(take_selector_ident(chars)?);
             }
             '.' => {
                 chars.next();
-                compound.classes.push(take_name(chars)?);
+                compound.classes.push(take_selector_ident(chars)?);
             }
             '[' => {
                 chars.next();
@@ -20666,7 +20772,7 @@ fn parse_compound(
                 if double_colon {
                     chars.next();
                 }
-                let name = take_name(chars)?.to_ascii_lowercase();
+                let name = take_selector_ident(chars)?.to_ascii_lowercase();
                 let arg = take_pseudo_arg(chars)?;
                 // Selectors 4 #pseudo-element-states and
                 // #pseudo-element-structure: a pseudo-element may be followed
@@ -20940,8 +21046,6 @@ fn parse_compound(
                         _ => slider_pseudo_element(&name).unwrap_or(PseudoEl::Placeholder),
                     });
                 } else if name == "scope" {
-                    // Matches the query root (set by `query`); inert in the
-                    // cascade. See `Compound::scope`.
                     compound.scope = true;
                     compound.pseudos += 1;
                 } else if name == "root" {
@@ -21056,29 +21160,39 @@ fn parse_compound(
     Some(compound)
 }
 
-/// The `(…)` argument of a functional pseudo-class or pseudo-element, or
-/// `Some(None)` when none follows. `None` for an unbalanced argument.
+/// CSS Syntax 3 #consume-a-function: parentheses inside strings and
+/// escapes are data. At EOF return the accumulated component values.
 fn take_pseudo_arg(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<Option<String>> {
-    if chars.peek() != Some(&'(') {
+    if chars.next_if_eq(&'(').is_none() {
         return Some(None);
     }
-    chars.next();
-    let mut depth = 1u32;
+    let mut depth = 1usize;
     let mut inner = String::new();
-    for c in chars.by_ref() {
+    let mut quote = None;
+    while let Some(c) = chars.next() {
         match c {
-            '(' => depth += 1,
+            '\\' => {
+                inner.push(c);
+                if let Some(escaped) = chars.next() {
+                    inner.push(escaped);
+                }
+                continue;
+            }
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => {}
+            '"' | '\'' => quote = Some(c),
+            '(' => depth = depth.checked_add(1)?,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(Some(inner));
+                    break;
                 }
             }
             _ => {}
         }
         inner.push(c);
     }
-    None
+    Some(Some(inner))
 }
 
 /// One pseudo-class following a pseudo-element. Selectors 4
@@ -21284,7 +21398,7 @@ fn parse_attribute_selector(
                             chars.next();
                         }
                     }
-                    Some(_) => out.push(consume_escape(chars)),
+                    Some(_) => push_selector_escape(chars, &mut out),
                 },
                 c => out.push(c),
             }
@@ -21292,37 +21406,13 @@ fn parse_attribute_selector(
         // EOF ends the string (a parse error, not a failure).
         Some(out)
     }
-    fn consume_escape(chars: &mut std::iter::Peekable<std::str::Chars>) -> char {
-        let mut hex = String::new();
-        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-            hex.push(chars.next().unwrap());
-        }
-        if hex.is_empty() {
-            return chars.next().unwrap_or('\u{FFFD}');
-        }
-        if chars
-            .peek()
-            .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\x0c'))
-        {
-            chars.next();
-        } else if chars.peek() == Some(&'\r') {
-            chars.next();
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-        }
-        let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
-        char::from_u32(value)
-            .filter(|_| value != 0)
-            .unwrap_or('\u{FFFD}')
-    }
     skip_whitespace(chars);
     let (namespace, name) = selector_qualified_name(chars, namespaces, true)?;
     if name == "*" {
         return None;
     }
     skip_whitespace(chars);
-    let op = match chars.next()? {
+    let op = match chars.next().unwrap_or(']') {
         ']' => {
             return Some(AttrSel::new(
                 name,
@@ -21353,23 +21443,10 @@ fn parse_attribute_selector(
             chars.next();
             consume_string(chars, quote)?
         }
-        first => {
-            // An <ident-token>: not a digit, nor a hyphen followed by a
-            // digit (numbers are not valid attribute values).
-            if first.is_ascii_digit() {
-                return None;
-            }
-            let ident = take_name(chars)?;
-            if ident == "*"
-                || (ident.starts_with('-') && ident[1..].starts_with(|c: char| c.is_ascii_digit()))
-            {
-                return None;
-            }
-            ident
-        }
+        _ => take_selector_ident(chars)?,
     };
     skip_whitespace(chars);
-    let case = if chars.peek() == Some(&']') {
+    let case = if chars.peek().is_none() || chars.peek() == Some(&']') {
         AttributeCase::Default
     } else {
         let flag = take_name(chars)?;
@@ -21382,39 +21459,76 @@ fn parse_attribute_selector(
             return None;
         }
     };
-    if chars.next()? != ']' {
+    if chars.next().is_some_and(|c| c != ']') {
         return None;
     }
     Some(AttrSel::new(name, namespace, op, Some(value), case))
 }
 
+// CSS Syntax 3 #would-start-an-identifier. Test before unescaping:
+// an escaped digit can start a name, a literal digit cannot.
+fn starts_selector_identifier(chars: &std::iter::Peekable<std::str::Chars>) -> bool {
+    let mut next = chars.clone();
+    let start = |c: char| is_ident_code_point(c) && !c.is_ascii_digit() && c != '-';
+    match next.next() {
+        Some('-') => match next.next() {
+            Some('-') => true,
+            Some('\\') => !matches!(next.next(), Some('\n' | '\r' | '\x0c')),
+            Some(c) => start(c),
+            None => false,
+        },
+        Some('\\') => !matches!(next.next(), Some('\n' | '\r' | '\x0c')),
+        Some(c) => start(c),
+        None => false,
+    }
+}
+
+fn take_selector_ident(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
+    if chars.peek() == Some(&'*') {
+        return None;
+    }
+    take_name(chars)
+}
+
+// CSS Syntax 3 #consume-escaped-code-point. Literal engine code
+// units are already encoded. Only a newly decoded hex escape may
+// expand to two units in the reserved high-plane range.
+fn push_selector_escape(chars: &mut std::iter::Peekable<std::str::Chars>, out: &mut String) {
+    if !chars.peek().is_some_and(char::is_ascii_hexdigit) {
+        out.push(chars.next().unwrap_or('\u{FFFD}'));
+        return;
+    }
+    let mut value = 0;
+    for _ in 0..6 {
+        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        value = value * 16 + digit;
+        chars.next();
+    }
+    chars.next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+    let scalar = char::from_u32(value)
+        .filter(|_| value != 0)
+        .unwrap_or('\u{FFFD}');
+    if let Some(pair) = reference_pair(scalar) {
+        out.extend(pair);
+    } else {
+        out.push(scalar);
+    }
+}
+
 fn take_name(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
+    if chars.peek() != Some(&'*') && !starts_selector_identifier(chars) {
+        return None;
+    }
     let mut out = String::new();
     while let Some(&c) = chars.peek() {
         if c == '\\' {
             chars.next();
-            let mut hex = String::new();
-            while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
-                hex.push(chars.next().unwrap());
+            if matches!(chars.peek(), Some('\n' | '\r' | '\x0c')) {
+                return None;
             }
-            if !hex.is_empty() {
-                // One whitespace may terminate the hex escape (`#\31 23`
-                // is the ident `123` — that space is NOT a combinator).
-                if chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                    chars.next();
-                }
-                // CSS Syntax 3 #consume-escaped-code-point: zero, a
-                // surrogate or a value past U+10FFFF is U+FFFD.
-                let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                out.push(
-                    char::from_u32(value)
-                        .filter(|_| value != 0)
-                        .unwrap_or('\u{FFFD}'),
-                );
-            } else {
-                // An escape at the end of the input is U+FFFD.
-                out.push(chars.next().unwrap_or('\u{FFFD}'));
-            }
+            push_selector_escape(chars, &mut out);
         } else if is_ident_code_point(c) {
             out.push(c);
             chars.next();
@@ -32911,6 +33025,7 @@ mod tests {
                     &rule.0,
                     SelectorContext {
                         scope: None,
+                        relative_anchor: None,
                         shadow_host: Some(host),
                         memo: None,
                         memo_prefixes: false,
@@ -36772,9 +36887,12 @@ mod tests {
             3,
             "comma :scope list ORs"
         );
-        // Inert in the cascade / scopeless match (no query root → never).
+        // DOM #dom-element-matches supplies the receiver as scoping root.
         let b = dom.query(box_id, &SelectorList::parse(".b").unwrap(), true)[0];
-        assert!(!dom.matches(b, &SelectorList::parse(":scope").unwrap()));
+        let scope = SelectorList::parse(":scope").unwrap();
+        assert!(dom.matches(b, &scope));
+        assert!(!dom.matches_scoped(b, &scope, None));
+        assert!(dom.matches_scoped(dom.document_element().unwrap(), &scope, None));
     }
 
     #[test]

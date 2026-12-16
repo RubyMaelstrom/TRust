@@ -158,7 +158,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__dom_query", 3),
     ("__dom_elements_by_tag", 3),
     ("__dom_elements_by_class", 3),
-    ("__dom_matches", 2),
+    ("__dom_matches", 3),
     ("__dom_get_by_id", 2),
     ("__dom_upgrade_candidates", 3),
     ("__dom_ce_candidates", 2),

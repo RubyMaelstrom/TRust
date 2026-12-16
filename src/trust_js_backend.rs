@@ -20527,7 +20527,7 @@ host_functions! {
     ("__dom_query", 3, guarded_query, [0]),
     ("__dom_elements_by_tag", 3, guarded_elements_by_tag, [0]),
     ("__dom_elements_by_class", 3, guarded_elements_by_class, [0]),
-    ("__dom_matches", 2, guarded_matches, [0]),
+    ("__dom_matches", 3, guarded_matches, [0]),
     ("__dom_get_by_id", 2, guarded_get_by_id, [0]),
     ("__dom_upgrade_candidates", 3, guarded_upgrade_candidates, [0]),
     ("__dom_ce_candidates", 2, guarded_ce_candidates, [0]),
@@ -34989,8 +34989,16 @@ fn host_matches<'s>(
     };
     let dom = host_dom(ctx);
     let dom = dom.borrow();
-    let matches = host_arg_node(&dom, args, 0).is_some_and(|id| dom.matches(id, &selector));
-    Ok(Value::Bool(matches))
+    let element = host_arg_node(&dom, args, 0);
+    if matches!(args.get(2).map(Value::kind), Some(ValueKind::Bool(true))) {
+        // Null is reserved for invalid syntax above.
+        return Ok(element
+            .and_then(|id| dom.closest(id, &selector))
+            .map_or(Value::Undefined, |id| Value::Num(id as f64)));
+    }
+    Ok(Value::Bool(
+        element.is_some_and(|id| dom.matches(id, &selector)),
+    ))
 }
 
 fn host_get_by_id<'s>(
@@ -45154,6 +45162,96 @@ mod tests {
         assert_eq!(
             string_value(&mut engine, "log.join('|')"),
             "abort|abort|dispose|-1|true|true|2|#new|1|AbortError|AbortError"
+        );
+    }
+
+    #[test]
+    fn selector_scopes_distinguish_documents_fragments_shadow_hosts_and_relative_anchors() {
+        // DOM #scope-match-a-selectors-string, #dom-element-closest.
+        // Selectors 4 #the-scope-pseudo, CSS Shadow 1 #host-element-in-tree.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const failures=[],check=(value,key)=>{if(!value)failures.push(key)};
+            const xml=new DOMParser().parseFromString("<plist><dict><key/></dict></plist>", "application/xml");
+            check(xml.querySelector(":root > dict")===xml.documentElement.firstChild,"XML");
+            check(document.querySelector(":scope")===document.documentElement,"doc");
+            const extra=document.createElement("html"); document.body.append(extra);
+            check(!extra.matches(":root"),"html");
+            const frag=document.createDocumentFragment(), item=document.createElement("section");
+            frag.append(item);
+            check(frag.querySelector(":scope")===null && frag.querySelector(":scope > section")===item,"frag");
+            check(frag.querySelector(":is(:scope,.foo) > section")===item,"virtual");
+            check(frag.querySelector("*:scope > section")===null,"featureless");
+            const holder=document.createElement("div"), shadow=holder.attachShadow({mode:"open"});
+            shadow.append(item);
+            check(!shadow.querySelector(":scope > section") && shadow.querySelector(":host > section")===item,"shadow");
+            check(item.closest("div")===null,"boundary");
+            const a=document.createElement("main");
+            a.innerHTML="<p><b><i></i></b></p>";document.body.append(a);
+            const b=a.querySelector("b"), i=b.firstChild;
+            check(b.querySelector("p:has(:scope) i")===i,"relative");
+            check(i.matches(":scope") && i.webkitMatchesSelector(":scope"),"self");
+            check(!i.closest("p:scope") && i.closest("p:has(:scope)")===a.firstChild,"closest");
+            let conversions=0;
+            i.matches=()=>{throw "public matches called"};
+            check(i.closest({toString(){conversions++;return "body"}})===document.body && conversions===1,"convert");
+            for (const method of ["closest","matches","webkitMatchesSelector"]) {
+                const fn=Element.prototype[method];
+                for (const args of [[],[Symbol()]]) {
+                    try { Reflect.apply(fn,i,args); failures.push(method); }
+                    catch(e){ if(!(e instanceof TypeError))failures.push("argument"); }
+                }
+                try { fn.call({}, {toString(){conversions++;return "*"}}); failures.push(method); }
+                catch(e){ if(!(e instanceof TypeError))failures.push("receiver"); }
+            }
+            check(conversions===1,"order");
+            return failures.join("|")||"ok";
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn selector_syntax_filters_input_and_returns_elements_only() {
+        // CSS Syntax 3 #input-preprocessing, #consume-escaped-code-point,
+        // #consume-a-simple-block, #consume-a-function, Selectors 4 #grammar.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(() => {
+            const a=document.createElement("p");
+            document.body.append(a);
+            const failures=[];
+            const yes=(selector)=>{if(!a.matches(selector))failures.push(selector)};
+            a.id="spaces";yes("#spac\\65\r\ns");
+            a.id="\u{10ffff}";yes("#\\10ffff");
+            a.setAttribute("data-x",a.id);
+            yes("[data-x='\\10ffff']");
+            a.id="\ufffd";yes("#\u0000");yes("#\udfff");
+            a.id="-123";yes("#-\\31 23");
+            a.className="5cm";yes(".\\35 cm");
+            a.setAttribute("data-y",")");yes(":is([data-y=')'])");yes("[data-y=')'");
+            for (const selector of [".5cm","#-123",".-","#*","-.a","a\\\nb","a#\\\nb"]) {
+                try {document.querySelector(selector);failures.push(selector);}
+                catch(e){if(e.name!=="SyntaxError")failures.push(e.name);}
+            }
+            for (const suffix of ["::after",":before","::first-letter","::first-line","::slotted(div"]) {
+                if(document.querySelector("p"+suffix) || a.matches(suffix) ||
+                    suffix!=="::slotted(div" && document.querySelector(suffix+", p")!==a) failures.push(suffix);
+            }
+            const style=document.createElement("style");
+            style.textContent=":scope > body { height: 123px } p::before {content: 'hello'}";
+            document.head.append(style);
+            if(getComputedStyle(document.body).height!=="123px")failures.push("style");
+            return failures.join("|")||"ok";
+        })()"##
+            ),
+            "ok"
         );
     }
 

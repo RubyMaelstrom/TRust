@@ -233,7 +233,14 @@ impl AncestorMatches {
 /// ONE element's rule matching. Prefixes can otherwise revisit the same
 /// ancestors exponentially. No result outlives this immutable match pass;
 /// pointer identities refer only to the live stylesheet's selector storage.
-type MatchKey = (NodeId, usize, usize, Option<NodeId>, Option<NodeId>);
+type MatchKey = (
+    NodeId,
+    usize,
+    usize,
+    Option<NodeId>,
+    Option<NodeId>,
+    Option<NodeId>,
+);
 
 #[derive(Default)]
 pub(super) struct MatchMemo {
@@ -257,6 +264,7 @@ impl MatchMemo {
                 parts.as_ptr() as usize,
                 parts.len(),
                 context.scope,
+                context.relative_anchor,
                 context.shadow_host,
             ))
             .copied()
@@ -280,6 +288,7 @@ impl MatchMemo {
                     parts.as_ptr() as usize,
                     parts.len(),
                     context.scope,
+                    context.relative_anchor,
                     context.shadow_host,
                 ),
                 matched,
