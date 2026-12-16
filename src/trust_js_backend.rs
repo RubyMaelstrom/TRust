@@ -3994,6 +3994,7 @@ mod desktop {
             frames_need_live_dom: env.frames_need_live_dom,
             last_modified: env.last_modified,
             document_encoding: env.document_encoding,
+            encoding_change: env.encoding_change.clone(),
             content_type: env.content_type.clone(),
             fullscreen_supported: env.fullscreen_supported,
             traversable: env.traversable,
@@ -34062,20 +34063,31 @@ fn host_document_encoding<'s>(
     Ok(ctx.string_from_engine_text(encoding.name()))
 }
 
-/// Decoded document text and its encoding's name, as a two-element array.
+/// Decoded document text and encoding, with the optional initial
+/// encoding and undecided suffix for a streaming HTML parser.
 fn host_decoded_document<'s>(
     ctx: &mut Ctx<'s>,
     decoded: crate::document_encoding::DecodedDocument,
 ) -> Value<'s> {
-    ctx.make_array(vec![
+    let mut values = vec![
         ctx.string(decoded.text),
         ctx.string_from_engine_text(decoded.encoding.name()),
-    ])
+    ];
+    if let Some(change) = decoded.change {
+        values.push(ctx.string_from_engine_text(change.initial.name()));
+        values.push(Value::Num(change.prefix as f64));
+        values.push(
+            change
+                .tentative_tail
+                .map_or(Value::Null, |tail| ctx.string(String::from(tail))),
+        );
+    }
+    ctx.make_array(values)
 }
 
 /// HTML #read-html, #read-xml and #read-text for a nested navigable's
 /// response: (bytes, Content-Type, response URL, container Document's
-/// encoding name when same origin, or null) → [text, encoding name].
+/// encoding name when same origin, or null) → see host_decoded_document.
 fn host_document_decode<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,

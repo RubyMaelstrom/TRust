@@ -8620,6 +8620,7 @@ async fn execute_js_with_presentation(
         frames_need_live_dom,
         last_modified: document_last_modified(&response.url, &response.headers),
         document_encoding,
+        encoding_change: decoded.change,
         content_type: media.clone(),
         fullscreen_supported,
         traversable,

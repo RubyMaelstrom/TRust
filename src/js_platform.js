@@ -6259,7 +6259,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return childWindow;
     }
-    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null, scriptSource = null) {
+    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null, scriptSource = null, decoding = null) {
         if (!resuming) {
             const loading = __clockNow();
             if (!navigationTiming) {
@@ -6339,7 +6339,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
             frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl),
             !resuming && (contentType === "text/html" || isXmlMime(contentType)) && source.length !== 0, sandbox);
-        const navigationInput = stream ? source : null;
+        const navigationInput = stream ? {source, decoding} : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
             syncWrapperSubtreeRetention(nodeIds.get(replacedRoots[i]));
@@ -6418,7 +6418,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             loadFrameMarkup(frame, markup, url, url, generation, referrer, essence, navigationTiming,
                 "UTF-8", false, {tag, url, type:contentType, bytes:body});
         } else if (essence === "text/html" || isXmlMime(essence) || isTextDocumentType(essence)) {
-            let text = body, encoding = "UTF-8";
+            let text = body, encoding = "UTF-8", decoding = null;
             if (typeof body !== "string") {
                 // HTML #read-html / #read-text: decode with the encoding
                 // sniffing algorithm, whose step 6 lends a same-origin
@@ -6429,8 +6429,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const decoded = __document_decode(body, String(contentType || "text/html"), url, container);
                 text = decoded[0];
                 encoding = decoded[1];
+                if (decoded.length > 2) decoding = decoded;
             }
-            loadFrameMarkup(frame, text, url, url, generation, referrer, essence, navigationTiming, encoding);
+            loadFrameMarkup(frame, text, url, url, generation, referrer, essence, navigationTiming, encoding,
+                false, null, null, decoding);
         } else {
             fireFrameLoad(frame, generation);
         }
@@ -6543,8 +6545,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 else trust.installDeclarativeRefresh(refresh.value[0], refresh.value[1], true);
             }
         }
-        if (navigationInput !== null && __dom_buffered_parser_open(nodeIds.get(g.document), false, navigationInput))
-            return true;
+        if (navigationInput !== null) {
+            const {source, decoding} = navigationInput;
+            if (__dom_buffered_parser_open(nodeIds.get(g.document), false, source,
+                decoding?.[2], decoding?.[3], decoding?.[4])) return true;
+        }
         processDetailsChanges(nodeIds.get(g.document));
         finishParsedFrameLoad(frame, Number(generation), mediaDocument);
         return true;

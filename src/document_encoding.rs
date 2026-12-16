@@ -95,6 +95,31 @@ pub(crate) struct SniffContext<'a> {
 pub(crate) struct DecodedDocument {
     pub text: String,
     pub encoding: &'static Encoding,
+    /// Present only when a live parser can switch decoders in place.
+    pub change: Option<Box<EncodingChange>>,
+}
+
+/// HTML #change-the-encoding. A tentative document can contain an
+/// executable script before its first effective declaration. That script
+/// (and any speculative fetches) must still see the original encoding.
+/// Static callers consume the final decoding directly.
+#[derive(Clone, Debug)]
+pub(crate) struct EncodingChange {
+    pub initial: &'static Encoding,
+    /// The common ASCII prefix up to and including the meta start tag.
+    pub prefix: usize,
+    /// Omitted when changing decoders does not change any characters.
+    pub tentative_tail: Option<Box<str>>,
+}
+
+impl DecodedDocument {
+    fn fixed(text: String, encoding: &'static Encoding) -> Self {
+        Self {
+            text,
+            encoding,
+            change: None,
+        }
+    }
 }
 
 /// Decode a navigation response's body for the document `kind` creates.
@@ -117,17 +142,39 @@ pub(crate) fn decode_html(bytes: &[u8], context: SniffContext<'_>) -> DecodedDoc
     let (text, encoding) = decode(bytes, encoding);
     if confidence == Confidence::Certain || is_utf16(encoding) {
         // #change-the-encoding step 1: a UTF-16 document ignores declarations.
-        return DecodedDocument { text, encoding };
+        return DecodedDocument::fixed(text, encoding);
     }
-    match declared_encoding_while_parsing(&text).map(declared_for_parser) {
-        // Step 4: the same encoding only makes the confidence certain.
-        Some(declared) if declared != encoding => {
-            // Steps 5-6: reparse the bytes, from memory, with the new
-            // encoding and certain confidence.
-            let (text, encoding) = decode(bytes, declared);
-            DecodedDocument { text, encoding }
-        }
-        _ => DecodedDocument { text, encoding },
+    let Some((declared, boundary)) = declared_encoding_while_parsing(&text) else {
+        return DecodedDocument::fixed(text, encoding);
+    };
+    let declared = declared_for_parser(declared);
+    if declared == encoding {
+        return DecodedDocument::fixed(text, encoding);
+    }
+    // Steps 5–6. For incompatible prefixes use the existing in-memory
+    // reparse. For an identical ASCII prefix the live parser can switch
+    // at the actual meta token, without executing earlier scripts twice.
+    let (final_text, final_encoding) = decode(bytes, declared);
+    let change = boundary
+        .filter(|&n| {
+            text.get(..n).is_some_and(|prefix| {
+                prefix.is_ascii()
+                    && final_text.starts_with(prefix)
+                    && bytes.starts_with(prefix.as_bytes())
+            })
+        })
+        .map(|prefix| {
+            Box::new(EncodingChange {
+                initial: encoding,
+                prefix,
+                tentative_tail: (text[prefix..] != final_text[prefix..])
+                    .then(|| text[prefix..].into()),
+            })
+        });
+    DecodedDocument {
+        text: final_text,
+        encoding: final_encoding,
+        change,
     }
 }
 
@@ -159,7 +206,7 @@ pub(crate) fn decode_text(bytes: &[u8], context: SniffContext<'_>) -> DecodedDoc
         sniff(bytes, context, false).0
     };
     let (text, encoding) = decode(bytes, encoding);
-    DecodedDocument { text, encoding }
+    DecodedDocument::fixed(text, encoding)
 }
 
 /// CSS Syntax 3 #determine-the-fallback-encoding step 2: the first 1024 bytes
@@ -187,7 +234,7 @@ pub(crate) fn decode_xml(bytes: &[u8], content_type: &str) -> DecodedDocument {
         .or_else(|| xml_declaration_encoding(bytes))
         .unwrap_or(UTF_8);
     let (text, encoding) = decode(bytes, encoding);
-    DecodedDocument { text, encoding }
+    DecodedDocument::fixed(text, encoding)
 }
 
 /// XHR #document-response step 5: the final encoding from `label`, else a
@@ -201,7 +248,7 @@ pub(crate) fn decode_xhr_html(bytes: &[u8], label: Option<&str>) -> DecodedDocum
         .or_else(|| prescan_byte_stream(bytes))
         .unwrap_or(UTF_8);
     let (text, _) = decode(bytes, encoding);
-    DecodedDocument { text, encoding }
+    DecodedDocument::fixed(text, encoding)
 }
 
 /// Encoding #decode with the encoding `label` names as the fallback (UTF-8
@@ -212,7 +259,7 @@ pub(crate) fn decode_with_label(bytes: &[u8], label: Option<&str>) -> DecodedDoc
         .and_then(|label| Encoding::for_label(label.as_bytes()))
         .unwrap_or(UTF_8);
     let (text, encoding) = decode(bytes, fallback);
-    DecodedDocument { text, encoding }
+    DecodedDocument::fixed(text, encoding)
 }
 
 // ---- Subresources ------------------------------------------------------------
@@ -599,24 +646,34 @@ pub(crate) fn extract_meta_encoding(s: &str) -> Option<&'static Encoding> {
 /// inserts the first `meta` element whose character encoding declaration
 /// would change the encoding (#meta-charset-during-parse). Elements created
 /// by `document.write` are outside the decoded bytes and are not seen here.
-fn declared_encoding_while_parsing(text: &str) -> Option<&'static Encoding> {
+fn declared_encoding_while_parsing(text: &str) -> Option<(&'static Encoding, Option<usize>)> {
     let builder = TreeBuilder::new(DeclarationSink::default(), TreeBuilderOpts::default());
     let tokenizer = Tokenizer::new(builder, TokenizerOpts::default());
     let input = BufferQueue::default();
     input.push_back(StrTendril::from(text));
+    let mut script = false;
     loop {
-        // html5ever pauses after each `meta` the "in head" rules process
-        // (`EncodingIndicator`) and after each script end tag.
-        let done = matches!(tokenizer.feed(&input), TokenizerResult::Done);
+        let result = tokenizer.feed(&input);
         if let Some(encoding) = tokenizer.sink.sink.declared.get() {
-            return Some(encoding);
+            // The entire input is one tendril. An encoding indicator
+            // yields immediately after the tag, before its successor.
+            let boundary = (script && matches!(result, TokenizerResult::EncodingIndicator(_)))
+                .then(|| text.len() - input.pop_front().map_or(0, |tail| tail.len()));
+            return Some((encoding, boundary));
         }
-        if done {
-            break;
+        match result {
+            TokenizerResult::Script(_) => script = true,
+            TokenizerResult::Done => break,
+            TokenizerResult::EncodingIndicator(_) => (),
         }
     }
     tokenizer.end();
-    tokenizer.sink.sink.declared.get()
+    tokenizer
+        .sink
+        .sink
+        .declared
+        .get()
+        .map(|encoding| (encoding, None))
 }
 
 /// A tree sink that keeps only what the tree builder must query (element
@@ -1268,6 +1325,36 @@ mod tests {
             html(b"<p>abc", "text/html;charset=iso-2022-kr"),
             ("\u{FFFD}".into(), REPLACEMENT.name())
         );
+    }
+
+    #[test]
+    fn live_charset_preserves_the_tentative_encoding_only_for_compatible_script_prefixes() {
+        let raw = format!(
+            "<!doctype html>{}<script>f()</script><meta http-equiv=content-type content='text/html; charset=windows-1254'><p>ok",
+            " ".repeat(1024)
+        );
+        let decoded = decode_html(raw.as_bytes(), SniffContext::default());
+        let change = decoded.change.unwrap();
+        assert_eq!(change.initial, WINDOWS_1252);
+        assert_eq!(decoded.encoding, encoding_rs::WINDOWS_1254);
+        assert!(change.tentative_tail.is_none());
+        assert_eq!(&decoded.text[change.prefix..], "<p>ok");
+        assert!(
+            decode_html(
+                raw.as_bytes(),
+                SniffContext {
+                    content_type: "text/html;charset=utf-8",
+                    ..Default::default()
+                }
+            )
+            .change
+            .is_none()
+        );
+        let mut incompatible = vec![0xd0];
+        incompatible.extend_from_slice(raw.as_bytes());
+        let reparsed = decode_html(&incompatible, SniffContext::default());
+        assert!(reparsed.change.is_none());
+        assert_eq!(reparsed.encoding, encoding_rs::WINDOWS_1254);
     }
 
     #[test]

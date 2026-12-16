@@ -81,8 +81,15 @@ pub(super) struct Fragment {
     pub style: Cell<Option<NodeId>>,
 }
 
+struct PendingEncoding {
+    encoding: &'static encoding_rs::Encoding,
+    after: html5ever::tendril::StrTendril,
+    replacement: Option<html5ever::tendril::StrTendril>,
+}
+
 #[derive(Default)]
 pub(super) struct LiveEffects {
+    pending_encoding: Cell<Option<Box<PendingEncoding>>>,
     /// The parser's Document may share its arena with parent and sibling
     /// Documents. The container edge of a frame belongs to presentation.
     pub document: NodeId,
@@ -436,6 +443,67 @@ impl DocumentParser {
         effects.observer_kinds.set(kinds);
     }
 
+    /// HTML #change-the-encoding. The same prefix has the same bytes and
+    /// characters under both decoders. Only when the live parser reaches
+    /// the declaration may its new encoding affect URL parsing. In
+    /// particular, a document.write can put the whole tail in PLAINTEXT.
+    pub(crate) fn defer_encoding_change(
+        &self,
+        input: &BufferQueue,
+        initial: &'static encoding_rs::Encoding,
+        prefix: usize,
+        tentative_tail: Option<&str>,
+    ) {
+        use html5ever::tendril::StrTendril;
+        let sink = self.sink();
+        let Some(effects) = sink.live_effects.as_ref() else {
+            return;
+        };
+        let Some(mut source) = input.pop_front() else {
+            return;
+        };
+        if !input.is_empty() || !source.get(..prefix).is_some_and(str::is_ascii) {
+            input.push_front(source);
+            return;
+        }
+        let mut after = source.subtendril(prefix as u32, (source.len() - prefix) as u32);
+        let replacement = tentative_tail.map(|tentative| {
+            source.pop_back((source.len() - prefix) as u32);
+            source.push_slice(tentative);
+            std::mem::replace(&mut after, StrTendril::from(tentative))
+        });
+        input.push_front(source);
+        let mut dom = sink.dom.borrow_mut();
+        let encoding = dom.document_encoding(effects.document);
+        dom.set_document_encoding(effects.document, initial);
+        effects.pending_encoding.set(Some(Box::new(PendingEncoding {
+            encoding,
+            after,
+            replacement,
+        })));
+    }
+
+    fn encoding_indicator(&self, input: &BufferQueue) {
+        let sink = self.sink();
+        let effects = sink.live_effects.as_ref().expect("live tree builder");
+        let Some(change) = effects.pending_encoding.take() else {
+            return;
+        };
+        // The declaration scan records the undecoded suffix at this token.
+        // Ignore unrelated indicators, including those in inserted input.
+        let tail = input.pop_front().unwrap_or_default();
+        if !input.is_empty() || tail != change.after {
+            input.push_front(tail);
+            effects.pending_encoding.set(Some(change));
+            return;
+        }
+        input.push_front(change.replacement.unwrap_or(tail));
+        let mut dom = sink.dom.borrow_mut();
+        dom.set_document_encoding(effects.document, change.encoding);
+        // HTML #bidi-rendering: the encoding is a UA style input.
+        dom.touch();
+    }
+
     pub(crate) fn step(&self, input: &BufferQueue) -> Boundary {
         let tokenizer = match &self.0 {
             Builder::Xml(tree) => return tree.step(|_| None),
@@ -445,8 +513,7 @@ impl DocumentParser {
             match tokenizer.feed(input) {
                 TokenizerResult::Script(boundary) => return boundary,
                 TokenizerResult::Done => return Boundary::InputNeeded,
-                // The buffered document's encoding has already been resolved.
-                TokenizerResult::EncodingIndicator(_) => {}
+                TokenizerResult::EncodingIndicator(_) => self.encoding_indicator(input),
             }
         }
     }
@@ -615,6 +682,64 @@ mod tests {
             let boundary = parser.step(input);
             if !matches!(boundary, Boundary::Effects) {
                 return boundary;
+            }
+        }
+    }
+
+    #[test]
+    fn live_charset_changes_at_the_actual_meta_token_and_preserves_unread_bytes() {
+        // HTML #change-the-encoding and #speculative-html-parsing. The
+        // parser can consume a different token stream after a script.
+        use crate::document_encoding::{SniffContext, decode_html};
+        for changed_input in [false, true] {
+            let mut raw = format!(
+                r#"<!doctype html>{}<script>pause()</script><meta charset=windows-1251><p id=t>"#,
+                " ".repeat(1024)
+            )
+            .into_bytes();
+            raw.push(0xe6);
+            let result = decode_html(&raw, SniffContext::default());
+            let change = result.change.unwrap();
+            assert_eq!(result.encoding, encoding_rs::WINDOWS_1251);
+            assert_eq!(change.initial, encoding_rs::WINDOWS_1252);
+            let arena = Rc::new(RefCell::new(Dom::new()));
+            let doc = arena.borrow().document();
+            arena
+                .borrow_mut()
+                .set_document_encoding(doc, result.encoding);
+            let parser = DocumentParser::new(arena.clone());
+            let input = BufferQueue::default();
+            input.push_back(StrTendril::from(result.text.as_str()));
+            parser.defer_encoding_change(
+                &input,
+                change.initial,
+                change.prefix,
+                change.tentative_tail.as_deref(),
+            );
+            assert!(matches!(
+                consume_until_boundary(&parser, &input),
+                Boundary::Script(_)
+            ));
+            assert_eq!(
+                arena.borrow().document_encoding(doc),
+                encoding_rs::WINDOWS_1252
+            );
+            if changed_input {
+                input.push_front(StrTendril::from("<plaintext>"));
+            }
+            assert!(matches!(
+                consume_until_boundary(&parser, &input),
+                Boundary::InputNeeded
+            ));
+            parser.end();
+            let dom = arena.borrow();
+            if changed_input {
+                assert_eq!(dom.document_encoding(doc), encoding_rs::WINDOWS_1252);
+                assert!(dom.get_by_id("t").is_none());
+                assert!(dom.text_content(doc).ends_with("æ"));
+            } else {
+                assert_eq!(dom.document_encoding(doc), encoding_rs::WINDOWS_1251);
+                assert_eq!(dom.text_content(dom.get_by_id("t").unwrap()), "ж");
             }
         }
     }

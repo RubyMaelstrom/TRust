@@ -1356,6 +1356,13 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
         return open_inactive_stream(ctx, args, &args[2], identity);
     }
     if let Some(source) = args.get(2).and_then(Value::as_engine_text) {
+        let pending = args.get(4).and_then(Value::as_num_opt).map(|prefix| {
+            (
+                host_arg_encoding(ctx, args, 3),
+                prefix as usize,
+                args.get(5).and_then(Value::as_engine_text),
+            )
+        });
         // Navigation EOF is implicit. document.close() must not end this
         // parser. Only execution of its blocking scripts defines an
         // insertion point for document.write().
@@ -1379,6 +1386,11 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
             true,
             None,
         ));
+        if let Some((initial, prefix, tail)) = pending {
+            parser
+                .tree
+                .defer_encoding_change(&parser.input, initial, prefix, tail.as_deref());
+        }
         parser.close_requested.set(true);
         if let Some(old) = state.parser.child_writers.insert(key, parser) {
             retire_writer(state, &old);
@@ -1579,6 +1591,15 @@ pub(super) fn run(
         false,
         source_abort,
     ));
+    if let Some(change) = &env.encoding_change {
+        let tail = change.tentative_tail.as_deref().map(dom_text_in);
+        parser.tree.defer_encoding_change(
+            &parser.input,
+            change.initial,
+            change.prefix,
+            tail.as_deref(),
+        );
+    }
     if let Some(state) = page.engine.host_mut::<HostState>() {
         state.parser = ParserProgress {
             active: true,
