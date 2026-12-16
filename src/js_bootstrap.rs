@@ -12,8 +12,11 @@ pub(crate) const PRELUDE: &str = concat!(
 
 /// Wrap a platform bootstrap (Window or worker prelude) so that it owns the host boundary
 /// privately. Every TRust host binding is captured into a lexical binding of one enclosing
-/// function before the bootstrap runs; after it returns, every `__`-prefixed global property
-/// (host bindings, the configuration object and the bootstrap's own rendezvous values) and the
+/// function before the bootstrap runs. Remove those properties in reverse
+/// creation order while they are still at the end of the global property
+/// list (ECMA-262 OrdinaryOwnPropertyKeys). This avoids shifting hundreds of
+/// public interfaces once per binding in each child Window. After installation
+/// every remaining `__`-prefixed global (configuration and rendezvous values) and the
 /// engine's Test262 `$262` host object are deleted. `ShadowRealm` (a TC39 proposal no browser
 /// exposes) is removed as well: every Realm it creates carries the engine's `$262` and `print`
 /// hooks, which author script must not reach. No author script can run before this
@@ -31,6 +34,14 @@ pub(crate) fn private_bootstrap(source: &str) -> String {
         "(function () {{\n\
          \"use strict\";\n\
          const {{ {captures} }} = globalThis;\n\
+         {{\n\
+          const bindings = new Set([{keys}]);\n\
+          const properties = Object.getOwnPropertyNames(globalThis);\n\
+          for (let i = properties.length - 1; i >= 0; --i) {{\n\
+             const key = properties[i];\n\
+             if (bindings.has(key)) Reflect.deleteProperty(globalThis, key);\n\
+          }}\n\
+         }}\n\
          {source}\n\
          ;for (const name of Object.getOwnPropertyNames(globalThis))\n\
          \x20   if (name.slice(0, 2) === \"__\") Reflect.deleteProperty(globalThis, name);\n\
@@ -38,5 +49,10 @@ pub(crate) fn private_bootstrap(source: &str) -> String {
          Reflect.deleteProperty(globalThis, \"ShadowRealm\");\n\
          }})();\n",
         captures = names.join(", "),
+        keys = names
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", "),
     )
 }

@@ -11,44 +11,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function isOwnWindow(value) {
         return value === g || value === publicWindow && publicBinding.window === g;
     }
-    const initialNavigationNative = g.__service_worker;
+    const initialNavigationNative = __service_worker;
     const initialNavigationStringify = JSON.stringify, initialNavigationParse = JSON.parse;
     const initialNavigationCreate = Object.create, initialNavigationHasOwn = Object.prototype.hasOwnProperty;
     const initialNavigationApply = Reflect.apply, initialNavigationString = String;
-    const rememberMediaFailure = g.__media_failed;
-    delete g.__media_failed;
-    const __media_control = g.__media_control;
-    delete g.__media_control;
-    const __input_picker = g.__input_picker;
-    delete g.__input_picker;
-    const __drag_data = g.__drag_data;
-    delete g.__drag_data;
-    const __drag_feedback = g.__drag_feedback;
-    delete g.__drag_feedback;
-    // These capabilities are bootstrap-only. Author code cannot supply an
-    // arbitrary cookie document or storage bucket to the native host.
-    const __cookie_get = g.__cookie_get;
-    delete g.__cookie_get;
-    const __cookie_set = g.__cookie_set;
-    delete g.__cookie_set;
-    const __storage_allowed = g.__storage_allowed;
-    delete g.__storage_allowed;
-    const __storage_watch = g.__storage_watch;
-    delete g.__storage_watch;
-    const __storage_get = g.__storage_get;
-    delete g.__storage_get;
-    const __storage_set = g.__storage_set;
-    delete g.__storage_set;
-    const __storage_remove = g.__storage_remove;
-    delete g.__storage_remove;
-    const __storage_clear = g.__storage_clear;
-    delete g.__storage_clear;
-    const __storage_key = g.__storage_key;
-    delete g.__storage_key;
-    const __storage_len = g.__storage_len;
-    delete g.__storage_len;
-    const setDocumentDomain = g.__dom_document_domain;
-    delete g.__dom_document_domain;
+    const rememberMediaFailure = __media_failed;
+    const setDocumentDomain = __dom_document_domain;
     // HTML #concept-origin-domain. about:blank and srcdoc share this
     // component by reference. Fetch, postMessage, storage, etc. continue to
     // compare the immutable origin (including port and opaque identity).
@@ -80,8 +48,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let windowViewportWidth = cfg.width, windowViewportHeight = cfg.height;
     // CSSOM View #dom-window-visualviewport: set once the interface is installed.
     let visualViewportObject = null;
-    const setLayoutViewport = g.__dom_set_viewport;
-    delete g.__dom_set_viewport;
+    const setLayoutViewport = __dom_set_viewport;
     // HTML #active-sandboxing-flag-set. The host parses directives once
     // for each snapshot (http/sandbox.rs). The scripts bit also governs
     // automatic features; all sandboxes restrict document.domain.
@@ -179,26 +146,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const frameResponseOrigins = new WeakMap();
     const frameResourceTimings = new WeakMap();
     const configuredReferrer = typeof cfg.referrer === "string" ? cfg.referrer : "";
-    const navigateDocument = g.__http_navigate;
-    delete g.__http_navigate;
-    const navigateDocumentAsync = g.__http_navigate_async;
-    delete g.__http_navigate_async;
-    const resumeFrameNative = g.__dom_resume_frame;
-    delete g.__dom_resume_frame;
-    const parsedStyleResourcesNative = g.__dom_parsed_style_resources;
-    delete g.__dom_parsed_style_resources;
-    delete g.__dom_fetch_classic_script;
-    const makeWindowMessageBinding = g.__window_message_binding;
-    delete g.__window_message_binding;
-    const traceChallengeMessage = cfg.challengeMessageTrace ? g.__trace_challenge_message : null;
-    delete g.__trace_challenge_message;
-    const makeCallbackAPI = g.__callback_api, invokeCallback = g.__invoke_callback;
-    delete g.__callback_api;
-    delete g.__invoke_callback;
-    const listenerRealm = g.__listener_realm;
-    delete g.__listener_realm;
-    const bindInterfaceConstructor = g.__html_constructor;
-    delete g.__html_constructor;
+    const navigateDocument = __http_navigate;
+    const navigateDocumentAsync = __http_navigate_async;
+    const resumeFrameNative = __dom_resume_frame;
+    const parsedStyleResourcesNative = __dom_parsed_style_resources;
+    const makeWindowMessageBinding = __window_message_binding;
+    const traceChallengeMessage = cfg.challengeMessageTrace ? __trace_challenge_message : null;
+    const makeCallbackAPI = __callback_api, invokeCallback = __invoke_callback;
+    const listenerRealm = __listener_realm;
+    const bindInterfaceConstructor = __html_constructor;
     let windowMessageSlots;
     const messageApply = Reflect.apply;
     const listenerListCopy = Array.prototype.toSpliced;
@@ -556,8 +512,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     class DOMRect {}
     Object.setPrototypeOf(DOMRect.prototype, DOMRectReadOnly.prototype);
-    const rectBindings = g.__geometry_bind(DOMRectReadOnly.prototype, DOMRect.prototype);
-    delete g.__geometry_bind;
+    const rectBindings = __geometry_bind(DOMRectReadOnly.prototype, DOMRect.prototype);
     DOMRectReadOnly = rectBindings[0]; DOMRect = rectBindings[1];
     Object.setPrototypeOf(DOMRect, DOMRectReadOnly);
     const snapshotRect = rectBindings[2], createDOMRect = rectBindings[3];
@@ -1442,38 +1397,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The native mixed-heap registry already owns wrapper reachability. Its
     // identity-only index avoids a second Map/WeakRef/finalizer graph. Web IDL
     // #interface-to-js applies across same-Agent Window realms as well.
-    const nativeWrapperCache = g.__dom_wrapper_cache_enabled();
-    const nativeCachedWrapper = g.__dom_cached_wrapper;
-    const nativeWrapperCacheState = g.__dom_wrapper_cache_state;
-    const nativeDomTraversal = g.__dom_traversal_enabled();
-    const nativeDomRelative = g.__dom_relative;
-    const nativeDomPosition = g.__dom_position;
-    const installNativeCollection = g.__dom_install_live_collection;
-    const nativeCollectionLength = g.__dom_child_collection_length;
-    const installNativeQueryCollection = g.__dom_install_query_collection;
-    const installElementProperties = g.__dom_install_element_properties;
-    const __dom_register_wrapper = g.__dom_register_wrapper;
-    delete g.__dom_wrapper_cache_enabled;
-    delete g.__dom_cached_wrapper;
-    delete g.__dom_wrapper_cache_state;
-    delete g.__dom_traversal_enabled;
-    delete g.__dom_relative;
-    delete g.__dom_position;
-    delete g.__dom_install_live_collection;
-    delete g.__dom_child_collection_length;
-    delete g.__dom_install_query_collection;
-    delete g.__dom_install_element_properties;
-    delete g.__dom_register_wrapper;
+    const nativeWrapperCache = __dom_wrapper_cache_enabled();
+    const nativeCachedWrapper = __dom_cached_wrapper;
+    const nativeWrapperCacheState = __dom_wrapper_cache_state;
+    const nativeDomTraversal = __dom_traversal_enabled();
+    const nativeDomRelative = __dom_relative;
+    const nativeDomPosition = __dom_position;
+    const installNativeCollection = __dom_install_live_collection;
+    const nativeCollectionLength = __dom_child_collection_length;
+    const installNativeQueryCollection = __dom_install_query_collection;
+    const installElementProperties = __dom_install_element_properties;
     const W = nativeWrapperCache ? null : new Map();
     // Same-Agent Web IDL Element identity. Register only trusted wrapper
     // creation paths, never a public getter/prototype-based reconstruction.
     // The host roots this WeakMap without keeping detached elements alive.
-    const elementSlots = g.__element_slots(privateSlots());
-    delete g.__element_slots;
-    const registerLiveRange = g.__live_range_register;
-    const snapshotLiveRanges = g.__live_range_snapshot;
-    delete g.__live_range_register;
-    delete g.__live_range_snapshot;
+    const elementSlots = __element_slots(privateSlots());
+    const registerLiveRange = __live_range_register;
+    const snapshotLiveRanges = __live_range_snapshot;
     // The map's own get/set hold the pristine intrinsics (privateSlots): no
     // temporary argument arrays or author prototype lookups on each wrapper
     // creation / interface conversion, and no bound-function call.
@@ -3442,8 +3382,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // exclusively by IndexedDB. Listener exceptions remain reported normally,
     // while this unexposed flag lets IndexedDB abort the associated transaction.
     const eventsWithListenerExceptions = internalsFor(internalSlots).eventsWithListenerExceptions ||= new WeakSet();
-    const pointerEventSlots = g.__pointer_event_slots(new WeakMap());
-    delete g.__pointer_event_slots;
+    const pointerEventSlots = __pointer_event_slots(new WeakMap());
     const nativeMouseConstruction = {};
     // Web IDL #es-type-mapping conversions for the event init dictionaries
     // (local whatwg/webidl). Dictionary members default when undefined.
@@ -7986,7 +7925,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // resolving a promise. One lock/queue is shared by all this page's Realms.
     const pointerLockState = __pointer_lock_state({target:null, owner:null,
         raw:false, position:null, next:1, queue:[], command:null, blocked:false});
-    delete g.__pointer_lock_state;
     // One actual mouse pointer across the page's realms. Capture does not end
     // at an iframe border, and chorded buttons do not create extra pointers.
     const pointerInput = pointerLockState.input || (pointerLockState.input = {
@@ -12365,8 +12303,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return createDOMRect(rect[0] - sx, rect[1] - sy,
             rect[2], rect[3]);
     }
-    const offsetStyle = g.__dom_offset_style;
-    delete g.__dom_offset_style;
+    const offsetStyle = __dom_offset_style;
     function cssomOffsetParent(element) {
         const document = element.ownerDocument;
         if (!document || !offsetBoxRect(element)) return null;
@@ -16641,8 +16578,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // source node is kept until it ends, and a running context until it is
     // suspended or closed.
     function installAudioContexts() {
-        const binding = g.__audio_context_binding;
-        delete g.__audio_context_binding;
+        const binding = __audio_context_binding;
         const slots = binding("slots", new WeakMap()), token = {};
         const get = WeakMap.prototype.get.bind(slots), set = WeakMap.prototype.set.bind(slots);
         const host = (...args) => apply(binding, undefined, args);
@@ -18794,10 +18730,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // conversion before crossing the private, byte-oriented boundaries. The
     // 2D context, OffscreenCanvas and ImageBitmapRenderingContext are the
     // shared CANVAS block below, which the worker prelude reuses.
-    const canvasNative = g.__canvas_2d;
+    const canvasNative = __canvas_2d;
     const canvasRealmOrigin = cfg.environmentOrigin === undefined ? ((__url_parse(cfg.url, null) || [])[8] || "null") : cfg.environmentOrigin;
-    delete g.__canvas_2d;
-    const bitmapNativeForCanvas = g.__image_bitmap_binding;
+    const bitmapNativeForCanvas = __image_bitmap_binding;
     let canvasAPI;
     const webglAPI = g.__trust_install_webgl(g, {
         Event,
@@ -20744,9 +20679,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // frontends present the bytes it fetched. A completed request's record
     // holds no pixels until a canvas, WebGL or ImageBitmap consumer reads them,
     // and records live in private weak slots so detached images are collectible.
-    const imageNative = g.__image_binding;
+    const imageNative = __image_binding;
     const imageSlots = imageNative("slots", new WeakMap());
-    delete g.__image_binding;
     const imageApply = Reflect.apply, imageGet = WeakMap.prototype.get, imageSet = WeakMap.prototype.set;
     const imageDelete = WeakMap.prototype.delete;
     const imageThen = Promise.prototype.then;
@@ -34232,8 +34166,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__NAVIGATOR_BEGIN__*/
     (function () {
         'use strict';
-        const g=globalThis, binding=g.__navigator_binding;
-        delete g.__navigator_binding;
+        const g=globalThis, binding=__navigator_binding;
         const slots=binding(new WeakMap()), apply=Reflect.apply;
         const weakGet=WeakMap.prototype.get, weakSet=WeakMap.prototype.set;
         const define=Object.defineProperty, setPrototype=Object.setPrototypeOf;
@@ -34482,8 +34415,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     /*__PERMISSIONS_BEGIN__*/
     (function () {
         "use strict";
-        const g = globalThis, binding = g.__permissions_binding, adapter = g.__feature_adapter;
-        delete g.__permissions_binding;
+        const g = globalThis, binding = __permissions_binding, adapter = g.__feature_adapter;
         const slots = binding("slots",new WeakMap());
         const apply = Reflect.apply, construct = Reflect.construct;
         const get = WeakMap.prototype.get, set = WeakMap.prototype.set;
@@ -35427,8 +35359,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // and #extensions-to-the-window-interface; Web IDL #js-attributes and
         // #Replaceable. Screen attributes are branded readonly prototype
         // getters. Window attributes have replaceable own accessors.
-        const binding = g.__screen_binding;
-        delete g.__screen_binding;
+        const binding = __screen_binding;
         const slots = binding(new WeakMap()), apply = Reflect.apply;
         const get = WeakMap.prototype.get, set = WeakMap.prototype.set;
         const define = Object.defineProperty, TypeErrorCtor = TypeError, round = Math.round;
@@ -35633,8 +35564,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // coordinates or iframe offsets. The host owns one client-window origin
     // shared by its nested browsing contexts, with zero for no exposed screen.
     (() => {
-        const coordinate = g.__window_screen_coordinate;
-        delete g.__window_screen_coordinate;
+        const coordinate = __window_screen_coordinate;
         const define = Object.defineProperty, TypeErrorCtor = TypeError;
         function receiver(value) {
             if (value === undefined || value === null) value = g;
@@ -35703,8 +35633,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // method borrowed from an iframe must still update its actual receiver,
     // even after the iframe supplying that method has been removed. Web IDL
     // #dfn-create-operation-function checks the receiver before conversions.
-    const historyBinding = g.__history_binding;
-    delete g.__history_binding;
+    const historyBinding = __history_binding;
     const historySlots = historyBinding("slots", new WeakMap());
     const historyGet = WeakMap.prototype.get.bind(historySlots);
     const historySet = WeakMap.prototype.set.bind(historySlots);
@@ -56657,8 +56586,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     (function (g) {
         const adapter = g.__port_adapter;
         delete g.__port_adapter;
-        const binding = g.__message_port_binding;
-        delete g.__message_port_binding;
+        const binding = __message_port_binding;
         const apply = Reflect.apply, weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
         const parse = JSON.parse, jsonStringify = JSON.stringify, define = Object.defineProperty;
         const own = Object.prototype.hasOwnProperty, keys = Object.keys, getOwn = Object.getOwnPropertyDescriptor;
@@ -58045,9 +57973,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const bytesToBase64 = RawBytes.prototype.toBase64, bytesFromBase64 = RawBytes.fromBase64;
         const bytesSet = RawBytes.prototype.set;
         const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
-        const imageSlots = typeof G.__image_data_slots === "function"
-            ? G.__image_data_slots(new WeakMap()) : new WeakMap();
-        delete G.__image_data_slots;
+        const imageSlots = typeof __image_data_slots === "function"
+            ? __image_data_slots(new WeakMap()) : new WeakMap();
         const BytePixels = Uint8ClampedArray, HalfPixels = Float16Array;
         const PlatformException = G.DOMException || Error;
         const QuotaError = G.QuotaExceededError;
@@ -58584,8 +58511,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #imagebitmap, #dom-createImageBitmap; local snapshot e5071a20.
         // Only private records contain pixel bytes. All public values are branded,
         // and the same Agent's Realms share the WeakMap through the native host.
-        const native = g.__image_bitmap_binding, adapter = g.__bitmap_adapter;
-        delete g.__image_bitmap_binding; delete g.__bitmap_adapter;
+        const native = __image_bitmap_binding, adapter = g.__bitmap_adapter;
+        delete g.__bitmap_adapter;
         const slots = native("slots", new WeakMap());
         const apply = Reflect.apply, weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
         const create = Object.create, define = Object.defineProperty, descriptor = Object.getOwnPropertyDescriptor;
@@ -61190,8 +61117,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const CompileError = makeError("CompileError");
     const LinkError = makeError("LinkError");
     const RuntimeError = makeError("RuntimeError");
-    const moduleBinding = g.__wasm_module_binding(new WeakMap());
-    delete g.__wasm_module_binding;
+    const moduleBinding = __wasm_module_binding(new WeakMap());
     const moduleSlots = moduleBinding[0], agentCluster = moduleBinding[1];
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const bufferSlice = ArrayBuffer.prototype.slice;
@@ -61342,8 +61268,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return address;
     }
-    const functionCache = g.__wasm_function_cache;
-    delete g.__wasm_function_cache;
+    const functionCache = __wasm_function_cache;
     function exportedFunction(funcId, arity) {
         let f = functionCache(funcId);
         if (f) return f;
@@ -62143,8 +62068,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
 // element/preload reporting and experimental navigation IDs remain separate.
 (function () {
     "use strict";
-    const g = globalThis, binding = g.__performance_binding, adapter = g.__performance_adapter;
-    delete g.__performance_binding;
+    const g = globalThis, binding = __performance_binding, adapter = g.__performance_adapter;
     delete g.__performance_adapter;
     const slots = binding(new WeakMap());
     const read = WeakMap.prototype.get.bind(slots), write = WeakMap.prototype.set.bind(slots);

@@ -2,7 +2,7 @@
 // WebGL 1.0 + Web IDL, official local snapshots 3b7a7538 and 8f18262.
 globalThis.__trust_install_webgl = function(g, adapter) {
     "use strict";
-    const native = g.__webgl; delete g.__webgl;
+    const native = __webgl;
     const apply = Reflect.apply, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     const slots = native(0,"slots",[],new WeakMap());
     const slot = native(0,"slotGetter",[]);

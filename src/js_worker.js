@@ -460,10 +460,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const MessageEvent = htmlEventsAPI.MessageEvent, ErrorEvent = htmlEventsAPI.ErrorEvent;
     const CloseEvent = htmlEventsAPI.CloseEvent;
     /*__HANDLER_NAMES_SHARED__*/
-    const policyCheck = g.__trusted_type_policy;
-    delete g.__trusted_type_policy;
-    const connectPolicy = g.__connect_policy;
-    delete g.__connect_policy;
+    const policyCheck = __trusted_type_policy;
+    const connectPolicy = __connect_policy;
     const ttAdapter = {
         slot: value => internalsApply(internalsWeakGet, internalSlotMap, [value]),
         required: () => policyCheck(null),
@@ -841,8 +839,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HR-Time #now-method / #dfn-coarsen-time: use the shared native monotonic
     // clock, independently of Date's integral milliseconds or author overrides.
     // HTML #run-a-worker records the origin before the worker prelude runs.
-    var perfClock = g.__clock_now, perfFloor = Math.floor;
-    delete g.__clock_now;
+    var perfClock = __clock_now, perfFloor = Math.floor;
     var perfOrigin = perfFloor((cfg.timeOrigin === undefined ? perfClock() : cfg.timeOrigin) * 10) / 10;
     var workerPerformance = Object.assign(new g.EventTarget(), {
         now: function () { return perfFloor(perfClock() * 10) / 10 - perfOrigin; },

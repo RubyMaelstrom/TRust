@@ -57478,6 +57478,43 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_captures_host_bindings_before_installing_public_globals() {
+        // ECMA-262 OrdinaryOwnPropertyKeys and OrdinaryDelete: the
+        // bootstrap's lexical references survive removal. Remaining
+        // string properties retain their original creation order.
+        let mut engine = configured_engine_before_prelude(
+            HostState::new(
+                Rc::new(RefCell::new(Dom::new())),
+                Rc::new(RealmClock::new()),
+            ),
+            DEFAULT_URL,
+        );
+        let source = crate::js::private_bootstrap(
+            r#"
+            globalThis.firstPublic = 1;
+            globalThis.probe = [
+                typeof __dom_create_element,
+                Object.hasOwn(globalThis, "__dom_create_element"),
+                Object.hasOwn(globalThis, "__clock_now"),
+                typeof __clock_now,
+            ].join("|");
+            globalThis.lastPublic = 2;
+        "#,
+        );
+        eval(&mut engine, &source, "host capture order").unwrap();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+            [probe, typeof __dom_create_element, typeof __clock_now,
+             Object.getOwnPropertyNames(globalThis).slice(-3).join(",")].join("|")
+        "#
+            ),
+            "function|false|false|function|undefined|undefined|firstPublic,probe,lastPublic"
+        );
+    }
+
+    #[test]
     fn host_bindings_and_platform_internals_are_unreachable_from_author_globals() {
         // HTML #origin and #windowproxy: author script receives only the Web-exposed global
         // surface. The TRust host boundary, the platform's control object/configuration and
