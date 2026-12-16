@@ -1,6 +1,8 @@
 //! The ordinary page actor can take the decoded navigation input directly.
-//! The experimental path excludes the legacy whole-source prefetch so that
-//! only requests admitted by the current tree builder are started here.
+//! Speculative parsing starts only from an actual pending parsing-blocking
+//! script. It cannot affect the tokenizer, element insertion or script order.
+
+mod speculative;
 
 use super::*;
 use crate::dom::html_parser::{
@@ -54,6 +56,7 @@ enum BlockingSheet {
 /// the actor and are reachable while author scripts and other tasks run.
 pub(in crate::trust_js_backend) struct BufferedParser {
     tree: DocumentParser,
+    speculation: speculative::Scanner,
     document: usize,
     child_context: Option<u64>,
     child_load_delays: Option<Arc<AtomicUsize>>,
@@ -132,6 +135,7 @@ impl BufferedParser {
         Self {
             arena,
             tree,
+            speculation: Default::default(),
             document,
             child_context,
             child_load_delays: child_context.map(|_| Arc::new(AtomicUsize::new(0))),
@@ -468,7 +472,7 @@ impl BufferedParser {
             match boundary {
                 Boundary::Effects => {}
                 Boundary::Script(node) => {
-                    self.prepare_script(ctx, node);
+                    self.prepare_script(ctx, node, input);
                     // A nested inline classic can run inside document.write.
                     // A pending external script (or a style-blocked classic)
                     // instead pauses all nested parsing until the stack unwinds.
@@ -774,7 +778,7 @@ impl BufferedParser {
         !sheets.is_empty()
     }
 
-    fn prepare_script(&self, ctx: &mut Ctx<'_>, node: usize) {
+    fn prepare_script(&self, ctx: &mut Ctx<'_>, node: usize, input: &BufferQueue) {
         let edited = self.tree.take_script_changed(node);
         let dom = host_dom(ctx);
         let initial_kind = {
@@ -851,6 +855,10 @@ impl BufferedParser {
             if defer || asynchronous {
                 return;
             }
+        }
+        if inline.is_none() && !self.stopped() {
+            self.speculation
+                .start(ctx, &self.tree, self.document, input);
         }
         let Some(state) = ctx.host_mut::<HostState>() else {
             return;
@@ -2007,7 +2015,7 @@ fn run_writer_step(
                         context,
                         "prepare writer script",
                         |ctx| {
-                            parser.prepare_script(ctx, node);
+                            parser.prepare_script(ctx, node, &parser.input);
                             Ok(())
                         },
                     );
@@ -2173,7 +2181,8 @@ fn drive(
                     checkpoint(page, "before parser script");
                 }
                 if !parser.stopped() {
-                    page.engine.scope(|ctx| parser.prepare_script(ctx, node));
+                    page.engine
+                        .scope(|ctx| parser.prepare_script(ctx, node, &parser.input));
                 }
             }
             if parser.stopped() {

@@ -386,6 +386,47 @@ where
         unsafe { (hook.call)(hook.data, step) }
     }
 
+    /// HTML #speculative-html-parsing. Snapshot the tree-construction
+    /// state at a script boundary into an independent sink. The embedder
+    /// maps every retained handle to its counterpart, or declines to
+    /// speculate if it cannot represent the state within its budget.
+    /// A speculative builder has no author callbacks. A fragment never
+    /// starts a speculative parser.
+    pub fn fork_for_speculation(
+        &self,
+        sink: Sink,
+        mut map: impl FnMut(&Handle) -> Option<Handle>,
+    ) -> Option<Self> {
+        if self.is_fragment() || !self.pending_table_text.try_borrow().ok()?.is_empty() {
+            return None;
+        }
+        let mut fork = TreeBuilder::new(sink, self.opts);
+        fork.mode.set(self.mode.get());
+        fork.orig_mode.set(self.orig_mode.get());
+        *fork.template_modes.get_mut() = self.template_modes.try_borrow().ok()?.clone();
+        fork.quirks_mode.set(self.quirks_mode.get());
+        for node in self.open_elems.try_borrow().ok()?.iter() {
+            fork.open_elems.get_mut().push(map(node)?);
+        }
+        for entry in self.active_formatting.try_borrow().ok()?.iter() {
+            fork.active_formatting.get_mut().push(match entry {
+                FormatEntry::Marker => FormatEntry::Marker,
+                FormatEntry::Element(node, tag) => FormatEntry::Element(map(node)?, tag.clone()),
+            });
+        }
+        if let Some(node) = self.head_elem.try_borrow().ok()?.as_ref() {
+            *fork.head_elem.get_mut() = Some(map(node)?);
+        }
+        if let Some(node) = self.form_elem.try_borrow().ok()?.as_ref() {
+            *fork.form_elem.get_mut() = Some(map(node)?);
+        }
+        fork.frameset_ok.set(self.frameset_ok.get());
+        fork.ignore_lf.set(self.ignore_lf.get());
+        fork.foster_parenting.set(self.foster_parenting.get());
+        fork.current_line.set(self.current_line.get());
+        Some(fork)
+    }
+
     /// Whether this handle is on the stack of open elements. Embedders
     /// processing HTML internal resource links must distinguish this
     /// from GC reachability via e.g. the list of active formatting elements.

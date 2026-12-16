@@ -2,6 +2,9 @@
 //! suspended at script end tags and after tokens that admit a resource.
 //! See WHATWG HTML c4aab9ee, #read-html and #parsing-main-incdata.
 
+mod speculative;
+pub(crate) use speculative::SpeculativeFetch;
+
 use super::xml::Token as XmlToken;
 use super::{Dom, NodeData, NodeId, Sink, html_parse_opts, sanitizer};
 use html5ever::interface::{NodeOrText, TreeSink};

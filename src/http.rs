@@ -2230,6 +2230,31 @@ impl PageCache {
         )
     }
 
+    /// HTML #speculative-html-parsing and Fetch #fetch-finale. A live
+    /// speculative fetch uses the same credentials, destination and
+    /// service-worker partition as a subsequent parser request and
+    /// contributes one timing entry, even if its consumer goes away.
+    pub(crate) fn speculate_element(
+        &self,
+        handle: &tokio::runtime::Handle,
+        request: Request,
+        client: &Url,
+        destination: &'static str,
+        credentials: Option<CredentialsMode>,
+        report: FetchTimingReporter,
+    ) {
+        let effective = request
+            .service_worker
+            .as_ref()
+            .and_then(|sw| sw.client_url(client));
+        let context = ResourceCacheContext::new(
+            effective.as_ref().unwrap_or(client),
+            destination,
+            credentials,
+        );
+        drop(self.fetch_request_reporting(handle, request, context, Some(report)));
+    }
+
     fn fetch_request_reporting(
         &self,
         handle: &tokio::runtime::Handle,

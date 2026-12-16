@@ -537,6 +537,7 @@ enum TrustJsHostTask {
     /// finished (`http::prefetch_page_scripts`).
     ParserResourceTiming {
         traversable: TraversableId,
+        context: Option<u64>,
         timing: TrustJsResourceTiming,
     },
     ImageDone {
@@ -7129,6 +7130,7 @@ mod desktop {
             Arc::new(move |timing| {
                 let _ = host_tasks.send(TrustJsHostTask::ParserResourceTiming {
                     traversable,
+                    context: None,
                     timing,
                 });
             });
@@ -18956,6 +18958,114 @@ mod desktop {
             })
             .await
             .expect("written scripts render timed out");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn parser_speculation_overlaps_once_and_preserves_execution_and_referrers() {
+            // HTML #speculative-html-parsing. Hold the first response
+            // until the later script has actually reached the server.
+            // This checks concurrency without comparing load durations.
+            for written in [false, true] {
+                let arrived = Arc::new(tokio::sync::Notify::new());
+                let server = crate::http::referer_server::Server::start_async(move |path| {
+                    let arrived = arrived.clone();
+                    async move {
+                        let (mime, text) = match path.as_str() {
+                            "/wait.js" => {
+                                let before = tokio::time::timeout(
+                                    Duration::from_secs(6),
+                                    arrived.notified(),
+                                )
+                                .await
+                                .is_ok();
+                                (
+                                    "text/javascript",
+                                    if before {
+                                        "order.push('first')"
+                                    } else {
+                                        "order.push('late')"
+                                    },
+                                )
+                            }
+                            "/assets/next.js" => {
+                                arrived.notify_one();
+                                ("text/javascript", "order.push('second')")
+                            }
+                            "/assets/color.css" => ("text/css", "output{color:rgb(15,77,9)}"),
+                            _ => ("text/plain", ""),
+                        };
+                        (mime.to_string(), String::new(), text.as_bytes().to_vec())
+                    }
+                })
+                .await;
+                let chunk = r#"<script src="/wait.js"></script>
+                    <meta name=referrer content="no-referrer">
+                    <base href="/assets/">
+                    <link rel=stylesheet href="color.css">
+                    <script src="next.js"></script>
+                    <template><script src="inert.js"></script></template>"#;
+                let source = if written {
+                    let input = serde_json::to_string(chunk).unwrap().replace("</", "<\\/");
+                    format!("<script>document.write({input})</script>")
+                } else {
+                    chunk.to_owned()
+                };
+                let html = format!(
+                    r#"<!doctype html><script>globalThis.order=[];</script>{source}
+                    <body><output>pending</output><script>
+                    window.onload=()=>{{
+                        const target=document.querySelector("output");
+                        const count=performance.getEntriesByType("resource").filter(e=>e.name.endsWith("/next.js")).length;
+                        target.textContent=order.join("+")+" "+getComputedStyle(target).color+" "+count;
+                    }}
+                    </script>"#
+                );
+                let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+                env.net = Some(tokio::runtime::Handle::current());
+                let (_handle, mut events) = spawn_buffered_navigation(
+                    html,
+                    env,
+                    crate::http::ParserRefresh {
+                        directive: None,
+                        allow_meta: true,
+                    },
+                );
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        match events.recv().await {
+                            Some(
+                                PageEvt::Updated { html, outcome }
+                                | PageEvt::Static { html, outcome },
+                            ) => {
+                                assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                                if html.contains("+second") {
+                                    assert!(
+                                        html.contains(">first+second rgb(15, 77, 9) 1</output>"),
+                                        "written={written} {html}"
+                                    );
+                                    break;
+                                }
+                            }
+                            Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                            Some(_) => {}
+                            None => panic!("lost parser completion"),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let mut log = server.log.lock().unwrap().clone();
+                log.sort();
+                assert_eq!(
+                    log,
+                    vec![
+                        ("/assets/color.css".to_owned(), None),
+                        ("/assets/next.js".to_owned(), None),
+                        ("/wait.js".to_owned(), Some(format!("{}/doc", server.base)))
+                    ],
+                    "written={written}"
+                );
+            }
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -32479,8 +32589,14 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 let _ = host_call_trust(cx, "styleImportsArrived", &[]);
             });
         }
-        TrustJsHostTask::ParserResourceTiming { timing, .. } => {
-            engine.scope(|cx| record_resource_timing_ref(cx, &timing));
+        TrustJsHostTask::ParserResourceTiming {
+            timing, context, ..
+        } => {
+            if let Some(context) = context {
+                record_resource_timing_in(engine, context, Some(timing))?;
+            } else {
+                engine.scope(|cx| record_resource_timing_ref(cx, &timing));
+            }
         }
         TrustJsHostTask::ImageDone {
             id,
