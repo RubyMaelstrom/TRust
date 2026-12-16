@@ -18485,6 +18485,60 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn parser_custom_element_checkpoint_precedes_validation_only_on_an_empty_stack() {
+            let html = r#"<!doctype html><output></output><script>
+                const log = [];
+                window.onerror = () => true;
+                customElements.define('x-check', class X extends HTMLElement {
+                    constructor() {
+                        super();
+                        log.push("ctor");
+                        Promise.resolve().then(() => {
+                            this.setAttribute('later', '');
+                            try {if (log.length > 2) document.open();} catch(e) {log.push(e.name);}
+                        });
+                    }
+                });
+                document.write('<x-check></x-check>');
+                const first = document.querySelector('x-check');
+                log.push(first.hasAttribute('later'));
+                </script><x-check></x-check><script>
+                const second = document.querySelectorAll('x-check')[1];
+                log.push(first.hasAttribute('later'), second instanceof HTMLUnknownElement,
+                         second.hasAttribute('later'));
+                document.querySelector('output').textContent=log.join('|')+'|done';
+                </script>"#;
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.into(),
+                PageEnv::bare(DEFAULT_URL),
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains("|done</output>") =>
+                        {
+                            return html;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("no parser result")
+            })
+            .await
+            .unwrap();
+            assert!(
+                result.contains(">ctor|false|ctor|InvalidStateError|true|true|false|done</output>"),
+                "{result}"
+            );
+        }
+
+        #[tokio::test]
         async fn parser_document_write_keeps_api_edits_out_of_the_trusted_script_value() {
             // HTML #parsing-main-incdata and Trusted Types #prepare-script-text.
             // Never run at the API append, nor bless it at the closing tag.

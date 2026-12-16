@@ -247,7 +247,7 @@ impl BufferedParser {
             .unwrap_or(0.0) as u8
     }
 
-    fn step(&self, ctx: &mut Ctx<'_>, input: &BufferQueue) -> Boundary {
+    fn step(&self, ctx: &mut Ctx<'_>, input: &BufferQueue, empty_stack: bool) -> Boundary {
         let kinds = Self::observed_mutations(ctx);
         self.tree.set_observer_kinds(kinds);
         let boundary = if kinds & PARSER_CUSTOM_ELEMENT != 0 {
@@ -257,7 +257,7 @@ impl BufferedParser {
                         placement,
                         name,
                         attrs,
-                    } => self.construct_parser_element(ctx, placement, name, attrs),
+                    } => self.construct_parser_element(ctx, placement, name, attrs, empty_stack),
                     ElementHookStep::AfterPlacement => {
                         // A successful declarative template never enters its
                         // parent, so the sink has no insertion to clear.
@@ -284,6 +284,7 @@ impl BufferedParser {
         placement: &ElementPlacement<usize>,
         name: &QualName,
         attrs: &[Attribute],
+        empty_stack: bool,
     ) -> Option<usize> {
         if name.ns != ns!(html) || self.aborted.get() {
             return None;
@@ -352,7 +353,7 @@ impl BufferedParser {
             // no author stack, before construction. Nested document.write
             // remains inside the calling script's stack.
             self.apply_effects(ctx);
-            if self.insertion_depth.get() == 0 {
+            if empty_stack && ctx.has_pending_jobs() {
                 let _ = ctx.run_microtasks_interruptible();
             }
             if self.aborted.get() {
@@ -378,12 +379,23 @@ impl BufferedParser {
                 .collect();
             let attrs = ctx.make_array(entries);
             let [doc, registry, local, is] = arguments;
-            let result = host_call_trust(
+            let mut result = host_call_trust(
                 ctx,
                 "constructParserDefinedElement",
-                &[doc, registry, local, is, attrs],
+                &[doc, registry, local, is, attrs, Value::Bool(empty_stack)],
             )
             .ok()?;
+            // Web IDL #construct-a-callback-function and HTML
+            // #clean-up-after-running-script: leave the JS call before
+            // the checkpoint. Validation of the constructor's return
+            // value and each subsequent attribute callback resume here.
+            // The throw-on-dynamic-markup-insertion counter is still up.
+            while empty_stack && result.is_callable() {
+                if ctx.has_pending_jobs() {
+                    let _ = ctx.run_microtasks_interruptible();
+                }
+                result = ctx.invoke(result, Value::Undefined, &[]).ok()?;
+            }
             Some(result.as_num_opt()? as usize)
         })();
         let _ = host_call_trust(
@@ -420,7 +432,7 @@ impl BufferedParser {
         };
         input.push_back(text);
         while !self.aborted.get() && self.blocked.borrow().is_none() {
-            let boundary = self.step(ctx, input);
+            let boundary = self.step(ctx, input, false);
             match boundary {
                 Boundary::Effects => {}
                 Boundary::Script(node) => {
@@ -1829,7 +1841,7 @@ fn run_writer_turn(page: &mut TrustJsPage, parser: Rc<BufferedParser>, turn: Res
                     // boundary. Bound unusually resource-heavy turns so
                     // input and repaint work can still make progress.
                     for _ in 0..256 {
-                        boundary = parser.step(ctx, &parser.input);
+                        boundary = parser.step(ctx, &parser.input, true);
                         if !matches!(boundary, Boundary::Effects) || parser.stopped() {
                             break;
                         }
@@ -2007,7 +2019,9 @@ fn drive(
             }
             parser.restore_written_input();
         } else {
-            let boundary = page.engine.scope(|ctx| parser.step(ctx, &parser.input));
+            let boundary = page
+                .engine
+                .scope(|ctx| parser.step(ctx, &parser.input, true));
             if let Boundary::Script(node) = boundary {
                 // HTML "in text" script end tag performs the checkpoint
                 // before preparing the next script when no script is running.

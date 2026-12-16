@@ -24390,13 +24390,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     // DOM #concept-create-element: an autonomous constructor produces the
     // element's identity, and a failed attempt needs a separate fallback.
-    function constructAutonomous(docId, document, registry, name, definition, prefix = null) {
+    function constructAutonomous(docId, document, registry, name, definition, prefix = null, suspend = false) {
         const ctor = definition.ctor;
         const previous = activeConstructorRegistries.get(ctor) || null;
         let element;
         activeConstructorRegistries.set(ctor, registry);
+        let failure = null;
+        try { element = reflectConstruct(ctor, []); }
+        catch (error) { failure = {error}; }
+        if (suspend) return () => finishAutonomous(docId, document, registry, name, prefix,
+            ctor, previous, element, failure);
+        return finishAutonomous(docId, document, registry, name, prefix, ctor, previous, element, failure);
+    }
+    function finishAutonomous(docId, document, registry, name, prefix, ctor, previous, element, failure) {
         try {
-            element = reflectConstruct(ctor, []);
+            if (failure) throw failure.error;
             const node = elementIdentity(element);
             const local = htmlElementName(element);
             if (!local) throw new TypeError("The custom element constructor must return an HTMLElement");
@@ -24429,13 +24437,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return element;
     }
-    trust.constructParserDefinedElement = function (docId, registryNumber, name, is, attrs) {
+    trust.constructParserDefinedElement = function (docId, registryNumber, name, is, attrs, emptyStack) {
         const document = wrap(docId);
         const registry = registryFromCode(registryNumber, document);
         const definition = lookupRegistryDefinition(registry, HTML_NS, name, is);
         if (!definition) return null;
         const customized = definition.localName !== definition.name;
-        let element;
+        let element, resume;
         if (customized) {
             // DOM #concept-create-element creates the built-in interface
             // first. The is value is internal until the parser adds the
@@ -24443,11 +24451,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             element = wrap(__dom_create_element(name, docId));
             setElementIsValue(element, is);
             setCreatedElementRegistry(element, registry, registry === documentRegistry(document));
-            upgradeElement(element, definition, registry, true);
+            resume = upgradeElement(element, definition, registry, true, emptyStack);
         } else {
-            element = constructAutonomous(docId, document, registry, name, definition);
+            const result = constructAutonomous(docId, document, registry, name, definition, null, emptyStack);
+            if (emptyStack) resume = result;
+            else element = result;
         }
 
+        // No JavaScript execution context may remain on the stack at
+        // a parser checkpoint. Return a private continuation to the host.
+        // Inside a nested write, the outer script stays on the stack.
+        if (emptyStack) return () => finishParserElement(resume(), attrs, name, customized, true);
+        return finishParserElement(element, attrs, name, customized, false);
+    };
+    function finishParserElement(element, attrs, name, customized, emptyStack) {
         // Append all source attributes while the creation reaction queue is
         // active. Attribute callbacks observe the complete list, detached.
         const id = elementIdentity(element);
@@ -24460,13 +24477,33 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (ns === null && local.length >= 2 && local[0] === "o" && local[1] === "n")
                 eventHandlerAttributeChanged(element, local, null, value);
         }
-        invokeParserAttributeReactions(element, attrs);
+        const reactions = parserAttributeReactions(element, attrs);
+        if (reactions) {
+            const slots = internalsFor(element);
+            slots.ceReactionQueue = reactions;
+            if (emptyStack) {
+                const next = () => {
+                    if (reactions.head !== null) {
+                        invokeElementReactions(element, reactions, true);
+                        return next;
+                    }
+                    slots.ceReactionQueue = undefined;
+                    return finishParserControl(element, id, name, customized);
+                };
+                return next();
+            }
+            try { invokeElementReactions(element, reactions); }
+            finally { slots.ceReactionQueue = undefined; }
+        }
+        return finishParserControl(element, id, name, customized);
+    }
+    function finishParserControl(element, id, name, customized) {
         // HTML #create-an-element-for-the-token resets a built-in control
         // after the source attribute reactions, before actual insertion.
         if (customized && (name === "input" || name === "select" || name === "textarea" || name === "output"))
             resetControl(element);
         return id;
-    };
+    }
     // HTML #prepare-content-patching. A removal can run author code
     // (e.g. pagehide). Re-read each node's current parent at its turn.
     trust.parserPatchRemove = function (ids) {
@@ -24506,16 +24543,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         else queue.tail.next = reaction;
         queue.tail = reaction;
     }
-    function invokeElementReactions(element, queue) {
+    function invokeElementReactions(element, queue, single = false) {
         while (queue.head !== null) {
             const reaction = queue.head;
             queue.head = reaction.next;
             if (queue.head === null) queue.tail = null;
             try { messageApply(reaction.callback, element, reaction.args); }
             catch (error) { reportCustomException(reaction.callback, error, reaction.callbackName); }
+            if (single) return;
         }
     }
-    function invokeParserAttributeReactions(element, attrs) {
+    function parserAttributeReactions(element, attrs) {
         const slots = internalsOf(element);
         const definition = slots.ceDefinition;
         const callback = definition?.callbacks.attributeChangedCallback;
@@ -24527,10 +24565,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (definition.observedAttributes.has(attr[2]))
                 enqueueElementReaction(queue, callbackName, callback, [attr[2], null, attr[3], attr[0]]);
         }
-        if (queue.head === null) return;
-        slots.ceReactionQueue = queue;
-        try { invokeElementReactions(element, queue); }
-        finally { slots.ceReactionQueue = undefined; }
+        if (queue.head !== null) return queue;
     }
     // HTML #invoke-custom-element-reactions. The element queue belongs
     // to the operation, while each element keeps one FIFO across nested
@@ -24630,7 +24665,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // constructor succeeds; one that throws leaves the element failed and
     // empties those reactions. The element's registry is the constructor's
     // active registry while it runs (steps 8–9 and the cleanup steps).
-    function upgradeElement(el, definition, registry = elementRegistry(el), parserCreation = false) {
+    function upgradeElement(el, definition, registry = elementRegistry(el), parserCreation = false, suspend = false) {
         const internals = internalsFor(el);
         if (internals.ceUpgraded || internals.ceFailed) return;
         internals.ceDefinition = definition;
@@ -24662,16 +24697,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const result = parserCreation ? reflectConstruct(ctor, []) : Reflect.construct(ctor, []);
             if (result !== el) throw new TypeError("The custom element constructor did not produce the upgraded element");
         } catch (e) { failure = { error: e }; }
-        finally {
-            if (hadPrevious && previous !== null) activeConstructorRegistries.set(ctor, previous);
-            else activeConstructorRegistries.delete(ctor);
-            definition.constructionStack.pop();
-            internals.ceConstructing = false;
-        }
+        if (suspend) return () => finishUpgrade(el, definition, internals, ctor, hadPrevious, previous,
+            failure, changed, connected);
+        return finishUpgrade(el, definition, internals, ctor, hadPrevious, previous, failure, changed, connected);
+    }
+    function finishUpgrade(el, definition, internals, ctor, hadPrevious, previous, failure, changed, connected) {
+        if (hadPrevious && previous !== null) activeConstructorRegistries.set(ctor, previous);
+        else activeConstructorRegistries.delete(ctor);
+        definition.constructionStack.pop();
+        internals.ceConstructing = false;
         if (failure) {
             internals.ceDefinition = null;
             reportCustomException(ctor, failure.error, "custom element ctor");
-            return;
+            return el;
         }
         internals.ceFailed = false;
         internals.ceUpgraded = true;
@@ -24683,6 +24721,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ceInvoke(el, "attributeChangedCallback", [name, null, value, namespace]);
         if (connected) ceInvoke(el, "connectedCallback", []);
         if (isFormAssociatedCustomElement(el)) faceUpgraded(el);
+        return el;
     }
     // `ceConnected` records that a connected custom element received its
     // connected reaction, whether or not it defines connectedCallback, so its
