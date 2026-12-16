@@ -16,7 +16,79 @@ use url::{Origin, Url};
 pub(crate) struct RequestPolicy {
     pub(crate) origin: Origin,
     pub(crate) lists: Vec<ContentPolicy>,
-    pub(crate) connection: Option<Connection>,
+    pub(crate) target: Target,
+}
+
+#[derive(Debug)]
+pub(crate) enum Target {
+    Script,
+    Connection(Connection),
+    Resource(Box<Resource>),
+}
+
+/// CSP3 #effective-directive-for-a-request and #directive-fallback-list.
+/// Fetch checks the client policy before caches and on each redirect. The
+/// report goes to the initial client even if a request finishes off-thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Directive {
+    Image,
+    Style,
+    Font,
+    Media,
+    Connect,
+}
+
+impl Directive {
+    pub(crate) fn for_destination(destination: &str) -> Option<Self> {
+        Some(match destination {
+            "image" => Self::Image,
+            "style" => Self::Style,
+            "font" => Self::Font,
+            "audio" | "video" | "track" => Self::Media,
+            "" => Self::Connect,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Image => "img-src",
+            Self::Style => "style-src-elem",
+            Self::Font => "font-src",
+            Self::Media => "media-src",
+            Self::Connect => "connect-src",
+        }
+    }
+
+    fn sources(self, policy: &ContentPolicy) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+        policy
+            .directive_tokens(self.name())
+            .or_else(|| {
+                if self == Self::Style {
+                    policy.directive_tokens("style-src")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| policy.directive_tokens("default-src"))
+    }
+}
+
+pub(crate) type Reporter = Box<dyn Fn(&str, Directive, &ContentPolicy) + Send + Sync>;
+
+pub(crate) struct Resource {
+    directive: Directive,
+    initial: String,
+    report: Option<Reporter>,
+    reported: Mutex<Vec<usize>>,
+}
+
+impl std::fmt::Debug for Resource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resource")
+            .field("directive", &self.directive)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -26,12 +98,73 @@ pub(crate) struct Connection {
 }
 
 impl RequestPolicy {
+    pub(crate) fn resource(
+        origin: Origin,
+        policies: &[ContentPolicy],
+        directive: Directive,
+        nonce: &str,
+        initial: &str,
+        report: Option<Reporter>,
+    ) -> Option<Self> {
+        let lists: Vec<_> = policies
+            .iter()
+            .filter(|p| {
+                let Some(mut sources) = directive.sources(p) else {
+                    return false;
+                };
+                // CSP3 #style-src-elem-pre-request and post-request. A
+                // matching nonce permits the request independently of its URL.
+                directive != Directive::Style
+                    || nonce.is_empty()
+                    || !sources.any(|s| {
+                        nonce_or_hash(s).is_some_and(|(kind, value)| {
+                            kind.eq_ignore_ascii_case("nonce") && value == nonce
+                        })
+                    })
+            })
+            .cloned()
+            .collect();
+        (!lists.is_empty()).then(|| Self {
+            origin,
+            lists,
+            target: Target::Resource(Box::new(Resource {
+                directive,
+                initial: initial.to_owned(),
+                report,
+                reported: Mutex::default(),
+            })),
+        })
+    }
+
     pub(crate) fn permits(&self, url: &Url, redirected: bool) -> bool {
-        let Some(connect) = &self.connection else {
-            return self
-                .lists
-                .iter()
-                .all(|p| p.report_only || p.permits_script_url(url, &self.origin, redirected));
+        let connect = match &self.target {
+            Target::Script => {
+                return self
+                    .lists
+                    .iter()
+                    .all(|p| p.report_only || p.permits_script_url(url, &self.origin, redirected));
+            }
+            Target::Resource(resource) => {
+                let mut allowed = true;
+                for (index, policy) in self.lists.iter().enumerate() {
+                    if policy.permits_resource(resource.directive, url, &self.origin, redirected) {
+                        continue;
+                    }
+                    allowed &= policy.report_only;
+                    if let Some(report) = &resource.report {
+                        // A response check can encounter the same violation
+                        // the request already reported (including a preload).
+                        let mut sent = resource.reported.lock().unwrap_or_else(|e| e.into_inner());
+                        if !sent.contains(&index) {
+                            sent.push(index);
+                            drop(sent);
+                            report(&resource.initial, resource.directive, policy);
+                        }
+                    }
+                }
+                return allowed;
+            }
+            Target::Connection(connect) => connect,
         };
         let mut allowed = true;
         for (index, policy) in self.lists.iter().enumerate() {
@@ -52,7 +185,9 @@ impl RequestPolicy {
     }
 
     pub(crate) fn take_reports(&self) -> Option<(&str, Vec<&ContentPolicy>)> {
-        let connect = self.connection.as_ref()?;
+        let Target::Connection(connect) = &self.target else {
+            return None;
+        };
         let mut slots = connect.violations.lock().unwrap_or_else(|e| e.into_inner());
         if slots.is_empty() {
             return None;
@@ -149,6 +284,18 @@ fn hash_matches(kind: &str, expected: &str, body: &str) -> bool {
 }
 
 impl ContentPolicy {
+    pub(crate) fn permits_resource(
+        &self,
+        directive: Directive,
+        url: &Url,
+        origin: &Origin,
+        redirected: bool,
+    ) -> bool {
+        directive.sources(self).is_none_or(|mut list| {
+            list.any(|word| url_source_matches(word, url, origin, redirected))
+        })
+    }
+
     pub(crate) fn report_sample(&self, behavior: Behavior) -> bool {
         sources(&self.text, behavior == Behavior::Attribute)
             .is_some_and(|mut list| list.any(|token| token.eq_ignore_ascii_case("'report-sample'")))
@@ -304,11 +451,7 @@ impl ContentPolicy {
     /// CSP3 #directive-connect-src (pre/post request checks). The
     /// default directive participates only if connect-src is absent.
     pub(crate) fn permits_connection(&self, url: &Url, origin: &Origin, redirected: bool) -> bool {
-        self.directive_tokens("connect-src")
-            .or_else(|| self.directive_tokens("default-src"))
-            .is_none_or(|mut list| {
-                list.any(|word| url_source_matches(word, url, origin, redirected))
-            })
+        self.permits_resource(Directive::Connect, url, origin, redirected)
     }
 
     pub(crate) fn requires_trusted_types(&self) -> bool {
@@ -367,13 +510,88 @@ mod tests {
     }
 
     #[test]
+    fn subresource_policy_uses_directive_precedence_nonce_and_initial_url_on_redirects() {
+        use std::sync::Arc;
+        let initial = Url::parse("https://a.test/assets/open").unwrap();
+        let origin = initial.origin();
+        let policies = ContentPolicy::headers(&[
+            ("content-security-policy".into(),
+            "default-src 'none'; img-src https://a.test/assets/; img-src *; style-src 'none'; style-src-elem 'nonce-good'".into()),
+            ("content-security-policy-report-only".into(), "img-src 'none'".into()),
+        ]);
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let out = logs.clone();
+        let check = RequestPolicy::resource(
+            origin.clone(),
+            &policies,
+            Directive::Image,
+            "good",
+            initial.as_str(),
+            Some(Box::new(move |url, directive, policy| {
+                out.lock()
+                    .unwrap()
+                    .push((url.to_owned(), directive.name(), policy.report_only))
+            })),
+        )
+        .unwrap();
+        assert!(check.permits(&initial, false));
+        assert!(check.permits(&initial, true));
+        assert!(check.permits(&initial.join("/elsewhere").unwrap(), true));
+        assert!(!check.permits(&Url::parse("https://b.test/secret").unwrap(), true));
+        assert_eq!(
+            *logs.lock().unwrap(),
+            [
+                (initial.to_string(), "img-src", true),
+                (initial.to_string(), "img-src", false)
+            ]
+        );
+        assert!(
+            RequestPolicy::resource(
+                origin.clone(),
+                &policies,
+                Directive::Style,
+                "good",
+                initial.as_str(),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            !RequestPolicy::resource(
+                origin.clone(),
+                &policies,
+                Directive::Style,
+                "GOOD",
+                initial.as_str(),
+                None
+            )
+            .unwrap()
+            .permits(&initial, false)
+        );
+        for dest in ["font", "video", ""] {
+            assert!(
+                !RequestPolicy::resource(
+                    origin.clone(),
+                    &policies,
+                    Directive::for_destination(dest).unwrap(),
+                    "good",
+                    initial.as_str(),
+                    None
+                )
+                .unwrap()
+                .permits(&initial, false)
+            );
+        }
+    }
+
+    #[test]
     fn connection_policy_redirect_reports_only_initial_url_and_follows_disposition() {
         let mut p = policy("connect-src 'self'");
         p.report_only = true;
         let mut check = RequestPolicy {
             origin: Url::parse("https://a.test").unwrap().origin(),
             lists: vec![p],
-            connection: Some(Connection {
+            target: Target::Connection(Connection {
                 initial: "https://a.test/begin".into(),
                 violations: Mutex::default(),
             }),
@@ -494,7 +712,7 @@ mod tests {
         let origin = Url::parse("https://example.test/").unwrap().origin();
         let p = RequestPolicy {
             origin,
-            connection: None,
+            target: Target::Script,
             lists: vec![policy("default-src https://cdn.test/lib/")],
         };
         assert!(p.permits(&Url::parse("https://cdn.test/lib/j.js").unwrap(), false));

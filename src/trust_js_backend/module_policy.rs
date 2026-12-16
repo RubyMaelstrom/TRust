@@ -186,7 +186,7 @@ impl Fetch {
             Arc::new(RequestPolicy {
                 origin: p.origin.clone(),
                 lists: redirects,
-                connection: None,
+                target: crate::http::script_policy::Target::Script,
             })
         }))
     }

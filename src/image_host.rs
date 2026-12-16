@@ -169,6 +169,7 @@ pub(super) fn document_request<'s>(
     referrer_policy: Option<crate::referrer_policy::ReferrerPolicy>,
 ) -> Option<(SharedImageFetch, ImageJoin, tokio::runtime::Handle)> {
     let client = super::request_context_url(ctx, context);
+    let guard = super::resource_policy(ctx, context, "image", source, "");
     let restricted = super::cookie_context_for_id(ctx, context).cross_site_ancestor;
     let state = ctx.host_mut::<HostState>().expect("image host");
     let origin = super::request_origin_for_context(state, context, &client);
@@ -234,6 +235,15 @@ pub(super) fn document_request<'s>(
             .as_ref()
             .is_some_and(|cookies| cookies.cross_site_ancestor),
     };
+    // Fetch #main-fetch and CSP3 #img-src-pre-request come before
+    // consulting a preload or the document's image store.
+    if let Some(guard) = &guard {
+        if !guard.permits(&request.url, false) {
+            store.refuse(key, context);
+            return None;
+        }
+        request.web.request_policy = Some(guard.clone());
+    }
     // HTML #consume-a-preloaded-resource: a no-CORS image may use the bytes of
     // a matching `<link rel=preload as=image>`, retaining taint through every
     // redirect hop. A raw page-cache entry cannot authorize a CORS image.
@@ -247,17 +257,19 @@ pub(super) fn document_request<'s>(
         )
     {
         let (fetch, join) = store.adopt(key, context, speculative, async move {
-            preloaded
-                .await
-                .map(|response| {
-                    Arc::new(crate::page_images::FetchedImage::new(
-                        response.status,
-                        Arc::from(response.body.as_slice()),
-                        response.url_list.clone(),
-                        response.timing.clone(),
-                    ))
-                })
-                .map_err(|()| ImageFailure::Network(None))
+            let response = preloaded.await.map_err(|()| ImageFailure::Network(None))?;
+            if let Some(guard) = &guard
+                && let Some(url) = response.url_list.last()
+                && !guard.permits(url, response.url_list.len() > 1)
+            {
+                return Err(ImageFailure::Refused);
+            }
+            Ok(Arc::new(crate::page_images::FetchedImage::new(
+                response.status,
+                Arc::from(response.body.as_slice()),
+                response.url_list.clone(),
+                response.timing.clone(),
+            )))
         });
         // The preload reported its own fetch; each consumer's load is a
         // memory-cache load with its own lifetime.
@@ -373,6 +385,15 @@ pub(super) fn call<'s>(
     let navigation = args
         .get(2)
         .and_then(|value| ctx.buffer_source_bytes(value, true));
+    // Local scheme fetches never enter the HTTP image pipeline.
+    if navigation.is_none()
+        && (selected.source.starts_with("data:") || selected.source.starts_with("blob:"))
+        && let Some(guard) = super::resource_policy(ctx, context, "image", &selected.source, "")
+        && url::Url::parse(&selected.source).is_ok_and(|url| !guard.permits(&url, false))
+    {
+        ctx.invoke(resolve, Value::Undefined, &[Value::Null])?;
+        return Ok(promise);
+    }
     let state = ctx.host_mut::<HostState>().expect("image host");
     let inline = if let Some(bytes) = navigation {
         let clean = selected.source.starts_with("data:")

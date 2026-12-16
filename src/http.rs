@@ -3715,6 +3715,20 @@ async fn fetch_redirecting_inner(
                     .any(|(name, _)| name.eq_ignore_ascii_case("location"))
         {
             let mut response = response;
+            // Fetch #main-fetch, CSP3 #should-block-response. A service
+            // worker can supply a different response URL without an HTTP
+            // redirect. A synthetic response inherits the requested URL.
+            if from_service_worker
+                && let Some(check) = &request.web.request_policy
+                && let Some(url) = response.internal.as_ref().and_then(|r| r.url_list.last())
+                && url != &request.url
+                && !check.permits(url, redirect_count != 0)
+            {
+                return Err(TimedFetchError::network(
+                    "Response blocked by Content Security Policy".into(),
+                    navigation_start,
+                ));
+            }
             if let Some(timing) = response.timing.as_mut() {
                 timing.resource_timing_allowed = timing_allowed;
                 let opaque_origin = client.as_ref().is_none_or(|client| {

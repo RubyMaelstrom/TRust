@@ -43428,7 +43428,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return reportPolicy(__trusted_type_policy(nodeIds.get(g.document),name,duplicate),name,sink,source,sourceFile,lineNumber,columnNumber);
         }
     };
-    trust.reportConnection = (policies,url) => reportPolicy(policies,undefined,"",url);
+    trust.reportConnection = (policies,url,directive) => reportPolicy(policies,undefined,directive || "connect-src",url);
     function connectBlocked(url) {
         return reportPolicy(__connect_policy(nodeIds.get(g.document),url),undefined,"",url);
     }
@@ -43439,7 +43439,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             let blocked = false;
             const documentURI = reportURL(documentURLs.get(doc));
             const referrer = reportURL(documentReferrers.get(doc));
-            const directive = name === false ? "script-src" : name === undefined ? "connect-src" : name === null ? "require-trusted-types-for" : "trusted-types";
+            const directive = name === false ? "script-src" : name === undefined ? sink || "connect-src" : name === null ? "require-trusted-types-for" : "trusted-types";
             const excerpt = name === undefined ? "" : name === null ? sink + "|" + source.slice(0,40)
                 : name === false ? source.slice(0,40) : name.slice(0,40);
             for (let i=0; i<policies.length; ++i) {

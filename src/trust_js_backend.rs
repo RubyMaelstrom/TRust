@@ -627,6 +627,12 @@ enum TrustJsHostTask {
         external: bool,
         child_load_delay: Option<desktop::ChildLoadDelay>,
     },
+    ResourceViolation {
+        context: u64,
+        url: String,
+        directive: &'static str,
+        policy: crate::http::embedding::ContentPolicy,
+    },
     ModuleViolation {
         context: u64,
         url: String,
@@ -16690,6 +16696,80 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn image_policy_checks_preloads_local_schemes_and_headers_before_loading() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("image/png".into(), String::new(), crate::img::red_png())
+            })
+            .await;
+            let html = r#"<!doctype html><head>
+                <script>
+                const events = [], requests = [];
+                function update() {
+                    const out = document.querySelector("output");
+                    if(out) out.textContent = events.slice().sort().join(",") + "|" + requests.slice().sort().join(",");
+                }
+                onsecuritypolicyviolation = e => {
+                    if(e.target !== document || !e.isTrusted || !e.bubbles || !e.composed) throw Error("policy event");
+                    events.push(e.effectiveDirective+"-"+e.disposition+"-"+e.blockedURI.split("/").pop());
+                    update();
+                };
+                </script></head><body><button>keep</button><output></output><script>
+                const preload = document.createElement('link');
+                preload.rel="preload";preload.as="image";preload.href="/blocked.png";
+                preload.onerror=()=>{ requests.push("link");update() };
+                document.head.append(preload);
+                for(const [name,src] of [["remote","/other.png"],["inline","data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="],["ok","/ok.png"]]){
+                    const image=new Image();
+                    image.onerror=()=>{requests.push("error-"+name); update()};
+                    image.onload=()=>{requests.push("loaded-"+name); update()};
+                    image.src=src;
+                }
+                </script>"#;
+            // CSP3 #match-host-part only matches domain hosts. Exercise
+            // a path expression over the loopback server by its DNS name.
+            let base = server.base.replace("127.0.0.1", "localhost");
+            let mut env = PageEnv::bare(&format!("{base}/doc"));
+            env.net = Some(tokio::runtime::Handle::current());
+            env.content_policies = crate::http::embedding::ContentPolicy::headers(&[
+                (
+                    "content-security-policy".into(),
+                    format!("img-src {base}/ok.png"),
+                ),
+                (
+                    "content-security-policy-report-only".into(),
+                    "img-src data:".into(),
+                ),
+            ]);
+            let (_handle, mut events) = spawn_buffered_navigation(
+                html.to_owned(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let mut latest = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(12),async {
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated{html,outcome}|PageEvt::Static{html,outcome})=>{
+                            assert!(outcome.errors.is_empty(),"{:?}", outcome.errors);
+                            latest=html;
+                            if latest.contains(">img-src-enforce-blocked.png,img-src-enforce-data,img-src-enforce-other.png,img-src-report-blocked.png,img-src-report-ok.png,img-src-report-other.png|error-inline,error-remote,link,loaded-ok</output>") {break}
+                        }
+                        Some(PageEvt::Trouble(errors))=>panic!("{errors:?}"),
+                        Some(_)=>{},
+                        None=>panic!("missing policy completion: {latest}"),
+                    }
+                }
+            }).await;
+            assert!(result.is_ok(), "{latest}");
+            let log = server.log.lock().unwrap();
+            assert_eq!(log.len(), 1, "{log:?}");
+            assert_eq!(log[0].0, "/ok.png");
+        }
+
+        #[tokio::test]
         async fn document_image_request_completes_and_delivers_load() {
             // WHATWG HTML §4.8.4 makes `complete` reflect the current image
             // request, while the successful request's `load` event is queued
@@ -24181,10 +24261,12 @@ fn request_web_options<'s>(
             Some(Arc::new(crate::http::script_policy::RequestPolicy {
                 origin: policy_self_origin(state, context),
                 lists,
-                connection: Some(crate::http::script_policy::Connection {
-                    initial: args.first()?.as_text()?.to_string(),
-                    violations: Default::default(),
-                }),
+                target: crate::http::script_policy::Target::Connection(
+                    crate::http::script_policy::Connection {
+                        initial: args.first()?.as_text()?.to_string(),
+                        violations: Default::default(),
+                    },
+                ),
             }))
         })
     } else {
@@ -27519,6 +27601,24 @@ fn host_preload_link<'s>(
     }) else {
         return Ok(Value::Undefined);
     };
+    let guard = {
+        let dom = host_dom(ctx);
+        let dom = dom.borrow();
+        let calling = ctx.host_job_context();
+        let context = ctx
+            .host_mut::<HostState>()
+            .and_then(|state| node_window_context(state, &dom, node_id))
+            .unwrap_or(calling);
+        let guard = resource_policy(ctx, context, destination, &href, dom.script_nonce(node_id));
+        if let Some(check) = &guard
+            && url::Url::parse(&href).is_ok_and(|url| !check.permits(&url, false))
+        {
+            drop(dom);
+            queue_resource_error(ctx, node_id, TrustJsResourceKind::Preload, href);
+            return Ok(Value::Undefined);
+        }
+        guard
+    };
     let local = href.trim_start();
     if local.starts_with("data:") || local.starts_with("blob:") {
         let result = if local.starts_with("data:") {
@@ -27543,6 +27643,8 @@ fn host_preload_link<'s>(
         |mut request| {
             if destination == "script" {
                 attach_script_policy(ctx, node_id, false, &mut request);
+            } else {
+                request.web.request_policy = guard;
             }
             spawn_preload_fetch(ctx, node_id, destination, request)
         },
@@ -27822,10 +27924,21 @@ fn spawn_preload_fetch<'s>(
     else {
         return false;
     };
+    let guard = request.web.request_policy.clone();
     let (shared, preloaded) =
         cache.preload_resource(&handle, request, &client, destination, credentials);
     cache.spawn(&handle, async move {
         let (result, timing) = match shared.await {
+            Ok(response)
+                if guard.as_ref().is_some_and(|guard| {
+                    response
+                        .url_list
+                        .last()
+                        .is_some_and(|url| !guard.permits(url, response.url_list.len() > 1))
+                }) =>
+            {
+                (None, None)
+            }
             Ok(response) => {
                 // Resource Timing: a preload that started the fetch reports it
                 // with the `link` initiator type; its consumer reports none.
@@ -28469,6 +28582,39 @@ fn environment_policies(
     dom.content_policies(doc).to_vec()
 }
 
+/// Snapshot Fetch's policy container before contacting a cache, a
+/// service worker, or the network. No VM values cross to fetching tasks.
+fn resource_policy(
+    ctx: &mut Ctx<'_>,
+    context: u64,
+    destination: &str,
+    url: &str,
+    nonce: &str,
+) -> Option<Arc<crate::http::script_policy::RequestPolicy>> {
+    use crate::http::script_policy::{Directive, Reporter, RequestPolicy};
+    let directive = Directive::for_destination(destination)?;
+    let state = ctx.host_mut::<HostState>()?;
+    let dom = state.dom.clone();
+    let dom = dom.borrow();
+    let document = window_document(state, &dom, context)?;
+    let policies = dom.content_policies(document);
+    if policies.is_empty() {
+        return None;
+    }
+    let origin = policy_self_origin(state, context);
+    let report = state.task_events.clone().map(|events| -> Reporter {
+        Box::new(move |url, directive, policy| {
+            let _ = events.send(TrustJsHostTask::ResourceViolation {
+                context,
+                url: url.to_owned(),
+                directive: directive.name(),
+                policy: policy.clone(),
+            });
+        })
+    });
+    RequestPolicy::resource(origin, policies, directive, nonce, url, report).map(Arc::new)
+}
+
 /// Fetch #main-fetch, CSP3 #connect-src-pre-request and WebSockets
 /// #concept-websocket-establish. Return only the policies which produced
 /// violations, for the relevant global's policy violation task.
@@ -28748,7 +28894,7 @@ fn attach_script_policy(
     request.web.request_policy = Some(std::sync::Arc::new(RequestPolicy {
         origin,
         lists,
-        connection: None,
+        target: crate::http::script_policy::Target::Script,
     }));
 }
 
@@ -32299,6 +32445,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         | TrustJsHostTask::CookieChanges { context, .. }
         | TrustJsHostTask::DocumentImageDone { context, .. }
         | TrustJsHostTask::DynamicModuleStart { context, .. }
+        | TrustJsHostTask::ResourceViolation { context, .. }
         | TrustJsHostTask::ModuleViolation { context, .. }
         | TrustJsHostTask::DynamicModule { context, .. }
         | TrustJsHostTask::AbortDocument { context } => *context,
@@ -32836,6 +32983,21 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     }
                 }
             }
+        }
+        TrustJsHostTask::ResourceViolation {
+            context,
+            url,
+            directive,
+            policy,
+        } => {
+            run_in_context_realm(engine, context, "resource policy violation", move |ctx| {
+                let policies =
+                    ctx.string(serde_json::to_string(&[policy]).expect("serializable policy"));
+                let url = ctx.string(url);
+                let directive = ctx.string(directive.to_owned());
+                let _ = host_call_trust(ctx, "reportConnection", &[policies, url, directive]);
+                Ok(())
+            })?;
         }
         TrustJsHostTask::ModuleViolation {
             context,

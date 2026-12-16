@@ -186,6 +186,8 @@ impl DocumentParser {
         }
         let dom = arena.borrow();
         let mut policy = None;
+        let mut images_only = false;
+        let mut viewport_pending = false;
         let mut result = Vec::new();
         // Allocation order is token order in this local uncollected
         // arena. Tree order can differ because of table foster parenting.
@@ -206,6 +208,9 @@ impl DocumentParser {
                     && let Some(value) = attr("href")
                 {
                     fixed_base = true;
+                    if images_only {
+                        break;
+                    }
                     if let Ok(url) =
                         crate::form_encoding::encoding_parse_dom_url(value, Some(&base), encoding)
                         && !matches!(url.scheme(), "javascript" | "data")
@@ -217,7 +222,27 @@ impl DocumentParser {
                     if attr("http-equiv")
                         .is_some_and(|value| value.eq_ignore_ascii_case("content-security-policy"))
                     {
-                        break;
+                        // A prospective policy belongs to the mock tree,
+                        // never the actual Document. Speculate only where
+                        // every possible HTTP(S) image hop is authorized.
+                        if let Some(csp) =
+                            attr("content").and_then(crate::http::embedding::ContentPolicy::meta)
+                        {
+                            if csp.directive_tokens("upgrade-insecure-requests").is_some()
+                                || csp
+                                    .directive_tokens("img-src")
+                                    .or_else(|| csp.directive_tokens("default-src"))
+                                    .is_none_or(|mut list| !list.any(|source| source == "*"))
+                            {
+                                break;
+                            }
+                            images_only = true;
+                        }
+                    }
+                    if attr("name").is_some_and(|value| value.eq_ignore_ascii_case("viewport"))
+                        && attr("content").is_some_and(|s| !s.is_empty())
+                    {
+                        viewport_pending = true;
                     }
                     if attr("name").is_some_and(|value| value.eq_ignore_ascii_case("referrer"))
                         && let Some(next) = attr("content").and_then(ReferrerPolicy::parse_meta)
@@ -225,6 +250,19 @@ impl DocumentParser {
                         policy = Some(next);
                     }
                 }
+                continue;
+            }
+            // A pending viewport change can affect link media and
+            // responsive source selection. Wait for the real environment.
+            if viewport_pending
+                && ((tag == "link" && (attr("media").is_some() || attr("imagesrcset").is_some()))
+                    || (tag == "img"
+                        && (attr("srcset").is_some()
+                            || dom
+                                .node(node)
+                                .parent
+                                .is_some_and(|p| dom.tag_name(p) == Some("picture")))))
+            {
                 continue;
             }
             let resolve = |source: &str| {
@@ -327,6 +365,9 @@ impl DocumentParser {
                 }
                 _ => continue,
             };
+            if images_only && destination != "image" {
+                continue;
+            }
             let Some(url) = url else { continue };
             if !matches!(url.scheme(), "http" | "https") {
                 continue;
@@ -473,6 +514,26 @@ mod tests {
         let jobs = parser.speculate(&input, &page, &Cell::new(1024));
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].url.path(), "/d/ok");
+    }
+
+    #[test]
+    fn speculative_builder_respects_prospective_policy_and_viewport_without_mutating_them() {
+        let (dom, parser, input, page) = pause(
+            r#"<script src=one></script><meta name=viewport content="width=400">
+                <link rel=stylesheet href=conditional media="(min-width: 500px)">
+                <meta http-equiv="content-security-policy" content="default-src 'none'; img-src *">
+                <script src=no></script><img srcset="uncertain 500w"><img src=yes>
+                <meta http-equiv="content-security-policy" content="img-src 'none'"><img src=no>"#,
+        );
+        dom.borrow_mut().set_viewport_px(900., 600.);
+        let jobs = parser.speculate(&input, &page, &Cell::new(1024));
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0].url.path(), "/d/yes");
+        assert!(
+            dom.borrow()
+                .content_policies(dom.borrow().document())
+                .is_empty()
+        );
     }
 
     #[test]
