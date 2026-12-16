@@ -2,9 +2,11 @@
 //! suspended at script end tags and after tokens that admit a resource.
 //! See WHATWG HTML c4aab9ee, #read-html and #parsing-main-incdata.
 
+use super::xml::Token as XmlToken;
 use super::{Dom, NodeData, NodeId, Sink, html_parse_opts, sanitizer};
+use html5ever::interface::{NodeOrText, TreeSink};
 use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer};
-use html5ever::tree_builder::{ElementHookStep, Tracer, TreeBuilder};
+use html5ever::tree_builder::{ElementHookStep, ElementPlacement, Tracer, TreeBuilder};
 use html5ever::{TokenizerResult, buffer_queue::BufferQueue};
 use std::{
     cell::{Cell, RefCell},
@@ -144,9 +146,131 @@ impl TokenSink for BoundaryTree {
     }
 }
 
-pub(crate) struct HtmlParser(Tokenizer<BoundaryTree>);
+type LiveSink = Sink<Rc<RefCell<Dom>>>;
 
-impl HtmlParser {
+/// HTML #read-html and #read-xml use distinct syntax. Both reach the same
+/// live Document, mutation delivery, element hooks and script scheduler.
+pub(crate) struct DocumentParser(Builder);
+enum Builder {
+    Html(Box<Tokenizer<BoundaryTree>>),
+    Xml(Box<XmlBuilder>),
+}
+
+struct XmlBuilder {
+    sink: LiveSink,
+    tokens: RefCell<std::vec::IntoIter<XmlToken>>,
+    open: RefCell<Vec<NodeId>>,
+}
+
+impl XmlBuilder {
+    fn step(
+        &self,
+        mut hook: impl FnMut(ElementHookStep<'_, NodeId>) -> Option<NodeId>,
+    ) -> Boundary {
+        let sink = &self.sink;
+        let effects = sink.live_effects.as_ref().expect("live XML sink");
+        loop {
+            // No borrow of the parser or DOM can cross a constructor,
+            // callback, or checkpoint. Open nodes remain traced throughout.
+            let token = self.tokens.borrow_mut().next();
+            let Some(token) = token else {
+                return Boundary::InputNeeded;
+            };
+            let current = *self.open.borrow().last().expect("XML document");
+            let parent = sink.dom.borrow().content_target(current);
+            match token {
+                XmlToken::Start { name, attrs, line } => {
+                    sink.set_current_line(line);
+                    let constructed = hook(ElementHookStep::Create {
+                        placement: &ElementPlacement::LastChild(parent),
+                        name: &name,
+                        attrs: &attrs,
+                    });
+                    if effects.stop_after_token.get() {
+                        return Boundary::Effects;
+                    }
+                    let node = constructed.unwrap_or_else(|| {
+                        html5ever::tree_builder::create_element(sink, name, attrs)
+                    });
+                    self.open.borrow_mut().push(node);
+                    sink.insert_unfiltered(
+                        &mut sink.dom.borrow_mut(),
+                        parent,
+                        None,
+                        NodeOrText::AppendNode(node),
+                    );
+                    if constructed.is_some() {
+                        hook(ElementHookStep::AfterPlacement);
+                    }
+                }
+                XmlToken::End => {
+                    self.open.borrow_mut().pop();
+                    sink.pop(&current);
+                    if effects
+                        .scripts
+                        .borrow()
+                        .iter()
+                        .any(|(node, _)| *node == current)
+                    {
+                        return Boundary::Script(current);
+                    }
+                }
+                XmlToken::Leaf(data) => {
+                    if let NodeData::Text(text) | NodeData::CData(text) = &data
+                        && let Some((_, emitted)) = effects
+                            .scripts
+                            .borrow_mut()
+                            .iter_mut()
+                            .rev()
+                            .find(|(id, _)| *id == parent)
+                    {
+                        emitted.push_slice(text);
+                    }
+                    let mut dom = sink.dom.borrow_mut();
+                    let node = dom.new_node(data);
+                    dom.nodes[node].owner_document = effects.document;
+                    sink.insert_unfiltered(&mut dom, parent, None, NodeOrText::AppendNode(node));
+                }
+            }
+            if effects.stop_after_token.get() || !effects.items.borrow().is_empty() {
+                return Boundary::Effects;
+            }
+        }
+    }
+}
+
+impl DocumentParser {
+    fn sink(&self) -> &LiveSink {
+        match &self.0 {
+            Builder::Html(t) => &t.sink.0.sink,
+            Builder::Xml(tree) => &tree.sink,
+        }
+    }
+
+    pub(crate) fn xml(dom: Rc<RefCell<Dom>>, document: NodeId, source: &str) -> Self {
+        let tokens = Dom::xml_tokens(source).unwrap_or_else(|error| {
+            dom.borrow_mut().append_parser_error(document, &error);
+            Vec::new()
+        });
+        let sink = Sink {
+            current_line: Default::default(),
+            patches: Default::default(),
+            integration_points: Default::default(),
+            dom,
+            allow_declarative_shadow_roots: false,
+            filter: None,
+            live_effects: Some(LiveEffects {
+                document,
+                ..LiveEffects::default()
+            }),
+        };
+        Self(Builder::Xml(Box::new(XmlBuilder {
+            sink,
+            tokens: RefCell::new(tokens.into_iter()),
+            open: RefCell::new(vec![document]),
+        })))
+    }
+
     pub(crate) fn new(dom: Rc<RefCell<Dom>>) -> Self {
         let document = dom.borrow().document();
         Self::for_document(dom, document)
@@ -186,7 +310,10 @@ impl HtmlParser {
         };
         let mut tree = TreeBuilder::new(sink, options.tree_builder);
         tree.before_template_close = Some(Sink::finish_patch);
-        Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer))
+        Self(Builder::Html(Box::new(Tokenizer::new(
+            BoundaryTree(tree),
+            options.tokenizer,
+        ))))
     }
 
     pub(crate) fn fragment(
@@ -251,17 +378,17 @@ impl HtmlParser {
         }
         options.tokenizer.initial_state =
             Some(tree.tokenizer_state_for_context_elem(options.tree_builder.scripting_enabled));
-        Some(Self(Tokenizer::new(BoundaryTree(tree), options.tokenizer)))
+        Some(Self(Builder::Html(Box::new(Tokenizer::new(
+            BoundaryTree(tree),
+            options.tokenizer,
+        )))))
     }
 
     /// A template content fragment normally supplies its own inert
     /// registry. While patching, the actual parent supplies the registry.
     pub(crate) fn insertion_parent(&self, dom: &Dom, parent: NodeId) -> NodeId {
         if matches!(dom.node(parent).data, NodeData::Fragment) {
-            self.0
-                .sink
-                .0
-                .sink
+            self.sink()
                 .patch_location(dom, parent)
                 .map_or(parent, |(id, _)| id)
         } else {
@@ -270,18 +397,13 @@ impl HtmlParser {
     }
 
     pub(crate) fn fragment_invalid(&self) -> bool {
-        self.0
-            .sink
-            .0
-            .sink
-            .fragment()
-            .is_some_and(|f| f.invalid.get())
+        self.sink().fragment().is_some_and(|f| f.invalid.get())
     }
 
     pub(crate) fn abort_fragment(&self) {
         // HTML #abort-a-parser. A partly received script must remain
         // inert even if author code later moves or edits it.
-        let sink = &self.0.sink.0.sink;
+        let sink = self.sink();
         if let Some(fragment) = sink.fragment() {
             fragment.invalid.set(true);
             if let Ok(mut dom) = sink.dom.try_borrow_mut() {
@@ -297,10 +419,7 @@ impl HtmlParser {
 
     pub(crate) fn set_observer_kinds(&self, kinds: u8) {
         let effects = self
-            .0
-            .sink
-            .0
-            .sink
+            .sink()
             .live_effects
             .as_ref()
             .expect("live tree builder");
@@ -308,8 +427,12 @@ impl HtmlParser {
     }
 
     pub(crate) fn step(&self, input: &BufferQueue) -> Boundary {
+        let tokenizer = match &self.0 {
+            Builder::Xml(tree) => return tree.step(|_| None),
+            Builder::Html(tokenizer) => tokenizer,
+        };
         loop {
-            match self.0.feed(input) {
+            match tokenizer.feed(input) {
                 TokenizerResult::Script(boundary) => return boundary,
                 TokenizerResult::Done => return Boundary::InputNeeded,
                 // The buffered document's encoding has already been resolved.
@@ -323,17 +446,17 @@ impl HtmlParser {
         input: &BufferQueue,
         mut hook: impl FnMut(ElementHookStep<'_, NodeId>) -> Option<NodeId>,
     ) -> Boundary {
-        self.0
-            .sink
-            .0
-            .with_element_creation_hook(&mut hook, || self.step(input))
+        match &self.0 {
+            Builder::Xml(tree) => tree.step(hook),
+            Builder::Html(tokenizer) => tokenizer
+                .sink
+                .0
+                .with_element_creation_hook(&mut hook, || self.step(input)),
+        }
     }
 
     pub(crate) fn stop_after_token(&self) {
-        self.0
-            .sink
-            .0
-            .sink
+        self.sink()
             .live_effects
             .as_ref()
             .expect("live tree builder")
@@ -342,10 +465,7 @@ impl HtmlParser {
     }
 
     pub(crate) fn set_constructed_node(&self, node: Option<NodeId>) {
-        self.0
-            .sink
-            .0
-            .sink
+        self.sink()
             .live_effects
             .as_ref()
             .expect("live tree builder")
@@ -355,10 +475,7 @@ impl HtmlParser {
 
     pub(crate) fn take_effects(&self) -> Vec<Effect> {
         let effects = self
-            .0
-            .sink
-            .0
-            .sink
+            .sink()
             .live_effects
             .as_ref()
             .expect("live tree builder");
@@ -367,10 +484,7 @@ impl HtmlParser {
     }
 
     pub(crate) fn script_is_open(&self, id: NodeId) -> bool {
-        self.0
-            .sink
-            .0
-            .sink
+        self.sink()
             .live_effects
             .as_ref()
             .unwrap()
@@ -383,7 +497,7 @@ impl HtmlParser {
     /// Call after the end-tag microtask checkpoint, before preparation.
     /// Compare across Text boundaries without copying the DOM string.
     pub(crate) fn take_script_changed(&self, node: NodeId) -> bool {
-        let sink = &self.0.sink.0.sink;
+        let sink = self.sink();
         let mut scripts = sink.live_effects.as_ref().unwrap().scripts.borrow_mut();
         let Some(index) = scripts.iter().rposition(|(id, _)| *id == node) else {
             return false;
@@ -401,11 +515,11 @@ impl HtmlParser {
     }
 
     pub(crate) fn end(&self) {
-        self.0.end();
-        self.0
-            .sink
-            .0
-            .sink
+        match &self.0 {
+            Builder::Xml(tree) => tree.open.borrow_mut().clear(),
+            Builder::Html(tokenizer) => tokenizer.end(),
+        }
+        self.sink()
             .live_effects
             .as_ref()
             .unwrap()
@@ -422,7 +536,7 @@ impl HtmlParser {
                 (self.0.borrow_mut())(*id);
             }
         }
-        let sink = &self.0.sink.0.sink;
+        let sink = self.sink();
         if let Some(f) = sink.fragment() {
             trace(f.target);
             trace(f.temp);
@@ -443,7 +557,14 @@ impl HtmlParser {
         if let Some(filter) = &sink.filter {
             filter.trace(trace);
         }
-        self.0.sink.0.trace_handles(&Trace(RefCell::new(trace)));
+        match &self.0 {
+            Builder::Xml(tree) => {
+                for &node in tree.open.borrow().iter() {
+                    trace(node);
+                }
+            }
+            Builder::Html(tokenizer) => tokenizer.sink.0.trace_handles(&Trace(RefCell::new(trace))),
+        }
     }
 }
 
@@ -470,7 +591,7 @@ mod tests {
         (Rc::new(RefCell::new(dom)), frame, document)
     }
 
-    fn consume_until_boundary(parser: &HtmlParser, input: &BufferQueue) -> Boundary {
+    fn consume_until_boundary(parser: &DocumentParser, input: &BufferQueue) -> Boundary {
         loop {
             let boundary = parser.step(input);
             if !matches!(boundary, Boundary::Effects) {
@@ -480,10 +601,60 @@ mod tests {
     }
 
     #[test]
+    fn xml_navigation_keeps_open_elements_and_preserves_cdata_at_script_boundaries() {
+        let arena = Rc::new(RefCell::new(Dom::empty_page("application/xhtml+xml", None)));
+        let doc = arena.borrow().document();
+        let parser = DocumentParser::xml(
+            arena.clone(),
+            doc,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body id="before"><script id="s"><![CDATA[test()]]></script><i id="after"/></body></html>"#,
+        );
+        let input = BufferQueue::default();
+        let Boundary::Script(script) = consume_until_boundary(&parser, &input) else {
+            panic!("script did not suspend XML");
+        };
+        assert_eq!(arena.borrow().child_text_content(script), "test()");
+        assert!(!parser.take_script_changed(script));
+        assert!(arena.borrow().get_by_id("after").is_none());
+        let parent = arena.borrow().get_by_id("before").unwrap();
+        arena.borrow_mut().detach(parent);
+        let mut retained = false;
+        parser.trace_handles(&mut |id| retained |= id == parent);
+        assert!(retained);
+        let _ = consume_until_boundary(&parser, &input);
+        parser.end();
+        let dom = arena.borrow();
+        let children = dom.children(parent);
+        assert_eq!(children.len(), 2);
+        assert_eq!(dom.tag_name(children[1]), Some("i"));
+    }
+
+    #[test]
+    fn xml_navigation_never_exposes_invalid_documents_to_a_prefix_script() {
+        let arena = Rc::new(RefCell::new(Dom::empty_page("application/xhtml+xml", None)));
+        let doc = arena.borrow().document();
+        let parser = DocumentParser::xml(
+            arena.clone(),
+            doc,
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><script>unreachable()</script><p></html>"#,
+        );
+        assert!(matches!(
+            parser.step(&BufferQueue::default()),
+            Boundary::InputNeeded
+        ));
+        let dom = arena.borrow();
+        assert_eq!(
+            dom.tag_name(dom.document_element().unwrap()),
+            Some("parsererror")
+        );
+        assert!(dom.script_nodes().is_empty());
+    }
+
+    #[test]
     fn foster_insertion_cannot_add_text_or_a_second_root_to_a_document() {
         for remainder in ["text", "<b>"] {
             let arena = Rc::new(RefCell::new(Dom::new()));
-            let parser = HtmlParser::new(arena.clone());
+            let parser = DocumentParser::new(arena.clone());
             let input = BufferQueue::default();
             input.push_back(StrTendril::from("<table id=t><tr><script>move()</script>"));
             assert!(matches!(
@@ -509,7 +680,7 @@ mod tests {
     #[test]
     fn mathml_annotation_html_integration_uses_the_token_even_after_encoding_changes() {
         let arena = Rc::new(RefCell::new(Dom::new()));
-        let parser = HtmlParser::new(arena.clone());
+        let parser = DocumentParser::new(arena.clone());
         let input = BufferQueue::default();
         input.push_back(StrTendril::from(
             "<math><annotation-xml id=a encoding='aPPlication/xhtmL+xMl'>",
@@ -529,7 +700,7 @@ mod tests {
     #[test]
     fn svg_script_boundaries_use_href_and_leave_fragment_scripts_inert() {
         let arena = Rc::new(RefCell::new(Dom::new()));
-        let parser = HtmlParser::new(arena.clone());
+        let parser = DocumentParser::new(arena.clone());
         let input = BufferQueue::default();
         input.push_back(StrTendril::from("<svg><script href='x' xlink:href='ignored'/><script xlink:href='y'></script><script><![CDATA[abc]]></script></svg><div id=after>"));
         for (source, text) in [(Some("x"), ""), (Some("y"), ""), (None, "abc")] {
@@ -568,7 +739,7 @@ mod tests {
                 template_owner,
             )
         };
-        let parser = HtmlParser::for_document(arena.clone(), document);
+        let parser = DocumentParser::for_document(arena.clone(), document);
         parser.set_observer_kinds(CHILD_LIST | ATTRIBUTES);
         let input = BufferQueue::default();
         input.push_back(StrTendril::from(
@@ -643,7 +814,7 @@ mod tests {
     #[test]
     fn child_tokenizer_sets_quirks_mode_on_its_own_document() {
         let (arena, frame, document) = empty_frame_document();
-        let parser = HtmlParser::for_document(arena.clone(), document);
+        let parser = DocumentParser::for_document(arena.clone(), document);
         let input = BufferQueue::default();
         input.push_back(StrTendril::from("<p>Missing doctype in child</p>"));
         assert!(matches!(

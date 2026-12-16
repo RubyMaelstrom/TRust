@@ -7981,11 +7981,12 @@ async fn execute_js_with_presentation(
     // Give the same incremental parser the entire decoded input in one go.
     // Scriptless pages still use the CSS-only fast path. A separately owned
     // traversable has its own actor and document driver.
-    let has_script = contains_start_tag_prefix(&html, b"script");
-    let buffered_parser = media == "text/html"
-        && group.is_none()
-        && has_script
-        && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
+    // XML start tags are case-sensitive, may carry a prefix and can be
+    // empty. Keep XHTML on its XML parser even without a script token.
+    let parse_live =
+        media == "application/xhtml+xml" || contains_start_tag_prefix(&html, b"script");
+    let buffered_parser =
+        group.is_none() && parse_live && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
     let parser_refresh = if buffered_parser {
         Some(ParserRefresh::take_from_response(&mut response))
     } else {
@@ -8015,7 +8016,7 @@ async fn execute_js_with_presentation(
             || contains_start_tag_prefix(&html, b"frame"));
     // A group's traversables keep their Windows for each other: none of its
     // Documents is presented without a page actor.
-    if group.is_none() && !has_script && !service_worker.as_ref().is_some_and(|c| c.controlled()) {
+    if group.is_none() && !parse_live && !service_worker.as_ref().is_some_and(|c| c.controlled()) {
         let sheets = fetch_page_sheets_for_client_recording_failures(
             &html,
             &response.url,

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::dom::html_parser::{
-    Boundary, Effect, HtmlParser, Mutation, MutationKind, PARSER_CUSTOM_ELEMENT,
+    Boundary, DocumentParser, Effect, Mutation, MutationKind, PARSER_CUSTOM_ELEMENT,
 };
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
@@ -53,7 +53,7 @@ enum BlockingSheet {
 /// (local snapshot c4aab9ee). The input and tree-builder handles are owned by
 /// the actor and are reachable while author scripts and other tasks run.
 pub(in crate::trust_js_backend) struct BufferedParser {
-    tree: HtmlParser,
+    tree: DocumentParser,
     document: usize,
     child_context: Option<u64>,
     child_load_delays: Option<Arc<AtomicUsize>>,
@@ -89,16 +89,20 @@ impl BufferedParser {
         source_abort: Option<tokio::task::AbortHandle>,
     ) -> Self {
         let input = BufferQueue::default();
-        // All sources enter the tokenizer as DOM strings. Decoded bytes
-        // are converted once at the navigation boundary, writes already
-        // carry the original JavaScript code units.
-        input.push_back(StrTendril::from(html));
         let document = child.map_or_else(|| dom.borrow().document(), |(_, document)| document);
         let arena = Rc::as_ptr(&dom) as usize;
-        let tree = if child.is_some() {
-            HtmlParser::for_document(dom, document)
+        let xml = dom.borrow().is_xml_document(document);
+        let tree = if xml {
+            DocumentParser::xml(dom, document, &dom_text_out(html))
         } else {
-            HtmlParser::new(dom)
+            // HTML sources enter the tokenizer as DOM strings. Decoded
+            // bytes are converted once at the navigation boundary.
+            input.push_back(StrTendril::from(html));
+            if child.is_some() {
+                DocumentParser::for_document(dom, document)
+            } else {
+                DocumentParser::new(dom)
+            }
         };
         Self::with_tree(
             tree,
@@ -114,7 +118,7 @@ impl BufferedParser {
 
     #[allow(clippy::too_many_arguments)]
     fn with_tree(
-        tree: HtmlParser,
+        tree: DocumentParser,
         arena: usize,
         document: usize,
         child_context: Option<u64>,
@@ -382,10 +386,22 @@ impl BufferedParser {
                 .collect();
             let attrs = ctx.make_array(entries);
             let [doc, registry, local, is] = arguments;
+            let prefix = name
+                .prefix
+                .as_ref()
+                .map_or(Value::Null, |p| ctx.string_from_engine_text(p.to_string()));
             let mut result = host_call_trust(
                 ctx,
                 "constructParserDefinedElement",
-                &[doc, registry, local, is, attrs, Value::Bool(empty_stack)],
+                &[
+                    doc,
+                    registry,
+                    local,
+                    is,
+                    attrs,
+                    Value::Bool(empty_stack),
+                    prefix,
+                ],
             )
             .ok()?;
             // Web IDL #construct-a-callback-function and HTML
@@ -1046,7 +1062,7 @@ pub(in crate::trust_js_backend) fn host_stream_html<'s>(
                 dom.owner_document(target).unwrap_or(target),
             )
         };
-        let Some(tree) = HtmlParser::fragment(
+        let Some(tree) = DocumentParser::fragment(
             dom.clone(),
             target,
             reference,
@@ -1218,7 +1234,7 @@ fn open_inactive_stream<'s>(
     };
     let allow_roots = matches!(args.get(3).map(Value::kind), Some(ValueKind::Bool(true)));
     let owner = hold_weakly(ctx, token);
-    let tree = HtmlParser::document_stream(dom.clone(), document, false, allow_roots);
+    let tree = DocumentParser::document_stream(dom.clone(), document, false, allow_roots);
     let parser = BufferedParser::with_tree(
         tree,
         Rc::as_ptr(&dom) as usize,

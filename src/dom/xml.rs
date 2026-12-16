@@ -10,6 +10,7 @@ mod entities;
 
 use super::{Attribute, DocumentTypeInfo, Dom, Namespace, NodeData, NodeId, Prefix, QualName};
 use trust_js::embed::text_to_engine;
+use xml::common::Position;
 use xml::reader::{ParserConfig, XmlEvent};
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
@@ -26,6 +27,18 @@ fn xml_dom_string(text: String) -> String {
         std::borrow::Cow::Borrowed(_) => text,
         std::borrow::Cow::Owned(encoded) => encoded,
     }
+}
+
+/// Validated tokens shared by DOMParser and the live XML tree builder.
+/// Start and end stay separate even for <x/> (#parsing-xhtml-documents).
+pub(super) enum Token {
+    Start {
+        name: QualName,
+        attrs: Vec<Attribute>,
+        line: u64,
+    },
+    Leaf(NodeData),
+    End,
 }
 
 impl Dom {
@@ -49,17 +62,26 @@ impl Dom {
         content_type: &str,
         ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     ) -> Dom {
+        let mut dom = Self::empty_page(content_type, ids);
+        let document = dom.document();
+        dom.populate_xml_document_or_error(document, source);
+        // As after an HTML parse (the tree sink's finish): parser-created
+        // nodes are connected roots, and the first render is a full one.
+        dom.touch();
+        dom.clear_gc_allocation_leases();
+        dom
+    }
+
+    pub(crate) fn empty_page(
+        content_type: &str,
+        ids: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Dom {
         let mut dom = Dom::with_identity_source(ids);
         let document = dom.document();
         if content_type != "text/html" {
             dom.document_content_types
                 .insert(document, content_type.to_owned());
         }
-        dom.populate_xml_document_or_error(document, source);
-        // As after an HTML parse (the tree sink's finish): parser-created
-        // nodes are connected roots, and the first render is a full one.
-        dom.touch();
-        dom.clear_gc_allocation_leases();
         dom
     }
 
@@ -72,11 +94,15 @@ impl Dom {
             for child in children {
                 self.detach(child);
             }
-            let root = self.create_element_ns(PARSERERROR, None, "parsererror");
-            let text = self.create_text(&text_to_engine(&error));
-            self.append(root, text);
-            self.append(doc, root);
+            self.append_parser_error(doc, &error);
         }
+    }
+
+    pub(super) fn append_parser_error(&mut self, doc: NodeId, error: &str) {
+        let root = self.create_element_ns(PARSERERROR, None, "parsererror");
+        let text = self.create_text(&text_to_engine(error));
+        self.append(root, text);
+        self.append(doc, root);
     }
 
     /// DOM #locate-a-namespace for an element (the Element case, which
@@ -227,7 +253,7 @@ impl Dom {
         Some((parsed, root))
     }
 
-    fn populate_xml_document(&mut self, doc: NodeId, source: &str) -> Result<(), String> {
+    pub(super) fn xml_tokens(source: &str) -> Result<Vec<Token>, String> {
         if source.len() > 32 * 1024 * 1024 {
             return Err("XML input limit exceeded".into());
         }
@@ -242,13 +268,14 @@ impl Dom {
             .max_attribute_length(8 * 1024 * 1024);
         let xml = entities::with_local_subset(source, &config);
         let source = xml.as_ref();
-        let reader = config.create_reader(source.as_bytes());
+        let mut reader = config.create_reader(source.as_bytes());
         // Bound expanded data before running the structural validator. Its
         // node limit alone cannot limit a single enormous entity-expanded Text.
         let mut events = Vec::new();
         let mut expanded = 0usize;
-        for event in reader {
-            let event = event.map_err(|error| error.to_string())?;
+        let mut nodes = 0usize;
+        loop {
+            let event = reader.next().map_err(|error| error.to_string())?;
             expanded += match &event {
                 XmlEvent::Characters(text)
                 | XmlEvent::Whitespace(text)
@@ -280,7 +307,48 @@ impl Dom {
             if events.len() >= 2_000_000 || expanded > 32 * 1024 * 1024 {
                 return Err("XML expansion limit exceeded".into());
             }
-            events.push(event);
+            // Release redundant maps from the first reader immediately.
+            // Only the expanded element name is needed until the second
+            // reader supplies normalized attributes in lexical order.
+            let token = match event {
+                XmlEvent::StartDocument { .. } => continue,
+                XmlEvent::EndDocument => break,
+                XmlEvent::StartElement { name, .. } => Token::Start {
+                    line: reader.position().row + 1,
+                    name: QualName::new(
+                        name.prefix.as_deref().map(Prefix::from),
+                        Namespace::from(
+                            text_to_engine(name.namespace.as_deref().unwrap_or("")).as_ref(),
+                        ),
+                        name.local_name.into(),
+                    ),
+                    attrs: Vec::new(),
+                },
+                XmlEvent::EndElement { .. } => Token::End,
+                XmlEvent::Characters(text) | XmlEvent::Whitespace(text) => {
+                    Token::Leaf(NodeData::Text(xml_dom_string(text)))
+                }
+                XmlEvent::CData(text) => Token::Leaf(NodeData::CData(xml_dom_string(text))),
+                XmlEvent::Comment(text) => Token::Leaf(NodeData::Comment(xml_dom_string(text))),
+                XmlEvent::ProcessingInstruction { name, data } => {
+                    Token::Leaf(NodeData::ProcessingInstruction {
+                        target: name,
+                        data: data.map(xml_dom_string).unwrap_or_default(),
+                    })
+                }
+                XmlEvent::Doctype { syntax } => {
+                    let mut info = doctype_declaration(&syntax).ok_or("Malformed XML DOCTYPE")?;
+                    info.system_id = xml_dom_string(info.system_id);
+                    Token::Leaf(NodeData::Doctype(Box::new(info)))
+                }
+            };
+            if !matches!(token, Token::End) {
+                nodes += 1;
+                if nodes > 1_000_000 {
+                    return Err("XML node limit exceeded".into());
+                }
+            }
+            events.push(token);
         }
         let parsed = roxmltree::Document::parse_with_options(
             source,
@@ -292,31 +360,32 @@ impl Dom {
         )
         .map_err(|error| error.to_string())?;
         let mut elements = parsed.descendants().filter(|node| node.is_element());
+        for event in &mut events {
+            if let Token::Start { attrs, .. } = event {
+                let element = elements.next().ok_or("Inconsistent XML element stream")?;
+                *attrs = xml_attributes(source, element)?;
+            }
+        }
+        if elements.next().is_some() {
+            return Err("Inconsistent XML element stream".into());
+        }
+        Ok(events)
+    }
+
+    fn populate_xml_document(&mut self, doc: NodeId, source: &str) -> Result<(), String> {
         let mut parents = vec![doc];
-        let mut count = 0usize;
-        for event in events {
+        for token in Self::xml_tokens(source)? {
             let parent = *parents.last().ok_or("XML parent stack is empty")?;
-            let node = match event {
-                XmlEvent::StartElement { name, .. } => {
-                    let source_node = elements.next().ok_or("Inconsistent XML element stream")?;
-                    let attrs = xml_attributes(source, source_node)?;
-                    let keep_registry_null = name.namespace.as_deref() == Some(HTML)
+            match token {
+                Token::Start { name, attrs, .. } => {
+                    let keep_registry_null = &*name.ns == HTML
                         && attrs.iter().any(|attr| {
                             attr.name.ns.is_empty() && &*attr.name.local == "customelementregistry"
                         });
-                    // HTML #parsing-xhtml-documents: the XML parser appends a
-                    // template element's children to its template contents.
-                    let contents = (name.local_name == "template"
-                        && name.namespace.as_deref() == Some(HTML))
-                    .then(|| self.new_node(NodeData::Fragment));
+                    let contents = (&*name.local == "template" && &*name.ns == HTML)
+                        .then(|| self.new_template_contents());
                     let element = self.new_node(NodeData::Element {
-                        name: QualName::new(
-                            name.prefix.as_deref().map(Prefix::from),
-                            Namespace::from(
-                                text_to_engine(name.namespace.as_deref().unwrap_or("")).as_ref(),
-                            ),
-                            name.local_name.into(),
-                        ),
+                        name,
                         attrs,
                         template_contents: contents,
                     });
@@ -327,52 +396,13 @@ impl Dom {
                         self.inherit_parser_registry(element, parent);
                     }
                     parents.push(contents.unwrap_or(element));
-                    Some(element)
                 }
-                XmlEvent::EndElement { .. } => {
+                Token::End => {
                     parents.pop();
-                    None
                 }
-                XmlEvent::Characters(text) | XmlEvent::Whitespace(text) => {
-                    let node = self.create_text(&text_to_engine(&text));
+                Token::Leaf(data) => {
+                    let node = self.new_node(data);
                     self.append(parent, node);
-                    Some(node)
-                }
-                XmlEvent::CData(text) => {
-                    let node = self.new_node(NodeData::CData(xml_dom_string(text)));
-                    self.append(parent, node);
-                    Some(node)
-                }
-                XmlEvent::Comment(text) => {
-                    let node = self.create_comment(&text_to_engine(&text));
-                    self.append(parent, node);
-                    Some(node)
-                }
-                XmlEvent::ProcessingInstruction { name, data } => {
-                    let node = self.new_node(NodeData::ProcessingInstruction {
-                        target: name,
-                        data: data.map(xml_dom_string).unwrap_or_default(),
-                    });
-                    self.append(parent, node);
-                    Some(node)
-                }
-                // The document's DocumentType child (DOM #concept-doctype).
-                XmlEvent::Doctype { syntax } => {
-                    let info = doctype_declaration(&syntax).ok_or("Malformed XML DOCTYPE")?;
-                    let node = self.create_doctype(
-                        &info.name,
-                        &info.public_id,
-                        &text_to_engine(&info.system_id),
-                    );
-                    self.append(parent, node);
-                    Some(node)
-                }
-                XmlEvent::StartDocument { .. } | XmlEvent::EndDocument => None,
-            };
-            if node.is_some() {
-                count += 1;
-                if count > 1_000_000 {
-                    return Err("XML node limit exceeded".into());
                 }
             }
         }

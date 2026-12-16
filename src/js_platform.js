@@ -5914,7 +5914,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const stream = __dom_load_frame(nodeIds.get(frame), source, base,
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
             frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl),
-            !resuming && contentType === "text/html" && source.length !== 0);
+            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && source.length !== 0);
         const navigationInput = stream ? source : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
@@ -5952,7 +5952,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // If creation of the child Realm failed, retain its readable
         // document without trying to run a parser in a nonexistent Realm.
         if (stream) {
-            __dom_load_frame(nodeIds.get(frame), source, base, false, encoding, "previous");
+            __dom_load_frame(nodeIds.get(frame), source, base, isXmlMime(contentType) ? contentType : false, encoding, "previous");
             internalsFor(frame).contentDoc = null;
         }
         finishParsedFrameLoad(frame, generation, mediaDocument);
@@ -24510,7 +24510,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return element;
     }
-    trust.constructParserDefinedElement = function (docId, registryNumber, name, is, attrs, emptyStack) {
+    trust.constructParserDefinedElement = function (docId, registryNumber, name, is, attrs, emptyStack, prefix = null) {
         const document = wrap(docId);
         const registry = registryFromCode(registryNumber, document);
         const definition = lookupRegistryDefinition(registry, HTML_NS, name, is);
@@ -24521,12 +24521,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // DOM #concept-create-element creates the built-in interface
             // first. The is value is internal until the parser adds the
             // attribute. A failed upgrade keeps this same native identity.
-            element = wrap(__dom_create_element(name, docId));
+            element = wrap(prefix === null ? __dom_create_element(name, docId)
+                : __dom_create_element_ns(HTML_NS, prefix, name, docId));
             setElementIsValue(element, is);
             setCreatedElementRegistry(element, registry, registry === documentRegistry(document));
             resume = upgradeElement(element, definition, registry, true, emptyStack);
         } else {
-            const result = constructAutonomous(docId, document, registry, name, definition, null, emptyStack);
+            const result = constructAutonomous(docId, document, registry, name, definition, prefix, emptyStack);
             if (emptyStack) resume = result;
             else element = result;
         }

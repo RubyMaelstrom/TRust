@@ -6969,7 +6969,7 @@ mod desktop {
         // HTML #loading-a-document: an XML MIME type (application/xhtml+xml
         // included) loads an XML document through the XML parser (#read-xml).
         let dom = Rc::new(RefCell::new(if buffered_parser {
-            Dom::new()
+            Dom::empty_page(&env.content_type, ids)
         } else if crate::js::is_xml_mime_type(&env.content_type) {
             Dom::parse_xml_page_in_group(html, &env.content_type, ids)
         } else {
@@ -18479,6 +18479,65 @@ mod desktop {
             .await
             .expect("slotted hyperlink navigation timed out");
             assert_eq!(navigated, "https://archive.org/details/vhskids");
+        }
+
+        #[tokio::test]
+        async fn xml_navigation_constructs_before_attributes_and_hides_the_unparsed_suffix() {
+            // HTML #parsing-xhtml-documents. The same actor drives empty
+            // tags, prefix-preserving element creation and blocking scripts.
+            let xml = r#"<?xml version="1.0"?>
+            <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "unfetched">
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:p="http://www.w3.org/1999/xhtml">
+            <head><script><![CDATA[
+              const log = [document.contentType, document.body===null];
+              customElements.define("x-entry",class extends HTMLElement {
+                 constructor(){
+                    super();
+                    log.push(this.attributes.length, this.isConnected);
+                    Promise.resolve().then(()=>log.push(this.hasAttribute("id")));
+                 }
+                 static observedAttributes=["id"];
+                 attributeChangedCallback(){log.push(this.prefix,this.isConnected);}
+                 connectedCallback(){log.push(this.id);}
+              });
+            ]]></script></head>
+            <body><output/><p:x-entry id="a"/><script><![CDATA[
+              log.push(document.getElementById("tail")===null);
+              try {document.write("wrong");}catch(e){ log.push(e.name); }
+            ]]></script><span id="tail">&copy;</span>
+            <script><![CDATA[
+              log.push(document.getElementById("tail").textContent.codePointAt(0));
+              document.querySelector("output").textContent=log.join("|")+"|done";
+            ]]></script></body></html>"#;
+            let env = PageEnv {
+                content_type: "application/xhtml+xml".into(),
+                ..PageEnv::bare(DEFAULT_URL)
+            };
+            let (_handle, mut events) = spawn_buffered_navigation(
+                xml.into(),
+                env,
+                crate::http::ParserRefresh {
+                    directive: None,
+                    allow_meta: true,
+                },
+            );
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        PageEvt::Updated { html, .. } | PageEvt::Static { html, .. }
+                            if html.contains("|done</output>") || html.contains("parsererror") =>
+                        {
+                            return html;
+                        }
+                        PageEvt::Trouble(errors) => panic!("{errors:?}"),
+                        _ => (),
+                    }
+                }
+                panic!("no XML parser output")
+            })
+            .await
+            .unwrap();
+            assert!(result.contains(">application/xhtml+xml|true|0|false|false|p|false|a|true|InvalidStateError|169|done</output>"),"{result}");
         }
 
         #[tokio::test]
@@ -37582,15 +37641,19 @@ fn host_load_frame<'s>(
         } else {
             None
         };
-        if let Some(content_type) = xml_type {
+        if stream {
+            dom.install_frame_parser_document(
+                frame,
+                &base,
+                xml_type.as_deref().unwrap_or("text/html"),
+            );
+        } else if let Some(content_type) = xml_type {
             dom.install_frame_xml_document(frame, &dom_text_out(&html), &base, &content_type);
         } else if matches!(
             args.get(3).map(|value| value.kind()),
             Some(ValueKind::Bool(true))
         ) {
             dom.install_frame_text_document(frame, &html, &base);
-        } else if stream {
-            dom.install_frame_parser_document(frame, &base);
         } else {
             dom.install_live_frame_document(frame, &html, &base);
         }

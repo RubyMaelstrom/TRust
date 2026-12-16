@@ -13940,8 +13940,13 @@ impl Dom {
 
     /// HTML #read-html initializes the active child Document before
     /// feeding its navigation input. Populate it in the child's Realm.
-    pub(crate) fn install_frame_parser_document(&mut self, frame: NodeId, base: &str) {
-        let document = self.create_document("text/html");
+    pub(crate) fn install_frame_parser_document(
+        &mut self,
+        frame: NodeId,
+        base: &str,
+        content_type: &str,
+    ) {
+        let document = self.create_document(content_type);
         self.install_frame_root(frame, document, base);
     }
 
@@ -29987,7 +29992,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         // insertion target under it. Keep the parser's handle without
         // moving it out of the position chosen by that reaction.
         if effects.constructed.get() == Some(node)
-            && (dom.nodes[node].parent.is_some()
+            // #parsing-xhtml-documents instead performs DOM append,
+            // which moves a reparented element from its previous parent.
+            && ((dom.nodes[node].parent.is_some() && !dom.is_xml_document(effects.document))
                 || dom.is_host_including_inclusive_ancestor(node, parent))
         {
             effects.constructed.set(None);
