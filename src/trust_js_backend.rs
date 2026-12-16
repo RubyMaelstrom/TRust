@@ -23014,6 +23014,19 @@ fn host_history_binding<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let op = host_arg_string(ctx, args, 0);
     let value = args.get(1).cloned().unwrap_or(Value::Undefined);
+    if op == "requiresNoopener" {
+        use crate::http::opener::Value::{SameOrigin, SameOriginPlusCoep};
+        // HTML #the-rules-for-choosing-a-navigable. Match origins
+        // without document.domain relaxation, even for a borrowed API.
+        let context = value.as_num_opt().unwrap_or(0.) as u64;
+        let restrict = ctx.host_mut::<HostState>().is_some_and(|state| {
+            let top = state.top_context;
+            top != context
+                && matches!(state.opener_policy, SameOrigin | SameOriginPlusCoep)
+                && realm_origin(state, context) != realm_origin(state, top)
+        });
+        return Ok(Value::Bool(restrict));
+    }
     if op == "blankSource" {
         let (Some(source), Some(record)) = (value.as_num_opt(), args.get(2)) else {
             return Ok(Value::Undefined);

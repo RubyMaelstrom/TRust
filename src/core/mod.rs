@@ -7196,6 +7196,77 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_origin_opener_policy_disowns_new_targets_in_an_embedded_origin() {
+        // HTML #the-rules-for-choosing-a-navigable. For each API a
+        // cross-origin child under COOP same-origin gets _blank and
+        // noopener, even with a non-keyword name and explicit rel=opener.
+        let child = crate::http::referer_server::Server::start(|path| {
+            let html = match path {
+                "/link" => {
+                    r#"<!doctype html><a id=a href="/result" target="child" rel="opener"></a>
+                    <script>document.getElementById("a").click()</script>"#
+                }
+                "/form" => {
+                    r#"<!doctype html><form action="/result" target="child" rel="opener"></form>
+                    <script>document.forms[0].requestSubmit()</script>"#
+                }
+                _ => {
+                    r#"<!doctype html><script>
+                    const target = open("/result","child");
+                    fetch("/observed/" + (target === null));
+                </script>"#
+                }
+            };
+            (
+                "text/html;charset=utf-8".into(),
+                String::new(),
+                html.as_bytes().to_vec(),
+            )
+        })
+        .await;
+        let origin = child.base.clone();
+        let main = crate::http::referer_server::Server::start(move |path| {
+            let html = format!(r#"<!doctype html><iframe src="{origin}{path}"></iframe>"#);
+            (
+                "text/html;charset=utf-8".into(),
+                "Cross-Origin-Opener-Policy: same-origin\r\n".into(),
+                html.into_bytes(),
+            )
+        })
+        .await;
+        for path in ["open", "link", "form"] {
+            let mut browser =
+                BrowserController::new(Handle::current(), || {}, CssSize::new(800., 600.));
+            browser.set_new_traversables_available(true);
+            browser.set_popup_allowance(1);
+            browser.handle_action(UserAction::Navigate(format!("{}/{path}", main.base)));
+            let NewTraversableRequest::Navigate(request) =
+                observe_browser(&mut browser, path, |b| b.take_new_traversable()).await
+            else {
+                panic!("unexpected opener via {path}");
+            };
+            assert!(request.noopener && request.name.is_empty(), "{path}");
+            assert!(
+                request.url.starts_with(&format!("{}/result", child.base)),
+                "{path}"
+            );
+            if path == "open" {
+                observe_browser(&mut browser, "null return", |_| {
+                    child
+                        .log
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(value, _)| value == "/observed/true")
+                        .then_some(())
+                })
+                .await;
+            }
+            browser.close();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_origin_opener_policy_selects_the_popup_group_before_running_script() {
         // HTML #check-if-popup-coop-values-require-a-browsing-context-group-switch.
         // A group switch must take place before even the first parser

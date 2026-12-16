@@ -9267,8 +9267,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 // The submission navigates the new top-level traversable:
                 // without noopener an auxiliary browsing context of this
                 // group (`[..., its id]`), else one the frontend creates.
-                const targetName = keyword === "_blank" ? "" : target;
-                const noopener = elementNoopener(form, target);
+                const isolated = openerPolicyRequiresNoopener(form);
+                const targetName = isolated || keyword === "_blank" ? "" : target;
+                const noopener = isolated || elementNoopener(form, target);
                 const record = noopener ? null : createAuxiliaryTraversable(targetName, false);
                 newTraversableRequests.push([parsed[0], "", trust.resourceClientContext(nodeIds.get(form)),
                     targetName, noopener || !record, true,
@@ -23658,6 +23659,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // group, without changing activation state for any other API.
     const popupAllowance = newTraversablesSupported && cfg.popupAllowance > 0
         ? (internalsFor(internalSlots).popupAllowance ||= {remaining:cfg.popupAllowance}) : null;
+    // HTML #the-rules-for-choosing-a-navigable. This applies only to a
+    // newly chosen traversable, not a named target that already exists.
+    function openerPolicyRequiresNoopener(element) {
+        const context = trust.resourceClientContext(nodeIds.get(element));
+        return context !== 0 && historyBinding("requiresNoopener", context);
+    }
     function newTraversableChoice(element) {
         if (internalsOf(nodeDocumentOf(element)).sandbox & SANDBOX_AUXILIARY) return "blocked";
         const state = windowStateForNode(element.ownerDocument || element);
@@ -23756,9 +23763,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (parsed[1] === "blob:" && blobURLAPI) blobURLAPI.hold(url);
             // HTML #get-an-element's-noopener (step 3: a blob: URL of
             // another site's entry).
-            const noopener = elementNoopener(anchor, rawTarget) ||
+            const isolated = openerPolicyRequiresNoopener(anchor);
+            const noopener = isolated || elementNoopener(anchor, rawTarget) ||
                 (parsed[1] === "blob:" && !!blobURLAPI && blobURLAPI.crossSite(url));
-            const targetName = keyword === "_blank" ? "" : rawTarget;
+            const targetName = isolated || keyword === "_blank" ? "" : rawTarget;
             if (!noopener && newTraversablesSupported) {
                 // An auxiliary browsing context of this group, which the
                 // hyperlink then navigates (replacing its initial about:blank).
@@ -36698,8 +36706,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (choice === "current") chosen = {kind: "self"};
             else {
                 windowType = "new";
-                const targetName = keyword === "_blank" ? "" : target;
-                if (noopener) {
+                const isolated = openerPolicyRequiresNoopener(sourceDocument);
+                const targetName = isolated || keyword === "_blank" ? "" : target;
+                if (isolated || noopener) {
                     // A new browsing context group, which the frontend
                     // creates and navigates; no Window reaches it.
                     const requestURL = urlRecord ? urlRecord[0] : "about:blank";
