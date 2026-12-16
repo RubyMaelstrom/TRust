@@ -213,7 +213,7 @@ impl StyleView<'_> {
         let embedded = matches!(tag, "embed" | "iframe" | "img" | "object")
             || (tag == "input" && self.input_type(id) == "image");
         if embedded && let Some(align) = self.attr(id, "align") {
-            let (property, value) = match align.trim().to_ascii_lowercase().as_str() {
+            let (property, value) = match align.to_ascii_lowercase().as_str() {
                 "left" => ("float", "left"),
                 "right" => ("float", "right"),
                 "top" => ("vertical-align", "top"),
@@ -226,6 +226,39 @@ impl StyleView<'_> {
             };
             if !property.is_empty() {
                 hint(property, value.into());
+            }
+        }
+        // HTML #attributes-for-embedded-content-and-images. CSS uses
+        // the *dimension* parser (percentages, decimals and zero), not
+        // the IDL unsigned-long reflection. The same rule covers marquee.
+        if (embedded && tag != "iframe") || tag == "marquee" {
+            if let Some(space) = self.attr(id, "hspace").and_then(dimension_value) {
+                hint("margin-left", space.clone());
+                hint("margin-right", space);
+            }
+            if let Some(space) = self.attr(id, "vspace").and_then(dimension_value) {
+                hint("margin-top", space.clone());
+                hint("margin-bottom", space);
+            }
+        }
+        if embedded
+            && !matches!(tag, "iframe" | "embed")
+            && let Some(width @ 1..) = self.attr(id, "border").and_then(non_negative_integer)
+        {
+            for side in ["top", "right", "bottom", "left"] {
+                hint(border_property(side, "width"), format!("{width}px"));
+                hint(border_property(side, "style"), "solid".into());
+            }
+        }
+        // frameborder uses the signed integer parser. Invalid or zero
+        // removes the border, but a negative nonzero value does not.
+        if tag == "iframe"
+            && let Some(value) = self.attr(id, "frameborder")
+            && super::input::integer_parts(value)
+                .is_none_or(|(_, digits)| digits.bytes().all(|b| b == b'0'))
+        {
+            for side in ["top", "right", "bottom", "left"] {
+                hint(border_property(side, "width"), "0px".into());
             }
         }
         // HTML Rendering #the-marquee-element-2: width/height map to the
@@ -241,14 +274,6 @@ impl StyleView<'_> {
                 Some(height) => hint("height", height),
                 None if vertical => hint("height", "200px".into()),
                 None => {}
-            }
-            if let Some(space) = self.attr(id, "hspace").and_then(dimension_value) {
-                hint("margin-left", space.clone());
-                hint("margin-right", space);
-            }
-            if let Some(space) = self.attr(id, "vspace").and_then(dimension_value) {
-                hint("margin-top", space.clone());
-                hint("margin-bottom", space);
             }
             if !vertical {
                 hint("text-wrap-mode", "nowrap".into());
@@ -1159,6 +1184,67 @@ mod tests {
         assert_eq!(
             dom.computed_value(link, "color").as_deref(),
             Some("#0000ff")
+        );
+    }
+
+    #[test]
+    fn embedded_spacing_and_borders_follow_the_element_and_input_state() {
+        let mut dom = Dom::parse_document(
+            r#"<!doctype html><style>@layer a { #image {margin-left:7px;border-bottom-style:dotted} }</style>
+            <embed id=plugin hspace=" 5.5%" vspace="0" border=12>
+            <object id=obj vspace="2.25px" hspace=-0 border="+3x"></object>
+            <img id=image hspace="8" vspace="10%" border="9%">
+            <input id=button hspace=14 vspace=6 border=7 type=text>
+            <iframe id=f frameborder="-0x" hspace=10></iframe><img id=space align=" left ">"#,
+        );
+        for (id, property, expected) in [
+            ("plugin", "margin-left", Some("5.5%")),
+            ("plugin", "margin-right", Some("5.5%")),
+            ("plugin", "margin-bottom", Some("0px")),
+            ("plugin", "border-left-style", None),
+            ("obj", "margin-top", Some("2.25px")),
+            ("obj", "margin-right", None),
+            ("obj", "border-right-style", Some("solid")),
+            ("obj", "border-right-width", Some("3px")),
+            ("image", "border-left-width", Some("9px")),
+            ("image", "border-bottom-style", Some("dotted")),
+            ("image", "margin-left", Some("7px")),
+            ("image", "margin-right", Some("8px")),
+            ("image", "margin-bottom", Some("10%")),
+            ("button", "margin-left", None),
+            ("f", "margin-right", None),
+            ("f", "border-top-width", Some("0px")),
+            ("space", "float", None),
+        ] {
+            assert_eq!(
+                dom.computed_value(dom.get_by_id(id).unwrap(), property)
+                    .as_deref(),
+                expected,
+                "{id} {property}"
+            );
+        }
+        let button = dom.get_by_id("button").unwrap();
+        dom.set_attr(button, "type", "ImAgE");
+        assert_eq!(
+            dom.computed_value(button, "margin-right").as_deref(),
+            Some("14px")
+        );
+        assert_eq!(
+            dom.computed_value(button, "border-left-width").as_deref(),
+            Some("7px")
+        );
+        dom.set_attr(button, "type", "hidden");
+        assert_eq!(dom.computed_value(button, "margin-right"), None);
+        let frame = dom.get_by_id("f").unwrap();
+        dom.set_attr(frame, "frameborder", "-1");
+        assert_ne!(
+            dom.computed_value(frame, "border-right-width").as_deref(),
+            Some("0px")
+        );
+        dom.set_attr(frame, "frameborder", "invalid");
+        assert_eq!(
+            dom.computed_value(frame, "border-right-width").as_deref(),
+            Some("0px")
         );
     }
 

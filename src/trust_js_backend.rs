@@ -44461,6 +44461,42 @@ mod tests {
     }
 
     #[test]
+    fn embedded_spacing_reflects_unsigned_longs_for_all_input_types() {
+        // HTML #obsolete and #reflecting-content-attributes-in-idl-attributes.
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            r#"
+            const check = (ok, label) => { if (!ok) throw Error(label); };
+            for (const tag of ["input","embed","img","object"]) {
+                const element=document.createElement(tag);
+                for (const key of ["hspace","vspace"]) {
+                    const desc=Object.getOwnPropertyDescriptor(element.constructor.prototype,key);
+                    check(desc.configurable && desc.enumerable && element[key]===0,tag+key);
+                    element.setAttribute(key,"  +7.5%");
+                    check(element[key]===7,"integer prefix");
+                    element[key]=-1;
+                    check(element.getAttribute(key)==="0","out of range");
+                    element[key]=4294967308.9;
+                    check(element.getAttribute(key)==="12","modulo");
+                    if (tag==="input") {
+                        element.type="image";
+                        check(element[key]===12,"changed type");
+                        element.type="text";
+                    }
+                    element.removeAttribute(key);
+                    check(element[key]===0 && !element.hasAttribute(key),"removed");
+                    try { desc.set.call(document.body,1); throw Error("accepted body"); }
+                    catch(e) { if(!(e instanceof TypeError))throw e; }
+                }
+            }
+            "#,
+            "embedded spacing",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn reflected_attributes_follow_html_reflection_rules() {
         // HTML #reflecting-content-attributes-in-idl-attributes: unsigned and
         // limited numbers, URLs, enumerated keywords, DOMTokenLists with

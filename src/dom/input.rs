@@ -4,8 +4,10 @@ use crate::input::{NumericInput, NumericType};
 
 const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 
-/// HTML #rules-for-parsing-non-negative-integers.
-pub(super) fn parse_non_negative_integer(value: &str) -> Option<usize> {
+/// HTML #rules-for-parsing-integers. Keep the sign and the digit
+/// run separate so callers deciding only zero never need to convert
+/// an unbounded string to a machine integer.
+pub(super) fn integer_parts(value: &str) -> Option<(bool, &str)> {
     let trimmed = value.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let (negative, digits) = match trimmed.as_bytes().first() {
         Some(b'-') => (true, &trimmed[1..]),
@@ -18,7 +20,12 @@ pub(super) fn parse_non_negative_integer(value: &str) -> Option<usize> {
     if end == 0 {
         return None;
     }
-    let digits = &digits[..end];
+    Some((negative, &digits[..end]))
+}
+
+/// HTML #rules-for-parsing-non-negative-integers.
+pub(super) fn parse_non_negative_integer(value: &str) -> Option<usize> {
+    let (negative, digits) = integer_parts(value)?;
     if negative {
         // Only a negative zero is a non-negative integer.
         return digits.bytes().all(|b| b == b'0').then_some(0);
