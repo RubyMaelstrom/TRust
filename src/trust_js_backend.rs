@@ -818,8 +818,9 @@ struct TrustJsPendingFetch {
     /// networking task and owns the resulting Response/Body objects.
     context: u64,
     /// A frame's navigation fetch delivers to the container's Window.
-    /// #nav-stop on the active child can cancel that specific fetch.
-    navigation_target: Option<u64>,
+    /// Keep the container ID even before its first Window exists.
+    /// #nav-stop and superseding navigations cancel only that fetch.
+    navigation_target: Option<usize>,
     resolve: Handle,
     /// HTML image requests retain their element until their networking task finishes.
     native_lease: Option<DomResourceLease>,
@@ -20023,6 +20024,96 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_superseded_fetch_releases_parent_before_the_new_document_loads() {
+            // HTML #create-navigation-params-by-fetching, #finalize-a-cross-document-navigation,
+            // #potentially-delays-the-load-event. Neither server can finish
+            // early. Signals from the test drive the two requests separately.
+            use tokio::io::AsyncReadExt;
+            let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (first, waiting) = tokio::sync::watch::channel(false);
+            let (second, ready) = tokio::sync::watch::channel(false);
+            let server = crate::http::referer_server::Server::start_async(move |path| {
+                let mut waiting = waiting.clone();
+                let mut ready = ready.clone();
+                async move {
+                    match path.as_str() {
+                        "/ready" => {
+                            let _ = waiting.wait_for(|received| *received).await;
+                        }
+                        "/second" => {
+                            let _ = ready.wait_for(|received| *received).await;
+                        }
+                        _ => {}
+                    }
+                    (
+                        "text/html".into(),
+                        "Cache-Control: no-store\r\n".into(),
+                        b"<!doctype html><p>done</p>".to_vec(),
+                    )
+                }
+            })
+            .await;
+            let html = format!(
+                r#"<!doctype html><body><output id="result">pending</output>
+                <iframe src="http://{}/first"></iframe>
+                <script>
+                const out=document.querySelector("output"), frame=document.querySelector("iframe");
+                window.onload=()=>out.textContent+="|parent";
+                frame.onload=()=>out.textContent+="|child";
+                fetch("/ready").then(()=>{{frame.contentWindow.location.href="/second";out.textContent="replaced";}});
+                </script>"#,
+                held.local_addr().unwrap()
+            );
+            let mut env = PageEnv::bare(&server.base);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html, env);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let (mut original, _) = held.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                    let n = original.read(&mut bytes).await.unwrap();
+                    assert_ne!(n, 0);
+                    head.extend_from_slice(&bytes[..n]);
+                }
+                assert!(head.starts_with(b"GET /first "));
+                first.send_replace(true);
+                server.wait_for(&["/second"]).await;
+                // The first response cannot have arrived. Aborting the
+                // fetch must also stop the HTTP/1.1 transfer itself.
+                assert!(matches!(original.read(&mut bytes).await, Ok(0) | Err(_)));
+                let mut parent_loaded = false;
+                loop {
+                    match events.recv().await {
+                        Some(PageEvt::Updated { html, outcome }) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            if !parent_loaded && html.contains(">replaced|parent</output>") {
+                                parent_loaded = true;
+                                second.send_replace(true);
+                            } else if html.contains(">replaced|parent|child</output>") {
+                                assert!(parent_loaded);
+                                break;
+                            } else {
+                                // The renderer can present the same state
+                                // several times during child navigation.
+                                assert!(
+                                    !html.contains(">replaced|child")
+                                        && !html.contains("|parent|parent"),
+                                    "unexpected load order: {html}"
+                                );
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        None => panic!("actor stopped while navigating"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("canceling the first fetch did not unblock the parent");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn slow_iframe_navigation_fetch_does_not_block_the_parent_event_loop() {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             // HTML #navigate fetches a nested navigable's document in parallel.
@@ -20790,6 +20881,7 @@ host_functions! {
     ("__http_fetch", 5, host_http_fetch, []),
     ("__http_navigate", 3, host_http_navigate, []),
     ("__http_navigate_async", 4, host_http_navigate_async, []),
+    ("__dom_abort_navigation", 1, guarded_abort_navigation, [0]),
     ("__http_fetch_async", 5, host_http_fetch_async, []),
     ("__http_fetch_pull", 1, host_http_fetch_pull, []),
     ("__http_fetch_take", 2, host_http_fetch_take, []),
@@ -22202,6 +22294,7 @@ node_access_guards! {
     guarded_connect_policy = host_connect_policy, [0], Invalidate;
     guarded_nonce = host_nonce, [0], Invalidate;
     guarded_script_started = host_script_started, [0], Invalidate;
+    guarded_abort_navigation = host_abort_navigation, [0], Invalidate;
     guarded_protocol_handler = host_protocol_handler, [0], Throw;
     guarded_speculation_nodes = host_speculation_nodes, [0], Invalidate;
     guarded_insertion_resources = host_insertion_resources, [0], Invalidate;
@@ -24248,10 +24341,7 @@ fn host_http_navigate_async<'s>(
     let dispatch = navigation.and_then(|navigation| {
         let state = ctx.host_mut::<HostState>()?;
         let events = state.task_events.clone()?;
-        let navigation_target = navigation
-            .node
-            .filter(|_| !traversal)
-            .and_then(|node| state.frame_contexts.get(&node).copied());
+        let navigation_target = navigation.node.filter(|_| !traversal);
         let network = state.network.as_mut()?;
         let id = network.next_fetch_id;
         network.next_fetch_id += 1;
@@ -25194,6 +25284,43 @@ fn host_http_fetch_cancel<'s>(
     Ok(Value::Undefined)
 }
 
+/// HTML #create-navigation-params-by-fetching and Fetch #fetch-controller-abort.
+/// Remove the request *before* resolving the private promise. A queued
+/// NavigateDone task and a new request for the same frame can then coexist
+/// without either the old body or its load event reaching the new document.
+fn cancel_navigation_fetches(ctx: &mut Ctx<'_>, frame: usize) {
+    let Some(network) = ctx
+        .host_mut::<HostState>()
+        .and_then(|state| state.network.as_mut())
+    else {
+        return;
+    };
+    let stopped: Vec<_> = network
+        .pending_fetches
+        .extract_if(|_, pending| pending.navigation_target == Some(frame))
+        .map(|(_, pending)| pending)
+        .collect();
+    for pending in stopped {
+        if let Some(task) = pending.task {
+            task.abort();
+        }
+        let resolve = held(ctx, &pending.resolve);
+        let _ = ctx.invoke(resolve, Value::Undefined, &[Value::Null]);
+    }
+}
+
+fn host_abort_navigation<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let frame = host_arg_node(&host_dom(ctx).borrow(), args, 0);
+    if let Some(frame) = frame {
+        cancel_navigation_fetches(ctx, frame);
+    }
+    Ok(Value::Undefined)
+}
+
 /// HTML #dom-window-stop: "If this's navigable is null, then return" ran in
 /// the prelude; stop loading this Window's navigable.
 fn host_stop_loading<'s>(
@@ -25218,24 +25345,14 @@ fn stop_loading_navigable<'s>(ctx: &mut Ctx<'s>, context: u64) -> bool {
     let navigation = call_trust_in_context(ctx, context, "cancelNavigation", &[])
         .is_some_and(|value| ctx.to_boolean(&value));
     if navigation
-        && let Some(network) = ctx
-            .host_mut::<HostState>()
-            .and_then(|state| state.network.as_mut())
+        && let Some(frame) = ctx.host::<HostState>().and_then(|state| {
+            state
+                .frame_contexts
+                .iter()
+                .find_map(|(&node, &owner)| (owner == context).then_some(node))
+        })
     {
-        let stopped: Vec<_> = network
-            .pending_fetches
-            .extract_if(|_, pending| pending.navigation_target == Some(context))
-            .map(|(_, pending)| pending)
-            .collect();
-        for pending in stopped {
-            if let Some(task) = pending.task {
-                task.abort();
-            }
-            // Settle the container's private promise to retire its load
-            // reservation. The canceled generation ignores the response.
-            let resolve = held(ctx, &pending.resolve);
-            let _ = ctx.invoke(resolve, Value::Undefined, &[Value::Null]);
-        }
+        cancel_navigation_fetches(ctx, frame);
     }
     // Step 3, #abort-a-document-and-its-descendants: queue a global task on
     // the navigation and traversal task source to abort each descendant
@@ -55865,7 +55982,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 327, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 328, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

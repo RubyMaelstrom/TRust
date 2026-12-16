@@ -211,6 +211,7 @@ pub(crate) const HOST_BOUNDARY_SIGNATURES: &[(&str, usize)] = &[
     ("__http_fetch", 5),
     ("__http_navigate", 3),
     ("__http_navigate_async", 4),
+    ("__dom_abort_navigation", 1),
     ("__http_fetch_async", 5),
     ("__http_fetch_pull", 1),
     ("__http_fetch_take", 2),

@@ -3132,6 +3132,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function destroyFrameNavigable(frame) {
         if (!frame) return;
         frameNavigationURLs.delete(frame);
+        internalsFor(frame).trustNavigationQueued=false;
+        abortFrameFetch(frame);
         const owner = internalsOf(frame).historyOwner;
         if (owner) {
             if (owner.navigationAPI) owner.navigationAPI.destroyed();
@@ -5884,10 +5886,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const index = pending.indexOf(reservation);
             if (index >= 0) pending.splice(index, 1);
         }
+        releaseFrameDelay(reservation);
+    }
+    function releaseFrameDelay(reservation) {
+        if (reservation.released) return;
+        reservation.released=true;
         trust.pendingFrameNavigationTasks = Math.max(
             0, trust.pendingFrameNavigationTasks - 1);
         if (!trust.pendingFrameNavigationTasks && frameLoadWaiters.length)
             for (const resume of frameLoadWaiters.splice(0)) __queue_dom_task(resume);
+    }
+    // HTML #create-navigation-params-by-fetching. Clear the token before
+    // aborting: settling the old private promise must never load an error
+    // page or attach the old reservation to a different Document.
+    function abortFrameFetch(frame) {
+        const slot=internalsOf(frame), token=slot.trustNavigationToken;
+        if (!token || token.traversal) return false;
+        slot.trustNavigationToken=null;
+        retireFrameNavigationReservation(frame,token.reservation);
+        __dom_abort_navigation(nodeIds.get(frame));
+        return true;
     }
     function retireFrameNavigation(frame, generation) {
         const pending = frame && internalsFor(frame).trustPendingNavigationReservations;
@@ -6492,7 +6510,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // and returns a promise for the response's processing, so a slow frame
     // server never blocks this event loop. Synchronous callers (one-shot
     // transforms, a first contentDocument read) keep the blocking fetch.
-    function processIframeAttributes(frame, parallel = false) {
+    function processIframeAttributes(frame, parallel = false, reservation = null) {
         // A queued attribute task may outlive removal of its iframe. The
         // removed navigable is destroyed by the DOM removal steps and must not
         // be resurrected by that stale task.
@@ -6522,7 +6540,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (srcdoc !== null) {
             if (!locationNavigation && !changed && slot.loadedSrcdoc === srcdoc) return;
             slot.historyNavigation = {mode, iframePolicy:policy, sandbox, data:navigationURL?.navigationData};
-            slot.trustNavigationToken = null;
+            abortFrameFetch(frame);
             if (!locationNavigation) slot.loadedSrcdoc = srcdoc;
             internalsFor(frame).loadedSrc = undefined;
             // about:srcdoc: the markup IS the document; base/origin inherit the
@@ -6552,7 +6570,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!changed && !locationNavigation && slot.loadedSrc === url) return;
         slot.historyNavigation = {mode:url.startsWith("javascript:") ? "replace" : mode,
             iframePolicy:policy, sandbox, data:navigationURL?.navigationData};
-        slot.trustNavigationToken = null;
+        const superseded=abortFrameFetch(frame) || navigationURL?.superseded;
         // HTML #navigate-to-a-javascript:-url. Attribute navigation
         // already runs on a queued task. Use the actual child Realm, never
         // the parent's global temporarily bound to the child's Document.
@@ -6621,14 +6639,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const allowsDownload = !((sourceSandbox | sandbox) & SANDBOX_DOWNLOADS);
         if (parallel && navigateDocumentAsync) {
             // A later navigation of this frame supersedes the response.
-            const token = {__proto__:null, traversal:mode==="traverse"};
-            internalsFor(frame).trustNavigationToken = token;
+            const token = slot.trustNavigationToken = {__proto__:null, traversal:mode==="traverse",reservation};
+            // HTML #finalize-a-cross-document-navigation clears the
+            // navigable's single "is delaying load events" flag even
+            // for a canceled navigation. The new fetch can still be
+            // pending at that point. Its eventual Document has its own
+            // load delay (#potentially-delays-the-load-event).
+            if (superseded && reservation && !token.traversal) __queue_dom_task(() => {
+                if (slot.trustNavigationToken===token && reservation.active)
+                    releaseFrameDelay(reservation);
+            });
             let pending;
             try { pending = navigateDocumentAsync(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext, navigationURL?.navigationData?.post ?? restored?.post,mode,allowsDownload); }
             catch (e) { pending = resolvedPromise(null); }
             return messageApply(platformPromiseThen, pending, [function (r) {
-                if (internalsFor(frame).trustNavigationToken !== token || !frame.isConnected) return;
-                internalsFor(frame).trustNavigationToken = null;
+                if (slot.trustNavigationToken!==token || !frame.isConnected) return;
+                slot.trustNavigationToken=null;
+                if (reservation?.released && reservation.active) {
+                    reservation.released=false;
+                    ++trust.pendingFrameNavigationTasks;
+                }
                 processFrameNavigationResponse(frame, url, r, timingStart);
             }]);
         }
@@ -6757,7 +6787,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parsed = raw ? encodingParseForNode(raw,element) : null;
         const url = parsed && parsed[0];
         const blob = parsed && parsed[1] === "blob:" ? blobURLEntry(withoutHash(url)) : null;
-        const reservation = {active:true, generation:null};
+        const reservation = {__proto__:null, active:true, generation:null, released:false};
         trust.pendingFrameNavigationTasks++;
         state = {enabled, mode:enabled && raw ? "pending" : "fallback", pending:reservation};
         embeddedRecords.set(element,state);
@@ -6909,12 +6939,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     else slot.loadedSrcdoc = contentAttribute(nodeIds.get(frame),"srcdoc");
                 }
             }
-            if (fetching) slot.trustNavigationToken = null;
+            if (fetching) abortFrameFetch(frame);
             slot.historyNavigation = undefined;
         }
         return true;
     };
     trust.cancelLocationNavigation = function(frame) {
+        abortFrameFetch(frame);
         const info=frameNavigationURLs.get(frame);
         if (info?.location) frameNavigationURLs.set(frame,{canceled:true});
     };
@@ -6950,7 +6981,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (parsed) {
                 const url = parsed[0], hash = url.indexOf("#");
                 const key = hash < 0 ? url : url.slice(0, hash);
-                frameNavigationURLs.set(frame, { source, parsed, location:!!locationRequest,
+                // A later navigation can supersede this one before its
+                // fetch task runs. Coalesce the I/O, but preserve the
+                // canceled navigation's completion steps. A discovery
+                // sweep of unchanged attributes isn't a navigation.
+                const superseded=slot.trustNavigationQueued && !!previous?.parsed &&
+                    previous.mode!=="traverse" && (!!locationRequest || changedName!==null);
+                frameNavigationURLs.set(frame, { source, parsed, location:!!locationRequest, superseded,
                     mode:locationRequest ? locationRequest[1] : null,
                     entry:locationRequest ? locationRequest[7] : null,
                     navigationData:locationRequest?.[8],
@@ -6964,10 +7001,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (internalsFor(frame).trustNavigationQueued) return false;
         internalsFor(frame).trustNavigationQueued = true;
         trust.pendingFrameNavigationTasks++;
-        const reservation = { active: true, generation: null };
+        const reservation = {__proto__:null, active:true, generation:null, released:false};
         (internalsFor(frame).trustPendingNavigationReservations ||=
             []).push(reservation);
         __queue_dom_task(function () {
+            if (!reservation.active) return;
             internalsFor(frame).trustNavigationQueued = false;
             if (!frame.isConnected) {
                 retireFrameNavigationReservation(frame, reservation);
@@ -6981,6 +7019,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // navigation entry here instead. A parallel fetch keeps the entry
             // (and so the parent's load event) until its response is handled.
             const settle = function () {
+                if (!reservation.active) return;
                 try { loadFrameStyles(frame); }
                 catch (e) { ftrace("queueFrameNavigation styles threw " + ((e && e.message) || e)); }
                 const generation = internalsFor(frame).trustLoadGeneration || 0;
@@ -6991,7 +7030,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             let pending;
             try {
                 ftrace("queueFrameNavigation task -> processIframeAttributes src=" + frame.getAttribute("src") + " connected=" + frame.isConnected);
-                pending = processIframeAttributes(frame, true);
+                pending = processIframeAttributes(frame, true, reservation);
             } catch (e) { ftrace("queueFrameNavigation task threw " + ((e && e.message) || e)); }
             // A parallel navigation returns its platform promise (no author thenable).
             if (pending) messageApply(platformPromiseThen, pending, [settle, settle]);
@@ -32889,7 +32928,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!frame.isConnected || internalsOf(frame).contentRealmWindow!==child || frameNavigationURLs.has(frame)) return;
         const slot=internalsFor(frame);
         slot.historyNavigation={mode:"replace",data:{__proto__:null,beforeUnload:true}};
-        slot.trustNavigationToken=null;
+        abortFrameFetch(frame);
         // Clone the replaced Document's policy container, even if it is
         // different from the parent Document's policy.
         frameBasePolicies.set(frame,"previous");
@@ -46037,7 +46076,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 trust.navigation=null;
                 if (realmRootFrame) {
                     const frame=internalsFor(realmRootFrame);
-                    frame.trustNavigationToken=null;
                     frame.historyNavigation=undefined;
                     trustOf(cfg.parentWindow)?.cancelLocationNavigation(realmRootFrame);
                 }
