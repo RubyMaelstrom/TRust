@@ -25,6 +25,7 @@ pub(crate) enum Effect {
     Image(NodeId),
     Frame(NodeId),
     StyleClosed(NodeId),
+    ScriptChildren(NodeId),
     MediaCreated(NodeId),
     MediaClosed(NodeId),
     SlotChange,
@@ -663,6 +664,120 @@ mod tests {
             Some("parsererror")
         );
         assert!(dom.script_nodes().is_empty());
+    }
+
+    #[test]
+    fn adoption_agency_rejects_a_moved_ancestor_including_a_template_or_shadow_host() {
+        for kind in ["ordinary", "template", "shadow", "inner-loop"] {
+            let arena = Rc::new(RefCell::new(Dom::new()));
+            let parser = DocumentParser::new(arena.clone());
+            let input = BufferQueue::default();
+            let inner = if kind == "inner-loop" { "<i>" } else { "" };
+            input.push_back(StrTendril::from(
+                format!(
+                    "<!doctype html><body><div id=ca><b>{inner}<p id=fb><script>move()</script>"
+                )
+                .as_str(),
+            ));
+            assert!(matches!(
+                consume_until_boundary(&parser, &input),
+                Boundary::Script(_)
+            ));
+            let (body, ancestor, block) = {
+                let mut dom = arena.borrow_mut();
+                let block = dom.get_by_id("fb").unwrap();
+                let ancestor = dom.get_by_id("ca").unwrap();
+                let body = dom.node(ancestor).parent.unwrap();
+                dom.append(body, block);
+                let target = match kind {
+                    "template" => {
+                        let template = dom.create_element("template");
+                        dom.append(block, template);
+                        dom.content_target(template)
+                    }
+                    "shadow" => {
+                        let host = dom.create_element("div");
+                        dom.append(block, host);
+                        dom.attach_shadow(host)
+                    }
+                    _ => block,
+                };
+                dom.append(target, ancestor);
+                (body, ancestor, block)
+            };
+            input.push_back(StrTendril::from("</b></div><p id=after>after"));
+            assert!(matches!(
+                consume_until_boundary(&parser, &input),
+                Boundary::InputNeeded
+            ));
+            let dom = arena.borrow();
+            assert!(!dom.is_connected(ancestor), "{kind}");
+            assert!(!dom.is_connected(block), "{kind}");
+            if kind != "inner-loop" {
+                assert_eq!(dom.node(block).parent, None, "{kind}");
+            }
+            assert_eq!(
+                dom.node(dom.get_by_id("after").unwrap()).parent,
+                Some(body),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn parser_skips_doctype_in_an_occupied_document_even_after_leading_comments() {
+        for element in [false, true] {
+            let dom = Rc::new(RefCell::new(Dom::new()));
+            let parser = DocumentParser::new(dom.clone());
+            let document = dom.borrow().document();
+            let first = if element {
+                dom.borrow_mut().create_element("x")
+            } else {
+                dom.borrow_mut().create_doctype("x", "", "")
+            };
+            dom.borrow_mut().append(document, first);
+            let input = BufferQueue::default();
+            input.push_back(StrTendril::from("<!--first--><!doctype html>"));
+            assert!(matches!(
+                consume_until_boundary(&parser, &input),
+                Boundary::InputNeeded
+            ));
+            let dom = dom.borrow();
+            assert_eq!(dom.children(document).len(), 2);
+            assert!(matches!(
+                dom.node(dom.children(document)[1]).data,
+                NodeData::Comment(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn foster_parent_redirects_both_text_and_elements_into_template_contents() {
+        let arena = Rc::new(RefCell::new(Dom::new()));
+        let parser = DocumentParser::new(arena.clone());
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from("<table id=t><tr><script>move()</script>"));
+        assert!(matches!(
+            consume_until_boundary(&parser, &input),
+            Boundary::Script(_)
+        ));
+        let (template, table) = {
+            let mut dom = arena.borrow_mut();
+            let table = dom.get_by_id("t").unwrap();
+            let template = dom.create_element("template");
+            dom.append(template, table);
+            (template, table)
+        };
+        input.push_back(StrTendril::from("<b>x</b>text</table>"));
+        assert!(matches!(
+            consume_until_boundary(&parser, &input),
+            Boundary::InputNeeded
+        ));
+        let dom = arena.borrow();
+        assert_eq!(dom.children(template), vec![table]);
+        let contents = dom.content_target(template);
+        assert_eq!(dom.text_content(contents), "xtext");
+        assert_eq!(dom.tag_name(dom.children(contents)[0]), Some("b"));
     }
 
     #[test]

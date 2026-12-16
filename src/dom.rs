@@ -819,6 +819,9 @@ pub struct Dom {
     shadow_roots: FxHashMap<NodeId, NodeId>,
     /// and the reverse: shadow root fragment → host element.
     shadow_hosts: FxHashMap<NodeId, NodeId>,
+    /// DOM #concept-documentfragment-host for template contents. Keep
+    /// this index out of composed-tree walks and selector matching.
+    template_hosts: FxHashMap<NodeId, NodeId>,
     shadow_data: FxHashMap<NodeId, shadow::ShadowRootData>,
     /// HTML #manually-assigned-nodes and DOM's manual slot assignment.
     manual_slots: slotting::ManualSlots,
@@ -1461,6 +1464,7 @@ impl Dom {
             referrer_meta_updates: _,
             shadow_roots,
             shadow_hosts,
+            template_hosts,
             shadow_data,
             manual_slots: _,
             slot_directory: _,
@@ -1745,6 +1749,7 @@ impl Dom {
                 .saturating_mul(std::mem::size_of::<(NodeId, bool)>()),
         );
         fixed_map!(shadow_hosts, (NodeId, NodeId));
+        fixed_map!(template_hosts, (NodeId, NodeId));
         fixed_map!(shadow_data, (NodeId, shadow::ShadowRootData));
         bytes = bytes.saturating_add(self.slotting_retained_bytes());
         bytes = bytes.saturating_add(ce_registries.retained_bytes());
@@ -2178,6 +2183,7 @@ impl Dom {
             referrer_meta_updates: Vec::new(),
             shadow_roots: FxHashMap::default(),
             shadow_hosts: FxHashMap::default(),
+            template_hosts: FxHashMap::default(),
             shadow_data: FxHashMap::default(),
             manual_slots: slotting::ManualSlots::default(),
             slot_directory: std::sync::OnceLock::new(),
@@ -4927,6 +4933,13 @@ impl Dom {
                 .allocate_at(ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed), node),
             None => self.nodes.allocate(node),
         };
+        if let NodeData::Element {
+            template_contents: Some(fragment),
+            ..
+        } = &self.nodes[id].data
+        {
+            self.template_hosts.insert(*fragment, id);
+        }
         if input_form_reference {
             self.form_reference_inputs.insert(id);
         }
@@ -5192,19 +5205,10 @@ impl Dom {
     /// host, or the template whose contents it is. Explicit adoption
     /// of the fragment can change its document without changing its host.
     pub(crate) fn fragment_host(&self, fragment: NodeId) -> Option<NodeId> {
-        if let Some(&host) = self.shadow_hosts.get(&fragment) {
-            return Some(host);
-        }
-        let node = self.nodes.get(fragment)?;
-        if !matches!(node.data, NodeData::Fragment) || node.parent.is_some() {
-            return None;
-        }
-        self.nodes.ids().find(|&id| {
-            matches!(&self.nodes[id].data, NodeData::Element {
-                template_contents: Some(contents),
-                ..
-            } if *contents == fragment)
-        })
+        self.shadow_hosts
+            .get(&fragment)
+            .or_else(|| self.template_hosts.get(&fragment))
+            .copied()
     }
 
     pub fn create_fragment(&mut self) -> NodeId {
@@ -5442,10 +5446,33 @@ impl Dom {
         }
     }
 
+    /// DOM #concept-node-adopt removes the moving node before
+    /// reinsertion. HTML #the-iframe-element destroys child navigables
+    /// during removal. When a subtree is being moved into one of its
+    /// own child documents the presentation edge must come off *before*
+    /// splicing the new parent, even though the rest of Window teardown
+    /// is delivered by the caller. A Document is never a DOM child.
+    fn detach_target_embedding(&mut self, child: NodeId, mut document: NodeId) {
+        if document == self.document()
+            || self.nodes[child].owner_document == document
+            || (self.nodes[child].first_child.is_none() && !self.shadow_roots.contains_key(&child))
+        {
+            return;
+        }
+        while let Some(frame) = self.nodes[document].parent {
+            if self.is_host_including_inclusive_ancestor(child, frame) {
+                self.detach(document);
+                break;
+            }
+            document = self.nodes[frame].owner_document;
+        }
+    }
+
     pub fn append(&mut self, parent: NodeId, child: NodeId) {
         let owner_document = self.nodes[parent].owner_document;
         let registry_context = self.registry_context_before_insertion(child);
         self.detach(child);
+        self.detach_target_embedding(child, owner_document);
         self.note_tree_style_mutation(Some(parent), child);
         let old_last = self.nodes[parent].last_child;
         self.nodes[child].parent = Some(parent);
@@ -5838,6 +5865,7 @@ impl Dom {
         let owner_document = self.nodes[parent].owner_document;
         let registry_context = self.registry_context_before_insertion(child);
         self.detach(child);
+        self.detach_target_embedding(child, owner_document);
         self.note_tree_style_mutation(Some(parent), child);
         let prev = self.nodes[reference].prev_sibling;
         self.nodes[child].parent = Some(parent);
@@ -13618,34 +13646,44 @@ impl Dom {
         false
     }
 
-    /// Pre-insertion validity (WHATWG DOM §4.2.3): is `node` a *host-including
-    /// inclusive ancestor* of `parent`? `appendChild`/`insertBefore`/
-    /// `replaceChild` throw `HierarchyRequestError` when it is — the step that
-    /// keeps the tree acyclic, since a node can never become a descendant of
-    /// itself. "Inclusive" covers `node == parent`; "host-including" climbs
-    /// across shadow boundaries via `parent_composed` (a shadow root hands off
-    /// to its host), so a cycle can't form in the composed tree either — which
-    /// is the tree the layout containing-block walk traverses, so enforcing
-    /// this here is what lets that walk run unbounded like a browser's.
+    /// DOM #concept-tree-host-including-inclusive-ancestor and HTML
+    /// #template-contents. Only a DocumentFragment crosses to its host.
+    /// A child navigable's Document stops the walk even though layout
+    /// stores it under a frame in the same arena.
     pub fn is_host_including_inclusive_ancestor(&self, node: NodeId, parent: NodeId) -> bool {
         if node == parent {
-            return true; // the "inclusive" case
+            return true;
         }
-        // A *proper* ancestor must have at least one composed descendant — a
-        // light child or a hosted shadow tree. A node with neither can't be one
-        // (it appears on no ancestor chain), so we skip the walk entirely. This
-        // is the dominant insertion: a freshly created / leaf node, made O(1).
-        if self.nodes[node].first_child.is_none() && !self.shadow_roots.contains_key(&node) {
+        // Most insertions are fresh leaves. Only an element hosting a
+        // shadow tree or template contents has an edge without children.
+        let candidate = &self.nodes[node];
+        if candidate.first_child.is_none()
+            && !self.shadow_roots.contains_key(&node)
+            && !matches!(
+                candidate.data,
+                NodeData::Element {
+                    template_contents: Some(_),
+                    ..
+                }
+            )
+        {
             return false;
         }
-        let mut cur = self.parent_composed(parent);
-        while let Some(p) = cur {
-            if p == node {
+        let mut current = parent;
+        loop {
+            let next = match &self.nodes[current].data {
+                NodeData::Document => None,
+                NodeData::Fragment => self.fragment_host(current),
+                _ => self.nodes[current].parent,
+            };
+            let Some(ancestor) = next else {
+                return false;
+            };
+            if ancestor == node {
                 return true;
             }
-            cur = self.parent_composed(p);
+            current = ancestor;
         }
-        false
     }
 
     /// DOM #concept-node-ensure-pre-insertion-validity ("ensure pre-insert
@@ -14898,6 +14936,7 @@ impl Dom {
             } = &mut self.nodes[copy].data
             {
                 *template_contents = Some(frag);
+                self.template_hosts.insert(frag, copy);
             }
             // HTML #template-contents: the copy's own contents belong to its
             // node document's appropriate template contents owner document.
@@ -15366,6 +15405,7 @@ impl Dom {
             } = &mut self.nodes[copy].data
             {
                 *template_contents = Some(frag);
+                self.template_hosts.insert(frag, copy);
             }
             for c in other.child_iter(sc) {
                 let cc = self.transplant_with(other, c, true, ids);
@@ -30417,11 +30457,10 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
             }
         }
         if let NodeOrText::AppendNode(id) = child {
-            if (dom.nodes[id].first_child.is_some()
-                || id == parent
-                || dom.shadow_root(id).is_some())
-                && dom.is_host_including_inclusive_ancestor(id, parent)
-            {
+            if dom.is_host_including_inclusive_ancestor(id, parent) {
+                // A fragment parser defers the adoption agency removal
+                // until it has checked the redirected reference child.
+                self.drop_invalid_reparenting(dom, id);
                 return;
             }
             if let Some(filter) = &self.filter {
@@ -30463,6 +30502,23 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         self.insert_unfiltered(dom, parent, reference, child);
     }
 
+    /// HTML #adoption-agency-algorithm. Removal precedes the cycle
+    /// check. With a redirected fragment insertion html5ever delegates
+    /// removal to the sink. A newly constructed custom element, however,
+    /// stays wherever its constructor placed it.
+    fn drop_invalid_reparenting(&self, dom: &mut Dom, node: NodeId) {
+        if let Some(effects) = &self.live_effects
+            && effects.constructed.get() != Some(node)
+            && let Some(old) = dom.nodes[node].parent
+        {
+            self.flush_pending_text_record();
+            self.record_child(dom, node, false);
+            self.fragment_reaction(dom, node, false);
+            dom.detach(node);
+            self.parser_slot_change(dom, old, node, false);
+        }
+    }
+
     fn insert_unfiltered(
         &self,
         dom: &mut Dom,
@@ -30490,7 +30546,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         match child {
             NodeOrText::AppendNode(n) if self.live_effects.is_some() => {
                 self.flush_pending_text_record();
-                if !self.can_insert_constructed(dom, n, parent) {
+                if !self.can_insert_parser_node(dom, n, parent) {
                     return;
                 }
                 self.inherit_new_child_registry(dom, n, parent);
@@ -30509,6 +30565,22 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                 }
                 self.parser_slot_change(dom, parent, n, true);
                 self.record_child(dom, n, true);
+                // An author can make a script the foster parent of a
+                // token. HTML #the-script-element runs its children
+                // changed steps even during tree construction, unless
+                // the script itself still belongs to this parser.
+                if dom.tag_name(parent) == Some("script")
+                    && dom.is_html_element(parent)
+                    && !dom.script_started(parent)
+                    && dom.is_dom_connected(parent)
+                    && let Some(effects) = &self.live_effects
+                    && !effects.scripts.borrow().iter().any(|(id, _)| *id == parent)
+                {
+                    effects
+                        .items
+                        .borrow_mut()
+                        .push(html_parser::Effect::ScriptChildren(parent));
+                }
                 if dom.tag_name(n) == Some("script")
                     && matches!(dom.namespace_uri(n), Some(HTML_NAMESPACE | SVG_NAMESPACE))
                 {
@@ -30705,7 +30777,7 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         }
     }
 
-    fn can_insert_constructed(&self, dom: &Dom, node: NodeId, parent: NodeId) -> bool {
+    fn can_insert_parser_node(&self, dom: &mut Dom, node: NodeId, parent: NodeId) -> bool {
         let Some(effects) = &self.live_effects else {
             return true;
         };
@@ -30713,13 +30785,21 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
         // creation reaction can already parent the element or move its
         // insertion target under it. Keep the parser's handle without
         // moving it out of the position chosen by that reaction.
-        if effects.constructed.get() == Some(node)
-            // #parsing-xhtml-documents instead performs DOM append,
-            // which moves a reparented element from its previous parent.
-            && ((dom.nodes[node].parent.is_some() && !dom.is_xml_document(effects.document))
-                || dom.is_host_including_inclusive_ancestor(node, parent))
+        let constructed = effects.constructed.get() == Some(node);
+        // HTML #adoption-agency-algorithm and #insert-an-element-at-the-
+        // adjusted-insertion-location. The parser stack is a snapshot of
+        // parsing order. A script may have moved the intended parent under
+        // the last node, even when neither is a custom element.
+        if dom.is_host_including_inclusive_ancestor(node, parent)
+            || (constructed
+                && dom.nodes[node].parent.is_some()
+                && !dom.is_xml_document(effects.document))
         {
-            effects.constructed.set(None);
+            if constructed {
+                effects.constructed.set(None);
+            } else {
+                self.drop_invalid_reparenting(dom, node);
+            }
             return false;
         }
         true
@@ -30941,14 +31021,17 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         prev_element: &NodeId,
         child: NodeOrText<NodeId>,
     ) {
-        if self.arena().borrow().nodes[*element].parent.is_some() {
-            self.append_before_sibling(element, child);
-        } else {
-            // A detached table can be preceded by an open template. HTML
-            // redirects that insertion point to the template contents.
-            let parent = self.arena().borrow().content_target(*prev_element);
-            self.append(&parent, child);
-        }
+        // HTML #appropriate-place-for-inserting-a-node. A preceding
+        // script can move the table between any two foster insertions,
+        // even within one reconstructed token. If its current parent
+        // is a template then redirect to its contents and discard the
+        // reference child. insert_at also handles a template patch.
+        let mut dom = self.arena().borrow_mut();
+        let parent = dom.nodes[*element].parent;
+        let candidate = parent.unwrap_or(*prev_element);
+        let target = dom.content_target(candidate);
+        let reference = (parent.is_some() && target == candidate).then_some(*element);
+        self.insert_at(&mut dom, target, reference, child);
     }
 
     fn append_doctype_to_document(
@@ -30958,8 +31041,19 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> TreeSink for Sink<A> {
         system_id: StrTendril,
     ) {
         let mut dom = self.arena().borrow_mut();
-        let dt = dom.create_doctype(&name, &public_id, &system_id);
         let document = self.document(&dom);
+        // HTML #the-initial-insertion-mode. A script may have inserted
+        // an element or a doctype before the first token arrived. Still
+        // let the tree builder determine the mode from that token.
+        if dom.child_iter(document).any(|node| {
+            matches!(
+                dom.nodes[node].data,
+                NodeData::Doctype(_) | NodeData::Element { .. }
+            )
+        }) {
+            return;
+        }
+        let dt = dom.create_doctype(&name, &public_id, &system_id);
         if self.live_effects.is_some() {
             self.flush_pending_text_record();
             dom.append(document, dt);
@@ -32351,6 +32445,32 @@ mod tests {
         let deep = dom.create_element("span");
         dom.append(bare_shadow, deep);
         assert!(dom.is_host_including_inclusive_ancestor(bare, deep));
+    }
+
+    #[test]
+    fn template_hosts_participate_in_pre_insert_checks_but_not_composition() {
+        let mut dom =
+            Dom::parse_document("<template id=a><template><span></span></template></template>");
+        let a = dom.get_by_id("a").unwrap();
+        let clone = dom.clone_subtree(a, true);
+        for outer in [a, clone] {
+            let content = dom.content_target(outer);
+            let inner = dom.child_iter(content).next().unwrap();
+            let leaf = dom.child_iter(dom.content_target(inner)).next().unwrap();
+            assert_eq!(dom.parent_composed(content), None);
+            assert_eq!(dom.fragment_host(content), Some(outer));
+            assert!(dom.is_host_including_inclusive_ancestor(outer, leaf));
+            assert!(dom.is_host_including_inclusive_ancestor(inner, leaf));
+            assert!(
+                dom.ensure_pre_insert_validity(outer, leaf, None, &|_| false)
+                    .is_err()
+            );
+            assert!(
+                dom.ensure_pre_insert_validity(outer, content, None, &|_| false)
+                    .is_err()
+            );
+        }
+        assert!(!dom.is_host_including_inclusive_ancestor(a, dom.content_target(clone)));
     }
 
     #[test]
@@ -37527,6 +37647,45 @@ mod tests {
             !dom.matches(child, &SelectorList::parse("iframe p").unwrap()),
             "selector ancestry stops at the child document element"
         );
+    }
+
+    #[test]
+    fn adoption_into_a_child_document_drops_the_embedding_edge_before_insertion() {
+        for nested in [false, true] {
+            let mut dom =
+                Dom::parse_document("<section id=wrapper><iframe id=frame></iframe></section>");
+            let moving = dom.get_by_id("wrapper").unwrap();
+            let frame = dom.get_by_id("frame").unwrap();
+            let mut body = dom
+                .install_frame_document(
+                    frame,
+                    "<iframe id=inner></iframe><p>x</p>",
+                    "https://example.test/",
+                )
+                .unwrap();
+            let outer_doc = dom.frame_document(frame).unwrap();
+            if nested {
+                let inner = dom
+                    .child_iter(body)
+                    .find(|&node| dom.tag_name(node) == Some("iframe"))
+                    .unwrap();
+                body = dom
+                    .install_frame_document(inner, "<p>child</p>", "https://example.test/child")
+                    .unwrap();
+            }
+            let document = dom.owner_document(body).unwrap();
+            let before = nested.then(|| dom.child_iter(body).next().unwrap());
+            assert!(
+                dom.ensure_pre_insert_validity(moving, body, before, &|_| false)
+                    .is_ok()
+            );
+            dom.insert_before(body, moving, before);
+            assert_eq!(dom.node(moving).parent, Some(body));
+            assert_eq!(dom.owner_document(moving), Some(document));
+            assert_eq!(dom.node(outer_doc).parent, None);
+            assert_eq!(dom.frame_document(frame), None);
+            assert!(!dom.is_connected(moving));
+        }
     }
 
     #[test]

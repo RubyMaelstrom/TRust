@@ -1586,6 +1586,10 @@ where
         } else {
             insertion_point
         };
+        // A table may have been moved inside a script. Its children
+        // changed steps can run script synchronously, before the next
+        // element reconstructed from this same token (HTML #foster-parent).
+        let foster = matches!(insertion_point, InsertionPoint::TableFosterParenting { .. });
         self.insert_at(insertion_point, AppendNode(elem.clone()));
 
         // HTML #insert-an-element-at-the-adjusted-insertion-location invokes
@@ -1593,7 +1597,9 @@ where
         // Reentrant document.write still sees the previous current node.
         // A streaming fragment's custom elements are upgraded on
         // insertion. This can abort even midway through reconstruction.
-        if run_insertion_reactions || (self.is_fragment() && self.element_creation_hook.get().is_some()) {
+        if run_insertion_reactions
+            || ((foster || self.is_fragment()) && self.element_creation_hook.get().is_some())
+        {
             let _ = self.run_element_hook(ElementHookStep::AfterPlacement);
         }
 

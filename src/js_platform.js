@@ -3131,6 +3131,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function destroyFrameNavigable(frame) {
         if (!frame) return;
+        // DOM adoption can move a container into its former child
+        // Document. Its presentation edge has already been severed by
+        // the host. Do not visit it again while discarding descendants.
+        const state = internalsFor(frame);
+        if (state.destroyingNavigable) return;
+        state.destroyingNavigable = true;
+        try { discardFrameNavigable(frame); }
+        finally { state.destroyingNavigable = false; }
+    }
+    function discardFrameNavigable(frame) {
         frameNavigationURLs.delete(frame);
         internalsFor(frame).trustNavigationQueued=false;
         abortFrameFetch(frame);
@@ -7815,6 +7825,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.parserRefreshDocumentURL = function () {
         return parserDocumentURL(g.document) || locState.href;
     };
+    trust.parserScriptChildrenChanged = id => scriptChildrenChanged(wrap(id));
     trust.parserLoadLink = function (id) {
         maybeLoadStylesheet(wrap(id), true);
     };

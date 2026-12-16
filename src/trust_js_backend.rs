@@ -52070,6 +52070,26 @@ mod tests {
     /// and processes its attributes again, so it reloads. moveBefore()
     /// keeps it (see `move_before_keeps_child_navigables_and_scripts`).
     #[test]
+    fn an_iframe_can_be_adopted_into_its_former_document_without_a_cycle() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(() => {
+            const frame=document.createElement("iframe");
+            document.body.appendChild(frame);
+            const win=frame.contentWindow, doc=frame.contentDocument, body=doc.body;
+            body.appendChild(frame);
+            return [win.closed,doc.defaultView===null,frame.contentWindow===null,
+                frame.ownerDocument===doc,frame.parentNode===body,doc.contains(frame),
+                document.body.children.length].join(",");
+        })()"#
+            ),
+            "true,true,true,true,true,true,0"
+        );
+    }
+
+    #[test]
     fn reinserting_a_connected_iframe_replaces_its_navigable() {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)

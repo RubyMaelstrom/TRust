@@ -266,14 +266,20 @@ impl BufferedParser {
     fn step(&self, ctx: &mut Ctx<'_>, input: &BufferQueue, empty_stack: bool) -> Boundary {
         let kinds = Self::observed_mutations(ctx);
         self.tree.set_observer_kinds(kinds);
-        let boundary = if kinds & PARSER_CUSTOM_ELEMENT != 0 {
+        // Even without a registry a foster insertion can run script
+        // during reconstruction. The hook only processes author
+        // constructors if this Window actually has definitions.
+        let boundary = {
             self.tree
                 .step_with_element_creation(input, |step| match step {
                     ElementHookStep::Create {
                         placement,
                         name,
                         attrs,
-                    } => self.construct_parser_element(ctx, placement, name, attrs, empty_stack),
+                    } if kinds & PARSER_CUSTOM_ELEMENT != 0 => {
+                        self.construct_parser_element(ctx, placement, name, attrs, empty_stack)
+                    }
+                    ElementHookStep::Create { .. } => None,
                     ElementHookStep::AfterPlacement => {
                         // A successful declarative template never enters its
                         // parent, so the sink has no insertion to clear.
@@ -283,8 +289,6 @@ impl BufferedParser {
                         None
                     }
                 })
-        } else {
-            self.tree.step(input)
         };
         self.apply_effects(ctx);
         boundary
@@ -527,6 +531,7 @@ impl BufferedParser {
                 match effect {
                     Effect::Base | Effect::MetaRefresh(_) | Effect::SlotChange => {}
                     Effect::Link(node)
+                    | Effect::ScriptChildren(node)
                     | Effect::Details(node)
                     | Effect::SelectInserted(node)
                     | Effect::Nonce(node)
@@ -689,6 +694,13 @@ impl BufferedParser {
                             },
                         );
                     }
+                }
+                Effect::ScriptChildren(node) => {
+                    let _ = host_call_trust(
+                        ctx,
+                        "parserScriptChildrenChanged",
+                        &[Value::Num(node as f64)],
+                    );
                 }
                 Effect::StyleClosed(node) => {
                     let dom = host_dom(ctx);
