@@ -20245,6 +20245,20 @@ pub fn css_url_prefix(text: &str) -> Option<(String, &str)> {
     Some((url, rest))
 }
 
+/// CSS Cascade 5 #at-import and CSSOM #dom-cssimportrule-href.
+/// Resolve escapes once using CSS Syntax's token values. Both the
+/// resource loader and the exposed rule use this same URL.
+pub(crate) fn import_prelude(text: &str) -> Option<(String, &str)> {
+    let mut parser = cssparser::Parser::new(text);
+    let url = match parser.try_parse(|p| p.expect_string_cloned()) {
+        Ok(value) => value.to_string(),
+        Err(_) => parse_css_url(&mut parser).ok()?,
+    };
+    parser.skip_whitespace();
+    let rest = &text[parser.position().byte_index()..];
+    Some((url, rest.trim_end_matches([' ', '\t', '\n', '\r', '\x0c'])))
+}
+
 /// Discover image requests in a computed property, including nested functions and cursor lists.
 /// CSS Images 4 #image-set-notation loads only the selected candidate.
 pub(crate) fn css_image_urls(text: &str, device_pixel_ratio: f32) -> Vec<String> {
@@ -29921,10 +29935,14 @@ fn block_at_rule_json(name: &str, prelude: &str, body: &str, quirks: bool) -> Op
 fn statement_at_rule_json(name: &str, prelude: &str) -> Option<String> {
     match name {
         // @charset never appears in cssRules in real browsers — drop it.
-        "import" => Some(format!(
-            "{{\"t\":\"import\",\"q\":{}}}",
-            json_string(prelude)
-        )),
+        "import" => {
+            let (href, conditions) = import_prelude(prelude)?;
+            Some(format!(
+                "{{\"t\":\"import\",\"href\":{},\"q\":{}}}",
+                json_string(&href),
+                json_string(conditions)
+            ))
+        }
         "namespace" => Some(format!(
             "{{\"t\":\"namespace\",\"q\":{}}}",
             json_string(prelude)

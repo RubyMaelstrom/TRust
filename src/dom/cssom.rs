@@ -466,11 +466,15 @@ impl Dom {
     }
 }
 
-/// Whether a sheet's text names `@import` at all (ASCII case-insensitive).
+/// Fast rejection before tokenizing. An escaped at-keyword can still
+/// be an import; let the CSS Syntax parser decide in that case.
 pub(super) fn contains_import(css: &str) -> bool {
-    css.as_bytes()
-        .windows(7)
-        .any(|window| window.eq_ignore_ascii_case(b"@import"))
+    css.match_indices('@').any(|(i, _)| {
+        let rest = &css.as_bytes()[i + 1..];
+        rest.get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"import"))
+            || rest[..rest.len().min(6)].contains(&b'\\')
+    })
 }
 
 pub(super) fn valid_property_name(name: &str) -> bool {

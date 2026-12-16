@@ -9226,70 +9226,45 @@ fn wrap_import_condition(css: String, condition: &str) -> String {
 /// rule except `@charset` and `@layer` statements, so scanning stops at the
 /// first other rule.
 pub(crate) fn stylesheet_imports(css: &str) -> Vec<CssImport> {
-    let bytes = css.as_bytes();
+    use cssparser::{Delimiter, Parser, Token};
     let mut imports = Vec::new();
-    let mut i = 0usize;
-    let at_keyword = |i: usize, keyword: &str| {
-        css.get(i..i + keyword.len())
-            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
-            && css[i + keyword.len()..].chars().next().is_none_or(|c| {
-                !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
-            })
-    };
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if bytes.get(i..i + 2) == Some(b"/*") {
-            i = css[i + 2..]
-                .find("*/")
-                .map_or(css.len(), |end| i + 2 + end + 2);
-            continue;
-        }
-        // CSS Syntax 3 #parse-a-css-stylesheet discards top-level CDO/CDC.
-        if bytes.get(i..i + 4) == Some(b"<!--") {
-            i += 4;
-            continue;
-        }
-        if bytes.get(i..i + 3) == Some(b"-->") {
-            i += 3;
-            continue;
-        }
-        if at_keyword(i, "@import") {
-            let start = i;
-            let Some(end) = css_statement_end(css, i + 7) else {
-                break;
-            };
-            if let Some((url, condition)) = parse_import_prelude(&css[i + 7..end - 1]) {
-                imports.push(CssImport {
-                    start,
-                    end,
-                    url,
-                    condition,
-                });
+    let mut parser = Parser::new(css);
+    loop {
+        parser.skip_whitespace();
+        let start = parser.position().byte_index();
+        let import = match parser.next() {
+            Ok(Token::CDO | Token::CDC) => continue,
+            Ok(Token::AtKeyword(key)) if key.eq_ignore_ascii_case("import") => true,
+            Ok(Token::AtKeyword(key))
+                if key.eq_ignore_ascii_case("charset") || key.eq_ignore_ascii_case("layer") =>
+            {
+                false
             }
-            i = end;
-            continue;
+            _ => break,
+        };
+        // CSS Syntax 3 #consume-at-rule. Semicolons and braces inside
+        // strings, URLs, comments and blocks belong to those components.
+        // The terminating semicolon can be omitted at EOF.
+        let prelude_start = parser.position().byte_index();
+        let _ =
+            parser.parse_until_before(Delimiter::Semicolon | Delimiter::CurlyBracketBlock, |p| {
+                while p.next().is_ok() {}
+                Ok::<_, cssparser::ParseError<()>>(())
+            });
+        let prelude = &css[prelude_start..parser.position().byte_index()];
+        let end = match parser.next() {
+            Ok(Token::Semicolon) => parser.position().byte_index(),
+            Err(_) => css.len(),
+            _ => break,
+        };
+        if import && let Some((url, condition)) = crate::dom::import_prelude(prelude) {
+            imports.push(CssImport {
+                start,
+                end,
+                url,
+                condition: condition.to_owned(),
+            });
         }
-        if at_keyword(i, "@charset") {
-            let Some(end) = css_statement_end(css, i + 8) else {
-                break;
-            };
-            i = end;
-            continue;
-        }
-        if at_keyword(i, "@layer") {
-            // A statement (`@layer a, b;`) may precede imports; a block may not.
-            match css_statement_or_block(css, i + 6) {
-                Some(end) => {
-                    i = end;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        break;
     }
     imports
 }
@@ -9305,107 +9280,6 @@ pub(crate) fn stylesheet_import_urls(css: &str, base: Option<&Url>) -> Vec<Strin
         })
         .map(String::from)
         .collect()
-}
-
-/// The end (after its `;`) of an at-rule statement starting at `i`, or
-/// `None` when a `{` block begins first or the input ends.
-fn css_statement_or_block(css: &str, mut i: usize) -> Option<usize> {
-    let bytes = css.as_bytes();
-    let mut quote = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if bytes[i] == q {
-                quote = None;
-            }
-        } else {
-            match bytes[i] {
-                b'\'' | b'"' => quote = Some(bytes[i]),
-                b'{' => return None,
-                b';' => return Some(i + 1),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn css_statement_end(css: &str, mut i: usize) -> Option<usize> {
-    let bytes = css.as_bytes();
-    let mut parens = 0usize;
-    let mut quote = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if bytes[i] == q {
-                quote = None;
-            }
-        } else {
-            match bytes[i] {
-                b'\'' | b'"' => quote = Some(bytes[i]),
-                b'(' => parens += 1,
-                b')' => parens = parens.saturating_sub(1),
-                b';' if parens == 0 => return Some(i + 1),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_import_prelude(prelude: &str) -> Option<(String, String)> {
-    let prelude = prelude.trim();
-    if prelude
-        .get(..4)
-        .is_some_and(|word| word.eq_ignore_ascii_case("url("))
-    {
-        let end = prelude.find(')')?;
-        let url = unquote_css_url(&prelude[4..end]);
-        return Some((url, prelude[end + 1..].trim().to_string()));
-    }
-    let quote = prelude.as_bytes().first().copied()?;
-    if !matches!(quote, b'\'' | b'"') {
-        return None;
-    }
-    let end = quoted_css_end(prelude, 1, quote)?;
-    Some((
-        prelude[1..end].to_string(),
-        prelude[end + 1..].trim().to_string(),
-    ))
-}
-
-fn quoted_css_end(value: &str, mut i: usize, quote: u8) -> Option<usize> {
-    let bytes = value.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-        } else if bytes[i] == quote {
-            return Some(i);
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn unquote_css_url(value: &str) -> String {
-    let value = value.trim();
-    if value.len() >= 2
-        && matches!(value.as_bytes()[0], b'\'' | b'"')
-        && value.as_bytes()[value.len() - 1] == value.as_bytes()[0]
-    {
-        value[1..value.len() - 1].to_string()
-    } else {
-        value.to_string()
-    }
 }
 
 fn absolutize_css_urls(css: &str, base: &Url) -> String {
@@ -15179,6 +15053,44 @@ mod tests {
             }),
             "an invalid header does not set will-declaratively-refresh"
         );
+    }
+
+    #[test]
+    fn css_imports_decode_url_and_string_tokens_before_resolution() {
+        // CSS Syntax 3 #consume-url-token, #consume-escaped-code-point
+        // and #consume-at-rule. Both forms carry the decoded token value.
+        let css = r#"<!-- @charset 'utf-8'; @layer a, b;
+            @\69mport /**/ u\72l(a.css?q=\0000E5) layer(a);
+            @import 'f\6f o\'.css' print;
+            @import url('a)b;c.css') supports((--test: ";"));
+            @import url(bad unquoted.css);
+            @import url(escaped\)a\;b.css);
+            @import "file\000000.css""#;
+        let imports = stylesheet_imports(css);
+        assert_eq!(
+            imports.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(),
+            [
+                "a.css?q=å",
+                "foo'.css",
+                "a)b;c.css",
+                "escaped)a;b.css",
+                "file�.css"
+            ]
+        );
+        assert_eq!(imports[0].condition, "layer(a)");
+        assert_eq!(imports[1].condition, "print");
+        assert_eq!(imports[2].condition, r#"supports((--test: ";"))"#);
+        assert_eq!(
+            &css[imports[4].start..imports[4].end],
+            r#"@import "file\000000.css""#
+        );
+        let base = Url::parse("https://example.test/style/site.css").unwrap();
+        assert_eq!(
+            stylesheet_import_urls(css, Some(&base))[0],
+            "https://example.test/style/a.css?q=%C3%A5"
+        );
+        assert!(stylesheet_imports("@layer a {} @import 'late.css';").is_empty());
+        assert!(stylesheet_imports("@import 'invalid.css' {}").is_empty());
     }
 
     #[test]

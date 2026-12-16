@@ -26217,14 +26217,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // CSS Cascade 5 #at-import: an @import prelude is a <url> or <string>,
     // then `layer` or `layer(<layer-name>)`, then `supports(...)`, then a
     // media query list.
-    function importPreludeParts(prelude) {
-        let rest = String(prelude || "").trim(), href = "";
-        const url = rest.match(/^url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s\\]|\\[\s\S])*))\s*\)/i)
-            || rest.match(/^(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)')/);
-        if (url) {
-            href = cssUnescape(url[1] ?? url[2] ?? url[3] ?? "");
-            rest = rest.slice(url[0].length).trim();
-        }
+    // The native CSS tokenizer already extracted the decoded URL.
+    function importPreludeParts(href, rest) {
         let layer = null, supports = null;
         const named = rest.match(/^layer\(\s*([^)]*?)\s*\)/i);
         if (named) { layer = named[1]; rest = rest.slice(named[0].length).trim(); }
@@ -26250,7 +26244,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class CSSImportRule extends CSSRule {
         constructor(j) {
             super(j);
-            const parts = importPreludeParts(j.q), slots = internalsFor(this);
+            const parts = importPreludeParts(j.href, j.q), slots = internalsFor(this);
             slots.href = parts.href; slots.layer = parts.layer; slots.supports = parts.supports;
             slots.media = mediaList(parts.media, () => cssChanged(this));
         }
