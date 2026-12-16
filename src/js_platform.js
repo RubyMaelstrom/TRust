@@ -1452,6 +1452,23 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // creation / interface conversion, and no bound-function call.
     function rememberElement(element, id) { return elementSlots.set(element, id); }
     function elementIdentity(element) { return elementSlots.get(element); }
+    // Web IDL #dfn-attribute-getter / #dfn-create-operation-function.
+    // An element's interface follows its immutable expanded name, even
+    // across Realms, after adoption, or with a replaced prototype. All
+    // ordinary wrappers already carry the name in their private slots.
+    const ReceiverTypeError = TypeError;
+    function isElementOf(object, namespace, local) {
+        if (elementIdentity(object) === undefined) return false;
+        const slots = internalsFor(object);
+        if (slots.trustNS === undefined) cacheElementName(object);
+        return slots.trustNS === namespace && (local === undefined || slots.trustLN === local);
+    }
+    function isDocumentReceiver(object) {
+        return internalsOf(object).markupSteps !== undefined && nodeTypeOf(object) === 9;
+    }
+    function isShadowReceiver(object) {
+        return internalsOf(object).host !== undefined && nodeTypeOf(object) === 11;
+    }
     const formElementTargets = new WeakMap();
     // Infra namespace constants used by DOM's expanded-name algorithms.
     const HTML_NS = "http://www.w3.org/1999/xhtml";
@@ -4719,8 +4736,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "unhandledrejection", "unload",
     ]);
     function reflectsWindowHandlers(element) {
-        return (element.localName === "body" || element.localName === "frameset") &&
-            element.namespaceURI === "http://www.w3.org/1999/xhtml";
+        const slots = internalsOf(element);
+        return (slots.trustLN === "body" || slots.trustLN === "frameset") && slots.trustNS === HTML_NS;
     }
     // WHATWG HTML §8.1.8.2: GlobalEventHandlers is included by HTMLElement,
     // Document, and Window. Keep the normative list together so all three
@@ -4800,7 +4817,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return body_ === null || !__dom_script_policy(nodeIds.get(body), false, body_) ? null : {body: body_, element: null};
         }
         const id = elementIdentity(target);
-        if (id === undefined || !EVENT_HANDLER_CONTENT_TYPES.has(name)) return null;
+        if (id === undefined || (!EVENT_HANDLER_CONTENT_TYPES.has(name) &&
+            !(WINDOW_REFLECTING_BODY_HANDLERS.has(name) && isElementOf(target, SVG_NS, "svg")))) return null;
         if (WINDOW_REFLECTING_BODY_HANDLERS.has(name) && reflectsWindowHandlers(target)) return null;
         const namespace = internalsFor(target).trustNS === undefined ? target.namespaceURI : internalsFor(target).trustNS;
         if (namespace !== HTML_NS && namespace !== SVG_NS && namespace !== MATHML_NS) return null;
@@ -4912,7 +4930,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const namespace = internalsFor(element).trustNS === undefined ? element.namespaceURI : internalsFor(element).trustNS;
         if (namespace !== HTML_NS && namespace !== SVG_NS && namespace !== MATHML_NS) return;
         if (WINDOW_REFLECTING_BODY_HANDLERS.has(name) && !EVENT_HANDLER_CONTENT_TYPES.has(name) &&
-            !reflectsWindowHandlers(element)) return;
+            !reflectsWindowHandlers(element) && !isElementOf(element, SVG_NS, "svg")) return;
         const target = eventHandlerTarget(element, name);
         const wasInactive = __dom_handler_attribute(nodeIds.get(element), localName, true);
         if (target === null) return;
@@ -14033,7 +14051,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     class HTMLAudioElement extends HTMLMediaElement {}
 
     // --- #timed-text-tracks -----------------------------------------------------
-    const trackSlots = new WeakMap();
+    const trackSlots = internalsFor(internalSlots).trackSlots ||= privateSlots();
     const TEXT_TRACK_KINDS = ["subtitles", "captions", "descriptions", "chapters", "metadata"];
     const TEXT_TRACK_MODES = ["disabled", "hidden", "showing"];
     function textTrackKind(value) {
@@ -15631,11 +15649,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     Object.defineProperty(g, "HTMLTrackElement", {value: HTMLTrackElement, writable: true, configurable: true});
 
-    installHandlerProps(TextTrackList.prototype, ["change", "addtrack", "removetrack"]);
-    installHandlerProps(AudioTrackList.prototype, ["change", "addtrack", "removetrack"]);
-    installHandlerProps(VideoTrackList.prototype, ["change", "addtrack", "removetrack"]);
-    installHandlerProps(TextTrack.prototype, ["cuechange"]);
-    installHandlerProps(TextTrackCue.prototype, ["enter", "exit"]);
+    installHandlerProps(TextTrackList.prototype, ["change", "addtrack", "removetrack"], object => trackRecord(object, "TextTrackList"));
+    installHandlerProps(AudioTrackList.prototype, ["change", "addtrack", "removetrack"], object => trackRecord(object, "AudioTrackList"));
+    installHandlerProps(VideoTrackList.prototype, ["change", "addtrack", "removetrack"], object => trackRecord(object, "VideoTrackList"));
+    installHandlerProps(TextTrack.prototype, ["cuechange"], object => trackRecord(object, "TextTrack"));
+    installHandlerProps(TextTrackCue.prototype, ["enter", "exit"], object => trackRecord(object, "TextTrackCue"));
     for (const [C, length] of [[TextTrackList, 0], [AudioTrackList, 0], [VideoTrackList, 0], [AudioTrack, 0],
         [VideoTrack, 0], [TextTrack, 0], [TextTrackCueList, 0], [TextTrackCue, 0], [VTTCue, 3], [VTTRegion, 0],
         [TrackEvent, 1]]) {
@@ -15658,7 +15676,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // and only where media plays inline (the terminal has no MediaSource):
     // MediaSource in dedicated workers (`handle`) is not implemented, so
     // `canConstructInDedicatedWorker` is false.
-    const mseRecords = new WeakMap();
+    const mseRecords = internalsFor(internalSlots).mseRecords ||= privateSlots();
     // EME #initdata-encountered, installed by the Encrypted Media Extensions
     // block: (element, initDataType, bytes).
     let mediaInitDataEncountered = null;
@@ -16143,9 +16161,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     }
     if (inlineMedia) {
-        installHandlerProps(MediaSource.prototype, ["sourceopen", "sourceended", "sourceclose"]);
-        installHandlerProps(SourceBuffer.prototype, ["updatestart", "update", "updateend", "error", "abort"]);
-        installHandlerProps(SourceBufferList.prototype, ["addsourcebuffer", "removesourcebuffer"]);
+        installHandlerProps(MediaSource.prototype, ["sourceopen", "sourceended", "sourceclose"], object => mseRecord(object, "MediaSource"));
+        installHandlerProps(SourceBuffer.prototype, ["updatestart", "update", "updateend", "error", "abort"], object => mseRecord(object, "SourceBuffer"));
+        installHandlerProps(SourceBufferList.prototype, ["addsourcebuffer", "removesourcebuffer"], object => mseRecord(object, "SourceBufferList"));
         for (const [C, length] of [[MediaSource, 0], [SourceBuffer, 0], [SourceBufferList, 0]]) {
             for (const name of Object.getOwnPropertyNames(C.prototype)) {
                 if (name !== "constructor") Object.defineProperty(C.prototype, name, {enumerable: true});
@@ -21552,7 +21570,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         Object.defineProperty(g, C.name, {value: C, writable: true, configurable: true});
     }
-    installHandlerProps(MediaQueryList.prototype, ["change"]);
+    installHandlerProps(MediaQueryList.prototype, ["change"], mediaQueryListState);
     Object.defineProperty(MediaQueryList.prototype, "onchange", {enumerable: true});
     let mediaQueryListSequence = 0;
     const listenedMediaQueryLists = new Set();
@@ -22097,6 +22115,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         constructor(id) {
             super(id === undefined ? __dom_create_document("application/xml") : id);
             internalsFor(this).markupSteps = documentMarkup;
+            internalsFor(this).documentRealm = g;
             internalsFor(this).originDomain = activeDomain;
             Object.defineProperty(this, "location", {
                 get: getDocumentLocation, set: setDocumentLocation,
@@ -33990,7 +34009,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const dataViewOffset = getOwn(DataView.prototype, "byteOffset").get;
         const dataViewLength = getOwn(DataView.prototype, "byteLength").get;
         const KEY_SYSTEM = "org.w3.clearkey";
-        const emeRecords = new WeakMap();
+        const emeRecords = internalsFor(internalSlots).emeRecords ||= privateSlots();
         function emeRecord(object, type) {
             const record = (typeof object === "object" || typeof object === "function") && object !== null
                 ? emeRecords.get(object) : undefined;
@@ -34453,8 +34472,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 });
             });
         }
-        installHandlerProps(MediaKeySession.prototype, ["keystatuseschange", "message"]);
-        installHandlerProps(HTMLMediaElement.prototype, ["encrypted", "waitingforkey"]);
+        installHandlerProps(MediaKeySession.prototype, ["keystatuseschange", "message"], object => emeRecord(object, "MediaKeySession"));
+        installHandlerProps(HTMLMediaElement.prototype, ["encrypted", "waitingforkey"], value => isElementOf(value, HTML_NS, "audio") || isElementOf(value, HTML_NS, "video"));
         const exposed = secure
             ? [[MediaKeySystemAccess, 0], [MediaKeys, 0], [MediaKeySession, 0], [MediaKeyStatusMap, 0], [MediaKeyMessageEvent, 2]]
             : [];
@@ -39737,6 +39756,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     internalsFor(g.document).originDomain = activeDomain;
     const messageWindowState = {
         window: g,
+        // Borrowed Window event handler accessors use the receiver's map
+        // and listener list, including its active logical navigable.
+        readHandler: getEventHandlerAttribute,
+        writeHandler: setEventHandlerAttribute,
         domain: activeDomain,
         location: loc,
         captureEvent,
@@ -40184,12 +40207,43 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         Object.defineProperty(proto, name, {get: descriptor.get, set: descriptor.set,
             enumerable: true, configurable: true});
     }
-    function installHandlerProps(proto, types) {
+    // Web IDL #js-attributes, HTML #integration-with-idl. Validate
+    // before handler conversion. [LegacyLenientThis] only applies to the
+    // two mouse boundary handlers and Document.onreadystatechange.
+    function handlerRealm(proto, object, accepts, lenient) {
+        if (proto === g) {
+            if (object === g || object === undefined || object === null) return messageWindowState;
+            const state = windowMessageState(object);
+            if (state) {
+                if (!sameOriginDomain(state, messageWindowState))
+                    throw new DOMException("Cross-origin Window access", "SecurityError");
+                return state;
+            }
+        } else if (accepts(object)) {
+            if (elementIdentity(object) !== undefined && reflectsWindowHandlers(object)) {
+                const document = __dom_owner_document(object);
+                const global = internalsOf(document).documentRealm;
+                if (global && global !== g) return windowMessageState(global);
+            }
+            return messageWindowState;
+        }
+        if (lenient) return null;
+        throw new ReceiverTypeError("Illegal invocation");
+    }
+    function installHandlerProps(proto, types, accepts) {
+        const window = proto === g;
         for (const type of types) {
             const name = "on" + type;
+            const lenient = type === "mouseenter" || type === "mouseleave" || type === "readystatechange";
             const accessors = {
-                get [name]() { return getEventHandlerAttribute(this, type); },
-                set [name](value) { setEventHandlerAttribute(this, type, value); },
+                get [name]() {
+                    const state = handlerRealm(proto, this, accepts, lenient);
+                    if (state) return state.readHandler(window ? state.window : this, type);
+                },
+                set [name](value) {
+                    const state = handlerRealm(proto, this, accepts, lenient);
+                    if (state) state.writeHandler(window ? state.window : this, type, value);
+                },
             };
             const descriptor = Object.getOwnPropertyDescriptor(accessors, name);
             Object.defineProperty(proto, name, {get: descriptor.get, set: descriptor.set,
@@ -40201,19 +40255,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // Window; SVG 2 #InterfaceSVGElement and MathML Core #dom-mathmlelement
     // include it in SVGElement and MathMLElement. An Element of another
     // namespace has none of these handlers.
-    for (const C of [HTMLElement, SVGElement, MathMLElement])
-        installHandlerProps(C.prototype, ELEMENT_DOCUMENT_HANDLER_TYPES);
+    for (const [C, ns] of [[HTMLElement, HTML_NS], [SVGElement, SVG_NS], [MathMLElement, MATHML_NS]])
+        installHandlerProps(C.prototype, ELEMENT_DOCUMENT_HANDLER_TYPES, object => isElementOf(object, ns));
     installHandlerProps(Document.prototype,
-        ELEMENT_DOCUMENT_HANDLER_TYPES.concat(["readystatechange", "visibilitychange", "pointerlockchange", "pointerlockerror", "freeze", "resume"]));
+        ELEMENT_DOCUMENT_HANDLER_TYPES.concat(["readystatechange", "visibilitychange", "pointerlockchange", "pointerlockerror", "freeze", "resume"]), isDocumentReceiver);
     installHandlerProps(FrameDocument.prototype,
-        ELEMENT_DOCUMENT_HANDLER_TYPES.concat(["readystatechange", "visibilitychange", "pointerlockchange", "pointerlockerror", "freeze", "resume"]));
+        ELEMENT_DOCUMENT_HANDLER_TYPES.concat(["readystatechange", "visibilitychange", "pointerlockchange", "pointerlockerror", "freeze", "resume"]), isDocumentReceiver);
     // HTML #windoweventhandlers: body and frameset elements expose the
     // Window's event handlers (the window-reflecting body element event
     // handler set maps them to the Window, see eventHandlerTarget).
-    installHandlerProps(g.HTMLBodyElement.prototype, WINDOW_EVENT_HANDLER_TYPES);
-    installHandlerProps(g.HTMLFrameSetElement.prototype, WINDOW_EVENT_HANDLER_TYPES);
+    installHandlerProps(g.HTMLBodyElement.prototype, WINDOW_EVENT_HANDLER_TYPES,
+        object => isElementOf(object, HTML_NS, "body"));
+    installHandlerProps(g.HTMLFrameSetElement.prototype, WINDOW_EVENT_HANDLER_TYPES,
+        object => isElementOf(object, HTML_NS, "frameset"));
+    // SVG 2 #InterfaceSVGSVGElement includes WindowEventHandlers. Only
+    // HTML body and frameset forward handlers to the Window.
+    installHandlerProps(g.SVGSVGElement.prototype, WINDOW_EVENT_HANDLER_TYPES,
+        object => isElementOf(object, SVG_NS, "svg"));
     // HTML #handler-onslotchange: ShadowRoot's onslotchange.
-    installHandlerProps(ShadowRoot.prototype, ["slotchange"]);
+    installHandlerProps(ShadowRoot.prototype, ["slotchange"], isShadowReceiver);
     // ---- HTML #close-requests, #close-watchers, the dialog element and the
     // popover attribute (local WHATWG HTML e5071a20c856, 2026-09-06), with CSS
     // Positioned Layout 4 #top-layer (csswg-drafts 81c27f68) owned by the
@@ -41736,9 +41796,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         writable: true, value: { requestFullscreen(options = undefined) {
             return requestFullscreen.call(this, options);
         } }.requestFullscreen});
-    installHandlerProps(Element.prototype, ["fullscreenchange", "fullscreenerror"]);
+    installHandlerProps(Element.prototype, ["fullscreenchange", "fullscreenerror"], value => elementIdentity(value) !== undefined);
     for (const DocumentInterface of [Document, FrameDocument]) {
-        installHandlerProps(DocumentInterface.prototype, ["fullscreenchange", "fullscreenerror"]);
+        installHandlerProps(DocumentInterface.prototype, ["fullscreenchange", "fullscreenerror"], isDocumentReceiver);
     }
     {
         const lenient = (name, get) => Object.defineProperty(Document.prototype, name, {
@@ -41813,13 +41873,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // Alternative processing belongs to the user agent.
         return false;
     };
-    installHandlerProps(CloseWatcher.prototype, ["cancel", "close"]);
+    installHandlerProps(CloseWatcher.prototype, ["cancel", "close"], closeWatcherOf);
     g.External = External;
 
     // HTML #making-entire-documents-editable:-the-designmode-idl-attribute.
     function documentReceiver(document) {
-        if (!document || nodeIds.get(document) === undefined || document.nodeType !== 9)
-            throw new TypeError("Illegal invocation");
+        if (!isDocumentReceiver(document)) throw new ReceiverTypeError("Illegal invocation");
         return document;
     }
     function designModeEnabled(document) {
@@ -53509,7 +53568,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return event;
         },
         listenerThrew(event) { return eventsWithListenerExceptions.has(event); },
-        handlers(proto, types) { installHandlerProps(proto, types); },
+        handlers(proto, types, check) { installHandlerProps(proto, types, check); },
         frame() { return trust.__activeFrame || null; },
         runIn(frame, fn) { runInFrame(frame, fn); },
         serialize(value) { return messageSerialize(value, true); },
@@ -54035,7 +54094,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return record;
     }
     class IDBOpenDBRequest extends IDBRequest {
-        constructor(token) { super(token, null, null); }
+        constructor(token) { super(token, null, null); internalsFor(this).openRequestBrand = true; }
     }
     // #idbversionchangeevent: the IDBVersionChangeEventInit members follow
     // EventInit's, each dictionary's in lexicographic order.
@@ -54072,8 +54131,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!record || !record.versionChange) throw new TypeError("Illegal IDBVersionChangeEvent invocation");
         return record.versionChange;
     }
-    adapter.handlers(IDBRequest.prototype, ["success", "error"]);
-    adapter.handlers(IDBOpenDBRequest.prototype, ["blocked", "upgradeneeded"]);
+    adapter.handlers(IDBRequest.prototype, ["success", "error"], idbRequestRecord);
+    adapter.handlers(IDBOpenDBRequest.prototype, ["blocked", "upgradeneeded"], value => idbRequestRecord(value).openRequestBrand);
 
     // #fire-a-version-change-event.
     function idbVersionEvent(target, type, oldVersion, newVersion) {
@@ -54307,7 +54366,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!record || !record.transactionRecord) throw new TypeError("Illegal IDBTransaction invocation");
         return record;
     }
-    adapter.handlers(IDBTransaction.prototype, ["abort", "complete", "error"]);
+    adapter.handlers(IDBTransaction.prototype, ["abort", "complete", "error"], idbTransactionRecord);
 
     // The object store of a handle: the transaction's snapshot once started,
     // otherwise its connection's object store set.
@@ -54937,7 +54996,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!record || !record.connectionRecord) throw new TypeError("Illegal IDBDatabase invocation");
         return record;
     }
-    adapter.handlers(IDBDatabase.prototype, ["abort", "close", "error", "versionchange"]);
+    adapter.handlers(IDBDatabase.prototype, ["abort", "close", "error", "versionchange"], idbConnectionRecord);
 
     // The connection queue (#connection-queues) entry is processed: the next
     // open or delete request for this storage key and name may run.
@@ -58449,7 +58508,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const event = createTrustedEvent(ErrorEvent, "error", init);
             if (dispatch(target, event, false)) return () => !eventRecord(event).eventCanceled;
         },
-        handlers(proto, types) { installHandlerProps(proto, types); },
+        handlers(proto, types, check) { installHandlerProps(proto, types, check); },
         // Encoding-parse the URL relative to this Window's settings (its API
         // base URL and its Document's encoding).
         // HTML #dom-worker: this's relevant settings object is the Window the
@@ -58502,13 +58561,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const wellFormed = String.prototype.toWellFormed, startsWith = String.prototype.startsWith;
         const stringSlice = String.prototype.slice, split = String.prototype.split;
         const slotGet = WeakMap.prototype.get, slotSet = WeakMap.prototype.set;
-        const slots = new WeakMap();
+        const slots = __platform_slots("internals", new WeakMap());
         // The Worker objects whose outside ports this realm owns, by agent id.
         const workers = control.workers = objectCreate(null);
         function workerState(value) {
-            const state = (typeof value === "object" && value !== null) ? apply(slotGet, slots, [value]) : undefined;
-            if (!state) throw new TypeError("Illegal Worker invocation");
-            return state;
+            const slot = apply(slotGet, slots, [value]);
+            if (!slot || !slot.dedicatedWorker) throw new TypeError("Illegal Worker invocation");
+            return slot.dedicatedWorker;
+        }
+        function deliverToWorker(id, packet) { __worker_post(id, stringify(packet)); }
+        function stopWorker(id) {
+            __worker_terminate(id);
+            delete workers[id];
         }
         class Worker extends adapter.EventTarget {
             constructor(scriptURL, options = undefined) {
@@ -58537,8 +58601,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 const href = adapter.parseURL(adapter.trustedInputs.string(scriptURL,"TrustedScriptURL","Worker constructor"));
                 if (href === null) throw new g.DOMException("Invalid worker script URL", "SyntaxError");
                 super();
-                const state = { id: -1 };
-                apply(slotSet, slots, [this, state]);
+                const state = {id: -1, deliverToWorker, stopWorker};
+                let slot = apply(slotGet, slots, [this]);
+                if (!slot) apply(slotSet, slots, [this, slot = objectCreate(null)]);
+                slot.dedicatedWorker = state;
                 // The host resolves a blob: URL's entry for this environment
                 // now, as parsing the URL does (URL #concept-url-parser).
                 state.id = __worker_spawn(href, type, name);
@@ -58549,13 +58615,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (arguments.length === 0) throw new TypeError("Worker.postMessage requires a message");
                 // The outside port's message port post message steps.
                 const packet = adapter.serialize(message, adapter.optionsTransfer(options));
-                if (state.id > 0) __worker_post(state.id, stringify(packet));
+                if (state.id > 0) state.deliverToWorker(state.id, packet);
             }
             terminate() {
                 const state = workerState(this);
                 if (state.id > 0) {
-                    __worker_terminate(state.id);
-                    delete workers[state.id];
+                    state.stopWorker(state.id);
                     state.id = -1;
                 }
             }
@@ -58563,7 +58628,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         for (const key of ["postMessage", "terminate"])
             define(Worker.prototype, key, {enumerable: true});
         // AbstractWorker's onerror and MessageEventTarget's onmessage/onmessageerror.
-        adapter.handlers(Worker.prototype, ["error", "message", "messageerror"]);
+        adapter.handlers(Worker.prototype, ["error", "message", "messageerror"], workerState);
         define(Worker.prototype, Symbol.toStringTag, {value: "Worker", configurable: true});
         define(g, "Worker", {value: Worker, writable: true, configurable: true});
         control.workerMessage = function (id, wire) {
@@ -58615,7 +58680,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // have finished, the realm must not retain its wrapper and listeners.
         control.workerExited = function (id) {
             const worker = workers[id];
-            if (worker) apply(slotGet, slots, [worker]).id = -1;
+            if (worker) workerState(worker).id = -1;
             delete workers[id];
         };
     })(globalThis);

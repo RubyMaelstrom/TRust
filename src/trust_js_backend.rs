@@ -49015,6 +49015,56 @@ mod tests {
         assert_eq!(string_value(&mut worker, SCAN), "none");
     }
 
+    #[test]
+    fn handler_attributes_validate_the_interface_and_route_borrowed_windows() {
+        // HTML #event-handler-idl-attributes, Web IDL #LegacyLenientThis.
+        let mut engine = platform_engine();
+        let result = string_value(
+            &mut engine,
+            r#"(()=>{
+            const d=Object.getOwnPropertyDescriptor, check=[];
+            const callback=()=>{};
+            const root=document.appendChild(document.createElement('html'));
+            const frame=root.appendChild(document.createElement("iframe"));
+            const w=frame.contentWindow;
+            const child=w.document.createElement("div");
+            const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+            const track=w.document.createElement('video').textTracks;
+            const handler=d(HTMLElement.prototype,"onclick");
+            const lenient=d(Document.prototype,"onreadystatechange");
+            const mouse=d(SVGElement.prototype,"onmouseleave");
+            const global=d(window,"onmessage");
+            const body=d(HTMLBodyElement.prototype,"onmessage");
+            const own=d(SVGSVGElement.prototype,"onmessage");
+            for(const [descriptor,receiver] of [[handler,svg],[handler,Object.create(child)],
+               [body,root],[own,root],[global,document],[d(Worker.prototype,'onerror'),new EventTarget()],
+               [d(TextTrackList.prototype,'onchange'),document]]) {
+                for(const f of [descriptor.get,descriptor.set]) {
+                    try {f.call(receiver,callback);check.push('accepted wrong receiver');}
+                    catch(e) {if(!(e instanceof TypeError))check.push(e.name);}
+                }
+            }
+            for(const descriptor of [lenient,mouse]){
+                if(descriptor.get.call(root)!==undefined || descriptor.set.call(root,callback)!==undefined)
+                    check.push("lenient");
+            }
+            handler.set.call(child,callback);
+            if(child.onclick!==callback || handler.get.call(child)!==callback)check.push("element");
+            w.onmessage=null;
+            global.set.call(w,callback);
+            if(w.onmessage!==callback || window.onmessage!==null)check.push("window");
+            body.set.call(w.document.createElement('body'),null);
+            if(w.onmessage!==null)check.push("body");
+            own.set.call(svg,callback);
+            if(svg.onmessage!==callback || window.onmessage!==null)check.push("svg");
+            d(TextTrackList.prototype,"onchange").set.call(track,callback);
+            if (track.onchange!==callback)check.push("track");
+            return check.join("|")||"ok";
+        })()"#,
+        );
+        assert_eq!(result, "ok");
+    }
+
     /// HTML #event-handler-attributes: GlobalEventHandlers belong to
     /// HTMLElement, SVGElement, MathMLElement, Document and Window (not to
     /// every Element), and every EventHandler is an enumerable

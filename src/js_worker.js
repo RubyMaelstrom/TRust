@@ -510,15 +510,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // activated handler appends one listener that keeps its place, and a
     // false return value cancels the event (#the-event-handler-processing-algorithm).
     const targetHandlerSlots = new WeakMap();
-    function installTargetHandlers(proto, types) {
+    function installTargetHandlers(proto, types, check) {
         types.forEach(function (type) {
             var name = "on" + type;
             var accessors = {
                 get [name]() {
+                    if (!check(this)) throw new TypeError("Illegal invocation");
                     var handlers = targetHandlerSlots.get(this), handler = handlers && handlers.get(type);
                     return handler ? handler.value : null;
                 },
                 set [name](value) {
+                    if (!check(this)) throw new TypeError("Illegal invocation");
                     if (!targetListeners.get(this)) throw new TypeError("Illegal EventTarget invocation");
                     var handlers = targetHandlerSlots.get(this);
                     if (!handlers) { handlers = new Map(); targetHandlerSlots.set(this, handlers); }
@@ -620,7 +622,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const event = trustedScopeEvent(ErrorEvent, "error", init);
             if (dispatchScopeEvent(event, true, target)) return () => !scopeEventState(event).defaultPrevented;
         },
-        handlers(proto, types) { installTargetHandlers(proto, types); },
+        handlers(proto, types, check) { installTargetHandlers(proto, types, check); },
         parseURL(url) { var parsed = __url_parse(url, lp[0]); return parsed ? parsed[0] : null; },
         serialize(message, transfer) { return portAPI.serialize(message, transfer); },
         deserialize(packet) { return portAPI.deserialize(packet); },
@@ -787,7 +789,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return event;
         },
         listenerThrew(event) { return listenerExceptionEvents.has(event); },
-        handlers(proto, types) { installTargetHandlers(proto, types); },
+        handlers(proto, types, check) { installTargetHandlers(proto, types, check); },
         frame() { return null; },
         runIn(frame, fn) { fn(); },
         serialize(value) { return WK.messageCodec.serialize(value, true); },
