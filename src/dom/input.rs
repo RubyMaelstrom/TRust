@@ -690,7 +690,7 @@ impl Dom {
         }
         if !Self::input_value_mode(&self.input_type(id)) {
             if self.input_type(id) != "file" {
-                self.set_attr(id, "value", value);
+                self.set_attribute_ns(id, None, None, "value", value);
             }
             return false;
         }
@@ -824,7 +824,7 @@ impl Dom {
             if old_mode && !new_mode {
                 self.input_values.remove(&id);
                 if !old_value.is_empty() && new_type != "file" {
-                    self.set_attr(id, "value", &old_value);
+                    self.set_attribute_ns(id, None, None, "value", &old_value);
                 }
             } else if !old_mode && new_mode {
                 self.input_values.remove(&id);

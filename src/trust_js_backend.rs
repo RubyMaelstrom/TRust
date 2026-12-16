@@ -66088,6 +66088,85 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_switch_default_value_modes_mutate_live_attributes() {
+        // HTML #dom-input-value-default-on, #dom-input-value-default
+        // and #constructing-the-form-data-set. DOM #handle-attribute-changes.
+        platform_fixture_in_window(
+            "default mode writes",
+            r#"
+            const root = document.appendChild(document.createElement("html"));
+            const form = root.appendChild(document.createElement("form"));
+            for (const type of ["checkbox","radio","hidden","image","reset","submit","button"]) {
+                const input=form.appendChild(document.createElement("input"));
+                input.type=type;
+                input.switch=true;
+                input.name="s";
+                input.checked=true;
+                const checkable=type==="checkbox"||type==="radio";
+                check(input.getAttribute("value")===null && input.defaultValue==="" &&
+                    input.value===(checkable?"on":""),type+" initial");
+                if (checkable) check(new FormData(form).get("s")==="on",type+" initial entry");
+                const mo=new MutationObserver(()=>{});
+                mo.observe(input,{attributes:true,attributeOldValue:true});
+                input.value="yes";
+                const attr=input.getAttributeNode("value");
+                check(attr.value==="yes" && input.getAttribute("value")==="yes" &&
+                    input.defaultValue==="yes",type+" reflected value");
+                if (checkable) check(new FormData(form).get("s")==="yes",type+" updated entry");
+                input.value="yes";
+                input.value=null;
+                check(attr===input.getAttributeNode("value") && attr.value==="" &&
+                    input.value==="",type+" attr identity");
+                const records=mo.takeRecords();
+                check(records.length===3 && records.every(r=>r.attributeName==="value"&&r.attributeNamespace===null) &&
+                    records[0].oldValue===null && records[1].oldValue==="yes" && records[2].oldValue==="yes",
+                    type+" mutations");
+                mo.disconnect();
+                input.remove();
+            }
+            const input = form.appendChild(document.createElement("input"));
+            input.setAttributeNS("urn:x","value","foreign");
+            input.setAttributeNS("urn:x","name","foreign");
+            input.setAttributeNS("urn:x","type","foreign");
+            input.name="real";
+            input.setAttribute=()=>{throw Error("author override")};
+            for (const name of ["min","max","step","accept","defaultValue"]) {
+                const attr = name==="defaultValue" ? "value" : name;
+                if (attr!=="value") input.setAttributeNS("urn:x",attr,"foreign");
+                check(input[name]==="",name+" ignored namespace");
+                input[name]="ok";
+                check(input.getAttributeNS("urn:x",attr)==="foreign" && input[name]==="ok",name+" setter");
+            }
+            input.type="checkbox";
+            input.checked=true;
+            Object.defineProperties(input,{
+                checked:{get(){throw Error("author checked")}},
+                type:{get(){throw Error("author type")}}
+            });
+            input.value="submitted";
+            check(input.getAttributeNS("urn:x","value")==="foreign" &&
+                input.defaultValue==="submitted" && new FormData(form).get("real")==="submitted",
+                "null namespace and native state");
+            const calls=[];
+            customElements.define("switch-probe",class extends HTMLInputElement {
+                static observedAttributes=["type","value"];
+                attributeChangedCallback(name,old,current){calls.push([name,old,current].join(":"));}
+            },{extends:"input"});
+            const custom=document.createElement("input",{is:"switch-probe"});
+            const copy = new MutationObserver(()=>{});
+            copy.observe(custom,{attributes:true,attributeOldValue:true});
+            custom.value="live";
+            check(!custom.hasAttribute("value"),"value mode");
+            custom.type="checkbox";
+            custom.value="yes";
+            check(calls.join()==="type::checkbox,value::live,value:live:yes","customized built-in reaction");
+            const order=copy.takeRecords().map(r=>[r.attributeName,r.oldValue].join(":"));
+            check(order.join()==="type:,value:,value:live","type-change mutation order");
+        "#,
+        );
+    }
+
+    #[test]
     fn checkbox_switch_reflection_activation_and_form_state() {
         // HTML #attr-input-switch, #checkbox-state-(type=checkbox),
         // #selector-indeterminate and the legacy activation steps.

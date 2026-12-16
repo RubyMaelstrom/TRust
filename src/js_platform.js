@@ -8603,7 +8603,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         delete(el) { __dom_input(elementIdentity(el), "user-edited", false); },
     };
     const TEXT_LIKE_INPUT_TYPES = ["text", "search", "url", "tel", "email", "password"];
-    function inputTypeOf(el) { return String(el.type || "text").toLowerCase(); }
+    function inputTypeOf(el) { return __dom_input(elementIdentity(el), "type", null); }
+    function inputUsesDefaultValue(type) {
+        return type === "checkbox" || type === "radio" || type === "hidden" ||
+            type === "submit" || type === "image" || type === "reset" || type === "button";
+    }
     // HTML #barred-from-constraint-validation / #candidate-for-constraint-validation.
     function controlWillValidate(el) {
         return __dom_input(elementIdentity(el), "will-validate", null) === true;
@@ -8872,10 +8876,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (tag === "button" && field !== submitter) continue;
                 if (tag === "input" && (type === "submit" || type === "reset" || type === "button") &&
                     !(type === "submit" && field === submitter)) continue;
-                if ((type === "checkbox" || type === "radio") && !field.checked) continue;
+                if ((type === "checkbox" || type === "radio") &&
+                    !__dom_input(elementIdentity(field), "checked-get", null)) continue;
                 if (type === "image") {
                     if (field !== submitter) continue;
-                    const named = messageApply(elementGetAttribute, field, ["name"]);
+                    const named = reflectedValue(field, "name");
                     const prefix = named ? named + "." : "";
                     const coordinate = imageButtonCoordinate(field);
                     append(prefix + "x", String(coordinate[0]));
@@ -8890,11 +8895,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                             entries.push({name: value.entries[i].name, value: value.entries[i].value});
                         continue;
                     }
-                    const name = messageApply(elementGetAttribute, field, ["name"]);
+                    const name = reflectedValue(field, "name");
                     if (name && value !== null && value !== undefined) append(name, value);
                     continue;
                 }
-                const name = messageApply(elementGetAttribute, field, ["name"]);
+                const name = reflectedValue(field, "name");
                 if (!name) continue;
                 if (tag === "select") {
                     const options = selectOptionList(field);
@@ -8903,9 +8908,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         if (!optionSelectedness(option) || isActuallyDisabled(option)) continue;
                         append(name, __dom_input(elementIdentity(option), "option-value", null));
                     }
-                } else if (type === "checkbox" || type === "radio") {
-                    const value = messageApply(elementGetAttribute, field, ["value"]);
-                    append(name, value === null ? "on" : value);
                 } else if (type === "file") {
                     const files = inputSelectedFiles(field);
                     if (!files.length)
@@ -8917,10 +8919,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     // HTML #concept-fe-value.
                     const value = tag === "textarea" ? __dom_input(elementIdentity(field), "raw-get", null)
                         : tag === "input" ? __dom_input(elementIdentity(field), "get", null)
-                        : messageApply(elementGetAttribute, field, ["value"]);
+                        : reflectedValue(field, "value");
                     append(name, value === null || value === undefined ? "" : String(value));
                 }
-                const dirname = messageApply(elementGetAttribute, field, ["dirname"]);
+                const dirname = reflectedValue(field, "dirname");
                 if (dirname && isAutoDirectionalityControl(field))
                     append(dirname, elementDirectionality(field));
             }
@@ -20087,25 +20089,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #common-input-element-apis: live values and numeric constraints
     // are arena-owned, shared with rendering and native editing.
     class HTMLInputElement extends HTMLElement {
-        // HTML #dom-input-accept / #reflect: this is an unmodified reflected
-        // DOMString, not a parsed or normalized MIME filter. Even a missing
-        // attribute must return "", never undefined.
-        get accept() {
-            if (!isElementOf(this, HTML_NS, "input")) throw new ReceiverTypeError("Illegal invocation");
-            return this.getAttribute("accept") || "";
-        }
-        set accept(v) {
-            if (!isElementOf(this, HTML_NS, "input")) throw new ReceiverTypeError("Illegal invocation");
-            if (typeof v === "symbol") throw new TypeError("Cannot convert a Symbol to a DOMString");
-            this.setAttribute("accept", String(v));
-        }
         get value() { requireHTMLInterface(this,["input"]); return __dom_input(elementIdentity(this), "get", null); }
         set value(v) {
             requireHTMLInterface(this,["input"]);
             v = v === null ? "" : domString(v);
+            // HTML #dom-input-value-default and #dom-input-value-default-on
+            // set the content attribute, including its Attr identity, custom
+            // element reactions, cached reads and mutation observer records.
+            const type = inputTypeOf(this);
+            if (inputUsesDefaultValue(type)) {
+                setReflectedValue(this, "value", v);
+                return;
+            }
             // HTML #dom-input-value-filename: setting the empty string empties
             // the selected files; any other value throws.
-            if (inputTypeOf(this) === "file") {
+            if (type === "file") {
                 if (v !== "") throw new DOMException("File input value cannot be set", "InvalidStateError");
                 setInputSelectedFiles(this, []);
                 return;
@@ -20118,8 +20116,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const current = __dom_input(elementIdentity(this),"selection-get",null);
             if (selection && current && selection.join() !== current.join()) queueControlSelectionChange(this);
         }
-        get defaultValue() { requireHTMLInterface(this,["input"]); return this.getAttribute("value") || ""; }
-        set defaultValue(v) { requireHTMLInterface(this,["input"]); this.setAttribute("value",domString(v)); }
         get valueAsNumber() { requireHTMLInterface(this,["input"]); return __dom_input(elementIdentity(this), "number", null); }
         set valueAsNumber(v) {
             requireHTMLInterface(this,["input"]);
@@ -20183,21 +20179,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         get indeterminate() { requireHTMLInterface(this,["input"]); return __dom_input(elementIdentity(this), "indeterminate-get", null) === true; }
         set indeterminate(v) { requireHTMLInterface(this,["input"]); __dom_input(elementIdentity(this), "indeterminate-set", !!v); }
         get type() { requireHTMLInterface(this,["input"]); return __dom_input(elementIdentity(this), "type", null); }
-        set type(v) { requireHTMLInterface(this,["input"]); this.setAttribute("type", domString(v)); }
+        set type(v) { requireHTMLInterface(this,["input"]); setReflectedValue(this, "type", domString(v)); }
     }
-    Object.defineProperty(HTMLInputElement.prototype, "accept", {
-        ...Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "accept"), enumerable: true,
-    });
-    for (const name of ["value", "defaultValue", "valueAsNumber", "stepUp", "stepDown", "checked", "indeterminate", "type", "valueAsDate", "list"]) {
+    for (const name of ["value", "valueAsNumber", "stepUp", "stepDown", "checked", "indeterminate", "type", "valueAsDate", "list"]) {
         Object.defineProperty(HTMLInputElement.prototype,name, {
             ...Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,name), enumerable:true,
-        });
-    }
-    for (const name of ["min", "max", "step"]) {
-        Object.defineProperty(HTMLInputElement.prototype,name, {
-            configurable:true, enumerable:true,
-            get() { requireHTMLInterface(this,["input"]); return this.getAttribute(name) || ""; },
-            set(v) { requireHTMLInterface(this,["input"]); this.setAttribute(name,domString(v)); },
         });
     }
     // HTML #the-textarea-element: the raw value and its dirty value flag
@@ -27004,6 +26990,17 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const state = internalsFor(element);
         if (state.canvasPlaceholder) checkPlaceholderSize(element, n, write === writeAttributeByName);
         const old = (state.ceUpgraded || MO.length) ? read(element, n) : null;
+        // HTML #input-type-change can set a second content attribute.
+        // The arena performs the write synchronously. Keep its previous
+        // value only when a consumer can observe the nested mutation.
+        let copiedValue=null;
+        if ((state.ceUpgraded || MO.length) && localName==="input" && lower==="type") {
+            const type=inputTypeOf(element);
+            if (type!=="file" && !inputUsesDefaultValue(type)) {
+                const id=elementIdentity(element), value=__dom_input(id,"get",null);
+                if (value) copiedValue={old:contentAttribute(id,"value"),value};
+            }
+        }
         const linkOld = ["rel", "href", "as", "imagesrcset", "imagesizes", "media", "type", "crossorigin"].includes(lower) &&
             localName === "link" ? read(element, n) : undefined;
         // HTML #event-handler-attributes: on* content attributes change the
@@ -27033,6 +27030,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // DOM #handle-attribute-changes queues this record before reactions.
         // A custom element callback can mutate again or synchronously take it.
         moAttr(element, n, old);
+        if (copiedValue) {
+            if (inputUsesDefaultValue(inputTypeOf(element))) moAttr(element,"value",copiedValue.old);
+            else copiedValue=null;
+        }
         if (localName === "script" && (n === "src" || (n === "href" && internalsOf(element).trustNS === SVG_NS))) maybeRunScript(element);
         if (topLayerOld !== undefined) topLayerAttributeChanged(element, lower, topLayerOld, v);
         if (handlerOld !== undefined) eventHandlerAttributeChanged(element, lower, handlerOld, v);
@@ -27044,7 +27045,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (element.isConnected) baseForDocument(__dom_owner_document(element));
         }
         if (ceAgent.formAssociated) faceAttributeChanged(element, lower);
-        ceAttrChanged(element, n, old, v);
+        if (copiedValue && state.ceUpgraded) {
+            // DOM #handle-attribute-changes enqueues the outer reaction
+            // first. Invoke both after all attribute change steps finish.
+            ceReactions(() => {
+                ceAttrChanged(element, n, old, v);
+                ceAttrChanged(element, "value", copiedValue.old, copiedValue.value);
+            });
+        } else ceAttrChanged(element, n, old, v);
         if (localName === "details" && (lower === "open" || lower === "name"))
             processDetailsChanges(nodeIds.get(element));
         // DOM §4.2.2.4: changing a light child's `slot`, or a slot's
