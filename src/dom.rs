@@ -750,6 +750,9 @@ pub struct Dom {
     /// CSS Fonts 4 #font-fetching-requirements: `@font-face` network sources
     /// the host fetched for this arena, by absolute URL (`None` = failed).
     downloaded_fonts: FxHashMap<(NodeId, String), Option<std::sync::Arc<[u8]>>>,
+    /// An immutable presentation tree can use the same font environment
+    /// as its source document, including the source's loaded web fonts.
+    presentation_fonts: Option<std::sync::Arc<crate::text::FontSet>>,
     /// CSS Font Loading: CSS-connected and manual members, including faces
     /// not loaded yet. Selection uses their descriptors before any fetch.
     script_fonts: FxHashMap<NodeId, Vec<crate::font_system::FontRegistration>>,
@@ -1413,6 +1416,7 @@ impl Dom {
             document_modes,
             document_encodings,
             downloaded_fonts,
+            presentation_fonts,
             script_fonts,
             font_demands,
             font_requests,
@@ -1623,6 +1627,7 @@ impl Dom {
             downloaded_fonts,
             ((NodeId, String), Option<std::sync::Arc<[u8]>>)
         );
+        opaque |= presentation_fonts.is_some();
         for ((_, url), font) in downloaded_fonts {
             bytes = bytes
                 .saturating_add(url.capacity())
@@ -2121,6 +2126,7 @@ impl Dom {
             document_modes: FxHashMap::default(),
             document_encodings: FxHashMap::default(),
             downloaded_fonts: FxHashMap::default(),
+            presentation_fonts: None,
             script_fonts: FxHashMap::default(),
             font_demands: Default::default(),
             font_requests: RefCell::default(),
@@ -11926,6 +11932,22 @@ impl Dom {
                     ),
                 );
             }
+        }
+        if let Some(fonts) = &self.presentation_fonts {
+            sets.insert(self.document(), fonts.clone());
+        }
+    }
+
+    /// CSS Fonts 4 #font-matching-algorithm. A relayout of an immutable
+    /// snapshot is still a presentation of its original Document. Style
+    /// attributes preserve family names, never the downloaded face data.
+    pub(crate) fn set_presentation_fonts(
+        &mut self,
+        fonts: Option<std::sync::Arc<crate::text::FontSet>>,
+    ) {
+        if fonts != self.presentation_fonts {
+            self.presentation_fonts = fonts;
+            self.touch_font_sets();
         }
     }
 

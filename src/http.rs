@@ -918,6 +918,9 @@ impl ParserRefresh {
 
 #[derive(Debug)]
 pub struct RenderedPage {
+    /// Already resolved faces, scoped to this Document. Shared across
+    /// static viewport and image-size updates with no duplicate fetch.
+    document_fonts: Option<std::sync::Arc<crate::text::FontSet>>,
     pub layout: std::sync::Arc<crate::layout2::PixelLayout>,
     pub viewport: crate::layout2::Viewport,
     pub device_pixel_ratio: f32,
@@ -954,6 +957,7 @@ pub struct RenderedPage {
 impl Clone for RenderedPage {
     fn clone(&self) -> Self {
         Self {
+            document_fonts: self.document_fonts.clone(),
             layout: self.layout.clone(),
             viewport: self.viewport,
             device_pixel_ratio: self.device_pixel_ratio,
@@ -1161,6 +1165,7 @@ pub(crate) fn render_arena_with_layout(
     let focus_order = dom
         .sequential_focus_order_with_subwidgets(&layout.boxes, &layout.paint.browser_media_nodes());
     RenderedPage {
+        document_fonts: dom.scope_font_set(dom.document()),
         find_content: if dom.render_live() {
             crate::layout2::FindContent::capture(dom, &layout)
         } else {
@@ -1219,6 +1224,12 @@ pub fn render_html_for_environment(
     dom.set_fragment_target(response.url.fragment());
     dom.set_viewport_px(viewport.width, viewport.height);
     dom.set_device_pixel_ratio(device_pixel_ratio);
+    dom.set_presentation_fonts(
+        response
+            .rendered
+            .as_ref()
+            .and_then(|r| r.document_fonts.clone()),
+    );
     Some(render_arena(
         &dom,
         &base,
@@ -10217,8 +10228,8 @@ async fn css_only_with_sheets(
         env.traversable = options.traversable;
         owner.defer_page(frames::DeferredPage { html, env });
     }
-    // Retain a baked source snapshot for history/diagnostics only. Frontends
-    // consume `response.rendered` and never parse this presentation copy.
+    // Keep the baked source for static relayouts and diagnostics. The
+    // typed RenderedPage also supplies the document font environment.
     response.body = body;
     response.content_type = String::from("text/html; charset=utf-8");
     response
@@ -13098,6 +13109,33 @@ mod tests {
         )
         .await;
         assert!(result.rendered.is_some());
+        let initial = result.rendered.as_ref().unwrap();
+        let fonts = initial
+            .document_fonts
+            .as_ref()
+            .expect("downloaded Latin face");
+        let reflow = render_html_for_environment(
+            &result,
+            crate::layout2::Viewport::new(725., 475.),
+            1.,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(fonts, reflow.document_fonts.as_ref().unwrap()),
+            "the same Document keeps its font set after a static reflow"
+        );
+        let unrelated = html_response(&page, vec![], "<p style='font-family:Web'>Latin text</p>");
+        let other = render_html_for_environment(
+            &unrelated,
+            crate::layout2::Viewport::new(725., 475.),
+            1.,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(other.document_fonts.is_none());
         let requests: Vec<_> = server
             .log
             .lock()
