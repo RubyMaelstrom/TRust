@@ -46219,14 +46219,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             ongoing=null;
             if (eventRecord(op.event).eventDispatching) eventRecord(op.event).eventCanceled=true;
             op.aborted=true;
-            if (!op.dest.same && !op.committed && op.phase==="none") {
-                trust.navigation=null;
-                if (realmRootFrame) {
-                    const frame=internalsFor(realmRootFrame);
-                    frame.historyNavigation=undefined;
-                    trustOf(cfg.parentWindow)?.cancelLocationNavigation(realmRootFrame);
-                }
-            }
             abortAPI.signalAbort(op.fields.signal,reason);
             failTracker(op.tracker,reason);
             if (op.request.canceled && !op.committed) op.request.canceled();
@@ -46247,9 +46239,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (currentTransition===transition) currentTransition=null;
             }
         }
-        function interrupt() {
+        function cancelPendingLocation() {
             scriptNavigation=null;
-            while (ongoing) abort(ongoing,navError("AbortError"),true);
+            trust.navigation=null;
+            if (realmRootFrame) {
+                internalsFor(realmRootFrame).historyNavigation=undefined;
+                trustOf(cfg.parentWindow)?.cancelLocationNavigation(realmRootFrame);
+            }
+        }
+        function interrupt(preserveNavigation=false) {
+            // HTML #inform-the-navigation-api-about-aborting-navigation.
+            // A same-document URL update supersedes the NavigateEvent,
+            // but the navigable can still be fetching a document.
+            if (!preserveNavigation) scriptNavigation=null;
+            while (ongoing) {
+                if (!preserveNavigation && !ongoing.dest.same && !ongoing.committed && ongoing.phase==="none")
+                    cancelPendingLocation();
+                abort(ongoing,navError("AbortError"),true);
+            }
         }
         function destroyed() {
             interrupt();
@@ -46334,7 +46341,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (op.transition && !op.aborted) t(op.transition).committed.resolve(undefined);
         }
         function start(request,normal) {
-            interrupt();
+            const synchronous = request.same && request.type !== "traverse";
+            interrupt(synchronous);
             let tracker=request.tracker || null;
             if (!enabled()) {
                 if (tracker) tracker.pending=false;
@@ -46381,6 +46389,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!dest.same) op.tracker=null;
                 return;
             }
+            // #navigate-fragid: interception sets a new ongoing
+            // navigation. A normal synchronous fragment commit did not.
+            if (synchronous && request.classic === undefined) cancelPendingLocation();
             const data={__proto__:null,type,from:current(),to:destination,
                 committed:deferred(true),finished:deferred(true)};
             op.transition=currentTransition=make(NavigationTransition,"NavigationTransition",data);

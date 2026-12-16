@@ -20647,6 +20647,35 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn same_document_updates_preserve_an_outstanding_frame_request() {
+            // HTML #navigate-fragid and #url-and-history-update-steps.
+            // The NavigateEvent is aborted, but the new document still loads.
+            let html = r##"<!doctype html><output>waiting</output><script>
+                const done=[];
+                for (const method of ["hash","pushState"]) {
+                    const frame=document.createElement("iframe");
+                    frame.srcdoc="<body>first";
+                    frame.onload=()=>{
+                        const child=frame.contentWindow;
+                        let aborted=false;
+                        child.navigation.addEventListener("navigateerror",()=>aborted=true);
+                        frame.onload=()=>{
+                            done.push(aborted && updated && frame.contentWindow.location.href==="about:blank?end");
+                            if (done.length===2)
+                                document.querySelector("output").textContent="message:"+done.join("|");
+                        };
+                        child.location.href="about:blank?end";
+                        if (method==="hash") child.location.hash="#middle";
+                        else child.history.pushState(null,"","about:srcdoc#middle");
+                        const updated=child.location.hash==="#middle";
+                    };
+                    document.body.append(frame);
+                }
+            </script>"##;
+            check_frame_parser_message(html, "true|true").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn navigation_tasks_cannot_starve_a_ready_timer_or_the_load_task() {
             // A navigation that queues another navigation on each
             // turn must leave turns for other task sources.
