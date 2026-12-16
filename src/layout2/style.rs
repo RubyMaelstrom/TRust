@@ -188,6 +188,24 @@ pub(crate) enum Disp {
     Table,
 }
 
+/// HTML Rendering #button-layout and #the-fieldset-and-legend-elements
+/// specify *used* display types. Do not change display in computed style.
+/// A fieldset's grid or flex children are items of its anonymous content
+/// box. The outer fieldset itself remains a formatting context root.
+pub(super) fn widget_display<'a>(dom: &Dom, id: NodeId, display: &'a str) -> &'a str {
+    if matches!(display, "none" | "contents") {
+        return display;
+    }
+    if matches!(dom.tag_name(id), Some("button" | "fieldset")) && dom.is_html_element(id) {
+        return match display {
+            "grid" | "inline-grid" | "flex" | "inline-flex" => display,
+            "inline" | "inline-block" | "inline-table" | "inline math" | "ruby" => "inline-block",
+            _ => "flow-root",
+        };
+    }
+    display
+}
+
 pub(crate) fn display_of(dom: &Dom, id: NodeId) -> Disp {
     if dom.is_hidden(id) {
         return Disp::None;
@@ -195,7 +213,7 @@ pub(crate) fn display_of(dom: &Dom, id: NodeId) -> Disp {
     let Some(d) = dom.effective_display(id) else {
         return Disp::None; // not an element
     };
-    match d.as_str() {
+    match widget_display(dom, id, &d) {
         "none" => Disp::None,
         "contents" => Disp::Contents,
         "block math" => Disp::Math { block: true },

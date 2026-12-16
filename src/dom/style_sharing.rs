@@ -180,6 +180,7 @@ impl UaContext {
             }),
             "select" => Self::Select(dom.ua_select_menu(id)),
             "img" => Self::Image(dom.ua_img_auto(id)),
+            "legend" => Self::Align(dom.ua_legend_align(id)),
             "option" => Self::Option(dom.hidden_selected_content_option(id)),
             "summary" => Self::Summary(dom.is_details_summary(id).then(|| {
                 dom.attr(dom.style_view().nodes.parent(id).unwrap(), "open")

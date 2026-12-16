@@ -9910,6 +9910,13 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
         }
     }
 
+    fn ua_legend_align(&self, id: NodeId) -> Option<&'static str> {
+        let align = self.attr(id, "align")?;
+        ["left", "center", "right"]
+            .into_iter()
+            .find(|s| align.eq_ignore_ascii_case(s))
+    }
+
     fn ua_select_menu(&self, id: NodeId) -> bool {
         self.attr(id, "multiple").is_none()
             && self
@@ -10006,6 +10013,41 @@ impl<B: StyleBackend + ?Sized> ComputeView<'_, B> {
                             .is_some_and(|v| v.eq_ignore_ascii_case("image"))) =>
             {
                 "border-box"
+            }
+            // HTML Rendering #the-fieldset-and-legend-elements.
+            "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+                if tag == "fieldset" && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "groove"
+            }
+            "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+                if tag == "fieldset" && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "2px"
+            }
+            "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+                if tag == "fieldset" && self.namespace_uri(id) == Some(HTML_NAMESPACE) =>
+            {
+                "threedface"
+            }
+            "min-width" | "min-height"
+                if tag == "fieldset"
+                    && self.namespace_uri(id) == Some(HTML_NAMESPACE)
+                    && self.flow_relative_sides(id, None).horizontal == (name == "min-width") =>
+            {
+                "min-content"
+            }
+            "justify-self" if tag == "legend" && self.namespace_uri(id) == Some(HTML_NAMESPACE) => {
+                self.ua_legend_align(id)?
             }
             // HTML Rendering #phrasing-content-3 gives focused elements an
             // automatic outline when the UA indicates focus. As a UA

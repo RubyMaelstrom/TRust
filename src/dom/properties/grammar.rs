@@ -512,6 +512,11 @@ pub(in crate::dom) fn normalize_display(value: &str) -> Option<&'static str> {
         "-webkit-box",
         "-webkit-inline-box",
     ];
+    // CSS Display 3 #display-inside defaults the outer type to
+    // block for flow. Its legacy single-keyword spelling is block.
+    if value == "flow" {
+        return Some("block");
+    }
     let tokens: Vec<&str> = value.split_ascii_whitespace().collect();
     if let [one] = tokens.as_slice() {
         return SINGLE.iter().find(|keyword| **keyword == *one).copied();

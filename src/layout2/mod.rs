@@ -15431,6 +15431,51 @@ b</xmp></body>"#;
     }
 
     #[test]
+    fn fieldset_and_button_used_display_does_not_alter_computed_display() {
+        // HTML #the-fieldset-and-legend-elements and #button-layout.
+        // Internal table roles generate ordinary flow roots here.
+        for display in [
+            "block",
+            "table-row",
+            "table-column",
+            "table-caption",
+            "ruby-text",
+            "table",
+        ] {
+            let (dom, boxes) = measure(
+                &format!(
+                    r#"<!doctype html><body style="margin:0">
+                <fieldset id=f style="display:{display}"><legend id=l align="rIgHt">Hi</legend></fieldset>
+                <button id=b style="display:{display};width:65px;height:20px">OK</button>
+                <button id=next style="display:flow">Next</button>"#
+                ),
+                40,
+                24,
+            );
+            for id in ["b", "f"] {
+                let node = node_by_id(&dom, id);
+                assert_eq!(
+                    dom.cssom_resolved_value(node, "display").as_deref(),
+                    Some(display)
+                );
+                assert_eq!(style::display_of(&dom, node), style::Disp::Block);
+            }
+            assert_eq!(
+                dom.cssom_resolved_value(node_by_id(&dom, "l"), "justify-self")
+                    .as_deref(),
+                Some("right")
+            );
+            assert_eq!(
+                dom.cssom_resolved_value(node_by_id(&dom, "next"), "display")
+                    .as_deref(),
+                Some("block")
+            );
+            assert_eq!(rect(&dom, &boxes, "f").width, 316.0, "{display}");
+            assert_eq!(rect(&dom, &boxes, "b").width, 65.0, "{display}");
+        }
+    }
+
+    #[test]
     fn geometry_reports_a_blocks_own_border_box() {
         let (dom, boxes) = measure(
             r#"<body style="margin:0"><div id="a" style="height:48px">x</div><div id="b" style="height:32px">y</div></body>"#,

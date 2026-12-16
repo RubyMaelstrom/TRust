@@ -5821,6 +5821,11 @@ impl Flow<'_> {
         if b.node == NO_NODE {
             return false;
         }
+        if matches!(self.dom.tag_name(b.node), Some("button" | "fieldset"))
+            && self.dom.is_html_element(b.node)
+        {
+            return true;
+        }
         // CSS Display 3 #root / CSS2 #collapsing-margins: every Document's
         // root establishes an independent context. The marker represents that
         // same box only in a non-authoritative serialized presentation arena.

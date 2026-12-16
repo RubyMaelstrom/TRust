@@ -520,7 +520,7 @@ fn blockify(d: Disp) -> Disp {
 /// `inline-table` lay their content as a block/flex/grid/table formatting
 /// context and ride the parent's line as one opaque box (CSS-Display-3 §2.5).
 fn atomic_inline_disp(dom: &Dom, id: NodeId) -> Option<Disp> {
-    match dom.effective_display(id)?.as_str() {
+    match super::style::widget_display(dom, id, &dom.effective_display(id)?) {
         "inline-block" => Some(Disp::Block),
         "inline-flex" => Some(Disp::Flex),
         "inline-grid" => Some(Disp::Grid),
@@ -1843,7 +1843,9 @@ impl Builder<'_> {
                             continue;
                         }
                         if display.is_some_and(|d| d.starts_with("table-"))
-                            && self.table_child_display(child).is_some()
+                            && self
+                                .table_child_display(child)
+                                .is_some_and(|d| d.starts_with("table-"))
                         {
                             if run.is_empty() {
                                 out.extend(self.build_child_list(&ids[start..at]));
@@ -2184,7 +2186,14 @@ impl Builder<'_> {
         if Pos::of(self.dom, node).out_of_flow() || floats() {
             None
         } else {
-            self.dom.effective_display(node)
+            self.dom.effective_display(node).map(|display| {
+                let used = super::style::widget_display(self.dom, node, &display);
+                if used == display {
+                    display
+                } else {
+                    used.to_owned()
+                }
+            })
         }
     }
 
