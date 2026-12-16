@@ -63,12 +63,29 @@ fn namespace(name: &QualName) -> Option<&str> {
     (!name.ns.is_empty()).then_some(&*name.ns)
 }
 
-/// XML 1.0 [2] Char.
+/// XML 1.0 [2] Char. DOM strings are engine text: two encoded UTF-16
+/// halves can denote a supplementary scalar, including U+10FFFF. A lone
+/// half cannot be serialized as well-formed XML. Check without allocation
+/// or a USVString conversion (which would silently repair the input).
 fn xml_chars(text: &str) -> bool {
-    text.chars().all(|c| {
-        matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}')
-            || c >= '\u{10000}'
-    })
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t'
+            | '\n'
+            | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10F7FF}' => (),
+            '\u{10F800}'..='\u{10FBFF}'
+                if matches!(chars.next(), Some('\u{10FC00}'..='\u{10FFFF}')) =>
+            {
+                ()
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// XML 1.0 [5] Name.

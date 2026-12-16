@@ -46176,6 +46176,41 @@ mod tests {
     }
 
     #[test]
+    fn xml_serialization_validates_dom_strings_before_encoding() {
+        // HTML #fragment-serializing-algorithm-steps and DOM-Parsing
+        // XML serialization: require well-formed for inner/outerHTML.
+        // XMLSerializer.serializeToString deliberately uses false.
+        let mut engine = platform_engine();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"
+        (()=>{
+          const xml=document.implementation.createDocument(null,'doc');
+          const root=xml.documentElement, serializer=new XMLSerializer();
+          const checks=[];
+          for(const c of ["\u0000","\ud800","\udc00","a\udc00\ud800b","\uFFFD","\u{10FFFF}","\udbff\udfff\udbff\udffe"]) {
+            const row=[];
+            for (const n of [xml.createTextNode(c),xml.createComment(c),
+                            xml.createProcessingInstruction("x",c),xml.createElement("e")]) {
+              if(n.nodeType===1)n.setAttribute("a",c);
+              root.replaceChildren(n);
+              const expected=serializer.serializeToString(n);
+              if (!expected.includes(c)) return "serialization lost a code unit";
+              try { row.push(root.innerHTML===expected?"Y":"?"); }
+              catch(e){ row.push(e.name==="InvalidStateError"?"N":e.name); }
+            }
+            checks.push(row.join(""));
+          }
+          return checks.join("|");
+        })()
+        "#
+            ),
+            "NNNN|NNNN|NNNN|NNNN|YYYY|YYYY|YYYY"
+        );
+    }
+
+    #[test]
     fn xml_documents_keep_doctypes_and_serialize_namespaces() {
         // HTML #dom-domparser-parsefromstring ("a new Document") with a
         // DocumentType node for the XML DOCTYPE; DOM Parsing
