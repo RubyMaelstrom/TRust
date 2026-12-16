@@ -44705,22 +44705,28 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const log = consoleState.log;
 
     // --- small web APIs ---
-    // HTML #atob / Infra #forgiving-base64: native conversion avoids a JS
-    // dispatch/string append per decoded byte. DOMString coercion and the
-    // realm-local Web IDL exceptions remain at this boundary.
-    const base64DOMException = DOMException;
-    g.btoa = ({ btoa(data) {
-        if (arguments.length < 1) throw new TypeError("btoa requires one argument");
-        const result = __base64_convert(`${data}`, true);
-        if (result === null) throw new base64DOMException("The string contains a non-byte character", "InvalidCharacterError");
-        return result;
-    }}).btoa;
-    g.atob = ({ atob(data) {
-        if (arguments.length < 1) throw new TypeError("atob requires one argument");
-        const result = __base64_convert(`${data}`, false);
-        if (result === null) throw new base64DOMException("The string is not correctly encoded", "InvalidCharacterError");
-        return result;
-    }}).atob;
+    /*__BASE64_BEGIN__*/
+    // HTML #atob / Infra #forgiving-base64. Use each Realm's own Web
+    // IDL operations, with the same native conversion in every global.
+    function installBase64(target, receiver) {
+        const Exception = g.DOMException, ConversionError = TypeError;
+        target.btoa = {btoa(data) {
+            receiver(this);
+            if (!arguments.length) throw new ConversionError("btoa requires one argument");
+            const result = __base64_convert(`${data}`, true);
+            if (result === null) throw new Exception("The string contains a non-byte character", "InvalidCharacterError");
+            return result;
+        }}.btoa;
+        target.atob = {atob(data) {
+            receiver(this);
+            if (!arguments.length) throw new ConversionError("atob requires one argument");
+            const result = __base64_convert(`${data}`, false);
+            if (result === null) throw new Exception("The string is not correctly encoded", "InvalidCharacterError");
+            return result;
+        }}.atob;
+    }
+    /*__BASE64_END__*/
+    installBase64(g, targetWindow);
     /*__TEXT_CODEC_BEGIN__*/
     // Encoding Standard §7 API (local whatwg/encoding@a985b62): TextEncoder
     // and TextDecoder, shared verbatim by Window and Worker realms

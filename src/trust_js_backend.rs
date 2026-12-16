@@ -40337,6 +40337,9 @@ fn host_base64_convert<'s>(
     ) {
         // Binary strings are Latin-1 code points, NOT UTF-8 encoded text.
         // Surrogates and every other non-byte code point must be rejected.
+        if text.is_ascii() {
+            return Ok(ctx.string(crate::img::base64_encode(text.as_bytes())));
+        }
         let bytes: Option<Vec<u8>> = text
             .chars()
             .map(|ch| u8::try_from(ch as u32).ok())
@@ -40345,25 +40348,22 @@ fn host_base64_convert<'s>(
             ctx.string(crate::img::base64_encode(&bytes))
         }));
     }
-    let mut data: Vec<u8> = text
-        .bytes()
-        .filter(|byte| !matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' '))
-        .collect();
-    if data.len().is_multiple_of(4) {
-        for _ in 0..2 {
-            if data.last() == Some(&b'=') {
-                data.pop();
-            } else {
-                break;
-            }
+    // Decode in one pass without a second copy of the input. Padding
+    // is only valid at the end of a complete quartet after skipping
+    // Infra ASCII whitespace. Vertical tab is not ASCII whitespace.
+    let mut output = String::with_capacity(text.len() / 4 * 3);
+    let (mut buffer, mut bits, mut padding) = (0u32, 0, 0);
+    for byte in text.bytes() {
+        if matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
+            continue;
         }
-    }
-    if data.len() % 4 == 1 {
-        return Ok(Value::Null);
-    }
-    let mut output = String::with_capacity(data.len() / 4 * 3);
-    let (mut buffer, mut bits) = (0u32, 0);
-    for byte in data {
+        if byte == b'=' && padding < 2 {
+            padding += 1;
+            continue;
+        }
+        if padding != 0 {
+            return Ok(Value::Null);
+        }
         let value = match byte {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
@@ -40378,6 +40378,11 @@ fn host_base64_convert<'s>(
             bits -= 8;
             output.push(char::from(((buffer >> bits) & 255) as u8));
         }
+    }
+    // 0, 2 or 3 digits modulo four leave 0, 4 or 2 bits.
+    // A single digit can never encode an octet.
+    if !matches!((bits, padding), (0, 0) | (4, 0 | 2) | (2, 0 | 1)) {
+        return Ok(Value::Null);
     }
     // Infra deliberately discards non-zero trailing bits (YR decodes to a).
     Ok(ctx.string(output))
@@ -57464,14 +57469,26 @@ mod tests {
     #[test]
     fn base64_native_conversion_preserves_web_idl_and_forgiving_decode() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
-            let mut engine = platform_engine();
-            engine.set_tier(tier);
-            engine.set_tier_threshold(0);
-            assert_eq!(
-                string_value(&mut engine, include_str!("fixtures/base64.mjs")),
-                "base64-ok",
-                "{tier:?}"
-            );
+            for (name, mut engine) in [
+                ("Window", platform_engine()),
+                ("DedicatedWorker", worker_platform_engine()),
+                (
+                    "SharedWorker",
+                    worker_platform_engine_configured(true, ", shared: true"),
+                ),
+                (
+                    "ServiceWorker",
+                    worker_platform_engine_configured(true, ", service: true"),
+                ),
+            ] {
+                engine.set_tier(tier);
+                engine.set_tier_threshold(0);
+                assert_eq!(
+                    string_value(&mut engine, include_str!("fixtures/base64.mjs")),
+                    "base64-ok",
+                    "{tier:?} {name}"
+                );
+            }
         }
     }
 

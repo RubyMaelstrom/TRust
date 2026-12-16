@@ -1104,36 +1104,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         },
     };
 
-    // --- atob / btoa ---
-    var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    workerBase.btoa = {btoa(s) {
-        workerReceiver(this);
-        if (!arguments.length) throw new ScopeTypeError("One argument required");
-        s = String(s); var out = "", i = 0;
-        while (i < s.length) {
-            var c1 = s.charCodeAt(i++), c2 = s.charCodeAt(i++), c3 = s.charCodeAt(i++);
-            var e1 = c1 >> 2, e2 = ((c1 & 3) << 4) | (c2 >> 4), e3 = ((c2 & 15) << 2) | (c3 >> 6), e4 = c3 & 63;
-            if (isNaN(c2)) { e3 = 64; e4 = 64; } else if (isNaN(c3)) { e4 = 64; }
-            out += B64.charAt(e1) + B64.charAt(e2) + (e3 === 64 ? "=" : B64.charAt(e3)) + (e4 === 64 ? "=" : B64.charAt(e4));
-        }
-        return out;
-    }}.btoa;
-    workerBase.atob = {atob(s) {
-        workerReceiver(this);
-        if (!arguments.length) throw new ScopeTypeError("One argument required");
-        // Strict forgiving-base64 (Infra §4.5), matching the page realm.
-        s = String(s).replace(/[\t\n\f\r ]+/g, "");
-        if (s.length % 4 === 0) s = s.replace(/={1,2}$/, "");
-        if (s.length % 4 === 1) throw new g.DOMException("Failed to execute 'atob': The string to be decoded is not correctly encoded.", "InvalidCharacterError");
-        var out = "", i = 0, bits = 0, acc = 0;
-        while (i < s.length) {
-            var idx = B64.indexOf(s.charAt(i++));
-            if (idx < 0) throw new g.DOMException("Failed to execute 'atob': The string to be decoded is not correctly encoded.", "InvalidCharacterError");
-            acc = (acc << 6) | idx; bits += 6;
-            if (bits >= 8) { bits -= 8; out += String.fromCharCode((acc >> bits) & 0xFF); }
-        }
-        return out;
-    }}.atob;
+    /*__BASE64_SHARED__*/
+    installBase64(workerBase, workerReceiver);
 
     // --- TextEncoder / TextDecoder ---
     // worker_prelude() replaces the marker below with the Window prelude's

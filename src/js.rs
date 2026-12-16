@@ -1905,6 +1905,11 @@ pub(crate) fn worker_prelude() -> &'static str {
                     1,
                 )
                 .replacen(
+                    "/*__BASE64_SHARED__*/",
+                    platform_block("/*__BASE64_BEGIN__*/", "/*__BASE64_END__*/"),
+                    1,
+                )
+                .replacen(
                     "/*__TEXT_CODEC_SHARED__*/",
                     platform_block("/*__TEXT_CODEC_BEGIN__*/", "/*__TEXT_CODEC_END__*/"),
                     1,
