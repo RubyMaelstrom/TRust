@@ -365,6 +365,7 @@ fn external_resource_documents_apply_once_loaded() {
     assert_eq!(pixel(&frame, 170, 20), RED);
     let dom = Dom::parse_document(&html);
     let key = |url: &str| crate::dom::ExternalSvgKey {
+        use_element: false,
         document: crate::dom::DOCUMENT,
         partition: String::from("https://example.test"),
         url: url.to_string(),

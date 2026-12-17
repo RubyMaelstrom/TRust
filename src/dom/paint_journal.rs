@@ -223,7 +223,7 @@ impl Dom {
     }
 
     /// Epochs whose advance means "any style may differ": the style value,
-    /// sheet-set and selector epochs, and the process-wide font and SVG
+    /// sheet-set and selector epochs, and the font and page-local SVG
     /// sprite revisions that length units and sprite references read.
     pub(crate) fn paint_epochs(&self) -> [u64; 5] {
         [
@@ -231,7 +231,7 @@ impl Dom {
             self.style_epoch,
             self.selector_epoch,
             crate::font_system::page_font_epoch(),
-            svg_sprite_revision(),
+            self.svg_resource_revision(),
         ]
     }
 }

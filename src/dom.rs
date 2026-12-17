@@ -120,9 +120,9 @@ mod sheet_cache;
 mod slotting;
 mod svg_dependencies;
 mod svg_external;
+pub(crate) use svg_external::{ExternalSvg, ExternalSvgRequest, SvgResources};
 #[cfg(test)]
-pub(crate) use svg_external::ExternalSvgKey;
-pub(crate) use svg_external::{ExternalSvg, ExternalSvgOutcome, ExternalSvgRequest, SvgResources};
+pub(crate) use svg_external::{ExternalSvgKey, ExternalSvgOutcome};
 pub(crate) mod svg_geometry;
 mod svg_references;
 mod svg_resources;
@@ -16008,7 +16008,7 @@ impl Dom {
                 self.layout_paint_epoch,
                 crate::font_system::page_font_epoch(),
                 crate::font_system::page_svg_font_environment(),
-                svg_sprite_revision(),
+                self.svg_resource_revision(),
                 crate::img::document_svg_revision(),
                 crate::img::document_svg_navigation(),
             ],
@@ -16198,18 +16198,12 @@ impl Dom {
         base: Option<&url::Url>,
     ) -> Option<(String, Vec<String>)> {
         let local_target = self.publish_svg_resource_proof(id);
-        let external = self.svg_sprite_ref(id);
-        let mut images = SvgImageRefs::new(base);
-        if let Some((file, frag)) = &external {
-            // Keep the authored outer SVG and <use> boxes/paint/transforms.
-            // Replacing them with the naked symbol discarded host inheritance.
-            let abs = base?.join(file).ok()?;
-            if !sprite_has_symbol(abs.as_str(), frag) {
-                return None;
-            }
-        } else if local_target.is_none() && !self.svg_is_renderable(id) {
+        let external = base.is_some() && self.svg_external_uses(id).next().is_some();
+        let direct = local_target.is_some() || self.svg_is_renderable(id);
+        if !external && !direct {
             return None;
         }
+        let mut images = SvgImageRefs::new(base);
         let mut svg = self.svg_resource_markup(id, &mut images);
         // resvg needs the namespace; inline SVG in HTML may omit it.
         if !svg.contains("xmlns") {
@@ -16222,8 +16216,8 @@ impl Dom {
                 1,
             );
         }
-        if external.is_some() {
-            svg = localize_svg_sprites(svg, base?)?;
+        if external {
+            svg = localize_svg_sprites(svg, self, id, base?, direct)?;
         }
         // The isolated resource decoder has no access to the embedding
         // cascade. SVG 2 §8.12 requires definite CSS sizing winners to be
@@ -16494,12 +16488,13 @@ impl Dom {
         {
             return false;
         }
-        if let Some((file, frag)) = self.svg_sprite_ref(id) {
-            return self
-                .doc_url
-                .as_ref()
-                .and_then(|b| b.join(&file).ok())
-                .is_some_and(|abs| sprite_has_symbol(abs.as_str(), &frag));
+        if let Some(base) = &self.doc_url
+            && self.svg_external_uses(id).any(|(node, href)| {
+                self.external_use_url(node, href, base)
+                    .is_some_and(|url| self.external_use_markup(node, &url, base).is_some())
+            })
+        {
+            return true;
         }
         let closure = self.svg_use_closure(id);
         let proof = self.svg_input_dependencies(id, &closure.targets, false);
@@ -16599,80 +16594,34 @@ impl Dom {
         self.icon_glyph(id).map(str::to_string)
     }
 
-    /// If this `<svg>`'s geometry lives in an EXTERNAL sprite sheet — a
-    /// `<use href="file.svg#id">` (or legacy `xlink:href`) — return the sheet
-    /// file's raw href and the fragment id. A same-document `<use href="#id">`
-    /// (empty file part) is NOT a sprite: its `<symbol>`/`<defs>` target rides
-    /// along in the same serialized svg, so it flows the normal inline path.
-    fn svg_sprite_ref(&self, id: NodeId) -> Option<(String, String)> {
-        for d in self.descendants(id) {
-            if self.tag_name(d) != Some("use") {
-                continue;
-            }
-            let Some(href) = self
-                .attr(d, "href")
-                .or_else(|| self.attr(d, "xlink:href"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some((file, frag)) = href.split_once('#') else {
-                continue;
-            };
-            if !file.is_empty() && !frag.is_empty() {
-                return Some((file.to_string(), frag.to_string()));
-            }
-        }
-        None
+    fn svg_external_uses(&self, id: NodeId) -> impl Iterator<Item = (NodeId, &str)> {
+        self.descendants(id).filter_map(|node| {
+            let href = self.external_use_href(node)?;
+            Some((node, href))
+        })
     }
 
-    /// Absolute external SVG documents referenced by connected `<use>`
-    /// elements, in document order. SVG 2 §5.6 requires an external `use`
-    /// reference to be processed when the element becomes connected (and when
-    /// its href changes); callers use this list to fetch the immutable source
-    /// document before deriving the next pixel layout. Resolution uses the
-    /// document base URL, including HTML's first `<base href>`.
+    pub(crate) fn external_use_href(&self, node: NodeId) -> Option<&str> {
+        if self.tag_name(node) != Some("use") || self.namespace_uri(node) != Some(SVG_NAMESPACE) {
+            return None;
+        }
+        let href = self.svg_href(node)?.trim_ascii();
+        (!href.is_empty() && !href.starts_with('#')).then_some(href)
+    }
+
+    /// The distinct external SVG documents that connected use elements
+    /// can reference, in document order (SVG 2 #UseElement).
     pub fn external_svg_use_sheets(&self, base: &url::Url) -> Vec<url::Url> {
-        self.external_svg_use_sheet_requests(base)
-            .into_iter()
-            .map(|(url, _)| url)
+        let mut seen = FxHashSet::default();
+        self.flat_document_order()
+            .iter()
+            .filter_map(|&node| {
+                let mut url = self.external_use_url(node, self.external_use_href(node)?, base)?;
+                url.set_fragment(None);
+                (self.image_permitted(node, url.as_str()) && seen.insert(url.clone()))
+                    .then_some(url)
+            })
             .collect()
-    }
-
-    pub(crate) fn external_svg_use_sheet_requests(&self, base: &url::Url) -> Vec<(url::Url, bool)> {
-        let mut seen = std::collections::HashMap::<String, usize>::new();
-        let mut out: Vec<(url::Url, bool)> = Vec::new();
-        for &id in self.flat_document_order().iter() {
-            if self.tag_name(id) != Some("use") {
-                continue;
-            }
-            let Some(href) = self
-                .attr(id, "href")
-                .or_else(|| self.attr(id, "xlink:href"))
-                .map(str::trim)
-                .filter(|href| !href.is_empty())
-            else {
-                continue;
-            };
-            let Some((file, fragment)) = href.split_once('#') else {
-                continue;
-            };
-            if file.is_empty() || fragment.is_empty() {
-                continue;
-            }
-            let Some(url) = base.join(file).ok() else {
-                continue;
-            };
-            let restricted = self.resource_cookies_restricted(id);
-            if let Some(&index) = seen.get(url.as_str()) {
-                out[index].1 |= restricted;
-            } else {
-                seen.insert(url.to_string(), out.len());
-                out.push((url, restricted));
-            }
-        }
-        out
     }
 
     /// Whether a node sits inside a non-rendered SVG container (`<defs>` and
@@ -20921,16 +20870,9 @@ pub(crate) fn split_top_level_ws(input: &str) -> Vec<&str> {
     out
 }
 
-/// External SVG sprite sheets, RAM-only and process-global (like the cookie
-/// jar / connection pool). Keyed by the sprite FILE's absolute URL → its symbol
-/// table (`<symbol id>` → the symbol's SVG markup). The
-/// `<svg><use href="sprite.svg#id"></svg>` idiom (ChatGPT, GitHub, and most
-/// icon systems) keeps every icon's geometry in one shared file resvg won't
-/// fetch on its own; we fetch that file ONCE during the JS subresource phase
-/// (`prime_sprite_sheet`) and `svg_image_data` inlines the referenced
-/// symbol so it rasterizes like any inline vector. Parsed once per sheet; a
-/// reparse (resize) or a second page on the same CDN reuses the table.
-/// Symbol declarations retain their own paint; inherited paint comes from <use>.
+/// Explicitly supplied resources for offline layout replays. No
+/// network response ever enters this catalog. Fetched references use
+/// the page's SVG store and the originating document's permissions.
 type SpriteTable = std::sync::Arc<FxHashMap<String, String>>;
 static SPRITE_SHEETS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, SpriteTable>>,
@@ -20948,10 +20890,7 @@ pub(crate) fn svg_sprite_revision() -> u64 {
 /// system ships one or two sheets). Sheets can be ~600KB each.
 const MAX_SPRITE_SHEETS: usize = 16;
 
-/// Parse a fetched sprite sheet ONCE into its symbol table, keyed by absolute
-/// URL. Called from the async subresource phase (`execute_js`); the sync
-/// `svg_image_data` then reads the table. Idempotent: an already-primed
-/// URL is left alone (the sheet is immutable for the session).
+/// Seed a symbol table from caller-provided markup for offline replay.
 pub fn prime_sprite_sheet(abs_url: &str, text: &str) {
     #[cfg(test)]
     let _inputs = crate::layout2::global_layout_input_change();
@@ -20977,8 +20916,7 @@ pub fn prime_sprite_sheet(abs_url: &str, text: &str) {
     }
 }
 
-/// Whether a sprite sheet is already fetched+parsed (so the subresource phase
-/// can skip re-downloading a ~600KB sheet across navigations/reparses).
+/// Whether an offline replay supplied this sheet.
 pub fn sprite_sheet_cached(abs_url: &str) -> bool {
     SPRITE_SHEETS.lock().unwrap().contains_key(abs_url)
 }
@@ -20992,9 +20930,32 @@ fn sprite_symbol_markup(abs_url: &str, frag: &str) -> Option<String> {
 
 /// Whether a primed sprite sheet holds this symbol — `sprite_symbol_markup`
 /// without cloning the markup (the serializer only needs the yes/no).
+#[cfg(test)]
 fn sprite_has_symbol(abs_url: &str, frag: &str) -> bool {
     let sheets = SPRITE_SHEETS.lock().unwrap();
     sheets.get(abs_url).is_some_and(|t| t.contains_key(frag))
+}
+
+fn use_target_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "symbol"
+            | "svg"
+            | "g"
+            | "a"
+            | "switch"
+            | "path"
+            | "rect"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "text"
+            | "image"
+            | "use"
+            | "foreignObject"
+    )
 }
 
 /// Preserve symbol attributes and geometry without baking inherited paint
@@ -21013,29 +20974,7 @@ fn build_sprite_symbols(text: &str) -> FxHashMap<String, String> {
         .find(|&node| dom.tag_name(node) == Some("svg"));
     let mut out = FxHashMap::default();
     for sym in dom.descendants(dom.document()) {
-        if Some(sym) == root
-            || !matches!(
-                dom.tag_name(sym),
-                Some(
-                    "symbol"
-                        | "svg"
-                        | "g"
-                        | "a"
-                        | "switch"
-                        | "path"
-                        | "rect"
-                        | "circle"
-                        | "ellipse"
-                        | "line"
-                        | "polyline"
-                        | "polygon"
-                        | "text"
-                        | "image"
-                        | "use"
-                        | "foreignObject"
-                )
-            )
-        {
+        if Some(sym) == root || !dom.tag_name(sym).is_some_and(use_target_tag) {
             continue;
         }
         let Some(frag) = dom.attr(sym, "id").filter(|s| !s.is_empty()) else {
@@ -21050,7 +20989,13 @@ fn build_sprite_symbols(text: &str) -> FxHashMap<String, String> {
 /// SVG decoder. Preserve the actual <use> nodes: SVG 2 §5.6 assigns their
 /// instance trees the host's inherited paint, offsets, and transforms. Multiple
 /// instances may share geometry while independently choosing those values.
-fn localize_svg_sprites(mut svg: String, base: &url::Url) -> Option<String> {
+fn localize_svg_sprites(
+    svg: String,
+    dom: &Dom,
+    owner: NodeId,
+    base: &url::Url,
+    direct: bool,
+) -> Option<String> {
     let document = resvg::usvg::roxmltree::Document::parse(&svg).ok()?;
     let mut ids: FxHashSet<String> = document
         .descendants()
@@ -21058,44 +21003,61 @@ fn localize_svg_sprites(mut svg: String, base: &url::Url) -> Option<String> {
         .collect();
     let mut aliases = FxHashMap::default();
     let mut definitions = String::new();
+    let mut index = 0usize;
     let mut edits = Vec::new();
     for node in document
         .descendants()
         .filter(|node| node.has_tag_name("use"))
     {
-        let Some(href) = node.attributes().find(|attr| attr.name() == "href") else {
+        let Some(href) = node
+            .attribute_node("href")
+            .or_else(|| node.attribute_node(("http://www.w3.org/1999/xlink", "href")))
+        else {
             continue;
         };
-        let Some((file, fragment)) = href.value().split_once('#') else {
+        let Some(key) = dom.external_use_url(owner, href.value(), base) else {
             continue;
         };
-        if file.is_empty() || fragment.is_empty() {
-            continue;
-        }
-        let absolute = base.join(file).ok()?;
-        let key = (absolute.to_string(), fragment.to_string());
         let alias = if let Some(alias) = aliases.get(&key) {
             alias
         } else {
-            let Some(mut symbol) = sprite_symbol_markup(absolute.as_str(), fragment) else {
+            let Some(mut symbol) = dom.external_use_markup(owner, &key, base) else {
                 continue;
             };
-            let parsed = resvg::usvg::roxmltree::Document::parse(&symbol).ok()?;
-            let id_range = parsed
-                .root_element()
-                .attributes()
-                .find(|attr| attr.name() == "id")?
-                .range();
-            let mut index = aliases.len();
+            let Ok(parsed) = resvg::usvg::roxmltree::Document::parse(&symbol) else {
+                continue;
+            };
+            let element = parsed.root_element();
+            let id_range = element
+                .attribute_node("id")
+                .map(|attr| attr.range())
+                .unwrap_or_else(|| {
+                    let start = element.range().start;
+                    let end = start
+                        + symbol[element.range()]
+                            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+                            .unwrap_or(4);
+                    end..end
+                });
             let alias = loop {
                 let candidate = format!("__trust_sprite_{index}");
+                index += 1;
                 if ids.insert(candidate.clone()) {
                     break candidate;
                 }
-                index += 1;
             };
             drop(parsed);
             symbol.replace_range(id_range, &format!(" id=\"{alias}\""));
+            // The isolated decoder cannot consume a larger image.
+            // Limit the expansion before retaining repeated subtrees.
+            if svg
+                .len()
+                .saturating_add(definitions.len())
+                .saturating_add(symbol.len())
+                > crate::img::MAX_SVG_BYTES
+            {
+                break;
+            }
             definitions.push_str(&symbol);
             aliases.entry(key).or_insert(alias)
         };
@@ -21106,14 +21068,25 @@ fn localize_svg_sprites(mut svg: String, base: &url::Url) -> Option<String> {
         };
         edits.push((href.range(), format!(" {name}=\"#{alias}\"")));
     }
+    if edits.is_empty() {
+        drop(document);
+        return direct.then_some(svg);
+    }
     let open = svg.find('>')? + 1;
     edits.push((open..open, format!("<defs>{definitions}</defs>")));
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    // A single forward copy avoids moving the remaining page for
+    // every reference to a large sheet.
+    edits.sort_by_key(|(range, _)| range.start);
     drop(document);
+    let mut out = String::with_capacity(svg.len() + definitions.len());
+    let mut from = 0;
     for (range, replacement) in edits {
-        svg.replace_range(range, &replacement);
+        out.push_str(&svg[from..range.start]);
+        out.push_str(&replacement);
+        from = range.end;
     }
-    Some(svg)
+    out.push_str(&svg[from..]);
+    Some(out)
 }
 
 /// CSS Namespaces 3 §§3–5. Bindings belong to this style sheet. CSSOM
@@ -33278,6 +33251,68 @@ mod tests {
             dom.svg_image_data(dom.get_by_id("icon").unwrap(), Some(&base))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn external_svg_use_scopes_fetches_and_keeps_valid_siblings() {
+        use crate::http::embedding::ContentPolicy;
+        let page = url::Url::parse("https://source.test/page").unwrap();
+        let html = r#"<body><use href="ignored.svg#id"></use>
+            <svg id="mixed" width="40" height="10" viewBox="0 0 40 10">
+            <use href="defs.svg#missing"/>
+            <use id="second" xlink:href="ignored.svg#id" href="defs.svg#%62ox" width="10" height="10" x="10"/>
+            <use href="https://foreign.test/defs.svg#box" width="10" height="10" x="20"/>
+            <use href="data:image/svg+xml,%3Csvg/%3E#box"/>
+            <rect width="10" height="10" x="30" fill="blue"/></svg>
+            <svg id="whole" width="10" height="10"><use href="defs.svg" width="10" height="10"/></svg>"#;
+        let mut dom = Dom::parse_document(html);
+        dom.set_doc_url(Some(page.clone()));
+        let pixel = |dom: &Dom, id: &str, x| {
+            let (source, _) = dom
+                .svg_image_data(dom.get_by_id(id).unwrap(), Some(&page))
+                .unwrap();
+            crate::img::decode(&crate::img::decode_data_url(&source).unwrap())
+                .unwrap()
+                .0
+                .to_rgba8()
+                .get_pixel(x, 5)
+                .0
+        };
+        dom.discover_external_svg_uses(&page);
+        assert_eq!(pixel(&dom, "mixed", 35), [0, 0, 255, 255]);
+        let requests = dom.take_svg_resource_requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.key.use_element);
+        assert_eq!(request.url.as_str(), "https://source.test/defs.svg");
+        request.complete(
+            svg_external::ExternalSvgOutcome::of_response(Some((
+                "image/svg+xml",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+               <rect id="box" width="10" height="10" fill="red"/></svg>"#,
+            ))),
+            std::slice::from_ref(&request.url),
+        );
+        assert_eq!(pixel(&dom, "mixed", 15), [255, 0, 0, 255]);
+        assert_eq!(pixel(&dom, "mixed", 25)[3], 0);
+        assert_eq!(pixel(&dom, "whole", 5), [255, 0, 0, 255]);
+        dom.add_content_policies(
+            dom.document(),
+            vec![ContentPolicy::meta("img-src 'none'").unwrap()],
+        );
+        // CSP3 #meta-element applies to subsequent requests. Trigger a
+        // new reference to the already cached document after the policy.
+        dom.set_attr(dom.get_by_id("second").unwrap(), "href", "defs.svg#box");
+        dom.discover_external_svg_uses(&page);
+        let checks = dom.take_svg_resource_requests();
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].check_only);
+        assert_eq!(pixel(&dom, "mixed", 15)[3], 0);
+        assert_eq!(pixel(&dom, "mixed", 35), [0, 0, 255, 255]);
+        let mut other = Dom::parse_document(html);
+        other.set_doc_url(Some(page.clone()));
+        assert_eq!(pixel(&other, "mixed", 15)[3], 0);
+        assert_eq!(other.take_svg_resource_requests().len(), 1);
     }
 
     #[test]

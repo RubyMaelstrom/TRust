@@ -44,7 +44,7 @@ pub(crate) const MAX_DIMENSION: u32 = 12_000;
 const MAX_AVIF_BYTES: u64 = 512 * 1024 * 1024;
 /// SVG and SVGZ are text formats whose compressed representation can be tiny.
 /// Bound the expanded XML before usvg sees it.
-const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 /// A resvg pixmap is four bytes per pixel. Sixteen megapixels caps one SVG
 /// rasterization at 64 MiB even if a terminal or document requests a huge box.
 const MAX_SVG_PIXELS: u64 = 16 * 1024 * 1024;

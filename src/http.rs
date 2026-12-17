@@ -8659,7 +8659,9 @@ async fn execute_js_with_presentation(
         .filter(|job| match job.kind {
             Kind::Script | Kind::Preload => false,
             Kind::Sheet => prefetched_sheets.is_none(),
-            Kind::Sprite => static_policy.is_none(),
+            // SVG 2 #processingURL: let each connected element's own
+            // document check its policy and fetch after the parser runs.
+            Kind::Sprite => false,
         })
         .collect()
     };
@@ -8734,9 +8736,6 @@ async fn execute_js_with_presentation(
                 matches!(u.scheme(), "http" | "https" | "file")
                     || (matches!(job.kind, Kind::Sheet) && u.scheme() == "data")
             })
-            // File symbols must not enter the origin-unpartitioned SVG
-            // sprite cache (see dom::prime_sprite_sheet).
-            .filter(|u| !matches!(job.kind, Kind::Sprite) || u.scheme() != "file")
             .filter(|u| u.scheme() == "data" || subresource_allowed(&page_url, u));
             let resp = match &resolved {
                 Some(u) if u.scheme() == "data" => data_stylesheet_response(u).map(|response| {
@@ -8810,7 +8809,9 @@ async fn execute_js_with_presentation(
             });
         }
         match kind {
-            Kind::Script | Kind::Preload => unreachable!("scripts belong to the page scheduler"),
+            Kind::Script | Kind::Preload | Kind::Sprite => {
+                unreachable!("scripts and use references belong to the page scheduler")
+            }
             Kind::Sheet => {
                 if let (Some(url), Some((r, opaque))) = (
                     resolved,
@@ -8852,15 +8853,6 @@ async fn execute_js_with_presentation(
                         referrer_policy: sheet_policy,
                     });
                     push_imported_sheets(&mut sheets, fetched.imports);
-                }
-            }
-            Kind::Sprite => {
-                if let (Some(url), Some(r)) = (resolved, resp)
-                    && (200..300).contains(&r.status)
-                {
-                    // An SVG sprite sheet is an XML resource.
-                    let text = crate::document_encoding::decode_xml(&r.body, &r.content_type).text;
-                    crate::dom::prime_sprite_sheet(url.as_str(), &text);
                 }
             }
         }
@@ -9009,56 +9001,6 @@ async fn execute_js_with_presentation(
         traversable,
     });
     response
-}
-
-/// External SVG sprite sheets: a `<use href="file.svg#id">` icon (ChatGPT,
-/// GitHub, most icon systems) keeps its geometry in one shared file resvg won't
-/// fetch itself. Fetch each referenced sheet ONCE — same subresource gate as
-/// scripts/sheets — and prime the process-global cache; layout's
-/// `Dom::svg_image_data` then inlines the used symbol so it rasterizes like any
-/// inline vector. Cheap-guarded: a page with no `<use>` pays one substring
-/// check. SVG 2 URL reference processing uses the document base URL; the SSRF
-/// policy remains anchored to the actual page URL.
-async fn fetch_svg_sprite_sheets(
-    html: &str,
-    document_base: &Url,
-    page_url: &Url,
-    referrer_policy: crate::referrer_policy::ReferrerPolicy,
-    policy: Option<&std::sync::Arc<ResourcePolicies>>,
-) {
-    if !html.contains("<use") {
-        return;
-    }
-    futures::stream::iter(crate::js::sprite_use_sheets(html).into_iter().map(|raw| {
-        let document_base = document_base.clone();
-        let page_url = page_url.clone();
-        async move {
-            let Some(abs) = document_base
-                .join(&raw)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https"))
-                .filter(|u| subresource_allowed(&page_url, u))
-            else {
-                return;
-            };
-            if crate::dom::sprite_sheet_cached(abs.as_str()) {
-                return;
-            }
-            let mut request = Request::subresource(abs.clone(), &page_url, "image", None);
-            request.web.request_policy =
-                policy.and_then(|p| p.guard(&abs, script_policy::Directive::Image, ""));
-            set_request_referrer(&mut request, Some(&page_url), referrer_policy);
-            if let Ok(r) = fetch(&request).await
-                && (200..300).contains(&r.status)
-            {
-                let text = crate::document_encoding::decode_xml(&r.body, &r.content_type).text;
-                crate::dom::prime_sprite_sheet(abs.as_str(), &text);
-            }
-        }
-    }))
-    .buffered(PREFETCH_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
 }
 
 /// One style sheet of a page's sheet list, fetched before the page's DOM
@@ -10856,14 +10798,6 @@ async fn css_only_with_sheets(
     crate::img::begin_document_svg_navigation();
     crate::font_system::install_page_fonts(Vec::new());
     let base = base_with_doc_base(&html, &response.url);
-    fetch_svg_sprite_sheets(
-        &html,
-        &base,
-        &response.url,
-        referrer_policy,
-        policy.as_ref(),
-    )
-    .await;
     // Each child navigable retains its own response and reserved environment.
     // DOM parsing stays synchronous; only owned records cross an await.
     let frames = match frames {
@@ -11096,6 +11030,7 @@ fn css_only_render(
         cell_px,
     )
     .css_viewport();
+    dom.discover_external_svg_uses(page_url);
     let rendered = render_arena(
         &dom,
         base,
@@ -11152,36 +11087,14 @@ async fn fetch_svg_resource_documents(
     futures::stream::iter(requests.into_iter().map(|(request, guard)| {
         let page_url = page_url.clone();
         async move {
-            let mut fetch_request = Request::subresource(
-                request.url.clone(),
-                &page_url,
-                "image",
-                Some(CredentialsMode::SameOrigin),
-            );
+            let mut fetch_request = request.fetch_request(&page_url);
             fetch_request.web.request_policy = guard;
             let (source, policy) = match &request.sheet {
                 Some((location, policy)) => (location, policy.unwrap_or(document_policy)),
                 None => (&page_url, document_policy),
             };
             set_request_referrer(&mut fetch_request, Some(source), policy);
-            if let Some(cookies) = fetch_request.cookie_context.as_mut() {
-                cookies.cross_site_ancestor |= request.key.restricted;
-            }
-            let response = fetch_with_timing(&fetch_request, policy)
-                .await
-                .ok()
-                .filter(|details| (200..300).contains(&details.response.status));
-            request.complete(
-                crate::dom::ExternalSvgOutcome::of_response(response.as_ref().map(|details| {
-                    (
-                        details.response.content_type.as_str(),
-                        &details.response.body[..],
-                    )
-                })),
-                response
-                    .as_ref()
-                    .map_or(&[][..], |details| details.url_list.as_slice()),
-            );
+            request.fetch(fetch_request, policy).await;
         }
     }))
     .buffered(PREFETCH_CONCURRENCY)
@@ -18266,57 +18179,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn script_created_external_svg_use_is_loaded_before_canonical_layout() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let mut req = Vec::new();
-                    let mut buf = [0u8; 2048];
-                    while !req.windows(4).any(|window| window == b"\r\n\r\n") {
-                        match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => req.extend_from_slice(&buf[..n]),
-                        }
-                    }
-                    let request = String::from_utf8_lossy(&req);
-                    let reply: &[u8] = if request.starts_with("GET /page ") {
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
-                          <head><base href='/assets/'></head><body><script>\
-                          document.body.innerHTML='<svg width=24 height=24><use href=\"icons.svg#mark\"></use></svg>';\
-                          </script></body>"
-                    } else if request.starts_with("GET /assets/icons.svg ") {
-                        b"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nConnection: close\r\n\r\n\
-                          <svg xmlns='http://www.w3.org/2000/svg'><symbol id='mark' viewBox='0 0 24 24'>\
-                          <path d='M1 1h22v22H1z'/></symbol></svg>"
-                    } else {
-                        b"HTTP/1.1 404 Nope\r\nContent-Length: 0\r\n\r\n"
-                    };
-                    let _ = sock.write_all(reply).await;
-                });
+    async fn script_created_external_svg_use_repaints_without_blocking_first_layout() {
+        // SVG 2 #processingURL-fetch. Hold the sheet until the unrelated
+        // page content has painted. The actor must stay alive to present
+        // the referenced element without any additional script activity.
+        let (release, ready) = tokio::sync::watch::channel(false);
+        let server=referer_server::Server::start_async(move |path|{
+            let mut ready=ready.clone();
+            async move {
+                assert_eq!(path,"/assets/icons.svg");
+                ready.wait_for(|ready|*ready).await.expect("release sheet");
+                ("image/svg+xml".into(),String::new(),br#"<svg xmlns="http://www.w3.org/2000/svg">
+                    <symbol id="mark" viewBox="0 0 24 24"><path d="M1 1h22v22H1z"/></symbol></svg>"#.to_vec())
             }
-        });
-
-        let url = parse_url(&format!("http://127.0.0.1:{port}/page")).unwrap();
-        let response = fetch(&Request::get(url)).await.unwrap();
-        let response = execute_js(response, (80, 24), (8, 16), Default::default()).await;
+        }).await;
+        let url = parse_url(&format!("{}/page", server.base)).unwrap();
+        let html = r#"<!doctype html><head><base href="/assets/"></head><body><p>early text</p>
+            <script>document.body.insertAdjacentHTML("beforeend",'<svg width=24 height=24><use href="icons.svg#mark"></use></svg>')</script>"#;
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(15),
+            execute_js(
+                html_response(&url, Vec::new(), html),
+                (80, 24),
+                (8, 16),
+                Default::default(),
+            ),
+        )
+        .await
+        .expect("the page must not block on the sprite");
         let rendered = response
             .rendered
+            .take()
             .expect("actor produced a typed pixel layout");
-        assert!(
-            rendered
-                .image_urls
+        assert!(String::from_utf8_lossy(&response.body).contains("early text"));
+        let includes_symbol = |page: &RenderedPage| {
+            page.image_urls
                 .iter()
-                .any(|source| source.starts_with("data:image/svg+xml")),
-            "the actor resolved the script-created external symbol into its canonical image list"
-        );
-        server.abort();
+                .any(|source| source.starts_with("data:image/svg+xml"))
+        };
+        assert!(!includes_symbol(&rendered));
+        let mut live = response.live.take().expect("actor awaiting its SVG");
+        release.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match live.events.recv().await {
+                    Some(
+                        crate::js::PageEvt::Updated { outcome, .. }
+                        | crate::js::PageEvt::Static { outcome, .. },
+                    ) => {
+                        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                        if outcome.rendered.as_deref().is_some_and(includes_symbol) {
+                            break;
+                        }
+                    }
+                    Some(crate::js::PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                    Some(_) => {}
+                    None => panic!("missing canonical SVG image after fetch"),
+                }
+            }
+        })
+        .await
+        .expect("actor did not render the external SVG image");
+        assert_eq!(server.log.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -2849,13 +2849,7 @@ pub(crate) fn external_resources_in(dom: &Dom) -> Vec<ExternalResource> {
             modules.push(request(ExternalResourceKind::Preload, source));
         }
         if tag == Some("use")
-            && let Some((file, fragment)) = dom
-                .attr(node, "href")
-                .or_else(|| dom.attr(node, "xlink:href"))
-                .map(str::trim)
-                .and_then(|value| value.split_once('#'))
-            && !file.is_empty()
-            && !fragment.is_empty()
+            && let Some(file) = sprite_file(dom, node)
             && seen_sprites.insert(file.to_string())
         {
             sprites.push(request(ExternalResourceKind::Sprite, file));
@@ -2876,26 +2870,25 @@ pub fn external_stylesheets(html: &str) -> Vec<String> {
         .collect()
 }
 
+fn sprite_file(dom: &Dom, node: usize) -> Option<&str> {
+    let href = dom.external_use_href(node)?;
+    let file = href.split_once('#').map_or(href, |(file, _)| file);
+    // SVG 2 #UseElement disallows data URLs, irrespective of the
+    // optional fragment. Origin checks follow URL resolution.
+    (!file
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:")))
+    .then_some(file)
+}
+
 pub fn sprite_use_sheets(html: &str) -> Vec<String> {
     let dom = Dom::parse_document(html);
     let mut seen = std::collections::HashSet::new();
     let mut sheets = Vec::new();
     for node in dom.shadow_including_subtree(dom.document()) {
-        if dom.tag_name(node) != Some("use") {
-            continue;
-        }
-        let Some(href) = dom
-            .attr(node, "href")
-            .or_else(|| dom.attr(node, "xlink:href"))
-            .map(str::trim)
-            .filter(|href| !href.is_empty())
-        else {
-            continue;
-        };
-        let Some((file, fragment)) = href.split_once('#') else {
-            continue;
-        };
-        if !file.is_empty() && !fragment.is_empty() && seen.insert(file.to_string()) {
+        if let Some(file) = sprite_file(&dom, node)
+            && seen.insert(file.to_string())
+        {
             sheets.push(file.to_string());
         }
     }

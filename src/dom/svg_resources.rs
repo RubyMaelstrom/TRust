@@ -1205,7 +1205,7 @@ fn color_matrix(kind: Option<&str>, values: Option<&str>) -> Option<[f32; 20]> {
 
 /// Percent-decode a URL fragment into the id it names (URL Standard
 /// #percent-decode, UTF-8).
-fn percent_encoding_decode(fragment: &str) -> String {
+pub(super) fn percent_encoding_decode(fragment: &str) -> String {
     let bytes = fragment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

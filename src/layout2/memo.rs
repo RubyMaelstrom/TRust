@@ -362,7 +362,7 @@ impl LayoutCache {
         // Capture before constructing output, never after it: an immutable
         // resource inserted concurrently with this layout must force a miss on
         // the next transaction, not bless older output with the newer revision.
-        let svg_sprite_revision = crate::dom::svg_sprite_revision();
+        let svg_sprite_revision = dom.svg_resource_revision();
         let document_svg_revision = crate::img::document_svg_revision();
         let same_global = self.environment.as_ref().is_some_and(|e| {
             e.base == *base

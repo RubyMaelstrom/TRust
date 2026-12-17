@@ -9223,7 +9223,8 @@ mod desktop {
         // HTML #offscreencanvas-placeholder: this Window agent's rendering
         // update pushes its OffscreenCanvases' bitmaps and presents frames.
         page.engine.scope(canvas_host::push_placeholders);
-        prime_page_svg_sprites(page);
+        page.dom.borrow().discover_external_svg_uses(&page.base);
+        start_svg_resource_fetches(page);
         let clickable_listeners = listener_ids(page, "clickables");
         let hover_listeners = listener_ids(page, "hoverables");
         let crate::js::InteractionSets {
@@ -9877,46 +9878,15 @@ mod desktop {
             let (Some(network), Some(events)) = (&state.network, &state.task_events) else {
                 continue;
             };
-            let mut cookies = crate::http::CookieContext::subresource(&client);
-            cookies.cross_site_ancestor |= request.key.restricted;
-            let credentials = Some(crate::http::CredentialsMode::SameOrigin);
-            let mut fetch = crate::http::Request::subresource(
-                request.url.clone(),
-                &client,
-                "image",
-                credentials,
-            );
-            fetch.cookie_context = Some(cookies);
-            fetch.web.request_policy = guard.clone();
+            let mut fetch = request.fetch_request(&client);
+            fetch.web.request_policy = guard;
             fetch.service_worker = service_worker;
             crate::http::set_request_referrer(&mut fetch, source.as_ref(), referrer_policy);
-            let fetched = network.cache.fetch_prepared_resource(
-                &network.handle,
-                fetch,
-                &client,
-                "image",
-                credentials,
-            );
             let events = events.clone();
             let traversable = state.traversables.selected;
             state.pending_document_images += 1;
             network.cache.spawn(&network.handle, async move {
-                let response = fetched.await.ok().filter(|response| {
-                    (200..300).contains(&response.status)
-                        && guard
-                            .as_ref()
-                            .is_none_or(|policy| policy.permits_url_list(&response.url_list))
-                });
-                request.complete(
-                    crate::dom::ExternalSvgOutcome::of_response(
-                        response
-                            .as_ref()
-                            .map(|response| (response.content_type.as_str(), &response.body[..])),
-                    ),
-                    response
-                        .as_ref()
-                        .map_or(&[][..], |response| response.url_list.as_slice()),
-                );
+                request.fetch(fetch, referrer_policy).await;
                 let _ = events.send(TrustJsHostTask::SvgResourceDone { traversable });
             });
         }
@@ -10024,81 +9994,6 @@ mod desktop {
                     bytes,
                 });
             });
-        }
-    }
-
-    /// SVG 2 §5.6: a same-origin external `<use href="sheet.svg#symbol">` obtains the external
-    /// resource document before the use-element shadow tree can be rendered. Keep the resource
-    /// cache and request policy identical to the other required TRust JS subresource paths.
-    fn prime_page_svg_sprites(page: &mut TrustJsPage) {
-        let urls = page
-            .dom
-            .borrow()
-            .external_svg_use_sheet_requests(&page.base);
-        let client = page.engine.scope(|cx| request_context_url(cx, 0));
-        for (url, restricted) in urls {
-            if crate::dom::sprite_sheet_cached(url.as_str()) {
-                continue;
-            }
-            let prepared = page.engine.host_mut::<HostState>().and_then(|state| {
-                // The Document's request referrer (Fetch #determine-requests-referrer).
-                let source = environment_referrer_source(state, 0);
-                let policy = environment_referrer_policy(state, 0);
-                let service_worker = service_worker_host::fetch::for_context(state, 0);
-                let network = state.network.as_ref()?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || !crate::http::subresource_allowed(&client, &url)
-                {
-                    return None;
-                }
-                let shared = if let Some(shared) = (!restricted)
-                    .then(|| {
-                        network.cache.peek_resource_for_client(
-                            &url,
-                            &client,
-                            "image",
-                            None,
-                            service_worker.as_ref(),
-                        )
-                    })
-                    .flatten()
-                {
-                    shared
-                } else {
-                    network
-                        .fetched
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut context = crate::http::CookieContext::subresource(&client);
-                    context.cross_site_ancestor = restricted;
-                    let mut request =
-                        crate::http::Request::subresource(url.clone(), &client, "image", None);
-                    request.service_worker = service_worker.clone();
-                    request.cookie_context = Some(context);
-                    crate::http::set_request_referrer(&mut request, source.as_ref(), policy);
-                    network.cache.fetch_prepared_resource(
-                        &network.handle,
-                        request,
-                        &client,
-                        "image",
-                        None,
-                    )
-                };
-                Some((network.handle.clone(), shared))
-            });
-            let Some((handle, shared)) = prepared else {
-                continue;
-            };
-            let Some(response) = crate::http::PageCache::block_on_fetch(Some(&handle), shared)
-            else {
-                continue;
-            };
-            if (200..300).contains(&response.status) {
-                // An SVG sprite sheet is an XML resource.
-                let text =
-                    crate::document_encoding::decode_xml(&response.body, &response.content_type)
-                        .text;
-                crate::dom::prime_sprite_sheet(url.as_str(), &text);
-            }
         }
     }
 
