@@ -38,7 +38,9 @@ pub(crate) fn clip_margin_parts(value: &str) -> (&'static str, &str) {
     ("padding-box", value)
 }
 
-pub(crate) use properties::{resolved_color, select_css_image, select_image_set_option};
+pub(crate) use properties::{
+    canvas_color, resolved_color, select_css_image, select_image_set_option, valid_legacy_color,
+};
 
 #[cfg(feature = "architecture-diagnostics")]
 pub(crate) mod architecture_diagnostics;

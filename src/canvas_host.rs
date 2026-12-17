@@ -81,7 +81,7 @@ fn realm_op<'s>(ctx: &mut Ctx<'s>, req: &Request<'s>) -> Result<Option<Value<'s>
     }
     if op == "color" {
         return Ok(Some(
-            Canvas::color(&req.text).map_or(Value::Null, |(color, _)| {
+            Canvas::css_color(&req.text, None).map_or(Value::Null, |(color, _)| {
                 ctx.make_array(color.into_iter().map(|n| Value::Num(n as f64)).collect())
             }),
         ));
@@ -1356,14 +1356,9 @@ fn context_op<'s>(
             Value::Undefined
         }
         "setShadowColor" => {
-            // CSS Color 4 #parse-color: resolve currentcolor against the
-            // font style source object, including inherited currentcolor.
-            let value = if text.trim().eq_ignore_ascii_case("currentcolor") {
-                environment.current_color()
-            } else {
-                text.clone()
-            };
-            if let Some((color, serialized)) = Canvas::color(&value) {
+            if let Some((color, serialized)) =
+                Canvas::css_color(text, environment.element.map(|id| (environment.dom, id)))
+            {
                 canvas.state.shadow.color = canvas.paint_color(color);
                 canvas.state.shadow.serialized = serialized;
             }
@@ -1392,7 +1387,9 @@ fn context_op<'s>(
             Value::Num(canvas.state.shadow.offset[usize::from(op == "getShadowOffsetY")])
         }
         "setStyle" => {
-            if let Some((color, serialized)) = Canvas::color(text) {
+            if let Some((color, serialized)) =
+                Canvas::css_color(text, environment.element.map(|id| (environment.dom, id)))
+            {
                 let color = canvas.paint_color(color);
                 canvas.state.gradients[usize::from(n.first() == Some(&1.))] = None;
                 canvas.state.patterns[usize::from(n.first() == Some(&1.))] = None;

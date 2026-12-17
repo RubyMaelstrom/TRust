@@ -62684,6 +62684,22 @@ mod tests {
     }
 
     #[test]
+    fn canvas_colors_resolve_in_the_assignment_context() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = platform_engine();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let value = eval_test_value(
+                &mut engine,
+                include_str!("fixtures/canvas_colors.mjs"),
+                "canvas colors",
+            )
+            .unwrap();
+            assert!(value.as_engine_text() == Some("colors-ok"), "{tier:?}");
+        }
+    }
+
+    #[test]
     fn canvas_native_pixels_and_drawing_state_conformance() {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
             let mut engine = platform_engine();

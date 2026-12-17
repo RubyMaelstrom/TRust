@@ -852,6 +852,44 @@ impl Canvas {
         );
     }
 
+    /// HTML #dom-context-2d-fillstyle, #dom-context-2d-strokestyle,
+    /// #dom-context-2d-shadowcolor and #dom-canvasgradient-addcolorstop.
+    /// Resolve against the element at assignment. A gradient stop or
+    /// OffscreenCanvas has no associated element for this operation.
+    pub fn css_color(
+        value: &str,
+        element: Option<(&crate::dom::Dom, usize)>,
+    ) -> Option<([f32; 4], String)> {
+        let value = value.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        if value.is_empty() || value.trim() != value {
+            return None;
+        }
+        // Direct conversion avoids rounding high-precision channels twice.
+        // Hex and simple named colors require neither style nor a token
+        // stream. The color library is permissive for legacy mixtures.
+        if (!value.contains(',') || crate::dom::valid_legacy_color(value))
+            && let Some(paint) = Self::color(value)
+        {
+            return Some(paint);
+        }
+        let current = || {
+            element
+                .and_then(|(dom, id)| dom.computed_value_resolved(id, "color"))
+                .filter(|s| !s.eq_ignore_ascii_case("currentcolor"))
+                .unwrap_or_else(|| "CanvasText".into())
+        };
+        let mut text = std::borrow::Cow::Borrowed(value);
+        if value.to_ascii_lowercase().contains("currentcolor") {
+            text =
+                std::borrow::Cow::Owned(crate::dom::replace_css_current_color(value, &current()));
+        }
+        let computed = crate::dom::canvas_color(&text, element)?;
+        if computed.eq_ignore_ascii_case("currentcolor") {
+            return Self::color(&crate::dom::canvas_color(&current(), element)?);
+        }
+        Self::color(&computed)
+    }
+
     pub fn color(value: &str) -> Option<([f32; 4], String)> {
         // CSS Color 4 #converting-colors and #serializing-color-values.
         // Preserve unbounded RGB until conversion to the canvas space.

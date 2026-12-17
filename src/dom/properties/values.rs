@@ -331,6 +331,25 @@ fn component_text<'i>(p: &mut Parser<'i>) -> ParseResult<String> {
     Ok(p.slice_from(start).to_string())
 }
 
+/// CSS Color 4 #parse-a-css-color-value. Use the ordinary CSS
+/// computation machinery for contextual colors, math, relative colors,
+/// and EOF-terminated functions. Color contexts never accept a second
+/// component value after the color.
+pub(crate) fn canvas_color(text: &str, element: Option<(&Dom, NodeId)>) -> Option<String> {
+    let mut parser = Parser::new(text);
+    let token = component_text(&mut parser).ok()?;
+    if !parser.is_exhausted() {
+        return None;
+    }
+    let view = element.map(|(dom, _)| ComputeView(dom));
+    let ctx = Context {
+        dom: view.as_ref().map(|v| v as &dyn Host),
+        id: element.map_or(0, |(_, id)| id),
+        ..Context::validation()
+    };
+    compute_color(&token, &ctx, 0, ColorNotation::Cssom).ok()
+}
+
 pub(super) fn computed_color(text: &str) -> Option<String> {
     canonical_color(text, ColorNotation::Cssom)
 }
@@ -342,7 +361,21 @@ enum ColorNotation {
 }
 
 fn canonical_color(text: &str, notation: ColorNotation) -> Option<String> {
-    let decoded = ident(text);
+    let decoded = ident(text).map(|name| {
+        // CSS Color 4 #named-colors accepts every grey/gray spelling.
+        // The conversion library's named table lists the gray forms.
+        if name
+            .get(name.len().saturating_sub(4)..)
+            .is_some_and(|s| s.eq_ignore_ascii_case("grey"))
+        {
+            let mut name = name;
+            name.truncate(name.len() - 4);
+            name.push_str("gray");
+            name
+        } else {
+            name
+        }
+    });
     let text = decoded.as_deref().unwrap_or(text);
     // CSS Color 5 #resolving-rcs: a relative color computes to its absolute color.
     if let Some(resolved) = crate::relative_color::resolve(text) {
@@ -451,7 +484,7 @@ fn modern_color(color: color::DynamicColor, notation: ColorNotation) -> Option<S
 
 /// The color conversion library intentionally accepts some non-CSS legacy
 /// mixtures. Enforce CSS Color 4's comma-form grammar at TRust's boundary.
-fn valid_legacy_color(text: &str) -> bool {
+pub(crate) fn valid_legacy_color(text: &str) -> bool {
     let mut p = Parser::new(text);
     let Ok(name) = p.expect_function().map(|name| name.to_ascii_lowercase()) else {
         return true;

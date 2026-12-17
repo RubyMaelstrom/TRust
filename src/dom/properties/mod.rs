@@ -18,7 +18,9 @@ pub(super) use matrix::transform_list_matrix;
 pub(super) use resolution::State;
 pub(super) use resolution::{registry_bytes, substitute};
 pub(super) use values::valid_image_set;
-pub(crate) use values::{select_css_image, select_image_set_option};
+pub(crate) use values::{
+    canvas_color, select_css_image, select_image_set_option, valid_legacy_color,
+};
 
 use super::*;
 use cssparser::{Delimiter, Parser, Token};
