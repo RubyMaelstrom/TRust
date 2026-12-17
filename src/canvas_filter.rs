@@ -159,7 +159,7 @@ impl Region {
     }
 
     /// The smallest region containing `rect`.
-    fn covering(rect: Rect) -> Option<Self> {
+    pub(crate) fn covering(rect: Rect) -> Option<Self> {
         if !(rect.x0.is_finite()
             && rect.y0.is_finite()
             && rect.x1.is_finite()

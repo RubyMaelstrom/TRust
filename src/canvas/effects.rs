@@ -27,7 +27,7 @@ pub(super) struct Effects<'a> {
     bounds: Rect,
     format: Format,
     steps: &'a [Resolved],
-    reference: Option<FilterImage>,
+    reference: Option<(Region, FilterImage)>,
     srgb: bool,
 }
 
@@ -93,12 +93,33 @@ impl<'a> Effects<'a> {
                 continue;
             }
             let count = effects.steps.len() - (steps.len() - index);
-            let mut input = effects.eval(&effects.steps[..count], canvas, &mut Budget::new())?;
+            // Filter Effects 1 #FilterRegion clips the intermediate
+            // primitives, not the canvas edge. A later offset can bring
+            // pixels back into view. Keep the device origin of the result
+            // so subsequent references and shadows read the right samples.
+            let region = match step {
+                Resolved::Function(CssFilter::Graph(graph)) => {
+                    let r = graph.region;
+                    let (x, y) = (f64::from(r.x), f64::from(r.y));
+                    Region::covering(Rect::new(
+                        x,
+                        y,
+                        x + f64::from(r.width),
+                        y + f64::from(r.height),
+                    ))
+                    .filter(|r| r.width > 0 && r.height > 0 && size(*r).is_some())
+                    .unwrap_or(canvas)
+                }
+                _ => canvas,
+            };
+            let mut input = effects.eval(&effects.steps[..count], region, &mut Budget::new())?;
             match step {
                 Resolved::Function(f) => apply_filters(
                     &mut input,
                     std::slice::from_ref(f),
-                    &SPACE,
+                    &PixelSpace {
+                        to_pixel: Affine2d::translate(-(region.x as f32), -(region.y as f32)),
+                    },
                     Default::default(),
                 ),
                 Resolved::Svg { markup, id } => {
@@ -116,7 +137,7 @@ impl<'a> Effects<'a> {
                     }
                 }
             }
-            effects.reference = Some(input);
+            effects.reference = Some((region, input));
             effects.steps = &steps[index + 1..];
         }
         Some(effects)
@@ -151,8 +172,13 @@ impl<'a> Effects<'a> {
         let count = size(r)?;
         let Some((step, rest)) = steps.split_last() else {
             budget.allocate(count)?;
-            if let Some(input) = &self.reference {
-                return Some(crop(input, r, r.x, r.y));
+            if let Some((origin, input)) = &self.reference {
+                return Some(crop(
+                    input,
+                    r,
+                    r.x.saturating_sub(origin.x),
+                    r.y.saturating_sub(origin.y),
+                ));
             }
             if !r.intersects(self.bounds) {
                 return Some(empty(r));

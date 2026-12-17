@@ -140,6 +140,10 @@
     holder.innerHTML = '<svg style="display:none"><filter id="hidden" color-interpolation-filters="sRGB">'
         + '<feFlood flood-color="lime"/></filter></svg>';
     check(near(fill("url(#hidden)"), [0,255,0,255]),"indirect filter in hidden SVG");
+    holder.innerHTML = '<svg><filter id="expanded" filterUnits="userSpaceOnUse" x="-40" y="0" width="80" height="20">'
+        + '<feDropShadow flood-color="lime" dx="-40" dy="0" stdDeviation="0"/>'
+        + '<feOffset dx="40" dy="0"/></filter></svg>';
+    check(near(fill("url(#expanded)"),[0,255,0,255]),"filter intermediates outside the canvas");
     holder.innerHTML = '<svg><filter id="opaque"><feImage href="https://other.invalid/test.png"/></filter></svg>';
     check(holder.querySelector("feimage") === null && holder.querySelector("feImage") !== null,"case-sensitive SVG selector");
     ctx.filter = "url(#opaque)"; ctx.fillRect(0,0,10,10);
