@@ -369,6 +369,47 @@ fn apply_mask(pixmap: &mut sk::Pixmap, mask: &sk::Mask) {
     }
 }
 
+/// HTML #trace-a-path first prunes zero-length line segments, then
+/// removes point-only subpaths. A curve returning to its start can
+/// still enclose area, so every control point has to coincide too.
+/// Compact the trace copy, leaving the author's current path untouched.
+fn prune_empty_segments(path: &mut BezPath) {
+    let elements = path.elements_mut();
+    let mut written = 0;
+    let mut start = Point::ZERO;
+    let mut current = start;
+    let mut pending = false;
+    let mut drew = false;
+    for index in 0..elements.len() {
+        let element = elements[index];
+        let end = match element {
+            PathEl::MoveTo(p) => {
+                start = p;
+                current = p;
+                pending = true;
+                drew = false;
+                continue;
+            }
+            PathEl::LineTo(p) if current == p => continue,
+            PathEl::QuadTo(a, p) if current == p && current == a => continue,
+            PathEl::CurveTo(a, b, p) if current == p && current == a && current == b => continue,
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => p,
+            PathEl::ClosePath if !drew => continue,
+            PathEl::ClosePath => start,
+        };
+        if pending {
+            elements[written] = PathEl::MoveTo(start);
+            written += 1;
+            pending = false;
+        }
+        drew = !matches!(element, PathEl::ClosePath);
+        elements[written] = element;
+        written += 1;
+        current = end;
+    }
+    path.truncate(written);
+}
+
 /// A copy of `path` with every subpath closed, as the fill rules require.
 fn closed_path(path: &BezPath) -> BezPath {
     let mut closed = BezPath::new();
@@ -398,7 +439,36 @@ fn closed_path(path: &BezPath) -> BezPath {
 
 /// HTML #is-point-in-path: inside under the fill rule, or on the path itself.
 fn path_contains(path: &BezPath, point: Point, evenodd: bool) -> bool {
-    let closed = closed_path(path);
+    let mut closed = closed_path(path);
+    // A finite scale can overflow an endpoint when applied to a finite
+    // coordinate. Keep those edges on their respective sides of the
+    // query and leave headroom for the winding calculation's products.
+    if !closed.is_finite() {
+        if closed.is_nan() {
+            return false;
+        }
+        let limit = f64::MAX.sqrt() / 4.;
+        let finite = |p: &mut Point| {
+            p.x = p.x.clamp(-limit, limit);
+            p.y = p.y.clamp(-limit, limit);
+        };
+        for el in closed.elements_mut() {
+            match el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => finite(p),
+                PathEl::QuadTo(a, p) => {
+                    finite(a);
+                    finite(p);
+                }
+                PathEl::CurveTo(a, b, p) => {
+                    finite(a);
+                    finite(b);
+                    finite(p);
+                }
+                PathEl::ClosePath => {}
+            }
+        }
+    }
+    prune_empty_segments(&mut closed);
     let winding = closed.winding(point);
     let inside = if evenodd {
         winding % 2 != 0
@@ -792,12 +862,20 @@ impl Canvas {
         } else {
             delta.rem_euclid(tau)
         };
+        // HTML #dom-context-2d-ellipse: distinct angles a whole
+        // number of turns apart follow the circumference once in the
+        // chosen direction. Truly equal angles have no arc length.
+        let sweep = if sweep == 0. && delta != 0. {
+            if ccw { -tau } else { tau }
+        } else {
+            sweep
+        };
         let arc = EllipseArc::new((n[0], n[1]), (n[2], n[3]), n[5] % tau, sweep, n[4] % tau);
         // Bounded approximation in device space, including enormous author radii.
         let scale = self.state.transform.as_coeffs()[..4]
             .iter()
             .fold(1f64, |a, b| a.max(b.abs()));
-        let tolerance = (0.1 / scale).max(n[2].max(n[3]) / 1e8);
+        let tolerance = ((1. / 256.) / scale).max(n[2].max(n[3]) / 1e8);
         for el in arc.path_elements(tolerance) {
             match self.state.transform * el {
                 PathEl::MoveTo(p) => self.line_point(p),
@@ -1059,7 +1137,7 @@ impl Canvas {
             return;
         }
         let [x, y, w, h] = [n[0], n[1], n[2], n[3]];
-        if op != "strokeRect" && (w == 0. || h == 0.) {
+        if (w == 0. && h == 0.) || (op != "strokeRect" && (w == 0. || h == 0.)) {
             return;
         }
         if self.format.half && self.solid_rectangle(op, Rect::new(x, y, x + w, y + h)) {
@@ -1331,7 +1409,13 @@ impl Canvas {
         }
     }
 
-    fn paint(&mut self, path: BezPath, stroke: bool, evenodd: bool, clear: bool) {
+    fn paint(&mut self, mut path: BezPath, stroke: bool, evenodd: bool, clear: bool) {
+        if stroke {
+            prune_empty_segments(&mut path);
+            if path.elements().is_empty() {
+                return;
+            }
+        }
         if !clear && !path.elements().is_empty() && self.state.transform.determinant() != 0. {
             self.apply_filter_privacy();
         }
@@ -1537,7 +1621,8 @@ impl Canvas {
         if !x.is_finite() || !y.is_finite() || self.state.transform.determinant() == 0. {
             return false;
         }
-        let local = self.state.transform.inverse() * path.clone();
+        let mut local = self.state.transform.inverse() * path.clone();
+        prune_empty_segments(&mut local);
         let Some(mut traced) = sk_path(&local) else {
             return false;
         };
