@@ -2253,24 +2253,18 @@ fn clickable_set_in(
             .map(|&(node, _)| node)
             .filter(|&node| dom.has_tabindex(node)),
     );
-    // A handler content attribute enables native wheel input on a page with
-    // no script element or other interactive boxes.
+    // An event can bubble to a non-activatable ancestor. Keep
+    // dispatch available without making every descendant clickable
+    // or redirecting the hit to the listener's target.
     let has_any = !clickable.is_empty()
+        || !listeners.is_empty()
         || walk.iter().any(|&(node, _)| {
             matches!(
                 dom.tag_name(node),
                 Some("form" | "input" | "button" | "select" | "textarea" | "object" | "embed")
             ) || dom.is_contenteditable_host(node)
                 || dom.hidden_until_found(node)
-                || (dom.get_attribute_ns(node, None, "onwheel").is_some()
-                    && matches!(
-                        dom.namespace_uri(node),
-                        Some(
-                            "http://www.w3.org/1999/xhtml"
-                                | "http://www.w3.org/2000/svg"
-                                | "http://www.w3.org/1998/Math/MathML"
-                        )
-                    ))
+                || dom.has_native_input_handler(node)
         });
     (clickable, has_any)
 }

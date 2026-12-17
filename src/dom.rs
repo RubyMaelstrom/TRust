@@ -6422,6 +6422,65 @@ impl Dom {
             .map(|a| a.name.local.clone())
     }
 
+    /// HTML #event-handler-content-attributes. A body or document
+    /// element with only a delegated handler is still interactive.
+    /// Inspect actual attributes once instead of probing each handler
+    /// name separately on every node in the document.
+    pub(crate) fn has_native_input_handler(&self, id: NodeId) -> bool {
+        let NodeData::Element { attrs, name, .. } = &self.nodes[id].data else {
+            return false;
+        };
+        if !(name.ns == ns!(html) || name.ns == ns!(svg) || name.ns == ns!(mathml)) {
+            return false;
+        }
+        attrs.iter().any(|attr| {
+            let key = &*attr.name.local;
+            key.starts_with("on")
+                && attr.name.ns.is_empty()
+                && matches!(
+                    key,
+                    "onclick"
+                        | "onauxclick"
+                        | "oncontextmenu"
+                        | "ondblclick"
+                        | "onpointerdown"
+                        | "onpointerup"
+                        | "onpointercancel"
+                        | "onmousedown"
+                        | "onmouseup"
+                        | "onmouseover"
+                        | "onmouseout"
+                        | "onmouseenter"
+                        | "onmouseleave"
+                        | "onmousemove"
+                        | "onpointerover"
+                        | "onpointerout"
+                        | "onpointerenter"
+                        | "onpointerleave"
+                        | "onpointermove"
+                        | "onwheel"
+                        | "onkeydown"
+                        | "onkeyup"
+                        | "onkeypress"
+                        | "oncopy"
+                        | "oncut"
+                        | "onpaste"
+                        | "ondragstart"
+                        | "ondrag"
+                        | "ondragend"
+                        | "ondragenter"
+                        | "ondragleave"
+                        | "ondragover"
+                        | "ondrop"
+                        | "ontouchstart"
+                        | "ontouchend"
+                        | "ontouchcancel"
+                        | "ontouchmove"
+                )
+                && self.handler_attribute_source(id, key).is_some()
+        })
+    }
+
     pub(crate) fn handler_attribute_source(&self, id: NodeId, name: &str) -> Option<&str> {
         if self
             .inactive_handler_attributes

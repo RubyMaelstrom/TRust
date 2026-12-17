@@ -17001,6 +17001,44 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn delegated_click_keeps_plain_content_interactive_without_controls() {
+            for body in [
+                r#"<body><svg id="target"><rect width="100" height="50"/></svg>
+                <script>document.addEventListener("click",event=>document.body.setAttribute("data-result",event.target.id+":"+event.isTrusted),{once:true})</script>"#,
+                r#"<body onclick="this.setAttribute('data-result',event.target.id+':'+event.isTrusted)"><p id="target">ordinary text</p>"#,
+            ] {
+                let html = format!("<!doctype html><html>{body}</body></html>");
+                let target = Dom::parse_document(&html).get_by_id("target").unwrap();
+                let (handle, mut events) = spawn_page(html, PageEnv::bare(DEFAULT_URL));
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut sent = false;
+                    loop {
+                        match events.recv().await {
+                            Some(
+                                PageEvt::Updated { html, outcome }
+                                | PageEvt::Static { html, outcome },
+                            ) => {
+                                assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                                if html.contains(r#"data-result="target:true""#) {
+                                    break;
+                                }
+                                if !sent {
+                                    handle.try_send_user(PageCmd::Click(target)).unwrap();
+                                    sent = true;
+                                }
+                            }
+                            Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                            Some(_) => {}
+                            None => panic!("delegated click lost: {body}"),
+                        }
+                    }
+                })
+                .await
+                .expect("delegated click");
+            }
+        }
+
+        #[tokio::test]
         async fn actor_separates_lifecycle_tasks_and_checkpoints_click_microtasks() {
             let html = r#"<!doctype html><html><body>
                 <span id="phase">parser</span>
@@ -46618,6 +46656,51 @@ mod tests {
                     html: None
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn delegated_native_input_retains_only_connected_active_listeners() {
+        // DOM #concept-event-dispatch, #remove-an-event-listener.
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+            const active=()=>__trust.hasNativeInputListeners();
+            const host=document.createElement("div");
+            document.body.append(host);
+            const shadow=host.attachShadow({mode:"open"});
+            const leaf=document.createElement("span");
+            shadow.append(leaf);
+            const seen=[];
+            for (const target of [window,document,document.body,document.documentElement,shadow]) {
+                if(active()) return "leaked";
+                target.addEventListener("click",e=>seen.push(e.target=== (target===shadow ? leaf : host)),{once:true});
+                if(!active())return "lost click";
+                leaf.dispatchEvent(new MouseEvent("click",{composed:true,bubbles:true}));
+                if(active())return "once not released";
+            }
+            for(const name of ["pointerdown","pointerup","mousedown","mouseup","contextmenu","auxclick","dblclick","pointermove"]){
+                const abort=new AbortController();
+                document.addEventListener(name,()=>{},{capture:true,signal:abort.signal});
+                if(!active())return "lost "+name;
+                abort.abort();
+                if(active())return "retained "+name;
+            }
+            const listen=()=>{};
+            leaf.addEventListener("pointerdown",listen);
+            seen.push(active());
+            host.remove();
+            seen.push(!active());
+            document.body.append(host);
+            seen.push(active());
+            leaf.removeEventListener("pointerdown",listen);
+            seen.push(!active());
+            return seen.map(Number).join("");
+        })()"#
+            ),
+            "111111111"
         );
     }
 

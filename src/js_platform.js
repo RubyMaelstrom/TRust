@@ -2864,7 +2864,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         "pointerover", "pointerout", "pointerenter", "pointerleave", "pointermove",
     ];
     const DND_TYPES = ["dragstart","drag","dragend","dragenter","dragleave","dragover","drop"];
-    const NATIVE_INPUT_TYPES = ["wheel", "keydown", "keyup", "keypress", "copy", "paste", ...DND_TYPES];
+    const NATIVE_INPUT_TYPES = ["wheel", "keydown", "keyup", "keypress", "copy", "cut", "paste",
+        "mousedown", "mouseup", "pointerdown", "pointerup", "pointercancel", "contextmenu", "auxclick", "dblclick",
+        ...DND_TYPES];
     // The enumerable indexes contain only target-free lifetime records (IDs
     // and counts), not wrappers or callbacks. ECMA-262
     // #sec-finalization-registry.prototype.register holds its held value
@@ -2964,10 +2966,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.listenerRegistryState = function () {
         return [listenerAgent.captures, clickableTargets.size, hoverTargets.size];
     };
-    // UI Events keyboard dispatch and Clipboard API #copy-action can invoke
-    // a document's listeners long after loading, as can native wheel input.
+    // DOM #concept-event-dispatch. A listener on a Document, Window,
+    // body or shadow root can observe input long after loading, even
+    // without a link, button or other dedicated activation target.
     trust.hasNativeInputListeners = function () {
-        if (nativeInputTargets.size) return true;
+        if (nativeInputTargets.size || clickableTargets.size || hoverTargets.size) return true;
         for (const child of renderingChildren()) if (child.hasNativeInputListeners()) return true;
         return false;
     };
