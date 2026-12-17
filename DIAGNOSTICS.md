@@ -405,6 +405,7 @@ commands.
 | `--focused` | Simulate a foreground window with system focus. Interaction steps imply this option. | off |
 | `--allow-autoplay` | Allow audio, video and Web Audio to start without a gesture. Output stays silent and user activation stays unchanged. | off |
 | `--allow-popups` | Allow up to 16 extra windowless browsing contexts, including script-opened windows. Only the original window is dumped. Sandboxing still applies. | off |
+| `--popup-limit N` | Opt into a specific lifetime limit of 1 to 32 additional windows. The WPT runner accepts this option for tests that open several groups of windows. | off |
 | `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
 | `--tap X,Y` | Primary touch tap at a viewport point | — |
 | `--key KEY` | Press and release a UI Events key such as `ArrowRight`, `F4`, `Enter`, `Escape` or a character | — |

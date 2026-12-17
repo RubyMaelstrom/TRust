@@ -473,7 +473,9 @@ def run_test(test, args, origin, results_dir, logs_dir):
         command.insert(1, "--focused")
     if args.allow_autoplay:
         command.insert(1, "--allow-autoplay")
-    if args.allow_popups:
+    if args.popup_limit is not None:
+        command[1:1] = ["--popup-limit", str(args.popup_limit)]
+    elif args.allow_popups:
         command.insert(1, "--allow-popups")
     if args.cpus:
         command = ["taskset", "-c", args.cpus] + command
@@ -696,8 +698,11 @@ def main():
                         help="model a foreground window with keyboard focus in trust-headless")
     parser.add_argument("--allow-autoplay", action="store_true",
                         help="allow silent playback without changing user activation in media tests")
-    parser.add_argument("--allow-popups", action="store_true",
-                        help="allow bounded auxiliary headless windows for window.open tests")
+    popups = parser.add_mutually_exclusive_group()
+    popups.add_argument("--allow-popups", action="store_true",
+                        help="allow up to 16 auxiliary headless windows for window.open tests")
+    popups.add_argument("--popup-limit", metavar="N", type=int, choices=range(1, 33),
+                        help="allow up to N auxiliary headless windows (1 to 32)")
     parser.add_argument("--console-report", action="store_true",
                         help="read testharness completion from the JS console when connect-src restricts XHR")
     parser.add_argument("--jobs", type=int, default=4)

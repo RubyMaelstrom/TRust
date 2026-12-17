@@ -101,7 +101,7 @@ struct Options {
     js_diagnostics: bool,
     focused: bool,
     site_data: bool,
-    allow_popups: bool,
+    popup_limit: u8,
     allow_autoplay: bool,
     /// Explicit user steps, in order, after the page settles.
     interactions: Vec<Interaction>,
@@ -125,6 +125,7 @@ usage: trust-headless [options] URL|FILE
                   output, module skips, panic flag, and fetch count
   --focused       model a foreground window with keyboard focus
   --allow-popups  allow up to 16 additional headless windows during the dump
+  --popup-limit N allow up to N additional headless windows (1 to 32)
   --allow-autoplay  allow silent media and Web Audio to start without a gesture
   --site-data     load the saved profile's bookmarked-site cookies and
                   storage (under XDG_DATA_HOME) and write changes back to it
@@ -170,7 +171,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
     let mut js_diagnostics = false;
     let mut focused = false;
     let mut site_data = false;
-    let mut allow_popups = false;
+    let mut popup_limit = 0;
     let mut interactions = Vec::new();
     let mut click_settle = None;
 
@@ -195,7 +196,17 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
             }
             "--links" => list_links = true,
             "--focused" => focused = true,
-            "--allow-popups" => allow_popups = true,
+            "--allow-popups" => popup_limit = DEFAULT_POPUPS,
+            "--popup-limit" => {
+                let raw = string("--popup-limit", &mut args)?;
+                popup_limit = raw
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=MAX_POPUPS).contains(n))
+                    .ok_or_else(|| {
+                        format!("--popup-limit needs an integer from 1 to {MAX_POPUPS}, got {raw}")
+                    })?;
+            }
             "--allow-autoplay" => allow_autoplay = true,
             "--js-diagnostics" => js_diagnostics = true,
             "--site-data" => site_data = true,
@@ -267,7 +278,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Option
         js_diagnostics,
         focused,
         site_data,
-        allow_popups,
+        popup_limit,
         interactions,
         allow_autoplay,
         click_settle,
@@ -376,18 +387,28 @@ fn try_run(options: Options) -> Result<bool, Box<dyn Error>> {
 /// can enable auxiliary browsing contexts without touching the desktop or
 /// fabricating user activation. Keep the original window as the dump target.
 /// One lifetime budget also bounds chains of new browsing context groups.
-const MAX_POPUPS: u8 = 16;
+const DEFAULT_POPUPS: u8 = 16;
+const MAX_POPUPS: u8 = 32;
 
 #[derive(Default)]
 struct SecondaryWindows {
+    limit: u8,
     opened: u8,
     windows: Vec<BrowserController>,
 }
 
 impl SecondaryWindows {
+    fn new(limit: u8) -> Self {
+        Self {
+            limit,
+            opened: 0,
+            windows: Vec::new(),
+        }
+    }
+
     fn configure(&self, window: &mut BrowserController) {
         window.set_new_traversables_available(true);
-        window.set_popup_allowance(MAX_POPUPS - self.opened);
+        window.set_popup_allowance(self.limit - self.opened);
     }
 
     /// Pump the same window channels as desktop tabs. A secondary load
@@ -415,7 +436,7 @@ impl SecondaryWindows {
             true
         });
         for request in requests {
-            if self.opened == MAX_POPUPS {
+            if self.opened == self.limit {
                 break;
             }
             self.opened += 1;
@@ -456,7 +477,7 @@ async fn settle_page(
     let mut settled = Settle::Timeout;
     loop {
         let outcome = controller.process_async_events();
-        let secondary_busy = options.allow_popups
+        let secondary_busy = options.popup_limit > 0
             && secondary.pump(controller, CssSize::new(options.width, options.height));
         let snapshot = controller.snapshot();
         let now = Instant::now();
@@ -799,8 +820,8 @@ async fn navigate_and_settle(
         controller.handle_action(UserAction::Focus(true));
     }
     controller.set_allow_autoplay(options.allow_autoplay);
-    let mut secondary = SecondaryWindows::default();
-    if options.allow_popups {
+    let mut secondary = SecondaryWindows::new(options.popup_limit);
+    if options.popup_limit > 0 {
         secondary.configure(controller);
     }
     controller.handle_action(UserAction::Navigate(options.address.clone()));
@@ -1646,6 +1667,28 @@ mod tests {
     };
     use trust::core::FetchedDocument;
 
+    #[test]
+    fn popup_limit_is_bounded_and_opt_in() {
+        for (args, expected) in [
+            (vec![], 0),
+            (vec!["--allow-popups"], 16),
+            (vec!["--popup-limit", "1"], 1),
+            (vec!["--popup-limit", "32"], 32),
+        ] {
+            let args = args.into_iter().chain(["about:blank"]).map(String::from);
+            assert_eq!(
+                super::parse_options(args).unwrap().unwrap().popup_limit,
+                expected
+            );
+        }
+        for value in ["-1", "0", "33", "256", "2.5"] {
+            let args = ["--popup-limit", value, "about:blank"]
+                .into_iter()
+                .map(String::from);
+            assert!(super::parse_options(args).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn silent_autoplay_is_opt_in_and_does_not_grant_activation() {
         let fixture = tempfile::tempdir().unwrap();
@@ -1726,7 +1769,7 @@ mod tests {
                 js_diagnostics: false,
                 focused: true,
                 site_data: false,
-                allow_popups,
+                popup_limit: if allow_popups { 2 } else { 0 },
                 interactions: vec![],
                 allow_autoplay: false,
                 click_settle: None,
@@ -1736,10 +1779,9 @@ mod tests {
                 || {},
                 CssSize::new(options.width, options.height),
             );
-            let mut secondary = super::SecondaryWindows::default();
+            let mut secondary = super::SecondaryWindows::new(options.popup_limit);
             if allow_popups {
                 secondary.configure(&mut controller);
-                controller.set_popup_allowance(2);
             }
             controller.handle_action(UserAction::Focus(true));
             controller.handle_action(UserAction::Navigate(options.address.clone()));
@@ -1811,7 +1853,7 @@ mod tests {
             js_diagnostics: false,
             focused: true,
             site_data: false,
-            allow_popups: false,
+            popup_limit: 0,
             allow_autoplay: false,
             interactions: vec![],
             click_settle: None,
@@ -1888,7 +1930,7 @@ mod tests {
             js_diagnostics: false,
             focused: false,
             site_data: false,
-            allow_popups: false,
+            popup_limit: 0,
             allow_autoplay: false,
             interactions: Vec::new(),
             click_settle: None,
@@ -2010,7 +2052,7 @@ mod tests {
             js_diagnostics: false,
             focused: false,
             site_data: false,
-            allow_popups: false,
+            popup_limit: 0,
             allow_autoplay: false,
             interactions: Vec::new(),
             click_settle: None,
