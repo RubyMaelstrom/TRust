@@ -7591,7 +7591,8 @@ mod desktop {
             // prepares it. The speculative scanner is never authoritative.
             let (kind, src, inline) = {
                 let mut dom = page.dom.borrow_mut();
-                let Some(kind) = dom.prepare_parser_script(node) else {
+                let intended = dom.document();
+                let Some(kind) = dom.prepare_document_script(node, intended) else {
                     continue;
                 };
                 let src = dom.script_source(node).map(str::to_owned);

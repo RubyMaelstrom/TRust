@@ -221,6 +221,22 @@ impl Dom {
         kind
     }
 
+    /// HTML #prepare-the-script-element. A script that made it past
+    /// the early returns is already started when the intended document
+    /// check fails. Moving it back must not trigger dynamic preparation.
+    pub(crate) fn prepare_document_script(
+        &mut self,
+        node: NodeId,
+        intended: NodeId,
+    ) -> Option<ScriptKind> {
+        let kind = self.prepare_parser_script(node)?;
+        if self.owner_document(node) != Some(intended) {
+            self.mark_script_started(node);
+            return None;
+        }
+        Some(kind)
+    }
+
     /// Empty inline scripts and unsupported types do not acquire the
     /// already started flag. They can still be prepared by a later mutation.
     pub(crate) fn preparable_script(&self, node: NodeId) -> Option<ScriptKind> {
@@ -262,6 +278,43 @@ impl Dom {
 mod tests {
     use super::*;
     use ScriptKind::*;
+
+    #[test]
+    fn parser_script_moved_away_and_back_respects_the_preparation_boundary() {
+        let mut dom = Dom::parse_document("<!doctype html><body id=original>");
+        let original = dom.document();
+        let body = dom.get_by_id("original").unwrap();
+        let other = dom.create_document("text/html");
+        let root = dom.create_element("html");
+        dom.append(other, root);
+        for (kind, src, text, started) in [
+            ("", None, "1", true),
+            ("module", Some("m.js"), "", true),
+            ("", Some(""), "", true),
+            ("invalid", Some("a.js"), "", false),
+            ("", None, "", false),
+        ] {
+            let node = dom.create_element("script");
+            dom.set_attr(node, "type", kind);
+            if let Some(src) = src {
+                dom.set_attr(node, "src", src);
+            }
+            if !text.is_empty() {
+                dom.append_text(node, text);
+            }
+            dom.append(root, node);
+            assert_eq!(dom.owner_document(node), Some(other));
+            assert_eq!(dom.prepare_document_script(node, original), None);
+            assert_eq!(dom.script_started(node), started, "{kind} {src:?} {text}");
+            dom.remove_attr(node, "type");
+            dom.set_attr(node, "src", "next.js");
+            dom.append(body, node);
+            assert_eq!(
+                dom.prepare_document_script(node, original),
+                (!started).then_some(Classic)
+            );
+        }
+    }
 
     #[test]
     fn script_kinds_use_ascii_case_and_only_trim_explicit_classic_essences() {

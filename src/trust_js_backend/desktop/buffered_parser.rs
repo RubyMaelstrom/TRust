@@ -789,10 +789,7 @@ impl BufferedParser {
         let dom = host_dom(ctx);
         let initial_kind = {
             let mut dom = dom.borrow_mut();
-            if dom.owner_document(node) != Some(self.document) {
-                return;
-            }
-            let Some(kind) = dom.prepare_parser_script(node) else {
+            let Some(kind) = dom.prepare_document_script(node, self.document) else {
                 return;
             };
             kind
