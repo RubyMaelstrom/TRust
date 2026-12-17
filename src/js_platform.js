@@ -18833,7 +18833,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     let canvasAPI;
     const webglAPI = g.__trust_install_webgl(g, {
         Event,
-        queue(fn) { imageTask(fn,0); },
+        queue(fn) { webglEventTask(fn,0); },
         fire(canvas,C,type,message) {const event=createTrustedEvent(C,type,{cancelable:true,statusMessage:message});dispatch(canvas,event,false);return event.defaultPrevented;},
         identity(canvas) { const key = canvasAPI.offscreenKey(canvas); return key === undefined ? elementIdentity(canvas) : key; },
         origin: canvasRealmOrigin,
@@ -20785,7 +20785,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     const imageMicrotask = fn => imageApply(imageThen, imageCheckpoint, [fn]);
     const imageDefine = Object.defineProperty;
     const ImagePromise = Promise;
-    let imageTask; // Captured after the event-loop binding below.
+    let webglEventTask; // Captured after the event-loop binding below.
     function imageState(image) { return imageApply(imageGet, imageSlots, [image]); }
     // HTML #dom-img-decode settles against the element's *current request*.
     // A record's `current`/`pending` fold the current and pending requests
@@ -20817,9 +20817,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // "Queue a global task on the DOM manipulation task source" to settle.
     function settleImageDecode(waiter, decoded) {
-        imageTask(function () {
+        __queue_dom_task(function () {
             finishImageDecode(waiter, decoded && imageDocumentFullyActive(waiter.image));
-        }, 0);
+        });
     }
     function waitForImageRequest(waiter, state) {
         if (waiter.settled) return;
@@ -20992,13 +20992,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A creation, adoption or insertion update still queued for the next
         // checkpoint would have run before this one. `selecting` names the
         // update whose source selection microtask is still to run.
+        let available = null;
         if (!environment) {
-            imageNative("retire", nodeIds.get(image));
+            available = imageNative("begin", nodeIds.get(image));
             state.selecting = generation;
         }
         if (state.lazy) {
             lazyRemove(lazyTargets, image);
             state.lazy = null;
+        }
+        // HTML #updating-the-image-data, steps before "queue a
+        // microtask". The new request is already completely available
+        // when src returns. Updating currentSrc and firing load are an
+        // element task, so a handler attached after assignment sees it.
+        if (available) {
+            const previous = state.releaseDelay;
+            state.releaseDelay = null;
+            state.pending = false;
+            state.selecting = 0;
+            state.broken = false;
+            state.url = "";
+            replaceImageCurrentRequest(state, "available");
+            state.current = imageRecord(available);
+            attachEarlyImageDecodes(image, state);
+            __queue_dom_task(function () {
+                // A later request can supersede this one before the
+                // event task runs. Never overwrite its URL.
+                if (state.current !== available) return;
+                state.url = available[11];
+                dispatch(image, createTrustedEvent(Event, "load"), false);
+            });
+            if (previous) previous();
+            return;
         }
         state.pending = true;
         imageMicrotask(function () {
@@ -21072,7 +21097,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const finish = function (result, networking) {
                 result = imageRecord(result);
                 if (networking && result) complete(result);
-                else imageTask(function () { complete(result); }, 0);
+                else __queue_dom_task(function () { complete(result); });
             };
             if (!source) { finish(null); if (previous) previous(); return; }
             // "Let delay load event be true if the img's lazy loading
@@ -45000,7 +45025,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             catch (e) { reportException(e, "microtask"); }
         }]);
     }, "queueMicrotask", 1);
-    imageTask = g.setTimeout;
+    webglEventTask = g.setTimeout;
     // FinalizationRegistry and its cleanup hooks are provided by TRust JS.
     // HTML #dom-structuredclone: serialize in the current Realm, then
     // deserialize (including transfers) in this Window's relevant Realm.
@@ -57515,8 +57540,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return false;
     };
     trust.runPlatformTask = function () {
-        const children = Array.from(childWindowTrusts);
-        const sourceCount = 12 + children.length;
+        // A child can detach while its task runs. Snapshot when needed,
+        // avoiding an iterator and array for every ordinary top-level task.
+        const children = childWindowTrusts.size ? Array.from(childWindowTrusts) : null;
+        const sourceCount = children ? 12 + children.length : 12;
         for (let offset = 0; offset < sourceCount; offset++) {
             const source = (platformSourceCursor + offset) % sourceCount;
             let task = null;

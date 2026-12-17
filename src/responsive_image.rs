@@ -55,6 +55,15 @@ pub(crate) fn requested_or_select(
         .or_else(|| select(dom, img, page_url, viewport, device_pixel_ratio))
 }
 
+/// HTML #use-srcset-or-picture. Even an empty srcset or a picture
+/// without matching sources requires asynchronous source selection.
+pub(crate) fn uses_srcset_or_picture(dom: &Dom, img: NodeId) -> bool {
+    dom.attr(img, "srcset").is_some()
+        || dom.node(img).parent.is_some_and(|parent| {
+            dom.is_html_element(parent) && dom.tag_name(parent) == Some("picture")
+        })
+}
+
 /// Select an image using the current viewport and device pixel ratio.
 ///
 /// HTML #select-an-image-source (c4aab9ee4477) selects the least dense
@@ -89,6 +98,16 @@ pub(crate) fn select_at_base(
 ) -> Option<SelectedImage> {
     if !matches!(dom.tag_name(img), Some("img" | "link")) {
         return None;
+    }
+    // HTML #create-a-source-set/#normalise-the-source-densities.
+    // With only src, sizes cannot affect the single 1x candidate. Avoid
+    // building a list or resolving viewport lengths on this common path.
+    if dom.tag_name(img) == Some("img") && !uses_srcset_or_picture(dom, img) {
+        return Some(SelectedImage {
+            source: resolve_url(base, dom.attr(img, "src")?, encoding)?,
+            density: 1.,
+            dimension_source: img,
+        });
     }
     let (candidates, dimension_source) = update_source_set(dom, img, viewport, device_pixel_ratio);
     let target = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
@@ -690,10 +709,11 @@ fn supported_image_mime(input: &str) -> bool {
 }
 
 fn resolve_url(base: &Url, raw: &str, encoding: &'static encoding_rs::Encoding) -> Option<String> {
-    let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
+    // URL #concept-basic-url-parser removes C0 controls and ASCII
+    // spaces at the ends. Other whitespace is part of the URL.
     let raw = crate::dom::display_text(raw);
     crate::form_encoding::encoding_parse_url(&raw, Some(base), encoding)
         .or_else(|_| Url::parse(&raw))
@@ -898,6 +918,25 @@ mod tests {
             dpr,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn single_source_preserves_non_ascii_spaces_even_with_sizes() {
+        let image = select_at(
+            "<img src=' \u{a0}photo\u{a0} ' sizes='(width > 1px) 50vw, 10vw'>",
+            800.,
+            3.,
+        );
+        assert_eq!(image.source, "https://example.test/path/%C2%A0photo%C2%A0");
+        assert_eq!(image.density, 1.);
+        let dom =
+            dom("<img id=a src='a'><img id=b src='a' srcset><picture><img id=c src='a'></picture>");
+        let images = dom
+            .descendants(crate::dom::DOCUMENT)
+            .filter(|&id| dom.tag_name(id) == Some("img"))
+            .map(|id| uses_srcset_or_picture(&dom, id))
+            .collect::<Vec<_>>();
+        assert_eq!(images, [false, true, true]);
     }
 
     #[test]

@@ -13,9 +13,97 @@ use super::{
     Ctx, HostState, TrustJsHostTask, TrustJsPendingFetch, Value, ValueKind, host_arg_string,
 };
 use crate::http::{CredentialsMode, RequestMode};
-use crate::page_images::{ImageFailure, ImageFetch, ImageJoin, ImageRequestKey};
+use crate::page_images::{FetchedImage, ImageFailure, ImageFetch, ImageJoin, ImageRequestKey};
 use crate::performance::ResourceTiming;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+/// HTML #the-list-of-available-images. Unlike the fetch group, this
+/// index only includes requests the element actually made current,
+/// never another request in flight. Weak entries do not extend the
+/// lifetime of responses evicted from the page's retention budget.
+#[derive(Hash, PartialEq, Eq)]
+struct AvailableKey {
+    document: usize,
+    source: String,
+    cors: Option<CredentialsMode>,
+    origin: Option<url::Origin>,
+}
+
+impl AvailableKey {
+    fn new(
+        state: &mut HostState,
+        context: u64,
+        document: usize,
+        source: &str,
+        cors: Option<CredentialsMode>,
+    ) -> Self {
+        Self {
+            document,
+            source: crate::img::resource_key(source).into_owned(),
+            cors,
+            origin: cors.map(|_| super::realm_origin(state, context)),
+        }
+    }
+}
+
+struct AvailableImage {
+    response: Weak<FetchedImage>,
+    clean: bool,
+}
+
+#[derive(Default)]
+pub(super) struct AvailableImages(HashMap<AvailableKey, AvailableImage>);
+
+impl AvailableImages {
+    pub(super) fn bytes(&self) -> usize {
+        self.0
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(AvailableKey, AvailableImage)>())
+            .saturating_add(
+                self.0
+                    .keys()
+                    .map(|key| key.source.capacity())
+                    .sum::<usize>(),
+            )
+    }
+
+    fn add(&mut self, key: AvailableKey, image: &Arc<FetchedImage>, clean: bool) {
+        // HTML permits removal at any time. Amortize maintenance over
+        // many insertions, including long-lived image galleries.
+        if self.0.len() >= 4096 {
+            self.0.retain(|_, entry| entry.response.strong_count() != 0);
+            if self.0.len() >= 3072 {
+                let mut remove = 2048;
+                self.0.retain(|_, _| {
+                    if remove == 0 {
+                        true
+                    } else {
+                        remove -= 1;
+                        false
+                    }
+                });
+            }
+        }
+        self.0.insert(
+            key,
+            AvailableImage {
+                response: Arc::downgrade(image),
+                clean,
+            },
+        );
+    }
+}
+
+fn cors_mode(value: Option<&str>) -> Option<CredentialsMode> {
+    value.map(|value| {
+        if value.eq_ignore_ascii_case("use-credentials") {
+            CredentialsMode::Include
+        } else {
+            CredentialsMode::SameOrigin
+        }
+    })
+}
 
 /// A completed element image request. The compressed bytes stay native: the
 /// prelude's request record materializes pixels only for a canvas, WebGL or
@@ -29,19 +117,21 @@ pub(super) struct LoadedImage {
     height: u32,
     svg: Option<crate::img::SvgIntrinsic>,
     clean: bool,
-    bytes: Arc<[u8]>,
+    image: Arc<FetchedImage>,
+    publish: Option<AvailableKey>,
 }
 
 /// Bytes behind one element request record (see `LoadedImage`).
 pub(super) struct ImagePayload {
-    bytes: Arc<[u8]>,
+    image: Arc<FetchedImage>,
+    publish: Option<(AvailableKey, bool)>,
     pub(super) loaded_at: f64,
     pub(super) source_handle: crate::render::ImageHandle,
 }
 
 impl ImagePayload {
     pub(super) fn len(&self) -> usize {
-        self.bytes.len()
+        self.image.body.len()
     }
 }
 
@@ -72,16 +162,24 @@ pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -
             .borrow_mut()
             .replaced_pixels_changed(loaded.node_id);
     }
+    let synchronous = loaded.publish.is_none();
+    let node_id = loaded.node_id;
     let token = state.next_image_payload;
     state.next_image_payload += 1;
     state.image_payloads.insert(
         token,
         ImagePayload {
-            bytes: loaded.bytes,
+            image: loaded.image,
+            publish: loaded.publish.map(|key| (key, loaded.clean)),
             loaded_at: crate::performance::now_ms(),
             source_handle,
         },
     );
+    // No Promise reaction can supersede a synchronous switch. Install
+    // its payload here without another host round trip from the prelude.
+    if synchronous {
+        install_payload(state, node_id, Some(token));
+    }
     // Promise resolution must not consult an author-supplied Array/Object
     // prototype `then`: that would hand opaque image pixels to page script.
     // Index 2 (pixels) is materialized on first use by the prelude.
@@ -261,11 +359,11 @@ pub(super) fn document_request<'s>(
             request.service_worker.as_ref(),
         )
     {
+        let preload_policy = guard.clone();
         let (fetch, join) = store.adopt(key, context, speculative, async move {
             let response = preloaded.await.map_err(|()| ImageFailure::Network(None))?;
-            if let Some(guard) = &guard
-                && let Some(url) = response.url_list.last()
-                && !guard.permits(url, response.url_list.len() > 1)
+            if let Some(guard) = &preload_policy
+                && !guard.permits_url_list(&response.url_list)
             {
                 return Err(ImageFailure::Refused);
             }
@@ -282,10 +380,100 @@ pub(super) fn document_request<'s>(
             ImageJoin::Started => ImageJoin::Joined { owner: u64::MAX },
             joined => joined,
         };
-        return Some((fetch.into(), join, handle));
+        return Some((
+            ImageFetch::from(fetch).for_consumer(join, guard),
+            join,
+            handle,
+        ));
     }
     let (fetch, join) = store.fetch(&handle, key, context, speculative, request, referrer_policy);
-    Some((fetch, join, handle))
+    Some((fetch.for_consumer(join, guard), join, handle))
+}
+
+/// HTML #updating-the-image-data, synchronous steps. A simple src
+/// can finish before returning to script. Selection of a source set or
+/// picture still has to wait until the microtask checkpoint.
+fn available<'s>(ctx: &mut Ctx<'s>, id: usize) -> Option<Value<'s>> {
+    let state = ctx.host_mut::<HostState>()?;
+    if state.available_images.0.is_empty() {
+        return None;
+    }
+    let dom = state.dom.clone();
+    let dom_ref = dom.borrow();
+    if !dom_ref.is_valid(id)
+        || dom_ref.attr(id, "src").is_none_or(str::is_empty)
+        || crate::responsive_image::uses_srcset_or_picture(&dom_ref, id)
+    {
+        return None;
+    }
+    let context = super::node_window_context(state, &dom_ref, id)?;
+    let document = dom_ref.owner_document(id)?;
+    let base = state
+        .window_request_urls
+        .get(&context)
+        .unwrap_or(&state.base);
+    let selected = crate::responsive_image::select(
+        &dom_ref,
+        id,
+        base,
+        state.viewport.get(),
+        state.device_pixel_ratio.get(),
+    )?;
+    let cors = cors_mode(dom_ref.attr(id, "crossorigin"));
+    let key = AvailableKey::new(state, context, document, &selected.source, cors);
+    let entry = state.available_images.0.get(&key)?;
+    let clean = entry.clean;
+    let image = entry.response.upgrade()?;
+    let crate::img::NaturalImageSize {
+        pixels: (width, height),
+        svg,
+    } = image.known_natural_size()??;
+    drop(dom_ref);
+    if let Some(guard) = super::resource_policy(ctx, context, "image", &selected.source, "") {
+        let url = url::Url::parse(&selected.source).ok()?;
+        // Let the ordinary asynchronous path report a denied request
+        // once. A report-only violation still belongs to the cached load.
+        for policy in guard.lists.iter().filter(|p| !p.report_only) {
+            let allows = |url: &url::Url, redirect| {
+                policy.permits_resource(
+                    crate::http::script_policy::Directive::Image,
+                    url,
+                    &guard.origin,
+                    redirect,
+                )
+            };
+            if !allows(&url, false)
+                || image
+                    .url_list
+                    .iter()
+                    .enumerate()
+                    .any(|(i, url)| !allows(url, i > 0))
+            {
+                return None;
+            }
+        }
+        guard.permits(&url, false);
+        guard.permits_url_list(&image.url_list);
+    }
+    let source = selected.source.clone();
+    dom.borrow_mut().set_requested_image(id, Some(selected));
+    let url = ctx.string(source.clone());
+    let record = result_value(
+        ctx,
+        Some(LoadedImage {
+            node_id: id,
+            source,
+            density: 1.,
+            width,
+            height,
+            svg,
+            clean,
+            image,
+            publish: None,
+        }),
+    );
+    ctx.member_set(&record, "11", url).ok()?;
+    Some(record)
 }
 
 pub(super) fn call<'s>(
@@ -318,21 +506,21 @@ pub(super) fn call<'s>(
         // HTML #updating-the-image-data runs synchronously when an img is
         // created, adopted or mutated; `created_images` defers some of those
         // to the next microtask checkpoint. "queued" asks whether one is
-        // still pending; "retire" drops it once a later update has run.
+        // still pending. "begin" supersedes it and runs the synchronous
+        // part of the algorithm against the list of available images.
         "queued" => {
             let id = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as usize;
             let dom = super::host_dom(ctx);
             let dom = dom.borrow();
             return Ok(Value::Bool(dom.is_valid(id) && dom.image_update_queued(id)));
         }
-        "retire" => {
+        "begin" => {
             let id = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as usize;
             let dom = super::host_dom(ctx);
-            let mut dom = dom.borrow_mut();
-            if dom.has_created_images() {
-                dom.retire_queued_image_update(id);
+            if dom.borrow().has_created_images() {
+                dom.borrow_mut().retire_queued_image_update(id);
             }
-            return Ok(Value::Undefined);
+            return Ok(available(ctx, id).unwrap_or(Value::Null));
         }
         "lazy" => {
             expect(ctx, args);
@@ -419,6 +607,24 @@ pub(super) fn call<'s>(
         return Ok(promise);
     }
     let state = ctx.host_mut::<HostState>().expect("image host");
+    let credentials = cors_mode(cors.as_deref());
+    let document = {
+        let dom = state.dom.borrow();
+        dom.owner_document(id).unwrap_or_else(|| dom.document())
+    };
+    let publish = Some(AvailableKey::new(
+        state,
+        context,
+        document,
+        &selected.source,
+        credentials,
+    ));
+    let local = |bytes: Vec<u8>| {
+        (
+            Arc::new(FetchedImage::new(200, Arc::from(bytes), vec![], None)),
+            true,
+        )
+    };
     let inline = if let Some(image) = navigation {
         let origin = super::realm_origin(state, context);
         let url = image
@@ -439,9 +645,9 @@ pub(super) fn call<'s>(
             };
             network.cache.images().embedded(key, context, image.clone());
         }
-        Some(Some((image.body.clone(), clean)))
+        Some(Some((image, clean)))
     } else if selected.source.starts_with("data:") {
-        Some(crate::img::decode_data_url(&selected.source).map(|bytes| (Arc::from(bytes), true)))
+        Some(crate::img::decode_data_url(&selected.source).map(local))
     } else if selected.source.starts_with("blob:") {
         // Fetch #scheme-fetch "blob": the element's environment obtains the
         // entry (File API #blob-url-obtain-object, same partition only), and
@@ -452,14 +658,14 @@ pub(super) fn call<'s>(
                 .blobs
                 .obtain(&selected.source, Some(&key))
                 .and_then(|entry| entry.read().ok())
-                .map(|bytes| (Arc::from(bytes), true)),
+                .map(local),
         )
     } else {
         None
     };
     let source = selected.source.clone();
     let loaded =
-        move |bytes: Arc<[u8]>, clean: bool, size: Option<crate::img::NaturalImageSize>| {
+        move |image: Arc<FetchedImage>, clean: bool, size: Option<crate::img::NaturalImageSize>| {
             let crate::img::NaturalImageSize {
                 pixels: (width, height),
                 svg,
@@ -472,27 +678,22 @@ pub(super) fn call<'s>(
                 height,
                 svg,
                 clean,
-                bytes,
+                image,
+                publish,
             })
         };
     // Inline data has no network latency. Promise reactions still defer the
     // element's completion, and the prelude queues load/error as an element task.
     if let Some(data) = inline {
-        let result = data.and_then(|(bytes, clean)| {
-            let size = crate::img::probe_source_size(&selected.source, &bytes);
-            loaded(bytes, clean, size)
+        let result = data.and_then(|(image, clean)| {
+            let size =
+                image.natural_size(|bytes| crate::img::probe_source_size(&selected.source, bytes));
+            loaded(image, clean, size)
         });
         let result = result_value(ctx, result);
         ctx.invoke(resolve, Value::Undefined, &[result])?;
         return Ok(promise);
     }
-    let credentials = cors.as_ref().map(|value| {
-        if value.eq_ignore_ascii_case("use-credentials") {
-            CredentialsMode::Include
-        } else {
-            CredentialsMode::SameOrigin
-        }
-    });
     let events = state.task_events.clone();
     let requested = events.is_some().then(|| {
         document_request(
@@ -572,7 +773,7 @@ pub(super) fn call<'s>(
                         .flatten()
                     }
                 };
-                loaded(image.body.clone(), clean, size)
+                loaded(image, clean, size)
             }
             Err(_) => None,
         };
@@ -593,7 +794,7 @@ fn pixels<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Value<'s> {
     let bytes = ctx
         .host_mut::<HostState>()
         .and_then(|state| state.image_payloads.get(&token))
-        .map(|payload| payload.bytes.clone());
+        .map(|payload| payload.image.body.clone());
     let ignore_profile = args.get(2).and_then(Value::as_num_opt) == Some(1.);
     let flip = args.get(3).and_then(Value::as_num_opt) == Some(1.);
     bytes
@@ -626,6 +827,15 @@ fn adopt<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) {
         }
         return;
     };
+    install_payload(state, node, token);
+}
+
+fn install_payload(state: &mut HostState, node: usize, token: Option<u64>) {
+    if let Some(payload) = token.and_then(|token| state.image_payloads.get_mut(&token))
+        && let Some((key, clean)) = payload.publish.take()
+    {
+        state.available_images.add(key, &payload.image, clean);
+    }
     let previous = match token {
         Some(token) => state.element_image_payloads.insert(node, token),
         None => state.element_image_payloads.remove(&node),

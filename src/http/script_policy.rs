@@ -136,6 +136,15 @@ impl RequestPolicy {
         })
     }
 
+    /// Fetch #main-fetch checks a request before following each
+    /// redirect. Reusing a response from another consumer must preserve
+    /// those checks against the new client's policy.
+    pub(crate) fn permits_url_list(&self, urls: &[Url]) -> bool {
+        urls.iter()
+            .enumerate()
+            .all(|(i, url)| self.permits(url, i != 0))
+    }
+
     pub(crate) fn permits(&self, url: &Url, redirected: bool) -> bool {
         let connect = match &self.target {
             Target::Script => {

@@ -1504,6 +1504,7 @@ struct HostState {
     /// (`image_host`), and each element's current request's token: one map
     /// for every traversable's elements, whose identities are unique across
     /// the group's arenas and which may move between them.
+    available_images: image_host::AvailableImages,
     image_payloads: HashMap<u64, image_host::ImagePayload>,
     element_image_payloads: HashMap<usize, u64>,
     next_image_payload: u64,
@@ -1894,6 +1895,7 @@ impl HostState {
             screen_position: Cell::new((0, 0)),
             geom_cache: Rc::new(RefCell::new(TrustJsGeomCache::empty())),
             images: Default::default(),
+            available_images: Default::default(),
             image_payloads: HashMap::new(),
             element_image_payloads: HashMap::new(),
             next_image_payload: 1,
@@ -2612,6 +2614,7 @@ impl RetainedMemory for HostState {
             screen_position,
             geom_cache,
             images,
+            available_images,
             image_payloads,
             element_image_payloads,
             next_image_payload: _,
@@ -2910,7 +2913,10 @@ impl RetainedMemory for HostState {
                 media_bytes,
             ));
         }
-        if image_payloads.capacity() != 0 || element_image_payloads.capacity() != 0 {
+        if image_payloads.capacity() != 0
+            || element_image_payloads.capacity() != 0
+            || available_images.bytes() != 0
+        {
             visitor.opaque_storage();
         }
         visitor.allocation(RetainedManagedAllocation::new(
@@ -2919,6 +2925,7 @@ impl RetainedMemory for HostState {
             image_payloads
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(u64, image_host::ImagePayload)>())
+                .saturating_add(available_images.bytes())
                 .saturating_add(
                     element_image_payloads
                         .capacity()
@@ -17496,6 +17503,86 @@ mod desktop {
                 loaded.0
             );
             assert!(loaded.1.contains("loaded:true:4"), "{}", loaded.1);
+        }
+
+        #[tokio::test]
+        async fn image_request_available_reuse_is_synchronous_and_document_scoped() {
+            // HTML #the-list-of-available-images and #updating-the-image-data.
+            // A completed response can satisfy a simple src even on a
+            // detached img, with no synchronous event or new fetch.
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "image/png".into(),
+                    "Cache-Control: no-store\r\n".into(),
+                    crate::img::red_png(),
+                )
+            })
+            .await;
+            let html = r#"<!doctype html><body><button>keep</button><output></output><script>
+                const out = document.querySelector("output"), seen=[];
+                const first = new Image();
+                let loads=0;
+                first.onload = () => {
+                    const cached = new Image(), url=first.src;
+                    cached.src=url;
+                    seen.push(cached.complete,cached.naturalWidth,cached.currentSrc==="",loads);
+                    cached.onload = e => {
+                        seen.push(++loads,e.isTrusted,cached.currentSrc===url,cached.complete);
+                        // Wait until a successful load before asking
+                        // whether insertion into a picture invalidates
+                        // the already available request.
+                        const moving = new Image();
+                        moving.src = url;
+                        const decoding = moving.decode();
+                        const picture = document.createElement("picture");
+                        document.body.append(picture);
+                        picture.append(moving);
+                        Promise.all([cached.decode(), decoding]).then(() => {
+                            out.textContent=seen.join(",");
+                        }, error => {out.textContent=String(error)});
+                    };
+                    const responsive = new Image();
+                    responsive.srcset=url;
+                    const cors=new Image();
+                    cors.crossOrigin="anonymous";
+                    cors.src=url;
+                    const inactive=document.implementation.createHTMLDocument("").createElement("img");
+                    inactive.src=url;
+                    seen.push(responsive.complete,cors.complete,inactive.complete);
+                };
+                first.src="/photo";
+                const second = new Image();
+                second.src=first.src;
+                seen.push(second.complete);
+            </script>"#;
+            let mut env = PageEnv::bare(&server.base);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_owned(), env);
+            let mut latest = String::new();
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await {
+                        Some(
+                            PageEvt::Updated { html, outcome } | PageEvt::Static { html, outcome },
+                        ) => {
+                            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                            latest = html;
+                            if latest.contains(
+                                ">false,true,4,true,0,false,false,false,1,true,true,true</output>",
+                            ) {
+                                break;
+                            }
+                        }
+                        Some(PageEvt::Trouble(errors)) => panic!("{errors:?}"),
+                        Some(_) => {}
+                        None => panic!("image reuse did not complete: {latest}"),
+                    }
+                }
+            })
+            .await;
+            assert!(result.is_ok(), "{latest}");
+            // Only separate CORS modes can require separate downloads.
+            assert!(server.log.lock().unwrap().len() <= 2);
         }
 
         #[tokio::test]
@@ -44245,7 +44332,7 @@ mod tests {
         for _ in 0..4 {
             eval(
                 &mut engine,
-                "__trust.tickTo(__trust.now() + 1)",
+                "__trust.runPlatformTask()",
                 "image completion task",
             )
             .unwrap();
@@ -62325,7 +62412,7 @@ mod tests {
             for _ in 0..4 {
                 eval(
                     &mut engine,
-                    "__trust.tickTo(__trust.now() + 50)",
+                    "__trust.runPlatformTask()",
                     "canvas image tasks",
                 )
                 .unwrap();
@@ -62496,7 +62583,10 @@ mod tests {
             "canvas image taint checks",
         ).unwrap();
         run_microtask_checkpoint(&mut engine);
-        for _ in 0..5 {
+        // Four distinct responses. The final cross-origin image
+        // reuses the second from the document's list of available
+        // images, preserving its taint after the base URL changes.
+        for _ in 0..4 {
             let task = runtime
                 .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
                 .unwrap()
@@ -62506,7 +62596,7 @@ mod tests {
             for _ in 0..4 {
                 eval(
                     &mut engine,
-                    "__trust.tickTo(__trust.now()+50)",
+                    "__trust.runPlatformTask()",
                     "image taint tasks",
                 )
                 .unwrap();
@@ -65471,7 +65561,7 @@ mod tests {
         for _ in 0..8 {
             eval(
                 &mut engine,
-                "__trust.tickTo(__trust.now() + 100)",
+                "__trust.runPlatformTask()",
                 "image element tasks",
             )
             .unwrap();
@@ -65501,7 +65591,7 @@ mod tests {
         run_microtask_checkpoint(&mut engine);
         eval(
             &mut engine,
-            "__trust.tickTo(__trust.now() + 100)",
+            "__trust.runPlatformTask()",
             "replace image task",
         )
         .unwrap();
@@ -65595,12 +65685,7 @@ mod tests {
             run_microtask_checkpoint(&mut engine);
         }
         for _ in 0..6 {
-            eval(
-                &mut engine,
-                "__trust.tickTo(__trust.now()+50)",
-                "CORS image tasks",
-            )
-            .unwrap();
+            eval(&mut engine, "__trust.runPlatformTask()", "CORS image tasks").unwrap();
             run_microtask_checkpoint(&mut engine);
         }
         assert_eq!(

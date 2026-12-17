@@ -1680,7 +1680,7 @@ fn other_data_url(url: &str) -> bool {
 }
 static HAS_SVG_SIZES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SVG_INTRINSIC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn size_key(url: &str) -> Cow<'_, str> {
+pub(crate) fn resource_key(url: &str) -> Cow<'_, str> {
     if url.len() <= 2048 {
         return Cow::Borrowed(url);
     }
@@ -1729,7 +1729,7 @@ fn record_svg_size(url: &str, dimensions: Option<SvgIntrinsic>) {
     }
     #[cfg(test)]
     let _inputs = crate::layout2::global_layout_input_change();
-    let key = size_key(url);
+    let key = resource_key(url);
     let mut sizes = SVG_SIZES.lock().unwrap();
     if sizes.get(key.as_ref()).copied() == dimensions {
         return;
@@ -1756,7 +1756,7 @@ pub(crate) fn svg_intrinsic_get(url: &str) -> Option<SvgIntrinsic> {
     if !HAS_SVG_SIZES.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    let key = size_key(url);
+    let key = resource_key(url);
     SVG_SIZES.lock().unwrap().get(key.as_ref()).copied()
 }
 
@@ -3344,7 +3344,7 @@ mod tests {
         assert_eq!(intrinsic.corrected(2.), (24., 150.));
         assert_eq!(intrinsic.ratio, None);
         let url = format!("https://example.test/vector?{}", "x".repeat(10000));
-        assert!(size_key(&url).len() < 100);
+        assert!(resource_key(&url).len() < 100);
         record_svg_intrinsic_metadata(&url, styled);
         let first = probe_source_size(&url, styled).unwrap();
         assert_eq!(svg_intrinsic_get(&url), Some(intrinsic));

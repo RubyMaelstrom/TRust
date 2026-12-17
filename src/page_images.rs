@@ -187,6 +187,33 @@ impl std::future::IntoFuture for ImageFetch {
     }
 }
 impl ImageFetch {
+    /// A joiner may have acquired a new img-src policy after the
+    /// initial request began. Check the complete URL list before it
+    /// sees the response. Until then it cannot observe partial sizes.
+    pub(crate) fn for_consumer(
+        mut self,
+        join: ImageJoin,
+        guard: Option<Arc<crate::http::script_policy::RequestPolicy>>,
+    ) -> Self {
+        if let ImageJoin::Joined { .. } = join
+            && let Some(guard) = guard
+        {
+            self.progress = None;
+            self.response = self
+                .response
+                .map(move |outcome| {
+                    if let Ok(response) = &outcome
+                        && !guard.permits_url_list(&response.url_list)
+                    {
+                        return Err(ImageFailure::Refused);
+                    }
+                    outcome
+                })
+                .boxed()
+                .shared();
+        }
+        self
+    }
     pub(crate) async fn observe(self, notify: impl FnOnce((u32, u32))) -> ImageOutcome {
         let Self {
             mut response,
@@ -794,6 +821,42 @@ mod tests {
             origin: url.origin(),
             cookie_restricted: false,
         }
+    }
+
+    #[tokio::test]
+    async fn image_request_joiner_checks_the_entire_redirect_path() {
+        use crate::http::{
+            embedding::ContentPolicy,
+            script_policy::{Directive, RequestPolicy},
+        };
+        let url = Url::parse("https://example.org/image").unwrap();
+        let guard = Arc::new(
+            RequestPolicy::resource(
+                url.origin(),
+                &[ContentPolicy::meta("img-src 'self'").unwrap()],
+                Directive::Image,
+                "",
+                url.as_str(),
+                None,
+            )
+            .unwrap(),
+        );
+        let image = Arc::new(FetchedImage::new(
+            200,
+            Arc::from(crate::img::red_png()),
+            vec![
+                url.clone(),
+                Url::parse("https://elsewhere.example/redirect").unwrap(),
+                url.clone(),
+            ],
+            None,
+        ));
+        let response: SharedImageFetch = futures::future::ready(Ok(image)).boxed().shared();
+        let join = ImageJoin::Joined { owner: 0 };
+        let fetch = ImageFetch::from(response.clone()).for_consumer(join, Some(guard));
+        assert!(matches!(fetch.await, Err(ImageFailure::Refused)));
+        // The older consumer remains entitled to its original response.
+        assert!(response.await.is_ok());
     }
 
     #[tokio::test]
