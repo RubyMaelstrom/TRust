@@ -236,6 +236,83 @@ fn destroying_an_iframe_retires_only_its_own_media_players() {
 }
 
 #[test]
+fn ready_reports_cannot_pass_metadata_queued_behind_loadstart() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, _tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        "globalThis.v = document.createElement('video');",
+        "video",
+    )
+    .unwrap();
+    watch(&mut engine, "v");
+    eval(
+        &mut engine,
+        "v.src = 'av1_mp3.mp4';",
+        "start resource selection",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    // Deliver the fast player's reports directly. The first one arrives
+    // before loadstart and the rest just after it, while the queued
+    // metadata task still awaits its turn. HTML #queue-a-media-element-task.
+    eval(
+        &mut engine,
+        r#"
+        __trust.mediaEvent(1, "metadata", 1, true, '{"width":96,"height":64,"tracks":[]}');
+        while (!log.length && __trust.hasPlatformTask()) __trust.runPlatformTask();
+        globalThis.initial = [log.join(), v.readyState].join(":");
+        for (let next = 1; next <= 4; ++next) __trust.mediaEvent(1, "ready", next);
+        while (__trust.hasPlatformTask()) __trust.runPlatformTask();
+    "#,
+        "interleaved media reports",
+    )
+    .unwrap();
+    assert_eq!(string_value(&mut engine, "initial"), "loadstart:0");
+    assert_eq!(string_value(&mut engine, "v.readyState"), "4");
+    assert_eq!(
+        string_value(&mut engine, "log.join('|')"),
+        "loadstart|durationchange|resize|loadedmetadata|loadeddata|canplay|canplaythrough"
+    );
+
+    // A new load discards the previous generation's tasks, including
+    // reports already received but not yet processed.
+    eval(
+        &mut engine,
+        r#"
+        log.length = 0;
+        v.load();
+    "#,
+        "replace source",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    eval(
+        &mut engine,
+        r#"
+        __trust.mediaEvent(2, "metadata", 2, true, '{"width":16,"height":16,"tracks":[]}');
+        v.removeAttribute("src");
+        v.load();
+    "#,
+        "abort replacement",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    eval(
+        &mut engine,
+        "while (__trust.hasPlatformTask()) __trust.runPlatformTask();",
+        "drain",
+    )
+    .unwrap();
+    assert_eq!(string_value(&mut engine, "log.join('|')"), "abort|emptied");
+    assert_eq!(
+        string_value(&mut engine, "[v.readyState,v.videoWidth].join()"),
+        "0,0"
+    );
+}
+
+#[test]
 fn a_video_loads_plays_and_ends() {
     let runtime = runtime();
     let base = serve(&runtime);

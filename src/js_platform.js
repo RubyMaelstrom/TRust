@@ -13410,7 +13410,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 player: -1, readyState: HAVE_NOTHING, paused: true, seeking: false, ended: false,
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
-                candidate: null, waitingForSource: false, delaying: false, loadStartPending: false,
+                candidate: null, waitingForSource: false, delaying: false, pendingMediaTasks: 0,
                 lazyFetch: null, lazyPoster: null,
                 timeCache: null, controlsUntil: 0, controlsKey: "",
                 // The resource fetch waiting for the user to request it
@@ -13432,18 +13432,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Queue a media element task. The media element load algorithm removes
     // every pending task of the element's media element event task source.
-    function queueMediaTask(element, state, steps) {
-        const generation = state.generation;
+    function queueMediaTask(element, state, steps, generation = state.generation) {
+        if (generation !== state.generation) return;
+        state.pendingMediaTasks++;
         __queue_dom_task(function () {
-            if (state.generation === generation) steps();
+            if (state.generation !== generation) return;
+            state.pendingMediaTasks--;
+            steps();
         });
     }
     function queueMediaEvent(element, state, generation, type, before) {
-        __queue_dom_task(function () {
-            if (state.generation !== generation) return;
+        queueMediaTask(element, state, function () {
             if (before) before();
-            dispatch(element, createTrustedEvent(Event, type), false);
-        });
+            fireMediaEvent(element, type);
+        }, generation);
     }
     function fireMediaEvent(target, type) { dispatch(target, createTrustedEvent(Event, type), false); }
     function queueFire(element, state, type) {
@@ -13678,7 +13680,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const generation = state.generation;
         state.network = NETWORK_NO_SOURCE;
         setShowPoster(element, state, true);
-        state.loadStartPending = false;
         // Await a stable state. Reuse the private, captured microtask primitive,
         // which is initialized before any author script can invoke this path.
         imageMicrotask(function () {
@@ -13695,8 +13696,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return;
             }
             state.network = NETWORK_LOADING;
-            state.loadStartPending = true;
-            queueMediaEvent(element, state, generation, "loadstart", function () { state.loadStartPending = false; });
+            queueFire(element, state, "loadstart");
             if (state.provider !== null) {
                 state.currentSrc = "";
                 fetchMediaResource(element, state, null, state.provider, null);
@@ -13940,6 +13940,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function loadMediaElement(element) {
         const state = mediaState(element);
         const generation = ++state.generation;
+        state.pendingMediaTasks = 0;
         if (state.lazyFetch) {
             state.lazyFetch = null;
             if (!state.lazyPoster) lazyRemove(lazyTargets, element);
@@ -14178,12 +14179,20 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!element) return;
         const state = mediaState(element);
         if (state.player !== id) return;
-        // Preserve the media element task source's order when a very
-        // fast resource reports progress before the loadstart task ran.
-        if (state.loadStartPending) {
-            queueMediaTask(element, state, () => trust.mediaEvent(id, kind, a, b, c));
+        // HTML #queue-a-media-element-task. A player report is itself a
+        // task. If earlier steps for this element are queued (including
+        // deferred reports), join that queue. Otherwise run in this host
+        // task directly. In particular, readiness must not pass metadata
+        // waiting behind loadstart, even after loadstart has run.
+        if (state.pendingMediaTasks !== 0) {
+            queueMediaTask(element, state, function () {
+                if (state.player === id) processMediaReport(element, state, kind, a, b, c);
+            });
             return;
         }
+        processMediaReport(element, state, kind, a, b, c);
+    };
+    function processMediaReport(element, state, kind, a, b, c) {
         switch (kind) {
         case "metadata": {
             const info = JSON.parse(c);
@@ -14302,7 +14311,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             return;
         }
-    };
+    }
     // DOM removal steps for media elements.
     function mediaSubtreeRemoved(node) {
         const elements = node instanceof HTMLMediaElement ? [node]
