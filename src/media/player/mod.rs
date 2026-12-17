@@ -72,6 +72,9 @@ pub struct TrackDescription {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// HTML #sourcing-in-band-text-tracks. Only CORS-same-origin media
+    /// support exposing these cues to the document.
+    TextTracks(Box<super::timed_text::Batch>),
     /// HTML "once enough of the media data has been fetched to determine
     /// the duration of the media resource and its dimensions".
     Metadata {
@@ -767,6 +770,7 @@ impl Control {
             .and_then(|v| v.track.video)
             .map(|v| (v.display_width, v.display_height))
             .filter(|&(w, h)| w > 0 && h > 0);
+        self.publish_text_tracks();
         self.emit(Event::Metadata {
             duration,
             seekable: self.demuxer.seekable(),
@@ -775,6 +779,12 @@ impl Control {
         });
         self.set_ready(ReadyState::Metadata);
         true
+    }
+
+    fn publish_text_tracks(&mut self) {
+        if let Some(batch) = self.demuxer.take_text() {
+            self.emit(Event::TextTracks(batch));
+        }
     }
 
     fn set_ready(&self, state: ReadyState) {
@@ -1376,6 +1386,7 @@ impl Control {
                 }
                 worked = true;
             }
+            self.publish_text_tracks();
             self.check_seek();
             self.update_state();
             if worked {

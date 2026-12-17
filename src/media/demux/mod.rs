@@ -155,6 +155,11 @@ impl ByteSource for MemorySource {
 
 /// A per-track packet reader for one media resource.
 pub trait Demuxer: Send {
+    /// Drain newly discovered in-band text without reading ahead of A/V.
+    fn take_text(&mut self) -> Option<Box<super::timed_text::Batch>> {
+        None
+    }
+
     fn tracks(&self) -> &[TrackInfo];
     /// The resource's duration, when known.
     fn duration(&self) -> Option<Micros>;

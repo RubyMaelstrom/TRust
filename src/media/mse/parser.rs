@@ -423,6 +423,7 @@ impl WebmParser {
                 }
                 webm::Event::DocType(_)
                 | webm::Event::SegmentStart { .. }
+                | webm::Event::TextCue(_)
                 | webm::Event::Cues(_)
                 | webm::Event::SeekHead(_) => {}
             }

@@ -13402,7 +13402,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 volume: 1, mutedState: "default", playbackRate: 1, defaultPlaybackRate: 1,
                 preservesPitch: true, defaultStart: 0, showPoster: true, canAutoplay: true,
                 textTrackChangePending: false, textTracks: null, audioTracks: null, videoTracks: null,
-                tracks: [], element, blockedOnParser: false, didPerformTrackSelection: false,
+                tracks: [], inBand: null, element, blockedOnParser: false, didPerformTrackSelection: false,
                 pendingTextTracks: [], pendingReady: null, waitingToPlay: false,
                 lastCueTime: null, nextCue: Infinity, armedCue: Infinity,
                 nextBoundary: Infinity, nextStamp: Infinity,
@@ -14148,16 +14148,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             syncPlaying(element, state);
         }
     }
-    // Media-resource-specific tracks (#media-resource-specific-text-track and
-    // the AudioTrack/VideoTrack lists).
+    // HTML #forget-the-media-element's-media-resource-specific-tracks.
+    // Only tracks belonging to this resource disappear. In particular
+    // forgetting tracks fires no removetrack events, even synchronously.
     function forgetMediaTracks(element, state) {
-        const removed = state.mediaTracks;
-        if (!removed.length) return;
-        state.mediaTracks = [];
-        for (const record of removed) {
-            const list = record.kind === "audio" ? state.audioTracks : state.videoTracks;
-            if (list) dispatch(list, createTrustedEvent(TrackEvent, "removetrack", {track: record.track}), false);
+        if (state.inBand !== null) {
+            for (const track of state.inBand.values()) {
+                const record = trackSlots.get(track);
+                forgetCurrentCues(record);
+                record.media = null;
+            }
+            state.inBand = null;
+            publishCaptions(state, true);
         }
+        for (const entry of state.mediaTracks) entry.record.media = null;
+        state.mediaTracks.length = 0;
     }
     function addMediaTracks(element, state, tracks) {
         for (const info of tracks) {
@@ -14194,6 +14199,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     };
     function processMediaReport(element, state, kind, a, b, c) {
         switch (kind) {
+        case "texttracks":
+            updateInBandTextTracks(element, state, JSON.parse(c));
+            return;
         case "metadata": {
             const info = JSON.parse(c);
             if (state.mediaSource !== null) {
@@ -14771,6 +14779,50 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         queueMediaTask(element, state, function () {
             dispatch(list, createTrustedEvent(TrackEvent, "addtrack", {track}), false);
         });
+    }
+    // HTML #sourcing-in-band-text-tracks. The host has verified that
+    // the response is CORS-same-origin. Publish already parsed cues before
+    // firing addtrack; a listener can replace the resource synchronously.
+    function updateInBandTextTracks(element, state, batch) {
+        const generation = state.generation, player = state.player;
+        const tracks = state.inBand || (state.inBand = new Map());
+        const pending = new Map();
+        for (const info of batch.tracks) {
+            if (tracks.has(info.id)) continue;
+            const track = createTextTrack(info.kind, info.label, info.language, String(info.id), "disabled");
+            const record = trackSlots.get(track);
+            record.dispatchType = info.dispatch;
+            const header = info.header && parseWebVTTFile(info.header);
+            record.regions = header ? header.regions : [];
+            record.stylesheets = header ? header.stylesheets : [];
+            pending.set(info.id, track);
+        }
+        for (const data of batch.cues) {
+            const track = pending.get(data.track) || tracks.get(data.track);
+            if (!track) continue;
+            const record = trackSlots.get(track);
+            const cue = initialVTTCue(data.id);
+            cue.startTime = data.start / 1000000;
+            cue.endTime = data.end / 1000000;
+            // Matroska Subtitles §Storage of Cues: timestamp tags in
+            // S_TEXT/WEBVTT are relative to the presentation timestamp.
+            cue.text = data.relative ? data.text.replace(/<([0-9:.]+)>/g, function (token, stamp) {
+                const parsed = collectVTTTimestamp(stamp, 0);
+                if (!parsed || parsed.position !== stamp.length || !Number.isFinite(parsed.value)) return token;
+                return "<" + vttTimestampString(parsed.value + cue.startTime) + ">";
+            }) : data.text;
+            parseCueSettings(data.settings, record.regions, cue);
+            record.sorted = record.visibleCues = null;
+            addParsedCue(track, record, cue);
+        }
+        for (const [id, track] of pending) {
+            trackSlots.get(track).media = element;
+            tracks.set(id, track);
+            dispatch(textTrackListOf(state), createTrustedEvent(TrackEvent, "addtrack", {track}), false);
+            if (state.generation !== generation || state.player !== player) return;
+        }
+        publishCaptions(state, true);
+        if (!state.showPoster) timeMarchesOn(element, state);
     }
     // #text-track-cue-order within one track: start time, then end time
     // (latest first), then the order in which the cues were last added.
@@ -15645,7 +15697,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (isTrackElement(child)) tracks.push(trackTextTrack(child));
             }
         }
-        return tracks.concat(state.tracks);
+        // HTML #list-of-text-tracks. addTextTrack() precedes every
+        // in-band track, even those discovered before the script ran.
+        for (const track of state.tracks) tracks.push(track);
+        if (state.inBand !== null) for (const track of state.inBand.values()) tracks.push(track);
+        return tracks;
     }
     // Setting a text track's mode, through the IDL attribute or automatic
     // text track selection: the mode change steps, and for a track element's
@@ -15891,6 +15947,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             deliver(null);
         }
     }
+    function initialVTTCue(id) {
+        return {id, startTime: 0, endTime: 0, region: null, vertical: "",
+            snapToLines: true, line: "auto", lineAlign: "start", position: "auto",
+            positionAlign: "auto", size: 100, align: "center", text: ""};
+    }
     // A parsed WebVTT cue becomes a VTTCue in the text track's list of cues.
     function addParsedCue(track, record, parsed) {
         const cue = new VTTCue(parsed.startTime, parsed.endTime, parsed.text);
@@ -15974,9 +16035,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         seenArrow = true;
                         previousPosition = position;
                         // Cue creation.
-                        cue = {id: buffer, startTime: 0, endTime: 0, region: null, vertical: "",
-                            snapToLines: true, line: "auto", lineAlign: "start", position: "auto",
-                            positionAlign: "auto", size: 100, align: "center", text: ""};
+                        cue = initialVTTCue(buffer);
                         if (!collectCueTimingsAndSettings(line, regions, cue)) cue = null;
                         else { buffer = ""; seenCue = true; }
                     } else {

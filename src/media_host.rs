@@ -1171,10 +1171,10 @@ pub(super) fn dispatch(
     id: u64,
     task: MediaTask,
 ) -> Result<(), String> {
-    let Some((node, context)) = engine
+    let Some((node, context, opaque)) = engine
         .host_mut::<HostState>()
         .and_then(|state| state.media.players.get(&id))
-        .map(|entry| (entry.node, entry.context))
+        .map(|entry| (entry.node, entry.context, entry.taint.opaque()))
     else {
         // The element moved on to another resource.
         return Ok(());
@@ -1182,7 +1182,8 @@ pub(super) fn dispatch(
     let string = TrustValue::from_text;
     if logging() {
         match &task {
-            MediaTask::Player(Event::Time(_)) | MediaTask::Network(NetworkEvent::Progress) => {}
+            MediaTask::Player(Event::Time(_) | Event::TextTracks(_))
+            | MediaTask::Network(NetworkEvent::Progress) => {}
             MediaTask::Player(event) => media_log!("player {id}: {event:?}"),
             MediaTask::Network(event) => media_log!("player {id}: network {event:?}"),
         }
@@ -1205,6 +1206,16 @@ pub(super) fn dispatch(
             });
         }
         MediaTask::Player(event) => match event {
+            Event::TextTracks(batch) => {
+                // HTML #concept-media-load-resource. Do not pass the
+                // track declaration or any text of an opaque response
+                // to script, including data obtained after a range seek.
+                if opaque {
+                    return Ok(());
+                }
+                args[1] = string("texttracks");
+                args[4] = string(&serde_json::to_string(&batch).map_err(|e| e.to_string())?);
+            }
             Event::Metadata {
                 duration,
                 seekable,

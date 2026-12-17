@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use super::{ByteSource, Demuxer, Error};
 use crate::media::Micros;
+use crate::media::timed_text::Batch;
 use crate::media::track::{Packet, TrackInfo};
 use crate::media::webm::{self, CuePoint, Event, Parser};
 
@@ -12,6 +13,16 @@ const CHUNK: usize = 64 << 10;
 /// Packets a track nobody is reading may hold before older ones are
 /// dropped (bounding memory for, e.g., an unselected audio track).
 const MAX_QUEUE: usize = 2000;
+
+/// Keep the public cue list stable when re-reading a cluster after a
+/// seek. Bound both the retained offsets and the bytes delivered over
+/// one resource's lifetime. No allocation for A/V-only streams.
+#[derive(Default)]
+struct TimedText {
+    seen: rustc_hash::FxHashSet<u64>,
+    bytes: usize,
+    pending: Batch,
+}
 
 pub(super) struct WebmDemuxer {
     source: Box<dyn ByteSource>,
@@ -24,6 +35,7 @@ pub(super) struct WebmDemuxer {
     cues: Option<Vec<CuePoint>>,
     cues_position: Option<u64>,
     ended: bool,
+    text: Option<Box<TimedText>>,
 }
 
 impl WebmDemuxer {
@@ -39,6 +51,7 @@ impl WebmDemuxer {
             cues: None,
             cues_position: None,
             ended: false,
+            text: None,
         };
         // Read until the Tracks element has been parsed.
         let mut header_seen = false;
@@ -46,12 +59,7 @@ impl WebmDemuxer {
             if header_seen {
                 break;
             }
-            let events = demuxer.pump()?;
-            for event in events {
-                if let Event::Header(_) = event {
-                    header_seen = true;
-                }
-            }
+            header_seen = demuxer.pump()?;
             if demuxer.ended && !header_seen {
                 break;
             }
@@ -66,30 +74,37 @@ impl WebmDemuxer {
     }
 
     /// Push the next chunk of the resource through the parser and file its
-    /// events. Returns the events for callers that wait for one.
-    fn pump(&mut self) -> Result<Vec<Event>, Error> {
+    /// events. Report whether this chunk included a Tracks element.
+    fn pump(&mut self) -> Result<bool, Error> {
         if self.ended {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         let position = self.parser.position();
         let bytes = self.source.read_up_to(position, CHUNK)?;
         let mut events = Vec::new();
         if bytes.is_empty() {
             self.ended = true;
-            return Ok(events);
+            return Ok(false);
         }
         self.parser.push(&bytes, &mut events)?;
-        for event in &events {
+        let mut header = false;
+        for event in events {
+            header |= matches!(event, Event::Header(_));
             self.handle(event);
         }
-        Ok(events)
+        Ok(header)
     }
 
-    fn handle(&mut self, event: &Event) {
+    fn handle(&mut self, event: Event) {
         match event {
-            Event::SegmentStart { data_offset } => self.segment_data = *data_offset,
+            Event::SegmentStart { data_offset } => self.segment_data = data_offset,
             Event::Header(header) => {
-                self.tracks = header.tracks.clone();
+                self.tracks = header.tracks;
+                if !header.text_tracks.is_empty() && self.text.is_none() {
+                    let mut text = TimedText::default();
+                    text.pending.tracks = header.text_tracks;
+                    self.text = Some(Box::new(text));
+                }
                 self.duration = header.duration;
                 self.queues = self.tracks.iter().map(|_| VecDeque::new()).collect();
             }
@@ -100,12 +115,25 @@ impl WebmDemuxer {
             }
             Event::Cues(cues) => {
                 if self.cues.is_none() {
-                    self.cues = Some(cues.clone());
+                    self.cues = Some(cues);
                 }
             }
             Event::ClusterStart { offset, .. } => {
                 if self.first_cluster.is_none() {
-                    self.first_cluster = Some(*offset);
+                    self.first_cluster = Some(offset);
+                }
+            }
+            Event::TextCue(cue) => {
+                let Some(text) = self.text.as_mut() else {
+                    return;
+                };
+                let bytes = cue.text.len() + cue.settings.len() + cue.id.len();
+                if text.bytes + bytes <= 16 << 20
+                    && text.seen.len() < 65_536
+                    && text.seen.insert(cue.offset)
+                {
+                    text.bytes += bytes;
+                    text.pending.cues.push(*cue);
                 }
             }
             Event::Frame(frame) => {
@@ -122,8 +150,8 @@ impl WebmDemuxer {
                     dts: frame.pts,
                     duration: frame.duration.unwrap_or(0),
                     keyframe: frame.keyframe,
-                    data: frame.data.clone(),
-                    encryption: frame.encryption.clone(),
+                    data: frame.data,
+                    encryption: frame.encryption,
                     discard_padding: frame.discard_padding,
                     config: None,
                 });
@@ -158,6 +186,12 @@ impl WebmDemuxer {
 }
 
 impl Demuxer for WebmDemuxer {
+    fn take_text(&mut self) -> Option<Box<Batch>> {
+        let pending = &mut self.text.as_mut()?.pending;
+        (!pending.tracks.is_empty() || !pending.cues.is_empty())
+            .then(|| Box::new(std::mem::take(pending)))
+    }
+
     fn tracks(&self) -> &[TrackInfo] {
         &self.tracks
     }

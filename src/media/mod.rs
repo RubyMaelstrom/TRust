@@ -35,6 +35,7 @@ pub mod isobmff;
 pub mod mse;
 pub mod player;
 pub mod resource;
+pub mod timed_text;
 pub mod track;
 pub mod webm;
 

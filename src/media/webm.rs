@@ -14,6 +14,8 @@
 //! Encrypted tracks follow the WebM Encryption specification (signal byte,
 //! 8-byte IV, optional partitions), mapped to Common Encryption `cenc`.
 
+mod timed_text;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -225,6 +227,8 @@ pub struct Header {
     pub timestamp_scale: u64,
     pub duration: Option<Micros>,
     pub tracks: Vec<TrackInfo>,
+    /// Timed text is consumed as parsed cues, never as A/V packets.
+    pub text_tracks: Vec<super::timed_text::Track>,
     /// DefaultDuration per track number, in microseconds.
     pub default_durations: Vec<(u32, Micros)>,
     /// EME "webm" init data: each encrypted track's ContentEncKeyID.
@@ -276,6 +280,8 @@ pub enum Event {
         time: Micros,
     },
     Frame(Frame),
+    /// A timed text block, separate from the seek index (Cues).
+    TextCue(Box<super::timed_text::Cue>),
     /// A Cluster ended (its size was reached, or another element began).
     ClusterEnd,
 }
@@ -290,9 +296,19 @@ struct Open {
 #[derive(Clone, Debug, Default)]
 struct TrackState {
     number: u32,
+    text: Option<timed_text::Layout>,
     kind: Option<TrackKind>,
     default_duration: Option<Micros>,
     encryption_key: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct BlockGroup<'a> {
+    offset: u64,
+    duration: Option<i64>,
+    reference: bool,
+    discard_padding: Micros,
+    additions: Option<&'a [u8]>,
 }
 
 /// Incremental Matroska/WebM parser.
@@ -522,12 +538,14 @@ impl Parser {
                     if (rest.len() as u64) < total {
                         break Ok(());
                     }
-                    let body = rest[header_len..total as usize].to_vec();
+                    // Parse directly from the input and copy only the
+                    // packets or cue text that outlive this call.
+                    let body = &rest[header_len..total as usize];
                     consumed += total as usize;
                     let result = if id == SIMPLE_BLOCK {
-                        self.block(&body, true, None, None, 0, events)
+                        self.block(body, None, events)
                     } else {
-                        self.block_group(&body, events)
+                        self.block_group(position, body, events)
                     };
                     if let Err(error) = result {
                         break Err(error);
@@ -618,6 +636,7 @@ impl Parser {
 
     fn parse_tracks(&mut self, body: &[u8], events: &mut Vec<Event>) -> Result<()> {
         let mut tracks = Vec::new();
+        let mut text_tracks = Vec::new();
         let mut states = Vec::new();
         let mut default_durations = Vec::new();
         let mut key_ids = Vec::new();
@@ -626,7 +645,7 @@ impl Parser {
             if id != TRACK_ENTRY {
                 continue;
             }
-            let (state, info) = parse_track_entry(data)?;
+            let (state, info) = parse_track_entry(data, &mut text_tracks)?;
             if let Some(duration) = state.default_duration {
                 default_durations.push((state.number, duration));
             }
@@ -650,32 +669,38 @@ impl Parser {
             timestamp_scale: scale,
             duration,
             tracks,
+            text_tracks,
             default_durations,
             key_ids,
         })));
         Ok(())
     }
 
-    fn block_group(&mut self, body: &[u8], events: &mut Vec<Event>) -> Result<()> {
+    fn block_group(&self, offset: u64, body: &[u8], events: &mut Vec<Event>) -> Result<()> {
         let mut block = None;
-        let mut duration = None;
-        let mut reference = false;
-        let mut discard = 0i64;
+        let mut group = BlockGroup {
+            offset,
+            ..Default::default()
+        };
         for child in children(body) {
             let (id, data) = child?;
             match id {
                 BLOCK => block = Some(data),
-                BLOCK_DURATION => duration = Some(read_uint(data)?),
-                REFERENCE_BLOCK => reference = true,
+                BLOCK_DURATION => {
+                    group.duration = Some(read_uint(data)?.min(i64::MAX as u64) as i64)
+                }
+                REFERENCE_BLOCK => group.reference = true,
+                0x75A1 => group.additions = Some(data), // BlockAdditions
                 DISCARD_PADDING => {
                     // Signed nanoseconds.
                     let raw = read_uint(data)?;
                     let bits = data.len() * 8;
-                    discard = if bits > 0 && bits < 64 && raw >> (bits - 1) & 1 == 1 {
+                    let discard = if bits > 0 && bits < 64 && raw >> (bits - 1) & 1 == 1 {
                         (raw as i64) - (1i64 << bits)
                     } else {
                         raw as i64
                     };
+                    group.discard_padding = discard / 1000;
                 }
                 _ => {}
             }
@@ -683,25 +708,14 @@ impl Parser {
         let Some(block) = block else {
             return Err(Error::Malformed("BlockGroup without Block"));
         };
-        let duration = duration.map(|d| d.min(i64::MAX as u64) as i64);
-        self.block(
-            block,
-            false,
-            Some(!reference),
-            duration,
-            discard / 1000,
-            events,
-        )
+        self.block(block, Some(&group), events)
     }
 
     /// Parse a (Simple)Block (RFC 9559 §10) and emit its laced frames.
     fn block(
-        &mut self,
+        &self,
         body: &[u8],
-        simple: bool,
-        group_keyframe: Option<bool>,
-        group_duration: Option<i64>,
-        discard_padding: Micros,
+        group: Option<&BlockGroup<'_>>,
         events: &mut Vec<Event>,
     ) -> Result<()> {
         let Some((number, len, _)) = read_vint(body, false)? else {
@@ -710,25 +724,42 @@ impl Parser {
         if body.len() < len + 3 {
             return Err(Error::Malformed("block header"));
         }
-        let number = number as u32;
+        let Ok(number) = u32::try_from(number) else {
+            return Ok(());
+        };
         let relative = i16::from_be_bytes([body[len], body[len + 1]]);
         let flags = body[len + 2];
         let payload = &body[len + 3..];
         let Some(cluster_time) = self.cluster_time else {
             return Err(Error::Malformed("block before cluster timestamp"));
         };
-        let Some(track) = self.tracks.iter().find(|t| t.number == number).cloned() else {
+        let Some(track) = self.tracks.iter().find(|t| t.number == number) else {
             // Blocks of tracks the header did not declare are ignored.
             return Ok(());
         };
         if track.kind.is_none() {
             return Ok(());
         }
-        let keyframe = if simple {
-            flags & 0x80 != 0
-        } else {
-            group_keyframe.unwrap_or(false)
-        };
+        if let Some(layout) = track.text {
+            // WebM uses an unlaced BlockGroup with an explicit duration.
+            if let Some(group) = group
+                && flags & 0x06 == 0
+                && let Some(cue) = layout.parse(
+                    number,
+                    group,
+                    cluster_time,
+                    relative,
+                    self.timestamp_scale,
+                    payload,
+                )
+            {
+                events.push(Event::TextCue(Box::new(cue)));
+            }
+            return Ok(());
+        }
+        let keyframe = group.map_or(flags & 0x80 != 0, |g| !g.reference);
+        let group_duration = group.and_then(|g| g.duration);
+        let discard_padding = group.map_or(0, |g| g.discard_padding);
         let frames = unlace(payload, (flags >> 1) & 3)?;
         let pts = self.ticks(cluster_time.saturating_add(i64::from(relative)));
         let duration = group_duration
@@ -1026,7 +1057,10 @@ fn decrypt_framing(data: &[u8], key: &[u8]) -> Result<Framed> {
     ))
 }
 
-fn parse_track_entry(data: &[u8]) -> Result<(TrackState, Option<TrackInfo>)> {
+fn parse_track_entry(
+    data: &[u8],
+    text_tracks: &mut Vec<super::timed_text::Track>,
+) -> Result<(TrackState, Option<TrackInfo>)> {
     let mut number = None;
     let mut track_type = 0u64;
     let mut enabled = true;
@@ -1034,6 +1068,8 @@ fn parse_track_entry(data: &[u8]) -> Result<(TrackState, Option<TrackInfo>)> {
     let mut default_duration = None;
     let mut name = String::new();
     let mut language = String::new();
+    let mut track_scale = 1.0;
+    let mut has_language = false;
     let mut codec_id = String::new();
     let mut codec_private: &[u8] = &[];
     let mut codec_delay = 0u64;
@@ -1050,8 +1086,15 @@ fn parse_track_entry(data: &[u8]) -> Result<(TrackState, Option<TrackInfo>)> {
             FLAG_DEFAULT => default = read_uint(data)? != 0,
             DEFAULT_DURATION => default_duration = Some(read_uint(data)?),
             NAME => name = read_string(data),
-            LANGUAGE if language.is_empty() => language = read_string(data),
-            LANGUAGE_BCP47 => language = read_string(data),
+            LANGUAGE if !has_language => {
+                language = read_string(data);
+                has_language = true;
+            }
+            LANGUAGE_BCP47 => {
+                language = read_string(data);
+                has_language = true;
+            }
+            0x23314F => track_scale = read_float(data).unwrap_or(f64::NAN),
             CODEC_ID => codec_id = read_string(data),
             CODEC_PRIVATE => codec_private = data,
             CODEC_DELAY => codec_delay = read_uint(data)?,
@@ -1067,6 +1110,51 @@ fn parse_track_entry(data: &[u8]) -> Result<(TrackState, Option<TrackInfo>)> {
     };
     let number = number as u32;
     let default_duration = default_duration.map(|ns| (ns / 1000).min(i64::MAX as u64) as i64);
+    if let Some(kind) = timed_text::kind(track_type, &codec_id)
+        && enabled
+        && encryption_key.is_none()
+        && track_scale.is_finite()
+        && track_scale > 0.
+        && text_tracks.len() < timed_text::MAX_TRACKS
+        && name.len() + language.len() + codec_private.len() <= timed_text::MAX_HEADER
+    {
+        let matroska = codec_id == "S_TEXT/WEBVTT";
+        let header = if matroska {
+            String::from_utf8_lossy(codec_private).into_owned()
+        } else {
+            String::new()
+        };
+        if !has_language {
+            language = "eng".into();
+        } else if language == "und" {
+            language.clear();
+        }
+        text_tracks.push(super::timed_text::Track {
+            id: number,
+            kind,
+            label: name,
+            language,
+            dispatch: if kind == "metadata" {
+                codec_id
+            } else {
+                String::new()
+            },
+            header,
+        });
+        return Ok((
+            TrackState {
+                number,
+                kind: Some(TrackKind::Text),
+                text: Some(timed_text::Layout {
+                    matroska,
+                    scale: track_scale,
+                    delay: codec_delay,
+                }),
+                ..Default::default()
+            },
+            None,
+        ));
+    }
     let kind = match track_type {
         1 => Some(TrackKind::Video),
         2 => Some(TrackKind::Audio),
@@ -1091,6 +1179,7 @@ fn parse_track_entry(data: &[u8]) -> Result<(TrackState, Option<TrackInfo>)> {
     };
     let state = TrackState {
         number,
+        text: None,
         kind: kind.filter(|_| codec.is_some()),
         default_duration,
         encryption_key: encryption_key.clone(),
@@ -1336,6 +1425,9 @@ fn parse_content_encodings(data: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::captioned_webm;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1370,6 +1462,177 @@ mod tests {
         body.push(if keyframe { 0x80 } else { 0 });
         body.extend_from_slice(data);
         element(SIMPLE_BLOCK, &body)
+    }
+
+    fn text_entry(number: u64, track_type: u64, codec: &[u8]) -> Vec<u8> {
+        element(
+            TRACK_ENTRY,
+            &[
+                uint(TRACK_NUMBER, number),
+                uint(TRACK_TYPE, track_type),
+                element(CODEC_ID, codec),
+                element(NAME, b"Dialogue"),
+                element(LANGUAGE_BCP47, b"fr-CA"),
+                element(LANGUAGE, b"eng"),
+            ]
+            .concat(),
+        )
+    }
+
+    fn text_block(track: u8, start: i16, duration: u64, payload: &[u8]) -> Vec<u8> {
+        let mut block = vec![0x80 | track];
+        block.extend(start.to_be_bytes());
+        block.push(0);
+        block.extend(payload);
+        element(
+            BLOCK_GROUP,
+            &[element(BLOCK, &block), uint(BLOCK_DURATION, duration)].concat(),
+        )
+    }
+
+    /// Remux the local A/V fixture with WebM captions and metadata.
+    /// Drop its old seek offsets so repeated seeks reread a cluster.
+    pub(crate) fn captioned_webm() -> Vec<u8> {
+        let mut result = Vec::new();
+        for item in children(include_bytes!("../fixtures/media/vp9_opus.webm")) {
+            let (id, data) = item.unwrap();
+            if id != SEGMENT {
+                result.extend(element(id, data));
+                continue;
+            }
+            let mut segment = Vec::new();
+            let mut first = true;
+            for child in children(data) {
+                let (id, bytes) = child.unwrap();
+                match id {
+                    INFO => segment.extend(element(id, bytes)),
+                    TRACKS => {
+                        let mut tracks = bytes.to_vec();
+                        tracks.extend(text_entry(3, 0x11, b"D_WEBVTT/CAPTIONS"));
+                        tracks.extend(text_entry(4, 0x21, b"D_WEBVTT/METADATA"));
+                        segment.extend(element(id, &tracks));
+                    }
+                    CLUSTER if first => {
+                        first = false;
+                        let mut cluster = Vec::new();
+                        for part in children(bytes) {
+                            let (id, body) = part.unwrap();
+                            cluster.extend(element(id, body));
+                            if id == TIMESTAMP {
+                                cluster.extend(text_block(
+                                    3,
+                                    0,
+                                    600,
+                                    b"a\r\nline:85% align:start\r\nFirst",
+                                ));
+                                cluster.extend(text_block(4, 10, 500, b"\n\nMusic"));
+                                cluster.extend(text_block(3, 200, 600, b"b\n\nSecond"));
+                                cluster.extend(text_block(3, 500, 200, b"truncated"));
+                            }
+                        }
+                        segment.extend(element(id, &cluster));
+                    }
+                    CLUSTER => segment.extend(element(id, bytes)),
+                    _ => {}
+                }
+            }
+            result.extend(element(SEGMENT, &segment));
+        }
+        result
+    }
+
+    #[test]
+    fn webm_timed_text_keeps_track_order_settings_and_overlapping_cues() {
+        let bytes = captioned_webm();
+        let chunks = bytes.chunks(1).collect::<Vec<_>>();
+        let events = collect(&chunks);
+        let header = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Header(h) => Some(h),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(header.tracks.len(), 2);
+        assert_eq!(header.text_tracks.len(), 2);
+        let t = &header.text_tracks[0];
+        assert_eq!(t.id, 3);
+        assert_eq!(t.kind, "captions");
+        assert_eq!(t.language, "fr-CA");
+        assert_eq!(header.text_tracks[1].dispatch, "D_WEBVTT/METADATA");
+        let cues = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TextCue(cue) => Some(cue),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].settings, "line:85% align:start");
+        assert_eq!(cues[0].id, "a");
+        assert_eq!((cues[0].start, cues[0].end), (0, 600_000));
+        assert_eq!(cues[1].text, "Music");
+        assert_eq!(cues[2].text, "Second");
+        assert!(cues[2].start < cues[0].end);
+        assert_ne!(cues[0].offset, cues[2].offset);
+    }
+
+    #[test]
+    fn matroska_webvtt_additional_data_and_scaled_timestamps() {
+        let tracks = element(
+            TRACKS,
+            &[
+                text_entry(1, 0x11, b"S_TEXT/WEBVTT"),
+                text_entry(2, 0x21, b"D_WEBVTT/DESCRIPTIONS"),
+                text_entry(3, 0x21, b"D_WEBVTT/SUBTITLES"),
+            ]
+            .concat(),
+        );
+        let extra = element(
+            0x75A1,
+            &[
+                element(0xA6, &[element(0xA5, b"skip"), uint(0xEE, 2)].concat()),
+                element(
+                    0xA6,
+                    &element(0xA5, b"align:left\nidentifier\nNOTE ignored\n"),
+                ),
+            ]
+            .concat(),
+        );
+        let group = element(
+            BLOCK_GROUP,
+            &[
+                element(BLOCK, b"\x81\xff\xec\0part <00:00.045>two"),
+                uint(BLOCK_DURATION, 80),
+                extra,
+            ]
+            .concat(),
+        );
+        let mut bytes = unknown_size(SEGMENT);
+        bytes.extend(element(INFO, &uint(TIMESTAMP_SCALE, 2_000_000)));
+        bytes.extend(tracks);
+        bytes.extend(element(CLUSTER, &[uint(TIMESTAMP, 50), group].concat()));
+        let events = collect(&[&bytes]);
+        let header = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Header(h) => Some(h),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(header.text_tracks.len(), 2);
+        assert_eq!(header.text_tracks[1].kind, "descriptions");
+        let cue = events
+            .iter()
+            .find_map(|e| match e {
+                Event::TextCue(c) => Some(c),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(cue.id, "identifier");
+        assert_eq!(cue.settings, "align:left");
+        assert!(cue.relative);
+        assert_eq!((cue.start, cue.end), (60_000, 220_000));
     }
 
     fn stream() -> Vec<u8> {

@@ -54,15 +54,18 @@ fn serve(runtime: &tokio::runtime::Runtime) -> String {
                     .find_map(|line| line.strip_prefix("range: bytes="))
                     .and_then(|value| value.split('-').next())
                     .and_then(|start| start.trim().parse::<usize>().ok());
-                let Ok(body) = std::fs::read(
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/media").join(&path),
-                ) else {
+                let bytes = if path == "captions.webm" {
+                    Ok(crate::media::webm::captioned_webm())
+                } else {
+                    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/media").join(&path))
+                };
+                let Ok(body) = bytes else {
                     let _ = socket
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                     return;
                 };
-                let kind = if path.ends_with(".mp4") { "video/mp4" } else { "application/octet-stream" };
+                let kind = if path.ends_with(".mp4") { "video/mp4" } else if path.ends_with(".webm") { "video/webm" } else { "application/octet-stream" };
                 let response = match range {
                     Some(start) if start < body.len() => {
                         let mut out = format!(
@@ -1257,6 +1260,96 @@ fn an_element_rerouted_into_web_audio_is_heard_in_the_graph() {
               nearNode.numberOfInputs, heard(farAnalyser), near.paused].join('|')"
         ),
         "InvalidStateError,TypeError|true|0|0|false"
+    );
+}
+
+#[test]
+fn webm_captions_survive_seeks_and_are_forgotten_on_replacement() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let other = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/player"));
+    eval(
+        &mut engine,
+        r#"
+        const v = document.body.appendChild(document.createElement('video'));
+        v.muted = true;
+        const ext = v.appendChild(document.createElement('track'));
+        const text = v.textTracks;
+        text.addEventListener("addtrack", e => {
+            if (e.track.id) log.push([e.isTrusted, e.track.id, text.length].join("/"));
+        });
+        for (const list of [text, v.videoTracks, v.audioTracks])
+            list.addEventListener("removetrack", () => log.push("removed"));
+        v.src = "captions.webm";
+    "#,
+        "playable WebM with in-band WebVTT",
+    )
+    .unwrap();
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "v.readyState === 4 || v.error !== null",
+    );
+    assert_eq!(string_value(&mut engine, "log.join()"), "true/3/2,true/4/3");
+    eval(&mut engine,r#"
+        const caps = text.getTrackById("3"), metadata = text.getTrackById("4");
+        const script = v.addTextTrack("captions", "Script");
+        const initial = [text[0] === ext.track, text[1] === script, text[2] === caps,
+            caps.kind, caps.label, caps.language, caps.mode, metadata.inBandMetadataTrackDispatchType];
+        caps.mode = "showing";
+        const one = caps.cues[0];
+        const fields = [caps.cues.length,one.id,one.text,one.line,one.align,one.endTime];
+        v.play().catch(()=>{});
+        v.pause();
+        v.currentTime = 0.4;
+    "#,"text track metadata and seek").unwrap();
+    assert_eq!(
+        string_value(&mut engine, "initial.join()"),
+        "true,true,true,captions,Dialogue,fr-CA,disabled,D_WEBVTT/METADATA"
+    );
+    assert_eq!(
+        string_value(&mut engine, "fields.join()"),
+        "2,a,First,85,start,0.6"
+    );
+    run_until(&runtime, &mut engine, &mut tasks, "!v.seeking");
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[caps.activeCues.length,caps.cues[0]===one,caps.cues.length].join()"
+        ),
+        "2,true,2"
+    );
+    eval(
+        &mut engine,
+        &format!("v.src = '{other}/captions.webm';"),
+        "replace with opaque WebM",
+    )
+    .unwrap();
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[text.length,text[0]===ext.track,text[1]===script,caps.activeCues.length].join()"
+        ),
+        // HTML #dom-texttrack-activecues reads the active flags from
+        // the start of the script, even for a now detached track.
+        "2,true,true,2"
+    );
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(string_value(&mut engine, "caps.activeCues.length"), "0");
+    run_until(
+        &runtime,
+        &mut engine,
+        &mut tasks,
+        "v.readyState === 4 || v.error !== null",
+    );
+    assert_eq!(
+        string_value(
+            &mut engine,
+            "[v.readyState,text.length,log.join()].join('|')"
+        ),
+        "4|2|true/3/2,true/4/3"
     );
 }
 
