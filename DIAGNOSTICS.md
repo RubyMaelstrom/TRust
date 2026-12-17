@@ -403,6 +403,7 @@ commands.
 | `--links` | Include link targets in text output | off |
 | `--js-diagnostics` | Print the last page-script outcome to stderr: JS errors, captured console lines, panic flag, skipped modules, and page fetch count (`[js-errors]`/`[js-console]`/`[js-outcome]` blocks) | off |
 | `--focused` | Simulate a foreground window with system focus. Interaction steps imply this option. | off |
+| `--allow-autoplay` | Allow audio, video and Web Audio to start without a gesture. Output stays silent and user activation stays unchanged. | off |
 | `--allow-popups` | Allow up to 16 extra windowless browsing contexts, including script-opened windows. Only the original window is dumped. Sandboxing still applies. | off |
 | `--click X,Y` | Primary mouse click at a viewport point in CSS pixels | — |
 | `--tap X,Y` | Primary touch tap at a viewport point | — |
@@ -426,6 +427,11 @@ In the terminal, Enter opens a specialized picker and F4 also opens suggestions
 on number and range controls. Tab moves within the picker. Escape cancels it.
 For a live HTML page, D starts dragging the selected draggable item. Use the
 arrows to choose a target, Enter to drop, or Escape to cancel.
+
+For media tests that require playback without a gesture, pass
+`--allow-autoplay` to `tools/wpt_run.py`. Record this preference with the
+results. Leave it off when testing playback restrictions, and use `--click`
+in the headless browser to check how an actual interaction changes playback.
 
 Pass `--focused` to `tools/wpt_run.py` for tests that need system focus.
 Record this and any `--registrable-host` setting when comparing runs.

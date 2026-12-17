@@ -997,6 +997,7 @@ pub struct BrowserController {
     /// for a frontend that can create them (`set_new_traversables_available`).
     new_traversables_available: bool,
     popup_allowance: u8,
+    allow_autoplay: bool,
     pending_new_traversables: VecDeque<NewTraversableRequest>,
     /// The page asked to close its traversable (`PageEvt::CloseTraversable`)
     /// or to show it (`PageEvt::FocusTraversable`).
@@ -1087,7 +1088,12 @@ impl BrowserController {
     /// messaging registry even without persistence. Session storage starts
     /// empty unless adopt_auxiliary installs the opener's clone.
     pub fn new_in_same_profile(&self, wake: impl WakeSink + 'static, viewport: CssSize) -> Self {
-        Self::with_storage(self.runtime.clone(), wake, viewport, self.storage.clone())
+        let mut child =
+            Self::with_storage(self.runtime.clone(), wake, viewport, self.storage.clone());
+        if self.allow_autoplay {
+            child.set_allow_autoplay(true);
+        }
+        child
     }
 
     fn with_storage(
@@ -1167,6 +1173,7 @@ impl BrowserController {
             input_picker: None,
             new_traversables_available: false,
             popup_allowance: 0,
+            allow_autoplay: false,
             pending_new_traversables: VecDeque::new(),
             close_requested: false,
             focus_requested: false,
@@ -1737,6 +1744,7 @@ impl BrowserController {
             was_discarded: false,
             new_traversables: self.new_traversables_available,
             popup_allowance: self.popup_allowance,
+            allow_autoplay: self.allow_autoplay,
             storage_shed: self.storage_shed,
             audio_muted: self.audio_muted,
         }
@@ -2295,6 +2303,15 @@ impl BrowserController {
         // Later documents choose their navigables accordingly.
         self.window_environment
             .send_modify(|env| env.traversable.new_traversables = available);
+    }
+
+    /// Set the user agent's playback preference for subsequent
+    /// documents. This does not activate a Window, permit popups,
+    /// change sandbox flags or start an audio device.
+    pub fn set_allow_autoplay(&mut self, allow: bool) {
+        self.allow_autoplay = allow;
+        self.window_environment
+            .send_modify(|env| env.traversable.allow_autoplay = allow);
     }
 
     /// Configure the popup blocker when creating a browsing context

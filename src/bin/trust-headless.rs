@@ -102,6 +102,7 @@ struct Options {
     focused: bool,
     site_data: bool,
     allow_popups: bool,
+    allow_autoplay: bool,
     /// Explicit user steps, in order, after the page settles.
     interactions: Vec<Interaction>,
     /// The quiet period after each click (default: `settle`).
@@ -124,6 +125,7 @@ usage: trust-headless [options] URL|FILE
                   output, module skips, panic flag, and fetch count
   --focused       model a foreground window with keyboard focus
   --allow-popups  allow up to 16 additional headless windows during the dump
+  --allow-autoplay  allow silent media and Web Audio to start without a gesture
   --site-data     load the saved profile's bookmarked-site cookies and
                   storage (under XDG_DATA_HOME) and write changes back to it
   --click X,Y     after the page settles, click this viewport point as the
@@ -154,6 +156,9 @@ fn drag_points(raw: &str) -> Option<Vec<CssPoint>> {
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
+    parse_options(std::env::args().skip(1))
+}
+fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut address: Option<String> = None;
     let mut width = 1024.0f32;
     let mut height = 768.0f32;
@@ -169,7 +174,7 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut interactions = Vec::new();
     let mut click_settle = None;
 
-    let mut args = std::env::args().skip(1);
+    let mut allow_autoplay = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "-h" | "--help" => return Ok(None),
@@ -191,6 +196,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--links" => list_links = true,
             "--focused" => focused = true,
             "--allow-popups" => allow_popups = true,
+            "--allow-autoplay" => allow_autoplay = true,
             "--js-diagnostics" => js_diagnostics = true,
             "--site-data" => site_data = true,
             "--click" | "--tap" => {
@@ -263,6 +269,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         site_data,
         allow_popups,
         interactions,
+        allow_autoplay,
         click_settle,
     }))
 }
@@ -791,6 +798,7 @@ async fn navigate_and_settle(
     if options.focused || !options.interactions.is_empty() {
         controller.handle_action(UserAction::Focus(true));
     }
+    controller.set_allow_autoplay(options.allow_autoplay);
     let mut secondary = SecondaryWindows::default();
     if options.allow_popups {
         secondary.configure(controller);
@@ -1639,6 +1647,48 @@ mod tests {
     use trust::core::FetchedDocument;
 
     #[tokio::test]
+    async fn silent_autoplay_is_opt_in_and_does_not_grant_activation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("media.html");
+        std::fs::write(
+            &path,
+            r#"<!doctype html><output></output><script>
+            const a=new Audio();
+            a.play().catch(()=>{});
+            document.querySelector("output").textContent=[a.paused,
+                navigator.userActivation.isActive,navigator.userActivation.hasBeenActive].join("|");
+        </script>"#,
+        )
+        .unwrap();
+        for allow in [false, true] {
+            let mut args = vec![url::Url::from_file_path(&path).unwrap().to_string()];
+            if allow {
+                args.push("--allow-autoplay".into());
+            }
+            let options = super::parse_options(args.into_iter()).unwrap().unwrap();
+            let mut controller = BrowserController::new(
+                tokio::runtime::Handle::current(),
+                || {},
+                CssSize::new(options.width, options.height),
+            );
+            super::navigate_and_settle(&mut controller, &options)
+                .await
+                .unwrap();
+            let page = controller.current_page().unwrap().rendered_page().unwrap();
+            let value = lines_of_runs(&collect_runs(&page.layout.paint, None)).join(" ");
+            assert!(
+                value.contains(if allow {
+                    "false|false|false"
+                } else {
+                    "true|false|false"
+                }),
+                "{value}"
+            );
+            controller.handle_action(UserAction::Kill);
+        }
+    }
+
+    #[tokio::test]
     async fn headless_popups_require_opt_in_and_respect_sandbox_and_creation_limits() {
         // HTML #the-rules-for-choosing-a-navigable, #sandboxed-auxiliary-navigation-browsing-context-flag.
         let fixture = tempfile::tempdir().unwrap();
@@ -1678,6 +1728,7 @@ mod tests {
                 site_data: false,
                 allow_popups,
                 interactions: vec![],
+                allow_autoplay: false,
                 click_settle: None,
             };
             let mut controller = BrowserController::new(
@@ -1761,6 +1812,7 @@ mod tests {
             focused: true,
             site_data: false,
             allow_popups: false,
+            allow_autoplay: false,
             interactions: vec![],
             click_settle: None,
         };
@@ -1837,6 +1889,7 @@ mod tests {
             focused: false,
             site_data: false,
             allow_popups: false,
+            allow_autoplay: false,
             interactions: Vec::new(),
             click_settle: None,
         };
@@ -1958,6 +2011,7 @@ mod tests {
             focused: false,
             site_data: false,
             allow_popups: false,
+            allow_autoplay: false,
             interactions: Vec::new(),
             click_settle: None,
         };

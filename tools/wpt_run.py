@@ -471,6 +471,8 @@ def run_test(test, args, origin, results_dir, logs_dir):
                "--js-diagnostics", "--max-chars", "200", url]
     if args.focused:
         command.insert(1, "--focused")
+    if args.allow_autoplay:
+        command.insert(1, "--allow-autoplay")
     if args.allow_popups:
         command.insert(1, "--allow-popups")
     if args.cpus:
@@ -692,6 +694,8 @@ def main():
                         help="use web-platform.localhost so subdomains share a registrable domain")
     parser.add_argument("--focused", action="store_true",
                         help="model a foreground window with keyboard focus in trust-headless")
+    parser.add_argument("--allow-autoplay", action="store_true",
+                        help="allow silent playback without changing user activation in media tests")
     parser.add_argument("--allow-popups", action="store_true",
                         help="allow bounded auxiliary headless windows for window.open tests")
     parser.add_argument("--console-report", action="store_true",

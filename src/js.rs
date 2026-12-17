@@ -295,6 +295,9 @@ pub struct TraversableState {
     /// transient activation requirement. Headless tests can explicitly
     /// allow a bounded number of new contexts in a browsing context group.
     pub popup_allowance: u8,
+    /// HTML #allowed-to-play and Web Audio #allowed-to-start. The
+    /// headless frontend can explicitly opt into silent playback.
+    pub allow_autoplay: bool,
     /// The traversable's storage shed (`new_storage_shed`), which holds its
     /// sessionStorage across its Documents.
     pub storage_shed: u64,
@@ -315,6 +318,7 @@ impl TraversableState {
         was_discarded: false,
         new_traversables: false,
         popup_allowance: 0,
+        allow_autoplay: false,
         storage_shed: 0,
         audio_muted: false,
     };

@@ -28083,7 +28083,7 @@ fn main_window_config(
     let origin =
         service_client.map_or_else(|| response_url.origin(), |client| client.client().origin());
     format!(
-        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, popupAllowance: {}, storageShed: {}, audioMuted: {} }};",
+        "globalThis.__trust_cfg = {{ url: {}, environmentOrigin: {}, cookieOpaque: {}, referrer: {}, ua: {}, navigatorMode: {}, platform: {}, language: {}, languages: [{}, {}], width: {}, height: {}, devicePixelRatio: {}, hardwareConcurrency: {}, globalPrivacyControl: {}, secureContext: {}, frameTrace: {}, challengeMessageTrace: {}, navigationTiming: {}, lastModified: {}, fullscreenSupported: {}, inlineMedia: {}, allowAutoplay: {}, hidden: {}, systemFocus: {}, wasDiscarded: {}, newTraversables: {}, popupAllowance: {}, storageShed: {}, audioMuted: {} }};",
         json_string(response_url.as_str()),
         json_string(&if sandbox.contains(Sandbox::ORIGIN) {
             "null".to_string()
@@ -28115,6 +28115,7 @@ fn main_window_config(
         last_modified.map_or_else(|| String::from("null"), |time| time.to_string()),
         fullscreen_supported,
         inline_media,
+        traversable.allow_autoplay,
         traversable.hidden,
         traversable.focused,
         traversable.was_discarded,
@@ -28658,6 +28659,7 @@ fn host_create_window_realm<'s>(
             "challengeMessageTrace",
             "fullscreenSupported",
             "inlineMedia",
+            "allowAutoplay",
             "newTraversables",
             "popupAllowance",
             "storageShed",
@@ -28941,6 +28943,7 @@ fn host_create_auxiliary_traversable<'s>(
             "challengeMessageTrace",
             "fullscreenSupported",
             "inlineMedia",
+            "allowAutoplay",
             "newTraversables",
             "popupAllowance",
             "systemFocus",

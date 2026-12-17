@@ -13355,6 +13355,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // model of #timed-text-tracks and WebVTT's VTTCue/VTTRegion (local
     // w3c/webvtt@0648025) behave as specified around that state either way.
     const inlineMedia = cfg.inlineMedia === true;
+    // Playback preference only. The user activation API and other
+    // activation-gated features retain their ordinary behavior.
+    const allowAutoplay = cfg.allowAutoplay === true;
     const mediaStates = new WeakMap(), mediaErrors = new WeakMap();
     const mediaErrorToken = {}, mediaToken = {};
     // Player id -> element, for host reports.
@@ -13525,6 +13528,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // sticky activation; muted (or silent) media may always play.
     function allowedToPlay(element, state) {
         if (!inlineMedia) return false;
+        if (allowAutoplay) return true;
         if (mediaMuted(element, state) || state.volume === 0) return true;
         if (state.readyState >= HAVE_METADATA && !state.mediaTracks.some(track => track.kind === "audio")) return true;
         // Sticky activation of the element's relevant global object.
@@ -18342,9 +18346,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             state.reported = value;
             queue(() => fire(context, "statechange"));
         }
-        // #allowed-to-start: like Firefox, the Window needs sticky activation.
+        // Web Audio #allowed-to-start. Default to sticky activation
+        // unless the frontend explicitly allows automatic playback.
         function allowedToStart() {
-            return currentTime() >= topWindowState.lastActivation;
+            return allowAutoplay || currentTime() >= topWindowState.lastActivation;
         }
         // Sending a control message to start processing (#AudioContext
         // constructor, #context-resume): the rendering thread acquires the
