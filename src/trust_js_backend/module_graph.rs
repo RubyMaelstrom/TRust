@@ -87,10 +87,7 @@ impl Started {
         } = self;
         let response = fetch.await.map_err(|_| ModuleFailure::Fetch)?;
         if let Some(guard) = guard
-            && response
-                .url_list
-                .last()
-                .is_some_and(|url| !guard.permits(url, &key.0 != url))
+            && !guard.permits_url_list(&response.url_list)
         {
             return Err(ModuleFailure::Fetch);
         }
@@ -275,7 +272,7 @@ impl Loader {
             integrity,
         } = request;
         let (url, kind) = &key;
-        let guard = policy.check(url, &integrity)?;
+        let guard = policy.check_module(url, &integrity, kind.as_deref())?;
         let cache = &self.network.cache;
         let handle = &self.network.handle;
         let context = self.env.module_context.ok_or(ModuleFailure::Fetch)?;

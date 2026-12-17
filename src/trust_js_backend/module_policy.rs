@@ -141,6 +141,50 @@ impl Fetch {
         }
     }
 
+    /// HTML #fetch-destination-from-module-type and CSP3
+    /// #effective-directive-for-a-request. The initiator remains script,
+    /// but the selected module type determines its fetch destination.
+    pub fn check_module(
+        &self,
+        url: &Url,
+        integrity: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<Arc<RequestPolicy>>, ModuleFailure> {
+        use crate::http::script_policy::{Directive, Reporter};
+        let directive = match kind {
+            Some("css") => Directive::Style,
+            Some("json" | "text") => Directive::Connect,
+            _ => return self.check(url, integrity),
+        };
+        let Some(p) = &self.policies else {
+            return Ok(None);
+        };
+        let context = p.context;
+        let report = p.events.clone().map(|events| -> Reporter {
+            Arc::new(move |url, directive, policy| {
+                let _ = events.send(TrustJsHostTask::ResourceViolation {
+                    context,
+                    url: url.to_owned(),
+                    directive: directive.name(),
+                    policy: policy.clone(),
+                });
+            })
+        });
+        let guard = RequestPolicy::resource(
+            p.origin.clone(),
+            &p.lists,
+            directive,
+            &self.options.nonce,
+            url.as_str(),
+            report,
+        )
+        .map(Arc::new);
+        if guard.as_ref().is_some_and(|p| !p.permits(url, false)) {
+            return Err(ModuleFailure::Fetch);
+        }
+        Ok(guard)
+    }
+
     // CSP3 #script-pre-request. Start with the result of import-map
     // resolution. Nonces and integrity can bypass URL matching for one
     // directive without bypassing any other policy or SRI verification.

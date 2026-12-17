@@ -27004,6 +27004,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         removeRule(index = 0) { this.deleteRule(index); }
         get [Symbol.toStringTag]() { return "CSSStyleSheet"; }
     }
+    // HTML #creating-a-css-module-script and CSSOM
+    // #dom-cssstylesheet-replacesync. Use the realm's original constructor
+    // and internal rule replacement, independent of author replacements.
+    // An empty Web IDL dictionary has no inherited options.
+    const applySheetRules = Reflect.apply;
+    trust.createModuleSheet = function (source) {
+        const sheet = new CSSStyleSheet({__proto__: null});
+        applySheetRules(sheetReplace, sheet, [source]);
+        return sheet;
+    };
     // HTML #update-a-style-block and #link-type-stylesheet "create a CSS
     // style sheet": `source` is the host's [version, text, location,
     // origin-clean, base] record. Media, title and disabled refer to the

@@ -45,7 +45,7 @@ impl Directive {
             "style" => Self::Style,
             "font" => Self::Font,
             "audio" | "video" | "track" => Self::Media,
-            "" => Self::Connect,
+            "" | "json" | "text" => Self::Connect,
             _ => return None,
         })
     }

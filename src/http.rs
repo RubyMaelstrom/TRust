@@ -7795,8 +7795,10 @@ pub(crate) fn is_json_mime_type(content_type: &str) -> bool {
 }
 
 /// HTML "fetch a single module script" for an import whose `type` attribute is `module_type`
-/// (None for a JavaScript module): an OK response with a JavaScript MIME type, or a JSON MIME
-/// type for `type: "json"`. Other module types (CSS module scripts) are not supported.
+/// (None for a JavaScript module). HTML #fetch-a-single-module-script
+/// (c4aab9ee4477) checks the actual MIME essence for CSS and JSON.
+/// Text modules accept every successful response, with UTF-8 decoding
+/// independently of any charset parameter.
 pub(crate) fn module_response_allowed(
     status: u16,
     content_type: &str,
@@ -7805,7 +7807,11 @@ pub(crate) fn module_response_allowed(
     (200..300).contains(&status)
         && match module_type {
             None => is_javascript_mime_type(content_type),
-            Some("json") => is_json_mime_type(content_type),
+            Some("json") => crate::document_encoding::extract_mime_type(content_type)
+                .is_some_and(|(mime, _)| is_json_mime_type(&mime)),
+            Some("css") => crate::document_encoding::extract_mime_type(content_type)
+                .is_some_and(|(mime, _)| mime == "text/css"),
+            Some("text") => true,
             Some(_) => false,
         }
 }
@@ -17981,7 +17987,21 @@ mod tests {
             "application/json",
             Some("json")
         ));
-        assert!(!module_response_allowed(200, "text/css", Some("css")));
+        assert!(module_response_allowed(200, "text/css", Some("css")));
+        assert!(module_response_allowed(
+            200,
+            "TEXT/CSS; charset=latin1",
+            Some("css")
+        ));
+        assert!(!module_response_allowed(200, "text/cssx", Some("css")));
+        assert!(!module_response_allowed(200, "text/plain", Some("css")));
+        assert!(module_response_allowed(
+            200,
+            "application/javascript",
+            Some("text")
+        ));
+        assert!(module_response_allowed(200, "", Some("text")));
+        assert!(!module_response_allowed(404, "text/plain", Some("text")));
 
         assert!(!stylesheet_response_allowed(200, "text/plain", &[], false));
         assert!(!stylesheet_response_allowed(

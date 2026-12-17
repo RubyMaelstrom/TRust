@@ -2414,6 +2414,11 @@ impl HostState {
 
     fn configure_module_loading(&mut self, engine: &mut trust_js::Engine) {
         engine.set_import_meta_resolver(prepare_import_meta_resolver);
+        if self.worker_self.is_none() && self.service_scope.is_none() {
+            engine.set_synthetic_module_factory("css", |ctx, _, args| {
+                host_call_trust(ctx, "createModuleSheet", args)
+            });
+        }
         engine.set_string_compilation_hooks(host_eval_text, host_check_compilation);
         engine.set_import_base(self.base.as_str());
         if self.service_scope.is_some() {
@@ -22107,6 +22112,94 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test]
+        async fn typed_modules_share_stylesheets_and_export_text_without_executing_it() {
+            // HTML #creating-a-css-module-script, #creating-a-text-module-script,
+            // CSSOM #dom-cssstylesheet-replacesync. Both import forms share a
+            // single mutable constructable sheet. Its default export comes
+            // from the relevant realm, not properties of the Window.
+            let html = r##"<!doctype html><body>
+                <output id=out>pending</output>
+                <script>
+                    const OriginalSheet=CSSStyleSheet;
+                    window.CSSStyleSheet=function(){throw Error("replaced")};
+                    OriginalSheet.prototype.replaceSync=()=>{throw Error("replaced")};
+                </script>
+                <script type="module">
+                  import sheet from "data:text/css,@import%20'bad';output%7Bcolor:green%7D" with {type:"css"};
+                  import plain from "data:text/javascript,throw%2012" with {type:"text"};
+                  const again=await import("data:text/css,@import%20'bad';output%7Bcolor:green%7D",{with:{type:"css"}});
+                  const json=await import("data:application/json,%7B%22n%22:4%7D",{with:{type:"text"}});
+                  const wrong=await import("data:text/html,plain",{with:{type:"css"}}).then(()=>"bad",e=>e.name);
+                  document.adoptedStyleSheets=[sheet];
+                  const view=document.querySelector("output");
+                  const before=getComputedStyle(view).color;
+                  again.default.cssRules[0].style.color="red";
+                  view.textContent=[sheet instanceof OriginalSheet,sheet===again.default,Object.keys(again),
+                    sheet.cssRules.length,before,getComputedStyle(view).color,plain,JSON.parse(json.default).n,wrong].join("|");
+                </script>"##;
+            let mut env = PageEnv::bare(DEFAULT_URL);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_owned(), env);
+            let mut last = String::new();
+            let result=tokio::time::timeout(Duration::from_secs(15),async{
+                loop{
+                    match events.recv().await {
+                        Some(PageEvt::Updated{html,outcome}|PageEvt::Static{html,outcome})=>{
+                            assert!(outcome.errors.is_empty(),"{:?}",outcome.errors);
+                            last=html;
+                            if last.contains("true|true|default|1|rgb(0, 128, 0)|rgb(255, 0, 0)|throw 12|4|TypeError"){break;}
+                        }
+                        Some(PageEvt::Trouble(errors))=>panic!("{errors:?}"),
+                        Some(_)=>{},
+                        None=>panic!("missing CSS module: {last}")
+                    }
+                }
+            }).await;
+            assert!(result.is_ok(), "{last}");
+        }
+
+        #[tokio::test]
+        async fn typed_module_requests_select_style_and_connect_policy() {
+            // CSP3 #effective-directive-for-a-request, HTML
+            // #fetch-destination-from-module-type. No resource reaches
+            // the server even though script-src permits all these URLs.
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("text/css".into(), String::new(), b"body{}".to_vec())
+            })
+            .await;
+            let html = r#"<!doctype html><meta http-equiv="Content-Security-Policy"
+                content="script-src 'self' 'unsafe-inline'; style-src 'none'; connect-src 'none'">
+                <body><output></output><script>
+                const seen=[];
+                function save(s){seen.push(s);document.querySelector("output").textContent=seen.sort().join("|")}
+                document.addEventListener("securitypolicyviolation",e=>save(e.effectiveDirective));
+                for(const type of ["css","text","json"]){
+                    import("./resource."+type,{with:{type}}).then(()=>save("BAD"),e=>save(type+":"+e.name));
+                }
+                </script>"#;
+            let mut env = PageEnv::bare(&server.base);
+            env.net = Some(tokio::runtime::Handle::current());
+            let (_handle, mut events) = spawn_page(html.to_owned(), env);
+            let mut last = String::new();
+            let result=tokio::time::timeout(Duration::from_secs(15),async{
+                loop{
+                    match events.recv().await {
+                        Some(PageEvt::Updated{html,outcome}|PageEvt::Static{html,outcome})=>{
+                            assert!(outcome.errors.is_empty(),"{:?}",outcome.errors);
+                            last=html;
+                            if last.contains("connect-src|connect-src|css:TypeError|json:TypeError|style-src-elem|text:TypeError"){break;}
+                        }
+                        Some(PageEvt::Trouble(errors))=>panic!("{errors:?}"),
+                        Some(_)=>{},
+                        None=>panic!("missing policy event: {last}")
+                    }
+                }
+            }).await;
+            assert!(result.is_ok(), "{last}");
+            assert!(server.log.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
         async fn json_module_imports_require_a_json_mime_type() {
             // HTML #fetch-a-single-module-script: an import with `type: "json"` needs a JSON MIME
             // type and becomes a synthetic module whose default export is the parsed value; a
@@ -32146,6 +32239,12 @@ fn eval_trust_js_worker_module(
         request_url.as_str(),
         (&script.url != request_url).then_some(script.url.as_str()),
         move |specifier, referrer, module_type| {
+            // HTML #module-type-allowed: CSSStyleSheet is not exposed
+            // in a worker. Reject before resolving or fetching its URL.
+            if module_type == Some("css") {
+                loader_missing.store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
             let loaded = module_dependency_loader(
                 &loader_page,
                 &cookie_context,
@@ -33281,7 +33380,7 @@ fn queue_dynamic_module_load(
         let url = map.resolve(specifier, &base)?;
         let integrity = map.integrity(&url).to_owned();
         drop(map);
-        policy.check(&url, &integrity).ok()?;
+        policy.check_module(&url, &integrity, module_type).ok()?;
         let loaded = match url.scheme() {
             "data" => data_dynamic_module_result(&url, module_type).filter(|_| {
                 crate::img::decode_data_url(url.as_str())
