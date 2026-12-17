@@ -259,14 +259,14 @@ fn a_video_loads_plays_and_ends() {
         &mut tasks,
         "log.includes('canplaythrough')",
     );
-    // Inserting the element ran the resource selection algorithm, so the
-    // load algorithm the src attribute runs empties it; the volumechange
-    // task queued before it is discarded with the element's other pending
+    // Bare insertion leaves NETWORK_EMPTY. The first src change has no
+    // old resource to empty. The volumechange task queued before the
+    // load is discarded with the element's other pending
     // tasks (#media-element-load-algorithm). The suspend event is the
     // resource being completely fetched, whenever that happens.
     assert_eq!(
         string_value(&mut engine, "log.filter(t => t !== 'suspend').join('|')"),
-        "emptied|loadstart|durationchange|resize|loadedmetadata|loadeddata|canplay|canplaythrough"
+        "loadstart|durationchange|resize|loadedmetadata|loadeddata|canplay|canplaythrough"
     );
     assert_eq!(string_value(&mut engine, "v.readyState"), "4");
     assert_eq!(

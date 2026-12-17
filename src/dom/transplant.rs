@@ -551,7 +551,10 @@ mod tests {
         // Work still owed to them.
         assert_eq!(into.take_scroll_changes(), [(scroller, 5.0, 0.0)]);
         assert!(into.created_images.iter().any(|&(node, _)| node == image));
-        assert_eq!(into.take_track_changes(), [(track, video, true)]);
+        assert_eq!(
+            into.take_track_changes(),
+            [(track, video, super::super::media_tracks::Change::AddTrack)]
+        );
         assert!(!source.has_track_changes());
         // The child navigable's Document stays, detached and retained.
         assert!(source.is_valid(child_document));

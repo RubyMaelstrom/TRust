@@ -139,6 +139,7 @@ impl Dom {
         // A track element's parent changes in a move too (HTML
         // #sourcing-out-of-band-text-tracks is not limited to insertion and
         // removal).
+        self.media_child_left(old_parent, node, prev, old_parent == new_parent);
         self.note_track_parent_change(old_parent, node, false);
         // Steps 18–19: append, or insert before the reference child.
         let previous = match child {

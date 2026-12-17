@@ -77,7 +77,7 @@ mod input;
 mod invalidation;
 pub(crate) mod mathml;
 pub(crate) mod media;
-mod media_tracks;
+pub(crate) mod media_tracks;
 mod microdata;
 mod paint_journal;
 mod parallel_match;
@@ -5517,6 +5517,7 @@ impl Dom {
             self.select_tree_changed(id, select::Change::Remove);
             self.child_collection_changed(parent, id, false);
             self.note_picture_child_change(parent, id);
+            self.media_child_left(parent, id, prev, false);
             self.note_track_parent_change(parent, id, false);
             self.reset_auto_content_subtree_observations(id);
             self.clear_top_layer_disconnected();
@@ -5628,6 +5629,7 @@ impl Dom {
             self.radio_tree_changed(id);
             self.select_tree_changed(id, select::Change::Remove);
             self.child_collection_changed(parent, id, false);
+            self.media_child_left(parent, id, previous, false);
             self.note_track_parent_change(parent, id, false);
         }
     }
@@ -5844,6 +5846,7 @@ impl Dom {
             {
                 detached_controls.push(child);
             }
+            self.media_child_left(parent, child, None, false);
             self.note_track_parent_change(parent, child, false);
             self.clear_focus_in_subtree(child);
             self.reset_auto_content_subtree_observations(child);
@@ -15135,6 +15138,7 @@ impl Dom {
         let copy = self.new_node(data);
         if !inert {
             self.note_created_image(copy);
+            self.note_created_media(copy);
         }
         if matches!(self.nodes[id].data, NodeData::Document) {
             self.nodes[copy].owner_document = copy;
@@ -15648,6 +15652,7 @@ impl Dom {
         }
         if !inert {
             self.note_created_image(copy);
+            self.note_created_media(copy);
         }
         if let Some(sc) = src_content {
             let frag = self.new_template_contents();

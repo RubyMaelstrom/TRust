@@ -17399,6 +17399,41 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn media_children_delay_load_and_resume_after_a_same_parent_move() {
+            // HTML #concept-media-load-algorithm. Blank insertion and a
+            // foreign source leave the media element in NETWORK_EMPTY.
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            const v=document.createElement("video"), log=[];
+            document.body.append(v);
+            log.push(v.networkState);
+            v.append(document.createElementNS("urn:other","source"));
+            log.push(v.networkState);
+            const a=document.createElement("source"), b=document.createElement("source");
+            a.onerror=()=>log.push("a");
+            b.onerror=()=>log.push("b");
+            v.onloadstart=()=>log.push("start");
+            v.append(a,b);
+            log.push(v.networkState);
+            addEventListener("load",()=>{
+                log.push("load",v.networkState);
+                a.onerror=()=>{
+                    log.push("again",v.networkState);
+                    document.querySelector("output").textContent="done"+" "+log.join(",");
+                };
+                v.moveBefore(a,null);
+            });
+            </script>"#;
+            let mut env = PageEnv::bare("http://127.0.0.1/doc");
+            env.net = Some(tokio::runtime::Handle::current());
+            env.terminal_presentation = false;
+            assert_eq!(
+                page_result(html, env).await,
+                "0,0,3,start,a,b,load,3,again,3"
+            );
+        }
+
+        #[tokio::test]
         async fn media_request_policy_covers_elements_local_sources_and_tracks() {
             // CSP3 #media-src-pre-request. A text track uses media-src,
             // including on a document that cannot make connect requests.
@@ -22900,6 +22935,7 @@ host_functions! {
     ("__dom_slot_check", 2, guarded_slot_check, [0]),
     ("__dom_slot_signals", 1, host_slot_signals, []),
     ("__dom_track_changes", 0, host_track_changes, []),
+    ("__dom_media_candidate",2,guarded_media_candidate,[0]),
     ("__dom_details_changes", 1, guarded_details_changes, [0]),
     ("__dom_autofocus", 2, host_autofocus, [1]),
     ("__dom_editable_model", 5, guarded_editable_model, [0, 1, 3]),
@@ -24408,6 +24444,7 @@ node_access_guards! {
     guarded_document_named_items = host_document_named_items, [0], Invalidate;
     guarded_doc_element = host_doc_element, [0], Invalidate;
     guarded_details_changes = host_details_changes, [0], Invalidate;
+    guarded_media_candidate = host_media_candidate, [0], Invalidate;
     guarded_pi_target = host_pi_target, [0], Invalidate;
     guarded_css_sheet = host_css_sheet, [0], Invalidate;
     guarded_image_current_src = host_image_current_src, [0], Invalidate;
@@ -37029,6 +37066,37 @@ fn host_details_changes<'s>(
     Ok(ctx.make_array(items))
 }
 
+/// HTML #concept-media-load-algorithm. Resolve the next candidate
+/// against the arena's live child-list position without consulting
+/// author-overridable sibling or attribute wrappers.
+fn host_media_candidate<'s>(
+    ctx: &mut Ctx<'s>,
+    _this: Value<'s>,
+    args: &[Value<'s>],
+) -> Result<Value<'s>, Value<'s>> {
+    let handle = host_dom(ctx);
+    let mut dom = handle.borrow_mut();
+    let Some(media) = host_arg_node(&dom, args, 0).filter(|&node| dom.is_media_element(node))
+    else {
+        return Ok(Value::Null);
+    };
+    let Some(op) = args.get(1).and_then(Value::as_text) else {
+        return Ok(Value::Null);
+    };
+    let node = match op.as_ref() {
+        "next" => dom.next_media_candidate(media, false),
+        "first" => dom.next_media_candidate(media, true),
+        "current" => dom.media_candidate(media),
+        "more" => return Ok(Value::Bool(dom.after_media_pointer(media).is_some())),
+        "reset" => {
+            dom.reset_media_cursor(media);
+            None
+        }
+        _ => None,
+    };
+    Ok(node.map_or(Value::Null, |n| Value::Num(n as f64)))
+}
+
 fn host_track_changes<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -37061,13 +37129,13 @@ fn host_track_changes<'s>(
     }
     let mut values = Vec::with_capacity(taken.len() * 3);
     let mut ids = Vec::with_capacity(taken.len() * 2);
-    for (track, media, entered) in taken {
+    for (child, media, change) in taken {
         values.extend([
-            Value::Num(track as f64),
+            Value::Num(child as f64),
             Value::Num(media as f64),
-            Value::Num(if entered { 1.0 } else { 0.0 }),
+            Value::Num(f64::from(change as u8)),
         ]);
-        ids.extend([track, media]);
+        ids.extend([child, media]);
     }
     let array = ctx.make_array(values);
     retain_dom_owner(ctx, &array, ids, DomGcOwnerKind::IdArray);
@@ -38802,7 +38870,7 @@ fn host_has_frames<'s>(
 /// 1 a live Range may exist, 2 the node's subtree holds a listener-bearing node (see
 /// `host_listener_subtree`), 4 the parent can change slot assignment (see `host_slot_scope`), and
 /// 8/16/32 the node is a `script`, `link` or `base` element, 64 form-state controls, and 128 a
-/// track element parent change is journaled. One crossing replaces a query per step for the
+/// media child change is journaled. One crossing replaces a query per step for the
 /// common insertion. An unknown node or parent answers every bit.
 fn host_insertion_effects<'s>(
     ctx: &mut Ctx<'s>,
@@ -38822,7 +38890,7 @@ fn host_insertion_effects<'s>(
     if state.live_ranges.may_have_ranges() {
         effects |= 1;
     }
-    // HTML #sourcing-out-of-band-text-tracks: a track element parent change
+    // HTML #sourcing-out-of-band-text-tracks and #concept-media-load-algorithm: a media child change
     // awaits the platform (see `host_track_changes`).
     if dom.has_track_changes() {
         effects |= 128;
@@ -38850,26 +38918,13 @@ fn host_insertion_effects<'s>(
             };
         }
     }
-    // HTML #media-elements: a media element inserted into a document runs
-    // its resource selection algorithm when its networkState is
-    // NETWORK_EMPTY, and a source element inserted into a media element can
-    // resume one waiting for a candidate.
-    if dom.inline_media()
-        && ((dom.tag_name(node) == Some("source")
-            && matches!(dom.tag_name(parent), Some("video" | "audio")))
-            || std::iter::once(node)
-                .chain(dom.descendants(node))
-                .any(|id| matches!(dom.tag_name(id), Some("video" | "audio"))))
-    {
-        effects |= 256;
-    }
     Ok(Value::Num(effects as f64))
 }
 
 /// Which of DOM #concept-node-remove's remaining steps can have an effect once the arena removed
 /// `node` (argument 0) from `parent` (argument 1): 1 the node's subtree holds a navigable container
 /// (see `host_has_frames`), 2 a listener-bearing node, 4 the parent can change slot assignment,
-/// 8 form-state controls, and 16 a track element parent change is journaled. An unknown node or
+/// 8 form-state controls, and 16 a media child change is journaled. An unknown node or
 /// parent answers every bit.
 fn host_removal_effects<'s>(
     ctx: &mut Ctx<'s>,
@@ -59049,7 +59104,7 @@ mod tests {
     #[test]
     fn trust_js_registry_is_a_unique_arity_checked_subset_of_the_host_boundary() {
         let canonical: Vec<_> = crate::js::host_boundary_signatures().collect();
-        assert_eq!(canonical.len(), 331, "canonical host boundary changed");
+        assert_eq!(canonical.len(), 332, "canonical host boundary changed");
         assert_eq!(
             canonical
                 .iter()

@@ -6513,7 +6513,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             // HTML #the-end: the load event also waits for eager image
             // fetches (#delay-the-load-event), including script-started ones.
-            whenImageLoadsSettle(function () {
+            whenElementLoadsSettle(function () {
                 imagesDone = true;
                 maybeFinishLoad();
             });
@@ -10264,7 +10264,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // runs: only internal bookkeeping precedes the last of them.
     const INSERT_RANGES = 1, INSERT_LISTENERS = 2, INSERT_SLOTS = 4,
         INSERT_SCRIPT = 8, INSERT_LINK = 16, INSERT_BASE = 32, INSERT_FORM_STATE = 64, INSERT_TRACK = 128,
-        INSERT_MEDIA = 256, INSERT_DETAILS = 512;
+        INSERT_DETAILS = 512;
     function insertedNodeSteps(parent, node, oldParent, oldIndex, silent = false) {
         const id = nodeIds.get(node);
         const effects = __dom_insertion_effects(id, nodeIds.get(parent));
@@ -10280,7 +10280,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // HTML #sourcing-out-of-band-text-tracks: a track element's parent
         // changed (its old parent's removal included).
         if (effects & INSERT_TRACK) processTrackChanges();
-        if (effects & INSERT_MEDIA) mediaSubtreeInserted(parent, node);
         if (oldParent && oldParent !== parent) scriptChildrenChanged(oldParent);
         scriptChildrenChanged(parent);
         // HTML's script, link and base post-connection steps, for each such
@@ -13408,7 +13407,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 player: -1, readyState: HAVE_NOTHING, paused: true, seeking: false, ended: false,
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
-                candidate: null, pointer: null, waitingForSource: false, delaying: false,
+                candidate: null, waitingForSource: false, delaying: false, loadStartPending: false,
                 timeCache: null, controlsUntil: 0, controlsKey: "",
                 // The resource fetch waiting for the user to request it
                 // (preload none): {queued} until its tasks ran, with
@@ -13661,27 +13660,38 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         updateControls(target, state);
     }
 
+    // HTML #media-element-load-algorithm. A single element can change
+    // candidates or restart a load while its delay flag is already set.
+    function setMediaDelay(state, delaying) {
+        if (state.delaying === delaying) return;
+        state.delaying = delaying;
+        if (delaying) elementLoadDelays++;
+        else releaseElementLoadDelay();
+    }
     // #concept-media-load-algorithm (the resource selection algorithm).
     function selectMediaResource(element, state) {
         const generation = state.generation;
         state.network = NETWORK_NO_SOURCE;
         setShowPoster(element, state, true);
-        state.delaying = true;
+        state.loadStartPending = false;
         // Await a stable state. Reuse the private, captured microtask primitive,
         // which is initialized before any author script can invoke this path.
         imageMicrotask(function () {
             if (state.generation !== generation) return;
             if (!state.blockedOnParser) populatePendingTextTracks(element, state);
-            const src = element.getAttribute("src");
-            const firstSource = state.provider === null && src === null
-                ? Array.from(element.children).find(e => e.localName === "source") || null : null;
+            setMediaDelay(state, !willLazyLoad(element));
+            const id = nodeIds.get(element);
+            const src = contentAttribute(id, "src");
+            const first = state.provider === null && src === null ? __dom_media_candidate(id, "first") : null;
+            const firstSource = first === null ? null : wrap(first);
             if (state.provider === null && src === null && firstSource === null) {
                 state.network = NETWORK_EMPTY;
-                state.delaying = false;
+                setMediaDelay(state, false);
                 return;
             }
             state.network = NETWORK_LOADING;
-            queueMediaEvent(element, state, generation, "loadstart");
+            state.loadStartPending = true;
+            queueMediaEvent(element, state, generation, "loadstart", function () { state.loadStartPending = false; });
             if (state.provider !== null) {
                 state.currentSrc = "";
                 fetchMediaResource(element, state, null, state.provider, null);
@@ -13702,66 +13712,69 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // Mode children: process candidate (#concept-media-load-algorithm).
     function processCandidate(element, state) {
-        const candidate = state.candidate;
+        const candidate = state.candidate, id = nodeIds.get(candidate);
         const failed = () => failedWithElements(element, state, candidate);
-        const src = candidate.getAttribute("src");
+        const src = contentAttribute(id, "src");
         if (src === null || src === "") return failed();
         // The media attribute against the environment (Media Queries 4),
         // through the internal evaluator rather than author-replaceable
         // `matchMedia`.
-        const media = candidate.getAttribute("media");
+        const media = contentAttribute(id, "media");
         if (media !== null && !__match_media(media, windowViewportDimension("width"),
             windowViewportDimension("height"), screenDimension("width"), screenDimension("height"))) return failed();
         const url = encodingParseForNode(src, candidate);
         if (!url) return failed();
-        const type = candidate.getAttribute("type");
+        const type = contentAttribute(id, "type");
         if (type !== null && canPlay(type) === "") return failed();
         state.currentSrc = url[0];
         fetchMediaResource(element, state, url[0], null, candidate, type);
     }
-    // "Failed with elements": the candidate's error event, then the next
-    // source child after it, or wait for one to be inserted.
+    // HTML #concept-media-load-algorithm, mode children. The arena
+    // maintains the position between adjacent nodes even while fetch
+    // is pending. Removing a candidate drops its error target but does
+    // not turn this into a failure of the media element itself.
     function failedWithElements(element, state, candidate) {
         const generation = state.generation;
-        queueMediaEvent(candidate, state, generation, "error");
+        if (__dom_media_candidate(nodeIds.get(element), "current") === nodeIds.get(candidate))
+            queueMediaEvent(candidate, state, generation, "error");
+        state.candidate = null;
         if (!inlineMedia) rememberMediaFailure(nodeIds.get(element), true);
         imageMicrotask(function () {
             if (state.generation !== generation) return;
             forgetMediaTracks(element, state);
-            let next = candidate.parentNode === element ? candidate.nextElementSibling : null;
-            while (next !== null && next.localName !== "source") next = next.nextElementSibling;
-            if (next !== null) {
-                state.candidate = next;
-                processCandidate(element, state);
-                return;
-            }
-            // Waiting: a later source child resumes the search.
-            state.network = NETWORK_NO_SOURCE;
-            setShowPoster(element, state, true);
-            state.waitingForSource = candidate;
-            queueMediaTask(element, state, () => { state.delaying = false; });
+            nextMediaCandidate(element, state);
         });
     }
-    // A source element was inserted into a media element waiting for one.
-    function mediaSourceInserted(element, source) {
-        const state = mediaState(element);
-        if (state.network === NETWORK_EMPTY) {
-            selectMediaResource(element, state);
+    function nextMediaCandidate(element, state) {
+        const next = __dom_media_candidate(nodeIds.get(element), "next");
+        if (next !== null) {
+            state.candidate = wrap(next);
+            processCandidate(element, state);
             return;
         }
-        if (!state.waitingForSource) return;
-        const previous = state.waitingForSource;
-        // The pointer sits after the last candidate tried: only a source
-        // after it in the child list resumes the search.
-        if (previous.parentNode === element && !(previous.compareDocumentPosition(source) & 4)) return;
+        state.network = NETWORK_NO_SOURCE;
+        setShowPoster(element, state, true);
+        state.waitingForSource = true;
+        queueMediaTask(element, state, function () {
+            if (state.waitingForSource) setMediaDelay(state, false);
+        });
+    }
+    // A source was inserted or moved, a media element was created with
+    // src, or the first node past a waiting search position appeared.
+    function mediaChildChanged(element, kind) {
+        const state = mediaState(element);
+        if (state.network === NETWORK_EMPTY) {
+            if (kind !== 4) selectMediaResource(element, state);
+            return;
+        }
+        if (!state.waitingForSource || !__dom_media_candidate(nodeIds.get(element), "more")) return;
         state.waitingForSource = false;
         const generation = state.generation;
         imageMicrotask(function () {
             if (state.generation !== generation) return;
-            state.delaying = true;
+            setMediaDelay(state, !willLazyLoad(element));
             state.network = NETWORK_LOADING;
-            state.candidate = source;
-            processCandidate(element, state);
+            nextMediaCandidate(element, state);
         });
     }
     function canPlay(type) {
@@ -13780,6 +13793,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 state.error = mediaError(4);
                 state.network = NETWORK_NO_SOURCE;
                 rememberMediaFailure(nodeIds.get(element), true);
+                setMediaDelay(state, false);
             });
             return;
         }
@@ -13819,7 +13833,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         });
         queueMediaTask(element, state, function () {
             if (state.deferredFetch !== fetch) return;
-            state.delaying = false;
+            setMediaDelay(state, false);
             fetch.queued = false;
             if (fetch.requested) resumeDeferredFetch(element, state);
         });
@@ -13841,7 +13855,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // "Wait for the task to be run" before the event counts.
         if (fetch.queued) { fetch.requested = true; return; }
         state.deferredFetch = null;
-        state.delaying = true;
+        setMediaDelay(state, true);
         state.network = NETWORK_LOADING;
         mediaControl(element, state, "start");
     }
@@ -13872,14 +13886,18 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         state.network = NETWORK_NO_SOURCE;
         setShowPoster(element, state, true);
         closePlayer(element, state);
+        const generation = state.generation;
         fireMediaEvent(element, "error");
         rejectPlayPromises(promises, "NotSupportedError", "The element has no supported sources");
-        state.delaying = false;
+        if (state.generation === generation) setMediaDelay(state, false);
     }
     // #media-element-load-algorithm
     function loadMediaElement(element) {
         const state = mediaState(element);
         const generation = ++state.generation;
+        if (state.candidate !== null || state.waitingForSource)
+            __dom_media_candidate(nodeIds.get(element), "reset");
+        state.candidate = null;
         state.textTrackChangePending = false;
         state.pendingTextTracks = [];
         state.pendingReady = null;
@@ -14042,7 +14060,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (previous <= HAVE_METADATA && next >= HAVE_CURRENT_DATA && !state.loadedData) {
             if (previous === HAVE_NOTHING) queueFire(element, state, "loadedmetadata");
             state.loadedData = true;
-            queueFire(element, state, "loadeddata");
+            // #concept-media-load-resource releases the document after
+            // loadeddata. Its handler may have started a different load.
+            const generation = state.generation;
+            queueMediaTask(element, state, function () {
+                fireMediaEvent(element, "loadeddata");
+                if (state.generation === generation) setMediaDelay(state, false);
+            });
         }
         if (previous >= HAVE_FUTURE_DATA && next <= HAVE_CURRENT_DATA) {
             if (!state.paused && !state.ended && state.error === null) {
@@ -14105,6 +14129,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (!element) return;
         const state = mediaState(element);
         if (state.player !== id) return;
+        // Preserve the media element task source's order when a very
+        // fast resource reports progress before the loadstart task ran.
+        if (state.loadStartPending) {
+            queueMediaTask(element, state, () => trust.mediaEvent(id, kind, a, b, c));
+            return;
+        }
         switch (kind) {
         case "metadata": {
             const info = JSON.parse(c);
@@ -14207,7 +14237,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // #fatal-network-error / #media-data-is-corrupted.
             state.error = mediaError(a, b);
             state.network = NETWORK_IDLE;
-            state.delaying = false;
+            setMediaDelay(state, false);
             fireMediaEvent(element, "error");
             return;
         case "network":
@@ -14216,7 +14246,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 fireMediaEvent(element, "progress");
             } else if (a === "suspend" || a === "complete") {
                 if (state.network === NETWORK_LOADING) state.network = NETWORK_IDLE;
-                state.delaying = false;
+                if (a === "suspend") setMediaDelay(state, false);
                 fireMediaEvent(element, "suspend");
             } else if (a === "stalled") {
                 fireMediaEvent(element, "stalled");
@@ -14224,22 +14254,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             return;
         }
     };
-    // DOM insertion and removal steps for media elements (the platform
-    // reports which insertions and removals involve them).
-    function mediaSubtreeInserted(parent, node) {
-        if (node.localName === "source" && parent instanceof HTMLMediaElement) {
-            mediaSourceInserted(parent, node);
-            return;
-        }
-        const elements = node instanceof HTMLMediaElement ? [node]
-            : typeof node.querySelectorAll === "function" ? Array.from(node.querySelectorAll("video, audio")) : [];
-        for (const element of elements) {
-            const state = mediaState(element);
-            // #media-element-insertion: an element whose networkState is
-            // NETWORK_EMPTY invokes its resource selection algorithm.
-            if (state.network === NETWORK_EMPTY && element.isConnected) selectMediaResource(element, state);
-        }
-    }
+    // DOM removal steps for media elements.
     function mediaSubtreeRemoved(node) {
         const elements = node instanceof HTMLMediaElement ? [node]
             : typeof node.querySelectorAll === "function" ? Array.from(node.querySelectorAll("video, audio")) : [];
@@ -16054,8 +16069,16 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const changes = __dom_track_changes();
         if (changes === null) return;
         for (let i = 0; i + 2 < changes.length; i += 3) {
-            const element = wrap(changes[i]), media = wrap(changes[i + 1]);
-            if (!element || !media) continue;
+            const media = wrap(changes[i + 1]), kind = changes[i + 2];
+            if (!media) continue;
+            // dom::media_tracks::Change preserves the ordering of track
+            // and source mutations, including those made by the parser.
+            if (kind >= 2) {
+                if (inlineMedia) mediaChildChanged(media, kind);
+                continue;
+            }
+            const element = wrap(changes[i]);
+            if (!element) continue;
             const track = trackTextTrack(element);
             const state = mediaState(media), list = textTrackListOf(state);
             publishCaptions(state, true);
@@ -16087,7 +16110,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     trust.parserMediaCreated = function (ids) {
         for (const id of ids) {
             const media = wrap(id);
-            if (media) mediaState(media).blockedOnParser = true;
+            if (!media) continue;
+            const state = mediaState(media);
+            state.blockedOnParser = true;
+            // HTML #location-of-the-media-resource. Creation with src
+            // invokes selection, independent of insertion or closing tag.
+            if (inlineMedia && state.network === NETWORK_EMPTY && contentAttribute(id, "src") !== null)
+                selectMediaResource(media, state);
         }
         processTrackChanges();
     };
@@ -16101,11 +16130,6 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             populatePendingTextTracks(media, state);
             state.blockedOnParser = false;
             resumeAfterTextTracks(media, state);
-            // HTML #media-elements: inserted into a document with networkState
-            // NETWORK_EMPTY, the element runs its resource selection
-            // algorithm; its source children are in place by now.
-            if (inlineMedia && state.network === NETWORK_EMPTY && media.isConnected)
-                selectMediaResource(media, state);
         }
     };
     class HTMLTrackElement extends HTMLElement {
@@ -16222,7 +16246,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (typeof id !== "number" || id < 0) return failure();
         source.element = element;
         state.mediaSource = source;
-        state.delaying = false;
+        setMediaDelay(state, false);
         adoptPlayer(element, state, id, candidate);
         mseQueue(source.object, "sourceopen");
     }
@@ -16270,7 +16294,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // "Interrupted" (network) or "corrupted" (decode).
         state.error = mediaError(error === "network" ? 2 : 3);
         state.network = NETWORK_IDLE;
-        state.delaying = false;
+        setMediaDelay(state, false);
         queueFire(element, state, "error");
     }
     // What the host reports a SourceBuffer's algorithms did: tracks of the
@@ -20965,24 +20989,25 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const parent = image.parentNode;
         return !!parent && htmlElementName(parent) === "picture";
     }
-    // HTML #delay-the-load-event: this Document's eager image fetches delay its
-    // load event until their networking task (the element task below) has run.
-    let imageLoadDelays = 0;
-    const imageLoadIdle = [];
-    function releaseImageLoadDelay() {
-        if (--imageLoadDelays > 0) return;
-        imageLoadDelays = 0;
-        for (const fn of imageLoadIdle.splice(0)) {
-            try { fn(); } catch (e) { trust.errors.push("image load delay: " + ((e && e.message) || e)); }
+    // HTML #delay-the-load-event. Count image and media requests in
+    // this Document, including detached elements and child navigables'
+    // own requests in their respective realms.
+    let elementLoadDelays = 0;
+    const elementLoadIdle = [];
+    function releaseElementLoadDelay() {
+        if (--elementLoadDelays > 0) return;
+        elementLoadDelays = 0;
+        for (const fn of elementLoadIdle.splice(0)) {
+            try { fn(); } catch (e) { trust.errors.push("element load delay: " + ((e && e.message) || e)); }
         }
     }
-    function whenImageLoadsSettle(fn) {
-        if (imageLoadDelays > 0) imageLoadIdle.push(fn); else fn();
+    function whenElementLoadsSettle(fn) {
+        if (elementLoadDelays > 0) elementLoadIdle.push(fn); else fn();
     }
     trust.loadEventDelayed = function () {
         // HTML #delay-the-load-event: also style sheets whose critical
         // subresources are being obtained (#the-style-element).
-        return trust.hasInitialFramesPending() || imageLoadDelays > 0 || styleSheetWaits.size > 0;
+        return trust.hasInitialFramesPending() || elementLoadDelays > 0 || styleSheetWaits.size > 0;
     };
     // HTML #lazy-loading-attributes. This Document's lazy load intersection
     // observer. Its targets resume their requests from a task on the
@@ -21119,7 +21144,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 if (!delayed) return;
                 delayed = false;
                 if (state.releaseDelay === release) state.releaseDelay = null;
-                releaseImageLoadDelay();
+                releaseElementLoadDelay();
             };
             // A newer src assignment supersedes old completions, including
             // failures.
@@ -21162,7 +21187,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const lazy = !environment && willLazyLoad(image);
             const fetchImage = function () {
                 if (state.generation !== generation) return;
-                if (!lazy) { delayed = true; state.releaseDelay = release; imageLoadDelays++; }
+                if (!lazy) { delayed = true; state.releaseDelay = release; elementLoadDelays++; }
                 let request;
                 const navigation = internalsOf(image).mediaDocument;
                 if (navigation) internalsFor(image).mediaDocument = null;
