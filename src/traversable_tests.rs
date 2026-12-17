@@ -863,6 +863,47 @@ async fn an_auxiliary_browsing_context_messages_and_closes_through_its_window_pr
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_origin_parent_opener_is_live_without_leaking_a_document_or_an_expando() {
+    // HTML CrossOriginProperties and #dom-opener. An opaque subframe
+    // can message the opener of its parent through a restricted
+    // WindowProxy. An ordinary replacement property is never consulted.
+    let html = r#"<button id=b>open</button><output id=o></output><script>
+        const out = document.getElementById("o");
+        let popup, disown;
+        const log = [];
+        onmessage = e => {
+            log.push(e.data);
+            if (log.length === 1) {
+                disown.call(popup,null);
+                e.source.postMessage("again","*");
+            } else out.textContent = log.join();
+        };
+        document.getElementById("b").onclick = () => {
+            popup = window.open("", "aux");
+            disown = Object.getOwnPropertyDescriptor(popup,"opener").set;
+            popup.opener = "shadowed";
+            const f = popup.document.createElement("iframe");
+            f.sandbox = "allow-scripts";
+            f.srcdoc = "<script>(" + function() {
+                const peer = parent.opener;
+                let result = "readable";
+                try { void peer.document; } catch (e) { result = e.name; }
+                onmessage = () => peer.postMessage(String(parent.opener === null),"*");
+                peer.postMessage(result,"*");
+            }.toString() + ")()<\/script>";
+            popup.document.body.appendChild(f);
+        };
+        setInterval(() => {}, 1000);
+    </script>"#;
+    let (_page, events, _auxiliaries) =
+        run_group(html, vec![PageCmd::Click(node(html, "b"))], |events, _| {
+            !output(presented(events)).is_empty()
+        })
+        .await;
+    assert_eq!(output(presented(&events)), "SecurityError,true");
+}
+
 #[tokio::test]
 async fn window_open_navigates_a_new_auxiliary_browsing_context_and_returns_null_for_noopener() {
     // HTML #window-open-steps: a URL navigates the new traversable from its

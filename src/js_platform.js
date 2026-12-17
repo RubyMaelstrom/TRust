@@ -36700,13 +36700,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // opener browsing context, unless it was disowned (setting null) or is
     // gone. Any other value replaces the attribute with an ordinary data
     // property.
-    defineWindowAttribute("opener", "any", () => {
+    trust.windowOpener = function () {
         const record = traversableRecord;
         if (!record || navigableRecord.closed || record.disowned) return null;
         const opener = record.opener;
         if (!opener || windowClosed(opener)) return null;
         return windowProxyFor(opener);
-    }, value => {
+    };
+    defineWindowAttribute("opener", "any", trust.windowOpener, value => {
         if (value === null) {
             if (traversableRecord && !navigableRecord.closed) traversableRecord.disowned = true;
             return;
@@ -41511,7 +41512,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                     const control = trustOf(target);
                     return !!(control && typeof control.navigableClosed === "function" && control.navigableClosed());
                 }
-                case "opener": return null;
+                case "opener": {
+                    // HTML CrossOriginGetOwnPropertyHelper runs the
+                    // original IDL getter in the target Window. Never
+                    // consult an author replacement of window.opener.
+                    const control = trustOf(state().window);
+                    return control ? control.windowOpener() : null;
+                }
                 case "length": return state().childCount();
                 case "parent": {
                     const parent = state().parent();
