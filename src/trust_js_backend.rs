@@ -17399,6 +17399,66 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn media_request_policy_covers_elements_local_sources_and_tracks() {
+            // CSP3 #media-src-pre-request. A text track uses media-src,
+            // including on a document that cannot make connect requests.
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "text/vtt".into(),
+                    String::new(),
+                    b"WEBVTT\n\n00:00.000 --> 00:01.000\ntext\n".to_vec(),
+                )
+            })
+            .await;
+            let base = server.base.replace("127.0.0.1", "localhost");
+            let mut env = PageEnv::bare(&format!("{base}/doc"));
+            env.terminal_presentation = false;
+            env.net = Some(tokio::runtime::Handle::current());
+            env.content_policies = crate::http::embedding::ContentPolicy::headers(&[
+                (
+                    "content-security-policy".into(),
+                    format!("media-src {base}/ok.vtt; connect-src 'none'"),
+                ),
+                (
+                    "content-security-policy-report-only".into(),
+                    "media-src 'none'".into(),
+                ),
+            ]);
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <script>
+            const results=[],events=[],media=[];
+            function finish(){
+                if (results.length<5 || events.length<9) return;
+                const entry=performance.getEntriesByType("resource").find(e=>e.name.endsWith("/ok.vtt"));
+                const onlyMedia=events.every(e=>e.effectiveDirective==="media-src" && e.isTrusted);
+                document.querySelector("output").textContent="done"+" "+[results.sort().join(","),events.filter(e=>e.disposition==="enforce").length,onlyMedia,entry?.initiatorType].join("|");
+            }
+            document.addEventListener("securitypolicyviolation",e=>{events.push(e);finish()});
+            function wait(target,name){
+                target.onload=()=>{results.push(name+"-load");finish()};
+                target.onerror=()=>{results.push(name+"-error");finish()};
+            }
+            for(const [name,url] of [["video","/no.webm"],["audio","data:audio/wav,empty"]]){
+                const element=document.createElement(name);
+                media.push(element);wait(element,name);element.src=url;
+            }
+            for (const [name,url] of [["blocked","/no.vtt"],["data","data:text/vtt,WEBVTT%0A"],["allowed","/ok.vtt"]]){
+                const element=document.createElement("video"),t=document.createElement("track");
+                media.push(element);
+                wait(t,name);t.src=url;t.kind="captions";element.append(t);t.track.mode="showing";
+            }
+            </script>"#;
+            let out = page_result(html, env).await;
+            let log = server.log.lock().unwrap();
+            assert_eq!(log.len(), 1, "{log:?}");
+            assert_eq!(log[0].0, "/ok.vtt");
+            assert_eq!(
+                out,
+                "allowed-load,audio-error,blocked-error,data-error,video-error|4|true|track"
+            );
+        }
+
+        #[tokio::test]
         async fn stylesheet_policy_authorizes_each_import_separately_from_the_link_nonce() {
             let server = crate::http::referer_server::Server::start(|path| {
                 let css = match path {
@@ -25970,6 +26030,8 @@ fn resource_initiator<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> &'static str
         "fetch" => "fetch",
         "xmlhttprequest" => "xmlhttprequest",
         "beacon" => "beacon",
+        // HTML #sourcing-out-of-band-text-tracks.
+        "track" => "track",
         // HTML #dom-eventsource: an EventSource request's initiator type.
         "other" => "other",
         _ => "",
@@ -25989,7 +26051,18 @@ fn request_web_options<'s>(
     args: &[Value<'s>],
 ) -> crate::http::WebRequestOptions {
     let context = ctx.host_job_context();
-    let request_policy = if matches!(args.get(17).map(Value::kind), Some(ValueKind::Bool(true))) {
+    // Track requests share the body transport with XHR but retain
+    // their nonempty destination through policy checks and redirects.
+    let request_policy = if matches!(args.get(17).map(Value::kind), Some(ValueKind::Bool(false)))
+        && args
+            .get(7)
+            .and_then(Value::as_text)
+            .is_some_and(|s| s.as_ref() == "track")
+    {
+        args.first()
+            .and_then(Value::as_text)
+            .and_then(|target| resource_policy(ctx, context, "track", target.as_ref(), ""))
+    } else if matches!(args.get(17).map(Value::kind), Some(ValueKind::Bool(true))) {
         ctx.host_mut::<HostState>().and_then(|state| {
             let mut lists = environment_policies(state, context);
             lists.retain(|p| p.has_connection_directive());
@@ -26866,6 +26939,7 @@ fn host_http_fetch_async<'s>(
                 .ok()
                 .is_some_and(|url| crate::http::same_origin_for_host(&origin, &url));
         let cached = if redirect == crate::http::RedirectMode::Follow
+            && !(initiator == "track" && connection.is_some())
             && service_worker_host::fetch::for_context(state, context).is_none()
             && cache_safe_for_policy
             && !cookie_context.cross_site_ancestor
@@ -26907,6 +26981,11 @@ fn host_http_fetch_async<'s>(
             )
             .map(|(_, _, mut request)| {
                 request.web = web;
+                if initiator == "track"
+                    && let Some(metadata) = &mut request.fetch_metadata
+                {
+                    metadata.destination = "track";
+                }
                 request.service_worker =
                     service_worker_host::fetch::for_network_request(state, context);
                 request.cookie_context = Some(cookie_context);
@@ -28949,6 +29028,19 @@ fn host_resource_url<'s>(
         .or_else(|| fallback.filter(|value| !value.trim().is_empty()))
 }
 
+/// The settings context whose Document owns `node`: the request client of its
+/// resource fetches and the global that receives their timing entries.
+fn element_request_context<'s>(ctx: &mut Ctx<'s>, node: usize) -> u64 {
+    let calling = ctx.host_job_context();
+    let state = ctx.host_mut::<HostState>().expect("element host");
+    let dom = state.dom.clone();
+    let dom = dom.borrow();
+    if !dom.is_valid(node) {
+        return calling;
+    }
+    node_window_context(state, &dom, node).unwrap_or(calling)
+}
+
 fn element_request_client_url<'s>(ctx: &mut Ctx<'s>, node: usize) -> url::Url {
     let context = host_call_trust(ctx, "resourceClientContext", &[Value::Num(node as f64)])
         .ok()
@@ -30495,7 +30587,8 @@ fn resource_reporter(
         })
 }
 
-/// Fetch #main-fetch, CSP3 #connect-src-pre-request and WebSockets
+/// Fetch #main-fetch, CSP3 #connect-src-pre-request,
+/// #media-src-pre-request for local schemes, and WebSockets
 /// #concept-websocket-establish. Return only the policies which produced
 /// violations, for the relevant global's policy violation task.
 fn host_connect_policy<'s>(
@@ -30529,10 +30622,26 @@ fn host_connect_policy<'s>(
     let Some(state) = ctx.host_mut::<HostState>() else {
         return Ok(Value::Null);
     };
+    let context = node_window_context(state, &dom, doc).unwrap_or(context);
     let origin = policy_self_origin(state, context);
+    let media = args
+        .get(2)
+        .and_then(Value::as_text)
+        .is_some_and(|s| s.as_ref() == "media-src");
     let violations: Vec<_> = policies
         .iter()
-        .filter(|p| !p.permits_connection(&url, &origin, false))
+        .filter(|p| {
+            if media {
+                !p.permits_resource(
+                    crate::http::script_policy::Directive::Media,
+                    &url,
+                    &origin,
+                    false,
+                )
+            } else {
+                !p.permits_connection(&url, &origin, false)
+            }
+        })
         .collect();
     if violations.is_empty() {
         return Ok(Value::Null);

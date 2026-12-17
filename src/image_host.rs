@@ -208,19 +208,6 @@ pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -
     record
 }
 
-/// The settings context whose Document owns `node`: the request client of its
-/// image fetches and the global that receives their timing entries.
-fn node_context<'s>(ctx: &mut Ctx<'s>, node: usize) -> u64 {
-    let calling = ctx.host_job_context();
-    let state = ctx.host_mut::<HostState>().expect("image host");
-    let dom = state.dom.clone();
-    let dom = dom.borrow();
-    if !dom.is_valid(node) {
-        return calling;
-    }
-    super::node_window_context(state, &dom, node).unwrap_or(calling)
-}
-
 /// How a document image request reports Resource Timing for one requester.
 pub(super) fn request_timing(
     name: &str,
@@ -532,7 +519,7 @@ pub(super) fn call<'s>(
         _ => return Ok(Value::Null),
     }
     let id = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as usize;
-    let context = node_context(ctx, id);
+    let context = super::element_request_context(ctx, id);
     let client = super::request_context_url(ctx, context);
     let calling = ctx.host_job_context();
     // HTML #read-media. A frame supplies its navigation bytes here.

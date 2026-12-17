@@ -328,7 +328,7 @@ pub(super) fn load<'s>(
     let Some(sender) = task_sender(ctx) else {
         return Ok(Value::Num(-1.0));
     };
-    let calling = ctx.host_job_context();
+    let calling = super::element_request_context(ctx, node);
     let deferred = matches!(
         args.get(5).map(|value| value.kind()),
         Some(ValueKind::Bool(true))
@@ -371,6 +371,16 @@ pub(super) fn load<'s>(
         if deferred { " (deferred)" } else { "" },
         url.as_str().chars().take(200).collect::<String>()
     );
+    // CSP3 #media-src-pre-request and #media-src-post-request. The
+    // URL (including data: and blob:) belongs to the element's document.
+    // A directly assigned provider above needs no URL fetch. Each remote
+    // range request keeps the same policy, including across redirects.
+    let guard = super::resource_policy(ctx, calling, destination, url.as_str(), "");
+    if !matches!(url.scheme(), "http" | "https")
+        && guard.as_ref().is_some_and(|p| !p.permits(&url, false))
+    {
+        return Ok(Value::Num(-1.0));
+    }
     let mut taint = Taint::Clean;
     let source: Box<dyn ByteSource> = match url.scheme() {
         "data" => match crate::img::decode_data_url(url.as_str()) {
@@ -400,11 +410,12 @@ pub(super) fn load<'s>(
             }
         }
         "http" | "https" => {
-            let Some(request) =
+            let Some(mut request) =
                 super::prepare_element_request(ctx, node, url.as_str(), destination, false)
             else {
                 return Ok(Value::Num(-1.0));
             };
+            request.web.request_policy = guard;
             let Some(handle) = ctx
                 .host_mut::<HostState>()
                 .and_then(|state| state.network.as_ref())

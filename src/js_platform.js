@@ -13786,8 +13786,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         // A MediaSource media provider object or object URL
         // (#mediasource-attach).
         const mediaSource = provider !== null ? mseRecords.get(provider) : mediaSourceURLs.get(url);
-        if (mediaSource !== undefined && mediaSource.type === "MediaSource")
+        if (mediaSource !== undefined && mediaSource.type === "MediaSource") {
+            if (provider === null && localMediaBlocked(element.ownerDocument, url)) return failure();
             return attachMediaSource(element, state, mediaSource, candidate, failure);
+        }
         let bytes = undefined;
         if (provider !== null) {
             if (!fileAPI.isBlob(provider)) return failure();
@@ -15773,6 +15775,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // network error or an error status fails the load; `deliver` receives
     // the response body's bytes, or null.
     function fetchTextTrack(element, url, cors, deliver) {
+        // Local schemes do not enter the HTTP host. URL-based track
+        // loads are governed by media-src, independently of connect-src.
+        if (!/^(?:https?|file):/i.test(url) && localMediaBlocked(element.ownerDocument, url)) {
+            deliver(null);
+            return;
+        }
         const fields = {url, method: "GET", headerList: [], body: null, sync: false,
             mode: cors === "No CORS" ? "same-origin" : "cors",
             credentials: cors === "Anonymous" ? "same-origin" : "include",
@@ -43939,6 +43947,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
     };
     trust.reportConnection = (policies,url,directive) => reportPolicy(policies,undefined,directive || "connect-src",url);
+    function localMediaBlocked(doc, url) {
+        return runInFrame(frameOwnerForNode(doc) || realmRootFrame, () =>
+            reportPolicy(__connect_policy(nodeIds.get(doc),url,"media-src"),undefined,"media-src",url));
+    }
     function connectBlocked(url) {
         return reportPolicy(__connect_policy(nodeIds.get(g.document),url),undefined,"",url);
     }
