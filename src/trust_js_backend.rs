@@ -47153,6 +47153,38 @@ mod tests {
     }
 
     #[test]
+    fn mathml_anchor_activation_obeys_the_event_path_and_href_namespace() {
+        let mut engine = platform_engine_with_body();
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r##"(()=>{
+                document.body.innerHTML='<math><a href="#a"><mi>x</mi></a>'+
+                    '<a xlink:href="#legacy"></a><mrow href="#row"></mrow></math>';
+                const [a,legacy,row]=document.body.firstChild.children, mi=a.firstChild;
+                const click=()=>mi.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+                const r=[click(),location.hash];
+                a.href='#b';
+                a.addEventListener('click',e=>e.preventDefault(),{once:true});
+                r.push(click(),location.hash);
+                a.addEventListener('click',()=>a.href='#c',{once:true});
+                r.push(click(),location.hash);
+                a.href='/out';
+                r.push(__trust.followAnchorDefault(mi.__id),__trust.followAnchorDefault(legacy.__id),
+                    __trust.followAnchorDefault(row.__id));
+                a.removeAttribute('href');
+                r.push(click(),location.hash);
+                document.body.setHTML('<math><a href="java&#9;script:0" xlink:href="javascript:0">x</a></math>',
+                    {sanitizer:{}});
+                r.push(document.querySelector('a').attributes.length);
+                return r.join('|');
+            })()"##
+            ),
+            "true|#a|false|#a|true|#c|https://example.com/out|||true|#c|0"
+        );
+    }
+
+    #[test]
     fn mathml_anchor_uses_the_document_url_and_independent_focus_and_event_handlers() {
         let mut engine = platform_engine_with_body();
         assert_eq!(

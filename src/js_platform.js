@@ -7294,11 +7294,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function hyperlinkActivationTarget(node) {
         let current = node;
         while (current) {
-            if (current.nodeType === 1
-                && (current.localName === "a" || current.localName === "area")
-                && (current.namespaceURI===SVG_NS ? svgLinkURL(current)!==null : current.hasAttribute("href"))) {
-                return current;
-            }
+            if (activationHyperlinkURL(current) !== null) return current;
             current = clickEventParent(current);
         }
         return null;
@@ -7315,20 +7311,27 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (htmlElementName(wrap(id)) === "summary") return false;
         return true;
     }
-    function svgLinkURL(node) {
-        if (node.localName!=="a" || node.namespaceURI!==SVG_NS) return null;
-        for (let p=nodeTreeParent(node);p;p=nodeTreeParent(p))
-            if (p.localName==="a" && (p.namespaceURI===HTML_NS || p.namespaceURI===SVG_NS)) return null;
-        return messageApply(elementGetAttributeNS,node,[null,"href"]) ??
-            messageApply(elementGetAttributeNS,node,["http://www.w3.org/1999/xlink","href"]);
+    // MathML Core #the-a-element uses the HTML hyperlink attributes. Only
+    // SVG 2 #LinksOutOfSVGContent accepts the legacy XLink fallback, and
+    // nested SVG links are inactive even inside a link in another namespace.
+    function activationHyperlinkURL(node, state = internalsOf(node)) {
+        const tag = state.trustLN, ns = state.trustNS;
+        if (tag !== "a" && !(tag === "area" && ns === HTML_NS)) return null;
+        if (ns === HTML_NS || ns === MATHML_NS) return reflectedValue(node, "href", state);
+        if (ns !== SVG_NS) return null;
+        for (let p = nodeTreeParent(node); p; p = nodeTreeParent(p)) {
+            const ancestor = internalsOf(p);
+            if (ancestor.trustLN === "a" && (ancestor.trustNS === HTML_NS ||
+                ancestor.trustNS === SVG_NS || ancestor.trustNS === MATHML_NS)) return null;
+        }
+        return reflectedValue(node, "href", state) ??
+            messageApply(elementGetAttributeNS, node, ["http://www.w3.org/1999/xlink", "href"]);
     }
     function hasClickActivation(node) {
-        if (!node || node.nodeType !== 1) return false;
-        if (node.namespaceURI !== HTML_NS) return svgLinkURL(node)!==null;
-        const tag = node.localName;
-        if (tag === "input" || tag === "button") return true;
-        if (tag === "label") return true;
-        if (tag === "a" || tag === "area") return node.hasAttribute("href");
+        const state = internalsOf(node), tag = state.trustLN;
+        if (tag === "a" || tag === "area") return activationHyperlinkURL(node, state) !== null;
+        if (state.trustNS !== HTML_NS) return false;
+        if (tag === "input" || tag === "button" || tag === "label") return true;
         if (tag !== "summary") return false;
         const parent = node.parentElement;
         return parent && htmlElementName(parent) === "details" && isDisclosureSummary(node,parent);
@@ -7611,7 +7614,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return true;
             }
         }
-        if (t.localName === "a" || t.localName === "area") {
+        if (nodeLocalName(t) === "a" || nodeLocalName(t) === "area") {
             const suffix = imageMapSuffix(t, originalTarget, event);
             if (context && context.record) pendingClickHyperlink = { anchor: t, suffix };
             else {
@@ -23970,7 +23973,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         return !!(control && control !== trust && control.unloading());
     }
     function followHyperlink(anchor, newTab = null, suffix = "",user=false,returnURL=false) {
-        const raw = anchor.namespaceURI===SVG_NS ? svgLinkURL(anchor) : reflectedValue(anchor, "href");
+        const raw = activationHyperlinkURL(anchor);
         // Presence, not non-emptiness, creates the hyperlink. `href=""`
         // resolves to the document's current base URL.
         if (raw === null) return null;
