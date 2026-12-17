@@ -416,23 +416,32 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return renderingChildrenCache;
     }
+    // HTML #update-the-rendering filters render-blocked Documents. A
+    // parent's paint can consume the shared DOM dirty bit while its child
+    // is filtered out. Remember the missed layout in that child's Realm
+    // until it can participate, even if releasing the blocker edits no DOM.
+    let layoutDeferredByBlocker = false;
     // Snapshot the full Document list before a rendering phase can invoke
     // author callbacks. A callback may retire a later Window (or an ancestor);
     // the retained predicate prevents delivering into that retired subtree.
-    trust.collectRenderingDocuments = function (records, active) {
+    trust.collectRenderingDocuments = function (records, active, startingLayout = false) {
         // HTML #update-the-rendering ("filter non-renderable documents"): a
         // hidden Document gets no rendering update, nor do its descendants'.
         if (documentVisibility === "hidden") return;
-        if (!renderBlockingDelay()) records.push([trust, active]);
+        const blocked = renderBlockingDelay() > 0;
+        if (startingLayout) layoutDeferredByBlocker = blocked;
+        if (!blocked) records.push([trust, active]);
         for (const child of renderingChildren()) {
             const frame = childRenderingFrames.get(child);
             child.collectRenderingDocuments(records,
-                () => active() && childWindowTrusts.has(child) && __dom_is_connected(frame));
+                () => active() && childWindowTrusts.has(child) && __dom_is_connected(frame), startingLayout);
         }
     };
     function updateDocumentObservers(method, argument) {
         const records = [];
-        trust.collectRenderingDocuments(records, () => true);
+        // render_with_observers prepares CSS-connected fonts before any
+        // visibility or size observations can force this update's layout.
+        trust.collectRenderingDocuments(records, () => true, method === "prepareRenderingFonts");
         let count = 0;
         for (const [documentTrust, active] of records)
             if (active()) count += documentTrust[method](true, argument);
@@ -39099,11 +39108,13 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             focusCheckedEpoch = __dom_epoch();
             fixup = __dom_focus(nodeIds.get(g.document)) === nodeIds.get(focusedArea) && !elementCanFocus(focusedArea);
         }
-        let pending = fixup || autofocusRenderingUpdate() || ioInitialUpdatePending || roInitialUpdatePending ||
-            lazyLoadUpdatePending || smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null;
+        const waiting = layoutDeferredByBlocker && renderBlockingDelay() > 0;
+        let pending = !waiting && (layoutDeferredByBlocker || fixup || autofocusRenderingUpdate() ||
+            ioInitialUpdatePending || roInitialUpdatePending || lazyLoadUpdatePending ||
+            smoothScrolls.size > 0 || PENDING_ELEMENT_SCROLLS.size > 0 || viewportScrollRequest !== null);
         for (const child of renderingChildren()) if (child.hasRenderingUpdate()) pending = true;
         // A child's insertion steps append to this Document's candidates.
-        return pending || autofocusRenderingUpdate();
+        return pending || (!waiting && autofocusRenderingUpdate());
     };
     trust.hasResizeObserver = function () {
         if (RO.length) return true;
@@ -45412,6 +45423,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     function ownNextDeadline() {
         let best = animationFrameDeadline();
+        // Resource settlement wakes the actor. Also honor the UA timeout
+        // if nothing settles, without scheduling frames while blocked.
+        if (layoutDeferredByBlocker && documentVisibility !== "hidden") {
+            const delay = renderBlockingDelay();
+            if (delay > 0) {
+                const limit = currentTime() + delay;
+                if (best === null || limit < best) best = limit;
+            }
+        }
         for (const t of timers.q) {
             if (earlierDomTask(t)) continue;
             const due = timerDue(t);

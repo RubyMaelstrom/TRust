@@ -82648,6 +82648,52 @@ mod tests {
     }
 
     #[test]
+    fn unblocking_after_a_skipped_layout_requests_exactly_one_render() {
+        // HTML #update-the-rendering must revisit a previously filtered
+        // Document even if releasing its last blocker caused no mutation.
+        use crate::dom::render_blocking::Resource;
+        let mut engine = platform_engine_with_body();
+        eval(
+            &mut engine,
+            "document.head.innerHTML='<script id=hold></script>';",
+            "render blocker",
+        )
+        .unwrap();
+        let dom = engine.host_mut::<HostState>().unwrap().dom.clone();
+        let blocker = dom.borrow().get_by_id("hold").unwrap();
+        let document = dom.borrow().document();
+        dom.borrow_mut().begin_render_blocking(document);
+        dom.borrow()
+            .block_render_resource(blocker, Resource::Script, true);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+                    __trust.prepareRenderingFonts();
+                    __trust.updateResizes();
+                    const deadline = __trust.nextDeadline();
+                    return [__trust.hasRenderingUpdate(),deadline !== null && deadline > __trust.now()].join();
+                })()"#
+            ),
+            "false,true"
+        );
+        dom.borrow()
+            .unblock_render_resource(blocker, Resource::Script);
+        assert_eq!(
+            string_value(
+                &mut engine,
+                r#"(()=>{
+                    const result=[__trust.hasRenderingUpdate(),__trust.hasRenderingUpdate()];
+                    __trust.prepareRenderingFonts();
+                    __trust.updateResizes();
+                    return result.concat(__trust.hasRenderingUpdate(),__trust.nextDeadline()===null).join();
+                })()"#
+            ),
+            "true,true,false,true"
+        );
+    }
+
+    #[test]
     fn observer_initial_updates_request_rendering_without_timer_tasks() {
         // Resize Observer §3.4 and Intersection Observer §3.2.4 integrate with
         // HTML's update-the-rendering algorithm. Registering even a large set
