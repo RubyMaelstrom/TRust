@@ -9727,7 +9727,8 @@ mod desktop {
                     Some(image) => match image.known_natural_size() {
                         Some(size) => size,
                         None => tokio::task::spawn_blocking(move || {
-                            image.natural_size(|bytes| image_host::probe(&probed, bytes))
+                            image
+                                .natural_size(|bytes| crate::img::probe_source_size(&probed, bytes))
                         })
                         .await
                         .ok()
@@ -9746,7 +9747,7 @@ mod desktop {
                     context,
                     url,
                     timing,
-                    size,
+                    size: size.map(|size| size.pixels),
                     document_svg,
                 });
             });

@@ -516,9 +516,23 @@ pub(crate) fn raster_natural_size(bytes: &[u8]) -> Option<(u32, u32)> {
 /// so a resource probed here is also one `decode` presents (damaged pixel data
 /// becomes transparent, see `decode_damaged_raster`).
 pub fn natural_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    natural_image_size(bytes).map(|size| size.pixels)
+}
+
+/// The physical drawing viewport and (for vector images) the actual
+/// intrinsic lengths from the very same response. Keep these together
+/// even if a different document loads another representation of its URL.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NaturalImageSize {
+    pub(crate) pixels: (u32, u32),
+    pub(crate) svg: Option<SvgIntrinsic>,
+}
+
+fn natural_image_size(bytes: &[u8]) -> Result<NaturalImageSize, String> {
+    let raster = |pixels| NaturalImageSize { pixels, svg: None };
     if cur_hotspot(bytes).is_some() {
         let (image, _) = decode_cur(bytes)?;
-        return Ok((image.width(), image.height()));
+        return Ok(raster((image.width(), image.height())));
     }
     match raster_format(bytes) {
         Some(RasterFormat::Codec(format)) => {
@@ -536,15 +550,18 @@ pub fn natural_size(bytes: &[u8]) -> Result<(u32, u32), String> {
             } else {
                 (width, height)
             };
-            checked_raster_dimensions(width, height)
+            checked_raster_dimensions(width, height).map(raster)
         }
         Some(RasterFormat::Avif) => {
             let image = avif::decode(bytes, avif_limits(MAX_AVIF_BYTES))?;
-            Ok((image.width(), image.height()))
+            Ok(raster((image.width(), image.height())))
         }
         None => {
             let svg = parse_svg(bytes)?;
-            Ok((svg.info.width, svg.info.height))
+            Ok(NaturalImageSize {
+                pixels: (svg.info.width, svg.info.height),
+                svg: Some(svg.intrinsic),
+            })
         }
     }
 }
@@ -1198,6 +1215,7 @@ fn decode_damaged_png(bytes: &[u8]) -> Option<DynamicImage> {
 /// Inline SVG serialized by the DOM carries a marker for its host document's
 /// context instead: document fonts and the document images it references.
 struct SvgImage {
+    intrinsic: SvgIntrinsic,
     space: u8,
     tree: resvg::usvg::Tree,
     info: ImageInfo,
@@ -1259,18 +1277,12 @@ fn parse_svg_for_space(
     // prevents usvg's no-viewBox fallback from shrinking to the artwork bbox.
     // CSS Values 4 #font-relative-lengths: `em` on the root's own width and
     // height is the root's computed font-size.
-    let declared_font_size = svg_root_font_size(root, &xml);
-    let em = declared_font_size.unwrap_or(SVG_INITIAL_FONT_SIZE);
-    let width = root
-        .attribute("width")
-        .and_then(|value| svg_length_px(value, em));
-    let height = root
-        .attribute("height")
-        .and_then(|value| svg_length_px(value, em));
-    let ratio = root
-        .attribute("viewBox")
-        .and_then(view_box_ratio)
-        .or_else(|| Some(width? / height?));
+    let (declared_font_size, intrinsic) = svg_root_style(root, &xml);
+    // A zero intrinsic length is real for HTML sizing but cannot be
+    // used as an allocation dimension. The root retains the zero value.
+    let width = intrinsic.width.filter(|w| *w > 0.);
+    let height = intrinsic.height.filter(|h| *h > 0.);
+    let ratio = intrinsic.ratio;
     let natural = width.zip(height);
     let (width, height) = concrete_object_size(width, height, ratio)?;
     let (width, height) = viewport.unwrap_or((width, height));
@@ -1375,6 +1387,7 @@ fn parse_svg_for_space(
     let tree =
         resvg::usvg::Tree::from_str(&wrapped, &options).map_err(|e| format!("svg parse: {e}"))?;
     Ok(SvgImage {
+        intrinsic,
         space,
         tree,
         info: ImageInfo {
@@ -1413,15 +1426,15 @@ fn svg_without_doctype(text: &str) -> Result<Cow<'_, str>, String> {
 /// SVG image is a separate document, so its root inherits nothing.
 const SVG_INITIAL_FONT_SIZE: f32 = 16.0;
 
-/// The computed font-size of an SVG image document's root, when the root
-/// declares one: from its `font-size` presentation attribute (SVG 2 §6.6,
+/// The font size and intrinsic dimensions of an SVG image document's
+/// root. Consider its presentation attributes (SVG 2 §6.6,
 /// lowest precedence), the document's `<style>` sheets in specificity order
 /// and its `style` attribute, with `!important` declarations winning as in
 /// usvg's own cascade. Relative values resolve against the initial 16px.
-fn svg_root_font_size(
+fn svg_root_style(
     root: resvg::usvg::roxmltree::Node<'_, '_>,
     document: &resvg::usvg::roxmltree::Document<'_>,
-) -> Option<f32> {
+) -> (Option<f32>, SvgIntrinsic) {
     struct Element<'a, 'input>(resvg::usvg::roxmltree::Node<'a, 'input>);
     impl simplecss::Element for Element<'_, '_> {
         fn parent_element(&self) -> Option<Self> {
@@ -1447,15 +1460,29 @@ fn svg_root_font_size(
                 && self.0.prev_sibling_element().is_none()
         }
     }
-    let mut declared: Option<(String, bool)> = root
-        .attribute("font-size")
-        .map(|value| (value.to_string(), false));
-    let mut consider = |value: &str, important: bool| {
-        if declared
-            .as_ref()
-            .is_none_or(|(_, existing)| important || !existing)
+    let mut declared = ["font-size", "width", "height"]
+        .map(|name| root.attribute(name).map(|value| (value.to_owned(), false)));
+    let mut consider = |name: &str, value: &str, important: bool| {
+        let slot = match name {
+            "font-size" => &mut declared[0],
+            "width" => &mut declared[1],
+            "height" => &mut declared[2],
+            _ => return,
+        };
+        if name != "font-size"
+            && !value.trim().eq_ignore_ascii_case("auto")
+            && !value
+                .trim()
+                .parse::<svgtypes::Length>()
+                .is_ok_and(|length| length.number >= 0.0)
         {
-            declared = Some((value.to_string(), important));
+            return;
+        }
+        if slot
+            .as_ref()
+            .is_none_or(|(_, existing)| important || !*existing)
+        {
+            *slot = Some((value.to_string(), important));
         }
     };
     let mut sheet = simplecss::StyleSheet::new();
@@ -1473,21 +1500,38 @@ fn svg_root_font_size(
     }
     for rule in &sheet.rules {
         if rule.selector.matches(&Element(root)) {
-            for declaration in rule.declarations.iter().filter(|d| d.name == "font-size") {
-                consider(declaration.value, declaration.important);
+            for declaration in &rule.declarations {
+                consider(declaration.name, declaration.value, declaration.important);
             }
         }
     }
     if let Some(style) = root.attribute("style") {
         for declaration in simplecss::DeclarationTokenizer::from(style) {
-            if declaration.name == "font-size" {
-                consider(declaration.value, declaration.important);
-            }
+            consider(declaration.name, declaration.value, declaration.important);
         }
     }
-    let (value, _) = declared?;
-    crate::dom::font_size_px(&value, SVG_INITIAL_FONT_SIZE, SVG_INITIAL_FONT_SIZE)
-        .filter(|size| size.is_finite() && *size > 0.0)
+    let [font, width, height] = declared;
+    let font = font
+        .and_then(|(value, _)| {
+            crate::dom::font_size_px(&value, SVG_INITIAL_FONT_SIZE, SVG_INITIAL_FONT_SIZE)
+        })
+        .filter(|size| size.is_finite() && *size > 0.0);
+    let em = font.unwrap_or(SVG_INITIAL_FONT_SIZE);
+    let width = width.and_then(|(value, _)| svg_length_px(&value, em));
+    let height = height.and_then(|(value, _)| svg_length_px(&value, em));
+    let ratio = match (width, height) {
+        (Some(w), Some(h)) => (w > 0. && h > 0.).then_some(w / h),
+        _ => root.attribute("viewBox").and_then(view_box_ratio),
+    }
+    .filter(|ratio| ratio.is_finite() && *ratio > 0.);
+    (
+        font,
+        SvgIntrinsic {
+            width,
+            height,
+            ratio,
+        },
+    )
 }
 
 /// An SVG root dimension in px. `em` is the root's computed font-size; `ex`
@@ -1510,7 +1554,7 @@ fn svg_length_px(value: &str, em: f32) -> Option<f32> {
         Unit::Pc => number * 16.0,
         Unit::Percent => return None,
     };
-    (px.is_finite() && px > 0.0).then_some(px)
+    (px.is_finite() && px >= 0.0).then_some(px)
 }
 
 /// Whether a `viewBox` value counts as specified: four numbers whose width and
@@ -1539,17 +1583,39 @@ pub(crate) fn view_box_ratio(value: &str) -> Option<f32> {
     ratio.is_finite().then_some(ratio)
 }
 
-/// The intrinsic RATIO of an SVG that has an intrinsic ratio but NO intrinsic
-/// width or height (referenced with only a `viewBox`) — the CSS 2.2
-/// §10.3.2/§10.6.2 "rule 3" case. `None` when the bytes are not SVG, when the
-/// root carries a real intrinsic width/height (a genuine intrinsic SIZE — the
-/// decoder's natural dimensions handle that), or when there is no ratio.
-///
-/// Replaced sizing consults this so an auto/auto ratio-only image takes its
-/// width from the containing block (the §10.3.2 block-constraint suggestion)
-/// instead of the decoder's fabricated "default object size" (`150×150` for a
-/// square viewBox), which otherwise renders such icons hugely oversized.
-pub(crate) fn svg_bytes_ratio_only(bytes: &[u8]) -> Option<f32> {
+/// SVG 2 #SizingSVGInCSS. Absence differs from an explicit zero, and
+/// the concrete viewport used for rasterization supplies no intrinsic
+/// dimensions or aspect ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SvgIntrinsic {
+    width: Option<f32>,
+    height: Option<f32>,
+    pub(crate) ratio: Option<f32>,
+}
+impl SvgIntrinsic {
+    pub(crate) fn ratio_only(self) -> Option<f32> {
+        self.ratio
+            .filter(|_| self.width.is_none() && self.height.is_none())
+    }
+
+    /// HTML #density-corrected-natural-width-and-height. Divide just
+    /// the lengths the resource supplies *before* CSS Images 3
+    /// #default-sizing, whose 300px by 150px default is in CSS pixels.
+    pub(crate) fn corrected(self, density: f32) -> (f32, f32) {
+        let density = if density > 0. && density.is_finite() {
+            density
+        } else {
+            1.
+        };
+        default_object_size(
+            self.width.map(|w| w / density),
+            self.height.map(|h| h / density),
+            self.ratio,
+        )
+    }
+}
+
+fn svg_bytes_intrinsic(bytes: &[u8]) -> Option<SvgIntrinsic> {
     if !looks_like_svg(bytes) {
         return None;
     }
@@ -1561,35 +1627,31 @@ pub(crate) fn svg_bytes_ratio_only(bytes: &[u8]) -> Option<f32> {
     if root.tag_name().name() != "svg" {
         return None;
     }
-    // A definite root width OR height is an intrinsic dimension → NOT rule 3
-    // (the natural size the decoder reports already carries it).
-    let em = svg_root_font_size(root, &doc).unwrap_or(SVG_INITIAL_FONT_SIZE);
-    if root
-        .attribute("width")
-        .and_then(|value| svg_length_px(value, em))
-        .is_some()
-        || root
-            .attribute("height")
-            .and_then(|value| svg_length_px(value, em))
-            .is_some()
-    {
-        return None;
-    }
-    root.attribute("viewBox").and_then(view_box_ratio)
+    Some(svg_root_style(root, &doc).1)
 }
 
-/// `svg_bytes_ratio_only` for a `data:` SVG whose markup is carried in the URL
-/// (an inline-rewritten `<svg>` or a page-authored data image). Synchronous —
-/// the layout layer reads it without waiting on the decode pipeline. `None` for
-/// any non-`data:`-SVG source.
-pub(crate) fn svg_url_ratio_only(src: &str) -> Option<f32> {
+#[cfg(test)]
+fn svg_bytes_ratio_only(bytes: &[u8]) -> Option<f32> {
+    svg_bytes_intrinsic(bytes)?.ratio_only()
+}
+
+/// A data URL can provide SVG dimensions synchronously, before the
+/// asynchronous decode. Reuse the metadata for a known source.
+pub(crate) fn svg_url_intrinsic(src: &str) -> Option<SvgIntrinsic> {
     let src = src.trim();
-    if src.len() < 14 || !src.as_bytes()[..14].eq_ignore_ascii_case(b"data:image/svg") {
+    if src
+        .get(..14)
+        .is_none_or(|prefix| !prefix.eq_ignore_ascii_case("data:image/svg"))
+    {
         return None;
     }
     #[cfg(test)]
     SVG_URL_RATIO_READS.set(SVG_URL_RATIO_READS.get() + 1);
-    svg_bytes_ratio_only(&decode_data_url(src)?)
+    svg_intrinsic_get(src).or_else(|| svg_bytes_intrinsic(&decode_data_url(src)?))
+}
+
+pub(crate) fn svg_url_ratio_only(src: &str) -> Option<f32> {
+    svg_url_intrinsic(src)?.ratio_only()
 }
 
 #[cfg(test)]
@@ -1597,22 +1659,37 @@ thread_local! {
     pub(crate) static SVG_URL_RATIO_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Process-global cache of EXTERNAL image URLs whose SVG is ratio-only (a
-/// `viewBox` but no intrinsic width/height — §10.3.2 rule 3). An SVG's intrinsic
-/// ratio is a property of the resource, not the page, so it is keyed by URL and
-/// shared across the session like the connection pool. Refreshed by the image
-/// loader on decode (`record_svg_intrinsic_metadata`); read by replaced sizing
-/// (`svg_ratio_only_get`) for `<img>` elements whose markup layout can't see
-/// (only `data:` SVGs are read inline via `svg_url_ratio_only`).
-static SVG_RATIO_ONLY: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, f32>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-// SVG 2 #SizingSVGInCSS: natural aspect ratio is a sizing input separate
-// from decoded pixel dimensions. Revalidation can change it without changing
-// those dimensions, so retained layout needs its own metadata revision.
-static HAS_SVG_RATIOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bounded resource metadata for replaced sizing, including external
+/// images whose markup is unavailable to layout. Avoid retaining large
+/// data URL payloads. Revalidation can change these inputs without
+/// changing the pixel dimensions, so retained layout needs a revision.
+type SvgSizes = std::collections::HashMap<String, SvgIntrinsic>;
+static SVG_SIZES: std::sync::LazyLock<std::sync::Mutex<SvgSizes>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SvgSizes::new()));
+// A data URL never changes its bytes. While all SVG data URLs are
+// correctly labelled, a common embedded raster can bypass both the
+// map lock and hashing its entire base64 payload, even after SVG loads.
+static UNLABELLED_DATA_SVG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+fn other_data_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        && url
+            .get(..14)
+            .is_none_or(|s| !s.eq_ignore_ascii_case("data:image/svg"))
+}
+static HAS_SVG_SIZES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SVG_INTRINSIC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn size_key(url: &str) -> Cow<'_, str> {
+    if url.len() <= 2048 {
+        return Cow::Borrowed(url);
+    }
+    use sha2::{Digest, Sha256};
+    Cow::Owned(format!(
+        "\0{}",
+        base64_encode(&Sha256::digest(url.as_bytes()))
+    ))
+}
 
 pub(crate) fn svg_intrinsic_epoch() -> u64 {
     SVG_INTRINSIC_EPOCH.load(std::sync::atomic::Ordering::Acquire)
@@ -1622,50 +1699,73 @@ pub(crate) fn svg_intrinsic_epoch() -> u64 {
 /// can be revalidated to different bytes, so a now-dimensioned SVG or raster
 /// image must also clear an older ratio-only entry for the same URL.
 pub(crate) fn record_svg_intrinsic_metadata(url: &str, bytes: &[u8]) {
-    let ratio = svg_bytes_ratio_only(bytes).filter(|ratio| ratio.is_finite() && *ratio > 0.0);
-    // Raster images ordinarily have nothing to publish. In particular,
-    // do not wait on a retained-layout test's read guard for a no-op.
-    // The actual write rechecks under the mutex after acquiring the
-    // test guard, including a URL revalidated from an SVG to a raster.
-    if ratio.is_none() && !HAS_SVG_RATIOS.load(std::sync::atomic::Ordering::Acquire) {
+    record_svg_size(url, svg_bytes_intrinsic(bytes))
+}
+
+/// HTML #img-load. Do not parse XML or run the SVG root style cascade
+/// twice to publish the metadata used for layout.
+pub(crate) fn probe_source_size(url: &str, bytes: &[u8]) -> Option<NaturalImageSize> {
+    let size = natural_image_size(bytes).ok()?;
+    record_svg_size(url, size.svg);
+    Some(size)
+}
+
+fn record_svg_size(url: &str, dimensions: Option<SvgIntrinsic>) {
+    use std::sync::atomic::Ordering;
+    if other_data_url(url) {
+        if dimensions.is_none() && !UNLABELLED_DATA_SVG.load(Ordering::Acquire) {
+            return;
+        }
+        if dimensions.is_some() {
+            UNLABELLED_DATA_SVG.store(true, Ordering::Release);
+        }
+    }
+    if dimensions.is_none() && !HAS_SVG_SIZES.load(Ordering::Acquire) {
         return;
     }
     #[cfg(test)]
-    if svg_ratio_only_get(url) == ratio {
+    if svg_intrinsic_get(url) == dimensions {
         return;
     }
     #[cfg(test)]
     let _inputs = crate::layout2::global_layout_input_change();
-    let mut ratios = SVG_RATIO_ONLY.lock().unwrap();
-    if ratios.get(url).copied() == ratio {
+    let key = size_key(url);
+    let mut sizes = SVG_SIZES.lock().unwrap();
+    if sizes.get(key.as_ref()).copied() == dimensions {
         return;
     }
-    match ratio {
-        Some(ratio) => {
-            ratios.insert(url.to_string(), ratio);
+    if let Some(size) = dimensions {
+        if sizes.len() >= 1024
+            && !sizes.contains_key(key.as_ref())
+            && let Some(victim) = sizes.keys().next().cloned()
+        {
+            sizes.remove(&victim);
         }
-        _ => {
-            ratios.remove(url);
-        }
+        sizes.insert(key.into_owned(), size);
+    } else {
+        sizes.remove(key.as_ref());
     }
-    HAS_SVG_RATIOS.store(!ratios.is_empty(), std::sync::atomic::Ordering::Release);
-    SVG_INTRINSIC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    HAS_SVG_SIZES.store(!sizes.is_empty(), Ordering::Release);
+    SVG_INTRINSIC_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// The recorded ratio-only ratio for a decoded external image URL, if any.
-pub(crate) fn svg_ratio_only_get(url: &str) -> Option<f32> {
-    if !HAS_SVG_RATIOS.load(std::sync::atomic::Ordering::Acquire) {
+pub(crate) fn svg_intrinsic_get(url: &str) -> Option<SvgIntrinsic> {
+    if !UNLABELLED_DATA_SVG.load(std::sync::atomic::Ordering::Acquire) && other_data_url(url) {
         return None;
     }
-    SVG_RATIO_ONLY.lock().unwrap().get(url).copied()
+    if !HAS_SVG_SIZES.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let key = size_key(url);
+    SVG_SIZES.lock().unwrap().get(key.as_ref()).copied()
 }
 
-fn concrete_object_size(
-    width: Option<f32>,
-    height: Option<f32>,
-    ratio: Option<f32>,
-) -> Result<(f32, f32), String> {
-    let (width, height) = match (width, height, ratio.filter(|r| *r > 0.0)) {
+pub(crate) fn svg_ratio_only_get(url: &str) -> Option<f32> {
+    svg_intrinsic_get(url)?.ratio_only()
+}
+
+fn default_object_size(width: Option<f32>, height: Option<f32>, ratio: Option<f32>) -> (f32, f32) {
+    match (width, height, ratio.filter(|r| *r > 0.0)) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some(r)) => (w, w / r),
         (None, Some(h), Some(r)) => (h * r, h),
@@ -1674,7 +1774,15 @@ fn concrete_object_size(
         (None, None, Some(r)) if r >= 2.0 => (300.0, 300.0 / r),
         (None, None, Some(r)) => (150.0 * r, 150.0),
         (None, None, None) => (300.0, 150.0),
-    };
+    }
+}
+
+fn concrete_object_size(
+    width: Option<f32>,
+    height: Option<f32>,
+    ratio: Option<f32>,
+) -> Result<(f32, f32), String> {
+    let (width, height) = default_object_size(width, height, ratio);
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return Err(String::from("invalid SVG intrinsic size"));
     }
@@ -3201,6 +3309,50 @@ mod tests {
             decode_data_url("data:image/svg+xml,%3Csvg%3E%3C/svg%3E").unwrap(),
             b"<svg></svg>"
         );
+    }
+
+    #[test]
+    fn svg_intrinsic_sizing_preserves_zero_and_scales_only_present_lengths() {
+        // SVG 2 #SizingSVGInCSS and HTML #density-corrected-natural-width-and-height.
+        let image = |attrs: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' {attrs}/>");
+        for (attrs, expected) in [
+            ("", (300., 150.)),
+            ("width='0'", (0., 150.)),
+            ("width='0' height='60'", (0., 30.)),
+            ("width='60' height='100%'", (30., 150.)),
+            ("width='-20' height='60'", (300., 30.)),
+            ("width='300' height='150'", (150., 75.)),
+            ("width='300' height='auto'", (150., 150.)),
+            ("viewBox='0 0 600 200'", (300., 100.)),
+            ("viewBox='0 0 600 200' width='60'", (30., 10.)),
+            ("viewBox='0 0 600 200' height='0'", (0., 0.)),
+            ("viewBox='0 0 0 200' height='60'", (300., 30.)),
+            ("viewBox='0 0 600 200' height='60' width='20'", (10., 30.)),
+            ("style='width:2em;font-size:16px' width='300'", (16., 150.)),
+        ] {
+            let data = image(attrs);
+            let intrinsic = svg_bytes_intrinsic(data.as_bytes()).unwrap();
+            assert_eq!(intrinsic.corrected(2.), expected, "{attrs}");
+            assert_eq!(
+                intrinsic.ratio_only().is_some(),
+                attrs == "viewBox='0 0 600 200'"
+            );
+        }
+        let styled = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"
+             style="width:72px;height:50%"><style>svg { width:4em!important;font-size:12px }</style></svg>"#;
+        let intrinsic = svg_bytes_intrinsic(styled).unwrap();
+        assert_eq!(intrinsic.corrected(2.), (24., 150.));
+        assert_eq!(intrinsic.ratio, None);
+        let url = format!("https://example.test/vector?{}", "x".repeat(10000));
+        assert!(size_key(&url).len() < 100);
+        record_svg_intrinsic_metadata(&url, styled);
+        let first = probe_source_size(&url, styled).unwrap();
+        assert_eq!(svg_intrinsic_get(&url), Some(intrinsic));
+        record_svg_intrinsic_metadata(&url, image("width='0'").as_bytes());
+        assert_eq!(svg_intrinsic_get(&url).unwrap().corrected(2.), (0., 150.));
+        assert!(probe_source_size(&url, &red_png()).unwrap().svg.is_none());
+        assert_eq!(svg_intrinsic_get(&url), None);
+        assert_eq!(first.svg, Some(intrinsic));
     }
 
     #[test]

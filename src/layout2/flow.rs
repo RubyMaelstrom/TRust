@@ -2768,6 +2768,7 @@ impl Flow<'_> {
             self.dom,
             b.node,
             super::replaced::ImageInput {
+                density: *density,
                 dimension_source: *dimension_source,
                 natural,
                 url: url.as_deref(),
@@ -5666,6 +5667,7 @@ impl Flow<'_> {
                         self.dom,
                         atom.node,
                         super::replaced::ImageInput {
+                            density: *density,
                             dimension_source: *dimension_source,
                             natural,
                             url: url.as_deref(),

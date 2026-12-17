@@ -43,6 +43,7 @@ pub(super) const DEFAULT_OBJECT_SIZE: (f32, f32) = (300.0, 150.0);
 /// with the active responsive candidate.
 #[derive(Clone, Copy)]
 pub(crate) struct ImageInput<'a> {
+    pub density: f32,
     pub dimension_source: NodeId,
     pub natural: Option<(f32, f32)>,
     pub url: Option<&'a str>,
@@ -85,6 +86,7 @@ pub(crate) fn size(
     vp: Vp,
 ) -> Option<Replaced> {
     let ImageInput {
+        density,
         dimension_source,
         natural,
         url,
@@ -241,10 +243,15 @@ pub(crate) fn size(
     } else {
         None
     };
-    let svg_ratio = if !inline_svg && !size_contained && (spec_w.is_none() || spec_h.is_none()) {
-        svg_view_box_ratio(url)
+    let vector = if !inline_svg && !size_contained && (spec_w.is_none() || spec_h.is_none()) {
+        svg_intrinsic(url)
     } else {
         None
+    };
+    let svg_ratio = vector.and_then(|v| v.ratio_only());
+    let natural = match (vector, natural) {
+        (Some(v), Some(_)) => Some(v.corrected(density)),
+        _ => natural,
     };
     // Prefer the exact viewBox ratio for a ratio-only image. A decoder may
     // supply a rasterized fallback size whose ratio differs slightly from the
@@ -269,8 +276,10 @@ pub(crate) fn size(
         preferred_svg_ratio(dom, node, None)
     } else if inline_svg {
         preferred_svg_ratio(dom, node, inline_ratio)
+    } else if let Some(vector) = vector {
+        preferred_svg_ratio(dom, node, vector.ratio)
     } else {
-        svg_ratio.or_else(|| ratio_of(dom, node, dimension_source, sizing_natural))
+        ratio_of(dom, node, dimension_source, sizing_natural)
     }
     .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
     let ratio_only = if spec_w.is_none()
@@ -294,7 +303,7 @@ pub(crate) fn size(
                 let h = match (ratio, sizing_natural) {
                     (Some(r), _) if r > 0.0 => w / r,
                     (None, Some((_, nh))) => nh,
-                    _ if inline_svg => default_h,
+                    _ if inline_svg || vector.is_some() => default_h,
                     _ => (w / 2.0).min(150.0),
                 };
                 (w, h)
@@ -303,7 +312,7 @@ pub(crate) fn size(
                 let w = match (ratio, sizing_natural) {
                     (Some(r), _) => h * r,
                     (None, Some((nw, _))) => nw,
-                    _ if inline_svg => default_w,
+                    _ if inline_svg || vector.is_some() => default_w,
                     _ => (h * 2.0).min(300.0),
                 };
                 (w, h)
@@ -312,7 +321,20 @@ pub(crate) fn size(
                 // Rule 3: block-constraint width from the containing block; the
                 // height follows the ratio.
                 (Some(r), _, _) => {
-                    let w = cb_w.unwrap_or(300.0).max(0.0);
+                    // CSS 2 §10.3.2 points to §10.3.3, which fits the
+                    // margin box. Auto horizontal margins resolve to zero.
+                    let edges = [super::style::LEFT, super::style::RIGHT]
+                        .into_iter()
+                        .map(|side| {
+                            style.border[side]
+                                + style.padding[side]
+                                    .resolve(cb_w)
+                                    .unwrap_or_default()
+                                    .max(0.)
+                                + style.margin[side].resolve(cb_w).unwrap_or_default()
+                        })
+                        .sum::<f32>();
+                    let w = (cb_w.unwrap_or(default_w) - edges).max(0.0);
                     (w, w / r)
                 }
                 (None, Some(n), _) => n,
@@ -542,10 +564,13 @@ pub(crate) fn dimension_attribute_ratio(dom: &Dom, dimension_source: NodeId) -> 
 
 /// SVG 2 intrinsic sizing: the exact `viewBox` ratio of an SVG image that
 /// supplies a ratio but no natural width or height.
+fn svg_intrinsic(url: Option<&str>) -> Option<crate::img::SvgIntrinsic> {
+    let url = url?;
+    crate::img::svg_url_intrinsic(url).or_else(|| crate::img::svg_intrinsic_get(url))
+}
+
 fn svg_view_box_ratio(url: Option<&str>) -> Option<f32> {
-    url.and_then(crate::img::svg_url_ratio_only)
-        .or_else(|| url.and_then(crate::img::svg_ratio_only_get))
-        .filter(|&r| r > 0.0)
+    svg_intrinsic(url)?.ratio_only()
 }
 
 pub(super) fn is_inline_svg(dom: &Dom, node: NodeId) -> bool {
@@ -639,8 +664,10 @@ pub(crate) fn natural_ratio(
 ) -> Option<f32> {
     if is_inline_svg(dom, node) && dom.content_replacement_image(node).is_none() {
         preferred_svg_ratio(dom, node, inline_svg_ratio(dom, node))
+    } else if let Some(vector) = svg_intrinsic(url) {
+        preferred_svg_ratio(dom, node, vector.ratio)
     } else {
-        svg_view_box_ratio(url).or_else(|| ratio_of(dom, node, dimension_source, natural))
+        ratio_of(dom, node, dimension_source, natural)
     }
     .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
@@ -777,6 +804,7 @@ mod tests {
             &dom,
             node,
             ImageInput {
+                density: 1.,
                 dimension_source: node,
                 natural,
                 url: Some("data:image/svg+xml,%3Csvg%20viewBox='0%200%20300%20100'/%3E"),
@@ -990,6 +1018,18 @@ mod tests {
     }
 
     #[test]
+    fn ratio_only_svg_fits_the_content_space_after_horizontal_edges() {
+        let (result, reads) = svg_size(
+            "style='display:block;margin:5px;border:5px solid teal;padding:2px 3px'",
+            Some((300., 100.)),
+            Some(746.),
+            None,
+        );
+        assert_eq!((result.box_w, result.box_h), (720., 240.));
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
     fn definite_svg_dimensions_skip_intrinsic_metadata() {
         for attributes in [
             "style='width:240px;height:120px'",
@@ -1062,6 +1102,7 @@ mod tests {
             &dom,
             node,
             ImageInput {
+                density: 1.,
                 dimension_source: node,
                 natural,
                 url: None,

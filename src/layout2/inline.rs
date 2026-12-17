@@ -3535,6 +3535,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 self.dom,
                 node,
                 super::replaced::ImageInput {
+                    density,
                     dimension_source,
                     natural,
                     url,

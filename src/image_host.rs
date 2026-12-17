@@ -27,6 +27,7 @@ pub(super) struct LoadedImage {
     density: f32,
     width: u32,
     height: u32,
+    svg: Option<crate::img::SvgIntrinsic>,
     clean: bool,
     bytes: Arc<[u8]>,
 }
@@ -44,15 +45,6 @@ impl ImagePayload {
     }
 }
 
-/// Probe a fetched resource the way HTML's image request does: available once
-/// its natural dimensions are known (#img-load), broken otherwise (#img-error).
-pub(super) fn probe(source: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    let size = crate::img::natural_size(bytes).ok()?;
-    // SVG 2 §8.12: a ratio-only SVG publishes its intrinsic ratio for layout.
-    crate::img::record_svg_intrinsic_metadata(source, bytes);
-    Some(size)
-}
-
 pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -> Value<'s> {
     let Some(loaded) = result else {
         return Value::Null;
@@ -60,6 +52,9 @@ pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -
     let Some(state) = ctx.host_mut::<HostState>() else {
         return Value::Null;
     };
+    // Keep the bitmap's physical dimensions for drawing APIs. HTML's
+    // public sizing getters use the vector's density-corrected lengths.
+    let natural = loaded.svg.map(|s| s.corrected(loaded.density));
     let source_handle = crate::render::ImageHandle::for_source(&loaded.source);
     let previous = state
         .images
@@ -100,6 +95,16 @@ pub(super) fn result_value<'s>(ctx: &mut Ctx<'s>, result: Option<LoadedImage>) -
     ] {
         if ctx.member_set(&record, &index.to_string(), value).is_err() {
             return Value::Null;
+        }
+    }
+    if let Some((width, height)) = natural {
+        for (index, dimension) in [("9", width), ("10", height)] {
+            if ctx
+                .member_set(&record, index, Value::Num(f64::from(dimension)))
+                .is_err()
+            {
+                return Value::Null;
+            }
         }
     }
     record
@@ -453,23 +458,28 @@ pub(super) fn call<'s>(
         None
     };
     let source = selected.source.clone();
-    let loaded = move |bytes: Arc<[u8]>, clean: bool, size: Option<(u32, u32)>| {
-        let (width, height) = size?;
-        Some(LoadedImage {
-            node_id: id,
-            source,
-            density,
-            width,
-            height,
-            clean,
-            bytes,
-        })
-    };
+    let loaded =
+        move |bytes: Arc<[u8]>, clean: bool, size: Option<crate::img::NaturalImageSize>| {
+            let crate::img::NaturalImageSize {
+                pixels: (width, height),
+                svg,
+            } = size?;
+            Some(LoadedImage {
+                node_id: id,
+                source,
+                density,
+                width,
+                height,
+                svg,
+                clean,
+                bytes,
+            })
+        };
     // Inline data has no network latency. Promise reactions still defer the
     // element's completion, and the prelude queues load/error as an element task.
     if let Some(data) = inline {
         let result = data.and_then(|(bytes, clean)| {
-            let size = probe(&selected.source, &bytes);
+            let size = crate::img::probe_source_size(&selected.source, &bytes);
             loaded(bytes, clean, size)
         });
         let result = result_value(ctx, result);
@@ -554,7 +564,8 @@ pub(super) fn call<'s>(
                     None => {
                         let (probed, source) = (image.clone(), name.clone());
                         tokio::task::spawn_blocking(move || {
-                            probed.natural_size(|bytes| probe(&source, bytes))
+                            probed
+                                .natural_size(|bytes| crate::img::probe_source_size(&source, bytes))
                         })
                         .await
                         .ok()

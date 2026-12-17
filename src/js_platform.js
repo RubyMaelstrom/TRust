@@ -21150,7 +21150,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function imageNaturalDimension(image, axis) {
         const state = imageState(image);
         if (!state) return 0;
-        if (state.current) return Math.floor(state.current[axis] / state.current[4]);
+        if (state.current) {
+            const current = state.current;
+            return Math.floor(current[9 + axis] ?? current[axis] / current[4]);
+        }
         return state.partial ? Math.floor(state.partial[axis] / state.partial[2]) : 0;
     }
     function imageDimension(image, axis) {

@@ -109,7 +109,7 @@ pub struct FetchedImage {
     pub(crate) url_list: Vec<Url>,
     pub(crate) timing: Option<Box<FetchTiming>>,
     /// Natural dimensions, probed once for every request sharing the response.
-    natural_size: std::sync::OnceLock<Option<(u32, u32)>>,
+    natural_size: std::sync::OnceLock<Option<crate::img::NaturalImageSize>>,
 }
 
 impl FetchedImage {
@@ -129,7 +129,7 @@ impl FetchedImage {
     }
 
     /// The probed natural size, when an earlier requester computed it.
-    pub(crate) fn known_natural_size(&self) -> Option<Option<(u32, u32)>> {
+    pub(crate) fn known_natural_size(&self) -> Option<Option<crate::img::NaturalImageSize>> {
         self.natural_size.get().copied()
     }
 
@@ -137,8 +137,8 @@ impl FetchedImage {
     /// once per response; `probe` runs only for the first requester.
     pub(crate) fn natural_size(
         &self,
-        probe: impl FnOnce(&[u8]) -> Option<(u32, u32)>,
-    ) -> Option<(u32, u32)> {
+        probe: impl FnOnce(&[u8]) -> Option<crate::img::NaturalImageSize>,
+    ) -> Option<crate::img::NaturalImageSize> {
         *self.natural_size.get_or_init(|| probe(&self.body))
     }
 
