@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRust · HTML implementation and retest · 17 December 2026</title>
+<style>
+
+:root{--ink:#192b38;--sub:#465d6b;--paper:#f4f6f6;--teal:#006759;--line:#cbd8d9;--alert:#9b3023;--blue:#135580}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.56 system-ui,sans-serif}
+header{background:#122d3e;color:#fff;border-bottom:5px solid #33baa8}
+.wrap{width:94%;max-width:1160px;margin:auto}
+header .wrap{padding:2.4em 0 2em}
+.eyebrow{font-weight:700;letter-spacing:.12em;font-size:.79em;text-transform:uppercase;color:#82e3d6}
+h1,h2,h3{line-height:1.22}
+h1{font-size:clamp(2em,4vw,3.1em);margin:.25em 0}
+h2{font-size:1.6em;margin:1.8em 0 .6em}
+h3{font-size:1.14em;margin:1.25em 0 .4em}
+p{max-width:88ch;margin:.5em 0 .9em}
+ul,ol{padding-left:1.5em}
+li{margin-bottom:.45em}
+a{color:var(--blue);text-underline-offset:3px;overflow-wrap:anywhere}
+a:hover{color:var(--teal)}
+nav{display:flex;flex-wrap:wrap;gap:.45em 1.5em;background:#fff;border-bottom:1px solid var(--line);padding:1em 3%;justify-content:center}
+nav a{font-weight:600}
+code,pre{font-family:ui-monospace,monospace;font-size:.91em;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;background:#e6eeee;border-left:4px solid var(--teal);padding:1em}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1em;margin:1.8em 0 1em}
+.stat{padding:.8em 1em;background:#fff;border-top:3px solid var(--teal)}
+.stat strong{display:block;font-size:2em;line-height:1.2;font-variant-numeric:tabular-nums}
+.stat:first-child{color:var(--alert);border-color:var(--alert)}
+.callout{background:#fff;border-left:4px solid var(--alert);padding:.9em 1.25em}
+.note,small,.evidence{color:var(--sub);font-size:.91em}
+.table{overflow:auto;margin:1em 0}
+table{border-collapse:collapse;width:100%;background:#fff;line-height:1.43;font-size:.93em}
+td,th{text-align:left;padding:.68em .8em;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+thead th{color:#fff;background:#244758;font-weight:600;vertical-align:bottom}
+tbody tr:nth-child(even){background:#f9fbfb}
+tbody th small{display:block;font-weight:400;margin:.35em 0}
+tfoot{background:#d6e8e5;font-weight:700}
+#results td,#results thead th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
+#results{min-width:760px}
+#results th:first-child{width:32%}
+#areas{min-width:735px}
+#areas th:first-child{width:20%}
+#areas td{width:40%}
+article{background:#fff;border:1px solid var(--line);padding:1em 1.4em;margin:1em 0;scroll-margin-top:1em}
+article h3{margin:.3em 0 .6em}
+article:target{outline:3px solid #3a9485}
+article p{max-width:97ch}
+article .evidence{font-size:.86em;padding-top:.7em;border-top:1px solid var(--line);margin-bottom:0;overflow-wrap:anywhere}
+.tag{font-size:.78em;color:var(--teal);font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.p0,.p1{border-left:4px solid var(--alert)}
+.p0 .tag,.p1 .tag{color:var(--alert)}
+label{font-size:.9em;font-weight:600}
+input,select,button{border:1px solid #718992;background:white;color:var(--ink);border-radius:4px;padding:.48em .65em;font:inherit}
+button{background:var(--teal);color:white;cursor:pointer}
+.controls{display:flex;flex-wrap:wrap;gap:1em;align-items:end}
+.controls label>*{display:block;margin-top:.25em}
+[hidden]{display:none!important}
+footer{margin:3em 0;border-top:1px solid var(--line);padding-top:1em}
+@media(max-width:740px){.stats{grid-template-columns:repeat(2,1fr)}article{padding:.7em .9em}nav{justify-content:start}.controls label{width:100%}input{max-width:100%}}
+@media print{body{background:white;font-size:10pt}header,.eyebrow,a,thead th{background:white;color:black}.wrap{width:100%}nav,.controls,.screen{display:none}article[hidden]{display:block!important}tr[hidden]{display:table-row!important}article,tr,.stat{break-inside:avoid}h2,h3{break-after:avoid}#areas,#results{min-width:0;font-size:8pt}.table{overflow:visible}td,th{padding:.4em}article .evidence{font-size:8pt}}
+
+
+.stats .stat:first-child{color:var(--ink);border-top-color:var(--teal)}
+.stats .risk{color:var(--alert);border-color:var(--alert)}
+.notice{max-width:none;margin:1.15rem 0;background:#e0f1ef;padding:1em 1.25em;border-left:4px solid var(--teal)}
+.notice p:last-child{margin-bottom:0}
+.status{display:flex;gap:.6em;align-items:baseline;flex-wrap:wrap;justify-content:space-between}
+.status a{font-size:.91rem}
+article{border-left:4px solid #27796f}
+article .subject{font-weight:600}
+article .result{margin-bottom:.65em}
+article h3{margin:.3em 0 .5em}
+.metric tbody td,.metric tfoot td{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.metric th:not(:first-child){text-align:right}
+.metric thead th{white-space:nowrap}
+#acceptance table th:first-child{width:22%}
+#acceptance table:first-child tbody th a{white-space:nowrap}
+#acceptance table tbody th a{overflow-wrap:normal}
+table caption{text-align:left;font-weight:600;margin:.2rem 0 .4rem}
+section{scroll-margin-top:1.5em}
+.rail{display:flex;flex-wrap:wrap;gap:.55em 1.2em}
+.rail a{font-weight:600}
+code{font-size:.88em}
+li{max-width:90ch}
+header p{max-width:75ch}
+footer{padding-bottom:1em}
+@media(max-width:580px){.wrap{width:92%}.stat{padding:.6em}.stat strong{font-size:1.45em}nav{gap:.5em .85em}td,th{padding:.5em}h2{font-size:1.35em}}
+@media print{article{break-inside:avoid}nav,.rail{display:none}.metric thead th{white-space:normal}.table{overflow:visible}details{display:block}}
+</style>
+</head>
+<body id="top">
+<header><div class="wrap">
+<div class="eyebrow">TRust browser engineering &nbsp; / &nbsp; 17 December 2026</div>
+<h1>HTML implementation and retest</h1>
+<p>What changed across the 38 findings, which failures remain, and how to verify the release build.</p>
+</div></header>
+<nav aria-label="Report"><a href="index.html">Original audit</a><a href="#acceptance">Release checks</a><a href="#comparison">Full comparison</a><a href="#follow">Remaining issues</a><a href="#speed">Performance</a><a href="#changes">38 findings</a><a href="#replay">Reproduce</a></nav>
+<main class="wrap">
+<div class="stats">
+<div class="stat"><strong>100 / 100</strong>behavior checks passed</div>
+<div class="stat"><strong>0 of 37</strong>original aborts recurred</div>
+<div class="stat"><strong>+1,951</strong>net gain in passing WPT pages</div>
+<div class="stat risk"><strong>2,358</strong>pages still short of a full pass</div>
+</div>
+<p class="notice"><strong>Ready for user testing.</strong> The release browser now passes all 100 behavior checks and the 37 parser pages that originally aborted. The share of Web Platform Test (WPT) pages passing every assertion rose from 58.3% to 77.2%. Remaining gaps include canvas, media, navigation, SVG and shadow DOM. The build has not been installed or published.</p>
+<p>TRust and the sibling TRust JS engine changed together. The last complete comparison used <code>82b74b2</code>. The test build at <code>f049b45</code> also includes later fixes for streamed frames, script adoption, storage, media, MathML links and delayed rendering. Its focused results appear separately below.</p>
+<section id="acceptance">
+<h2>Release checks</h2>
+<p>Run <code>target/release/trust-desktop --new-instance</code> from the TRust checkout to test the new binary when another instance is running. The checks below used the release headless browser, native component tests and loopback fixtures. They did not take control of a desktop session.</p>
+<div class="table"><table><caption>Original audit fixtures on the test build</caption><thead><tr><th scope="col">Fixture</th><th scope="col">Observed result</th></tr></thead><tbody>
+<tr><th scope="row"><a href="fixtures/behavior.html">behavior</a></th><td>All 100 checks passed from a local file and HTTP. The audit recorded 77. Two color checks now have distinct labels. The expected values did not change.</td></tr>
+<tr><th scope="row"><a href="fixtures/interfaces.html">interfaces</a></th><td>The secure loopback census found 161 Window and 23 worker interfaces, all 1,820 named members and 113 matching element interfaces. This checks exposure. Receiver and behavior tests are separate.</td></tr>
+<tr><th scope="row"><a href="fixtures/scripts.html">scripts</a></th><td>Mixed-case module ran, padded module stayed inert, padded map was rejected, and the external rules script reported an error. All three input paths agreed.</td></tr>
+<tr><th scope="row"><a href="fixtures/write.html">write</a></th><td>During document.write the inserted italic element was present and the later preformatted element was absent. Local, HTTP and charset-labeled HTTP agreed.</td></tr>
+<tr><th scope="row"><a href="fixtures/navigables.html">navigables</a></th><td>The child inherited the base. Both the document and its history changed on replacement. The embedded object exposed its loaded child.</td></tr>
+<tr><th scope="row"><a href="fixtures/storage.html">storage</a></th><td>The receiving document got one set and one removal for each store. The writer got no notifications.</td></tr>
+<tr><th scope="row"><a href="fixtures/messaging.html">messaging</a></th><td>The direct, port and worker paths retained boxed values. Window and worker rejected a non-byte Base64 input.</td></tr>
+<tr><th scope="row"><a href="fixtures/layout.html">layout</a></th><td>The split word wrapped, the ruby reading appeared above its base and the formula had a measurable box. Progress and meter displayed 0.5. Hidden content and until-found boxes differed as expected.</td></tr>
+<tr><th scope="row"><a href="fixtures/map.html">map</a></th><td>Pointer replay at (40, 40) and (120, 40) reached the west and east areas, in order. The text legend remained visible.</td></tr>
+<tr><th scope="row"><a href="fixtures/semantics.html">semantics</a></th><td>The semantic tree named the two buttons “Save changes” and “Send”, exposed the Account column heading and omitted the hidden and inert buttons.</td></tr>
+</tbody></table></div>
+<div class="table"><table><caption>Validation record</caption><thead><tr><th scope="col">Scope</th><th scope="col">Result</th></tr></thead><tbody>
+<tr><th scope="row">Debug suite</th><td>5,005 passed, 58 ignored</td></tr>
+<tr><th scope="row">Release suite</th><td>5,005 passed, 58 ignored</td></tr>
+<tr><th scope="row">TRust JS library with embed</th><td>3,930 passed, 11 ignored</td></tr>
+<tr><th scope="row">Tooling</th><td>Formatting and strict all-target Clippy checks passed. Nine Python runner tests passed.</td></tr>
+<tr><th scope="row">Collection and visibility</th><td>Ten focused tests passed with heap verification enabled. All 24 release renders showed the expected visible or hidden content.</td></tr>
+<tr><th scope="row">Original parser aborts</th><td>All 37 pages passed all 1,275 assertions.</td></tr>
+<tr><th scope="row">Parser coverage</th><td>All 5,423 assertions on 173 html5lib pages passed.</td></tr>
+<tr><th scope="row">Rendering and scripting</th><td>125 render-blocking and 266 script-movement assertions passed at normal test timing.</td></tr>
+<tr><th scope="row">Sanitizer links</th><td>225 checks passed across HTML, MathML and SVG.</td></tr>
+<tr><th scope="row">Pinned CSS checks</th><td>381 passed, no failed or incomplete pages.</td></tr>
+</tbody></table></div>
+<p class="note">Two early debug suite runs reproduced a timing failure in a scriptless child frame. The parent consumed the pending paint while the child stylesheet still blocked rendering. <code>f049b45</code> remembers that missed layout and wakes the page on release or timeout. The targeted failure was reproduced on one CPU. All 227 enabled HTTP tests then passed in that configuration. The new regression test also checks that the page goes idle afterward. The browser tests marked ignored include hardware-dependent, diagnostic and manual checks.</p></section>
+<section id="comparison">
+<h2>Full comparison across 10,328 test URLs</h2>
+<p>The same URL set ran before fixes and at <code>82b74b2</code>. A full pass requires normal harness completion, at least one passing assertion and no failures, unfinished assertions or unmet preconditions. The counts distinguish a process abort, a missing report and a harness timeout. As more tests become reachable, the number of assertions can change between runs.</p>
+<div class="table"><table class="metric"><caption>Each URL appears once</caption><thead><tr><th scope="col">Outcome</th><th scope="col">Original</th><th scope="col">Rerun</th><th scope="col">Change</th></tr></thead><tbody>
+<tr><th scope="row">Passed completely</th><td>6,019</td><td>7,970</td><td>+1,951</td></tr>
+<tr><th scope="row">Completed with a failing or unfinished assertion</th><td>2,928</td><td>1,240</td><td>−1,688</td></tr>
+<tr><th scope="row">Harness timeout</th><td>1,096</td><td>1,002</td><td>−94</td></tr>
+<tr><th scope="row">Harness error</th><td>163</td><td>85</td><td>−78</td></tr>
+<tr><th scope="row">No report</th><td>83</td><td>29</td><td>−54</td></tr>
+<tr><th scope="row">Unmet precondition only</th><td>2</td><td>2</td><td>0</td></tr>
+<tr><th scope="row">Process abort</th><td>37</td><td>0</td><td>−37</td></tr>
+</tbody><tfoot><tr><th scope="row">Total</th><td>10,328</td><td>10,328</td><td>0</td></tr></tfoot></table></div>
+<p><strong>2,023 URLs gained a complete pass and 72 lost one.</strong> On pages whose harness completed normally, passing assertions rose from 124,648 to 164,460. Failing assertions fell from 39,335 to 4,938. The two samples contain different numbers of completed assertions. The URL comparison above keeps the denominator fixed.</p>
+<div class="table"><table class="metric"><caption>Selected areas, including the largest decline</caption><thead><tr><th scope="col">Area</th><th scope="col">URLs</th><th scope="col">Original passes</th><th scope="col">Rerun passes</th><th scope="col">Net</th></tr></thead><tbody>
+<tr><th scope="row">Navigation API</th><td>507</td><td>2</td><td>424</td><td>+422</td></tr>
+<tr><th scope="row">Scripting</th><td>590</td><td>301</td><td>556</td><td>+255</td></tr>
+<tr><th scope="row">Browsing and navigation</th><td>340</td><td>55</td><td>181</td><td>+126</td></tr>
+<tr><th scope="row">HTML parsing</th><td>237</td><td>148</td><td>232</td><td>+84</td></tr>
+<tr><th scope="row">Dynamic markup</th><td>164</td><td>80</td><td>155</td><td>+75</td></tr>
+<tr><th scope="row">Custom elements</th><td>207</td><td>124</td><td>192</td><td>+68</td></tr>
+<tr><th scope="row">Render blocking</th><td>72</td><td>14</td><td>71</td><td>+57</td></tr>
+<tr><th scope="row">Canvas elements</th><td>1,351</td><td>1,000</td><td>1,077</td><td>+77</td></tr>
+<tr><th scope="row">Offscreen canvas</th><td>2,115</td><td>1,890</td><td>1,961</td><td>+71</td></tr>
+<tr><th scope="row">Sanitizer API</th><td>50</td><td>1</td><td>40</td><td>+39</td></tr>
+<tr><th scope="row">Web Storage</th><td>54</td><td>21</td><td>43</td><td>+22</td></tr>
+<tr><th scope="row">Workers</th><td>324</td><td>242</td><td>279</td><td>+37</td></tr>
+<tr><th scope="row">XHTML syntax</th><td>13</td><td>1</td><td>13</td><td>+12</td></tr>
+<tr><th scope="row">Audio and video</th><td>384</td><td>232</td><td>215</td><td>−17</td></tr>
+</tbody></table></div>
+<p class="rail"><a href="comparison.csv">Compare all 134 sections (CSV)</a><a href="results.csv">Inspect all 10,328 URLs (CSV)</a><a href="rechecks.csv">Inspect 114 rechecks (CSV)</a></p>
+<p class="note">The primary run covered 10,033 URLs using 14 jobs, half the usual test timeout and two seconds of grace. The supplemental 295 used five jobs, standard timeouts and two seconds of grace. Both ran on localhost without WebDriver. Some tests need input automation, HTTPS, distinct sites or media permissions. The runner can stop a still-running process after receiving the report. In that case the process exit field is empty. A missing report alone does not establish a crash.</p>
+</section>
+<section id="follow">
+<h2>Remaining issues and next priorities</h2>
+<p>The largest shortfall in passing pages was audio and video, with 44 losses and 27 gains. We repeated all 72 lost passes and 42 additional pages on <code>ae1dcde</code> with standard timeouts and three jobs. Across the 72, <strong>56 passed, 15 still failed and one timed out</strong>. These reruns leave the headline comparison unchanged. Changes in scheduling, code and test setup prevent attributing the recovery to any one cause.</p>
+<div class="table"><table><caption>Disposition of the 16 repeated losses</caption><thead><tr><th scope="col">Area</th><th scope="col">Pages</th><th scope="col">What to verify next</th></tr></thead><tbody>
+<tr><th scope="row">Canvas</th><td>8</td><td>Six offscreen color tests depend on em units. Two more cases cover EXIF orientation with flipY and resizing a placeholder canvas. Check the color context, orientation and exceptions against the applicable algorithm before changing behavior.</td></tr>
+<tr><th scope="row">Focus and modal dialogs</th><td>2</td><td>Check the focused element after a target disconnects and when an inert subtree becomes part of a modal dialog.</td></tr>
+<tr><th scope="row">Default styles</th><td>2</td><td>Investigate bidirectional isolation of search in a legacy-encoded document and the alignment returned by the reset-style test.</td></tr>
+<tr><th scope="row">Declarative shadow DOM</th><td>1</td><td>The tentative adopted-stylesheet test still differs on invalid specifiers. Preserve the valid entries and verify the applicable revision.</td></tr>
+<tr><th scope="row">Origins and HTTPS</th><td>3</td><td>Origin selection, secure-context and empty-response cases all passed in a separate environment with test-only HTTPS and distinct sites. They remain unresolved under the original runner configuration.</td></tr>
+</tbody></table></div>
+<p>The <a href="rechecks.csv">recheck data</a> also covers 42 pages outside the 72 lost passes. Across all 114 URLs, 59 passed, 26 failed, one timed out and 28 produced no report. The HTTPS column records only the 20 cases separately checked with a temporary test certificate and loopback host mapping. The release executables use their ordinary trust store. The isolated test certificate and modified test copies were removed after testing.</p>
+<h3>Further coverage needed</h3>
+<ul>
+<li><strong>Rendering and media.</strong> The full comparison still has 247 failing canvas element pages, 150 offscreen canvas pages and 84 media pages. Continue visual comparisons for WebVTT, seek behavior, in-band tracks and rendering of native controls. Inspect accessibility and input on physical devices.</li>
+<li><strong>SVG and safe parsing.</strong> TRust does not yet implement the declarative SVG animation timeline. A sanitizer test waiting for beginEvent timed out. The separate animation probe passed 10 of 328 assertions on 298 pages. The animation probe is outside the original comparison. No partial timing implementation ships in this build.</li>
+<li><strong>Navigation and custom elements.</strong> Repeat the outstanding cross-origin and popup cases with an HTTPS test server. Review registry boundaries, compound template updates and document replacement with active streams.</li>
+<li><strong>Standards differences.</strong> Keep tentative cases visible. The snapshot’s rules for named properties, placeholder canvas exceptions and the removal of hidden during beforematch can differ from individual test expectations. These cases remain in the counts.</li>
+</ul></section>
+<section id="speed">
+<h2>Performance on repeatable local workloads</h2>
+<p>Each measurement times a specific operation inside the page. The original and test binaries alternated order for the same local input. The table uses seven timed runs per build after one warm-up. Times are medians in milliseconds. Concurrent activity and different fonts can affect the results. These are small workloads and cannot predict the speed of a particular site.</p>
+<div class="table"><table class="metric"><caption>Lower elapsed time is better</caption><thead><tr><th scope="col">Operation</th><th scope="col">Original</th><th scope="col">Test build</th><th scope="col">Change</th></tr></thead><tbody>
+<tr><th scope="row">Create 12 hidden iframes and read each initial document</th><td>865.0</td><td>895.0</td><td>+3.5%</td></tr>
+<tr><th scope="row">Read the start times of 400 text cues</th><td>180.9</td><td>0.5</td><td>-99.7%</td></tr>
+<tr><th scope="row">Insert 400 text cues in order</th><td>116.9</td><td>4.3</td><td>-96.3%</td></tr>
+<tr><th scope="row">Encode 64 KiB of ASCII in a worker</th><td>8.6</td><td>0.2</td><td>-97.7%</td></tr>
+<tr><th scope="row">Decode the corresponding Base64 in a worker</th><td>15.1</td><td>0.4</td><td>-97.4%</td></tr>
+<tr><th scope="row">Encode 64 KiB containing bytes 0, 127, 128 and 255</th><td>8.8</td><td>0.4</td><td>-95.5%</td></tr>
+<tr><th scope="row">Decode that mixed byte sequence in the worker</th><td>14.6</td><td>1.3</td><td>-91.1%</td></tr>
+</tbody></table></div>
+<p><strong>Frame creation was slower.</strong> A second comparison ran the frame test nine times per build. The original took 867 ms, the first test build at <code>ae1dcde</code> took 892 ms, and the refreshed build took 893 ms. The medians suggest that most of the difference predates the rendering fix. The measurements do not establish the cause.</p>
+<p>The <a href="benchmarks/frame-creation.html">frame workload</a> checks that each new document has a body. The <a href="benchmarks/text-cues.html">cue workload</a> times its second pass, verifying the sum of start times and final list length. The <a href="benchmarks/worker-base64.html">worker workload</a> checks that decoding returns the original data. Startup time, server latency and the headless quiet interval are excluded. Both comparisons used the same six logical CPUs on this Linux workstation. The <a href="benchmarks/samples.csv">raw samples (CSV)</a> identify warm-ups and the separate frame comparison. For the worker rows, btoa means encode and atob means decode.</p>
+<p>Relevant changes include sharing the compiled platform startup program, indexing cue access, preserving native color precision, indexing import maps and avoiding repeated full copies of history state. On a separate 12-sample history workload during implementation, lazy restoration reduced median request-to-ready time from 220.5 to 187.2 ms for a history with 24 large states. The small-state control moved from 186.4 to 186.0 ms. These history numbers compare two intermediate implementations.</p>
+</section>
+<section id="changes">
+<h2>Implementation by finding</h2>
+<p>Each entry links back to its original evidence. Counts here come from focused runs made during implementation unless a build is identified. The groups overlap and should not be added together. Commit IDs refer to TRust unless marked TRust JS.</p>
+<div class="rail"><a href="#p0">P0 · Stability</a><a href="#p1">P1 · Core behavior</a><a href="#p2">P2 · APIs and rendering</a><a href="#p3">P3 · Compatibility</a></div>
+<h2 id="p0">P0 · Stability</h2>
+<article id="f00">
+<div class="status"><span class="tag">P0 · 00</span><a href="index.html#f00">Original finding 00</a></div>
+<h3>Parser stability</h3><p>TRust JS now selects the correct lexical environment when switching an active loop from interpreted to compiled execution. The browser test runner distinguishes a missing harness report from an actual process failure.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 37 original aborts completed and passed. The engine has a regression for the nested per-iteration binding that triggered the abort.</p>
+<p class="evidence">Selected changes &nbsp; <code title="1d4d726547bde7cfa5d3cf533adb7a59cf679571">TRust JS 1d4d7265</code> · <code title="88ee243d8a67b1cc76d979de08f7dd0181a67aa3">88ee243</code> · <code title="97c108e83b37ea4b760b737a0ec6553733e2e53f">97c108e</code></p></article>
+<p><a href="#changes">Return to priorities</a></p>
+<h2 id="p1">P1 · Core behavior</h2>
+<article id="f01">
+<div class="status"><span class="tag">P1 · 01</span><a href="index.html#f01">Original finding 01</a></div>
+<h3>Sanitizer options</h3><p>Document, Element and ShadowRoot parsing share a configuration converter and parser-time filtering. Filtering covers namespaces, template contents and declarative roots. Invalid configurations raise exceptions.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The removal-list examples in the behavior fixture now retain only the bold element. Separate checks exercise omitted options, invalid lists and processing instructions. The 225 HTML, SVG and MathML link checks passed. SVG timing and some shadow-root cases remain open under finding 19.</p>
+<p class="evidence">Selected changes &nbsp; <code title="f7baae7fe344d6d2f8c0aa49bdf9d54526463290">f7baae7</code> · <code title="ae1dcded088f1a8ad27a456b4c67e1e480e37b2d">ae1dcde</code></p></article>
+<article id="f02">
+<div class="status"><span class="tag">P1 · 02</span><a href="index.html#f02">Original finding 02</a></div>
+<h3>Form owners during tree repair</h3><p>The tree builder preserves a parser-assigned form owner when the repaired tree places a control outside the form. Changes to the tree, form IDs or explicit associations invoke the reset rules.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused ownership group rose from 112 to 118 of 118 assertions. DOM, fragment and submission tests cover the repaired-tree case.</p>
+<p class="evidence">Selected changes &nbsp; <code title="9ae4374716800bd47a1fed4af4dabd1daf9be7df">9ae4374</code> · <code title="9fd1c0d37685a8c488f966e72537375889877258">9fd1c0d</code></p></article>
+<article id="f03">
+<div class="status"><span class="tag">P1 · 03</span><a href="index.html#f03">Original finding 03</a></div>
+<h3>Script types and preparation</h3><p>The document parser, frame parser and dynamic loader now share script classification. They preserve significant whitespace for module, import map and speculation rule types. A moved script is checked against its intended document.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused script-type group passed 535 of 535 assertions, with 19 further module checks. All 266 assertions across 56 script-movement pages passed, including adoption while HTTP data was still arriving. One diagnostic run tripled the test timers while the server delays stayed fixed. That separate run passed 244 of 266. The normal timing run passed all 266.</p>
+<p class="evidence">Selected changes &nbsp; <code title="17b6ccf1091392c2e4ad38cbbb2146e30adf01f0">17b6ccf</code> · <code title="fd2f6e349fb638d19ca4008c0d922ae1de83e80c">fd2f6e3</code> · <code title="4d596a92c71eda1c1ef7faafd73d078e936e4807">4d596a9</code> · <code title="75e32e2d9dc283937d7b04f39a69ce12ad8456f1">75e32e2</code></p></article>
+<article id="f04">
+<div class="status"><span class="tag">P1 · 04</span><a href="index.html#f04">Original finding 04</a></div>
+<h3>Storage events and partitioning</h3><p>A successful write queues events in eligible peer documents with each recipient’s Storage object. Identical writes, failed writes and the writer itself produce no notification. Local and session storage retain separate lifetimes and quotas.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 1,291 assertions on 54 Web Storage pages passed with mixed origins and popup permission. Tests also cover a hidden listener, a retired frame and a cross-origin parent’s opener.</p>
+<p class="evidence">Selected changes &nbsp; <code title="7128fb9cb4fe0bf59b9f72656e8afa8d73b821b9">7128fb9</code> · <code title="5284db00d915a6f824d6b1a9d5c4bc21c48acf5c">5284db0</code></p></article>
+<article id="f05">
+<div class="status"><span class="tag">P1 · 05</span><a href="index.html#f05">Original finding 05</a></div>
+<h3>Accessible names and native semantics</h3><p>The accessible tree resolves scoped references and labels, excludes hidden content, and exposes heading levels, landmarks, table associations, expanded state and numeric ranges. The same tree feeds AccessKit.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The semantic fixture now reports “Save changes” and “Send” and excludes the hidden button. Direct AccessKit adapter tests ran without taking over the workstation. Screen-reader behavior in a live desktop session remains unverified.</p>
+<p class="evidence">Selected changes &nbsp; <code title="c545b599bc0ac51704d47377eb6032974c9f6126">c545b59</code> · <code title="e04984220583db4ae6f4eae31fdf0c5673e6be06">e049842</code></p></article>
+<article id="f06">
+<div class="status"><span class="tag">P1 · 06</span><a href="index.html#f06">Original finding 06</a></div>
+<h3>Image maps and link activation</h3><p>Image maps keep their ordinary children in layout. Hit testing resolves the current map, uses area order, and maps pointer coordinates through borders, transforms and scrolling. The terminal exposes area links. Downloads use the browser’s save flow.</p>
+<p class="result"><strong>Verification</strong> &nbsp; Trusted clicks in the 160-pixel fixture reached west and east. Further checks covered live shape changes and the scaled server-side map coordinate 20,10. AccessKit represents the link collection as a group.</p>
+<p class="evidence">Selected changes &nbsp; <code title="1296c62ae5ce32a96195dc2e78ce92a78c0df729">1296c62</code> · <code title="de7716f64dededa91a60b79c34c646e3dd755808">de7716f</code></p></article>
+<article id="f07">
+<div class="status"><span class="tag">P1 · 07</span><a href="index.html#f07">Original finding 07</a></div>
+<h3>Object and embed</h3><p>The browser selects a supported image or child document from the response, enforces embedding restrictions, and restores fallback content on failure. Changing a source tears down the previous content and document handles.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The local HTTPS run passed all 69 assertions across 32 object and embed pages. The fixtures exercise HTML, PNG, SVG, unsupported types and fallback. No legacy plugin runtime was added. The ordinary HTTP runner passed 68 of 69, with the HTTPS resource case failing.</p>
+<p class="evidence">Selected changes &nbsp; <code title="0076fa8945fad46e0c4757bcfeeb8d35df073ca9">0076fa8</code></p></article>
+<article id="f08">
+<div class="status"><span class="tag">P1 · 08</span><a href="index.html#f08">Original finding 08</a></div>
+<h3>History across document replacement</h3><p>History is now associated with a Document. Replacing an initial blank document can retain the Window while creating a new History object. Same-document traversal keeps the object and updates joint history before popstate.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The original association test passed all eight assertions. Tests retain the old handle across replacement, traverse frame histories and check lifecycle ordering. See also findings 20 and 36.</p>
+<p class="evidence">Selected changes &nbsp; <code title="94950131db45421b4b4887a6cc540f01a07287f1">9495013</code> · <code title="ec6d053eb6b10d6ca180650f3b40af0d5fa29169">ec6d053</code> · <code title="bdcbcc4b9e4a9e3318823d4710e807a05e1115fe">bdcbcc4</code></p></article>
+<p><a href="#changes">Return to priorities</a></p>
+<h2 id="p2">P2 · APIs and rendering</h2>
+<article id="f09">
+<div class="status"><span class="tag">P2 · 09</span><a href="index.html#f09">Original finding 09</a></div>
+<h3>Document bases</h3><p>URL resolution uses the owning document’s fallback base. The first eligible base freezes its URL until the relevant attribute or tree position changes. A document’s base URI policy applies before the URL takes effect.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The navigation fixture confirms inheritance into the child. Regression tests cover detached bases, parent mutations, encoding, cloning and policy violations.</p>
+<p class="evidence">Selected changes &nbsp; <code title="020da40184d367285010331bb9c9dc798706c88d">020da40</code> · <code title="65d068ff8cd379557bca9f823de4e28b8f62d039">65d068f</code> · <code title="71c5127e6019e5abc152f0eb2ccab8863e9c1119">71c5127</code></p></article>
+<article id="f10">
+<div class="status"><span class="tag">P2 · 10</span><a href="index.html#f10">Original finding 10</a></div>
+<h3>Document named properties</h3><p>The browser indexes eligible names in tree order. TRust JS consults this live index during property lookup. Duplicate names produce a live collection and a named frame can resolve to its WindowProxy.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The targeted run passed 132 of 132 established checks. A tentative test expecting built-in properties to win disagrees with the audited HTML definition of LegacyOverrideBuiltIns. It passed one of eight checks.</p>
+<p class="evidence">Selected changes &nbsp; <code title="224840f98be834faf80ef12d5806033f87f13dca">224840f</code> · <code title="13169eadfaf31e406b4c3b5211c89996d404a735">TRust JS 13169ead</code></p></article>
+<article id="f11">
+<div class="status"><span class="tag">P2 · 11</span><a href="index.html#f11">Original finding 11</a></div>
+<h3>Grouped disclosures</h3><p>Insertion, renaming and opening a details element update its own group. Inserting an already-open member preserves the earlier open peer. Queued toggle events retain the first old state and the final new state.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 37 focused assertions passed, up from eight. Pointer replay and keyboard tests exercise summary activation. The script fixture records one closed-to-open event.</p>
+<p class="evidence">Selected changes &nbsp; <code title="c52914b7cf1b93646f03ff5ff11e9c916d8cfefe">c52914b</code></p></article>
+<article id="f12">
+<div class="status"><span class="tag">P2 · 12</span><a href="index.html#f12">Original finding 12</a></div>
+<h3>Hidden content and search</h3><p>The cascade distinguishes hidden content, content hidden until found, and ordinary content. Find and fragment navigation dispatch beforematch before revealing ancestors and recheck the tree after listeners run. A frame filtered from a rendering update while its stylesheet is pending receives its missed layout when the blocker clears.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The fixture keeps the searchable box while excluding its contents. The focused run passed 46 of 47 assertions. One case expects the reveal process to continue after a listener removes the hidden attribute.</p>
+<p class="evidence">Selected changes &nbsp; <code title="cd167f3f7bd724d84d88c47cc05a2829cfc862d3">cd167f3</code> · <code title="4aafa5580ba826734d085db7d37a2b75c9602484">4aafa55</code> · <code title="f049b45175121b1ffabc6780c3ba6c76c1ea6aa5">f049b45</code></p></article>
+<article id="f13">
+<div class="status"><span class="tag">P2 · 13</span><a href="index.html#f13">Original finding 13</a></div>
+<h3>Rendered text</h3><p>The native text collector accounts for white space, box participation, text transforms, block breaks, first-line styling and table separators. An unrendered root uses its text content.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused release run passed 1,404 of 1,406 assertions. The two differences concerned an audio element without controls and fallback content in an object without a resource.</p>
+<p class="evidence">Selected changes &nbsp; <code title="62509db370d5d243d3dac84ef073f49f1dbbff2f">62509db</code></p></article>
+<article id="f14">
+<div class="status"><span class="tag">P2 · 14</span><a href="index.html#f14">Original finding 14</a></div>
+<h3>Form reset and radio groups</h3><p>Form reset now holds a per-form lock while dispatching a trusted, cancelable reset event. Reentrant calls leave the ongoing reset alone. Radio groups follow changes to form ownership and tree position.</p>
+<p class="result"><strong>Verification</strong> &nbsp; Both release behavior runs passed. Native tests cover cancellation, nested reset, unlocking, group ownership and detached roots. The radio owner checks passed seven of seven.</p>
+<p class="evidence">Selected changes &nbsp; <code title="95b046e60e0915ffac2115c215b6e1d2ba3aa75f">95b046e</code> · <code title="a3838d0a0d460c71ddf3097ae8a1248bc5f8bfa5">a3838d0</code></p></article>
+<article id="f15">
+<div class="status"><span class="tag">P2 · 15</span><a href="index.html#f15">Original finding 15</a></div>
+<h3>Custom select content</h3><p>Changes to selection, parser insertion and DOM mutation refresh the selectedcontent clone. The implementation bounds recursive cloning. Ordinary form submission continues to use the selected option.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused group rose from 36 to 113 of 116 assertions during implementation. Release click replay also exercised changing the choice. Some customizable-select styling and cloning cases still differ.</p>
+<p class="evidence">Selected changes &nbsp; <code title="0388f263401cb35e20d06d9ac34e86ed56dbf02d">0388f26</code> · <code title="5020907fe674c422dac4e6d110f1322f5bf18718">5020907</code></p></article>
+<article id="f16">
+<div class="status"><span class="tag">P2 · 16</span><a href="index.html#f16">Original finding 16</a></div>
+<h3>Progress and meter</h3><p>Layout reserves space for both controls. Terminal and graphical displays use the current ranges, regions and values. Progress also distinguishes the indeterminate state.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The release fixture measured progress at 160 × 16 CSS pixels and meter at 80 × 16. Both read 0.5. The focused group passed all 81 checks. Replayed clicks toggled an indeterminate progress bar to 0.75 and back.</p>
+<p class="evidence">Selected changes &nbsp; <code title="9e24e371402872aa273207ad8d38d3be97dfb08e">9e24e37</code></p></article>
+<article id="f17">
+<div class="status"><span class="tag">P2 · 17</span><a href="index.html#f17">Original finding 17</a></div>
+<h3>Line breaks, ruby and mathematical text</h3><p>Line breaking and intrinsic sizing honor wbr. Ruby places the reading separately from its base. MathML Core layout supplies expression boxes, text selection, focus and link activation.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The release fixture wraps at wbr into 40 pixels instead of 20. The expression occupies 41 × 12 pixels. The MathML presentation subset passed 809 of 859 checks and its CSS subset passed 1,739 of 1,778. Advanced spacing and font-dependent geometry still need work.</p>
+<p class="evidence">Selected changes &nbsp; <code title="5e8d28d0d82615f4b94ac513c3fdae863f869db2">5e8d28d</code> · <code title="51865e1d241cf9dfab0139e6d23c05f2b013577f">51865e1</code> · <code title="2be3e05f0c096eafdcae2b3f57be674e11005a7f">2be3e05</code> · <code title="042b0663fe22103b254d043d2c3585d1b6929b19">042b066</code> · <code title="ae1dcded088f1a8ad27a456b4c67e1e480e37b2d">ae1dcde</code></p></article>
+<article id="f18">
+<div class="status"><span class="tag">P2 · 18</span><a href="index.html#f18">Original finding 18</a></div>
+<h3>Canvas backing stores</h3><p>The drawing context retains its requested color and precision through raster operations, snapshots and serialization. Window and worker paths validate settings, sample coordinates and pixel formats.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused 215-page run passed 1,453 of 1,528 assertions, 621 more than before. Playback policy affected 64 video checks. A separate muted replay passed all 64. Offscreen color parsing and EXIF orientation need further comparison.</p>
+<p class="evidence">Selected changes &nbsp; <code title="8fc8386cd268759bf810abe20026d0fcef120554">8fc8386</code> · <code title="f28f29f9f2626df497364b6c5a4c4ed2104b2d0a">f28f29f</code></p></article>
+<article id="f19">
+<div class="status"><span class="tag">P2 · 19</span><a href="index.html#f19">Original finding 19</a></div>
+<h3>Safe parsing and streaming</h3><p>The safe and unsafe document, element and shadow-root methods share the sanitizer and Trusted Types checks. Positional insertion, streamed fragments, closed writers and template updates use the parser and custom element machinery.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The stream group passed 1,719 of 1,732 assertions. The broad run gained 39 passing sanitizer pages. XML shadow hosts, newer declarative-root options, some template patches and the SVG animation case need separate follow-up. See the <a href="https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#built-in-animating-url-attributes-list">HTML sanitizer rules</a> and <a href="https://www.w3.org/TR/smil-animation/">SMIL timing model</a>.</p>
+<p class="evidence">Selected changes &nbsp; <code title="76c63f51568e857b50614492c2fa652dd8bbb9ae">76c63f5</code> · <code title="2c79c6d8e79ad477f4e97faf49cead06f2616fb8">2c79c6d</code> · <code title="d464e53689ccedb83f5855880e9778308a98b714">d464e53</code> · <code title="46ab265753ba3fc6d3f0d2cd853f5c3e74c64bd7">46ab265</code> · <code title="69ddf5d48e129bf867d8e7e088ca512690cc482d">69ddf5d</code></p></article>
+<article id="f20">
+<div class="status"><span class="tag">P2 · 20</span><a href="index.html#f20">Original finding 20</a></div>
+<h3>Navigation and document lifecycle</h3><p>Entries, keys, state, interception, aborts and completion promises follow committed history. WindowProxy checks use the active document’s origin. Page swap, reveal and cache diagnostics are connected to the page lifecycle.</p>
+<p class="result"><strong>Verification</strong> &nbsp; Navigation API pages passing completely rose from two to 424 of 507. Cross-document and frame lifecycle checks remain a priority among the 83 other pages. Diagnostics do not imply that every page is cached.</p>
+<p class="evidence">Selected changes &nbsp; <code title="6e9ec086b8a3715489948809a440cb63a8839704">6e9ec08</code> · <code title="77d8d3978281e13c59afb085dcc572ef3b34da8b">77d8d39</code> · <code title="44097b8b2b1b540d9a9283f2a2a99c89ed54283b">44097b8</code> · <code title="beb3131d837c961328db80f11b20354336b4e743">beb3131</code></p></article>
+<article id="f21">
+<div class="status"><span class="tag">P2 · 21</span><a href="index.html#f21">Original finding 21</a></div>
+<h3>Captions, regions and transcripts</h3><p>Cue activation follows playback, seeks and track selection. The video renderer positions cues and regions, exposes language controls and supplies a transcript. Progressive WebM and Matroska support in-band WebVTT.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The track group passed 166 of 176 assertions with autoplay enabled. Of 252 WebVTT visual comparisons, 179 matched exactly. Region placement and styling still vary. Embedded MP4 and Media Source text tracks are outside the implemented playback path. Track mapping follows the <a href="https://www.webmproject.org/docs/container/#webvtt-guidelines">WebM WebVTT guidance</a> and <a href="https://www.matroska.org/technical/subtitles.html">Matroska subtitle mappings</a>.</p>
+<p class="evidence">Selected changes &nbsp; <code title="bbe2200a7f1000fd57b03177104be263a26ef534">bbe2200</code> · <code title="99b30c5dab1b440f15091f561ac21bf2560058a7">99b30c5</code> · <code title="f0dfd5c9b38aa1891797b99e2de6b121f9fc4777">f0dfd5c</code> · <code title="4147e497eb2402675b8298b09b5874d25efaaaca">4147e49</code></p></article>
+<article id="f22">
+<div class="status"><span class="tag">P2 · 22</span><a href="index.html#f22">Original finding 22</a></div>
+<h3>Pickers and page drags</h3><p>Date, month, week, time, local date-time and color have dedicated controls. Datalist choices, keyboard and touch input, cancellation, drag payloads, operation rules and cross-frame drops use the browser input path.</p>
+<p class="result"><strong>Verification</strong> &nbsp; Release replays covered 13 tap sequences, nine drag and cancellation paths and six frame cases. The drag group passed 420 of 425 checks. Physical touch input, platform screen readers and external applications were not used.</p>
+<p class="evidence">Selected changes &nbsp; <code title="7e253593c6fbf33249f9b008d7189630f0445650">7e25359</code> · <code title="ecb7b991a185083451da00ee3428d5645b4c147f">ecb7b99</code> · <code title="75891ce52bb366f5f861d1b1fde5cec7ea398c96">75891ce</code> · <code title="820a06db6297a7b7fd246bdb8fcd35b1500450ec">820a06d</code></p></article>
+<article id="f23">
+<div class="status"><span class="tag">P2 · 23</span><a href="index.html#f23">Original finding 23</a></div>
+<h3>Module resolution</h3><p>The host supplies import.meta.resolve with each module’s original base and the realm’s import map. Resolving a specifier does not fetch it. Failed resolutions, shared imports and redirects preserve their ordering and error information.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused resolver cases passed 39 of 39 checks and the data-driven cases passed 239 of 239. The release fixture sees a function on file and both HTTP paths.</p>
+<p class="evidence">Selected changes &nbsp; <code title="8d7271f9a5246207b82b6dfc7a2b4e8b045bc777">TRust JS 8d7271f9</code> · <code title="365f7472f94a22f40088bf38837190c202e666d4">365f747</code> · <code title="d05e6a8e348fcea69e588a3c23997f715512d8ae">d05e6a8</code> · <code title="0a7c7155f2b4977f4008f0140214165a486d65bf">0a7c715</code></p></article>
+<article id="f24">
+<div class="status"><span class="tag">P2 · 24</span><a href="index.html#f24">Original finding 24</a></div>
+<h3>Attribute selector case</h3><p>Default matching uses the HTML attribute rules only where applicable. Explicit sensitive and insensitive flags are distinct. XML, custom attributes and foreign elements retain their own matching rules.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused selector run passed 1,958 of 1,958 assertions. Checks cover all value operators, matches, queries and restyling after mutation.</p>
+<p class="evidence">Selected changes &nbsp; <code title="cd764c14853177fbf580e4dcf3865004a779cc7d">cd764c1</code> · <code title="2119be6034e102dadafacf7a553dacf601b89e90">2119be6</code></p></article>
+<article id="f25">
+<div class="status"><span class="tag">P2 · 25</span><a href="index.html#f25">Original finding 25</a></div>
+<h3>Custom element adoption</h3><p>Owner changes now queue reactions with the proper old and new documents. The browser retains registry boundaries and updates form association through moves between live documents, detached trees and template contents.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 194 focused adoption checks passed. Complete passes across the 207 custom element pages rose from 124 to 192. Scoped registry and upgrade cases still account for some differences.</p>
+<p class="evidence">Selected changes &nbsp; <code title="1dbfcecbefbc0abd1cee0842985493fb3b58ec1c">1dbfcec</code> · <code title="a6e7b5f42e49052576e61bdc6f99685e8fa7e4dc">a6e7b5f</code> · <code title="d204d7706e4110a1aa755fa0ea7456baba589862">d204d77</code> · <code title="47aa81fb9e0e975563ab64a793ff4c64a51120ef">47aa81f</code> · <code title="27b6f4dfe4ca282066a0e4823f4c16d99f7a537c">27b6f4d</code></p></article>
+<article id="f26">
+<div class="status"><span class="tag">P2 · 26</span><a href="index.html#f26">Original finding 26</a></div>
+<h3>Parser timing across input paths</h3><p>Buffered HTML and live frame responses now use the active parser insertion point. Scripts see only the parsed prefix. Replacement cancels outstanding work. The streaming fast path waits for a known transport encoding and falls back to buffered decoding where necessary.</p>
+<p class="result"><strong>Verification</strong> &nbsp; Local files, unlabeled HTTP and UTF-8 HTTP all produced i, Inserted, false during document.write. A focused run passed all 5,423 assertions on 173 parser pages. The broad run timed out on one of these pages. Its longer rerun passed all 191 assertions.</p>
+<p class="evidence">Selected changes &nbsp; <code title="9fd1c0d37685a8c488f966e72537375889877258">9fd1c0d</code> · <code title="adc918b6f2015a89dab0d52a992a3a6f3a8e2182">adc918b</code> · <code title="22e375b9e295b1ba06e097229ab23723f1ec60bd">22e375b</code> · <code title="28e1fc9788443e2c226790158a0640841b26d80c">28e1fc9</code> · <code title="4d596a92c71eda1c1ef7faafd73d078e936e4807">4d596a9</code></p></article>
+<article id="f27">
+<div class="status"><span class="tag">P2 · 27</span><a href="index.html#f27">Original finding 27</a></div>
+<h3>Unicode boundaries</h3><p>The tokenizer, DOM strings, serialization and URL conversion now distinguish Unicode scalar input from JavaScript’s UTF-16 code units. Character references avoid an extra conversion.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The high-plane character probe passes on file and HTTP. Additional tests cover noncharacters, private-use text, isolated surrogate code units and paired units through markup and attribute round trips. The <a href="https://www.w3.org/TR/xml/#charsets">XML character definition</a> governs XML input.</p>
+<p class="evidence">Selected changes &nbsp; <code title="ebb5a243323f5ecf70e7688b0958a7183ab0309c">ebb5a24</code> · <code title="590f473c00d3fc9807ed74655c0a872f4062dfb1">590f473</code> · <code title="d081c2a96d1123c1ec1fd04d2ddc5270e74383d5">d081c2a</code></p></article>
+<article id="f28">
+<div class="status"><span class="tag">P2 · 28</span><a href="index.html#f28">Original finding 28</a></div>
+<h3>XHTML named entities</h3><p>The XML parser recognizes the specified public identifiers and supplies a local entity table. Ordinary XML processing still enforces well-formedness. Arbitrary external entity retrieval stays disabled.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 13 pages in the XHTML syntax group passed completely, with 25,607 passing assertions. Separate tests cover unrecognized identifiers, missing doctypes, script activation and live XML documents.</p>
+<p class="evidence">Selected changes &nbsp; <code title="6aa02c14634f11ae8e75c81f2dffebc95c7d5cd8">6aa02c1</code> · <code title="f7d1dc375ab677724b2f126c4a9c6cda6baf643e">f7d1dc3</code> · <code title="9bdd81e5b54fa5f3596ecbbd5ae922a99fd683a3">9bdd81e</code></p></article>
+<article id="f29">
+<div class="status"><span class="tag">P2 · 29</span><a href="index.html#f29">Original finding 29</a></div>
+<h3>Web IDL receivers and prototypes</h3><p>DOM, event, Window, collection and worker bindings validate the receiver before argument conversion. Prototype placement, cross-realm calls and the specified lenient exceptions have dedicated tests.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The focused check across 74 element types rejected 3,566 invalid calls and preserved 24 lenient cases. Worker checks passed 369 of 369. The census measures name exposure only. It cannot prove every argument, exception or descriptor.</p>
+<p class="evidence">Selected changes &nbsp; <code title="c25f525699bade9a5b104e1c12134c0d1088040c">c25f525</code> · <code title="4fecf6f861d16aa5fc6d0fb5921d7741856d2deb">4fecf6f</code> · <code title="a00433c1b2812467356db6b04925cffac09e23eb">a00433c</code> · <code title="90ebcd8c73dd53c2e579e4c16a67941ff0aaff97">90ebcd8</code> · <code title="1a99af8bd23012a797ce94d3389158025f6f51b8">1a99af8</code></p></article>
+<article id="f36">
+<div class="status"><span class="tag">P2 · 36</span><a href="index.html#f36">Original finding 36</a></div>
+<h3>Structured cloning</h3><p>The clone operation reads primitive wrappers’ internal values and rebuilds the graph using the receiving realm’s intrinsics. Aliases, boxed BigInt, signed zero and special number values survive. Storage and message transfers share the rules for supported values.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All wrapper probes passed through direct cloning, a message port and a worker. A broader 32-page run passed 1,232 of 1,238 assertions. Separate IndexedDB groups passed 650 of 650 and 951 of 951 checks.</p>
+<p class="evidence">Selected changes &nbsp; <code title="65eb6a1eda1193cdf4842c1ccf5fe998cf8319d2">TRust JS 65eb6a1e</code> · <code title="7ab6357bf75bc4a246dc2711b569117174c34f55">7ab6357</code> · <code title="16808c5f38fc5799156ae250c777ef0a9ece8725">16808c5</code> · <code title="cd916f1680e839bdb8b38c5932dffbd946e3f29d">cd916f1</code> · <code title="2fe4678172c1390cbcc8e6c07f37050e74adaf96">2fe4678</code></p></article>
+<article id="f37">
+<div class="status"><span class="tag">P2 · 37</span><a href="index.html#f37">Original finding 37</a></div>
+<h3>Base64 across realms</h3><p>Window and workers now share argument conversion and byte validation. The native encoder rejects non-byte input. Decoding follows the Infra whitespace and padding rules.</p>
+<p class="result"><strong>Verification</strong> &nbsp; Both realms report InvalidCharacterError for U+0100. The focused run passed all 760 checks, up from 753. An independent comparison included 37,449 short inputs.</p>
+<p class="evidence">Selected changes &nbsp; <code title="c5357f890dbb66e8b1cb6710679fa300eb769689">c5357f8</code> · <code title="b9158c10d322e333ef96b78b9d69f89250d1895e">b9158c1</code></p></article>
+<p><a href="#changes">Return to priorities</a></p>
+<h2 id="p3">P3 · Compatibility</h2>
+<article id="f30">
+<div class="status"><span class="tag">P3 · 30</span><a href="index.html#f30">Original finding 30</a></div>
+<h3>Signed zero in tabIndex</h3><p>The shared integer conversion returns positive zero for the string “-0” while retaining HTML whitespace, sign and range behavior.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The 119 negative-zero differences disappeared. The later reflection run passed 61,463 of 61,468 checks across all properties. The five differences were unrelated to tabIndex.</p>
+<p class="evidence">Selected changes &nbsp; <code title="cd167f3f7bd724d84d88c47cc05a2829cfc862d3">cd167f3</code></p></article>
+<article id="f31">
+<div class="status"><span class="tag">P3 · 31</span><a href="index.html#f31">Original finding 31</a></div>
+<h3>Number step validation</h3><p>An integer fast path handles everyday values. A bounded decimal calculation preserves the remainder when a large floating-point quotient would round to an integer. Range control rounding remains separate.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 28 step mismatch checks passed. A separate comparison with a decimal reference covered 1,600 cases, including large quotients and fractional bases.</p>
+<p class="evidence">Selected changes &nbsp; <code title="0e60f5b49bc3853076de77d5a84b7312b459081d">0e60f5b</code></p></article>
+<article id="f32">
+<div class="status"><span class="tag">P3 · 32</span><a href="index.html#f32">Original finding 32</a></div>
+<h3>Checkbox switches</h3><p>The switch attribute changes presentation, accessibility and two-state behavior while retaining the checkbox’s stored state. Mouse and primary touch gestures can drag the thumb. Reset and form semantics use the normal control model.</p>
+<p class="result"><strong>Verification</strong> &nbsp; The original ten switch checks passed. Tests exercise removal of the attribute, pointer movement, cancellation, keyboard activation, submission and state restoration.</p>
+<p class="evidence">Selected changes &nbsp; <code title="01611420b81781f0db743f13814026751b662d36">0161142</code> · <code title="2a738415a4b23695119ba4d92e5045448d426e0d">2a73841</code> · <code title="c53a48af43cfbb04b190e241adbd8f0da65ea541">c53a48a</code></p></article>
+<article id="f33">
+<div class="status"><span class="tag">P3 · 33</span><a href="index.html#f33">Original finding 33</a></div>
+<h3>Origin</h3><p>The shared origin representation preserves opaque identity across appropriate calls. Window and worker realms expose conversion, serialization, same-origin and same-site operations. Existing origin strings stay available.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 338 checks on 21 pages passed with a registrable loopback host and popup opt-in. Additional tests cover sandboxed documents, blob URLs, files and service workers.</p>
+<p class="evidence">Selected changes &nbsp; <code title="80c4bbb323eaf9ceab1c07501c36840c7d12ef45">80c4bbb</code> · <code title="a3c2b05f3f6a9d7c6a2291e04f13df9c6124b6b0">a3c2b05</code> · <code title="c69dbf2689f00f7d98269eb2898b0841ab766b44">c69dbf2</code></p></article>
+<article id="f34">
+<div class="status"><span class="tag">P3 · 34</span><a href="index.html#f34">Original finding 34</a></div>
+<h3>Speculation rules</h3><p>HTML script preparation classifies speculationrules, rejects an external source asynchronously and parses inline rule sets. Registrations follow document changes, removal and URL predicates. This does not enable speculative network traffic.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All three external-source cases passed. The live fixture passed on file and both HTTP paths. Two tentative tests still differ on malformed JSON and which parse errors are delivered again.</p>
+<p class="evidence">Selected changes &nbsp; <code title="47366dc8a4d25703605b701c0771d0facc8dc30b">47366dc</code> · <code title="dab3b52fdd83d5f8f135b11675ad81bdc852c585">dab3b52</code></p></article>
+<article id="f35">
+<div class="status"><span class="tag">P3 · 35</span><a href="index.html#f35">Original finding 35</a></div>
+<h3>Protocol handlers and legacy spacing</h3><p>Secure contexts validate web protocol handler registrations. Desktop and terminal prompts ask about the specific link before navigation. Input and embed reflect hspace and vspace and apply the corresponding layout hints.</p>
+<p class="result"><strong>Verification</strong> &nbsp; All 249 protocol checks passed. Two click sequences verified registration and removal without changing system defaults. The spacing checks include 12 of 12 input type changes and live removal of all four margins.</p>
+<p class="evidence">Selected changes &nbsp; <code title="12ec369ebdc23600e40ba98731b8acb7a61b7e1f">12ec369</code> · <code title="bad87ab520fc7778bf92c46d96e6b01d9591a49f">bad87ab</code></p></article>
+<p><a href="#changes">Return to priorities</a></p>
+</section>
+<section id="replay">
+<h2>How to reproduce the checks</h2>
+<p>Build from the repository root with the matching sibling TRust JS checkout. The normal release directory contains the three executables. No installation is needed.</p>
+<pre>cargo build --release --locked --offline
+python3 tools/check_html5_audit.py
+python3 tools/check_html5_audit.py --wpt /path/to/wpt
+python3 tools/check_css_wpt.py --offline
+cargo test --locked --offline
+cargo test --release --locked --offline
+cargo fmt --check
+cargo clippy --all-targets --locked --offline -- -D warnings</pre>
+<p>The first Python command uses the release executable and loopback fixtures. The second repeats those fixtures and checks the original parser aborts. The CSS command requires the pinned source cache. See <a href="../../DIAGNOSTICS.md">diagnostic instructions</a> and <a href="index.html#replay">the original audit’s command lines</a>. To test the windowed browser, run <code>target/release/trust-desktop --new-instance</code>.</p>
+<h3>Source record</h3>
+<ul>
+<li>The original review included the changes to 15 project files saved in <code>c8deb22</code>. The original engine was <code>1ab06e13</code>. The <a href="index.html#sources">audit source record</a> identifies the original binary and primary snapshots. The full comparison used the ordinary headless browser at <code>82b74b2</code> with SHA-256 <code>03b59fa1e6bb1fdc3cfb09188d5514b006a4ac6729a1e87b997102e6ec1171ec</code>.</li>
+<li>Tested browser source <code>f049b45175121b1ffabc6780c3ba6c76c1ea6aa5</code> and TRust JS <code>05c60a691d146f3efeb8f94f4b26fcff67b9e59f</code>. Later report and verification-tool commits do not change the executable.</li>
+<li>Primary HTML reference was the official local <a href="https://github.com/whatwg/html/blob/c4aab9ee4477adbbb7e546b2c4abfc864e918e04/source">WHATWG snapshot c4aab9ee</a>, with the corresponding DOM, Web IDL, CSS and ECMAScript sources. Linked upstream sections help locate specific algorithms. The comparison uses <a href="https://github.com/web-platform-tests/wpt/tree/a4621c409d75116bd06b82a382a1acb104ffe881">WPT revision a4621c40</a>.</li>
+<li>The frame fix follows <a href="https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering">HTML rendering updates</a> and the <a href="https://drafts.csswg.org/css-contain-2/#cv-notes">CSS Containment content-relevancy rules</a>. SVG link activation follows <a href="https://svgwg.org/svg2-draft/linking.html#LinksOutOfSVGContent">SVG linking</a>. The final MathML change uses <a href="https://w3c.github.io/mathml-core/#the-a-element">MathML Core link semantics</a>.</li>
+</ul>
+<div class="table"><table><caption>SHA-256 of the release binaries for testing</caption><thead><tr><th scope="col">File</th><th scope="col">SHA-256</th></tr></thead><tbody>
+<tr><th scope="row"><code>target/release/trust</code></th><td><code>10955cabdbdfad21620ced632ddeac3d52538db48227132d86a3b5c89f9927e8</code></td></tr>
+<tr><th scope="row"><code>target/release/trust-desktop</code></th><td><code>693508bb59d3c684b7861f7a5b77fea3aad3979067a087ad5cbaefb0fa40063c</code></td></tr>
+<tr><th scope="row"><code>target/release/trust-headless</code></th><td><code>6d9f34f3ae9e092efd3c2eb46ce80b59e3fb70268717bf9cc3bc2e4e84290903</code></td></tr>
+</tbody></table></div>
+</section><footer><a href="#top">Back to top</a> &nbsp; · &nbsp; <a href="index.html">Original HTML5 audit</a></footer>
+</main>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<!doctype html><meta charset=utf-8><body>pending<script>
+const code = `
+const x = "1234567890ABCDEF".repeat(4096);
+const y = String.fromCharCode(0, 0x7f, 0x80, 0xff).repeat(16384);
+let ts=[];
+for(const data of [x,y]){
+ let t=performance.now();
+ const s=btoa(data);
+ ts.push(Math.round((performance.now()-t)*10)/10);
+ t=performance.now();
+ const out=atob(s);
+ ts.push(Math.round((performance.now()-t)*10)/10);
+ if(out!==data)throw Error('mismatch');
+}
+postMessage(ts.join(','))`;
+const worker=new Worker(URL.createObjectURL(new Blob([code],{type:"text/javascript"})));
+worker.onmessage=e=>document.body.textContent='result:'+e.data;
+worker.onerror=e=>document.body.textContent='error '+e.message;
+</script>

@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Frame benchmark</title><body><pre id="out"></pre>
+<script>
+let times=[], first=performance.now(), previous=first;
+for(let index=0;index<12;index++){
+ let frame=document.createElement('iframe');frame.style.display="none";document.body.appendChild(frame);
+ if(!frame.contentWindow||frame.contentWindow.document.body===null)throw Error('initial');
+ let t=performance.now();times.push(Math.round(t-previous));previous=t;
+}
+out.textContent="times "+times.join(",")+" total="+Math.round(previous-first);
+</script>

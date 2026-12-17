@@ -1,0 +1,13 @@
+<!doctype html><video muted></video><pre id="results"></pre><script>
+const video = document.querySelector('video'),track=video.addTextTrack("captions");const cues=track.cues;
+for(let i=0;i<400;i++)track.addCue(new VTTCue(i,i+2,"cue"+i));
+function run(){
+ let now=performance.now(),sum=0;for(let i=0;i<400;i++)sum+=cues[i].startTime;
+ let read=performance.now()-now;
+ const other=document.createElement("video");other.fastSeek(0); const second=other.addTextTrack("captions");
+ now=performance.now();for(let i=0;i<400;i++) second.addCue(new VTTCue(i,i+1,"other"+i));
+ let add=performance.now()-now;
+ document.querySelector("#results").append("CUEBENCH "+JSON.stringify([read,add,sum,second.cues.length]));
+}
+run(); document.querySelector("#results").append(" "); run();
+</script>
