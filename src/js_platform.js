@@ -58872,10 +58872,14 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 return canvasNative(id, "snapshot", []);
             }
             const state = imageState(image);
-            if (name === "img") {
+            if (name === "img" || isSvgImage(image)) {
                 if (!snapshot) return true;
                 const current = state && state.current;
-                if (!current || !(preserve || flip)) return current;
+                if (!current || state.request !== "available" || current[9] === 0 || current[10] === 0) return null;
+                // SVG media stays vector until the bitmap task knows the
+                // crop and destination size. The image record's [9] and
+                // [10] are lengths, distinct from a bitmap's range flag.
+                if (current[9] !== undefined || !(preserve || flip)) return current;
                 // #cropped-to-the-source-rectangle-with-formatting:
                 // ignore embedded profile or orientation per operation,
                 // leaving later ordinary draws of the source unchanged.
@@ -59019,6 +59023,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         const half = apply(imageGetters.pixelFormat, image, []) === "rgba-float16";
                         const space = spaces.indexOf(apply(imageGetters.colorSpace, image, []));
                         record = native("bitmap", [w,h,+half,space,0,0,...numbers], imageData);
+                    } else if (kind === "element" && source && source[6] !== undefined && source[9] !== undefined) {
+                        record = native("vector", numbers, source[6]);
+                        if (record) record[3] = source[3];
                     } else {
                         if (!source || !source[0] || !source[1]) throw invalid();
                         const bytes = source[2]; // May lazily decode the image and its profile.

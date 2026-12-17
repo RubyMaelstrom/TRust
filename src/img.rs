@@ -1280,7 +1280,7 @@ fn parse_svg_at_size_with(
     viewport: Option<(f32, f32)>,
     stretch: bool,
 ) -> Result<SvgImage, String> {
-    parse_svg_for_space(bytes, viewport, stretch, false)
+    parse_svg_for_space(bytes, |_| viewport, stretch, false)
 }
 
 /// An SVG source for a canvas or ImageBitmap keeps CSS Color 4 paints in
@@ -1290,16 +1290,109 @@ pub(crate) fn decode_canvas_svg(bytes: &[u8]) -> Option<Result<(image::RgbaImage
         return None;
     }
     Some(
-        parse_svg_for_space(bytes, None, false, true).and_then(|svg| {
+        parse_svg_for_space(bytes, |_| None, false, true).and_then(|svg| {
             let pixels = rasterize_svg(&svg.tree, svg.info.width, svg.info.height, false)?;
             Ok((pixels.into_rgba8(), svg.space))
         }),
     )
 }
 
+/// HTML #dom-createImageBitmap. Keep vector data until the source
+/// rectangle and destination dimensions are known. A resize of a
+/// naturally sized SVG changes sampling density, not its CSS viewport.
+pub(crate) struct BitmapSvg(SvgImage);
+
+impl BitmapSvg {
+    pub(crate) fn parse(bytes: &[u8], element_size: Option<(u32, u32)>) -> Option<Self> {
+        // CSS Images 3 #natural-dimensions includes a natural aspect
+        // ratio even when an SVG has no fixed width or height.
+        let no_dimensions =
+            |s: SvgIntrinsic| s.width.is_none() && s.height.is_none() && s.ratio.is_none();
+        let viewport = |s| {
+            if no_dimensions(s) {
+                element_size.map(|(w, h)| (w as f32, h as f32))
+            } else {
+                None
+            }
+        };
+        let svg = parse_svg_for_space(bytes, viewport, false, true).ok()?;
+        let intrinsic = svg.intrinsic;
+        // A Blob supplies no element sizing context. A zero natural
+        // dimension also fails the image usability check.
+        if (no_dimensions(intrinsic) && element_size.is_none())
+            || intrinsic.width == Some(0.)
+            || intrinsic.height == Some(0.)
+        {
+            return None;
+        }
+        Some(Self(svg))
+    }
+
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.0.info.width, self.0.info.height)
+    }
+
+    pub(crate) fn rasterize(
+        self,
+        source: (i64, i64, u32, u32),
+        output: (u32, u32),
+    ) -> Option<(image::RgbaImage, u8)> {
+        // HTML #cropped-to-the-source-rectangle-with-formatting puts the
+        // source on transparent black. Never expose overflow outside its
+        // viewport when a requested crop extends past the image edges.
+        let (x, y, w, h) = source;
+        let (iw, ih) = self.size();
+        let (width, height) = bounded_svg_size(output.0, output.1);
+        let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+        let left = x.max(0);
+        let top = y.max(0);
+        let right = (x + i64::from(w)).min(i64::from(iw));
+        let bottom = (y + i64::from(h)).min(i64::from(ih));
+        if left < right && top < bottom {
+            let tree = self.0.tree;
+            let sx = width as f32 / w as f32;
+            let sy = height as f32 / h as f32;
+            let transform = tiny_skia::Transform::from_row(
+                iw as f32 / tree.size().width() * sx,
+                0.,
+                0.,
+                ih as f32 / tree.size().height() * sy,
+                -(x as f32) * sx,
+                -(y as f32) * sy,
+            );
+            resvg::render(&tree, transform, &mut pixmap.as_mut());
+            if left != x || right - left != i64::from(w) || top != y || bottom - top != i64::from(h)
+            {
+                let edge = |start: i64, end: i64, n: u32, d: u32| -> usize {
+                    (((end - start) as f64 * f64::from(n) / f64::from(d)).round() as usize)
+                        .min(n as usize)
+                };
+                let columns = edge(x, left, width, w)..edge(x, right, width, w);
+                let rows = edge(y, top, height, h)..edge(y, bottom, height, h);
+                for (index, row) in pixmap
+                    .data_mut()
+                    .chunks_exact_mut(width as usize * 4)
+                    .enumerate()
+                {
+                    if rows.contains(&index) {
+                        row[..columns.start * 4].fill(0);
+                        row[columns.end * 4..].fill(0);
+                    } else {
+                        row.fill(0);
+                    }
+                }
+            }
+        }
+        Some((
+            image::RgbaImage::from_raw(width, height, pixmap.take_demultiplied())?,
+            self.0.space,
+        ))
+    }
+}
+
 fn parse_svg_for_space(
     bytes: &[u8],
-    viewport: Option<(f32, f32)>,
+    viewport: impl FnOnce(SvgIntrinsic) -> Option<(f32, f32)>,
     stretch: bool,
     wide: bool,
 ) -> Result<SvgImage, String> {
@@ -1321,6 +1414,7 @@ fn parse_svg_for_space(
     // CSS Values 4 #font-relative-lengths: `em` on the root's own width and
     // height is the root's computed font-size.
     let (declared_font_size, intrinsic) = svg_root_style(root, &xml);
+    let viewport = viewport(intrinsic);
     // A zero intrinsic length is real for HTML sizing but cannot be
     // used as an allocation dimension. The root retains the zero value.
     let width = intrinsic.width.filter(|w| *w > 0.);
@@ -1889,7 +1983,7 @@ fn bounded_svg_data_with_limit(bytes: &[u8], limit: usize) -> Result<Cow<'_, [u8
     }
 }
 
-fn looks_like_svg(bytes: &[u8]) -> bool {
+pub(crate) fn looks_like_svg(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         // Only inflate enough to inspect the XML prologue. Full decoding, when
         // selected, uses bounded_svg_data and its stricter expanded-size cap.

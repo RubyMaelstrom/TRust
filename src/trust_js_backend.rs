@@ -17621,6 +17621,60 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn image_bitmap_svg_element_uses_natural_size_and_rasterizes_crop_once() {
+            // HTML #dom-createImageBitmap and CSS Images 3 #natural-dimensions.
+            let html = r##"<!doctype html><button>keep</button><output></output>
+            <script>
+            (async()=>{
+                const ns="http://www.w3.org/2000/svg", log=[];
+                const svg=s=>'<svg xmlns="'+ns+'" '+s+'><rect width="1" height="1" fill="red"/></svg>';
+                const load=(element,source)=>new Promise((resolve,reject)=>{
+                    element.onload=()=>resolve(element);element.onerror=()=>reject(Error("load"));
+                    element.setAttribute(element.localName==="img"?"src":"href","data:image/svg+xml,"+encodeURIComponent(source));
+                });
+                const invalid=async (source,options)=>{
+                    try{await createImageBitmap(source,options);return false;}catch(e){return e.name==="InvalidStateError";}
+                };
+                const image=document.createElementNS(ns,"image");
+                image.setAttribute("width","90");
+                log.push(await invalid(image));
+                await load(image,svg('width="2" height="2"'));
+                const bitmap=await createImageBitmap(image);
+                log.push(bitmap.width,bitmap.height);
+                const cropped=await createImageBitmap(image,1,0,-2,2,{resizeWidth:20,imageOrientation:"flipY"});
+                log.push(cropped.width,cropped.height);
+                const ctx=document.createElement("canvas").getContext("2d");
+                ctx.drawImage(cropped,0,0);
+                const sample=(x,y)=>Array.from(ctx.getImageData(x,y,1,1).data).join(",");
+                log.push(sample(8,18),sample(10,10),sample(11,6));
+                const nosize=svg(""),both={resizeWidth:12,resizeHeight:7};
+                for(const el of [image,new Image()]){
+                    await load(el,nosize);
+                    log.push(await invalid(el),await invalid(el,{resizeWidth:12}));
+                    const exact=await createImageBitmap(el,both);
+                    ctx.clearRect(0,0,20,20);ctx.drawImage(exact,0,0);
+                    log.push(exact.width,exact.height,sample(0,0),sample(2,2));
+                    await load(el,svg('height="0" width="4"'));
+                    log.push(await invalid(el,both));
+                }
+                log.push(await invalid(new Blob([nosize],{type:"image/svg+xml"}),both));
+                await load(image,svg('viewBox="0 0 2 1"'));
+                const ratio=await createImageBitmap(image,{resizeHeight:7});
+                log.push(ratio.width,ratio.height);
+                document.querySelector("output").textContent="done"+" "+log.join("|");
+            })().catch(e=>{document.querySelector("output").textContent="done"+" "+e});
+            </script>"##;
+            let mut env = PageEnv::bare("http://127.0.0.1/doc");
+            env.net = Some(tokio::runtime::Handle::current());
+            let result = page_result(html, env).await;
+            let sized = "true|true|12|7|255,0,0,255|0,0,0,0|true";
+            assert_eq!(
+                result,
+                format!("true|2|2|20|20|0,0,0,0|255,0,0,255|0,0,0,0|{sized}|{sized}|true|14|7")
+            );
+        }
+
+        #[tokio::test]
         async fn document_image_request_completes_and_delivers_load() {
             // WHATWG HTML §4.8.4 makes `complete` reflect the current image
             // request, while the successful request's `load` event is queued

@@ -793,14 +793,17 @@ pub(super) fn call<'s>(
     Ok(promise)
 }
 
+pub(super) fn payload_bytes(ctx: &mut Ctx<'_>, token: u64) -> Option<Arc<[u8]>> {
+    ctx.host_mut::<HostState>()
+        .and_then(|state| state.image_payloads.get(&token))
+        .map(|payload| payload.image.body.clone())
+}
+
 /// The decoded pixels behind one request record (HTML #prepare-an-image-for-
 /// presentation), materialized for a canvas, WebGL or ImageBitmap consumer.
 fn pixels<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Value<'s> {
     let token = args.get(1).and_then(Value::as_num_opt).unwrap_or(-1.) as u64;
-    let bytes = ctx
-        .host_mut::<HostState>()
-        .and_then(|state| state.image_payloads.get(&token))
-        .map(|payload| payload.image.body.clone());
+    let bytes = payload_bytes(ctx, token);
     let ignore_profile = args.get(2).and_then(Value::as_num_opt) == Some(1.);
     let flip = args.get(3).and_then(Value::as_num_opt) == Some(1.);
     bytes

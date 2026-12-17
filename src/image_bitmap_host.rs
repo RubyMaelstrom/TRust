@@ -441,6 +441,41 @@ fn format(mut input: RgbaImage, input_premultiplied: bool, n: &[f64]) -> Option<
     Some((input, premultiplied))
 }
 
+/// HTML #dom-createImageBitmap, vector sources. Select a concrete
+/// viewport for an element with no natural dimensions. A Blob must
+/// supply its own. Resolve the crop before allocating a target raster.
+fn vector_bitmap(bytes: &[u8], element: bool, n: &[f64]) -> Option<Pixels> {
+    let viewport = if element && !n[4].is_nan() && !n[5].is_nan() {
+        let size = (n[4] as u32, n[5] as u32);
+        byte_len(size.0, size.1)?;
+        Some(size)
+    } else {
+        None
+    };
+    let svg = crate::img::BitmapSvg::parse(bytes, viewport)?;
+    let p = plan(svg.size(), Format::default(), false, n)?;
+    let (image, space) =
+        svg.rasterize((p.x, p.y, p.width, p.height), (p.out_width, p.out_height))?;
+    // A very large output can exceed the SVG decoder's raster budget.
+    // The ordinary formatter applies the remaining scale, alpha and flip.
+    let result = format(
+        image,
+        false,
+        &[
+            0.,
+            0.,
+            f64::NAN,
+            f64::NAN,
+            f64::from(p.out_width),
+            f64::from(p.out_height),
+            n[6],
+            n[7],
+            n[8],
+        ],
+    )?;
+    Some(Pixels::rgba(result, Format::new(space, false)))
+}
+
 pub(super) fn call<'s>(
     ctx: &mut Ctx<'s>,
     _this: Value<'s>,
@@ -473,11 +508,25 @@ pub(super) fn call<'s>(
                 .unwrap_or(f64::NAN),
         );
     }
+    if op == "vector" && n.len() == 9 {
+        let Some(bytes) = args
+            .get(2)
+            .and_then(Value::as_num_opt)
+            .and_then(|token| super::image_host::payload_bytes(ctx, token as u64))
+        else {
+            return Ok(Value::Null);
+        };
+        return record(ctx, vector_bitmap(&bytes, true, &n));
+    }
     let Some(bytes) = args.get(2).and_then(|v| ctx.typed_array_bytes(v)) else {
         return Ok(Value::Null);
     };
     let result = if op == "decode" && n.len() == 10 {
-        decode(&bytes, n[6] == 0., n[9] != 0.).and_then(|img| img.formatted(&n[..9]))
+        if crate::img::looks_like_svg(&bytes) {
+            vector_bitmap(&bytes, false, &n[..9])
+        } else {
+            decode(&bytes, n[6] == 0., n[9] != 0.).and_then(|img| img.formatted(&n[..9]))
+        }
     } else if (op == "raw" && n.len() == 14) || (op == "bitmap" && n.len() == 15) {
         let (width, height) = (n[0] as u32, n[1] as u32);
         let mut input = Format::new(n[3] as u8, n[2] != 0.);
@@ -527,6 +576,10 @@ pub(super) fn call<'s>(
     } else {
         None
     };
+    record(ctx, result)
+}
+
+fn record<'s>(ctx: &mut Ctx<'s>, result: Option<Pixels>) -> Result<Value<'s>, Value<'s>> {
     let Some(image) = result else {
         return Ok(Value::Null);
     };
