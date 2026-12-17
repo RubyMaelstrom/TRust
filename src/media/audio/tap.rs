@@ -20,6 +20,9 @@ const IDLE: Duration = Duration::from_millis(40);
 struct Source {
     format: Format,
     render: Arc<dyn Render>,
+    /// The graph can outlive multiple distinct resource fetches. This
+    /// flag belongs to the renderer that supplied the samples.
+    opaque: Arc<std::sync::atomic::AtomicBool>,
     /// Identifies the output that attached it.
     serial: u64,
 }
@@ -40,15 +43,12 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
-    /// The element's resource is CORS-cross-origin (or not yet known not
-    /// to be): the graph hears silence (#MediaElementAudioSourceOptions-security).
-    opaque: std::sync::atomic::AtomicBool,
 }
 
 /// The rerouting point of one media element, shared by its players'
 /// outputs and its MediaElementAudioSourceNode.
 #[derive(Clone)]
-pub struct Tap(Arc<Shared>);
+pub struct Tap(Arc<Shared>, Arc<std::sync::atomic::AtomicBool>);
 
 impl Default for Tap {
     fn default() -> Self {
@@ -58,26 +58,33 @@ impl Default for Tap {
 
 impl Tap {
     pub fn new() -> Self {
-        Self(Arc::new(Shared {
-            state: Mutex::new(State {
-                source: None,
-                serial: 0,
-                paused: true,
-                frames: 0,
-                at: Instant::now(),
-                last_pull: None,
-                consumer: false,
+        Self(
+            Arc::new(Shared {
+                state: Mutex::new(State {
+                    source: None,
+                    serial: 0,
+                    paused: true,
+                    frames: 0,
+                    at: Instant::now(),
+                    last_pull: None,
+                    consumer: false,
+                }),
+                wake: Condvar::new(),
             }),
-            wake: Condvar::new(),
-            opaque: std::sync::atomic::AtomicBool::new(true),
-        }))
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
     }
 
     /// Whether the graph must hear silence instead of the element.
     pub fn set_opaque(&self, opaque: bool) {
-        self.0
-            .opaque
-            .store(opaque, std::sync::atomic::Ordering::Release);
+        self.1.store(opaque, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Web Audio #MediaElementAudioSourceOptions-security. Bind the
+    /// source's live response taint at attachment, so range changes
+    /// are visible before any newly decoded audio can be read.
+    pub(crate) fn for_resource(&self, opaque: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self(self.0.clone(), opaque)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -106,7 +113,7 @@ impl Tap {
         let start = out.len();
         out.resize(start + frames * usize::from(format.channels), 0.0);
         render.render(&mut out[start..]);
-        if self.0.opaque.load(std::sync::atomic::Ordering::Acquire) {
+        if source.opaque.load(std::sync::atomic::Ordering::Acquire) {
             out[start..].fill(0.0);
         }
         let now = Instant::now();
@@ -124,6 +131,7 @@ impl Tap {
         state.source = Some(Source {
             format,
             render,
+            opaque: self.1.clone(),
             serial,
         });
         state.frames = base;
@@ -261,6 +269,33 @@ mod tests {
             self.0.fetch_add(out.len() as u64, Ordering::Relaxed);
             out.len()
         }
+    }
+
+    #[test]
+    fn graph_observes_only_the_attached_resources_latest_response_taint() {
+        use std::sync::atomic::AtomicBool;
+        let graph = Tap::new();
+        let render = Arc::new(Counter(AtomicU64::new(0)));
+        let format = Format {
+            rate: 1000,
+            channels: 1,
+        };
+        let first = Arc::new(AtomicBool::new(true));
+        let player = graph.for_resource(first.clone());
+        let first_output = TapOutput::open(format, render.clone(), &player, 0);
+        first_output.set_paused(false);
+        let mut out = Vec::new();
+        graph.pull(1, &mut out);
+        first.store(false, Ordering::Release);
+        graph.pull(1, &mut out);
+        first.store(true, Ordering::Release);
+        graph.pull(1, &mut out);
+        let next = graph.for_resource(Arc::new(AtomicBool::new(false)));
+        let output = TapOutput::open(format, render, &next, 0);
+        output.set_paused(false);
+        drop(first_output);
+        graph.pull(1, &mut out);
+        assert_eq!(out, [0., 0.5, 0., 0.5]);
     }
 
     #[test]

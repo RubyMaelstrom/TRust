@@ -4278,14 +4278,14 @@ fn filter_fetch_response(
         return Ok(response);
     }
     let Some(policy) = &request.fetch_policy else {
-        // Fetch #main-fetch. A browser-owned stylesheet can read the
-        // internal bytes but cannot shed no-CORS response taint on a
-        // redirect back to the client origin. Preserve that distinction
-        // through cache hits, CSSOM exposure and the HTML MIME quirk.
+        // Fetch #main-fetch. Styles and media can consume the internal
+        // bytes but cannot shed no-CORS response taint on a redirect
+        // back to the client origin. Preserve that distinction for CSSOM,
+        // canvas readback and Web Audio access to decoded samples.
         if crossed_origin
-            && request
-                .fetch_metadata
-                .is_some_and(|m| m.mode == "no-cors" && m.destination == "style")
+            && request.fetch_metadata.is_some_and(|m| {
+                m.mode == "no-cors" && matches!(m.destination, "style" | "video" | "audio")
+            })
         {
             response.filter("opaque");
         }

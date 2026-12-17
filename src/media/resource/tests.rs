@@ -90,6 +90,59 @@ fn source(runtime: &tokio::runtime::Runtime, port: u16) -> HttpSource {
 }
 
 #[test]
+fn opaque_ranges_cannot_mix_response_origins() {
+    let a = url::Url::parse("https://a.test:443/one").unwrap().origin();
+    let b = url::Url::parse("https://a.test:8443/two").unwrap().origin();
+    let mut origin = RangeOrigin::default();
+    assert!(origin.accept(&a, true));
+    assert!(origin.accept(&a, true));
+    assert!(!origin.accept(&b, true));
+    assert!(origin.accept(&a, false));
+    assert!(origin.accept(&b, false));
+    assert!(!origin.accept(&a, true));
+    assert!(!origin.accept(&b, true));
+    assert!(origin.accept(&a, false));
+}
+
+#[test]
+fn media_redirect_to_same_origin_retains_opaque_status_and_can_still_play() {
+    let runtime = runtime();
+    let bytes = Arc::new(b"one range".to_vec());
+    let port = runtime.block_on(serve(bytes.clone(), true, Arc::new(AtomicUsize::new(0))));
+    let same = url::Url::parse(&format!("http://127.0.0.1:{port}/doc")).unwrap();
+    let target = same.join("/clip.mp4").unwrap();
+    let redirect = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = url::Url::parse(&format!("http://{}/go", redirect.local_addr().unwrap())).unwrap();
+    runtime.spawn(async move {
+        for _ in 0..2 {
+            let (mut socket,_)=redirect.accept().await.unwrap();
+            let mut head=Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let redirect=format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            socket.write_all(redirect.as_bytes()).await.unwrap();
+        }
+    });
+    for destination in ["audio", "video"] {
+        let url = url.clone();
+        let mut request = crate::http::Request::get(url);
+        crate::http::set_fetch_metadata(&mut request, &same, destination, "no-cors");
+        let mut source = HttpSource::new(request, runtime.handle().clone(), Arc::new(|_| {}));
+        let opaque = source.response_taint();
+        assert!(opaque.load(Ordering::Acquire));
+        assert_eq!(source.read_exact_at(0, bytes.len()).unwrap(), *bytes);
+        assert!(opaque.load(Ordering::Acquire));
+        assert_eq!(source.response_origins().get(), [same.origin()]);
+    }
+    let mut source = source(&runtime, port);
+    let opaque = source.response_taint();
+    assert!(opaque.load(Ordering::Acquire));
+    assert_eq!(source.read_exact_at(0, bytes.len()).unwrap(), *bytes);
+    assert!(!opaque.load(Ordering::Acquire));
+}
+
+#[test]
 fn reads_out_of_order_with_range_requests() {
     let runtime = runtime();
     let body: Arc<Vec<u8>> = Arc::new((0..300_000u32).map(|i| (i % 251) as u8).collect());

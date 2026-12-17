@@ -60,32 +60,23 @@ pub(super) enum Taint {
     /// Same-origin by construction: data:, same-partition blob:, local
     /// files of local documents, MediaSource and Blob providers.
     Clean,
-    /// An HTTP(S) resource: tainted when fetched without CORS from an
-    /// origin other than the document's.
-    Http {
-        origins: crate::media::resource::ResponseOrigins,
-        cors: bool,
-        document: url::Origin,
-    },
+    /// Updated by the resource before publishing bytes from each
+    /// accepted range. Starts opaque until the first response arrives.
+    Http(Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl Taint {
-    /// `None` until the resource has answered.
-    fn opaque(&self) -> Option<bool> {
+    fn opaque(&self) -> bool {
         match self {
-            Self::Clean => Some(false),
-            Self::Http {
-                origins,
-                cors,
-                document,
-            } => {
-                let origins = origins.get();
-                if origins.is_empty() {
-                    return None;
-                }
-                Some(!cors && origins.iter().any(|origin| origin != document))
-            }
+            Self::Clean => false,
+            Self::Http(flag) => flag.load(std::sync::atomic::Ordering::Acquire),
         }
+    }
+    fn audio_tap(&self, tap: &crate::media::audio::Tap) -> crate::media::audio::Tap {
+        tap.for_resource(match self {
+            Self::Clean => Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Self::Http(flag) => flag.clone(),
+        })
     }
 }
 
@@ -122,7 +113,7 @@ impl MediaHost {
     ) -> Option<(crate::canvas::Bitmap, bool)> {
         let entry = self.players.values().find(|entry| entry.node == node)?;
         let (frame, _) = entry.player.surface().current()?;
-        let clean = entry.taint.opaque() == Some(false);
+        let clean = !entry.taint.opaque();
         Some((super::image_bitmap_host::video(&frame, raw)?, clean))
     }
 
@@ -170,23 +161,10 @@ impl MediaHost {
         }
         let tap = crate::media::audio::Tap::new();
         for entry in self.players.values().filter(|entry| entry.node == node) {
-            entry.player.route(tap.clone());
-            if let Some(opaque) = entry.taint.opaque() {
-                tap.set_opaque(opaque);
-            }
+            entry.player.route(entry.taint.audio_tap(&tap));
         }
         self.taps.insert(node, tap.clone());
         tap
-    }
-
-    /// Update a tapped element's silence once its resource has answered.
-    fn update_taint(&self, id: u64) {
-        if let Some(entry) = self.players.get(&id)
-            && let Some(tap) = self.taps.get(&entry.node)
-            && let Some(opaque) = entry.taint.opaque()
-        {
-            tap.set_opaque(opaque);
-        }
     }
 
     /// Silence each player whose element plays in a traversable the user
@@ -442,18 +420,7 @@ pub(super) fn load<'s>(
                 });
             });
             let source = HttpSource::new(request, handle, events);
-            let cors = {
-                let dom = host_dom(ctx);
-                let dom = dom.borrow();
-                dom.attr(node, "crossorigin").is_some()
-            };
-            if let Some(state) = ctx.host_mut::<HostState>() {
-                taint = Taint::Http {
-                    origins: source.response_origins(),
-                    cors,
-                    document: super::realm_origin(state, calling),
-                };
-            }
+            taint = Taint::Http(source.response_taint());
             Box::new(source)
         }
         _ => return Ok(Value::Num(-1.0)),
@@ -944,9 +911,6 @@ fn start<'s>(
                     crate::media::audio::Mute::new(state.audio_muted_at(node, context)),
                 )
             });
-    if let (Some(tap), Some(opaque)) = (&tap, taint.opaque()) {
-        tap.set_opaque(opaque);
-    }
     let player = if deferred {
         Player::deferred
     } else {
@@ -956,7 +920,7 @@ fn start<'s>(
         input,
         Options {
             audio: match tap {
-                Some(tap) => AudioMode::Tap(tap),
+                Some(tap) => AudioMode::Tap(taint.audio_tap(&tap)),
                 None if silent => AudioMode::Silent,
                 None => AudioMode::Device(mute.clone()),
             },
@@ -1192,12 +1156,6 @@ pub(super) fn dispatch(
         // The element moved on to another resource.
         return Ok(());
     };
-    if matches!(task, MediaTask::Player(Event::Metadata { .. }))
-        && let Some(state) = engine.host_mut::<HostState>()
-    {
-        // The resource has answered: whether a Web Audio graph may hear it.
-        state.media.update_taint(id);
-    }
     let string = TrustValue::from_text;
     if logging() {
         match &task {

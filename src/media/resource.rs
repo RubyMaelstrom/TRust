@@ -58,6 +58,9 @@ struct State {
     length: Option<u64>,
     /// The server honoured a range request (HTTP 206).
     ranges: Option<bool>,
+    /// HTML #verify-a-media-response tracks the origins contributing
+    /// partial responses independently of the cumulative response taint.
+    range_origin: RangeOrigin,
     download: Option<Download>,
     error: Option<String>,
     /// The reader's latest position, for read-ahead and eviction.
@@ -68,14 +71,38 @@ struct State {
     complete: bool,
 }
 
+#[derive(Default)]
+enum RangeOrigin {
+    #[default]
+    None,
+    One(url::Origin),
+    Multiple,
+}
+
+impl RangeOrigin {
+    /// A network Response always has a URL after Fetch #main-fetch.
+    /// Only CORS-same-origin responses can cross a range-origin boundary.
+    fn accept(&mut self, origin: &url::Origin, opaque: bool) -> bool {
+        match self {
+            Self::None => *self = Self::One(origin.clone()),
+            Self::One(previous) if previous == origin => {}
+            _ if opaque => return false,
+            _ => *self = Self::Multiple,
+        }
+        true
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     arrived: Condvar,
     resume: tokio::sync::Notify,
     aborted: AtomicBool,
     next_id: AtomicU64,
-    /// The origins of the URLs that answered (after redirects), for
-    /// whether the resource is CORS-cross-origin.
+    /// Shared with the frame and audio consumers, including after
+    /// metadata is available. Unknown and opaque both block readback.
+    opaque: Arc<AtomicBool>,
+    /// Final response origins for the diagnostic API.
     origins: Mutex<Vec<url::Origin>>,
 }
 
@@ -136,6 +163,7 @@ impl HttpSource {
                 aborted: AtomicBool::new(false),
                 next_id: AtomicU64::new(1),
                 origins: Mutex::new(Vec::new()),
+                opaque: Arc::new(AtomicBool::new(true)),
             }),
             request,
             runtime,
@@ -145,6 +173,10 @@ impl HttpSource {
 
     pub fn abort_handle(&self) -> AbortHandle {
         AbortHandle(self.shared.clone())
+    }
+
+    pub(crate) fn response_taint(&self) -> Arc<AtomicBool> {
+        self.shared.opaque.clone()
     }
 
     pub fn response_origins(&self) -> ResponseOrigins {
@@ -231,20 +263,16 @@ async fn download(
         drop(state);
         shared.arrived.notify_all();
     };
-    let (response, body) = match crate::http::fetch_script_streaming(&request).await {
+    let (mut response, body) = match crate::http::fetch_script_streaming(&request).await {
         Ok(result) => result,
         Err(error) => return fail(error.message),
     };
-    {
-        let origin = response.url.origin();
-        let mut origins = shared.origins.lock().unwrap_or_else(|e| e.into_inner());
-        if !origins.contains(&origin) {
-            origins.push(origin);
-        }
-    }
-    // HTML #verify-a-media-response: an ok status, and for a ranged
-    // request a 206 whose Content-Range starts where asked (a 200 to
-    // `bytes=0-` is the whole resource from a server without ranges).
+    // HTML #concept-media-load-resource uses the unsafe response's
+    // bytes and headers. Only Fetch's filtered result, before unwrapping,
+    // knows whether any no-CORS redirect crossed the client origin.
+    let opaque = response.is_opaque();
+    response.unfilter();
+    let origin = response.url.origin();
     let mut skip = 0u64;
     let length;
     let ranged;
@@ -274,6 +302,23 @@ async fn download(
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.download.as_ref().is_some_and(|d| d.id == id) {
             return;
+        }
+        if ranged && !state.range_origin.accept(&origin, opaque) {
+            drop(state);
+            return fail(String::from(
+                "media range response crossed origins without CORS",
+            ));
+        }
+        // Publish before a single byte can reach a decoder. A later
+        // same-origin range cannot undo an earlier opaque response.
+        if state.ranges.is_none() || opaque {
+            shared.opaque.store(opaque, Ordering::Release);
+        }
+        {
+            let mut origins = shared.origins.lock().unwrap_or_else(|e| e.into_inner());
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
         }
         if length.is_some() {
             state.length = length;
