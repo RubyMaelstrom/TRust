@@ -448,7 +448,7 @@ impl Dom {
             self.imported_sheets.insert(
                 sheet.url,
                 ImportedSheet {
-                    text: sheet.text,
+                    text: author_sheet_text(sheet.text),
                     base: sheet.base,
                     cors_same_origin: sheet.cors_same_origin,
                     referrer_policy: sheet.referrer_policy,

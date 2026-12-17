@@ -13523,7 +13523,7 @@ impl Dom {
                         .splice_imported_sheets(&sheet.text, base().as_ref(), None, Some(id))
                         .map_or(Cow::Borrowed(sheet.text.as_str()), Cow::Owned),
                     None => {
-                        let text = self.text_content(id);
+                        let text = author_sheet_text(self.text_content(id));
                         Cow::Owned(
                             self.splice_imported_sheets(&text, base().as_ref(), None, Some(id))
                                 .unwrap_or(text),
@@ -13663,7 +13663,7 @@ impl Dom {
             imports.insert(
                 sheet.url.clone(),
                 cssom::ImportedSheet {
-                    text: sheet.text.clone(),
+                    text: css_input(&sheet.text).into_owned(),
                     base: sheet.base.clone(),
                     cors_same_origin: sheet.cors_same_origin,
                     referrer_policy: sheet.referrer_policy,
@@ -13727,11 +13727,12 @@ impl Dom {
         owner: Option<NodeId>,
     ) -> cssom::LinkedSheet {
         let base = url::Url::parse(&sheet.base).ok();
+        let text = css_input(&sheet.text).into_owned();
         let cascade = self
-            .splice_imported_sheets(&sheet.text, base.as_ref(), Some(&sheet.url), owner)
-            .unwrap_or_else(|| sheet.text.clone());
+            .splice_imported_sheets(&text, base.as_ref(), Some(&sheet.url), owner)
+            .unwrap_or_else(|| text.clone());
         cssom::LinkedSheet {
-            text: sheet.text.clone(),
+            text,
             instruction: None,
             location: sheet.url.clone(),
             base: sheet.base.clone(),
@@ -13767,7 +13768,7 @@ impl Dom {
             self.imported_sheets.insert(
                 import.url,
                 cssom::ImportedSheet {
-                    text: import.text,
+                    text: author_sheet_text(import.text),
                     base: import.base,
                     cors_same_origin: import.cors_same_origin,
                     referrer_policy: import.referrer_policy,
@@ -21262,6 +21263,15 @@ fn css_input(input: &str) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 
+/// Filter raw style text before it is combined with any internal CSSOM
+/// declarations. Keep the allocation when no substitutions are needed.
+fn author_sheet_text(text: String) -> String {
+    match css_input(&text) {
+        Cow::Owned(filtered) => filtered,
+        Cow::Borrowed(_) => text,
+    }
+}
+
 impl SelectorList {
     pub fn parse(input: &str) -> Option<SelectorList> {
         Self::parse_in(input, &SelectorNamespaces::default())
@@ -28706,14 +28716,9 @@ fn parse_sheet(
     layer: &str,
     inherited_namespaces: Option<&SelectorNamespaces>,
 ) {
-    // CSS Syntax 3 #input-preprocessing precedes tokenization. Child
-    // blocks of a stylesheet are already filtered.
-    let input = if inherited_namespaces.is_none() {
-        css_input(css)
-    } else {
-        Cow::Borrowed(css)
-    };
-    let css = strip_css_comments(&input);
+    // Author sources are filtered before they become sheets. CSSOM
+    // edits can now contain private pending-shorthand markers.
+    let css = strip_css_comments(css);
     let mut rest = css.as_ref();
     let local;
     let namespaces = if let Some(map) = inherited_namespaces {
