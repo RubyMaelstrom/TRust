@@ -95,6 +95,48 @@
     check(near(fill("url(other.svg#green)"), [255, 0, 0, 255]), "external reference");
     body.innerHTML = '<div id="notfilter"></div>';
     check(near(fill("url(#notfilter)"), [255, 0, 0, 255]), "non-filter reference");
+    // A link's possible colors are checked on each draw without consulting
+    // history. Equal colors, no-ops and unresolved chains stay readable.
+    const style = document.createElement("style");
+    style.textContent = ".privacy {flood-color:green} a:visited .privacy {flood-color:red}"
+        + "a:visited .same {flood-color:#008000}";
+    body.appendChild(style);
+    const holder = document.createElement("div");
+    holder.innerHTML = '<svg><a id="link"><filter id="sensitive"><feFlood id="flood" class="privacy"/></filter></a>'
+        + '<filter id="current"><feFlood flood-color="color-mix(in srgb,currentColor 90%,red)"/></filter></svg>';
+    body.appendChild(holder);
+    const anchor = document.getElementById("link");
+    const flood = document.getElementById("flood");
+    function denied(fn, label) {
+        try { fn(); } catch(e) { check(e.name === "SecurityError",label+" "+e.name); return; }
+        throw Error("expected restricted readback for " + label);
+    }
+    for (const colorType of ["unorm8","float16"]) {
+        const c = document.createElement("canvas");
+        c.width = c.height = 5;
+        const g = c.getContext("2d", {colorType});
+        const draw = () => g.fillRect(0,0,5,5);
+        const read = () => g.getImageData(0,0,1,1);
+        anchor.removeAttribute("href");
+        flood.setAttribute("class","privacy");
+        g.filter = "url(#sensitive)"; draw(); read();
+        anchor.setAttribute("href","unobserved");
+        check(!anchor.matches(":visited") && anchor.matches(":link:any-link"), "no history access");
+        g.clearRect(0,0,5,5); g.fillRect(0,0,0,1); read();
+        g.filter = "url(#sensitive) url(#missing)"; draw(); read();
+        flood.setAttribute("class","privacy same");
+        g.filter = "url(#sensitive)"; draw(); read();
+        flood.setAttribute("class","privacy");
+        g.save(); draw(); g.restore();
+        denied(read, "changed flood color");
+        check(!anchor.matches(":visited") && anchor.matches(":link"),"uncached link comparison");
+        g.clearRect(0,0,5,5);
+        denied(()=>c.toDataURL(), "persistent bitmap restriction");
+        c.width = 5; read();
+        g.filter = "url(#current)"; draw();
+        denied(read, "mixed currentColor");
+        g.reset(); read();
+    }
     // OffscreenCanvas contexts filter too.
     const offscreen = new OffscreenCanvas(4, 4).getContext("2d");
     offscreen.filter = "invert(1)"; offscreen.fillStyle = "red"; offscreen.fillRect(0, 0, 4, 4);

@@ -738,7 +738,7 @@ fn relational_argument_observes_text(selector: &Complex) -> bool {
             StatePseudo::Focus
             | StatePseudo::FocusWithin
             | StatePseudo::FocusVisible
-            | StatePseudo::AnyLink
+            | StatePseudo::Link(_)
             | StatePseudo::Checked
             | StatePseudo::Indeterminate
             | StatePseudo::Disabled
@@ -1706,7 +1706,7 @@ impl SelectorDependencies {
             // ancestors' attributes only, like :lang().
             self.structure_global |= !matches!(
                 state,
-                StatePseudo::AnyLink
+                StatePseudo::Link(_)
                     | StatePseudo::Focus
                     | StatePseudo::FocusWithin
                     | StatePseudo::FocusVisible

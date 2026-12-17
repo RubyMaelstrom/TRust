@@ -306,6 +306,9 @@ const _: () = {
 /// The matcher's complete input: the node arena plus document state.
 #[derive(Clone, Copy)]
 pub(super) struct StyleView<'a> {
+    /// Only for a private, uncached filter-privacy comparison. This
+    /// does not represent browsing history or affect the document.
+    pub(super) hypothetical_visited: Option<NodeId>,
     pub(super) nodes: NodesRef<'a>,
     pub(super) state: ViewState<'a>,
 }
@@ -315,6 +318,7 @@ impl Dom {
     #[inline]
     pub(super) fn style_view(&self) -> StyleView<'_> {
         StyleView {
+            hypothetical_visited: None,
             nodes: NodesRef(&self.nodes),
             state: ViewState {
                 document: self.document,

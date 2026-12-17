@@ -575,7 +575,7 @@ impl Dependencies {
                 StatePseudo::Modal => (&[], false),
                 // Likewise `set_fullscreen_flag` invalidates every style.
                 StatePseudo::Fullscreen => (&[], false),
-                StatePseudo::AnyLink => (&["href"], false),
+                StatePseudo::Link(_) => (&["href"], false),
                 StatePseudo::Checked => {
                     // HTML #selector-checked. Radio-group state writers must
                     // invalidate EACH changed control; checkedness is not an

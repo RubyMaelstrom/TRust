@@ -121,6 +121,7 @@ mod sheet_cache;
 mod slotting;
 mod svg_dependencies;
 mod svg_external;
+mod svg_filter_privacy;
 pub(crate) use svg_external::{ExternalSvg, ExternalSvgRequest, SvgResources};
 #[cfg(test)]
 pub(crate) use svg_external::{ExternalSvgKey, ExternalSvgOutcome};
@@ -6906,7 +6907,7 @@ impl Dom {
         context: NodeId,
         fragment: &str,
         precision_box: Option<crate::render::CssRect>,
-    ) -> Option<crate::canvas_filter::Resolved> {
+    ) -> Option<(crate::canvas_filter::Resolved, bool)> {
         const SVG: &str = "http://www.w3.org/2000/svg";
         if fragment.is_empty()
             || fragment.chars().any(|c| {
@@ -6927,6 +6928,7 @@ impl Dom {
         if self.tag_name(target) != Some("filter") || self.namespace_uri(target) != Some(SVG) {
             return None;
         }
+        let sensitive = self.canvas_filter_sensitive(target, document);
         // Native filter graphs preserve half-float samples. Template and
         // image references still need the outer SVG's resource dictionary.
         if let Some(bbox) = precision_box
@@ -6946,8 +6948,11 @@ impl Dom {
                     origin: None,
                 },
             );
-            return Some(crate::canvas_filter::Resolved::Function(
-                crate::render::CssFilter::Graph(std::sync::Arc::new(graph)),
+            return Some((
+                crate::canvas_filter::Resolved::Function(crate::render::CssFilter::Graph(
+                    std::sync::Arc::new(graph),
+                )),
+                sensitive,
             ));
         }
         let mut root = target;
@@ -6976,10 +6981,13 @@ impl Dom {
                 1,
             );
         }
-        Some(crate::canvas_filter::Resolved::Svg {
-            markup: self.resolve_svg_current_color(root, svg),
-            id: fragment.to_owned(),
-        })
+        Some((
+            crate::canvas_filter::Resolved::Svg {
+                markup: self.resolve_svg_current_color(root, svg),
+                id: fragment.to_owned(),
+            },
+            sensitive,
+        ))
     }
 
     pub(crate) fn canvas_changed(&mut self, id: NodeId) {
@@ -18798,6 +18806,16 @@ impl<'a> StyleView<'a> {
             .all(|n| !self.matches_complex_in(id, &n.0, scope))
     }
 
+    fn is_hyperlink(&self, id: NodeId, tag: &str) -> bool {
+        matches!(tag, "a" | "area")
+            && matches!(
+                (self.nodes.namespace_uri(id), tag),
+                (Some("http://www.w3.org/1999/xhtml"), _)
+                    | (Some("http://www.w3.org/2000/svg"), "a")
+            )
+            && self.attr(id, "href").is_some()
+    }
+
     /// Evaluate one element-state pseudo-class (see [`StatePseudo`]) against
     /// the arena. `tag` is the element's tag name (the caller already has it).
     fn matches_state(&self, id: NodeId, tag: &str, st: &StatePseudo) -> bool {
@@ -18810,7 +18828,11 @@ impl<'a> StyleView<'a> {
             StatePseudo::Focus => self.matches_focus(id),
             StatePseudo::FocusWithin => self.matches_focus_within(id),
             StatePseudo::FocusVisible => self.matches_focus_visible(id),
-            StatePseudo::AnyLink => matches!(tag, "a" | "area") && self.attr(id, "href").is_some(),
+            StatePseudo::Link(state) => {
+                self.is_hyperlink(id, tag)
+                    && state
+                        .is_none_or(|visited| visited == (self.hypothetical_visited == Some(id)))
+            }
             // HTML #selector-checked: checkedness and option selectedness.
             StatePseudo::Checked => match tag {
                 "input" => {
@@ -20127,10 +20149,9 @@ enum StatePseudo {
     /// `:focus-visible` — Selectors 4 #the-focus-visible-pseudo: the focused
     /// element while focus is indicated (`Dom::set_input_modality`).
     FocusVisible,
-    /// `:link` / `:any-link` — an `<a>`/`<area>` with an `href`. History-
-    /// based styling isn't modeled yet, so `:link` matches every hyperlink
-    /// and `:visited` is a never-pseudo for now.
-    AnyLink,
+    /// Selectors 4 #link and #visited. None matches either state.
+    /// History is never consulted, including by the privacy comparison.
+    Link(Option<bool>),
     /// `:checked` — a checkbox/radio with checkedness set, or a selected
     /// `<option>`.
     Checked,
@@ -20206,7 +20227,9 @@ fn parse_state_pseudo(name: &str, arg: Option<&str>) -> Option<StatePseudo> {
         "focus" if arg.is_none() => StatePseudo::Focus,
         "focus-within" if arg.is_none() => StatePseudo::FocusWithin,
         "focus-visible" if arg.is_none() => StatePseudo::FocusVisible,
-        "link" | "any-link" => StatePseudo::AnyLink,
+        "any-link" if arg.is_none() => StatePseudo::Link(None),
+        "link" if arg.is_none() => StatePseudo::Link(Some(false)),
+        "visited" if arg.is_none() => StatePseudo::Link(Some(true)),
         "checked" => StatePseudo::Checked,
         "indeterminate" => StatePseudo::Indeterminate,
         "disabled" => StatePseudo::Disabled,
@@ -21898,8 +21921,7 @@ fn parse_compound(
                     // argument fails the parse (rule dropped, fail-open).
                     compound.states.push(state);
                     compound.pseudos += 1;
-                } else if matches!(name.as_str(), "visited" | "autofill" | "-webkit-autofill")
-                    && arg.is_none()
+                } else if matches!(name.as_str(), "autofill" | "-webkit-autofill") && arg.is_none()
                 {
                     // HTML #selector-autofill: TRust never autofills a
                     // field, so `:autofill` (and its `-webkit-` alias) is a

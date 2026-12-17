@@ -211,9 +211,10 @@ impl<'a> Environment<'a> {
         filter: &crate::canvas_filter::Filter,
         base: &url::Url,
         precision_box: Option<crate::render::CssRect>,
-    ) -> Option<Vec<crate::canvas_filter::Resolved>> {
+    ) -> Option<crate::canvas_filter::Chain> {
         use crate::canvas_filter::{Resolved, Step};
         let mut chain = Vec::with_capacity(filter.steps.len());
+        let mut sensitive = false;
         for step in &filter.steps {
             match step {
                 Step::Function(function) => chain.push(Resolved::Function(function.clone())),
@@ -230,7 +231,7 @@ impl<'a> Environment<'a> {
                         (fragment, (without != document).then_some(url))
                     };
                     let fragment = percent_decoded(&fragment)?;
-                    let resolved = match external {
+                    let (resolved, protected) = match external {
                         None => {
                             self.dom
                                 .canvas_svg_filter(self.document?, &fragment, precision_box)?
@@ -252,11 +253,15 @@ impl<'a> Environment<'a> {
                             )?
                         }
                     };
+                    sensitive |= protected;
                     chain.push(resolved);
                 }
             }
         }
-        Some(chain)
+        Some(crate::canvas_filter::Chain {
+            steps: chain,
+            sensitive,
+        })
     }
 }
 
@@ -1126,9 +1131,9 @@ fn context_op<'s>(
             | "strokeText"
             | "draw"
     ) {
-        canvas.filter_chain = canvas.state.filter.clone().and_then(|filter| {
+        canvas.filter_chain = canvas.state.filter.as_ref().and_then(|filter| {
             environment.filter_chain(
-                &filter,
+                filter,
                 base,
                 (canvas.format.half || canvas.format.space != 0).then(|| {
                     crate::render::CssRect::new(0., 0., canvas.width as f32, canvas.height as f32)

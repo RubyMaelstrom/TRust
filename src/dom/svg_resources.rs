@@ -21,7 +21,7 @@ use crate::render::{Affine2d, BlendMode, CssRect, PaintColor};
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 /// Primitives read from one `filter` element; later children are ignored.
-const MAX_FILTER_CHILDREN: usize = 512;
+pub(super) const MAX_FILTER_CHILDREN: usize = 512;
 /// The largest convolution kernel accepted (orderX × orderY).
 const MAX_KERNEL_CELLS: usize = 1024;
 
@@ -245,12 +245,23 @@ impl Dom {
         property: &str,
         inherited: bool,
     ) -> Option<String> {
+        self.svg_property_with(id, property, inherited, |node| {
+            self.cascaded(node, property)
+        })
+    }
+
+    pub(super) fn svg_property_with(
+        &self,
+        id: NodeId,
+        property: &str,
+        inherited: bool,
+        cascade: impl Fn(NodeId) -> Option<String>,
+    ) -> Option<String> {
         let mut current = Some(id);
         while let Some(node) =
             current.filter(|&node| matches!(self.nodes[node].data, NodeData::Element { .. }))
         {
-            let value = self
-                .cascaded(node, property)
+            let value = cascade(node)
                 .or_else(|| {
                     self.inline_style_attr(node).and_then(|style| {
                         style.split(';').rev().find_map(|declaration| {
@@ -296,8 +307,9 @@ impl Dom {
         let Some(value) = self.svg_property(id, property, false) else {
             return initial;
         };
-        let value = if value.trim().eq_ignore_ascii_case("currentcolor") {
-            self.svg_used_color(id)
+        let value = self.resolve_vars_owned(id, value);
+        let value = if value.to_ascii_lowercase().contains("currentcolor") {
+            super::replace_css_current_color(&value, &self.svg_used_color(id))
         } else {
             value
         };
@@ -427,10 +439,8 @@ impl Dom {
             FilterInput::Result(index) => tainted.get(index).copied().unwrap_or(true),
             _ => true,
         };
-        let current_color = |node: NodeId, property: &str| {
-            self.svg_property(node, property, false)
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("currentcolor"))
-        };
+        let current_color =
+            |node: NodeId, property: &str| self.svg_filter_color_sensitive(node, property);
         for child in self.child_iter(filter).take(MAX_FILTER_CHILDREN) {
             if self.namespace_uri(child) != Some(SVG_NS) {
                 continue;

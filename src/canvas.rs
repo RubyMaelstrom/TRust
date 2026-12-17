@@ -526,7 +526,7 @@ pub(crate) struct Canvas {
     pub lost_notified: bool,
     /// The current filter with its references resolved for the drawing
     /// operation in progress (HTML #drawing-model step 4); set by the host.
-    pub filter_chain: Option<Vec<crate::canvas_filter::Resolved>>,
+    pub filter_chain: Option<crate::canvas_filter::Chain>,
     /// Captured at Realm bootstrap, independent of author-controlled <base>.
     pub document_origin: String,
     pub state: State,
@@ -1049,6 +1049,7 @@ impl Canvas {
         {
             return;
         }
+        self.apply_filter_privacy();
         if self.precision_source(stroke) {
             if let Some(mut raster) = self.raster() {
                 raster.text(text, n, stroke);
@@ -1279,7 +1280,23 @@ impl Canvas {
         }
     }
 
+    // HTML #drawing-model, #security-with-canvas-elements and Filter
+    // Effects 1 #tainted-filter-primitives. Resolve on every draw, and
+    // only change the bitmap after the operation's early returns.
+    fn apply_filter_privacy(&mut self) {
+        if self
+            .filter_chain
+            .as_ref()
+            .is_some_and(|chain| chain.sensitive)
+        {
+            self.origin_clean = false;
+        }
+    }
+
     fn paint(&mut self, path: BezPath, stroke: bool, evenodd: bool, clear: bool) {
+        if !clear && !path.elements().is_empty() && self.state.transform.determinant() != 0. {
+            self.apply_filter_privacy();
+        }
         if self.precision_source(stroke) {
             if let Some(mut raster) = self.raster() {
                 raster.path(path, stroke, evenodd, clear);
@@ -1897,6 +1914,7 @@ impl Canvas {
         let Some(rect) = sk::Rect::from_ltrb(x0 as f32, y0 as f32, x1 as f32, y1 as f32) else {
             return;
         };
+        self.apply_filter_privacy();
         if self.format.half
             || source.format.half
             || self.format.space != source.format.space

@@ -44,6 +44,20 @@ pub(crate) struct Filter {
     pub steps: Vec<Step>,
 }
 
+/// A filter reference can change between paints. Resolve the chain
+/// and its readback restrictions for exactly one drawing operation.
+pub(crate) struct Chain {
+    pub steps: Vec<Resolved>,
+    pub sensitive: bool,
+}
+
+impl std::ops::Deref for Chain {
+    type Target = [Resolved];
+    fn deref(&self) -> &Self::Target {
+        &self.steps
+    }
+}
+
 /// A filter step ready for evaluation: references are resolved to the SVG
 /// markup containing their `<filter>` element.
 pub(crate) enum Resolved {

@@ -289,9 +289,12 @@ mod tests {
         c.state.shadow.color = [1.5, 0., 0., 0.5];
         c.state.shadow.offset = [257.5, 0.];
         c.state.alpha = 0.5;
-        c.filter_chain = Some(vec![Resolved::Function(CssFilter::ColorMatrix([
-            1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0.5, 0.,
-        ]))]);
+        c.filter_chain = Some(crate::canvas_filter::Chain {
+            steps: vec![Resolved::Function(CssFilter::ColorMatrix([
+                1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0.5, 0.,
+            ]))],
+            sensitive: false,
+        });
         c.rectangle("fillRect", &[-2., 0., 1., 1.]);
         let b = c.bitmap.as_ref().unwrap();
         for i in [255, 256] {
@@ -309,15 +312,18 @@ mod tests {
     fn canvas_float_blur_is_seamless_and_drop_shadow_respects_working_space() {
         let mut c = canvas(1);
         c.state.fill = [0.25, 0., 0., 1.];
-        c.filter_chain = Some(vec![
-            Resolved::Function(CssFilter::DropShadow {
-                dx: 10.,
-                dy: 0.,
-                std_deviation: 0.,
-                color: PaintColor::Rgba(0, 128, 0, 255),
-            }),
-            Resolved::Function(CssFilter::Blur(0.75)),
-        ]);
+        c.filter_chain = Some(crate::canvas_filter::Chain {
+            steps: vec![
+                Resolved::Function(CssFilter::DropShadow {
+                    dx: 10.,
+                    dy: 0.,
+                    std_deviation: 0.,
+                    color: PaintColor::Rgba(0, 128, 0, 255),
+                }),
+                Resolved::Function(CssFilter::Blur(0.75)),
+            ],
+            sensitive: false,
+        });
         c.rectangle("fillRect", &[255., 3., 2., 2.]);
         let b = c.bitmap.as_ref().unwrap();
         for i in 0..3 {
