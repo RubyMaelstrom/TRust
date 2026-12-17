@@ -21240,13 +21240,10 @@ fn selector_qualified_name(
 
 // CSS Syntax 3 #input-preprocessing. DOM strings store unpaired
 // UTF-16 code units and high-plane pairs in engine form.
-fn selector_input(input: &str) -> Cow<'_, str> {
+fn css_input(input: &str) -> Cow<'_, str> {
     let input = replace_lone_surrogates(input);
-    if !input
-        .as_bytes()
-        .iter()
-        .any(|&c| matches!(c, 0 | b'\r' | 0x0c))
-    {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0) && !bytes.contains(&b'\r') && !bytes.contains(&0x0c) {
         return input;
     }
     let mut result = String::with_capacity(input.len());
@@ -21270,7 +21267,7 @@ impl SelectorList {
         Self::parse_in(input, &SelectorNamespaces::default())
     }
     fn parse_in(input: &str, namespaces: &SelectorNamespaces) -> Option<SelectorList> {
-        let filtered = selector_input(input);
+        let filtered = css_input(input);
         let input = strip_css_comments(&filtered);
         let mut list = Vec::new();
         for part in split_top_level(input.as_ref(), ',') {
@@ -28709,7 +28706,14 @@ fn parse_sheet(
     layer: &str,
     inherited_namespaces: Option<&SelectorNamespaces>,
 ) {
-    let css = strip_css_comments(css);
+    // CSS Syntax 3 #input-preprocessing precedes tokenization. Child
+    // blocks of a stylesheet are already filtered.
+    let input = if inherited_namespaces.is_none() {
+        css_input(css)
+    } else {
+        Cow::Borrowed(css)
+    };
+    let css = strip_css_comments(&input);
     let mut rest = css.as_ref();
     let local;
     let namespaces = if let Some(map) = inherited_namespaces {
@@ -30242,7 +30246,8 @@ pub fn selector_parses(sel: &str) -> bool {
 /// Parse a stylesheet into the CSSOM rule tree as compact JSON. `quirks`:
 /// the sheet's Document is in quirks mode (see `parse_decl_in`).
 pub fn parse_cssom_json(css: &str, quirks: bool) -> String {
-    let css = strip_css_comments(css);
+    let input = css_input(css);
+    let css = strip_css_comments(&input);
     cssom_rules_json(css.as_ref(), quirks)
 }
 
@@ -30253,7 +30258,8 @@ pub fn parse_cssom_json(css: &str, quirks: bool) -> String {
 /// retain runs of their original CSS and parse them through the same rule
 /// reader on first observation. The layout engine parses the cascade as usual.
 pub(crate) fn pending_cssom_json(css: &str, quirks: bool) -> String {
-    let css = strip_css_comments(css);
+    let input = css_input(css);
+    let css = strip_css_comments(&input);
     cssom_rule_list(&css, quirks, css.len() >= 16 * 1024)
 }
 
@@ -30388,7 +30394,7 @@ fn cssom_rule_list(css: &str, quirks: bool, defer: bool) -> String {
         };
     while let Some((rule, tail)) = CssomRule::consume(rest) {
         if let CssomRule::Style { selector, .. } = &rule
-            && !cssom::valid_attribute_selectors(selector)
+            && !cssom::valid_style_selector(selector)
         {
             flush(&mut pending, rest, &mut out, &mut first);
             rest = tail.trim_start();
@@ -32582,6 +32588,40 @@ mod tests {
         ] {
             assert!(!can_defer(&format!("{style} {at_rule}")), "{at_rule:?}");
         }
+    }
+
+    #[test]
+    fn cssom_sheet_preprocessing_and_invalid_preludes_agree_before_and_after_deferral() {
+        // CSS Syntax 3 #input-preprocessing and #style-rules. Keep a
+        // quoted or escaped closing brace, skip the malformed rule
+        // in between, and continue parsing the next selector.
+        let mut css = String::from(".\0a\r\n.x\x0c.y { color:red }");
+        css.push_str(
+            r#" [data-x="}"] { color:green }
+            .bad } { color: red } .escape\} { color:blue }
+            .bad2 ] { color:red } .bad3 ) {color:blue}
+            .ok { color:lime } "#,
+        );
+        css.push_str(&" ".repeat(17_000));
+        let full: Vec<serde_json::Value> =
+            serde_json::from_str(&parse_cssom_json(&css, false)).unwrap();
+        assert_eq!(
+            full.iter()
+                .map(|item| item["sel"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [".\u{fffd}a\n.x\n.y", r#"[data-x="}"]"#, r".escape\}", ".ok"]
+        );
+        let pending: Vec<serde_json::Value> =
+            serde_json::from_str(&pending_cssom_json(&css, false)).unwrap();
+        let mut expanded = Vec::new();
+        for record in pending {
+            let source = record["s"].as_str().unwrap();
+            let rules: Vec<serde_json::Value> =
+                serde_json::from_str(&cssom_rules_json(source, false)).unwrap();
+            assert_eq!(record["n"].as_u64().unwrap() as usize, rules.len());
+            expanded.extend(rules);
+        }
+        assert_eq!(expanded, full);
     }
 
     #[test]

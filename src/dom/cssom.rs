@@ -2405,7 +2405,7 @@ fn serialize_attribute(block: &mut cssparser::Parser<'_>) -> Option<String> {
 // Selectors 4 #invalid and #attribute-selectors. Validate attribute
 // grammar even in the text view of rules whose other features need no
 // style match. Leave forgiving lists to their own selector-list parser.
-pub(super) fn valid_attribute_selectors(source: &str) -> bool {
+pub(super) fn valid_style_selector(source: &str) -> bool {
     // WebVTT defines ::cue and ::cue-region only as pseudo-elements.
     // In particular, the single-colon CSS 2 alias does not apply.
     if source.contains(':')
@@ -2434,12 +2434,24 @@ pub(super) fn valid_attribute_selectors(source: &str) -> bool {
             }
         }
     }
-    if !source.contains('[') {
+    // CSS Syntax 3 #consume-a-qualified-rule includes a stray
+    // close-curly token in the prelude at top level. It invalidates
+    // that selector, while strings, escapes and nested blocks keep
+    // their own delimiters. Avoid tokenizing simple selectors twice.
+    if !source.contains(['[', '}', ']', ')', ';', '\'', '"']) {
         return true;
     }
     let mut parser = cssparser::Parser::new(source);
     let mut after = false;
     while let Ok(token) = parser.next_including_whitespace() {
+        if token.is_parse_error()
+            || matches!(
+                token,
+                cssparser::Token::Semicolon | cssparser::Token::QuotedString(_)
+            )
+        {
+            return false;
+        }
         if after
             && matches!(
                 token,
