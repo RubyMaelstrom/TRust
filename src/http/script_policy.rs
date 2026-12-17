@@ -136,6 +136,23 @@ impl RequestPolicy {
         })
     }
 
+    /// An enforced font policy can stop a redirect. Share in-flight
+    /// bytes and failures only with clients that can follow the same hops.
+    /// A report-only list still checks the result in each client.
+    pub(crate) fn enforced_font_policies(&self) -> Option<Vec<ContentPolicy>> {
+        if !matches!(&self.target,Target::Resource(resource) if resource.directive==Directive::Font)
+        {
+            return None;
+        }
+        let enforced: Vec<_> = self
+            .lists
+            .iter()
+            .filter(|p| !p.report_only)
+            .cloned()
+            .collect();
+        (!enforced.is_empty()).then_some(enforced)
+    }
+
     /// Fetch #main-fetch checks a request before following each
     /// redirect. Reusing a response from another consumer must preserve
     /// those checks against the new client's policy.
@@ -295,6 +312,10 @@ fn hash_matches(kind: &str, expected: &str, body: &str) -> bool {
 }
 
 impl ContentPolicy {
+    pub(crate) fn controls_fonts(&self) -> bool {
+        Directive::Font.sources(self).is_some()
+    }
+
     pub(crate) fn controls_images(&self) -> bool {
         Directive::Image.sources(self).is_some()
     }

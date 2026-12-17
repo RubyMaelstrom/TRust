@@ -9831,10 +9831,6 @@ mod desktop {
         }
     }
 
-    /// CSS Fonts 4 #font-fetching-requirements: fetch the network `@font-face`
-    /// sources this rendering's font sets awaited, from sheets the page added
-    /// or child documents. Text renders in fallback fonts meanwhile; each
-    /// completion is a task that rebuilds the font sets.
     /// CSS Cascade 4 #fetch-an-import for the imports a style sheet gained
     /// after its document was fetched (a script-inserted or changed
     /// `<style>`, a CSSOM-inserted `@import`): each URL once, in no-cors
@@ -9992,6 +9988,10 @@ mod desktop {
         }
     }
 
+    /// CSS Fonts 4 #font-fetching-requirements: fetch the network `@font-face`
+    /// sources this rendering's font sets awaited, from sheets the page added
+    /// or child documents. Text renders in fallback fonts meanwhile; each
+    /// completion is a task that rebuilds the font sets.
     fn start_font_fetches(page: &mut TrustJsPage) {
         if let Some(state) = page.engine.host::<HostState>() {
             state.install_font_demand_waker();
@@ -10028,32 +10028,31 @@ mod desktop {
                 )
             };
             let name = url.to_string();
-            if !crate::http::subresource_allowed(&client, &url) {
-                let _ = events.send(TrustJsHostTask::FontDone {
-                    traversable,
-                    document,
-                    url: name,
-                    bytes: None,
-                });
-                continue;
-            }
+            let guard = page
+                .engine
+                .scope(|cx| resource_policy(cx, context, "font", &name, ""));
+            let blob_environment = (url.scheme() == "blob").then(|| {
+                page.engine
+                    .scope(|cx| ModuleFetchEnvironment::of(cx, context))
+            });
             let credentials = Some(crate::http::CredentialsMode::SameOrigin);
             let mut request = crate::http::Request::subresource(url, &client, "font", credentials);
+            request.web.request_policy = guard;
             request.service_worker = page
                 .engine
                 .host::<HostState>()
                 .and_then(|state| service_worker_host::fetch::for_context(state, context));
             request.cookie_context = Some(cookies);
             crate::http::set_request_referrer(&mut request, source.as_ref(), policy);
-            let fetched =
-                cache.fetch_prepared_resource(&handle, request, &client, "font", credentials);
+            let loading_cache = cache.clone();
             let events = events.clone();
             cache.spawn(&handle, async move {
-                let bytes = fetched
-                    .await
-                    .ok()
-                    .filter(|response| (200..300).contains(&response.status))
-                    .map(|response| response.body.clone());
+                let blobs = blob_environment
+                    .as_ref()
+                    .map(|e| (&e.blobs, e.storage_key.as_str()));
+                let bytes =
+                    crate::http::fetch_font_bytes(request, &client, Some(&loading_cache), blobs)
+                        .await;
                 let _ = events.send(TrustJsHostTask::FontDone {
                     traversable,
                     document,
@@ -17241,6 +17240,78 @@ mod desktop {
                 }
             }).await;
             assert!(result.is_ok(), "{latest}");
+        }
+
+        #[tokio::test]
+        async fn font_policy_checks_css_fontface_local_sources_and_fallback_once() {
+            // CSS Font Loading 3 #font-face-load. A CSS-connected face
+            // and a script-created face use the same CSP rules. Repeated
+            // calls return one promise and must not replay the src list.
+            let server = crate::http::referer_server::Server::start(|_| {
+                (
+                    "font/ttf".into(),
+                    String::new(),
+                    include_bytes!("render/fixtures/jetbrains-mono/Bold-ASCII.ttf").to_vec(),
+                )
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="font-src 'self'">
+                <style>@font-face{font-family:Mixed;src:url(data:font/ttf;base64,AQID),url(/allowed.ttf),url(/unused.ttf)}</style>
+                <body><button>keep</button><output id=result></output>
+                <script>
+                const seen=[];
+                let outcome;
+                function finish(){
+                    if (outcome && seen.length>=2)
+                        document.querySelector("output").textContent="done"+" "+outcome+"|"+seen.sort().join(",");
+                }
+                addEventListener("securitypolicyviolation",e=>{seen.push(e.effectiveDirective+"-"+e.blockedURI); finish()});
+                const face=Array.from(document.fonts).find(f=>f.family==="Mixed");
+                const manual=new FontFace("Manual","url(data:font/ttf;base64,AQID), url(/allowed.ttf)");
+                const first=manual.load();
+                Promise.all([face.load(),first,manual.load()]).then(values=>{
+                    outcome=[values[1]===values[2],face.status,manual.status,first===manual.loaded].join("|");
+                    finish();
+                }).catch(e=>{document.querySelector("output").textContent="done"+" "+e.name});
+                </script>"#;
+            let result = page_result(html, env).await;
+            assert_eq!(
+                result,
+                "true|loaded|loaded|true|font-src-data,font-src-data"
+            );
+            let requests = server.log.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0].0, "/allowed.ttf");
+        }
+
+        #[tokio::test]
+        async fn font_policy_blocks_network_and_blob_with_default_src() {
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("font/ttf".into(), String::new(), Vec::new())
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+              <body><button>keep</button><output id=result></output>
+              <script>
+              const seen=[];
+              function record(s){seen.push(s); if (seen.length===4) document.querySelector("output").textContent="done"+" "+seen.sort().join(",")}
+              addEventListener("securitypolicyviolation",e=>record(e.effectiveDirective+"-"+e.disposition));
+              const blob=URL.createObjectURL(new Blob(["bad"]));
+              for (const url of ["/external.ttf",blob]) {
+                 const font=new FontFace("Test","url("+url+")");
+                 font.load().then(()=>record("unexpected"),e=>record(font.status+"-"+e.name));
+              }
+              </script>"#;
+            let result = page_result(html, env).await;
+            assert_eq!(
+                result,
+                "error-NetworkError,error-NetworkError,font-src-enforce,font-src-enforce"
+            );
+            assert!(server.log.lock().unwrap().is_empty());
         }
 
         #[tokio::test]
@@ -29503,12 +29574,9 @@ fn spawn_preload_fetch<'s>(
     cache.spawn(&handle, async move {
         let (result, timing) = match shared.await {
             Ok(response)
-                if guard.as_ref().is_some_and(|guard| {
-                    response
-                        .url_list
-                        .last()
-                        .is_some_and(|url| !guard.permits(url, response.url_list.len() > 1))
-                }) =>
+                if guard
+                    .as_ref()
+                    .is_some_and(|guard| !guard.permits_url_list(&response.url_list)) =>
             {
                 (None, None)
             }

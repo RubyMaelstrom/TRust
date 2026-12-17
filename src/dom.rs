@@ -12584,7 +12584,7 @@ impl Dom {
                         self.face_font(&face, document, false, false)
                     };
                     let pending = face.sources.iter().any(|source| matches!(source,
-                        crate::http::CssFontSource::Url(url) if !url.starts_with("data:") && !self.downloaded_fonts.contains_key(&(document,url.clone()))));
+                        crate::http::CssFontSource::Url(url) if !self.immediate_data_font(document,url) && !self.downloaded_fonts.contains_key(&(document,url.clone()))));
                     let failed =
                         registration.is_some_and(|r| r.failed) || (font.is_none() && !pending);
                     let data = font
@@ -12718,7 +12718,7 @@ impl Dom {
                 }
                 crate::http::CssFontSource::Url(source) => source,
             };
-            if source.starts_with("data:") {
+            if self.immediate_data_font(document, source) {
                 let fragment = source.rsplit_once('#').map(|(_, fragment)| fragment);
                 if let Some(font) = crate::img::decode_data_url(source).and_then(|bytes| {
                     crate::font_system::PageFont::from_web_resource(face.family.clone(), bytes)
@@ -12730,7 +12730,7 @@ impl Dom {
             }
             let Some(url) = url::Url::parse(source)
                 .ok()
-                .filter(|url| matches!(url.scheme(), "http" | "https" | "file" | "blob"))
+                .filter(|url| matches!(url.scheme(), "http" | "https" | "file" | "blob" | "data"))
             else {
                 continue;
             };
@@ -12760,6 +12760,17 @@ impl Dom {
             }
         }
         None
+    }
+
+    /// CSS Fonts 4 #font-loading-guidelines. When data URLs are
+    /// subject to CSP, let the requesting client's loader check them
+    /// on actual demand, including report-only and ordered fallback.
+    fn immediate_data_font(&self, document: NodeId, source: &str) -> bool {
+        source.starts_with("data:")
+            && !self
+                .content_policies(document)
+                .iter()
+                .any(|p| p.controls_fonts())
     }
 
     /// Network `@font-face` sources font sets are waiting for, each returned

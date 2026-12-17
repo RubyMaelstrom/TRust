@@ -2012,6 +2012,13 @@ enum ResourceCacheContext {
     Unscoped,
     ServiceWorker(String, Box<ResourceCacheContext>),
     CookieRestricted(Box<ResourceCacheContext>),
+    FontPolicy(
+        Box<(
+            ResourceCacheContext,
+            url::Origin,
+            Vec<embedding::ContentPolicy>,
+        )>,
+    ),
     Element {
         origin: url::Origin,
         destination: &'static str,
@@ -2312,15 +2319,6 @@ impl PageCache {
         destination: &'static str,
         cors_credentials: Option<CredentialsMode>,
     ) -> (SharedFetch, bool) {
-        if let Some(shared) = self.peek_resource_for_client(
-            &request.url,
-            client,
-            destination,
-            cors_credentials,
-            request.service_worker.as_ref(),
-        ) {
-            return (shared, false);
-        }
         let effective = request
             .service_worker
             .as_ref()
@@ -2330,10 +2328,7 @@ impl PageCache {
             destination,
             cors_credentials,
         );
-        (
-            self.fetch_request_inner(handle, request, context, None, true),
-            true,
-        )
+        self.fetch_request_inner(handle, request, context, None, true)
     }
 
     /// HTML #speculative-html-parsing and Fetch #fetch-finale. A live
@@ -2370,6 +2365,7 @@ impl PageCache {
     ) -> SharedFetch {
         let preload = report.is_some();
         self.fetch_request_inner(handle, request, context, report, preload)
+            .0
     }
 
     fn fetch_request_inner(
@@ -2379,7 +2375,7 @@ impl PageCache {
         context: ResourceCacheContext,
         report: Option<FetchTimingReporter>,
         preload: bool,
-    ) -> SharedFetch {
+    ) -> (SharedFetch, bool) {
         use futures::future::FutureExt as _;
         let uncontrolled = !request
             .service_worker
@@ -2390,13 +2386,23 @@ impl PageCache {
         } else {
             context
         };
+        // Check the full consumer context under the same lock for
+        // preloads and ordinary requests. In particular an enforcing
+        // font-src policy may turn a redirect into a network error.
+        let context = if let Some(policy) = &request.web.request_policy
+            && let Some(lists) = policy.enforced_font_policies()
+        {
+            ResourceCacheContext::FontPolicy(Box::new((context, policy.origin.clone(), lists)))
+        } else {
+            context
+        };
         let key = request.url.to_string();
         let mut map = self.map.lock().unwrap();
         if let Some(f) = map.get(&key)
             && (f.resource_context.as_ref() == Some(&context)
                 || f.resource_context.is_none() && uncontrolled)
         {
-            return f.future.clone();
+            return (f.future.clone(), false);
         }
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         self.tasks.track_fetch(abort);
@@ -2443,7 +2449,7 @@ impl PageCache {
         // Drive it now (dropping the JoinHandle doesn't cancel the task):
         // speculation overlaps with everything, even with no awaiter yet.
         self.spawn(handle, fut.clone());
-        fut
+        (fut, true)
     }
 
     /// Start (or join) the fetch for `url` and discard the handle — a
@@ -9534,6 +9540,25 @@ pub(crate) struct ResourcePolicies {
 }
 
 impl ResourcePolicies {
+    /// Snapshot just the owning environment's applicable CSP list. It
+    /// must stay live while a FontFace tries its sources one at a time.
+    pub(crate) fn for_fonts(
+        origin: url::Origin,
+        policies: &[embedding::ContentPolicy],
+        reporter: Option<script_policy::Reporter>,
+    ) -> Option<Self> {
+        let policies: Vec<_> = policies
+            .iter()
+            .filter(|p| p.controls_fonts())
+            .cloned()
+            .collect();
+        (!policies.is_empty()).then_some(Self {
+            origin,
+            policies,
+            reporter,
+        })
+    }
+
     fn from_headers(response: &Response) -> Option<std::sync::Arc<Self>> {
         let policies = embedding::ContentPolicy::headers(&response.headers);
         (!policies.is_empty()).then(|| {
@@ -9556,7 +9581,13 @@ impl ResourcePolicies {
             &self.policies,
             directive,
             nonce,
-            url.as_str(),
+            // Do not retain a copy of a potentially large data payload
+            // just for CSP's scheme-only blocked URI.
+            if directive == script_policy::Directive::Font && url.scheme() == "data" {
+                "data:"
+            } else {
+                url.as_str()
+            },
             self.reporter.clone(),
         )
         .map(std::sync::Arc::new)
@@ -10448,202 +10479,94 @@ fn css_block_end(css: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// A document `@font-face` rule with its usable sources made absolute.
-struct DocumentFontFace {
-    family: String,
-    sources: Vec<DocumentFontSource>,
-    unicode_range: Vec<(u32, u32)>,
-    descriptors: crate::font_system::FaceDescriptors,
-    /// The declaring sheet's requests' referrer (Referrer Policy #integration-with-css).
-    referrer: SheetReferrer,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DocumentFontSource {
-    Url(Url),
-    Local(String),
-}
-
-#[cfg(test)]
-impl DocumentFontSource {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Url(url) => url.as_str(),
-            Self::Local(name) => name,
+/// Inline @font-face requests use the declaring document's referrer.
+/// Only external sheets can override it. Index those by the resolved
+/// font URL, once and only after layout requests a face. The original
+/// document tree has already resolved inline URLs and selected sources.
+fn external_font_referrers(
+    sheets: &[PageSheet],
+    document_policy: crate::referrer_policy::ReferrerPolicy,
+) -> HashMap<Url, SheetReferrer> {
+    let mut refs = HashMap::new();
+    for sheet in sheets {
+        let Ok(location) = Url::parse(&sheet.url) else {
+            continue;
+        };
+        let base = Url::parse(&sheet.base).unwrap_or_else(|_| location.clone());
+        for face in stylesheet_font_faces(&sheet.text) {
+            for source in face.sources {
+                if let CssFontSource::Url(source) = source
+                    && !source.starts_with("data:")
+                    && let Ok(url) = base.join(&source)
+                {
+                    refs.insert(
+                        url,
+                        SheetReferrer {
+                            source: Some(location.clone()),
+                            policy: sheet.referrer_policy.unwrap_or(document_policy),
+                            document_policy,
+                            service_worker: None,
+                        },
+                    );
+                }
+            }
         }
     }
+    refs
 }
 
-fn document_font_faces(
-    html: &str,
-    sheets: &[PageSheet],
-    page_url: &Url,
-    referrer_policy: crate::referrer_policy::ReferrerPolicy,
-) -> Vec<DocumentFontFace> {
-    // CSS Fonts 4 §4.1 defines downloadable faces from the complete set of
-    // sheets belonging to the document. Inline style URLs use the document
-    // base URL; external-sheet URLs were made absolute against their own sheet
-    // when they were fetched (`PageSheet::text`).
-    let document_base = base_with_doc_base(html, page_url);
-    let inline = crate::dom::Dom::parse_document(html).inline_stylesheets();
-    let document = SheetReferrer::document(page_url, referrer_policy);
-    inline
-        .iter()
-        .map(|css| (css, document.clone()))
-        .chain(sheets.iter().map(|sheet| {
-            let referrer = match Url::parse(&sheet.url) {
-                Ok(location) => SheetReferrer {
-                    source: Some(location),
-                    policy: sheet.referrer_policy.unwrap_or(referrer_policy),
-                    document_policy: referrer_policy,
-                    service_worker: None,
-                },
-                Err(_) => document.clone(),
-            };
-            (&sheet.text, referrer)
-        }))
-        .flat_map(|(css, referrer)| {
-            stylesheet_font_faces(css)
-                .into_iter()
-                .map(move |face| (face, referrer.clone()))
-        })
-        .filter_map(|(face, referrer)| {
-            let sources = face
-                .sources
-                .into_iter()
-                .filter_map(|source| match source {
-                    CssFontSource::Local(name) => Some(DocumentFontSource::Local(name)),
-                    CssFontSource::Url(url) => document_base
-                        .join(&url)
-                        .ok()
-                        .filter(|url| {
-                            url.scheme() == "data"
-                                || (matches!(url.scheme(), "http" | "https" | "file")
-                                    && subresource_allowed(page_url, url))
-                        })
-                        .map(DocumentFontSource::Url),
-                })
-                .collect::<Vec<_>>();
-            (!sources.is_empty()).then_some(DocumentFontFace {
-                family: face.family,
-                sources,
-                unicode_range: face.unicode_range,
-                descriptors: face.descriptors,
-                referrer,
-            })
-        })
-        .collect()
-}
-
-/// CSS Fonts 4 #src-desc: the first source of `face` that can be activated,
-/// `local()` faces read from the installed fonts and URLs fetched in order,
-/// "proceed[ing] to the next item when loading or format decoding fails".
-/// Also reports each fetched URL's outcome to `report`.
-async fn load_document_face(
-    face: &DocumentFontFace,
-    page_url: &Url,
+/// CSS Fonts 4 #font-fetching-requirements, Fetch #main-fetch, and
+/// CSP3 #font-src-pre-request / #font-src-post-request. Local schemes
+/// and page-cache hits also belong to the requesting environment.
+pub(crate) async fn fetch_font_bytes(
+    request: Request,
+    client: &Url,
     cache: Option<&PageCache>,
-    cookies: Option<&CookieContext>,
     blobs: Option<(&crate::js::BlobMap, &str)>,
-    report: impl Fn(&Url, bool),
-) -> Option<crate::font_system::PageFont> {
-    let family = &face.family;
-    let finish = |font: crate::font_system::PageFont| {
-        font.restrict_to(&face.unicode_range)
-            .with_descriptors(face.descriptors.clone())
-    };
-    for source in &face.sources {
-        let url = match source {
-            DocumentFontSource::Local(name) => {
-                let name = name.clone();
-                let family = family.clone();
-                let font = tokio::task::spawn_blocking(move || {
-                    crate::font_system::PageFont::from_local(family, &name)
-                })
+) -> Option<Vec<u8>> {
+    let url = &request.url;
+    let guard = request.web.request_policy.clone();
+    if guard.as_ref().is_some_and(|g| !g.permits(url, false)) {
+        return None;
+    }
+    match url.scheme() {
+        "data" => return crate::img::decode_data_url(url.as_str()),
+        "blob" => {
+            let (store, key) = blobs?;
+            let entry = store.obtain(url.as_str(), Some(key))?;
+            return tokio::task::spawn_blocking(move || entry.read().ok())
                 .await
                 .ok()
                 .flatten();
-                if let Some(font) = font {
-                    return Some(finish(font));
-                }
-                continue;
-            }
-            DocumentFontSource::Url(url) => url,
-        };
-        // CSS Fonts #font-fetching-requirements / Fetch's data-URL
-        // processor: local data URLs are valid font sources, with no
-        // HTTP request or cross-origin response headers required.
-        if url.scheme() == "data" {
-            if let Some(font) = crate::img::decode_data_url(url.as_str()).and_then(|bytes| {
-                crate::font_system::PageFont::from_web_resource(family.clone(), bytes)
-            }) {
-                return Some(finish(font.select_face(url.fragment())?));
-            }
-            continue;
         }
-        if url.scheme() == "blob" {
-            let entry = blobs.and_then(|(store, key)| store.obtain(url.as_str(), Some(key)));
-            let bytes = if let Some(entry) = entry {
-                tokio::task::spawn_blocking(move || entry.read().ok())
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            let font = bytes
-                .and_then(|bytes| {
-                    crate::font_system::PageFont::from_web_resource(family.clone(), bytes)
-                })
-                .and_then(|font| font.select_face(url.fragment()))
-                .filter(|font| ttf_parser::Face::parse(&font.bytes, 0).is_ok());
-            report(url, font.is_some());
-            if let Some(font) = font {
-                return Some(finish(font));
-            }
-            continue;
-        }
-        let mut request = Request::subresource(
-            url.clone(),
-            page_url,
-            "font",
-            Some(CredentialsMode::SameOrigin),
-        );
-        face.referrer.apply(&mut request);
-        if let Some(cookies) = cookies {
-            request.cookie_context = Some(cookies.clone());
-        }
-        let bytes = if let Some(cache) = cache {
-            cache
-                .fetch_prepared_resource(
-                    &tokio::runtime::Handle::current(),
-                    request,
-                    page_url,
-                    "font",
-                    Some(CredentialsMode::SameOrigin),
-                )
-                .await
-                .ok()
-                .filter(|response| (200..300).contains(&response.status))
-                .map(|response| response.body.clone())
-        } else {
-            fetch(&request)
-                .await
-                .ok()
-                .filter(|response| (200..300).contains(&response.status))
-                .map(|response| response.body)
-        };
-        let font = bytes.and_then(|bytes| {
-            crate::font_system::PageFont::from_web_resource(family.clone(), bytes)
-                .and_then(|font| font.select_face(url.fragment()))
-                .filter(|font| ttf_parser::Face::parse(&font.bytes, 0).is_ok())
-        });
-        report(url, font.is_some());
-        if let Some(font) = font {
-            return Some(finish(font));
-        }
+        _ if !subresource_allowed(client, url) => return None,
+        _ => {}
     }
-    None
+    if let Some(cache) = cache {
+        let response = cache
+            .fetch_prepared_resource(
+                &tokio::runtime::Handle::current(),
+                request,
+                client,
+                "font",
+                Some(CredentialsMode::SameOrigin),
+            )
+            .await
+            .ok()?;
+        if !(200..300).contains(&response.status)
+            || guard
+                .as_ref()
+                .is_some_and(|g| !g.permits_url_list(&response.url_list))
+        {
+            return None;
+        }
+        return Some(response.body.clone());
+    }
+    fetch(&request)
+        .await
+        .ok()
+        .filter(|response| (200..300).contains(&response.status))
+        .map(|response| response.body)
 }
 
 /// CSS Font Loading #font-face-load shares the renderer's src-list loader
@@ -10659,44 +10582,54 @@ pub(crate) async fn load_font_face(
     cookies: &CookieContext,
     blobs: &crate::js::BlobMap,
     storage_key: &str,
+    policy: Option<&ResourcePolicies>,
 ) -> Option<(Option<String>, crate::font_system::PageFont)> {
-    let sources = face
-        .sources
-        .into_iter()
-        .filter_map(|source| match source {
-            CssFontSource::Local(name) => Some(DocumentFontSource::Local(name)),
-            CssFontSource::Url(source) => base
-                .join(&source)
-                .ok()
-                .filter(|url| {
-                    matches!(url.scheme(), "data" | "blob") || subresource_allowed(client, url)
+    // CSS Fonts 4 #src-desc. A blocked or malformed source, including
+    // an absent collection member, leaves later sources eligible.
+    for source in face.sources {
+        match source {
+            CssFontSource::Local(name) => {
+                let family = face.family.clone();
+                let font = tokio::task::spawn_blocking(move || {
+                    crate::font_system::PageFont::from_local(family, &name)
                 })
-                .map(DocumentFontSource::Url),
-        })
-        .collect();
-    let face = DocumentFontFace {
-        family: face.family,
-        sources,
-        unicode_range: Vec::new(),
-        descriptors: Default::default(),
-        referrer,
-    };
-    let winner = std::sync::Mutex::new(None);
-    let font = load_document_face(
-        &face,
-        client,
-        cache,
-        Some(cookies),
-        Some((blobs, storage_key)),
-        |url, loaded| {
-            if loaded {
-                *winner.lock().unwrap() = Some(url.to_string());
+                .await
+                .ok()
+                .flatten();
+                if let Some(font) = font.filter(|f| ttf_parser::Face::parse(&f.bytes, 0).is_ok()) {
+                    return Some((None, font));
+                }
             }
-        },
-    )
-    .await?;
-    ttf_parser::Face::parse(&font.bytes, 0).ok()?;
-    Some((winner.into_inner().unwrap(), font))
+            CssFontSource::Url(source) => {
+                let Ok(url) = base.join(&source) else {
+                    continue;
+                };
+                let mut request = Request::subresource(
+                    url.clone(),
+                    client,
+                    "font",
+                    Some(CredentialsMode::SameOrigin),
+                );
+                request.web.request_policy = policy
+                    .and_then(|policy| policy.guard(&url, script_policy::Directive::Font, ""));
+                referrer.apply(&mut request);
+                request.cookie_context = Some(cookies.clone());
+                let Some(bytes) =
+                    fetch_font_bytes(request, client, cache, Some((blobs, storage_key))).await
+                else {
+                    continue;
+                };
+                if let Some(font) =
+                    crate::font_system::PageFont::from_web_resource(face.family.clone(), bytes)
+                        .and_then(|font| font.select_face(url.fragment()))
+                        .filter(|font| ttf_parser::Face::parse(&font.bytes, 0).is_ok())
+                {
+                    return Some((Some(url.to_string()), font));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The terminal's cell font for a frontend with `cell_px` font pixels per
@@ -10829,17 +10762,14 @@ async fn css_only_with_sheets(
     // each frame's `<link rel=stylesheet>` against that frame's own URL. The
     // installed frame tree carries absolutized hrefs, so key them absolutely.
     let frame_sheets = Vec::new();
-    let mut font_faces = HashMap::from([(
-        response.url.to_string(),
-        document_font_faces(&html, &sheets, &response.url, referrer_policy),
-    )]);
-    for (frame_url, markup, frame_policy, path) in frames.documents() {
-        let fetched = frames.load_sheets(path).await;
-        font_faces.insert(
-            frame_url.to_string(),
-            document_font_faces(markup, &fetched.sheets, frame_url, frame_policy),
+    let mut font_sheets = HashMap::new();
+    for (frame_url, _, frame_policy, path) in frames.documents() {
+        font_sheets.insert(
+            frame_url.as_str(),
+            (frames.load_sheets(path).await, frame_policy),
         );
     }
+    let mut font_referrers = HashMap::new();
     let mut font_data = StaticFontData::default();
     let standalone = response
         .images
@@ -10881,35 +10811,52 @@ async fn css_only_with_sheets(
         let svg_changed =
             fetch_svg_resource_documents(svg, &response.url, policy.as_deref(), referrer_policy)
                 .await;
-        let requested = fonts
-            .iter()
-            .any(|(font, _, _)| !font_data.contains_key(&(font.document, font.url.to_string())));
-        if !requested && !svg_changed {
+        let mut needed = fonts
+            .into_iter()
+            .filter(|entry| {
+                !font_data.contains_key(&(entry.font.document, entry.font.url.to_string()))
+            })
+            .peekable();
+        if needed.peek().is_none() && !svg_changed {
             break (rendered, body);
         }
-        let outcomes = futures::stream::iter(fonts.into_iter().filter(|(font, _, _)| {
-            !font_data.contains_key(&(font.document, font.url.to_string()))
-        }).map(|(font, client, restricted)| {
-            let referrer = font_faces.get(client.as_str()).and_then(|faces| {
-                faces.iter().rev().find(|face| face.sources.iter().any(|source| matches!(source, DocumentFontSource::Url(url) if *url == font.url)))
-            }).map(|face| face.referrer.clone()).unwrap_or_else(|| SheetReferrer::document(&client, referrer_policy));
-            let top = response.url.clone();
-            let policy = policy.as_deref().filter(|_| client == top);
-            async move {
-                let mut request = Request::subresource(font.url.clone(), &client, "font", Some(CredentialsMode::SameOrigin));
-                request.web.request_policy = policy.and_then(|p| p.guard(&font.url, script_policy::Directive::Font, ""));
+        let outcomes = futures::stream::iter(needed.map(
+            |StaticFontRequest {
+                 font,
+                 client,
+                 restricted,
+                 guard,
+             }| {
+                let (owner_sheets, owner_policy) = font_sheets
+                    .get(client.as_str())
+                    .map(|(s, p)| (s.sheets.as_slice(), *p))
+                    .unwrap_or((&sheets[..], referrer_policy));
+                let referrer = font_referrers
+                    .entry(font.document)
+                    .or_insert_with(|| external_font_referrers(owner_sheets, owner_policy))
+                    .get(&font.url)
+                    .cloned()
+                    .unwrap_or_else(|| SheetReferrer::document(&client, owner_policy));
+                let mut request = Request::subresource(
+                    font.url.clone(),
+                    &client,
+                    "font",
+                    Some(CredentialsMode::SameOrigin),
+                );
+                request.web.request_policy = guard;
                 referrer.apply(&mut request);
-                let mut cookies = CookieContext::subresource(&top);
+                let mut cookies = CookieContext::subresource(&response.url);
                 cookies.cross_site_ancestor = restricted;
                 request.cookie_context = Some(cookies);
-                let loading = async {
-                    if !subresource_allowed(&client, &font.url) { return None; }
-                    fetch(&request).await.ok().filter(|r| (200..300).contains(&r.status)).map(|r| r.body)
-                };
-                let bytes = loading.await;
-                ((font.document, font.url.to_string()), bytes)
-            }
-        })).buffered(PREFETCH_CONCURRENCY).collect::<Vec<_>>().await;
+                async move {
+                    let bytes = fetch_font_bytes(request, &client, None, None).await;
+                    ((font.document, font.url.to_string()), bytes)
+                }
+            },
+        ))
+        .buffered(PREFETCH_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
         font_data.extend(outcomes);
     };
     response.rendered = Some(Box::new(rendered));
@@ -10971,7 +10918,12 @@ async fn css_only_with_sheets(
 }
 
 type StaticFontData = HashMap<(crate::dom::NodeId, String), Option<Vec<u8>>>;
-type StaticFontRequest = (crate::font_system::FontRequest, Url, bool);
+struct StaticFontRequest {
+    font: crate::font_system::FontRequest,
+    client: Url,
+    restricted: bool,
+    guard: Option<std::sync::Arc<script_policy::RequestPolicy>>,
+}
 
 /// Build and render a script-free document's arena: its rendering, its baked
 /// serialization, and the external SVG resource documents it referenced
@@ -11057,7 +11009,15 @@ fn css_only_render(
         .map(|font| {
             let client = dom.media_document_url(font.document, page_url);
             let restricted = dom.resource_cookies_restricted(font.document);
-            (font, client, restricted)
+            let policies = dom.content_policies(font.document);
+            let guard = ResourcePolicies::for_fonts(client.origin(), policies, None)
+                .and_then(|policy| policy.guard(&font.url, script_policy::Directive::Font, ""));
+            StaticFontRequest {
+                font,
+                client,
+                restricted,
+                guard,
+            }
         })
         .collect();
     (rendered, body, dom.take_svg_resource_requests(), fonts)
@@ -14277,6 +14237,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_font_policy_applies_to_remote_and_embedded_sources_on_demand() {
+        // A candidate retains a font environment even on failure. Check
+        // the installed family that is actually available for shaping.
+        let has_web_font = |page: &Response| {
+            page.rendered
+                .as_ref()
+                .unwrap()
+                .document_fonts
+                .as_ref()
+                .is_some_and(|set| {
+                    let mut fonts = set.for_canvas().context().collection;
+                    fonts
+                        .family_id("FP")
+                        .and_then(|id| fonts.family(id))
+                        .is_some_and(|family| !family.fonts().is_empty())
+                })
+        };
+        let server = referer_server::Server::start(|_| {
+            (
+                "font/ttf".into(),
+                String::new(),
+                include_bytes!("render/fixtures/jetbrains-mono/Bold-ASCII.ttf").to_vec(),
+            )
+        })
+        .await;
+        let page = Url::parse(&format!("{}/index", server.base)).unwrap();
+        let data = crate::img::base64_encode(include_bytes!(
+            "render/fixtures/jetbrains-mono/Bold-ASCII.ttf"
+        ));
+        let sheet = format!(
+            "<style>@font-face{{font-family:FP;src:url(data:font/ttf;base64,{data}),url(/fallback.ttf)}}p{{font-family:FP}}</style><p>Web</p>"
+        );
+        for (policy, expected) in [
+            ("font-src 'none'", false),
+            ("font-src data:", true),
+            ("font-src 'self'", true),
+        ] {
+            let result = css_only_for_device(
+                html_response(
+                    &page,
+                    vec![("content-security-policy".into(), policy.into())],
+                    &sheet,
+                ),
+                (80, 24),
+                (8, 16),
+                1.,
+                false,
+            )
+            .await;
+            assert_eq!(has_web_font(&result), expected, "{policy}");
+            assert_eq!(
+                server.log.lock().unwrap().len(),
+                usize::from(policy == "font-src 'self'"),
+                "{policy}"
+            );
+        }
+        let meta = format!(
+            r#"<meta http-equiv="Content-Security-Policy" content="font-src 'none'">{sheet}"#
+        );
+        let result = css_only_for_device(
+            html_response(&page, vec![], &meta),
+            (80, 24),
+            (8, 16),
+            1.,
+            false,
+        )
+        .await;
+        assert!(!has_web_font(&result));
+        assert_eq!(server.log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn font_policy_isolates_cached_denials_and_coalesces_identical_preloads() {
+        let server =
+            referer_server::Server::start(|_| ("font/ttf".into(), String::new(), vec![1, 2])).await;
+        let base = Url::parse(&server.base).unwrap();
+        let url = base.join("/shared").unwrap();
+        let policy = ResourcePolicies::for_fonts(
+            base.origin(),
+            &[embedding::ContentPolicy::meta("font-src 'self'").unwrap()],
+            None,
+        )
+        .unwrap();
+        let cache = PageCache::default();
+        let handle = tokio::runtime::Handle::current();
+        let credentials = Some(CredentialsMode::SameOrigin);
+        let start = |strict: bool| {
+            let mut req = Request::subresource(url.clone(), &base, "font", credentials);
+            if strict {
+                req.web.request_policy = policy.guard(&url, script_policy::Directive::Font, "");
+            }
+            cache.preload_resource(&handle, req, &base, "font", credentials)
+        };
+        let (a, started) = start(true);
+        assert!(started);
+        let (b, started) = start(true);
+        assert!(!started && a.ptr_eq(&b));
+        let (c, started) = start(false);
+        assert!(started && !a.ptr_eq(&c));
+        assert_eq!(a.await.unwrap().body, [1, 2]);
+        assert_eq!(c.await.unwrap().body, [1, 2]);
+        assert_eq!(server.log.lock().unwrap().len(), 2);
+        cache.cancel();
+    }
+
+    #[tokio::test]
     async fn static_font_demand_skips_unused_faces_and_advances_failed_sources() {
         let server = referer_server::Server::start(|path| {
             let body = if path == "/bad.ttf" {
@@ -16656,49 +16722,47 @@ mod tests {
     #[test]
     fn document_font_faces_include_inline_sheets_and_use_each_css_base() {
         let page = Url::parse("https://example.test/path/page.html").unwrap();
-        let html = "<base href='/assets/'><style>\
-                    @font-face{font-family:Inline;src:url(fonts/inline.ttf)}\
-                    </style>";
-        // External sheets' URL tokens were made absolute against the
-        // stylesheet URL when fetched, rather than against the document base.
-        let sheets = vec![PageSheet::link(
-            "../css/site.css",
-            "@font-face{font-family:External;\
-             src:url(https://cdn.example.test/fonts/external.woff2)}",
-        )];
-        let faces = document_font_faces(html, &sheets, &page, Default::default());
-        assert_eq!(faces.len(), 2);
+        let html = "<base href='/assets/'><style>@font-face{font-family:Inline;src:url(fonts/inline.ttf)}</style>";
+        let dom = crate::dom::Dom::parse_document(html);
+        let faces = stylesheet_font_faces(&dom.inline_stylesheets()[0]);
         assert_eq!(faces[0].family, "Inline");
+        let CssFontSource::Url(url) = &faces[0].sources[0] else {
+            panic!("inline URL")
+        };
         assert_eq!(
-            faces[0].sources[0].as_str(),
+            base_with_doc_base(html, &page).join(url).unwrap().as_str(),
             "https://example.test/assets/fonts/inline.ttf"
         );
-        assert_eq!(faces[1].family, "External");
-        assert_eq!(
-            faces[1].sources[0].as_str(),
-            "https://cdn.example.test/fonts/external.woff2"
+        let mut sheet = PageSheet::link(
+            "../css/site.css",
+            "@font-face{font-family:External;src:url(../fonts/external.woff2)}",
         );
+        sheet.url = "https://example.test/css/site.css".into();
+        sheet.base = "https://cdn.example.test/css/redirect.css".into();
+        let refs = external_font_referrers(&[sheet], Default::default());
+        let external = Url::parse("https://cdn.example.test/fonts/external.woff2").unwrap();
+        assert_eq!(
+            refs[&external].source.as_ref().unwrap().as_str(),
+            "https://example.test/css/site.css"
+        );
+        assert_eq!(refs.len(), 1);
     }
 
     #[test]
     fn font_face_data_urls_are_complete_css_tokens_and_keep_source_order() {
         let page = Url::parse("https://example.test/page").unwrap();
-        let faces = document_font_faces(
-            r#"<style>@font-face{font-family:Embedded;
+        let faces = stylesheet_font_faces(
+            r#"@font-face{font-family:Embedded;
                 src:url(old.woff2);src:url("data:font/woff2;base64,d09GMg==") format(woff2),
-                url("fallback)with;punctuation.woff2") format("woff2")}</style>"#,
-            &[],
-            &page,
-            Default::default(),
+                url("fallback)with;punctuation.woff2") format("woff2")}"#,
         );
         assert_eq!(faces.len(), 1);
-        assert_eq!(faces[0].sources.len(), 2);
+        let [CssFontSource::Url(first), CssFontSource::Url(second)] = &faces[0].sources[..] else {
+            panic!("two URL sources")
+        };
+        assert_eq!(first, "data:font/woff2;base64,d09GMg==");
         assert_eq!(
-            faces[0].sources[0].as_str(),
-            "data:font/woff2;base64,d09GMg=="
-        );
-        assert_eq!(
-            faces[0].sources[1].as_str(),
+            page.join(second).unwrap().as_str(),
             "https://example.test/fallback)with;punctuation.woff2"
         );
     }

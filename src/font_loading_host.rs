@@ -230,7 +230,7 @@ pub(super) fn load<'s>(
     let bytes = args
         .get(3)
         .and_then(|value| ctx.buffer_source_bytes(value, false));
-    let Some(face) = crate::http::font_face_descriptors(&declarations) else {
+    let Some(mut face) = crate::http::font_face_descriptors(&declarations) else {
         return Ok(Value::Bool(false));
     };
     if let Some(bytes) = bytes {
@@ -242,36 +242,65 @@ pub(super) fn load<'s>(
             None => Ok(Value::Bool(false)),
         };
     }
-    // No network/thread is needed for data URLs or installed local faces.
-    let mut only_local = true;
+    let context = ctx.host_job_context();
+    let (document, policy) = {
+        let state = ctx.host_mut::<HostState>().expect("font host");
+        let dom = state.dom.clone();
+        let dom = dom.borrow();
+        let document = window_document(state, &dom, context).unwrap_or_else(|| dom.document());
+        let policies = dom.content_policies(document);
+        let policy = if policies.iter().any(|p| p.controls_fonts()) {
+            crate::http::ResourcePolicies::for_fonts(
+                policy_self_origin(state, context),
+                policies,
+                resource_reporter(state, context),
+            )
+        } else {
+            None
+        };
+        (document, policy)
+    };
+    // Only touch each src item when its turn comes. Remove the attempted
+    // prefix before continuing off-thread, including blocked data URLs,
+    // so a fallback does not dispatch the same violation twice.
+    let mut attempted = 0;
     for source in &face.sources {
         let font = match source {
             crate::http::CssFontSource::Local(name) => {
                 crate::font_system::PageFont::from_local(face.family.clone(), name)
             }
             crate::http::CssFontSource::Url(url) if url.starts_with("data:") => {
-                crate::img::decode_data_url(url).and_then(|bytes| {
-                    crate::font_system::PageFont::from_web_resource(face.family.clone(), bytes)
-                })
+                let allowed = policy.as_ref().is_none_or(|p| {
+                    let data = url::Url::parse("data:,").expect("data scheme");
+                    p.guard(&data, crate::http::script_policy::Directive::Font, "")
+                        .is_none_or(|g| g.permits(&data, false))
+                });
+                if allowed {
+                    crate::img::decode_data_url(url)
+                        .and_then(|bytes| {
+                            crate::font_system::PageFont::from_web_resource(
+                                face.family.clone(),
+                                bytes,
+                            )
+                        })
+                        .and_then(|font| {
+                            font.select_face(url.split_once('#').map(|(_, fragment)| fragment))
+                        })
+                } else {
+                    None
+                }
             }
-            _ => {
-                only_local = false;
-                break;
-            }
+            _ => break,
         };
         if let Some(font) = font.filter(|font| ttf_parser::Face::parse(&font.bytes, 0).is_ok()) {
             return ctx.make_array_buffer(&font.bytes);
         }
+        attempted += 1;
     }
-    if only_local {
+    if attempted == face.sources.len() {
         return Ok(Value::Bool(false));
     }
-    let context = ctx.host_job_context();
-    let document = {
-        let state = ctx.host::<HostState>().expect("font host");
-        window_document(state, &state.dom.borrow(), context)
-            .unwrap_or_else(|| state.dom.borrow().document())
-    };
+    face.sources.drain(..attempted);
     let client_url = request_client_url(ctx);
     // HTML #set-up-a-worker-environment-settings-object separates the API
     // base URL from the inherited origin (notably for blob: workers).
@@ -328,6 +357,7 @@ pub(super) fn load<'s>(
             &cookies,
             &environment.blobs,
             &environment.storage_key,
+            policy.as_ref(),
         )
         .await;
         let (source, bytes) = match loaded {
