@@ -51386,6 +51386,19 @@ mod tests {
     }
 
     #[test]
+    fn reporting_observer_uses_ordered_snapshots_and_per_type_buffers_in_each_global() {
+        // Reporting #notify-observers, #add-report and #invoke-observers.
+        // Drive the same native notification entry point in both globals.
+        for create in [platform_engine, worker_platform_engine] {
+            let mut engine = create();
+            assert_eq!(
+                string_value(&mut engine, include_str!("fixtures/reporting_observer.mjs")),
+                "ok"
+            );
+        }
+    }
+
+    #[test]
     fn worker_storage_takes_its_owners_partition() {
         // `run_trust_js_worker` passes the owner's `CookieContext::storage_partition` as
         // `__worker_cfg.storagePartition`: a worker an embed creates keys its storage blocks

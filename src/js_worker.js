@@ -958,6 +958,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         kind: cfg.shared ? "sharedworker" : "worker",
         creationURL: cfg.url,
         native(op, input) { return __service_worker(op, 0, input); },
+        bindReporting(notify) { WK.reportingNotification = notify; },
         bind(control) { WK.serviceResult = control.result; WK.serviceNotice = control.notice; WK.serviceSource = control.source; },
         add(target, type, fn) { addListener.call(target, type, fn); },
         remove(target, type, fn) { removeListener.call(target, type, fn); },

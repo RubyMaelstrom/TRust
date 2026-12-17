@@ -34633,6 +34633,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         kind: "window",
         creationURL: String(cfg.url),
         native(op, input) { return __service_worker(op, storageContextId, input); },
+        bindReporting(notify) { trust.reportingNotification = notify; },
+        reportCallback(callback, observer, records) {
+            invokeCallback(callback, observer, [records, observer], g);
+        },
         bind(control) { trust.serviceResult = control.result; trust.serviceNotice = control.notice; trust.serviceWorkerWork = control.resident; trust.serviceClientInfo = control.clientInfo; trust.serviceClientChanged = control.clientChanged; trust.serviceInitialNavigation = control.initialNavigation; },
         clientInfo() {
             const value=featureCreate(null), origins=[];
@@ -59112,6 +59116,102 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             define(constructor.prototype, Symbol.toStringTag, {value: name, configurable: true});
             if (exposed) define(g, name, {value: constructor, writable: true, configurable: true});
         }
+        // Reporting fddb77695 #observers. Each global owns its registration
+        // list and buffer. Keep the serialized dictionaries private so that
+        // mutations by one callback cannot affect other observers or replay.
+        const reportingParse = JSON.parse, reportingProto = Object.setPrototypeOf;
+        function reportList() { return reportingProto([], null); }
+        let reportingObservers = reportList();
+        const reportBuffer = reportList();
+        function takeReports(state) {
+            const queue = state.queue;
+            state.queue = reportList();
+            const records = [];
+            for (let i = 0; i < queue.length; ++i) {
+                define(records, i, {__proto__:null, value:reportingParse(queue[i]),
+                    enumerable:true, configurable:true, writable:true});
+            }
+            return records;
+        }
+        function invokeReportingObservers(list) {
+            for (let i = 0; i < list.length; ++i) {
+                const observer = list[i], state = record(observer);
+                if (!state.queue.length) continue;
+                const reports = takeReports(state);
+                try {
+                    if (isWindow) adapter.reportCallback(state.callback, observer, reports);
+                    else apply(state.callback, observer, [reports, observer]);
+                } catch (error) { adapter.report(error); }
+            }
+        }
+        function addReport(observer, report) {
+            const state = record(observer), types = state.types;
+            if (types && types.length) {
+                let found = false;
+                for (let i = 0; i < types.length; ++i)
+                    if (types[i] === report.type) { found = true; break; }
+                if (!found) return;
+            }
+            const queue = state.queue;
+            queue[queue.length] = report.json;
+            if (queue.length === 1) {
+                // Copy on registration changes. disconnect() does not
+                // cancel tasks whose notify list already included this observer.
+                const list = reportingObservers;
+                adapter.queue(() => invokeReportingObservers(list));
+            }
+        }
+        function setReportingRegistration(observer, state, active) {
+            if (state.registered === active) return;
+            state.registered = active;
+            const next = reportList();
+            for (let i = 0; i < reportingObservers.length; ++i)
+                if (reportingObservers[i] !== observer) next[next.length] = reportingObservers[i];
+            if (active) next[next.length] = observer;
+            reportingObservers = next;
+            if (active && state.buffered) {
+                state.buffered = false;
+                for (let i = 0; i < reportBuffer.length; ++i) {
+                    const report = reportBuffer[i];
+                    adapter.queue(() => addReport(observer, report));
+                }
+            }
+        }
+        class ReportingObserver {
+            constructor(callback, options = undefined) {
+                if (typeof callback !== "function") throw new TypeErrorCtor("Expected a callback");
+                const opts = dictionary(options, "ReportingObserverOptions");
+                const buffered = !!(opts && opts.buffered);
+                const types = opts === null ? undefined : opts.types;
+                remember(this, {__proto__:null, kind:"reporting-observer", callback, buffered,
+                    types:types === undefined ? null : sequence(types, domString),
+                    register:setReportingRegistration, registered:false, queue:reportList()});
+            }
+            observe() {
+                const state = brand(this, "reporting-observer", "ReportingObserver");
+                state.register(this, state, true);
+            }
+            disconnect() {
+                const state = brand(this, "reporting-observer", "ReportingObserver");
+                state.register(this, state, false);
+            }
+            takeRecords() { return takeReports(brand(this, "reporting-observer", "ReportingObserver")); }
+        }
+        finishInterface(ReportingObserver, "ReportingObserver", true);
+        adapter.bindReporting((type, json) => {
+            const report = {__proto__:null, type, json};
+            for (let i = 0; i < reportingObservers.length; ++i) addReport(reportingObservers[i], report);
+            // #notify-observers. Retain the last 100 reports of each
+            // type without changing the relative order of other types.
+            let count = 0;
+            for (let i = reportBuffer.length - 1; i >= 0; --i) {
+                if (reportBuffer[i].type !== type || ++count < 100) continue;
+                for (let j = i; j + 1 < reportBuffer.length; ++j) reportBuffer[j] = reportBuffer[j + 1];
+                --reportBuffer.length;
+                break;
+            }
+            reportBuffer[reportBuffer.length] = report;
+        });
         // [SecureContext, SameObject] attributes of Navigator / WorkerNavigator.
         function navigatorAttribute(name, value) {
             const state = record(navigator) || create(null);
