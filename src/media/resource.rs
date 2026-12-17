@@ -273,19 +273,36 @@ async fn download(
     let opaque = response.is_opaque();
     response.unfilter();
     let origin = response.url.origin();
-    let mut skip = 0u64;
+    let mut skip;
     let length;
+    let mut next = offset;
+    let mut end = u64::MAX;
     let ranged;
     match response.status {
         206 => {
-            let content_range = crate::http::header_list_get(&response.headers, "content-range")
-                .unwrap_or_default();
-            let Some((start, total)) = parse_content_range(&content_range) else {
+            // HTML #verify-a-media-response validates the first field,
+            // not equality with the request. RFC 9110 §§14.4,15.3.7.1:
+            // place only the returned interval at its actual position.
+            let range = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-range"));
+            let Some((start, limit, total)) =
+                range.and_then(|(_, value)| parse_content_range(value))
+            else {
                 return fail(String::from("invalid Content-Range"));
             };
-            if start != offset {
-                return fail(String::from("Content-Range does not match the request"));
+            if response
+                .content_type
+                .split(';')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("multipart/byteranges"))
+            {
+                return fail(String::from("expected a single byte range"));
             }
+            end = limit;
+            skip = offset.saturating_sub(start).min(end - start);
+            next = start + skip;
             length = total;
             ranged = true;
         }
@@ -327,17 +344,21 @@ async fn download(
             state.ranges = Some(ranged);
         }
     }
-    let mut next = offset;
+    // When a server returns a later portion of the representation
+    // the reader may need a separate request for the missing prefix.
+    if next > offset {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(download) = state.download.as_mut().filter(|d| d.id == id) {
+            download.next = next;
+        }
+        drop(state);
+        shared.arrived.notify_all();
+    }
     let mut body = match body {
         Some(body) => body,
         None => {
             // The whole body arrived with the header section.
-            let bytes = response.body;
-            let bytes = if (skip as usize) < bytes.len() {
-                &bytes[skip as usize..]
-            } else {
-                &[][..]
-            };
+            let bytes = range_piece(&response.body, &mut skip, end - next);
             store(&shared, id, next, bytes, &events);
             finish(&shared, id, next + bytes.len() as u64, &events);
             return;
@@ -379,15 +400,15 @@ async fn download(
             piece = body.next() => piece,
         };
         match piece {
-            Ok(Some(mut bytes)) => {
-                if skip > 0 {
-                    let drop = (skip as usize).min(bytes.len());
-                    bytes.drain(..drop);
-                    skip -= drop as u64;
-                }
+            Ok(Some(bytes)) => {
+                let bytes = range_piece(&bytes, &mut skip, end - next);
                 if !bytes.is_empty() {
-                    store(&shared, id, next, &bytes, &events);
+                    store(&shared, id, next, bytes, &events);
                     next += bytes.len() as u64;
+                }
+                if next == end {
+                    finish(&shared, id, next, &events);
+                    return;
                 }
             }
             Ok(None) => {
@@ -415,6 +436,16 @@ async fn download(
             }
         }
     }
+}
+
+/// A partial response can include a prefix before the desired offset.
+/// Slice without moving the remainder, even for 64-bit media positions
+/// on a 32-bit host. No bytes beyond the declared interval enter cache.
+fn range_piece<'a>(bytes: &'a [u8], skip: &mut u64, remaining: u64) -> &'a [u8] {
+    let prefix = (*skip).min(bytes.len() as u64);
+    *skip -= prefix;
+    let bytes = &bytes[prefix as usize..];
+    &bytes[..remaining.min(bytes.len() as u64) as usize]
 }
 
 async fn cancelled(flow: &crate::http::BodyFlow) {
@@ -455,7 +486,7 @@ fn finish(shared: &Shared, id: u64, end: u64, events: &NetworkEvents) {
         return;
     }
     state.download = None;
-    if state.length.is_none() {
+    if state.length.is_none() && state.ranges == Some(false) {
         state.length = Some(end);
     }
     let complete = state.length.is_some_and(|len| covered(&state, 0, len));
@@ -568,26 +599,30 @@ fn evict(state: &mut State) {
     }
 }
 
-/// `Content-Range: bytes first-last/complete` (RFC 9110 §14.4): the first
-/// byte and the complete length, when stated.
-fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
-    let value = value.trim();
+/// RFC 9110 §14.4 single-part byte response. Return the first offset,
+/// exclusive end and (when known) representation length. Never merge
+/// a reversed, unrepresentable or out-of-bounds interval.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = value.trim_matches([' ', '\t']);
     value
         .get(..6)
-        .filter(|p| p.eq_ignore_ascii_case("bytes "))?;
-    let rest = value[6..].trim();
-    let (range, complete) = rest.split_once('/')?;
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes "))?;
+    let (range, total) = value[6..].split_once('/')?;
     let (first, last) = range.split_once('-')?;
-    let first: u64 = first.trim().parse().ok()?;
-    let last: u64 = last.trim().parse().ok()?;
-    if last < first {
-        return None;
-    }
-    let complete = match complete.trim() {
-        "*" => None,
-        value => Some(value.parse::<u64>().ok()?),
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
     };
-    Some((first, complete))
+    let first = number(first)?;
+    let end = number(last)?.checked_add(1)?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(number(total)?)
+    };
+    (first < end && total.is_none_or(|length| length >= end)).then_some((first, end, total))
 }
 
 impl ByteSource for HttpSource {

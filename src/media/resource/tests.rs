@@ -242,14 +242,58 @@ fn plays_a_resource_over_http() {
 }
 
 #[test]
+fn a_response_including_an_earlier_prefix_uses_its_actual_offsets() {
+    // HTML #verify-a-media-response validates the returned interval,
+    // which need not start at the requested offset.
+    let runtime = runtime();
+    let server = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let served=runtime.spawn(async move {
+        let (mut socket,_)=server.accept().await.unwrap();
+        let mut head=Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8(head).unwrap().to_ascii_lowercase().contains("range: bytes=3-"));
+        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 7\r\nContent-Range: bytes 1-7/8\r\nConnection: close\r\n\r\nbcdefgh").await.unwrap();
+    });
+    let mut source = source(&runtime, port);
+    assert_eq!(source.read_exact_at(3, 5).unwrap(), b"defgh");
+    assert_eq!(source.len(), Some(8));
+    assert!(source.seekable());
+    runtime.block_on(served).unwrap();
+}
+
+#[test]
 fn content_ranges_and_single_ranges() {
     assert_eq!(
         parse_content_range("bytes 0-99/1000"),
-        Some((0, Some(1000)))
+        Some((0, 100, Some(1000)))
     );
-    assert_eq!(parse_content_range("bytes 500-999/*"), Some((500, None)));
+    assert_eq!(
+        parse_content_range("bytes 500-999/*"),
+        Some((500, 1000, None))
+    );
     assert_eq!(parse_content_range("bytes 9-1/10"), None);
     assert_eq!(parse_content_range("items 0-1/2"), None);
+    for invalid in [
+        "bytes 0-2/2",
+        "bytes +0-1/2",
+        "bytes 0 -1/2",
+        "bytes 0-1/ 2",
+        "bytes 0-18446744073709551615/*",
+        "bytes 0-1/2, bytes 0-1/2",
+    ] {
+        assert_eq!(parse_content_range(invalid), None, "{invalid}");
+    }
+    assert_eq!(parse_content_range("Bytes 1-2/*"), Some((1, 3, None)));
+    let mut skip = 5;
+    assert_eq!(range_piece(b"abc", &mut skip, 3), b"");
+    assert_eq!(range_piece(b"defghij", &mut skip, 3), b"fgh");
+    assert_eq!(skip, 0);
+    let mut skip = u64::MAX;
+    assert_eq!(range_piece(b"x", &mut skip, 1), b"");
+    assert_eq!(skip, u64::MAX - 1);
     use crate::http::parse_single_range;
     assert_eq!(parse_single_range("bytes=0-"), Some((Some(0), None)));
     assert_eq!(parse_single_range("bytes=5-10"), Some((Some(5), Some(10))));
