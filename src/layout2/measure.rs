@@ -491,9 +491,14 @@ fn walk(dom: &Dom, f: &Frag, o: &mut Own, parent: Affine2d, visual: bool) {
             // A replaced element's piece is its content box: CSSOM View
             // reports its border box (#dom-element-getboundingclientrect).
             let r = piece_rect(f, line, p);
-            let r = p
-                .replaced_box
-                .map_or(r, |replaced| r.outset(replaced.outsets().0));
+            let r = p.replaced_box.map_or(r, |replaced| {
+                // CSSOM #resolved-values: width and height apply to
+                // replaced inlines. Keep the untransformed used sizes
+                // separate from the visual border-box rectangle.
+                o.css_size
+                    .insert(p.item.node, replaced.css_size(p, line.sideways));
+                r.outset(replaced.outsets().0)
+            });
             o.nodes.insert(p.item.node);
             add(&mut o.own, p.item.node, r.transformed(transform));
         }

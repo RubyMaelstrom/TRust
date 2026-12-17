@@ -160,17 +160,62 @@ pub(crate) enum ReplacedBox {
     /// carries the border and padding as inline space around it, and the
     /// piece paints that box's background and border (CSS 2 Appendix E step
     /// 7.2.1).
-    Content { border: [f32; 4], padding: [f32; 4] },
+    Content {
+        border: [f32; 4],
+        padding: [f32; 4],
+        border_box: bool,
+    },
     /// A form control whose piece is its border box, painted by the control.
-    Border { border: [f32; 4], padding: [f32; 4] },
+    Border {
+        border: [f32; 4],
+        padding: [f32; 4],
+        border_box: bool,
+    },
 }
 
 impl ReplacedBox {
+    /// CSS Sizing 3 #box-sizing. The line stores the content box of
+    /// an image and the border box of a form control, independently of
+    /// the box the sizing properties address. Use physical coordinates
+    /// before applying the physical border and padding widths.
+    fn size(self, piece: &Piece, sideways: bool, border_box: bool) -> [f32; 2] {
+        let [width, height] = if sideways {
+            [piece.box_height, piece.box_width]
+        } else {
+            [piece.box_width, piece.box_height]
+        };
+        let (border, padding, sign) = match self {
+            Self::Content {
+                border, padding, ..
+            } if border_box => (border, padding, 1.0),
+            Self::Border {
+                border, padding, ..
+            } if !border_box => (border, padding, -1.0),
+            _ => return [width, height],
+        };
+        let edge = |side: usize| border[side] + padding[side];
+        [
+            (width + sign * (edge(LEFT) + edge(RIGHT))).max(0.0),
+            (height + sign * (edge(TOP) + edge(BOTTOM))).max(0.0),
+        ]
+    }
+
+    pub(crate) fn content_size(self, piece: &Piece, sideways: bool) -> [f32; 2] {
+        self.size(piece, sideways, false)
+    }
+
+    pub(crate) fn css_size(self, piece: &Piece, sideways: bool) -> [f32; 2] {
+        let (Self::Content { border_box, .. } | Self::Border { border_box, .. }) = self;
+        self.size(piece, sideways, border_box)
+    }
+
     /// The border and padding box edges as outsets of the piece box: the
     /// border box's, then the padding box's.
     pub(crate) fn outsets(self) -> ([f32; 4], [f32; 4]) {
         match self {
-            ReplacedBox::Content { border, padding } => (
+            ReplacedBox::Content {
+                border, padding, ..
+            } => (
                 std::array::from_fn(|side| border[side] + padding[side]),
                 padding,
             ),
@@ -3818,13 +3863,22 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
                 if paint_control_box {
                     (
                         [self.margin_px(&style, TOP), self.margin_px(&style, BOTTOM)],
-                        Some(ReplacedBox::Border { border, padding }),
+                        Some(ReplacedBox::Border {
+                            border,
+                            padding,
+                            border_box: style.border_box,
+                        }),
                     )
                 } else {
                     (
                         [self.edge_px(&style, TOP), self.edge_px(&style, BOTTOM)],
-                        (item.kind == ItemKind::Image && item.style_node == item.node)
-                            .then_some(ReplacedBox::Content { border, padding }),
+                        (item.kind == ItemKind::Image && item.style_node == item.node).then_some(
+                            ReplacedBox::Content {
+                                border,
+                                padding,
+                                border_box: style.border_box,
+                            },
+                        ),
                     )
                 }
             } else {

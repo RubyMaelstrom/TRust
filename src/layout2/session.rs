@@ -214,26 +214,7 @@ impl LayoutFragments {
                         let Some(replaced) = piece.replaced_box else {
                             continue;
                         };
-                        let [width, height] = match replaced {
-                            inline::ReplacedBox::Content { .. } => {
-                                [piece.box_width, piece.box_height]
-                            }
-                            inline::ReplacedBox::Border { border, padding } => [
-                                (piece.box_width - border[1] - border[3] - padding[1] - padding[3])
-                                    .max(0.0),
-                                (piece.box_height
-                                    - border[0]
-                                    - border[2]
-                                    - padding[0]
-                                    - padding[2])
-                                    .max(0.0),
-                            ],
-                        };
-                        let size = if line.sideways {
-                            [height, width]
-                        } else {
-                            [width, height]
-                        };
+                        let size = replaced.content_size(piece, line.sideways);
                         visit(piece.item.node, size);
                     }
                 }

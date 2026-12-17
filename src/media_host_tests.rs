@@ -313,6 +313,84 @@ fn ready_reports_cannot_pass_metadata_queued_behind_loadstart() {
 }
 
 #[test]
+fn computed_inline_replaced_sizes_track_box_sizing_and_media_metadata() {
+    let runtime = runtime();
+    let base = serve(&runtime);
+    let (mut engine, mut tasks) = page(&runtime, &format!("{base}/page.html"));
+    eval(
+        &mut engine,
+        r#"
+        document.body.innerHTML = '<video></video><canvas width=32 height=19></canvas><input>';
+        globalThis.v = document.querySelector("video");
+        globalThis.c = document.querySelector("canvas");
+        globalThis.i = document.querySelector("input");
+        globalThis.videoStyle = getComputedStyle(v);
+        globalThis.autoWidth = document.body.appendChild(document.createElement("video"));
+        globalThis.autoHeight = document.body.appendChild(document.createElement("video"));
+        autoWidth.height = 100;
+        autoHeight.width = 40;
+        globalThis.canvasStyle = getComputedStyle(c);
+        globalThis.size = s => [s.width, s.height, s.inlineSize, s.blockSize].join();
+        c.style.cssText = "padding:1px 3px;border:2px solid;margin:4px;";
+        i.style.cssText = "width:48px;height:21px;box-sizing:content-box;border:2px solid;padding:1px;";
+        "#,
+        "inline replaced boxes",
+    )
+    .unwrap();
+    assert_eq!(
+        string_value(&mut engine, "size(videoStyle)"),
+        "300px,150px,300px,150px"
+    );
+    assert_eq!(
+        string_value(&mut engine, "size(getComputedStyle(autoWidth))"),
+        "300px,100px,300px,100px"
+    );
+    assert_eq!(
+        string_value(&mut engine, "size(getComputedStyle(autoHeight))"),
+        "40px,150px,40px,150px"
+    );
+    assert_eq!(
+        string_value(&mut engine, "size(canvasStyle)"),
+        "32px,19px,32px,19px"
+    );
+    assert_eq!(
+        string_value(&mut engine, "c.offsetWidth + ',' + c.offsetHeight"),
+        "42,25"
+    );
+    assert_eq!(
+        string_value(&mut engine, "size(getComputedStyle(i))"),
+        "48px,21px,48px,21px"
+    );
+    eval(
+        &mut engine,
+        r#"
+        c.style.boxSizing = 'border-box';
+        v.onloadedmetadata = () => log.push(size(videoStyle));
+        v.src = 'av1_mp3.mp4';
+        "#,
+        "resize inline media",
+    )
+    .unwrap();
+    assert_eq!(
+        string_value(&mut engine, "size(canvasStyle)"),
+        "42px,25px,42px,25px"
+    );
+    run_until(&runtime, &mut engine, &mut tasks, "log.length > 0");
+    assert_eq!(string_value(&mut engine, "log[0]"), "96px,64px,96px,64px");
+    eval(
+        &mut engine,
+        "v.removeAttribute('src'); v.load()",
+        "remove resource",
+    )
+    .unwrap();
+    run_microtask_checkpoint(&mut engine);
+    assert_eq!(
+        string_value(&mut engine, "size(videoStyle)"),
+        "300px,150px,300px,150px"
+    );
+}
+
+#[test]
 fn a_video_loads_plays_and_ends() {
     let runtime = runtime();
     let base = serve(&runtime);

@@ -146,19 +146,18 @@ pub(crate) fn size(
     // to the border box; the content box is that less the padding and
     // border, floored at zero. Every caller treats the result as the
     // content box, which receives the edges outside it.
-    let (edges_w, edges_h) =
-        if dom.computed_value_resolved(node, "box-sizing").as_deref() == Some("border-box") {
-            // CSS Box 4 #padding-physical: percentages refer to the containing
-            // block's inline size, in both axes.
-            let padding = |side: usize| style.padding[side].resolve(cb_w).unwrap_or(0.0).max(0.0);
-            use super::style::{BOTTOM, LEFT, RIGHT, TOP};
-            (
-                style.border[LEFT] + style.border[RIGHT] + padding(LEFT) + padding(RIGHT),
-                style.border[TOP] + style.border[BOTTOM] + padding(TOP) + padding(BOTTOM),
-            )
-        } else {
-            (0.0, 0.0)
-        };
+    let (edges_w, edges_h) = if style.border_box {
+        // CSS Box 4 #padding-physical: percentages refer to the containing
+        // block's inline size, in both axes.
+        let padding = |side: usize| style.padding[side].resolve(cb_w).unwrap_or(0.0).max(0.0);
+        use super::style::{BOTTOM, LEFT, RIGHT, TOP};
+        (
+            style.border[LEFT] + style.border[RIGHT] + padding(LEFT) + padding(RIGHT),
+            style.border[TOP] + style.border[BOTTOM] + padding(TOP) + padding(BOTTOM),
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let content_w = |value: f32| (value - edges_w).max(0.0);
     let content_h = |value: f32| (value - edges_h).max(0.0);
     let stretch = |value: &Len, axis: usize, basis: Option<f32>| {
@@ -292,10 +291,17 @@ pub(crate) fn size(
         None
     };
 
-    // §10.3.2/§10.6.2 auto resolution. SVG 2 #SizingSVGInCSS uses the CSS
-    // Images 3 #default-sizing algorithm for the SVG viewport: an auto axis
-    // with neither an intrinsic size nor a ratio uses the default object size.
+    // CSS 2 §10.3.2/§10.6.2, CSS Images 3 #default-sizing and HTML
+    // #the-video-element. Without an intrinsic dimension or aspect ratio,
+    // the missing axis takes its own default. The default rectangle's
+    // proportions do not establish an aspect ratio for the resource.
     let (default_w, default_h) = DEFAULT_OBJECT_SIZE;
+    // HTML Rendering #images-3: while waiting for an image the UA may
+    // show its compact loading indicator. Keep that placeholder policy
+    // local to images, independent of the video's default object size.
+    let placeholder = sizing_natural.is_none()
+        && vector.is_none()
+        && matches!(dom.tag_name(node), Some("img" | "input"));
     let auto_size = |spec_w: Option<f32>, spec_h: Option<f32>| -> Option<(f32, f32)> {
         Some(match (spec_w, spec_h) {
             (Some(w), Some(h)) => (w, h),
@@ -303,8 +309,8 @@ pub(crate) fn size(
                 let h = match (ratio, sizing_natural) {
                     (Some(r), _) if r > 0.0 => w / r,
                     (None, Some((_, nh))) => nh,
-                    _ if inline_svg || vector.is_some() => default_h,
-                    _ => (w / 2.0).min(150.0),
+                    _ if placeholder => (w / 2.0).min(default_h),
+                    _ => default_h,
                 };
                 (w, h)
             }
@@ -312,8 +318,8 @@ pub(crate) fn size(
                 let w = match (ratio, sizing_natural) {
                     (Some(r), _) => h * r,
                     (None, Some((nw, _))) => nw,
-                    _ if inline_svg || vector.is_some() => default_w,
-                    _ => (h * 2.0).min(300.0),
+                    _ if placeholder => (h * 2.0).min(default_w),
+                    _ => default_w,
                 };
                 (w, h)
             }
