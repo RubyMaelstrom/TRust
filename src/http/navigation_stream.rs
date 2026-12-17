@@ -154,7 +154,7 @@ pub(crate) struct Start {
     prefix: Vec<u8>,
     ends: [Option<usize>; INPUT_QUEUE + 1],
     encoding: &'static Encoding,
-    commit: oneshot::Receiver<()>,
+    commit: Option<oneshot::Receiver<()>>,
     timing: Option<Box<crate::performance::FetchTiming>>,
 }
 
@@ -171,6 +171,15 @@ impl Start {
         input: BodyPrefix,
         transport: &'static Encoding,
         commit: oneshot::Receiver<()>,
+        timing: Option<Box<crate::performance::FetchTiming>>,
+    ) -> Self {
+        Self::from_prefix(input, transport, Some(commit), timing)
+    }
+
+    fn from_prefix(
+        input: BodyPrefix,
+        transport: &'static Encoding,
+        commit: Option<oneshot::Receiver<()>>,
         timing: Option<Box<crate::performance::FetchTiming>>,
     ) -> Self {
         let BodyPrefix {
@@ -201,6 +210,15 @@ impl Start {
         net: &tokio::runtime::Handle,
         finished: impl FnOnce(Box<crate::performance::FetchTiming>) + Send + 'static,
     ) -> Option<(mpsc::Receiver<Input>, tokio::task::AbortHandle)> {
+        self.begin_with_notifications(net, finished, || {})
+    }
+
+    fn begin_with_notifications(
+        self,
+        net: &tokio::runtime::Handle,
+        finished: impl FnOnce(Box<crate::performance::FetchTiming>) + Send + 'static,
+        queued: impl Fn() + Send + Sync + 'static,
+    ) -> Option<(mpsc::Receiver<Input>, tokio::task::AbortHandle)> {
         let Self {
             tail,
             prefix,
@@ -209,13 +227,15 @@ impl Start {
             commit,
             timing,
         } = self;
-        commit.blocking_recv().ok()?;
+        if let Some(commit) = commit {
+            commit.blocking_recv().ok()?;
+        }
         let (tx, rx) = mpsc::channel(INPUT_QUEUE);
         let producer = net.spawn(async move {
             let mut decoder = encoding.new_decoder_without_bom_handling();
             let mut start = 0;
             for end in ends.into_iter().flatten() {
-                if !send_decoded(&tx, &mut decoder, &prefix[start..end], false).await {
+                if !send_decoded(&tx, &queued, &mut decoder, &prefix[start..end], false).await {
                     return;
                 }
                 start = end;
@@ -229,13 +249,13 @@ impl Start {
             let (end, response_end) = loop {
                 match piece {
                     Ok(Some(piece)) => {
-                        if !send_decoded(&tx, &mut decoder, &piece, false).await {
+                        if !send_decoded(&tx, &queued, &mut decoder, &piece, false).await {
                             return;
                         }
                     }
                     Ok(None) => {
                         let response_end = crate::performance::now_ms();
-                        if !send_decoded(&tx, &mut decoder, &[], true).await {
+                        if !send_decoded(&tx, &queued, &mut decoder, &[], true).await {
                             return;
                         }
                         break (Input::Eof, response_end);
@@ -252,7 +272,9 @@ impl Start {
                 set_end_timing(&mut timing, &body, response_end);
                 finished(timing);
             }
-            let _ = tx.send(end).await;
+            if tx.send(end).await.is_ok() {
+                queued();
+            }
         });
         Some((rx, producer.abort_handle()))
     }
@@ -260,6 +282,7 @@ impl Start {
 
 async fn send_decoded(
     send: &mpsc::Sender<Input>,
+    queued: &impl Fn(),
     decoder: &mut encoding_rs::Decoder,
     bytes: &[u8],
     last: bool,
@@ -277,8 +300,11 @@ async fn send_decoded(
         let (result, read, _) = decoder.decode_to_string(chunk, &mut text, last);
         debug_assert_eq!(result, CoderResult::InputEmpty);
         debug_assert_eq!(read, chunk.len());
-        if !text.is_empty() && send.send(Input::Text(text)).await.is_err() {
-            return false;
+        if !text.is_empty() {
+            if send.send(Input::Text(text)).await.is_err() {
+                return false;
+            }
+            queued();
         }
     }
     true
@@ -302,6 +328,78 @@ pub(crate) async fn buffer(response: &mut Response, mut body: BodyStream) -> Res
         set_end_timing(timing, &body, crate::performance::now_ms());
     }
     Ok(())
+}
+
+/// HTML #read-html for a child navigable. The prefix and connection
+/// remain owned here until the active document accepts them. Replacing
+/// the request before that point drops the body without starting a task.
+pub(crate) struct FrameBody(Start);
+
+impl FrameBody {
+    pub(crate) fn encoding(&self) -> &'static Encoding {
+        self.0.encoding
+    }
+
+    pub(crate) fn begin(
+        self,
+        net: &tokio::runtime::Handle,
+        finished: impl FnOnce(Box<crate::performance::FetchTiming>) + Send + 'static,
+        queued: impl Fn() + Send + Sync + 'static,
+    ) -> (mpsc::Receiver<Input>, tokio::task::AbortHandle) {
+        self.0
+            .begin_with_notifications(net, finished, queued)
+            .expect("frame bodies are handed to their parser after commit")
+    }
+}
+
+/// Retain the ordinary Fetch checks and byte limits. A complete prefix
+/// costs no extra parser or networking turns. A tentative encoding still
+/// needs the document decoder's late-declaration/reparse path.
+pub(crate) async fn fetch_frame(
+    request: &Request,
+    policy: crate::referrer_policy::ReferrerPolicy,
+) -> Result<(FetchResponseDetails, Option<Box<FrameBody>>), String> {
+    let mut body = None;
+    let mut details =
+        fetch_with_timing_into(request, policy, Some(&mut body), request.web.response_body)
+            .await
+            .map_err(|error| error.message)?;
+    let Some(body) = body else {
+        return Ok((details, None));
+    };
+    let response = &mut details.response;
+    let transport = crate::document_encoding::transport_encoding(&response.content_type);
+    let html = response
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("text/html");
+    if html
+        && !matches!(response.status, 204 | 205)
+        && !crate::download::attachment_headers(&response.headers)
+        && let Some(encoding) = transport
+    {
+        let prefix = tokio::time::timeout(FETCH_TIMEOUT, BodyPrefix::read(body))
+            .await
+            .map_err(|_| "frame response timed out")??;
+        if prefix.complete().is_some() {
+            prefix.install_complete(response);
+        } else {
+            let timing = response
+                .timing
+                .as_deref_mut()
+                .and_then(|t| prefix.prepare_stream_timing(t));
+            let input = Start::from_prefix(prefix, encoding, None, timing);
+            return Ok((details, Some(Box::new(FrameBody(input)))));
+        }
+    } else {
+        tokio::time::timeout(FETCH_TIMEOUT, buffer(response, body))
+            .await
+            .map_err(|_| "frame response timed out")??;
+    }
+    Ok((details, None))
 }
 
 /// Serve the tightly admitted private streamed cohort through the ordinary

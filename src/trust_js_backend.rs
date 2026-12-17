@@ -37,6 +37,7 @@ mod document_domain;
 mod embedded_host;
 #[path = "font_loading_host.rs"]
 mod font_loading_host;
+mod frame_input;
 #[path = "geometry_host.rs"]
 mod geometry_host;
 #[path = "hyperlink_download.rs"]
@@ -637,8 +638,15 @@ enum TrustJsHostTask {
         traversable: TraversableId,
         result: Result<Box<crate::download::DownloadOffer>, String>,
     },
+    FrameInput {
+        context: u64,
+        document: usize,
+        id: usize,
+        end: Option<Box<frame_input::Transfer>>,
+    },
     NavigateDone {
         id: usize,
+        body: Option<Box<crate::http::navigation_stream::FrameBody>>,
         details: Option<Box<crate::http::FetchResponseDetails>>,
         node: Option<usize>,
         target: String,
@@ -1416,6 +1424,9 @@ struct ParserProgress {
     buffered: Option<Rc<desktop::BufferedParser>>,
     /// A child parser belongs to the current Document of its Window Realm.
     child_writers: std::collections::BTreeMap<(u64, usize), Rc<desktop::BufferedParser>>,
+    /// Between resolving a navigation and the child Window accepting
+    /// that response. A rejected or superseded response is dropped.
+    frame_starts: HashMap<usize, frame_input::Start>,
     child_destructive_writes: HashMap<u64, usize>,
     /// Already delivered Paint Timing types, keyed by child Window and
     /// checked against its current Document. No JS wrapper is retained.
@@ -8661,6 +8672,11 @@ mod desktop {
     fn has_pending_host_work(page: &mut TrustJsPage) -> bool {
         page.engine.host_mut::<HostState>().is_some_and(|state| {
             state.pending_resources != 0
+                || state
+                    .parser
+                    .child_writers
+                    .values()
+                    .any(|parser| parser.reading_frame())
                 || state.pending_preloads > 0
                 || ((state.parser.buffered.is_some() || !state.parser.child_writers.is_empty())
                     && !state.in_flight_imports.is_empty())
@@ -21884,6 +21900,101 @@ document.body.appendChild(injected);
             .expect("message did not run");
         }
 
+        async fn next_frame_request(
+            listener: &tokio::net::TcpListener,
+            path: &str,
+        ) -> tokio::net::TcpStream {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(12), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("no request for {path}"))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&buf[..n]);
+                assert!(request.len() < 64 * 1024);
+            }
+            assert!(request.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+            socket
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_stream_runs_scripts_before_the_tail_and_preserves_split_characters() {
+            use tokio::io::AsyncWriteExt;
+            // HTML #read-html, #encoding-sniffing-algorithm and Fetch
+            // #process-response-end-of-body. The server cannot send the
+            // tail until the parent observes the prefix and replies.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let prefix = b"\xef\xbb\xbf<!doctype html><body><script>parent.postMessage('prefix','*')</script><p id=split>\xf0\x9f";
+            let tail = b"\x8c\x8d</p><span id=after>done</span>";
+            let size = prefix.len() + tail.len();
+            let server = tokio::spawn(async move {
+                let mut socket = next_frame_request(&listener, "/child").await;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1252\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                socket.write_all(prefix).await.unwrap();
+                let mut reply = next_frame_request(&listener, "/continue").await;
+                reply
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                socket.write_all(tail).await.unwrap();
+            });
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const frame = document.createElement('iframe'), log = [];
+                onmessage = e => {
+                    const d = frame.contentDocument;
+                    log.push(e.data,d.readyState,d.characterSet,!!d.getElementById('after'),
+                        performance.getEntriesByName(frame.src).length);
+                    fetch('/continue');
+                };
+                frame.onload = () => {
+                    const doc = frame.contentDocument;
+                    const timings = performance.getEntriesByName(frame.src);
+                    const nav = frame.contentWindow.performance.getEntriesByType('navigation')[0];
+                    log.push(doc.getElementById('split')?.textContent,doc.getElementById('after')?.textContent,
+                        timings.length,timings[0]?.decodedBodySize,nav?.decodedBodySize,nav?.responseEnd>0);
+                };
+                onload = () => document.querySelector('output').textContent = 'message:' + log.join();
+                frame.src = '/child'; document.body.appendChild(frame);
+            </script>"#;
+            check_frame_message_at(
+                html,
+                &format!("prefix,loading,UTF-8,false,0,🌍,done,1,{size},{size},true"),
+                &origin,
+            )
+            .await;
+            server.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_stream_replacement_aborts_a_stalled_response_and_releases_load() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}/", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut socket = next_frame_request(&listener, "/stalled").await;
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n<!doctype html><script>parent.postMessage('swap','*')</script>").await.unwrap();
+                let mut byte = [0];
+                let end = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut byte))
+                    .await
+                    .expect("stale body still loading");
+                assert!(!matches!(end,Ok(n) if n>0));
+            });
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const frame = document.createElement('iframe'), log = [];
+                frame.onload = () => log.push(frame.contentDocument.title);
+                onmessage = e => {log.push(e.data); frame.srcdoc='<title>replacement</title>';};
+                onload = () => document.querySelector('output').textContent = 'message:' + log.join();
+                frame.src = '/stalled'; document.body.appendChild(frame);
+            </script>"#;
+            check_frame_message_at(html, "swap,replacement", &origin).await;
+            server.await.unwrap();
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn iframe_replaced_by_its_child_releases_the_obsolete_load_delay() {
             // HTML #potentially-delays-the-load-event. The child replaces
@@ -26616,6 +26727,9 @@ fn host_http_navigate_async<'s>(
     let (promise, resolve, _reject) = ctx.new_promise_with_resolvers();
     let resolve_handle = hold(ctx, &resolve);
     let context = ctx.host_job_context();
+    let stream_frame = ctx
+        .host::<HostState>()
+        .is_some_and(|state| state.drives_parsers);
     let navigation = prepare_navigation_fetch(ctx, args);
     let traversal = args.get(6).and_then(Value::as_text).as_deref() == Some("traverse");
     let dispatch = navigation.and_then(|navigation| {
@@ -26655,16 +26769,25 @@ fn host_http_navigate_async<'s>(
         prefetched,
     } = navigation;
     let work = async move {
-        let details = match prefetched {
-            Some(details) => details,
-            None => crate::http::fetch_with_metadata(&request, policy)
-                .await
-                .ok(),
-        }
-        .map(Box::new);
+        let (details, body) = match prefetched {
+            Some(details) => (details, None),
+            None if stream_frame && node.is_some() && matches!(destination, "frame" | "iframe") => {
+                match crate::http::navigation_stream::fetch_frame(&request, policy).await {
+                    Ok((details, body)) => (Some(details), body),
+                    Err(_) => (None, None),
+                }
+            }
+            None => (
+                crate::http::fetch_with_metadata(&request, policy)
+                    .await
+                    .ok(),
+                None,
+            ),
+        };
         let _ = events.send(TrustJsHostTask::NavigateDone {
             id,
-            details,
+            body,
+            details: details.map(Box::new),
             node,
             target,
             allows_download,
@@ -27622,7 +27745,19 @@ fn host_abort_navigation<'s>(
 ) -> Result<Value<'s>, Value<'s>> {
     let frame = host_arg_node(&host_dom(ctx).borrow(), args, 0);
     if let Some(frame) = frame {
-        cancel_navigation_fetches(ctx, frame);
+        if let Some(id) = args.get(1).and_then(Value::as_num_opt) {
+            // Release an unclaimed streaming response only. A newer
+            // navigation of the same frame is independent.
+            if let Some(state) = ctx.host_mut::<HostState>() {
+                let starts = &mut state.parser.frame_starts;
+                let id = id as usize;
+                if starts.get(&id).is_some_and(|s| s.frame == frame) {
+                    starts.remove(&id);
+                }
+            }
+        } else {
+            cancel_navigation_fetches(ctx, frame);
+        }
     }
     Ok(Value::Undefined)
 }
@@ -34638,7 +34773,8 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         TrustJsHostTask::Media { id, .. } => {
             return state.traversable_of_node(state.media.player_node(*id)?);
         }
-        TrustJsHostTask::ServiceNotice { context, .. }
+        TrustJsHostTask::FrameInput { context, .. }
+        | TrustJsHostTask::ServiceNotice { context, .. }
         | TrustJsHostTask::ServiceResult { context, .. }
         | TrustJsHostTask::PrivateResponseEnd { context, .. }
         | TrustJsHostTask::StorageChange { context, .. }
@@ -34695,19 +34831,8 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
     match task {
         TrustJsHostTask::NavigationTransferDone { timing } => {
             if engine.host_job_context() == 0 {
-                let data = timing.navigation_data("");
-                engine.scope(|cx| {
-                    let fields = [
-                        "responseEnd",
-                        "encodedBodySize",
-                        "decodedBodySize",
-                        "transferSize",
-                        "legacy:responseEnd",
-                    ];
-                    let values: [_; 5] =
-                        fields.map(|field| Value::Num(data[field].as_f64().unwrap_or(0.0)));
-                    let _ = host_call_trust(cx, "finishNavigationTransfer", &values);
-                });
+                let context = engine.host_job_context();
+                frame_input::finish_transfer(engine, context, &timing);
             }
         }
         TrustJsHostTask::ServiceNotice { context, notice } => {
@@ -34963,16 +35088,28 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
             }
             record_resource_timing_in(engine, context, timing)?;
         }
+        TrustJsHostTask::FrameInput {
+            context,
+            document,
+            id,
+            end,
+        } => {
+            frame_input::dispatch(engine, context, document, id, end)?;
+        }
         TrustJsHostTask::NavigateDone {
             id,
+            body,
             details,
             node,
             target,
             destination,
             allows_download,
         } => {
-            settle_network_task(engine, id, move |ctx| match details {
-                Some(details) => navigation_result_value(
+            settle_network_task(engine, id, move |ctx| {
+                let Some(details) = details else {
+                    return Value::Null;
+                };
+                let result = navigation_result_value(
                     ctx,
                     *details,
                     node,
@@ -34980,8 +35117,28 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                     destination,
                     allows_download,
                 )
-                .unwrap_or(Value::Null),
-                None => Value::Null,
+                .unwrap_or(Value::Null);
+                if let (Some(body), Some(frame)) = (body, node)
+                    && result.as_obj().is_some()
+                {
+                    let encoding = ctx.string_from_engine_text(body.encoding().name());
+                    let input = ctx.make_array(vec![Value::Num(id as f64), encoding]);
+                    // The parent's timing is published at end of body.
+                    if ctx.member_set(&result, "16", input).is_ok()
+                        && let Some(state) = ctx.host_mut::<HostState>()
+                    {
+                        state.parser.frame_starts.insert(
+                            id,
+                            frame_input::Start {
+                                body,
+                                frame,
+                                target,
+                                destination,
+                            },
+                        );
+                    }
+                }
+                result
             })?;
         }
         TrustJsHostTask::FetchHead {

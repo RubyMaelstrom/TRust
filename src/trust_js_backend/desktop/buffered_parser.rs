@@ -59,6 +59,7 @@ pub(in crate::trust_js_backend) struct BufferedParser {
     speculation: speculative::Scanner,
     document: usize,
     child_context: Option<u64>,
+    pub(in crate::trust_js_backend) frame_input: Option<frame_input::Reader>,
     child_load_delays: Option<Arc<AtomicUsize>>,
     dcl_fired: Cell<bool>,
     arena: usize,
@@ -139,6 +140,7 @@ impl BufferedParser {
             document,
             child_context,
             child_load_delays: child_context.map(|_| Arc::new(AtomicUsize::new(0))),
+            frame_input: None,
             dcl_fired: Cell::new(false),
             constructing: Cell::new(false),
             input,
@@ -188,6 +190,10 @@ impl BufferedParser {
         self.tree.stop_after_token();
         while self.input.pop_front().is_some() {}
         self.written_tail.borrow_mut().clear();
+    }
+
+    pub(in crate::trust_js_backend) fn reading_frame(&self) -> bool {
+        self.frame_input.is_some() && !self.close_requested.get() && self.parsing()
     }
 
     pub(in crate::trust_js_backend) fn parsing(&self) -> bool {
@@ -1378,20 +1384,24 @@ pub(in crate::trust_js_backend) fn host_buffered_parser_open<'s>(
         let Some(key) = owner else {
             return Ok(Value::Bool(false));
         };
-        let parser = Rc::new(BufferedParser::new(
-            state.dom.clone(),
-            Some(key),
-            &source,
-            false,
-            true,
-            None,
-        ));
+        let stream = args
+            .get(6)
+            .and_then(Value::as_num_opt)
+            .and_then(|id| frame_input::Reader::begin(state, id as usize, key));
+        let mut parser =
+            BufferedParser::new(state.dom.clone(), Some(key), &source, false, true, None);
+        if let Some((input, abort)) = stream {
+            parser.frame_input = Some(input);
+            parser.source_abort = Some(abort);
+        } else {
+            parser.close_requested.set(true);
+        }
+        let parser = Rc::new(parser);
         if let Some((initial, prefix, tail)) = pending {
             parser
                 .tree
                 .defer_encoding_change(&parser.input, initial, prefix, tail.as_deref());
         }
-        parser.close_requested.set(true);
         if let Some(old) = state.parser.child_writers.insert(key, parser) {
             retire_writer(state, &old);
         }
@@ -1806,7 +1816,13 @@ fn next_resident_turn(state: &HostState, parser: &BufferedParser) -> Option<Resi
         }
         return Some(ResidentTurn::DomContentLoaded);
     }
-    (!parser.input.is_empty() || parser.close_requested.get()).then_some(ResidentTurn::Parse)
+    (!parser.input.is_empty()
+        || parser.close_requested.get()
+        || parser
+            .frame_input
+            .as_ref()
+            .is_some_and(frame_input::Reader::ready))
+    .then_some(ResidentTurn::Parse)
 }
 
 fn next_writer_turn(
@@ -2013,6 +2029,29 @@ fn run_writer_step(
         }
         ResidentTurn::Parse => {
             // HTML #read-html queues a distinct task for the implicit EOF.
+            if parser.input.is_empty()
+                && let Some(input) = parser
+                    .frame_input
+                    .as_ref()
+                    .and_then(frame_input::Reader::next)
+            {
+                match input {
+                    NavigationInput::Text(text) => {
+                        parser
+                            .input
+                            .push_back(StrTendril::from(dom_text_in(&text).as_ref()));
+                    }
+                    NavigationInput::Eof => parser.close_requested.set(true),
+                    NavigationInput::Failed(error) => {
+                        // Preserve the usable prefix and finish the document
+                        // after failure instead of stranding its parent load.
+                        page.outcome
+                            .errors
+                            .push(format!("iframe response: {error}"));
+                        parser.close_requested.set(true);
+                    }
+                }
+            }
             let eof =
                 parser.close_requested.get() && (parser.script_created || parser.input.is_empty());
             let mut boundary = Boundary::InputNeeded;

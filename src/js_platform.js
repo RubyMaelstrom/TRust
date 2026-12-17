@@ -6259,7 +6259,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return childWindow;
     }
-    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null, scriptSource = null, decoding = null) {
+    function loadFrameMarkup(frame, markup, base, frameUrl, generation, referrer = "", contentType = "text/html", navigationTiming = null, encoding = "UTF-8", resuming = false, mediaDocument = null, scriptSource = null, decoding = null, streamId = null) {
         if (!resuming) {
             const loading = __clockNow();
             if (!navigationTiming) {
@@ -6338,8 +6338,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const stream = __dom_load_frame(nodeIds.get(frame), source, base,
             isXmlMime(contentType) ? contentType : isTextDocumentType(contentType), encoding,
             navigation?.aboutSource?.id ?? (frameBasePolicies.get(frame) || /^(?:about|blob|data):/.test(frameUrl)),
-            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && source.length !== 0, sandbox);
-        const navigationInput = stream ? {source, decoding} : null;
+            !resuming && (contentType === "text/html" || isXmlMime(contentType)) && (source.length !== 0 || streamId !== null), sandbox);
+        const navigationInput = stream ? {source, decoding, streamId} : null;
         frameBasePolicies.delete(frame);
         for (let i = 0; i < replacedRoots.length; i++)
             syncWrapperSubtreeRetention(nodeIds.get(replacedRoots[i]));
@@ -6548,7 +6548,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (navigationInput !== null) {
             const {source, decoding} = navigationInput;
             if (__dom_buffered_parser_open(nodeIds.get(g.document), false, source,
-                decoding?.[2], decoding?.[3], decoding?.[4])) return true;
+                decoding?.[2], decoding?.[3], decoding?.[4], navigationInput.streamId)) return true;
         }
         processDetailsChanges(nodeIds.get(g.document));
         finishParsedFrameLoad(frame, Number(generation), mediaDocument);
@@ -6725,13 +6725,21 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             try { pending = navigateDocumentAsync(url, sourceURL, sourcePolicy, nodeIds.get(frame), sourceContext, navigationURL?.navigationData?.post ?? restored?.post,mode,allowsDownload); }
             catch (e) { pending = resolvedPromise(null); }
             return messageApply(platformPromiseThen, pending, [function (r) {
-                if (slot.trustNavigationToken!==token || !frame.isConnected) return;
-                slot.trustNavigationToken=null;
-                if (reservation?.released && reservation.active && !reservation.lazy) {
-                    reservation.released=false;
-                    ++trust.pendingFrameNavigationTasks;
+                // HTML #read-html. A streaming response is claimed
+                // synchronously by the new document. On any earlier
+                // return, cancel that body without touching a newer one.
+                const stream = r && initialNavigationApply(initialNavigationHasOwn, r, ["16"]) ? r[16] : null;
+                try {
+                    if (slot.trustNavigationToken!==token || !frame.isConnected) return;
+                    slot.trustNavigationToken=null;
+                    if (reservation?.released && reservation.active && !reservation.lazy) {
+                        reservation.released=false;
+                        ++trust.pendingFrameNavigationTasks;
+                    }
+                    processFrameNavigationResponse(frame, url, r, timingStart, stream);
+                } finally {
+                    if (stream) __dom_abort_navigation(nodeIds.get(frame), stream[0]);
                 }
-                processFrameNavigationResponse(frame, url, r, timingStart);
             }]);
         }
         let r;
@@ -6751,7 +6759,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         frameBasePolicies.set(frame,"[]");
         loadFrameMarkup(frame,"","about:blank",url,generation);
     }
-    function processFrameNavigationResponse(frame, url, r, timingStart) {
+    function processFrameNavigationResponse(frame, url, r, timingStart, stream = null) {
         ftrace("frame fetch -> " + (r ? r[0] + " " + r[1] + " len=" + String(r[2] || "").length : "null"));
         // HTML #process-a-navigate-response / #read-html: HTTP error responses
         // are documents too. Only 204/205 abort without replacing the active
@@ -6774,7 +6782,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const generation = beginFrameLoad(frame, url, timingStart);
         if (r[8]) {
             frameResourceTimings.delete(frame);
-            trust.recordResourceTiming(r[8]);
+            if (!stream) trust.recordResourceTiming(r[8]);
         }
         const finalURL = r[5] || url;
         const request=internalsOf(frame).historyNavigation;
@@ -6789,7 +6797,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (r[13] !== null && r[13] !== undefined)
             internalsFor(frame).responseRefresh = {generation, value:r[13]};
         if (typeof r[11] === "string") frameBasePolicies.set(frame,r[11]);
-        loadFrameResource(frame, body, r[1], finalURL, generation, r[6] || "", r[7]);
+        if (stream) {
+            loadFrameMarkup(frame, "", finalURL, finalURL, generation, r[6] || "", "text/html", r[7],
+                stream[1], false, null, null, null, stream[0]);
+        } else {
+            loadFrameResource(frame, body, r[1], finalURL, generation, r[6] || "", r[7]);
+        }
     }
     // HTML #the-object-element, #the-embed-element. These are resource
     // consumers first. Only a committed Document creates a navigable.
