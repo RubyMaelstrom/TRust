@@ -21885,6 +21885,28 @@ document.body.appendChild(injected);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn iframe_replaced_by_its_child_releases_the_obsolete_load_delay() {
+            // HTML #potentially-delays-the-load-event. The child replaces
+            // its parent while that document is still waiting on the child.
+            // The first document can never run its own load steps.
+            let html = r#"<!doctype html><output>waiting</output><script>
+                const outer = document.createElement('iframe');
+                const log = [];
+                outer.onload = () => log.push(outer.contentDocument.title);
+                window.onload = () => {
+                    log.push('window');
+                    document.querySelector('output').textContent = 'message:' + log.join();
+                };
+                outer.srcdoc = '<title>old</title><iframe srcdoc="' +
+                    '&lt;script>onload=()=>{parent.frameElement.srcdoc=' +
+                    "'&lt;title>new&lt;/title>'};&lt;/script>" +
+                    '"></iframe>';
+                document.body.appendChild(outer);
+            </script>"#;
+            check_frame_parser_message(html, "new,window").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn iframe_navigation_exposes_only_the_parser_prefix_across_nested_writes() {
             // HTML #read-html, #parsing-main-incdata, #document-write-steps.
             // Both nested scripts run at their own insertion points, before

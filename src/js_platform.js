@@ -5929,11 +5929,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function retireFrameNavigation(frame, generation) {
         const pending = frame && internalsFor(frame).trustPendingNavigationReservations;
         if (!pending) return;
-        for (const reservation of pending) {
-            if (reservation.generation === generation) {
+        // Retiring a reservation removes it from this list. Walk
+        // backwards so coalesced loads cannot leave a duplicate delay.
+        for (let i = pending.length - 1; i >= 0; --i) {
+            const reservation = pending[i];
+            if (reservation.generation === generation)
                 retireFrameNavigationReservation(frame, reservation);
-                return;
-            }
         }
     }
     function fireIframeElementLoad(frame, document) {
@@ -6089,6 +6090,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function beginFrameLoad(frame, timingURL = null, timingStart = null) {
         const generation = (internalsFor(frame).trustLoadGeneration || 0) + 1;
         internalsFor(frame).trustLoadGeneration = generation;
+        // HTML #potentially-delays-the-load-event refers to the active
+        // document. At commit, the previous document may still be
+        // waiting on its descendants (one may have initiated this
+        // navigation). It will never queue a container load. Leave
+        // queued navigations, whose generation is still null, alone.
+        if (generation > 1) retireFrameNavigation(frame, generation - 1);
         frameResourceTimings.delete(frame);
         if (timingURL !== null && frame.localName === 'iframe') {
             frameResourceTimings.set(frame,{generation,url:timingURL,
