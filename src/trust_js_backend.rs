@@ -1863,6 +1863,7 @@ impl HostState {
         let (viewport, device_pixel_ratio) = {
             let mut dom = dom.borrow_mut();
             dom.enable_gc_allocation_leases();
+            dom.enable_live_image_requests();
             let (width, height) = dom.viewport_px();
             let viewport = if width == 0.0 && height == 0.0 {
                 dom.set_viewport_px(DEFAULT_VIEWPORT.width, DEFAULT_VIEWPORT.height);
@@ -4866,6 +4867,7 @@ mod desktop {
             }
             if !has_resident_work(&mut page, has_interaction) && lifecycle_submission.is_none() {
                 rendered.direct_actor_nodes = false;
+                rendered.svg_images = page.dom.borrow().freeze_svg_images();
                 let mut outcome = std::mem::take(&mut page.outcome);
                 outcome.elapsed = page.started.elapsed();
                 outcome.rendered = Some(Box::new(rendered));
@@ -5111,6 +5113,7 @@ mod desktop {
             }
             // Its script-created nodes join the joint DOM/JavaScript heap.
             dom.enable_gc_allocation_leases();
+            dom.enable_live_image_requests();
             if reuse {
                 dom.retain_initial_document(&mut page.dom.borrow_mut());
             }
@@ -7494,9 +7497,7 @@ mod desktop {
             let mut images: Vec<_> = subtree
                 .into_iter()
                 .filter(|&node| {
-                    dom.tag_name(node) == Some("img")
-                        && dom.namespace_uri(node) == Some("http://www.w3.org/1999/xhtml")
-                        && dom.owner_document(node) == Some(dom.document())
+                    dom.is_image_element(node) && dom.owner_document(node) == Some(dom.document())
                 })
                 .collect();
             images.sort_unstable();
@@ -8689,6 +8690,7 @@ mod desktop {
             return None;
         }
         rendered.direct_actor_nodes = false;
+        rendered.svg_images = page.dom.borrow().freeze_svg_images();
         let mut outcome = std::mem::take(&mut page.outcome);
         outcome.elapsed = page.started.elapsed();
         outcome.rendered = Some(Box::new(rendered));
@@ -17522,6 +17524,100 @@ mod desktop {
             let log = server.log.lock().unwrap();
             assert_eq!(log.len(), 1, "{log:?}");
             assert_eq!(log[0].0, "/go.css");
+        }
+
+        #[tokio::test]
+        async fn svg_image_requests_use_href_precedence_and_supply_canvas_pixels() {
+            // SVG 2 #ImageElement and #XLinkRefAttrs. The image node's
+            // width/height do not replace the resource's natural size.
+            let server = crate::http::referer_server::Server::start(|_| {
+                ("image/png".into(), String::new(), crate::img::red_png())
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output id=result></output>
+            <svg width="0" height="0">
+              <image id="svgImage" xlink:href="/ignored.png" href="/present.png" width="0" height="0" referrerpolicy="no-referrer" />
+            </svg>
+            <script>
+            const done=value=>document.querySelector("output").textContent="done"+" "+value;
+            addEventListener("load",async()=>{
+                try{
+                    const image=document.getElementById("svgImage");
+                    const g=document.createElement("canvas").getContext("2d");
+                    const pattern=g.createPattern(image,"repeat");
+                    g.drawImage(image,0,0);
+                    const data=Array.from(g.getImageData(1,1,1,1).data).join(",");
+                    let loads=0;
+                    image.setAttributeNS("http://www.w3.org/1999/xlink","other:href","/fallback.png");
+                    image.onload=()=>loads++;
+                    await new Promise(r=>setTimeout(r,20));
+                    const extra=loads;
+                    await new Promise((resolve,reject)=>{
+                        image.onload=resolve;image.onerror=()=>reject(Error("fallback"));
+                        image.removeAttribute("href");
+                    });
+                    const timing=performance.getEntriesByType("resource").filter(e=>e.name.endsWith("/fallback.png"));
+                    done([pattern instanceof CanvasPattern,data,extra,image.referrerPolicy,image.crossOrigin===null,timing[0]?.initiatorType].join("|"));
+                }catch(e){done("error "+e);}
+            });
+            </script>"#;
+            let result = page_result(html, env).await;
+            assert_eq!(result, "true|255,0,0,255|0|no-referrer|true|image");
+            assert_eq!(server.referer("/present.png"), Some(None));
+            assert_eq!(server.referer("/fallback.png"), Some(None));
+            assert_eq!(server.referer("/ignored.png"), None);
+            assert_eq!(server.log.lock().unwrap().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn svg_image_and_html_canvas_distinguish_unavailable_broken_and_empty() {
+            let server = crate::http::referer_server::Server::start(|path| {
+                if path == "/zero.svg" {
+                    (
+                        "image/svg+xml".into(),
+                        String::new(),
+                        br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="0"/>"#
+                            .to_vec(),
+                    )
+                } else {
+                    ("image/png".into(), String::new(), b"bad".to_vec())
+                }
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            let html = r#"<!doctype html><button>keep</button><output id=result></output>
+            <script>
+            (async()=>{
+                const log=[];
+                const g=document.createElement("canvas").getContext("2d");
+                for (const image of [new Image(), document.createElementNS("http://www.w3.org/2000/svg","image")]){
+                    const attr=image.localName==="image"?"href":"src";
+                    const pattern=()=>{try{return g.createPattern(image,"repeat")===null?"null":"pattern"}catch(e){return e.name}};
+                    log.push(pattern());
+                    await new Promise(resolve=>{
+                        image.onload=()=>resolve(log.push("unexpected"));image.onerror=resolve;
+                        image.setAttribute(attr,"/bad.png");
+                        log.push(pattern());
+                    });
+                    log.push(pattern());
+                    await new Promise(resolve=>{
+                        image.onload=resolve;image.onerror=()=>resolve(log.push("unexpected"));
+                        image.setAttribute(attr,"/zero.svg");
+                    });
+                    log.push(pattern());
+                    g.drawImage(image,0,0);
+                }
+                document.querySelector("output").textContent="done"+" "+log.join("|");
+            })().catch(e=>{document.querySelector("output").textContent="done"+" "+e});
+            </script>"#;
+            let result = page_result(html, env).await;
+            assert_eq!(
+                result,
+                "null|null|InvalidStateError|null|null|null|InvalidStateError|null"
+            );
         }
 
         #[tokio::test]
@@ -28491,6 +28587,7 @@ fn host_create_auxiliary_traversable<'s>(
         }
         // Its script-created nodes join the joint DOM/JavaScript heap.
         dom.enable_gc_allocation_leases();
+        dom.enable_live_image_requests();
         dom.set_viewport_px(viewport.width, viewport.height);
         dom.set_device_pixel_ratio(state.device_pixel_ratio.get());
         dom.set_doc_url(Some(base.clone()));

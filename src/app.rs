@@ -4794,7 +4794,7 @@ impl App {
         let blobs = g.doc.blobs.take();
         let service_client = g.doc.service_client.take();
         let referrer_policy = g.doc.referrer_policy;
-        g.doc = http::parse_seeded(
+        g.doc = http::parse_seeded_with_svg(
             &url,
             &meta,
             &raw,
@@ -4804,6 +4804,7 @@ impl App {
             Some(&forms),
             &self.image_sizes,
             &self.image_alpha,
+            std::mem::take(&mut g.doc.svg_images),
         );
         // Same page, same blob mirror (a re-parse must not orphan blob: images).
         g.doc.blobs = blobs;
@@ -7252,7 +7253,13 @@ impl App {
             // (`extract_changed` compares the typed presentation product), so
             // an update reaching here is real work — apply it at once.
             if let Some(rendered) = typed {
-                self.replace_live_rendered(rendered);
+                if html.is_empty() {
+                    self.replace_live_rendered(rendered);
+                } else {
+                    // The retiring actor supplies the settled DOM for
+                    // subsequent static image and viewport reflows.
+                    self.replace_live_page(Some(html.into_bytes()), Some(rendered));
+                }
             } else {
                 self.replace_live_doc(html.into_bytes());
             }
@@ -7608,7 +7615,7 @@ impl App {
             http::adapt_rendered_terminal(
                 &url,
                 "text/html; charset=utf-8",
-                old_raw,
+                raw.unwrap_or(old_raw),
                 rendered,
                 crate::layout2::TerminalViewport::from_font_pixels(
                     width,
@@ -9715,7 +9722,7 @@ impl App {
                 let meta = g.doc.meta.clone().unwrap_or_default();
                 // Seed so typed-in form values survive the re-parse.
                 let forms = std::mem::take(&mut g.doc.forms);
-                http::parse_seeded(
+                http::parse_seeded_with_svg(
                     &url,
                     &meta,
                     &raw,
@@ -9725,6 +9732,7 @@ impl App {
                     Some(&forms),
                     &self.image_sizes,
                     &self.image_alpha,
+                    std::mem::take(&mut g.doc.svg_images),
                 )
             }
             Link::OneShot(url) if whois_page.is_some() => {

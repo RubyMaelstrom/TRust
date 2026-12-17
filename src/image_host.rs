@@ -401,8 +401,9 @@ fn available<'s>(ctx: &mut Ctx<'s>, id: usize) -> Option<Value<'s>> {
     let dom = state.dom.clone();
     let dom_ref = dom.borrow();
     if !dom_ref.is_valid(id)
-        || dom_ref.attr(id, "src").is_none_or(str::is_empty)
-        || crate::responsive_image::uses_srcset_or_picture(&dom_ref, id)
+        || dom_ref.image_source_attribute(id).is_none_or(str::is_empty)
+        || (dom_ref.tag_name(id) == Some("img")
+            && crate::responsive_image::uses_srcset_or_picture(&dom_ref, id))
     {
         return None;
     }
@@ -540,7 +541,7 @@ pub(super) fn call<'s>(
         .get(2)
         .and_then(|value| ctx.buffer_source_bytes(value, true));
     let state = ctx.host_mut::<HostState>().expect("image host");
-    let (selected, cors, referrer_policy, navigation) = {
+    let (selected, cors, referrer_policy, navigation, initiator) = {
         let mut dom = state.dom.borrow_mut();
         if dom.is_valid(id) {
             let selected = crate::responsive_image::requested_or_select(
@@ -570,9 +571,14 @@ pub(super) fn call<'s>(
                 dom.attr(id, "referrerpolicy")
                     .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
                 navigation,
+                if dom.tag_name(id) == Some("image") {
+                    "image"
+                } else {
+                    "img"
+                },
             )
         } else {
-            (None, None, Default::default(), None)
+            (None, None, Default::default(), None, "img")
         }
     };
     // HTML e5071a20 #updating-the-image-data: while this algorithm runs the node document
@@ -748,7 +754,7 @@ pub(super) fn call<'s>(
                 }
             })
             .await;
-        let timing = request_timing(&name, Some("img"), join, context, &outcome, started);
+        let timing = request_timing(&name, Some(initiator), join, context, &outcome, started);
         let result = match outcome {
             Ok(image) => {
                 // HTML #cors-same-origin: a CORS request that passed is clean;
@@ -831,6 +837,12 @@ fn adopt<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) {
 }
 
 fn install_payload(state: &mut HostState, node: usize, token: Option<u64>) {
+    if state.dom.borrow().tag_name(node) == Some("image") {
+        let current = token
+            .and_then(|t| state.image_payloads.get(&t))
+            .map(|p| p.image.clone());
+        state.dom.borrow_mut().set_current_svg_image(node, current);
+    }
     if let Some(payload) = token.and_then(|token| state.image_payloads.get_mut(&token))
         && let Some((key, clean)) = payload.publish.take()
     {

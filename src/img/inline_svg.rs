@@ -22,7 +22,9 @@
 //! `<img src="data:image/svg+xml,…">` or a fetched SVG cannot opt into the
 //! document context by copying the marker.
 //!
-//! External `<image>` resources are discovered during serialization and
+//! A live page supplies the accepted response for each `<image>` through
+//! an opaque element image reference. On static pages external `<image>`
+//! resources are discovered during serialization and
 //! requested through the frontends' ordinary page-image fetch path, which
 //! applies the page's subresource, cookie, and referrer policies. The fetch
 //! chokepoint records the bytes here; the marker lists each image's current
@@ -184,7 +186,11 @@ fn document_svg_data_url_in(svg: &str, fonts: u64, images: &[String], navigation
     let mut seen = HashSet::new();
     for url in images.iter().take(MAX_MARKER_IMAGES) {
         if seen.insert(url.as_str()) {
-            marker.push_str(&format!(" i:{}:{url}", image_generation(navigation, url)));
+            if url.starts_with(ELEMENT_PREFIX) {
+                marker.push_str(&format!(" e:{url}"));
+            } else {
+                marker.push_str(&format!(" i:{}:{url}", image_generation(navigation, url)));
+            }
         }
     }
     marker.push_str("?>");
@@ -222,6 +228,8 @@ impl DocumentSvgContext {
                 context.navigation = navigation.parse().ok()?;
             } else if let Some(fonts) = field.strip_prefix("f:") {
                 context.fonts = fonts.parse().ok()?;
+            } else if let Some(key) = field.strip_prefix("e:") {
+                context.images.insert(key.to_owned());
             } else if let Some(image) = field.strip_prefix("i:") {
                 let (_, url) = image.split_once(':')?;
                 context.images.insert(url.to_string());
@@ -500,6 +508,32 @@ fn stored_image(navigation: u64, url: &str) -> Option<Arc<Vec<u8>>> {
         .map(|image| image.bytes.clone())
 }
 
+/// SVG 2 #processingURL-fetch. A live element's decoded response has
+/// already passed the element's CSP, referrer and CORS checks. Identify
+/// it by response, not URL, so a failed CORS request cannot borrow a
+/// successful no-CORS response. An `e:` entry authorizes rasterization
+/// but never appears in `document_svg_image_requests`.
+const ELEMENT_PREFIX: &str = "urn:trust-svg-image:";
+
+pub(crate) fn svg_element_source(image: &crate::page_images::FetchedImage) -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    if image.body.len() > super::MAX_SVG_BYTES {
+        return String::new();
+    }
+    let id = image
+        .svg_image_id
+        .get_or_init(|| NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let source = format!("{ELEMENT_PREFIX}{id}");
+    let key = (document_svg_navigation(), source.clone());
+    let mut store = DOCUMENT_IMAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !store.entries.contains_key(&key) {
+        store.insert(key, &image.body);
+    }
+    source
+}
+
 /// Record the outcome of a document image load made by a frontend's page-image
 /// fetch (`None`: the fetch failed or was refused) in the partition of the
 /// navigation that requested it. HTML #img-error: a broken image is not
@@ -535,26 +569,7 @@ pub(crate) fn record_document_svg_image(image: &DocumentSvgImage<'_>, bytes: Opt
             {
                 false
             } else {
-                store.remove(&key);
-                store.next_generation += 1;
-                let generation = store.next_generation;
-                store.bytes += bytes.len();
-                store.order.push_back(key.clone());
-                store.entries.insert(
-                    key,
-                    StoredImage {
-                        generation,
-                        bytes: Arc::new(bytes.to_vec()),
-                    },
-                );
-                while store.entries.len() > MAX_STORED_IMAGES || store.bytes > MAX_STORED_BYTES {
-                    let Some(oldest) = store.order.pop_front() else {
-                        break;
-                    };
-                    if let Some(image) = store.entries.remove(&oldest) {
-                        store.bytes -= image.bytes.len();
-                    }
-                }
+                store.insert(key, bytes);
                 true
             }
         }
@@ -567,6 +582,29 @@ pub(crate) fn record_document_svg_image(image: &DocumentSvgImage<'_>, bytes: Opt
 }
 
 impl DocumentImages {
+    fn insert(&mut self, key: ImageKey, bytes: &[u8]) {
+        self.remove(&key);
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.bytes += bytes.len();
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            StoredImage {
+                generation,
+                bytes: Arc::new(bytes.to_vec()),
+            },
+        );
+        while self.entries.len() > MAX_STORED_IMAGES || self.bytes > MAX_STORED_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(image) = self.entries.remove(&oldest) {
+                self.bytes -= image.bytes.len();
+            }
+        }
+    }
+
     fn remove(&mut self, key: &ImageKey) -> bool {
         let Some(image) = self.entries.remove(key) else {
             return false;

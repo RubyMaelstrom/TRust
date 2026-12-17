@@ -123,6 +123,9 @@ pub(super) struct ElementState {
     /// The URL, density and dimension source chosen when a live img's
     /// request was created. Changes to the base URL do not reselect it.
     pub(super) image: Option<Box<crate::responsive_image::SelectedImage>>,
+    /// SVG 2 #ImageElement. The same response retained by the page
+    /// actor's current image payload, already included in its byte count.
+    pub(super) current_svg_image: Option<std::sync::Arc<crate::page_images::FetchedImage>>,
     /// HTML #script-force-async. The parser clears this on creation.
     /// API creation and failed parser preparation initialize it explicitly.
     pub(super) script_force_async: bool,
@@ -202,6 +205,7 @@ impl ElementState {
             && !self.pending_overlay_removal
             && !self.script_force_async
             && self.image.is_none()
+            && self.current_svg_image.is_none()
             && !self.duplicate_attributes
             && !self.link_explicitly_enabled
             && self.script_line == 0

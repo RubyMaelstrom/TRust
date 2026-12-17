@@ -2043,7 +2043,7 @@ pub(crate) fn needs_live_dom(dom: &Dom) -> bool {
         // depends on rendering opportunities even without author scripts.
         || dom.may_have_auto_content_visibility()
         || clickable_set_for_dom(dom, &std::collections::HashSet::new()).1
-        || element_referrer_policies(dom)
+        || element_fetch_policies(dom)
 }
 
 /// Whether the document has `audio` or `video` elements, whose players
@@ -2054,20 +2054,23 @@ pub(crate) fn has_media_elements(dom: &Dom) -> bool {
         .any(|node| matches!(dom.tag_name(node), Some("video" | "audio")))
 }
 
-/// Whether an element chooses its own requests' referrer policy: a
+/// SVG 2 #processingURL-fetch and HTML #cors-settings-attribute. A
+/// scriptless page still needs the element loader for CORS responses.
+/// An element also chooses its own requests' referrer policy via a
 /// `referrerpolicy` attribute (HTML #referrer-policy-attributes) or a
 /// `noreferrer` hyperlink or form (#link-type-noreferrer). The page actor
 /// owns those elements' image requests and navigations, so the canonical DOM
 /// applies them.
-fn element_referrer_policies(dom: &Dom) -> bool {
+fn element_fetch_policies(dom: &Dom) -> bool {
     dom.composed_descendants(dom.document())
         .into_iter()
         .any(|node| {
             hyperlink_chooses_referrer(dom, node)
                 || (matches!(
                     dom.tag_name(node),
-                    Some("img" | "iframe" | "link" | "script")
+                    Some("img" | "image" | "iframe" | "link" | "script")
                 ) && dom.attr(node, "referrerpolicy").is_some())
+                || (dom.is_image_element(node) && dom.attr(node, "crossorigin").is_some())
                 || (dom.tag_name(node) == Some("form") && has_noreferrer(dom, node))
         })
 }

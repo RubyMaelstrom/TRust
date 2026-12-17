@@ -18892,12 +18892,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (name === "canvas") return {kind: "canvas", node: id, size: canvasNative(id, "size", []), payload: undefined};
             if (name === "video") {
                 const state = mediaStates.get(image);
-                return {kind: "image", node: id, pending: !!state && state.readyState < HAVE_CURRENT_DATA, payload: undefined};
+                return {kind: "image", node: id, pending: !state || state.readyState < HAVE_CURRENT_DATA, payload: undefined};
             }
             const request = imageState(image);
-            if (request || name === "img")
-                return {kind: "image", node: id, broken: !!(request && request.broken),
-                    pending: !!request && !request.current, payload: request ? request.current : undefined};
+            if (request || name === "img" || isSvgImage(image)) {
+                // HTML #check-the-usability-of-the-image-argument uses the
+                // complete current request, even during a pending replacement.
+                // A vector can have zero natural size despite its raster
+                // decoder allocating a nonempty backing buffer.
+                const current = request && request.current;
+                const empty = current && (current[9] === 0 || current[10] === 0);
+                return {kind: "image", node: id, broken: !!request && request.request === "broken",
+                    pending: !current || empty, payload: empty ? undefined : current};
+            }
             return null;
         },
         // HTML #draw-focus-if-needed steps 1-2.
@@ -20881,6 +20888,15 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         if (childTrust && typeof childTrust.rejectInactiveImageDecodes === "function")
             childTrust.rejectInactiveImageDecodes();
     }
+    function isSvgImage(element) {
+        const record = internalSlots.get(element);
+        return record !== undefined && record.trustNS === SVG_NS && record.trustLN === "image";
+    }
+    function imageHasSource(image, id) {
+        if (isSvgImage(image)) return contentAttribute(id, "href") !== null ||
+            __dom_attr_ns(id, "get", XLINK_NS, "href", null, null) !== null;
+        return contentAttribute(id, "src") !== null || contentAttribute(id, "srcset") !== null || imageInPicture(image);
+    }
     function imageRelevantAttribute(name) {
         return name === "src" || name === "srcset" || name === "sizes" || name === "width" ||
             name === "crossorigin" || name === "referrerpolicy";
@@ -21055,8 +21071,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 else if (!state.current) replaceImageCurrentRequest(state, "unavailable");
                 attachEarlyImageDecodes(image, state);
             }
-            const hasSource = contentAttribute(id, "src") !== null ||
-                contentAttribute(id, "srcset") !== null || imageInPicture(image);
+            const hasSource = imageHasSource(image, id);
             if (!state.current) state.url = source;
             const previous = state.releaseDelay;
             state.releaseDelay = null;
@@ -21143,8 +21158,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const relevant = !!(adopted && adopted[i]);
             const image = wrap(id);
             if (!image) continue;
-            if ((!relevant && imageState(image)) || (!relevant && contentAttribute(id, "src") === null &&
-                contentAttribute(id, "srcset") === null && !imageInPicture(image))) {
+            if (!relevant && (imageState(image) || !imageHasSource(image, id))) {
                 // No update: an element without a source has a broken request.
                 attachEarlyImageDecodes(image, imageState(image));
                 continue;
@@ -31330,6 +31344,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // #InterfaceSVGAnimatedRect "whenever the reflected content attribute is
     // added, removed, or changed").
     function svgReflectedAttributeChanged(element, name, namespace) {
+        // SVG 2 #ImageElementHrefAttribute and #XLinkRefAttrs. This
+        // notification also covers changes through SVGAnimatedString,
+        // namespaced attributes and live Attr wrappers.
+        if ((name === "href" || name === "crossorigin" || name === "referrerpolicy") && isSvgImage(element) &&
+            (namespace === null || (namespace === XLINK_NS && name === "href" &&
+                contentAttribute(nodeIds.get(element), "href") === null))) updateImageData(element);
         const reflections = internalsOf(element).svgReflections;
         if (!reflections || namespace !== null || name !== "viewBox") return;
         const animated = reflections.get("viewBox");
@@ -31685,21 +31705,24 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             svgElementId(this, svgNamesFor(g.SVGScriptElement));
             setReflectedValue(this, "type", idlDOMString(value));
         },
+    });
+    // SVG 2 #InterfaceSVGImageElement and #InterfaceSVGScriptElement.
+    for (const C of [g.SVGScriptElement, g.SVGImageElement]) svgMembers(C, {
         get crossOrigin() {
-            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            svgElementId(this, svgNamesFor(C));
             return enumeratedKeyword(CROSS_ORIGIN, reflectedValue(this, "crossorigin"));
         },
         set crossOrigin(value) {
-            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            svgElementId(this, svgNamesFor(C));
             if (value == null) removeReflectedValue(this, "crossorigin");
             else setReflectedValue(this, "crossorigin", idlDOMString(value));
         },
         get referrerPolicy() {
-            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            svgElementId(this, svgNamesFor(C));
             return referrerPolicyAttributeState(this);
         },
         set referrerPolicy(value) {
-            svgElementId(this, svgNamesFor(g.SVGScriptElement));
+            svgElementId(this, svgNamesFor(C));
             setReflectedValue(this, "referrerpolicy", idlDOMString(value));
         },
     });

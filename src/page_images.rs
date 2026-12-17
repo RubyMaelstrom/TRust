@@ -110,6 +110,9 @@ pub struct FetchedImage {
     pub(crate) timing: Option<Box<FetchTiming>>,
     /// Natural dimensions, probed once for every request sharing the response.
     natural_size: std::sync::OnceLock<Option<crate::img::NaturalImageSize>>,
+    /// Opaque per-response key for the inline SVG decoder. Allocated
+    /// only when an SVG image element actually needs this response.
+    pub(crate) svg_image_id: std::sync::OnceLock<u64>,
 }
 
 impl FetchedImage {
@@ -125,6 +128,7 @@ impl FetchedImage {
             url_list,
             timing,
             natural_size: std::sync::OnceLock::new(),
+            svg_image_id: std::sync::OnceLock::new(),
         }
     }
 

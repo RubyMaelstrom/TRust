@@ -993,6 +993,7 @@ pub struct RenderedPage {
     pub(crate) icon_plan: Option<std::sync::Arc<crate::dom::icons::Plan>>,
     /// Keep the document's external SVG tables across static relayouts.
     svg_resources: crate::dom::SvgResources,
+    pub(crate) svg_images: crate::dom::FrozenSvgImages,
     /// Already resolved faces, scoped to this Document. Shared across
     /// static viewport and image-size updates with no duplicate fetch.
     document_fonts: Option<std::sync::Arc<crate::text::FontSet>>,
@@ -1038,6 +1039,7 @@ impl Clone for RenderedPage {
             icon: self.icon.clone(),
             icon_plan: self.icon_plan.clone(),
             svg_resources: self.svg_resources.clone(),
+            svg_images: self.svg_images.clone(),
             document_fonts: self.document_fonts.clone(),
             layout: self.layout.clone(),
             viewport: self.viewport,
@@ -1250,6 +1252,7 @@ pub(crate) fn render_arena_with_layout(
         icon: dom.current_icon(),
         icon_plan: None,
         svg_resources: dom.svg_resources(),
+        svg_images: Default::default(),
         document_fonts: dom.scope_font_set(dom.document()),
         find_content: if dom.render_live() {
             crate::layout2::FindContent::capture(dom, &layout)
@@ -1309,6 +1312,7 @@ pub fn render_html_for_environment(
     let mut dom = crate::dom::Dom::parse_document(&html);
     if let Some(page) = &response.rendered {
         dom.use_svg_resources(page.svg_resources.clone());
+        dom.restore_svg_images(&page.svg_images);
     }
     if let Some(policies) = response
         .rendered
@@ -1340,6 +1344,9 @@ pub fn render_html_for_environment(
             .and_then(|r| r.document_fonts.clone()),
     );
     let mut rendered = render_arena(&dom, &base, viewport, device_pixel_ratio, seed, images);
+    if let Some(page) = &response.rendered {
+        rendered.svg_images = page.svg_images.clone();
+    }
     rendered.icon = response
         .rendered
         .as_ref()
@@ -1508,6 +1515,7 @@ pub fn adapt_rendered_terminal(
         cookie_restricted_images: rendered.cookie_restricted_images,
         deferred_images,
         blobs: None,
+        svg_images: rendered.svg_images,
         service_client: None,
         referrer_policy: Default::default(),
         carousels: output.carousels,
@@ -12067,6 +12075,35 @@ pub fn parse_seeded(
     // layout2's overlap compositor (P8). Pass `no_alpha()` when unknown.
     alpha: &std::collections::HashMap<String, bool>,
 ) -> Doc {
+    parse_seeded_with_svg(
+        url,
+        content_type,
+        body,
+        width,
+        viewport_h,
+        cell_px,
+        seed,
+        images,
+        alpha,
+        Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_seeded_with_svg(
+    url: &Url,
+    content_type: &str,
+    body: &[u8],
+    width: usize,
+    viewport_h: usize,
+    cell_px: (u16, u16),
+    seed: Option<&[Form]>,
+    images: &crate::layout2::ImageSizes,
+    // `alpha` = URL→`has_alpha` from the app's decoded cache, threaded to
+    // layout2's overlap compositor (P8). Pass `no_alpha()` when unknown.
+    alpha: &std::collections::HashMap<String, bool>,
+    svg_images: crate::dom::FrozenSvgImages,
+) -> Doc {
     // This is the terminal frontend's layout: measure text in its cell font
     // from the cascade on, on whatever thread runs it.
     let _cells = crate::text::cell_metrics_scope(terminal_cell_metrics(cell_px));
@@ -12110,6 +12147,7 @@ pub fn parse_seeded(
         let diag = std::env::var_os("TRUST_DIAG_FRAME").is_some();
         let t0 = std::time::Instant::now();
         let mut dom = crate::dom::Dom::parse_document(&html);
+        dom.restore_svg_images(&svg_images);
         close_static_dialogs(&mut dom, seed);
         let terminal_viewport =
             crate::layout2::TerminalViewport::from_font_pixels(width, viewport_h, cell_px);
@@ -12213,6 +12251,7 @@ pub fn parse_seeded(
         cookie_restricted_images,
         image_urls,
         deferred_images: Vec::new(),
+        svg_images,
         blobs: None,
         service_client: None,
         referrer_policy: Default::default(),

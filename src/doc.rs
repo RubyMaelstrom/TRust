@@ -1184,6 +1184,7 @@ pub struct Doc {
     /// or approaching the viewport, without fetching an off-screen catalog at
     /// initial page load.
     pub deferred_images: Vec<DeferredImage>,
+    pub svg_images: crate::dom::FrozenSvgImages,
     /// The page's `blob:` URL byte mirror (see `js::BlobMap`), set by the app
     /// from the JS response. The image pipeline decodes `<img src="blob:…">`
     /// from it (a client-generated image — Steam's login QR); it rides the Doc
@@ -1364,6 +1365,7 @@ impl Doc {
             media_transcript: None,
             cookie_restricted_images: Default::default(),
             deferred_images: Vec::new(),
+            svg_images: Default::default(),
             blobs: None,
             service_client: None,
             referrer_policy: Default::default(),

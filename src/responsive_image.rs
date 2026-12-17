@@ -96,6 +96,15 @@ pub(crate) fn select_at_base(
     viewport: Viewport,
     device_pixel_ratio: f32,
 ) -> Option<SelectedImage> {
+    // SVG 2 #ImageElementHrefAttribute and #processingURL-fetch.
+    // SVG image has one URL, without HTML's source sets and sizes.
+    if dom.tag_name(img) == Some("image") && dom.is_image_element(img) {
+        return Some(SelectedImage {
+            source: resolve_url(base, dom.image_source_attribute(img)?, encoding)?,
+            density: 1.,
+            dimension_source: img,
+        });
+    }
     if !matches!(dom.tag_name(img), Some("img" | "link")) {
         return None;
     }

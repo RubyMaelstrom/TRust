@@ -809,6 +809,9 @@ pub struct Dom {
     /// not yet run "update the image data". Never includes inert template
     /// contents. The actor drains this at each microtask checkpoint.
     created_images: Vec<(NodeId, bool)>,
+    /// A live page owns SVG image requests. Its serializer must not
+    /// independently fetch a pending, refused or superseded reference.
+    live_image_requests: bool,
     /// Advanced for each newly queued image creation or adoption.
     created_images_generation: u64,
     /// HTML #meta-referrer: policies set by `<meta name=referrer>` elements
@@ -1461,6 +1464,7 @@ impl Dom {
             canvases,
             created_images,
             created_images_generation: _,
+            live_image_requests: _,
             referrer_meta_updates: _,
             shadow_roots,
             shadow_hosts,
@@ -2179,6 +2183,7 @@ impl Dom {
             control_selections: FxHashMap::default(),
             canvases: RefCell::new(FxHashMap::default()),
             created_images: Vec::new(),
+            live_image_requests: false,
             created_images_generation: 0,
             referrer_meta_updates: Vec::new(),
             shadow_roots: FxHashMap::default(),
@@ -5105,10 +5110,7 @@ impl Dom {
         if !self.properties.navigation_images.is_empty() {
             self.properties.navigation_images.remove(&id);
         }
-        if let NodeData::Element { name, .. } = &self.nodes[id].data
-            && name.ns == ns!(html)
-            && &*name.local == "img"
-            && !self.created_images.iter().any(|&(queued, _)| queued == id)
+        if self.is_image_element(id) && !self.created_images.iter().any(|&(queued, _)| queued == id)
         {
             self.created_images.push((id, true));
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
@@ -15743,12 +15745,62 @@ impl Dom {
         }
     }
 
-    /// HTML #when-to-obtain-images: a created `img` updates its image data.
-    fn note_created_image(&mut self, id: NodeId) {
-        if let NodeData::Element { name, .. } = &self.nodes[id].data
-            && name.ns == ns!(html)
-            && &*name.local == "img"
+    pub(crate) fn enable_live_image_requests(&mut self) {
+        self.live_image_requests = true;
+        self.svg_image_memo.get_mut().clear();
+    }
+
+    /// SVG 2 #processingURL-fetch. Only the selected response can be
+    /// painted, including when several elements use different CORS modes
+    /// for one URL. Keep the previous image until the new request wins.
+    pub(crate) fn set_current_svg_image(
+        &mut self,
+        id: NodeId,
+        image: Option<Arc<crate::page_images::FetchedImage>>,
+    ) {
+        if !self.is_valid(id) || self.tag_name(id) != Some("image") || !self.is_image_element(id) {
+            return;
+        }
+        let current = &mut self.element_states.entry(id).or_default().current_svg_image;
+        match (&current, &image) {
+            (None, None) => return,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return,
+            _ => {}
+        }
+        *current = image;
+        if self.is_connected(id) {
+            let consumers = self.svg_dirty_consumers(&[id], false);
+            self.paint_journal.note_all(&consumers);
+            self.invalidate_layout_paths(consumers.into_iter().chain([id]));
+            self.replaced_pixels_changed(id);
+        }
+    }
+
+    /// HTML #check-the-usability-of-the-image-argument treats the
+    /// current requests of HTML img and SVG image alike.
+    pub(crate) fn is_image_element(&self, id: NodeId) -> bool {
+        let NodeData::Element { name, .. } = &self.nodes[id].data else {
+            return false;
+        };
+        (name.ns == ns!(html) && &*name.local == "img")
+            || (name.ns == ns!(svg) && &*name.local == "image")
+    }
+
+    /// SVG 2 #XLinkRefAttrs gives an unqualified href priority, even
+    /// when empty. Ignore unrelated namespaced attributes.
+    pub(crate) fn image_source_attribute(&self, id: NodeId) -> Option<&str> {
+        if self.tag_name(id) == Some("image")
+            && self.namespace_uri(id) == Some("http://www.w3.org/2000/svg")
         {
+            self.svg_href(id)
+        } else {
+            self.attr(id, "src")
+        }
+    }
+
+    /// HTML #when-to-obtain-images and SVG 2 #ImageElement.
+    fn note_created_image(&mut self, id: NodeId) {
+        if self.is_image_element(id) {
             self.created_images.push((id, false));
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
         }
@@ -16460,13 +16512,19 @@ impl Dom {
                     id,
                     attrs,
                     &mut |name, value| {
-                        // `href` is the local name of both `href` and the
-                        // legacy `xlink:href` (SVG 2 linking.html#XLinkRefAttrs).
-                        if image
-                            && name == "href"
-                            && let Some(resolved) = images.resolve(self, id, value)
-                        {
-                            return Some(resolved);
+                        // SVG 2 #XLinkRefAttrs. The serializer removes
+                        // duplicate local names later. Never start a fetch
+                        // or embed an inline image for a losing attribute.
+                        if image && name == "href" {
+                            let href = self.svg_href(id).unwrap_or("");
+                            if value != href {
+                                return Some(String::new());
+                            }
+                            return Some(
+                                images
+                                    .resolve(self, id, href)
+                                    .unwrap_or_else(|| href.to_owned()),
+                            );
                         }
                         let value = if SVG_PRESENTATION_PROPERTIES.contains(&name) {
                             self.resolve_vars(id, value)
@@ -17266,6 +17324,7 @@ impl Dom {
         // every block), so the HTML/parse bloat stays bounded (§3).
         if matches!(tag, "form" | "input" | "button" | "select" | "textarea")
             || self.is_contenteditable_host(id)
+            || (self.live_image_requests && tag == "image" && name.ns == ns!(svg))
             || is_scroll
             || is_hscroll
             || self.establishes_independent_formatting_context(id)
@@ -19405,10 +19464,70 @@ fn append_style(style: &mut String, declarations: &str) {
     style.push_str(declarations);
 }
 
-/// SVG 2 presentation properties retained in an isolated inline-SVG image.
-/// Keeping one list for attribute var() substitution and stylesheet winner
-/// materialization prevents the two standards-defined cascade inputs from
-/// diverging.
+/// A retired page still owns each SVG image's selected response (SVG
+/// 2 #processingURL-fetch). The serialized document carries only element
+/// identities. A failed, blocked or missing response stays missing when
+/// an image-size or viewport change rebuilds the static layout.
+/// `None` means this page never had an element loader.
+#[derive(Clone, Default)]
+pub struct FrozenSvgImages(Option<Arc<FxHashMap<NodeId, Arc<crate::page_images::FetchedImage>>>>);
+
+impl std::fmt::Debug for FrozenSvgImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FrozenSvgImages")
+            .field(&self.0.as_ref().map(|m| m.len()))
+            .finish()
+    }
+}
+
+impl PartialEq for FrozenSvgImages {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for FrozenSvgImages {}
+
+impl Dom {
+    pub(crate) fn freeze_svg_images(&self) -> FrozenSvgImages {
+        if !self.live_image_requests {
+            return FrozenSvgImages::default();
+        }
+        let images = self
+            .element_states
+            .iter()
+            .filter_map(|(&id, state)| {
+                let image = state.current_svg_image.as_ref()?;
+                self.is_connected(id).then(|| (id, image.clone()))
+            })
+            .collect();
+        FrozenSvgImages(Some(Arc::new(images)))
+    }
+
+    pub(crate) fn restore_svg_images(&mut self, images: &FrozenSvgImages) {
+        let Some(images) = &images.0 else { return };
+        self.enable_live_image_requests();
+        if images.is_empty() {
+            return;
+        }
+        for id in 0..self.nodes.len() {
+            if self.tag_name(id) != Some("image") || !self.is_image_element(id) {
+                continue;
+            }
+            if let Some(source) = self
+                .internal_marker(id, "data-trust-node")
+                .and_then(|id| id.parse::<NodeId>().ok())
+                .and_then(|node| images.get(&node))
+            {
+                self.element_states.entry(id).or_default().current_svg_image = Some(source.clone());
+            }
+        }
+    }
+}
+
 /// External `<image>` references met while serializing an inline SVG.
 /// `page` is the URL that `Dom::resource_base_url` falls back to; without it
 /// (detached tests) references are left as authored.
@@ -19430,12 +19549,38 @@ impl SvgImageRefs<'_> {
     /// an image (an invalid reference), and `data:` URLs need no fetch; both
     /// stay as authored. Image references ignore fragments.
     fn resolve(&mut self, dom: &Dom, id: NodeId, value: &str) -> Option<String> {
+        if dom.live_image_requests {
+            let Some(image) = dom
+                .element_states
+                .get(&id)
+                .and_then(|e| e.current_svg_image.as_ref())
+            else {
+                return Some(String::new());
+            };
+            let key = crate::img::svg_element_source(image);
+            if !self.urls.contains(&key) {
+                self.urls.push(key.clone());
+            }
+            return Some(key);
+        }
         let page = self.page?;
         let value = value.trim();
         if value.is_empty() || value.starts_with('#') {
             return None;
         }
+        // CSP3 #img-src-pre-request applies even to embedded data in
+        // scriptless documents. Keep a refused URL out of the SVG passed
+        // to the independent secure-static decoder.
+        if value
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        {
+            return (!dom.image_permitted(id, "data:,")).then(String::new);
+        }
         let mut url = dom.resource_base_url(id, page).join(value).ok()?;
+        if !dom.image_permitted(id, url.as_str()) {
+            return Some(String::new());
+        }
         if url.scheme() == "data" {
             return None;
         }
@@ -19447,6 +19592,9 @@ impl SvgImageRefs<'_> {
     }
 }
 
+/// SVG 2 presentation properties retained in an isolated inline-SVG image.
+/// Keep attribute var() substitution and stylesheet winner materialization
+/// aligned.
 const SVG_PRESENTATION_PROPERTIES: &[&str] = &[
     "text-transform",
     "fill",
@@ -31172,7 +31320,9 @@ impl<A: std::borrow::Borrow<RefCell<Dom>>> Sink<A> {
                 {
                     html_parser::Effect::SelectInserted(node)
                 }
-                Some("img") => html_parser::Effect::Image(node),
+                Some("img" | "image") if dom.is_image_element(node) => {
+                    html_parser::Effect::Image(node)
+                }
                 Some("video" | "audio") => html_parser::Effect::MediaCreated(node),
                 Some("frame" | "iframe") => html_parser::Effect::Frame(node),
                 _ => return,
@@ -33649,6 +33799,68 @@ mod tests {
             collected.eager
         );
         assert!(collected.all.contains(&requests[0]));
+    }
+
+    #[test]
+    fn inline_svg_images_paint_only_each_elements_accepted_response() {
+        // HTML #updating-the-image-data and SVG 2 #processingURL-fetch.
+        // One URL can have a usable no-CORS response and a failed CORS
+        // response. Painting must never recover the latter by URL.
+        let base = url::Url::parse("https://doc.test/").unwrap();
+        let mut dom = Dom::parse_document(
+            r#"<svg width="8" height="4">
+            <image id="ok" xlink:href="/ignored" href="/red" width="4" height="4"/>
+            <image crossorigin="anonymous" x="4" href="/red" width="4" height="4"/>
+            </svg>"#,
+        );
+        assert!(crate::js::needs_live_dom(&dom));
+        assert!(crate::js::needs_live_dom(&Dom::parse_document(
+            r#"<svg>
+            <image href="/a" referrerpolicy="no-referrer"/></svg>"#
+        )));
+        let paint = |dom: &Dom| {
+            let layout = crate::layout2::lay_out_graphical(
+                dom,
+                &base,
+                crate::layout2::Viewport::new(400., 300.),
+                &[],
+                &crate::layout2::ControlMap::new(),
+                &crate::layout2::ImageSizes::new(),
+            );
+            let source = &layout.paint.image_requests[0].source;
+            let refs = crate::img::document_svg_image_requests(source);
+            let bytes = crate::img::decode_data_url(source).unwrap();
+            let rgba = crate::img::decode(&bytes).unwrap().0.to_rgba8();
+            (refs, [rgba.get_pixel(1, 1).0, rgba.get_pixel(6, 1).0])
+        };
+        let initial = paint(&dom).0;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(
+            crate::img::document_svg_image_target(&initial[0])
+                .unwrap()
+                .url(),
+            "https://doc.test/red"
+        );
+        let id = dom.get_by_id("ok").unwrap();
+        dom.enable_live_image_requests();
+        let red = Arc::new(crate::page_images::FetchedImage::new(
+            200,
+            Arc::from(crate::img::red_png()),
+            vec![],
+            None,
+        ));
+        dom.set_current_svg_image(id, Some(red));
+        let markup = dom.serialize_live(dom.document(), &std::collections::HashSet::new());
+        let mut replay = Dom::parse_document(&markup);
+        replay.restore_svg_images(&dom.freeze_svg_images());
+        assert_eq!(
+            paint(&replay),
+            (vec![], [[255, 0, 0, 255], [0; 4]]),
+            "{markup}"
+        );
+        assert_eq!(paint(&dom), (vec![], [[255, 0, 0, 255], [0; 4]]));
+        dom.set_current_svg_image(id, None);
+        assert_eq!(paint(&dom), (vec![], [[0; 4]; 2]));
     }
 
     /// HTML #img-available / SVG 2 linking.html#processingURL-fetch: once an
