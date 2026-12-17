@@ -17399,6 +17399,50 @@ mod desktop {
         }
 
         #[tokio::test]
+        async fn lazy_video_resumes_the_selected_media_and_latest_poster_after_load() {
+            // HTML #lazy-loading-attributes and #attr-video-poster.
+            // Observe wire order directly: selection can queue loadstart
+            // while both requests are still waiting for intersection.
+            let server = crate::http::referer_server::Server::start(|path| {
+                if path.ends_with(".png") {
+                    ("image/png".into(), String::new(), crate::img::red_png())
+                } else {
+                    ("text/plain".into(), String::new(), b"not a movie".to_vec())
+                }
+            })
+            .await;
+            let mut env = PageEnv::bare(&format!("{}/doc", server.base));
+            env.net = Some(tokio::runtime::Handle::current());
+            env.terminal_presentation = false;
+            let html = r#"<!doctype html><button>keep</button><output></output>
+            <video loading="lazy" width="40" height="40" style="position:absolute;top:12000px" poster="/old.png" src="/movie.webm" autoplay preload="auto"></video>
+            <script>
+            const v=document.querySelector("video");
+            v.poster="/new.png";
+            addEventListener("load",async()=>{
+                const initial=v.readyState;
+                await fetch("/document-loaded");
+                const failed=new Promise(resolve=>v.onerror=resolve);
+                v.removeAttribute("loading");
+                await failed;
+                const check=()=>{
+                    const poster=performance.getEntriesByType("resource").find(e=>e.name.endsWith("/new.png"));
+                    if(!poster){setTimeout(check,20);return;}
+                    document.querySelector("output").textContent="done"+" "+[initial,v.loading,poster.initiatorType].join(",");
+                };
+                check();
+            });
+            </script>"#;
+            assert_eq!(page_result(html, env).await, "0,eager,video");
+            let log = server.log.lock().unwrap();
+            let paths: Vec<_> = log.iter().map(|(url, _)| url.as_str()).collect();
+            assert_eq!(paths.first(), Some(&"/document-loaded"), "{paths:?}");
+            assert_eq!(paths.iter().filter(|&&p| p == "/new.png").count(), 1);
+            assert!(!paths.contains(&"/old.png"));
+            assert!(paths.contains(&"/movie.webm"));
+        }
+
+        #[tokio::test]
         async fn media_children_delay_load_and_resume_after_a_same_parent_move() {
             // HTML #concept-media-load-algorithm. Blank insertion and a
             // foreign source leave the media element in NETWORK_EMPTY.

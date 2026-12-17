@@ -3658,7 +3658,7 @@ impl<'a, 'f, 't> Ifc<'a, 'f, 't> {
         let poster = video
             .then(|| {
                 self.dom
-                    .attr(node, "poster")
+                    .video_poster(node)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|p| match crate::http::resolve(self.base, p) {
@@ -4682,7 +4682,7 @@ pub(super) fn poster_media_target(
         .into_iter()
         .filter(|&id| dom.tag_name(id) == Some("video"))
         .filter(|&id| {
-            dom.attr(id, "poster")
+            dom.video_poster(id)
                 .map(str::trim)
                 .and_then(|p| match crate::http::resolve(base, p) {
                     Link::Http(u) => Some(u),

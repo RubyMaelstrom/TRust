@@ -12627,7 +12627,7 @@ fn collect_image_urls_for_boxes(
             })
             .flatten();
         let poster = (tag == Some("video"))
-            .then(|| dom.attr(id, "poster"))
+            .then(|| dom.video_poster(id))
             .flatten()
             .map(str::trim)
             .filter(|source| !source.is_empty());

@@ -155,6 +155,33 @@ impl Dom {
         }
     }
 
+    /// Poster source used by layout and document image discovery.
+    pub(crate) fn video_poster(&self, node: NodeId) -> Option<&str> {
+        if let Some(poster) = self
+            .element_states
+            .get(&node)
+            .and_then(|s| s.video_poster.as_deref())
+        {
+            return (!poster.is_empty()).then_some(poster);
+        }
+        self.attr(node, "poster")
+    }
+
+    /// HTML #attr-video-poster. The player and poster have separate
+    /// resumption steps. A poster can become available without a player
+    /// and without an observable DOM mutation.
+    pub(crate) fn select_video_poster(&mut self, node: NodeId, source: String) {
+        let poster = &mut self.element_states.entry(node).or_default().video_poster;
+        if poster.as_deref() == Some(&source) {
+            return;
+        }
+        *poster = Some(source.into_boxed_str());
+        if self.is_connected(node) {
+            self.invalidate_layout_paths([node]);
+            self.image_changed(node);
+        }
+    }
+
     /// The inline presentation of a media element, when its player has one.
     pub(crate) fn media_presentation(&self, media: NodeId) -> Option<MediaPresentation> {
         self.media_fallbacks

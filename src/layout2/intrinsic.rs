@@ -750,7 +750,7 @@ impl Flow<'_> {
                 // affordance's width.
                 let poster = self
                     .dom
-                    .attr(atom.node, "poster")
+                    .video_poster(atom.node)
                     .and_then(|p| match crate::http::resolve(self.base, p.trim()) {
                         crate::doc::Link::Http(u) => Some(u.to_string()),
                         _ => None,

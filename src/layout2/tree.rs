@@ -1153,7 +1153,7 @@ impl Builder<'_> {
             // high (one that does not is display:none). Their children
             // (sources, tracks, fallback) never render.
             let poster = (tag == "video")
-                .then(|| self.dom.attr(id, "poster"))
+                .then(|| self.dom.video_poster(id))
                 .flatten()
                 .map(str::trim)
                 .filter(|poster| !poster.is_empty())

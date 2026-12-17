@@ -118,6 +118,9 @@ pub(super) struct InputValue {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ElementState {
     pub(super) media_cursor: Option<Box<super::media_tracks::Cursor>>,
+    /// Video poster resolved against the base at selection time. An
+    /// empty selection suppresses fetching while lazy or unavailable.
+    pub(super) video_poster: Option<Box<str>>,
     /// CSS Position 4 #pending-top-layer-removals. The UA overlay
     /// rule has gone but a transition can keep this element rendered.
     pub(super) pending_overlay_removal: bool,
@@ -208,6 +211,7 @@ impl ElementState {
             && self.image.is_none()
             && self.current_svg_image.is_none()
             && self.media_cursor.is_none()
+            && self.video_poster.is_none()
             && !self.duplicate_attributes
             && !self.link_explicitly_enabled
             && self.script_line == 0
@@ -235,6 +239,7 @@ impl ElementState {
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.nonce.as_ref().map_or(0, String::capacity)
+            + self.video_poster.as_deref().map_or(0, str::len)
             + self
                 .media_cursor
                 .as_deref()

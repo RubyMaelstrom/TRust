@@ -1003,6 +1003,18 @@ pub(super) fn control<'s>(
     let b = args.get(4).cloned().unwrap_or(Value::Undefined);
     let number = |value: &Value| value.as_num_opt().unwrap_or(0.0);
     let flag = |value: &Value| matches!(value.kind(), ValueKind::Bool(true));
+    if op == "posterURL" {
+        let Some(node) = node else {
+            return Ok(Value::Undefined);
+        };
+        let source = host_arg_string(ctx, args, 3);
+        let dom = host_dom(ctx);
+        let mut dom = dom.borrow_mut();
+        if dom.tag_name(node) == Some("video") && dom.is_media_element(node) {
+            dom.select_video_poster(node, source);
+        }
+        return Ok(Value::Undefined);
+    }
     if op == "captions" {
         let Some(node) = node else {
             return Ok(Value::Undefined);

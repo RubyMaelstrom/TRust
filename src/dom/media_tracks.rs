@@ -33,6 +33,7 @@ pub(crate) enum Change {
     InsertSource,
     CreatedWithSrc,
     Advance,
+    Poster,
 }
 
 /// HTML #concept-media-load-algorithm, mode children. The candidate
@@ -121,6 +122,9 @@ impl Dom {
     }
 
     pub(super) fn note_created_media(&mut self, id: NodeId) {
+        if self.is_html_element_named(id, &["video"]) && self.attr(id, "poster").is_some() {
+            self.media_tracks.changes.push((id, id, Change::Poster));
+        }
         if self.is_html_element_named(id, &["audio", "video"]) && self.attr(id, "src").is_some() {
             self.media_tracks
                 .changes

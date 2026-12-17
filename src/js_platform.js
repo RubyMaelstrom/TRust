@@ -13408,6 +13408,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 duration: NaN, position: 0, seekable: false, playPromises: [], loadedData: false,
                 videoWidth: 0, videoHeight: 0, mediaTracks: [], played: [], playedFrom: null,
                 candidate: null, waitingForSource: false, delaying: false, loadStartPending: false,
+                lazyFetch: null, lazyPoster: null,
                 timeCache: null, controlsUntil: 0, controlsKey: "",
                 // The resource fetch waiting for the user to request it
                 // (preload none): {queued} until its tasks ran, with
@@ -13780,8 +13781,48 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function canPlay(type) {
         return inlineMedia ? __media_can_play(`${type}`) : "";
     }
+    // HTML #lazy-loading-attributes. The element has two independent
+    // resumption steps but only one observer target. play() and load()
+    // resume the resource, whereas eager or intersection resumes both.
+    function resumeLazyMedia(element, includePoster) {
+        const state = mediaStates.get(element);
+        if (!state) return;
+        const fetch = state.lazyFetch, poster = includePoster && state.lazyPoster;
+        if (!fetch && !poster) return;
+        state.lazyFetch = null;
+        if (poster) state.lazyPoster = null;
+        if (!state.lazyPoster) lazyRemove(lazyTargets, element);
+        if (fetch) fetch();
+        if (poster) __media_control(nodeIds.get(element), -1, "posterURL", poster);
+    }
+
+    // #dom-video-poster. Resolve at selection time, not at a later
+    // scroll or <base> change. A new selection supersedes the old one.
+    function updateVideoPoster(element) {
+        const state = mediaState(element), id = nodeIds.get(element);
+        const value = contentAttribute(id, "poster");
+        const url = value && encodingParseForNode(value, element);
+        state.lazyPoster = null;
+        if (url && willLazyLoad(element)) {
+            state.lazyPoster = url[0];
+            observeLazyTarget(element);
+        } else if (!state.lazyFetch) lazyRemove(lazyTargets, element);
+        __media_control(id, -1, "posterURL", !url || state.lazyPoster ? "" : url[0]);
+    }
+
     // #concept-media-load-resource for a URL or a media provider object.
     function fetchMediaResource(element, state, url, provider, candidate, type) {
+        // #concept-media-load-resource. Selection already queued the
+        // loadstart task. Defer actual fetching, including autoplay and
+        // preload, until the element's resumption steps run.
+        if (inlineMedia && state.paused && willLazyLoad(element)) {
+            state.lazyFetch = () => startMediaFetch(element, state, url, provider, candidate, type);
+            observeLazyTarget(element);
+            return;
+        }
+        startMediaFetch(element, state, url, provider, candidate, type);
+    }
+    function startMediaFetch(element, state, url, provider, candidate, type) {
         const failure = function () {
             if (candidate) failedWithElements(element, state, candidate);
             else queueMediaTask(element, state, () => mediaSourceFailure(element, state, takePlayPromises(state)));
@@ -13895,6 +13936,10 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function loadMediaElement(element) {
         const state = mediaState(element);
         const generation = ++state.generation;
+        if (state.lazyFetch) {
+            state.lazyFetch = null;
+            if (!state.lazyPoster) lazyRemove(lazyTargets, element);
+        }
         if (state.candidate !== null || state.waitingForSource)
             __dom_media_candidate(nodeIds.get(element), "reset");
         state.candidate = null;
@@ -14275,7 +14320,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             const converted = `${type}`; // Web IDL DOMString conversion, including Symbol rejection.
             return canPlay(converted);
         }
-        load() { mediaRecord(this); loadMediaElement(this); }
+        load() { mediaRecord(this); resumeLazyMedia(this, false); loadMediaElement(this); }
         // #dom-media-play. Without inline playback the element is never
         // allowed to play, which is the signal hover-preview sites (Steam's
         // sale-capsule microtrailers, every autoplay-guarded player) handle
@@ -14296,6 +14341,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             }
             if (state.error !== null && state.error.code === 4)
                 return rejectedPromise(new DOMException("The element has no supported sources", "NotSupportedError"));
+            resumeLazyMedia(this, false);
             let resolve, reject;
             const promise = new PlatformPromise(function (res, rej) { resolve = res; reject = rej; });
             state.playPromises.push({resolve, reject});
@@ -16074,7 +16120,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             // dom::media_tracks::Change preserves the ordering of track
             // and source mutations, including those made by the parser.
             if (kind >= 2) {
-                if (inlineMedia) mediaChildChanged(media, kind);
+                if (inlineMedia && kind === 5) updateVideoPoster(media);
+                else if (inlineMedia) mediaChildChanged(media, kind);
                 continue;
             }
             const element = wrap(changes[i]);
@@ -16113,6 +16160,8 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             if (!media) continue;
             const state = mediaState(media);
             state.blockedOnParser = true;
+            if (inlineMedia && htmlElementName(media) === "video" && contentAttribute(id, "poster") !== null)
+                updateVideoPoster(media);
             // HTML #location-of-the-media-resource. Creation with src
             // invokes selection, independent of insertion or closing tag.
             if (inlineMedia && state.network === NETWORK_EMPTY && contentAttribute(id, "src") !== null)
@@ -38727,6 +38776,12 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     }
     // DOM #queue-an-attribute-mutation-record: the attribute's local name and namespace.
     function moAttr(target, name, oldValue, namespace = null) {
+        if (inlineMedia && namespace === null && (name === "poster" || name === "loading")) {
+            const local = htmlElementName(target);
+            if (name === "poster" && local === "video") updateVideoPoster(target);
+            if (name === "loading" && (local === "audio" || local === "video") && !willLazyLoad(target))
+                resumeLazyMedia(target, true);
+        }
         svgReflectedAttributeChanged(target, name, namespace);
         if (!MO.length || !moAgent.attributes) return;
         moNotify({__proto__:null, type: "attributes", target, attributeName: name, attributeNamespace: namespace, oldValue });
@@ -39103,7 +39158,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             for (let i = 0; i < resume.length; ++i) {
                 const target = resume[i];
                 if (lazyHas(lazyTargets, target)) continue; // re-observed for a newer request
-                if (htmlElementName(target) === "iframe") resumeLazyFrame(target);
+                const name = htmlElementName(target);
+                if (name === "iframe") resumeLazyFrame(target);
+                else if (name === "video" || name === "audio") resumeLazyMedia(target, true);
                 else resumeLazyImage(target);
             }
         }});
