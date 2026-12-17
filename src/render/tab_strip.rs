@@ -1229,12 +1229,10 @@ mod tests {
             .unwrap();
         assert_eq!((rect.width, rect.height), (16., 16.));
         assert!(rect.x + rect.width < geometry.close_button(0).unwrap().x);
-        assert!(
-            icon.pixels
-                .rgba
-                .chunks_exact(4)
-                .all(|p| p == [255, 0, 0, 255])
-        );
+        let (pixels, remainder) = icon.pixels.rgba.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(pixels.len(), 32 * 32);
+        assert!(pixels.iter().all(|&p| p == [255, 0, 0, 255]));
         list[0].loading = true;
         prim.clear();
         paint_tab_strip(&mut prim, &geometry, &list, &Default::default());

@@ -188,12 +188,9 @@ mod tests {
         let preview = DragPreview::capture(&scene, node);
         let image = &preview.snapshot.as_ref().expect("snapshot").0.image;
         assert!(image.width <= 240 && image.height <= 160);
-        assert!(
-            image
-                .rgba
-                .chunks_exact(4)
-                .any(|rgba| rgba == [255, 0, 0, 191])
-        );
+        let (pixels, remainder) = image.rgba.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(pixels.contains(&[255, 0, 0, 191]));
         let point = CssPoint::new(250., 220.);
         let before = scene.page_element_hits_at(point);
         let feedback = DragFeedback {

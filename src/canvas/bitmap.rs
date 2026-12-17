@@ -314,7 +314,9 @@ mod tests {
         let format = Format::new(3, true);
         let mut c = make(format, true);
         let mut pixels = vec![0; 3 * 2 * 8];
-        for p in pixels.chunks_exact_mut(8) {
+        let (samples, remainder) = pixels.as_chunks_mut::<8>();
+        assert!(remainder.is_empty());
+        for p in samples {
             format.store(p, [1.5, -0.5, 0.33325, 1.]);
         }
         assert!(format.opaque_row(&pixels));
