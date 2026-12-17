@@ -96,6 +96,18 @@ impl Project<'_> {
                     name = false;
                 }
                 Token::Ident(s) if !in_value => name = property(&s),
+                // CSS Values 4 #keywords are ASCII case-insensitive. The
+                // renderer accepts only the historical SVG spelling. Preserve
+                // the keyword so that each <use> inherits its own color (CSS
+                // Color 4 #currentcolor-color and SVG 2 #UseStyleInheritance).
+                Token::Ident(s) if in_value && s.eq_ignore_ascii_case("currentcolor") => {
+                    if p.slice_from(start) != "currentColor" {
+                        self.edits.push((
+                            base + start.byte_index()..base + p.position().byte_index(),
+                            "currentColor".to_owned(),
+                        ));
+                    }
+                }
                 Token::Function(ref f) if in_value && !f.eq_ignore_ascii_case("url") => {
                     let _ =
                         p.parse_nested_block(|child| -> Result<(), cssparser::ParseError<()>> {
@@ -126,10 +138,19 @@ impl Project<'_> {
 /// Return the tag for the converted pixels. Mixed raster/vector documents
 /// use sRGB because the raster references are themselves decoded to sRGB.
 pub(super) fn paints(text: &str, root: Node<'_, '_>, wide: bool, edits: &mut Edits) -> u8 {
-    if !modern(text) {
+    let extended = modern(text);
+    if !extended
+        && !text.contains('\\')
+        && !text.as_bytes().windows(12).any(|word| {
+            matches!(word[0], b'c' | b'C')
+                && word.eq_ignore_ascii_case(b"currentcolor")
+                && word != b"currentColor"
+        })
+    {
         return 0;
     }
-    let space = if wide
+    let space = if extended
+        && wide
         && !root
             .descendants()
             .any(|n| matches!(n.tag_name().name(), "image" | "feImage"))
@@ -170,6 +191,25 @@ pub(super) fn paints(text: &str, root: Node<'_, '_>, wide: bool, edits: &mut Edi
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    #[test]
+    fn currentcolor_is_case_insensitive_only_in_css_paint_values() {
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="1">
+          <style>#currentcolor { fill: cUrReNtCoLoR }</style>
+          <defs><linearGradient id="CuRrEnTcOlOr"><stop stop-color="lime"/></linearGradient></defs>
+          <g color="blue">
+            <rect id="currentcolor" width="1" height="1"/>
+            <rect x="1" width="1" height="1" fill="CURRENTCOLOR"/>
+            <rect x="2" width="1" height="1" style="fill:\63 urrentcolor"/>
+            <rect x="3" width="1" height="1" fill="url(#CuRrEnTcOlOr)"/>
+          </g>
+        </svg>"##;
+        let raster = decode(source.as_bytes()).unwrap().0.into_rgba8();
+        for x in 0..3 {
+            assert_eq!(raster.get_pixel(x, 0).0, [0, 0, 255, 255], "at {x}");
+        }
+        assert_eq!(raster.get_pixel(3, 0).0, [0, 255, 0, 255]);
+    }
+
     #[test]
     fn svg_extended_paints_project_in_one_space_without_rewriting_selectors() {
         let bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="1">
