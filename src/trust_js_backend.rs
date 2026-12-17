@@ -566,6 +566,15 @@ enum TrustJsHostTask {
         context: Option<u64>,
         timing: TrustJsResourceTiming,
     },
+    ImageDimensions {
+        context: u64,
+        id: usize,
+        node: usize,
+        generation: f64,
+        width: u32,
+        height: u32,
+        density: f32,
+    },
     ImageDone {
         id: usize,
         result: Option<image_host::LoadedImage>,
@@ -33890,6 +33899,7 @@ fn host_task_traversable(state: &HostState, task: &TrustJsHostTask) -> Option<Tr
         | TrustJsHostTask::PrivateResponseEnd { context, .. }
         | TrustJsHostTask::StorageChange { context, .. }
         | TrustJsHostTask::CookieChanges { context, .. }
+        | TrustJsHostTask::ImageDimensions { context, .. }
         | TrustJsHostTask::DocumentImageDone { context, .. }
         | TrustJsHostTask::DynamicModuleStart { context, .. }
         | TrustJsHostTask::ResourceViolation { context, .. }
@@ -34122,6 +34132,39 @@ fn dispatch_ready_task(engine: &mut trust_js::Engine, task: TrustJsHostTask) -> 
                 record_resource_timing_in(engine, context, Some(timing))?;
             } else {
                 engine.scope(|cx| record_resource_timing_ref(cx, &timing));
+            }
+        }
+        // HTML #updating-the-image-data. A size is not a completed
+        // request. Keep the native lease and the load delay intact.
+        TrustJsHostTask::ImageDimensions {
+            context,
+            id,
+            node,
+            generation,
+            width,
+            height,
+            density,
+        } => {
+            if engine.host::<HostState>().is_some_and(|state| {
+                state
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| n.pending_fetches.contains_key(&id))
+                    && state.dom.borrow().is_valid(node)
+            }) {
+                run_in_context_realm(engine, context, "partial image dimensions", |cx| {
+                    let args = [
+                        Value::Num(node as f64),
+                        Value::Num(generation),
+                        Value::Num(f64::from(width)),
+                        Value::Num(f64::from(height)),
+                        Value::Num(f64::from(density)),
+                    ];
+                    match host_call_trust_interruptible(cx, "imageDimensions", &args) {
+                        Ok(_) => Ok(()),
+                        Err(error) => host_task_failure(cx, error, "image dimensions"),
+                    }
+                })?;
             }
         }
         TrustJsHostTask::ImageDone {

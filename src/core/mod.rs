@@ -7205,6 +7205,88 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partial_image_progress_precedes_completion_and_follows_shared_request_ownership() {
+        // HTML #img-inc and #dom-img-naturalwidth. The server cannot
+        // finish the response until both element consumers have seen
+        // the header. One is then replaced before this load finishes.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let image = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow.png", image.local_addr().unwrap());
+        let (finish, release) = tokio::sync::oneshot::channel();
+        let transfer = tokio::spawn(async move {
+            let (mut stream, _) = image.accept().await.unwrap();
+            drop(image);
+            let mut buffer = [0u8; 4096];
+            let mut n = 0;
+            while !buffer[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer[n..]).await.unwrap();
+                assert_ne!(read, 0);
+                n += read;
+            }
+            let bytes = crate::img::red_png();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            let (prefix, end) = bytes.split_at(33); // signature and complete IHDR, no IDAT
+            stream.write_all(prefix).await.unwrap();
+            if release.await.is_ok() {
+                stream.write_all(end).await.unwrap();
+            }
+        });
+        let server=crate::http::referer_server::Server::start(move |path|{
+            let html=if path=="/root" {
+                r#"<!doctype html><script>
+                const first = new Image(), second = new Image();
+                first.crossOrigin = second.crossOrigin = "anonymous";
+                first.src = "SOURCE";
+                second.srcset = "SOURCE 2x";
+                let decoded=false, loaded=0;
+                const done=first.decode().then(()=>decoded=true);
+                const firstLoad=new Promise(resolve=>first.onload=()=>{++loaded;resolve()});
+                const timer=setInterval(()=>{
+                    if (!first.naturalWidth || !second.naturalWidth) return;
+                    clearInterval(timer);
+                    const initial=[first.naturalWidth,first.naturalHeight,second.naturalWidth,second.naturalHeight,
+                        first.complete,second.complete,decoded,loaded].join("-");
+                    const next=new Promise(resolve=>second.onload=resolve);
+                    second.srcset="";
+                    second.src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+                    next.then(()=>fetch("/partial/"+initial));
+                    Promise.all([firstLoad,done,next]).then(()=>fetch("/complete/"+
+                        [first.complete,first.naturalWidth,second.complete,second.naturalWidth,decoded,loaded].join("-")));
+                },25);
+                </script>"#.replace("SOURCE",&url)
+            } else {String::new()};
+            ("text/html;charset=utf-8".to_string(),String::new(),html.into_bytes())
+        }).await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(640., 400.));
+        browser.handle_action(UserAction::Navigate(format!("{}/root", server.base)));
+        let observed = |prefix: &str| {
+            server
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, _)| p.starts_with(prefix))
+                .map(|(p, _)| p.clone())
+        };
+        let partial = observe_browser(&mut browser, "partial image size", |_| {
+            observed("/partial/")
+        })
+        .await;
+        assert_eq!(partial, "/partial/4-4-2-2-false-false-false-0");
+        finish.send(()).unwrap();
+        let complete =
+            observe_browser(&mut browser, "finished image", |_| observed("/complete/")).await;
+        assert_eq!(complete, "/complete/true-4-true-1-true-1");
+        transfer.await.unwrap();
+        browser.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn image_document_uses_the_original_url_and_response_only_for_its_own_request() {
         // HTML #read-media. The supplied bytes do not authorize a
         // different request under the newly installed CSP.

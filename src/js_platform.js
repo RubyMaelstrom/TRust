@@ -20790,9 +20790,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // HTML #dom-img-decode settles against the element's *current request*.
     // A record's `current`/`pending` fold the current and pending requests
     // together, so the record also keeps the current request's state as HTML
-    // #img-req-state names it: `request` is "unavailable", "available"
-    // (completely available) or "broken", and `decodes` lists the decode()
-    // calls waiting for it to settle.
+    // #img-req-state names it. A "partial" request has dimensions but
+    // only "available" can resolve a decode. The decodes list holds calls
+    // waiting for it to settle.
     //
     // Every unsettled call is also kept here (HTML: the node document holds a
     // strong reference to an element while its image algorithms run), so a
@@ -20838,6 +20838,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // The current request changed, or was mutated: every call waiting on the
     // request it replaced is rejected.
     function replaceImageCurrentRequest(state, request) {
+        state.partial = null;
         state.request = request;
         settleImageDecodes(state, false);
     }
@@ -20982,7 +20983,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         let state = imageState(image);
         if (!state) {
             state = {
-                generation: 0, current: null, url: "", pending: false, broken: false, lazy: null,
+                generation: 0, current: null, partial: null, url: "", pending: false, broken: false, lazy: null,
                 request: "unavailable", decodes: null, selecting: 0, releaseDelay: null,
             };
             imageApply(imageSet, imageSlots, [image, state]);
@@ -21049,6 +21050,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                         state.pending = false;
                         if (result || !environment) {
                             state.current = result;
+                            state.partial = null;
                             state.url = source;
                             state.broken = !result;
                             // This request is now the current request, either
@@ -21085,7 +21087,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 try {
                     request = navigation && navigation.url === source
                         ? imageNative("load", id, navigation.bytes)
-                        : imageNative("load", id);
+                        : imageNative("load", id, undefined, generation);
                 }
                 catch (e) { finish(null); return; }
                 const networking = !/^(?:data|blob):/i.test(source);
@@ -21137,9 +21139,19 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         for (const child of renderingChildren()) child.reactToImageEnvironment();
     };
+    // HTML #img-inc. A pending replacement cannot change the current
+    // image's dimensions, and stale networking tasks have no effect.
+    trust.imageDimensions = function (id, generation, width, height, density) {
+        const state = imageState(wrap(id));
+        if (!state || generation !== state.generation || state.current || !state.pending) return;
+        state.partial = [width, height, density];
+        state.request = "partial";
+    };
     function imageNaturalDimension(image, axis) {
         const state = imageState(image);
-        return state && state.current ? Math.floor(state.current[axis] / state.current[4]) : 0;
+        if (!state) return 0;
+        if (state.current) return Math.floor(state.current[axis] / state.current[4]);
+        return state.partial ? Math.floor(state.partial[axis] / state.partial[2]) : 0;
     }
     function imageDimension(image, axis) {
         if (image.isConnected && image.getClientRects().length) {

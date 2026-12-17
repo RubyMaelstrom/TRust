@@ -312,6 +312,53 @@ impl BodyStream {
         }
     }
 
+    /// HTML #img-inc. Only probe if more bytes would require waiting.
+    /// Finish small and already-buffered images in a single pass. Bound
+    /// repeated attempts on fragmented and malformed headers geometrically.
+    pub(super) async fn collect_image(
+        &mut self,
+        bytes: &mut Vec<u8>,
+        sizes: tokio::sync::watch::Sender<Option<(u32, u32)>>,
+    ) -> Result<(), String> {
+        use futures::FutureExt as _;
+        const HEADER_LIMIT: usize = 64 * 1024;
+        let mut threshold = 8;
+        loop {
+            let next = self.next();
+            tokio::pin!(next);
+            let piece = if threshold <= HEADER_LIMIT && bytes.len() >= threshold {
+                match next.as_mut().now_or_never() {
+                    Some(result) => result?,
+                    None => {
+                        let prefix = &bytes[..bytes.len().min(HEADER_LIMIT)];
+                        if let Some(size) = crate::img::partial_raster_size(prefix) {
+                            let _ = sizes.send(Some(size));
+                            threshold = HEADER_LIMIT + 1;
+                        } else {
+                            // Do not skip PNG's first complete IHDR when a
+                            // short read stopped in the middle of it.
+                            threshold =
+                                if prefix.len() < 33 && prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                    33
+                                } else {
+                                    prefix.len() * 2
+                                };
+                        }
+                        next.await?
+                    }
+                }
+            } else {
+                next.await?
+            };
+            let Some(piece) = piece else { return Ok(()) };
+            if bytes.is_empty() {
+                *bytes = piece;
+            } else {
+                bytes.extend_from_slice(&piece);
+            }
+        }
+    }
+
     /// Bytes received in the message body so far (Fetch "encoded size").
     pub(crate) fn encoded_size(&self) -> usize {
         self.encoded

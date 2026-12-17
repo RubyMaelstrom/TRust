@@ -300,6 +300,41 @@ impl RasterFormat {
     }
 }
 
+fn checked_raster_dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
+    let max_alloc = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
+    if width == 0
+        || height == 0
+        || width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width) * u64::from(height) * 4 > max_alloc
+    {
+        return Err(String::from("image dimensions exceed the decode limits"));
+    }
+    Ok((width, height))
+}
+
+/// HTML #img-inc, #dom-img-naturalwidth and CSS Images 3 §6.2.
+/// Use the final decoder's own bounded header and orientation checks.
+/// Never try a full AVIF, cursor or SVG decode on partial input.
+pub(crate) fn partial_raster_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::ImageFormat::{Bmp, Gif, Jpeg, Png, WebP};
+    match raster_format(bytes) {
+        Some(RasterFormat::Codec(Png)) => {
+            // PNG §11.2.2. IHDR precedes potentially very large ancillary
+            // chunks. The image decoder waits for IDAT to check metadata,
+            // so use its header reader when those chunks are incomplete.
+            // Complete metadata (notably eXIf) always wins when present.
+            natural_size(bytes).ok().or_else(|| {
+                let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+                let header = decoder.read_header_info().ok()?;
+                checked_raster_dimensions(header.width, header.height).ok()
+            })
+        }
+        Some(RasterFormat::Codec(Gif | Jpeg | WebP | Bmp)) => natural_size(bytes).ok(),
+        _ => None,
+    }
+}
+
 /// Identify a raster format from its signature. `image` only recognizes an
 /// `avif` major brand; AVIF files may instead list `avif`/`avis` among the
 /// compatible brands (see [`avif::sniff`]).
@@ -501,16 +536,7 @@ pub fn natural_size(bytes: &[u8]) -> Result<(u32, u32), String> {
             } else {
                 (width, height)
             };
-            let max_alloc = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
-            if width == 0
-                || height == 0
-                || width > MAX_DIMENSION
-                || height > MAX_DIMENSION
-                || u64::from(width) * u64::from(height) * 4 > max_alloc
-            {
-                return Err(String::from("image dimensions exceed the decode limits"));
-            }
-            Ok((width, height))
+            checked_raster_dimensions(width, height)
         }
         Some(RasterFormat::Avif) => {
             let image = avif::decode(bytes, avif_limits(MAX_AVIF_BYTES))?;

@@ -2916,6 +2916,38 @@ pub(crate) async fn fetch_with_timing(
     fetch_with_timing_into(request, policy, None, request.web.response_body).await
 }
 
+/// HTML #updating-the-image-data. Return bytes only after the ordinary
+/// Fetch/CORS/CORP checks (including every redirect and interception).
+/// A streaming body remains subject to the same byte and time limits.
+pub(crate) async fn fetch_image_with_timing(
+    request: &Request,
+    policy: crate::referrer_policy::ReferrerPolicy,
+    sizes: tokio::sync::watch::Sender<Option<(u32, u32)>>,
+) -> Result<FetchResponseDetails, TimedFetchError> {
+    let mut body = None;
+    let mut details =
+        fetch_with_timing_into(request, policy, Some(&mut body), request.web.response_body).await?;
+    if let Some(mut body) = body {
+        let response = &mut details.response;
+        let start = response
+            .timing
+            .as_ref()
+            .map_or_else(crate::performance::now_ms, |t| t.start_time);
+        let result =
+            tokio::time::timeout(FETCH_TIMEOUT, body.collect_image(&mut response.body, sizes))
+                .await;
+        if let Some(timing) = response.timing.as_mut() {
+            timing.response_end = crate::performance::now_ms();
+            timing.encoded_body_size = body.encoded_size();
+            timing.decoded_body_size = body.decoded_size();
+        }
+        result
+            .map_err(|_| TimedFetchError::network("timed out".into(), start))?
+            .map_err(|message| TimedFetchError::network(message, start))?;
+    }
+    Ok(details)
+}
+
 async fn fetch_with_timing_into(
     request: &Request,
     policy: crate::referrer_policy::ReferrerPolicy,

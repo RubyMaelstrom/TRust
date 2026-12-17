@@ -13,7 +13,7 @@ use super::{
     Ctx, HostState, TrustJsHostTask, TrustJsPendingFetch, Value, ValueKind, host_arg_string,
 };
 use crate::http::{CredentialsMode, RequestMode};
-use crate::page_images::{ImageFailure, ImageJoin, ImageRequestKey, SharedImageFetch};
+use crate::page_images::{ImageFailure, ImageFetch, ImageJoin, ImageRequestKey};
 use crate::performance::ResourceTiming;
 use std::sync::Arc;
 
@@ -167,7 +167,7 @@ pub(super) fn document_request<'s>(
     // The element's referrer policy attribute; None (the empty string) uses the
     // Document's policy container's (Fetch #main-fetch step 7).
     referrer_policy: Option<crate::referrer_policy::ReferrerPolicy>,
-) -> Option<(SharedImageFetch, ImageJoin, tokio::runtime::Handle)> {
+) -> Option<(ImageFetch, ImageJoin, tokio::runtime::Handle)> {
     let client = super::request_context_url(ctx, context);
     let guard = super::resource_policy(ctx, context, "image", source, "");
     let restricted = super::cookie_context_for_id(ctx, context).cross_site_ancestor;
@@ -277,7 +277,7 @@ pub(super) fn document_request<'s>(
             ImageJoin::Started => ImageJoin::Joined { owner: u64::MAX },
             joined => joined,
         };
-        return Some((fetch, join, handle));
+        return Some((fetch.into(), join, handle));
     }
     let (fetch, join) = store.fetch(&handle, key, context, speculative, request, referrer_policy);
     Some((fetch, join, handle))
@@ -519,8 +519,24 @@ pub(super) fn call<'s>(
         },
     );
     let name = selected.source.clone();
+    let generation = args.get(3).and_then(Value::as_num_opt);
+    let events = events.expect("checked events");
     cache.spawn(&handle, async move {
-        let outcome = fetch.await;
+        let outcome = fetch
+            .observe(|(width, height)| {
+                if let Some(generation) = generation {
+                    let _ = events.send(TrustJsHostTask::ImageDimensions {
+                        context,
+                        id: request_id,
+                        node: id,
+                        generation,
+                        width,
+                        height,
+                        density,
+                    });
+                }
+            })
+            .await;
         let timing = request_timing(&name, Some("img"), join, context, &outcome, started);
         let result = match outcome {
             Ok(image) => {
@@ -549,14 +565,12 @@ pub(super) fn call<'s>(
             }
             Err(_) => None,
         };
-        let _ = events
-            .expect("checked events")
-            .send(TrustJsHostTask::ImageDone {
-                id: request_id,
-                result,
-                timing,
-                timing_context: context,
-            });
+        let _ = events.send(TrustJsHostTask::ImageDone {
+            id: request_id,
+            result,
+            timing,
+            timing_context: context,
+        });
     });
     Ok(promise)
 }

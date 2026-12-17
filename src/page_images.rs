@@ -162,6 +162,51 @@ pub(crate) enum ImageFailure {
 pub(crate) type ImageOutcome = Result<Arc<FetchedImage>, ImageFailure>;
 pub(crate) type SharedImageFetch = Shared<BoxFuture<'static, ImageOutcome>>;
 
+type Progress = tokio::sync::watch::Receiver<Option<(u32, u32)>>;
+
+/// The completed response is shared with painters. An element can also
+/// observe the first partial dimensions. A late joiner sees the same
+/// header as the element that started the request.
+pub(crate) struct ImageFetch {
+    response: SharedImageFetch,
+    progress: Option<Progress>,
+}
+impl From<SharedImageFetch> for ImageFetch {
+    fn from(response: SharedImageFetch) -> Self {
+        Self {
+            response,
+            progress: None,
+        }
+    }
+}
+impl std::future::IntoFuture for ImageFetch {
+    type Output = ImageOutcome;
+    type IntoFuture = SharedImageFetch;
+    fn into_future(self) -> Self::IntoFuture {
+        self.response
+    }
+}
+impl ImageFetch {
+    pub(crate) async fn observe(self, notify: impl FnOnce((u32, u32))) -> ImageOutcome {
+        let Self {
+            mut response,
+            progress,
+        } = self;
+        if let Some(mut progress) = progress {
+            tokio::select! {
+                biased;
+                result=&mut response=>return result,
+                changed=progress.changed()=> {
+                    if changed.is_ok() && let Some(size)=*progress.borrow_and_update() {
+                        notify(size);
+                    }
+                }
+            }
+        }
+        response.await
+    }
+}
+
 /// How a request was satisfied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageJoin {
@@ -191,6 +236,7 @@ struct Entry {
     speculative: bool,
     key: ImageRequestKey,
     fetch: SharedImageFetch,
+    progress: Option<Progress>,
     owner: u64,
 }
 
@@ -321,7 +367,7 @@ impl PageImages {
         speculative: bool,
         request: Request,
         policy: ReferrerPolicy,
-    ) -> (SharedImageFetch, ImageJoin) {
+    ) -> (ImageFetch, ImageJoin) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner
             .entries
@@ -330,7 +376,10 @@ impl PageImages {
         {
             entry.speculative &= speculative;
             return (
-                entry.fetch.clone(),
+                ImageFetch {
+                    response: entry.fetch.clone(),
+                    progress: entry.progress.clone(),
+                },
                 ImageJoin::Joined { owner: entry.owner },
             );
         }
@@ -338,7 +387,8 @@ impl PageImages {
             return (
                 futures::future::ready(Err(ImageFailure::Cancelled))
                     .boxed()
-                    .shared(),
+                    .shared()
+                    .into(),
                 ImageJoin::Started,
             );
         }
@@ -347,27 +397,43 @@ impl PageImages {
         let store = Arc::downgrade(&self.inner);
         let retained_key = key.clone();
         let slots = self.origin_slots(&request.url);
+        let (sizes, progress) = tokio::sync::watch::channel(None);
         let fetch = futures::future::Abortable::new(
             async move {
                 let _slot = slots.acquire_owned().await;
-                match crate::http::fetch_with_timing(&request, policy).await {
-                    Ok(details) => {
+                let result = crate::http::fetch_image_with_timing(&request, policy, sizes)
+                    .await
+                    .map(|details| {
                         let response = details.response;
-                        let image = Arc::new(FetchedImage::new(
+                        Arc::new(FetchedImage::new(
                             response.status,
                             Arc::from(response.body),
                             details.url_list,
                             response.timing,
-                        ));
-                        if let Some(store) = store.upgrade()
-                            && let Ok(mut store) = store.lock()
-                        {
-                            store.retain(retained_key, image.body.len());
-                        }
-                        Ok(image)
+                        ))
+                    })
+                    .map_err(|error| ImageFailure::Network(error.timing));
+                if let Some(store) = store.upgrade()
+                    && let Ok(mut store) = store.lock()
+                {
+                    // Late consumers of a completed request need only
+                    // the result. Do not retain the progress channel
+                    // alongside compressed images for the page lifetime.
+                    if let Some(entry) =
+                        store
+                            .entries
+                            .get_mut(&retained_key.url)
+                            .and_then(|entries| {
+                                entries.iter_mut().find(|entry| entry.key == retained_key)
+                            })
+                    {
+                        entry.progress = None;
                     }
-                    Err(error) => Err(ImageFailure::Network(error.timing)),
+                    if let Ok(image) = &result {
+                        store.retain(retained_key, image.body.len());
+                    }
                 }
+                result
             },
             registration,
         )
@@ -379,13 +445,20 @@ impl PageImages {
         inner.entries.entry(url).or_default().push(Entry {
             key,
             fetch: fetch.clone(),
+            progress: Some(progress.clone()),
             owner,
             speculative,
         });
         drop(inner);
         // Drive the fetch now; presentation consumers and the page share it.
         self.tasks.spawn(handle, fetch.clone());
-        (fetch, ImageJoin::Started)
+        (
+            ImageFetch {
+                response: fetch,
+                progress: Some(progress),
+            },
+            ImageJoin::Started,
+        )
     }
 
     pub(crate) fn standalone(mime: String, image: Arc<FetchedImage>) -> Arc<Self> {
@@ -414,6 +487,7 @@ impl PageImages {
         entries.insert(
             0,
             Entry {
+                progress: None,
                 key: key.clone(),
                 fetch,
                 owner,
@@ -460,6 +534,7 @@ impl PageImages {
         inner.publish(&key.url, &fetch);
         let url = key.url.clone();
         inner.entries.entry(url).or_default().push(Entry {
+            progress: None,
             key,
             fetch: fetch.clone(),
             owner,
@@ -487,6 +562,7 @@ impl PageImages {
         inner.publish(&key.url, &fetch);
         let url = key.url.clone();
         inner.entries.entry(url).or_default().push(Entry {
+            progress: None,
             key,
             fetch,
             owner,
