@@ -15596,7 +15596,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     function trackElementState(element) {
         const slots = internalsFor(element);
         return slots.trackState || (slots.trackState = {track: null, url: null, running: false,
-            waiting: false, fetchURL: null, generation: 0});
+            waiting: false, starting: false, pendingBlob: null, fetchURL: null, generation: 0});
     }
     function isTrackElement(node) {
         return !!node && node.nodeType === 1 && htmlElementName(node) === "track";
@@ -15730,13 +15730,26 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         }
         return state.url;
     }
+    // URL #concept-url-blob-entry and File API #blob-url-resolve. Hold
+    // the entry while a pending selection awaits a stable state. Do not
+    // pin bytes for a disabled track or reuse an entry across adoption.
+    function capturePendingTrackBlob(element, state) {
+        state.pendingBlob = null;
+        const url = trackURL(element);
+        if (!url.startsWith("blob:")) return;
+        const document = __dom_owner_document(element);
+        const entry = runInFrame(frameOwnerForNode(document) || realmRootFrame,
+            () => fetchAPI.blobURLEntry(url));
+        state.pendingBlob = {document, entry};
+    }
     // #the-track-element: the src attribute is set, changed or removed. The
     // track URL is recomputed, and the text track's list of cues emptied at
     // once, so a fetch for the previous URL can no longer add cues.
     function trackSourceChanged(element) {
         const state = trackElementState(element);
         state.url = null;
-        trackURL(element);
+        if (state.starting) capturePendingTrackBlob(element, state);
+        else trackURL(element);
         const track = trackTextTrack(element), record = trackSlots.get(track);
         forgetCurrentCues(record);
         for (const cue of record.cues) trackSlots.get(cue).track = null;
@@ -15765,8 +15778,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
         const track = trackTextTrack(element), record = trackSlots.get(track);
         state.waiting = false;
         state.starting = true;
+        capturePendingTrackBlob(element, state);
         imageMicrotask(function () {
             state.starting = false;
+            const pendingBlob = state.pendingBlob;
+            state.pendingBlob = null;
             setTrackReadiness(track, record, "loading");
             const url = trackURL(element);
             const parent = element.parentNode;
@@ -15786,7 +15802,7 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
                 __queue_dom_task(function () { if (state.generation === generation) fail(); });
                 return;
             }
-            fetchTextTrack(element, url, cors, function (bytes) {
+            fetchTextTrack(element, url, cors, pendingBlob, function (bytes) {
                 __queue_dom_task(function () {
                     // An aborted fetch discards its pending tasks.
                     if (state.generation !== generation) return;
@@ -15848,10 +15864,11 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
     // client is the track element's node document's settings object. A
     // network error or an error status fails the load; `deliver` receives
     // the response body's bytes, or null.
-    function fetchTextTrack(element, url, cors, deliver) {
+    function fetchTextTrack(element, url, cors, pendingBlob, deliver) {
+        const document = __dom_owner_document(element);
         // Local schemes do not enter the HTTP host. URL-based track
         // loads are governed by media-src, independently of connect-src.
-        if (!/^(?:https?|file):/i.test(url) && localMediaBlocked(element.ownerDocument, url)) {
+        if (!/^(?:https?|file):/i.test(url) && localMediaBlocked(document, url)) {
             deliver(null);
             return;
         }
@@ -15859,8 +15876,9 @@ globalThis.__engine_global_names = Object.getOwnPropertyNames(globalThis);
             mode: cors === "No CORS" ? "same-origin" : "cors",
             credentials: cors === "Anonymous" ? "same-origin" : "include",
             destination: "track", initiatorType: "track"};
+        if (pendingBlob && pendingBlob.document === document) fields.blobURLEntry = pendingBlob.entry;
         try {
-            runInFrame(frameOwnerForNode(element.ownerDocument) || realmRootFrame, function () {
+            runInFrame(frameOwnerForNode(document) || realmRootFrame, function () {
                 fetchAPI.fetchForXHR(fields, function (response) {
                     if (response.type === "error" || response.status < 200 || response.status > 299) {
                         deliver(null);

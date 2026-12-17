@@ -1261,6 +1261,46 @@ fn an_element_rerouted_into_web_audio_is_heard_in_the_graph() {
 }
 
 #[test]
+fn text_track_pending_blob_survives_revocation_and_tracks_replacement() {
+    let runtime = runtime();
+    let (mut engine, mut tasks) = page(&runtime, "https://example.com/test");
+    eval(
+        &mut engine,
+        r#"
+        const video = document.createElement("video");
+        const source = label => URL.createObjectURL(new Blob(
+            ["WEBVTT\n\n00:00.000 --> 00:02.000\n" + label + "\n"], {type:"text/vtt"}));
+        function make(label, early, replace) {
+            const el = document.createElement("track");
+            const url = source(label);
+            if (early) URL.revokeObjectURL(url);
+            el.src = url + '#fragment';
+            el.onload = () => log.push(el.track.cues[0].text);
+            el.onerror = () => log.push("error:" + label);
+            video.append(el);
+            el.track.mode = "hidden";
+            if (replace) {
+                const next = source("replacement");
+                el.src = next;
+                URL.revokeObjectURL(next);
+            }
+            URL.revokeObjectURL(url);
+        }
+        make("first", false, false);
+        make("expired", true, false);
+        make("superseded", false, true);
+    "#,
+        "track URL selection",
+    )
+    .unwrap();
+    run_until(&runtime, &mut engine, &mut tasks, "log.length === 3");
+    assert_eq!(
+        string_value(&mut engine, "log.sort().join()"),
+        "error:expired,first,replacement"
+    );
+}
+
+#[test]
 fn text_track_cue_events_follow_playback_seeks_and_live_edits() {
     let runtime = runtime();
     let base = serve(&runtime);
