@@ -404,7 +404,7 @@ fn reserve_local(
         .reserve_client_with_origin(storage_key(&origin, cookies), url, origin.clone(), false)
         .ok()?;
     client.set_secure_context(parent.client().secure_context());
-    client.set_embedder_policy(parent.client().embedder_policy());
+    client.inherit_reporting(&parent.client());
     client.set_local_file_access(local_file_access);
     if origin.is_tuple() && origin == parent.client().origin() {
         client.inherit_controller(&parent.client());
@@ -682,7 +682,18 @@ async fn fetch_frame(source: Source, parent: &Pending) -> (usize, FrameDocument)
                 };
                 if !matches!(response.status, 204 | 205)
                     && !crate::download::response_is_attachment(response)
-                    && embedding::allows(&response.headers, &destination, &parent.origins)
+                    && embedding::allows_navigation(
+                        &response.headers,
+                        &destination,
+                        &parent.origins,
+                        || {
+                            super::cross_origin::permits_document(
+                                parent.owner.as_ref().map(|d| d.client()).as_ref(),
+                                response,
+                                details.url_list.first().unwrap_or(&response.url),
+                            )
+                        },
+                    )
                     && (media.eq_ignore_ascii_case("text/html")
                         || media.eq_ignore_ascii_case("application/xhtml+xml"))
                 {

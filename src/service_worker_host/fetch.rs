@@ -119,7 +119,7 @@ impl Context {
     /// Preserve the creation URL's referrer and navigation cookie flags.
     pub(crate) fn apply_client_origin(&self, request: &mut Request) {
         if let Some(client) = self.client.as_ref() {
-            request.web.embedder_policy = client.embedder_policy();
+            (request.web.embedder_policy, request.web.reporter) = client.reporting();
         }
         let creation = request
             .timing_client

@@ -314,7 +314,7 @@ pub(super) fn child_document(
     };
     client.set_secure_context(secure);
     if !navigation {
-        client.set_embedder_policy(owner.client().embedder_policy());
+        client.inherit_reporting(&owner.client());
     }
     client.set_local_file_access(local_file_access_for_context(state, context));
     if !navigation && client.origin().is_tuple() && client.origin() == owner.client().origin() {
@@ -790,6 +790,8 @@ impl Profile {
             script_blob: None,
             local_policies: Vec::new(),
             owner_embedder: Default::default(),
+            owner_reporter: None,
+            local_reporting: None,
             local_embedder: Default::default(),
             blobs: self.blobs.clone(),
             referrer_source: Some(version.environment.client.clone()),
@@ -1494,14 +1496,14 @@ fn initial_navigation<'s>(
         {
             client.inherit_controller(&creator);
         }
-        if inherited {
-            let embedder = source.as_ref().map_or_else(
-                || environment_embedder_policy(state, parent),
-                |s| s.embedder_policy,
-            );
-            client.set_embedder_policy(embedder);
-        }
         client.set_document_url(url.clone());
+        if inherited {
+            if let Some(source) = &source {
+                client.set_embedder_policy(source.embedder_policy);
+            } else if let Some(creator) = client_for_context(state, parent) {
+                client.inherit_reporting(&creator);
+            }
+        }
         client.set_local_file_access(local_file_access_for_context(state, context));
         let partition = cookies.storage_partition();
         client.set_storage_key(if !origin.is_tuple() || partition == "null" {
@@ -2293,6 +2295,27 @@ pub(super) fn dispatch_notice(
     context: u64,
     notice: Notice,
 ) -> Result<(), String> {
+    if matches!(&notice, Notice::Reports) {
+        if let Some(client) = engine
+            .host::<HostState>()
+            .and_then(|s| client_for_context(s, context))
+        {
+            // #notify-observers only enqueues callbacks, so a batch of
+            // consecutive native reports cannot reenter author script.
+            for report in client.take_reports() {
+                deliver(
+                    engine,
+                    context,
+                    "reportingNotification",
+                    &[
+                        TrustValue::from_text(report.category),
+                        TrustValue::from_text(report.json),
+                    ],
+                )?;
+            }
+        }
+        return Ok(());
+    }
     if matches!(&notice, Notice::FocusWindow) {
         return run_in_context_realm(engine, context, "service-worker window focus", |cx| {
             let action = cx.str("focus");

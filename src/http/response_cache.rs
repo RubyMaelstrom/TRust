@@ -826,14 +826,16 @@ mod tests {
             &cached,
             true,
             crate::http::cross_origin::EmbedderPolicy::UnsafeNone,
-            false
+            false,
+            None,
         ));
         assert!(crate::http::cross_origin::permits_subresource(
             &other,
             &cached,
             false,
             crate::http::cross_origin::EmbedderPolicy::UnsafeNone,
-            false
+            false,
+            None,
         ));
     }
 

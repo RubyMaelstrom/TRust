@@ -36,6 +36,7 @@ pub(crate) mod embedding;
 pub(crate) mod frames;
 pub(crate) mod navigation_stream;
 pub(crate) mod opener;
+pub(crate) mod reporting;
 pub(crate) mod response_cache;
 pub(crate) mod sandbox;
 pub(crate) mod script_policy;
@@ -387,6 +388,7 @@ pub(crate) struct WebRequestOptions {
     pub replaces_client_id: String,
     pub response_body: ResponseBodyPolicy,
     pub embedder_policy: cross_origin::EmbedderPolicy,
+    pub reporter: Option<reporting::Reporter>,
     /// A distinct client from the initiator, only for navigations inside
     /// an enforcing parent. Keep ordinary subresource requests small.
     pub container: Option<Box<cross_origin::Container>>,
@@ -442,6 +444,7 @@ impl Default for WebRequestOptions {
             replaces_client_id: String::new(),
             response_body: ResponseBodyPolicy::default(),
             embedder_policy: Default::default(),
+            reporter: None,
             container: None,
             omit_no_cors_credentials: false,
         }
@@ -664,6 +667,15 @@ pub(crate) struct FetchMetadata {
 }
 
 impl Request {
+    /// Fetch #concept-request-destination. Only the wire-level
+    /// Sec-Fetch-Dest field uses the token "empty" for an empty string.
+    fn destination(&self) -> &'static str {
+        match self.fetch_metadata.map(|m| m.destination) {
+            None | Some("empty") => "",
+            Some(value) => value,
+        }
+    }
+
     fn response_body_policy(&self) -> ResponseBodyPolicy {
         match self.web.response_body {
             ResponseBodyPolicy::OmitNavigationDownload
@@ -3657,6 +3669,20 @@ async fn fetch_redirecting_inner(
             mode,
             cross_origin_response,
         );
+        // An upload has no document client. Retain the same local
+        // network and tracking protections across report redirects.
+        if request.destination() == "report"
+            && request.fetch_policy.as_ref().is_some_and(|p| {
+                !matches!(request.url.scheme(), "http" | "https")
+                    || !potentially_trustworthy(&request.url)
+                    || !subresource_allowed(&p.origin, &request.url)
+            })
+        {
+            return Err(TimedFetchError::network(
+                "Reporting endpoint not permitted".into(),
+                navigation_start,
+            ));
+        }
         // Fetch #main-fetch checks CSP before the cache, service worker
         // or network on each hop. Redirect targets ignore only the path.
         if request
@@ -3810,6 +3836,16 @@ async fn fetch_redirecting_inner(
                 mode == "no-cors" && cross_origin_response,
                 request.web.embedder_policy,
                 credentials_included(&request),
+                request
+                    .web
+                    .reporter
+                    .as_ref()
+                    .map(|reporter| cross_origin::Violation {
+                        reporter,
+                        first: &url_list[0],
+                        destination: request.destination(),
+                        navigation: false,
+                    }),
             ) {
                 return Err(TimedFetchError::network(
                     "Response blocked by Cross-Origin-Resource-Policy".into(),
@@ -3817,12 +3853,9 @@ async fn fetch_redirecting_inner(
                 ));
             }
         }
-        if request
-            .web
-            .container
-            .as_ref()
-            .is_some_and(|container| !container.permits_response(&response))
-        {
+        if request.web.container.as_ref().is_some_and(|container| {
+            !container.permits_response(&response, &url_list[0], request.destination())
+        }) {
             return Err(TimedFetchError::network(
                 "Frame navigation blocked by Cross-Origin-Resource-Policy".into(),
                 navigation_start,
@@ -3862,17 +3895,6 @@ async fn fetch_redirecting_inner(
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case("location"))
         {
-            if request
-                .web
-                .container
-                .as_ref()
-                .is_some_and(|container| !container.permits_document(&response))
-            {
-                return Err(TimedFetchError::network(
-                    "Frame navigation blocked by Cross-Origin-Embedder-Policy".into(),
-                    navigation_start,
-                ));
-            }
             let mut response = response;
             // Fetch #main-fetch, CSP3 #should-block-response. A service
             // worker can supply a different response URL without an HTTP
@@ -3980,10 +4002,11 @@ async fn fetch_redirecting_inner(
                 if mode == "navigate" {
                     client.client().set_document_origin(response.url.origin());
                     let environment = client.client();
-                    environment.set_embedder_policy(cross_origin::EmbedderPolicy::obtain(
+                    environment.configure_reporting(
+                        &response.url,
                         &response.headers,
                         environment.secure_context(),
-                    ));
+                    );
                     // Admit only a known native top-level environment. An
                     // inert nested sheet can have a synthesized cookie client
                     // before its frame is attached and must not pick a cache
@@ -8360,10 +8383,7 @@ async fn execute_js_with_presentation(
         );
         if let Some(document) = &response.service_client {
             let client = document.client();
-            client.set_embedder_policy(cross_origin::EmbedderPolicy::obtain(
-                &response.headers,
-                client.secure_context(),
-            ));
+            client.configure_reporting(&response.url, &response.headers, client.secure_context());
         }
     }
     if let Some(blank) = history.as_ref().and_then(|h| h.blank(&response.url)) {

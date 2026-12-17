@@ -3,7 +3,9 @@
 //! the response consumer, including for cache hits and service worker
 //! responses. The HTTP cache can keep an otherwise usable response.
 
+use super::reporting::Reporter;
 use super::{Response, header_list_get, same_origin, site_domain};
+use std::sync::Arc;
 use url::{Host, Url};
 
 /// HTML #obtain-an-embedder-policy. Only the enforced value is used
@@ -29,10 +31,18 @@ pub(super) fn token(headers: &[(String, String)], name: &str) -> Option<sfv::Ite
 
 impl EmbedderPolicy {
     pub(crate) fn obtain(headers: &[(String, String)], secure: bool) -> Self {
+        Self::from_header(headers, "cross-origin-embedder-policy", secure)
+    }
+
+    pub(crate) fn report_only(headers: &[(String, String)], secure: bool) -> Self {
+        Self::from_header(headers, "cross-origin-embedder-policy-report-only", secure)
+    }
+
+    fn from_header(headers: &[(String, String)], name: &str, secure: bool) -> Self {
         if !secure {
             return Self::UnsafeNone;
         }
-        match token(headers, "cross-origin-embedder-policy")
+        match token(headers, name)
             .as_ref()
             .and_then(|item| item.bare_item.as_token())
             .map(|t| t.as_str())
@@ -84,45 +94,83 @@ impl EmbedderPolicy {
 pub(crate) struct Container {
     origin: Url,
     policy: EmbedderPolicy,
-    secure: bool,
+    reporter: Option<Reporter>,
 }
 
 impl Container {
     pub(crate) fn snapshot(
-        client: &crate::service_worker::Client,
+        client: &Arc<crate::service_worker::Client>,
         origin: &Url,
     ) -> Option<Box<Self>> {
-        let policy = client.embedder_policy();
-        policy.compatible().then(|| {
+        let (policy, reporter) = client.reporting();
+        (policy.compatible() || reporter.is_some()).then(|| {
             Box::new(Self {
                 origin: origin.clone(),
                 policy,
-                secure: client.secure_context(),
+                reporter,
             })
         })
     }
 
-    pub(super) fn permits_response(&self, response: &Response) -> bool {
+    pub(super) fn permits_response(
+        &self,
+        response: &Response,
+        first: &Url,
+        destination: &str,
+    ) -> bool {
         !matches!(response.url.scheme(), "http" | "https")
-            || permits(
+            || check(
                 &self.origin,
                 &response.url,
                 &response.headers,
                 self.policy,
                 true,
+                self.reporter.as_ref().map(|reporter| Violation {
+                    reporter,
+                    first,
+                    destination,
+                    navigation: true,
+                }),
             )
     }
+}
 
-    /// HTML #check-a-navigation-response's-adherence-to-its-embedder-policy.
-    pub(super) fn permits_document(&self, response: &Response) -> bool {
-        matches!(response.status, 204 | 205)
-            || crate::download::response_is_attachment(response)
-            || EmbedderPolicy::obtain(
-                &response.headers,
-                self.secure && super::potentially_trustworthy(&response.url),
-            )
-            .compatible()
+/// HTML #check-a-navigation-response's-adherence-to-its-embedder-policy.
+/// Run after CSP and before X-Frame-Options, using the container's
+/// settings. CORP has already been checked on each hop.
+pub(crate) fn permits_document(
+    owner: Option<&Arc<crate::service_worker::Client>>,
+    response: &Response,
+    first: &Url,
+) -> bool {
+    let Some(client) = owner else { return true };
+    let (policy, reporter) = client.reporting();
+    if !policy.compatible() && reporter.is_none() {
+        return true;
     }
+    let compatible = EmbedderPolicy::obtain(
+        &response.headers,
+        client.secure_context() && super::potentially_trustworthy(&response.url),
+    )
+    .compatible();
+    compatible || permits_inheritance(policy, reporter.as_ref(), "navigation", first)
+}
+
+pub(crate) fn permits_inheritance(
+    policy: EmbedderPolicy,
+    reporter: Option<&Reporter>,
+    kind: &'static str,
+    first: &Url,
+) -> bool {
+    if let Some(reporter) = reporter {
+        if reporter.source.report_only.compatible() {
+            reporter.coep(kind, first, None, true);
+        }
+        if policy.compatible() {
+            reporter.coep(kind, first, None, false);
+        }
+    }
+    !policy.compatible()
 }
 
 pub(super) fn same_site_hosts<S: AsRef<str> + PartialEq>(a: &Host<S>, b: &Host<S>) -> bool {
@@ -130,6 +178,14 @@ pub(super) fn same_site_hosts<S: AsRef<str> + PartialEq>(a: &Host<S>, b: &Host<S
         (Host::Domain(a), Host::Domain(b)) => site_domain(a.as_ref()) == site_domain(b.as_ref()),
         _ => a == b,
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Violation<'a> {
+    pub reporter: &'a Reporter,
+    pub first: &'a Url,
+    pub destination: &'a str,
+    pub navigation: bool,
 }
 
 /// Fetch #http-fetch. An intercepted response can be opaque even if
@@ -141,6 +197,7 @@ pub(super) fn permits_subresource(
     opaque: bool,
     embedder: EmbedderPolicy,
     credentials: bool,
+    reporting: Option<Violation<'_>>,
 ) -> bool {
     let internal = response.internal.as_deref();
     if !opaque && internal.is_none_or(|i| i.kind != "opaque") {
@@ -149,14 +206,20 @@ pub(super) fn permits_subresource(
     if let Some(inner) = internal {
         // The intercepted request might be same-origin and credentialed
         // even though the worker fetched this response without credentials.
-        return permits_internal(client, inner, embedder);
+        return permits_internal(
+            client,
+            inner,
+            embedder,
+            reporting.map(|v| (v.reporter, v.destination)),
+        );
     }
-    permits(
+    check(
         client,
         &response.url,
         &response.headers,
         embedder,
         credentials,
+        reporting,
     )
 }
 
@@ -164,28 +227,37 @@ pub(crate) fn permits_internal(
     client: &Url,
     response: &super::InternalResponse,
     embedder: EmbedderPolicy,
+    reporting: Option<(&Reporter, &str)>,
 ) -> bool {
     response.url_list.last().is_some_and(|target| {
-        permits(
+        check(
             client,
             target,
             &response.headers,
             embedder,
             response.request_includes_credentials,
+            reporting.map(|(reporter, destination)| Violation {
+                reporter,
+                first: &response.url_list[0],
+                destination,
+                navigation: false,
+            }),
         )
     })
 }
 
-fn permits(
+fn check(
     client: &Url,
     target: &Url,
     headers: &[(String, String)],
     embedder: EmbedderPolicy,
     credentials_or_navigation: bool,
+    reporting: Option<Violation<'_>>,
 ) -> bool {
     // This is a case-sensitive field value, not a token list or a
     // structured field. Duplicate lines combine into an invalid value.
-    match header_list_get(headers, "cross-origin-resource-policy").as_deref() {
+    let field = header_list_get(headers, "cross-origin-resource-policy");
+    let permits = |embedder| match field.as_deref() {
         Some("same-origin") => same_origin(client, target),
         Some("same-site") => {
             // The comparison is schemeless, except that an insecure
@@ -203,13 +275,45 @@ fn permits(
             same_origin(client, target)
         }
         _ => true,
+    };
+    let Some(report) = reporting else {
+        return permits(embedder);
+    };
+    // Fetch #cross-origin-resource-policy-check. A pre-existing CORP
+    // refusal is not attributed to COEP. For navigations unsafe-none
+    // succeeds without considering even explicit CORP headers.
+    if !report.navigation && !permits(EmbedderPolicy::UnsafeNone) {
+        return false;
     }
+    let reporting_policy = report.reporter.source.report_only;
+    if reporting_policy.compatible() && !permits(reporting_policy) {
+        report
+            .reporter
+            .coep("corp", report.first, Some(report.destination), true);
+    }
+    if !embedder.compatible() || permits(embedder) {
+        return true;
+    }
+    report
+        .reporter
+        .coep("corp", report.first, Some(report.destination), false);
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::{Request, fetch_script, referer_server::Server, set_fetch_metadata};
+
+    fn permits(
+        client: &Url,
+        target: &Url,
+        headers: &[(String, String)],
+        policy: EmbedderPolicy,
+        credentials: bool,
+    ) -> bool {
+        check(client, target, headers, policy, credentials, None)
+    }
 
     fn without_embedder(client: &Url, target: &Url, headers: &[(String, String)]) -> bool {
         permits(client, target, headers, EmbedderPolicy::UnsafeNone, false)
@@ -350,20 +454,24 @@ mod tests {
             &reply,
             false,
             EmbedderPolicy::UnsafeNone,
-            false
+            false,
+            None
         ));
         let internal = reply.internal.as_mut().unwrap();
         internal.headers.clear();
         let policy = EmbedderPolicy::Credentialless;
-        assert!(!permits_internal(&client, internal, policy));
+        assert!(!permits_internal(&client, internal, policy, None));
         internal.request_includes_credentials = false;
-        assert!(permits_internal(&client, internal, policy));
+        assert!(permits_internal(&client, internal, policy, None));
         assert!(!permits_internal(
             &client,
             internal,
-            EmbedderPolicy::RequireCorp
+            EmbedderPolicy::RequireCorp,
+            None
         ));
-        assert!(permits_subresource(&client, &reply, false, policy, true));
+        assert!(permits_subresource(
+            &client, &reply, false, policy, true, None
+        ));
     }
 
     #[tokio::test]

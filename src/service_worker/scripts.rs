@@ -64,6 +64,14 @@ impl Script {
     pub(crate) fn embedder_policy(&self) -> crate::http::cross_origin::EmbedderPolicy {
         crate::http::cross_origin::EmbedderPolicy::obtain(&self.headers, true)
     }
+    pub(crate) fn reporting(&self) -> Option<Arc<crate::http::reporting::Source>> {
+        crate::http::reporting::Source::from_response(
+            &self.url,
+            &self.headers,
+            true,
+            self.embedder_policy(),
+        )
+    }
     pub(crate) fn referrer_policy(&self) -> Option<ReferrerPolicy> {
         ReferrerPolicy::from_headers(&self.headers)
     }

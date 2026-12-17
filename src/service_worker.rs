@@ -359,6 +359,9 @@ impl Drop for EventLease {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum Notice {
+    /// Only a wake-up. The client owns the bounded reports and the
+    /// receiving realm must still have the same environment.
+    Reports,
     WindowAction {
         #[serde(skip)]
         action: Arc<WindowAction>,
@@ -499,6 +502,9 @@ struct Controller {
 
 struct ClientState {
     embedder_policy: crate::http::cross_origin::EmbedderPolicy,
+    reporting: Option<Arc<crate::http::reporting::Source>>,
+    reports: VecDeque<crate::http::reporting::Notification>,
+    report_bytes: usize,
     document_url: Option<Url>,
     document_origin: Option<url::Origin>,
     storage_key: Option<String>,
@@ -793,7 +799,7 @@ impl DocumentClient {
         let navigation = secure && matches!(url.scheme(), "http" | "https");
         let client = registry.reserve_client_with_origin(key, url, origin, navigation)?;
         if !navigation {
-            client.set_embedder_policy(parent.embedder_policy());
+            client.inherit_reporting(&parent);
         }
         client.set_secure_context(secure);
         client.set_local_file_access(local_file_access);
@@ -955,6 +961,7 @@ impl Client {
                     source_state.local_file_access,
                     source_state.http_cache_reload,
                     source_state.embedder_policy,
+                    source_state.reporting.clone(),
                 )
             });
             drop(source_state);
@@ -970,6 +977,7 @@ impl Client {
                     local_file_access,
                     cache_reload,
                     embedder_policy,
+                    reporting,
                 )) = document
                 {
                     state.document_url = Some(url);
@@ -979,6 +987,9 @@ impl Client {
                     state.local_file_access = local_file_access;
                     state.http_cache_reload = cache_reload;
                     state.embedder_policy = embedder_policy;
+                    state.reporting = reporting;
+                    state.reports.clear();
+                    state.report_bytes = 0;
                     state.execution_ready = false;
                 }
                 std::mem::replace(&mut state.controller, controller)
@@ -1127,7 +1138,115 @@ impl Client {
     }
 
     pub(crate) fn set_embedder_policy(&self, policy: crate::http::cross_origin::EmbedderPolicy) {
-        self.state.lock().unwrap().embedder_policy = policy;
+        let url = self.url();
+        let mut state = self.state.lock().unwrap();
+        state.embedder_policy = policy;
+        state.reporting =
+            crate::http::reporting::Source::for_document(&url, policy, Default::default());
+        state.reports.clear();
+        state.report_bytes = 0;
+    }
+
+    pub(crate) fn configure_reporting(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        secure: bool,
+    ) {
+        use crate::http::cross_origin::EmbedderPolicy;
+        let policy = EmbedderPolicy::obtain(headers, secure);
+        self.install_reporting(
+            policy,
+            crate::http::reporting::Source::from_response(url, headers, secure, policy),
+        );
+    }
+
+    pub(crate) fn inherit_reporting(&self, parent: &Client) {
+        let (policy, source) = parent.embedder_settings();
+        let url = self.url();
+        self.install_reporting(
+            policy,
+            crate::http::reporting::Source::local(&url, policy, source.as_deref()),
+        );
+    }
+
+    pub(crate) fn install_reporting(
+        &self,
+        policy: crate::http::cross_origin::EmbedderPolicy,
+        source: Option<Arc<crate::http::reporting::Source>>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.embedder_policy = policy;
+        state.reporting = source;
+        state.reports.clear();
+        state.report_bytes = 0;
+    }
+
+    fn embedder_settings(
+        &self,
+    ) -> (
+        crate::http::cross_origin::EmbedderPolicy,
+        Option<Arc<crate::http::reporting::Source>>,
+    ) {
+        let state = self.state.lock().unwrap();
+        (state.embedder_policy, state.reporting.clone())
+    }
+
+    pub(crate) fn checks_embedder(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.embedder_policy.compatible() || state.reporting.is_some()
+    }
+
+    pub(crate) fn reporting(
+        self: &Arc<Self>,
+    ) -> (
+        crate::http::cross_origin::EmbedderPolicy,
+        Option<crate::http::reporting::Reporter>,
+    ) {
+        let (policy, source) = self.embedder_settings();
+        (
+            policy,
+            source.map(|source| crate::http::reporting::Reporter {
+                source,
+                client: Arc::downgrade(self),
+            }),
+        )
+    }
+
+    pub(crate) fn report(&self, report: crate::http::reporting::Notification) -> bool {
+        let notify = {
+            let mut state = self.state.lock().unwrap();
+            if state.discarded
+                || !state
+                    .reporting
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &report.source))
+            {
+                return false;
+            }
+            let first = state.reports.is_empty();
+            // Bound work before the actor gets a chance to drain the
+            // native queue. The observer's replay buffer is separate.
+            const MAX_REPORT_BYTES: usize = 2 * 1024 * 1024;
+            if state.reports.len() >= 1024
+                || report.json.len() > MAX_REPORT_BYTES.saturating_sub(state.report_bytes)
+            {
+                return false;
+            }
+            state.report_bytes += report.json.len();
+            state.reports.push_back(report);
+            first.then(|| state.notify.clone()).flatten()
+        };
+        if let Some(notify) = notify {
+            notify(Notice::Reports);
+        }
+        true
+    }
+
+    pub(crate) fn take_reports(&self) -> VecDeque<crate::http::reporting::Notification> {
+        let mut state = self.state.lock().unwrap();
+        state.report_bytes = 0;
+        std::mem::take(&mut state.reports)
     }
 
     pub(crate) fn secure_context(&self) -> bool {
@@ -1234,7 +1353,11 @@ impl Client {
                 }
                 if !state.pending_focus && state.window_actions.is_empty() {
                     state.notify = Some(notify.clone());
+                    let reports = !state.reports.is_empty();
                     drop(state);
+                    if reports {
+                        notify(Notice::Reports);
+                    }
                     self.ready.notify_waiters();
                     return attachment;
                 }
@@ -1672,6 +1795,9 @@ impl Registry {
             registry: Arc::downgrade(self),
             state: Mutex::new(ClientState {
                 embedder_policy: Default::default(),
+                reporting: None,
+                reports: VecDeque::new(),
+                report_bytes: 0,
                 document_url: None,
                 document_origin: None,
                 storage_key: None,
@@ -2244,6 +2370,52 @@ mod tests {
             ),
             actions,
         )
+    }
+
+    #[test]
+    fn reporting_observer_cannot_cross_initial_navigation_and_preserves_response_privacy() {
+        let (registry, _) = registry();
+        let reserve = |path: &str| {
+            let url = Url::parse(&format!("https://example.test/{path}#fragment")).unwrap();
+            registry
+                .reserve_client("https://example.test".to_owned(), url, false)
+                .unwrap()
+        };
+        let source = reserve("original");
+        let replacement = reserve("replacement");
+        let headers = [
+            ("cross-origin-embedder-policy".into(), "require-corp".into()),
+            (
+                "cross-origin-embedder-policy-report-only".into(),
+                "credentialless".into(),
+            ),
+        ];
+        for client in [&source, &replacement] {
+            client.configure_reporting(&client.url, &headers, true);
+        }
+        let resource = Url::parse("https://a:b@other.test/original#fragment").unwrap();
+        let old = source.reporting().1.unwrap();
+        old.coep("corp", &resource, Some("image"), true);
+        source.adopt_initial_navigation(&replacement);
+        old.coep("corp", &resource, Some("image"), false);
+        assert!(source.take_reports().is_empty());
+        let reporter = source.reporting().1.unwrap();
+        reporter.coep("corp", &resource, Some("image"), false);
+        let notifications = source.take_reports();
+        assert_eq!(notifications.len(), 1);
+        let report: serde_json::Value = serde_json::from_str(&notifications[0].json).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "body":{"type":"corp","destination":"image","blockedURL":"https://other.test/original","disposition":"enforce"},
+                "type":"coep","url":"https://example.test/replacement"
+            })
+        );
+        assert!(replacement.take_reports().is_empty());
+        assert_eq!(
+            reporter.source.report_only,
+            crate::http::cross_origin::EmbedderPolicy::Credentialless
+        );
     }
 
     fn install(

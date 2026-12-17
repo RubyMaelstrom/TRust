@@ -8,13 +8,19 @@ use url::{Host, Origin};
 
 /// Only enforced response headers participate. A meta element cannot
 /// supply frame-ancestors, and default-src is not a fallback for it.
-pub(crate) fn allows(
+#[cfg(test)]
+fn allows(headers: &[(String, String)], destination: &Origin, ancestors: &[Origin]) -> bool {
+    allows_navigation(headers, destination, ancestors, || true)
+}
+
+pub(crate) fn allows_navigation(
     headers: &[(String, String)],
     destination: &Origin,
     ancestors: &[Origin],
+    check_embedder: impl FnOnce() -> bool,
 ) -> bool {
     if ancestors.is_empty() {
-        return true;
+        return check_embedder();
     }
     let mut enforced = false;
     for (_, value) in headers
@@ -41,6 +47,12 @@ pub(crate) fn allows(
                 break; // Only the first instance in this policy participates.
             }
         }
+    }
+    // HTML #process-a-navigate-response checks CSP before COEP,
+    // then X-Frame-Options. In particular no inheritance report is
+    // queued when an ancestor directive already denied the document.
+    if !check_embedder() {
+        return false;
     }
     if enforced {
         return true;

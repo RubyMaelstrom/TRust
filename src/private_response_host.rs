@@ -313,10 +313,13 @@ pub(super) fn operation<'s>(
             }
             let state = ctx.host_mut::<HostState>().expect("private response host");
             let client = request_origin_for_context(state, context, &creation);
+            let reporter = service_worker_host::client_for_context(state, context)
+                .and_then(|client| client.reporting().1);
             crate::http::cross_origin::permits_internal(
                 &client,
                 &p.internal,
                 environment_embedder_policy(state, context),
+                reporter.as_ref().map(|reporter| (reporter, "")),
             )
         });
         return Ok(Value::Bool(allowed));

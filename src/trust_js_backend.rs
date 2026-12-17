@@ -1230,6 +1230,8 @@ struct TrustJsWorkerLaunch {
     script_blob: Option<Arc<crate::blob_url_store::BlobUrlEntry>>,
     local_policies: Vec<crate::http::embedding::ContentPolicy>,
     owner_embedder: EmbedderPolicy,
+    owner_reporter: Option<crate::http::reporting::Reporter>,
+    local_reporting: Option<Arc<crate::http::reporting::Source>>,
     local_embedder: EmbedderPolicy,
     /// The page's blob URL store, shared with the worker.
     blobs: crate::js::BlobMap,
@@ -2368,7 +2370,7 @@ impl HostState {
             worker.embedder_policy = script.embedder_policy;
         }
         if let Some(client) = service_worker_host::client_for_context(self, self.top_context) {
-            client.set_embedder_policy(script.embedder_policy);
+            client.install_reporting(script.embedder_policy, script.reporting.clone());
         }
         if !script.content_policies.is_empty() {
             let mut dom = self.dom.borrow_mut();
@@ -25480,6 +25482,11 @@ fn request_web_options<'s>(
     };
     crate::http::WebRequestOptions {
         request_policy,
+        reporter: ctx
+            .host::<HostState>()
+            .filter(|state| state.worker_self.is_some())
+            .and_then(|state| service_worker_host::client_for_context(state, state.top_context))
+            .and_then(|client| client.reporting().1),
         embedder_policy: ctx
             .host::<HostState>()
             .and_then(|s| s.worker_self.as_ref())
@@ -25774,7 +25781,7 @@ fn prepare_navigation_fetch<'s>(ctx: &mut Ctx<'s>, args: &[Value<'s>]) -> Option
     if let Some(parent) =
         node.and_then(|node| node_window_context(state, &state.dom.borrow(), node))
         && let Some(owner) = service_worker_host::client_for_context(state, parent)
-        && owner.embedder_policy().compatible()
+        && owner.checks_embedder()
     {
         let source = request_origin_for_context(state, parent, &client);
         request.web.container = crate::http::cross_origin::Container::snapshot(&owner, &source);
@@ -25982,12 +25989,16 @@ fn navigation_result_value<'s>(
     // HTML #process-a-navigate-response. Apply restrictions to navigable
     // documents before exposing the response to the child realm. A raster
     // object is an image, not a navigation.
-    if let Some(container) = node
-        && details.response.headers.iter().any(|(k, _)| {
-            k.eq_ignore_ascii_case("content-security-policy")
-                || k.eq_ignore_ascii_case("x-frame-options")
-        })
-    {
+    if let Some(container) = node {
+        let owner = ctx.host::<HostState>().and_then(|state| {
+            let parent = node_window_context(state, &state.dom.borrow(), container)?;
+            service_worker_host::client_for_context(state, parent)
+        });
+        let check_headers = owner.as_ref().is_some_and(|owner| owner.checks_embedder())
+            || details.response.headers.iter().any(|(k, _)| {
+                k.eq_ignore_ascii_case("content-security-policy")
+                    || k.eq_ignore_ascii_case("x-frame-options")
+            });
         let media = details
             .response
             .content_type
@@ -25999,7 +26010,10 @@ fn navigation_result_value<'s>(
         let image = destination == "object"
             && media.starts_with("image/")
             && !crate::js::is_xml_mime_type(&media);
-        if !image && let Some(state) = ctx.host_mut::<HostState>() {
+        if check_headers
+            && !image
+            && let Some(state) = ctx.host_mut::<HostState>()
+        {
             let (mut context, sandboxed) = {
                 let dom = state.dom.borrow();
                 let Some(context) = node_window_context(state, &dom, container) else {
@@ -26030,7 +26044,18 @@ fn navigation_result_value<'s>(
                     |doc| doc.client().origin(),
                 )
             };
-            if !crate::http::embedding::allows(&details.response.headers, &origin, &ancestors) {
+            if !crate::http::embedding::allows_navigation(
+                &details.response.headers,
+                &origin,
+                &ancestors,
+                || {
+                    crate::http::cross_origin::permits_document(
+                        owner.as_ref(),
+                        &details.response,
+                        details.url_list.first().unwrap_or(&details.response.url),
+                    )
+                },
+            ) {
                 crate::http::settle_aborted_navigation(&mut details.response, None);
                 return Ok(Value::Null);
             }
@@ -30932,12 +30957,22 @@ fn host_worker_spawn<'s>(
     // inherits the owning environment. A blob: worker inherits the
     // environment that created the entry, possibly a different one.
     let owner_embedder = environment_embedder_policy(state, context);
-    let (script_blob, local_policies, local_embedder) = match resolved_blob {
-        Some((entry, policies, policy)) => (Some(entry), policies, policy),
-        None if script_url.scheme() == "data" => {
-            (None, environment_policies(state, context), owner_embedder)
-        }
-        None => (None, Vec::new(), Default::default()),
+    let owner_reporter = service_worker_host::client_for_context(state, context)
+        .and_then(|client| client.reporting().1);
+    let (script_blob, local_policies, local_embedder, local_reporting) = match resolved_blob {
+        Some(entry) => (
+            Some(entry.blob),
+            entry.policies.to_vec(),
+            entry.embedder_policy,
+            entry.reporting,
+        ),
+        None if script_url.scheme() == "data" => (
+            None,
+            environment_policies(state, context),
+            owner_embedder,
+            owner_reporter.as_ref().map(|r| r.source.clone()),
+        ),
+        None => (None, Vec::new(), Default::default(), None),
     };
     let client = if matches!(script_url.scheme(), "http" | "https") {
         service_worker_host::fetch::for_context(state, context).and_then(|client| {
@@ -30998,6 +31033,8 @@ fn host_worker_spawn<'s>(
         script_blob,
         local_policies,
         owner_embedder,
+        owner_reporter,
+        local_reporting,
         local_embedder,
         blobs: state.blobs.clone(),
         referrer_source,
@@ -31669,6 +31706,7 @@ fn trust_js_same_origin(left: &url::Url, right: &url::Url) -> bool {
 }
 
 struct TrustJsWorkerScript {
+    reporting: Option<Arc<crate::http::reporting::Source>>,
     embedder_policy: EmbedderPolicy,
     content_policies: Vec<crate::http::embedding::ContentPolicy>,
     url: url::Url,
@@ -31709,6 +31747,11 @@ fn fetch_trust_js_worker_script(
             url: launch.script_url.clone(),
             content_policies: launch.local_policies.clone(),
             embedder_policy: launch.local_embedder,
+            reporting: crate::http::reporting::Source::local(
+                &launch.script_url,
+                launch.local_embedder,
+                launch.local_reporting.as_deref(),
+            ),
             source: String::from_utf8_lossy(&body).into_owned(),
             // HTML #initialize-worker-policy-container: a blob: worker's container is the
             // entry's environment's (#creating-a-policy-container-from-a-fetch-response).
@@ -31727,6 +31770,11 @@ fn fetch_trust_js_worker_script(
             url: launch.script_url.clone(),
             content_policies: launch.local_policies.clone(),
             embedder_policy: launch.local_embedder,
+            reporting: crate::http::reporting::Source::local(
+                &launch.script_url,
+                launch.local_embedder,
+                launch.local_reporting.as_deref(),
+            ),
             source: String::from_utf8_lossy(&body).into_owned(),
             referrer_policy: None,
         });
@@ -31787,10 +31835,17 @@ fn fetch_trust_js_worker_script(
         if !trust_js_same_origin(&launch.owner_page, url) {
             return None;
         }
+        let embedder_policy = EmbedderPolicy::obtain(&response.headers, launch.secure_context);
         return Some(TrustJsWorkerScript {
             url: url.clone(),
             content_policies: crate::http::embedding::ContentPolicy::headers(&response.headers),
-            embedder_policy: EmbedderPolicy::obtain(&response.headers, launch.secure_context),
+            embedder_policy,
+            reporting: crate::http::reporting::Source::from_response(
+                url,
+                &response.headers,
+                launch.secure_context,
+                embedder_policy,
+            ),
             source: crate::document_encoding::decode_utf8(&response.body),
             referrer_policy: Some(
                 crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers)
@@ -31802,6 +31857,13 @@ fn fetch_trust_js_worker_script(
     let (sender, receiver) = std::sync::mpsc::channel();
     cache.spawn(handle, async move {
         let result = crate::http::fetch(&request).await.ok().map(|response| {
+            let embedder_policy = EmbedderPolicy::obtain(&response.headers, secure);
+            let reporting = crate::http::reporting::Source::from_response(
+                &response.url,
+                &response.headers,
+                secure,
+                embedder_policy,
+            );
             (
                 response.url,
                 response.status,
@@ -31809,13 +31871,22 @@ fn fetch_trust_js_worker_script(
                 response.body,
                 crate::http::embedding::ContentPolicy::headers(&response.headers),
                 crate::referrer_policy::ReferrerPolicy::from_headers(&response.headers),
-                EmbedderPolicy::obtain(&response.headers, secure),
+                embedder_policy,
+                reporting,
             )
         });
         let _ = sender.send(result);
     });
-    let (response_url, status, content_type, body, content_policies, policy, embedder_policy) =
-        receiver.recv().ok().flatten()?;
+    let (
+        response_url,
+        status,
+        content_type,
+        body,
+        content_policies,
+        policy,
+        embedder_policy,
+        reporting,
+    ) = receiver.recv().ok().flatten()?;
     if !trust_js_same_origin(&launch.owner_page, &response_url)
         || !crate::http::module_script_response_allowed(status, &content_type)
     {
@@ -31825,6 +31896,7 @@ fn fetch_trust_js_worker_script(
         url: response_url,
         content_policies,
         embedder_policy,
+        reporting,
         source: String::from_utf8_lossy(&body).into_owned(),
         referrer_policy: Some(policy.unwrap_or_default()),
     })
@@ -32413,6 +32485,7 @@ fn run_trust_js_worker(
             source: service.version.root.source.to_string(),
             content_policies: service.version.root.content_policies(),
             embedder_policy: service.version.root.embedder_policy(),
+            reporting: service.version.root.reporting(),
             referrer_policy: service.version.root.referrer_policy(),
         })
         .or_else(|| fetch_trust_js_worker_script(&launch, &handle, &cache))
@@ -32422,8 +32495,14 @@ fn run_trust_js_worker(
         // policy. A shared worker gets its own agent cluster.
         .filter(|script| {
             launch.shared
-                || !launch.owner_embedder.compatible()
+                || launch.service.is_some()
                 || script.embedder_policy.compatible()
+                || crate::http::cross_origin::permits_inheritance(
+                    launch.owner_embedder,
+                    launch.owner_reporter.as_ref(),
+                    "worker initialization",
+                    &launch.script_url,
+                )
         });
     let Some(script) = script else {
         send_trust_js_worker_error(
@@ -41841,6 +41920,9 @@ fn host_blob_url<'s>(
                 },
                 policies,
                 environment_embedder_policy(state, environment.realm),
+                service_worker_host::client_for_context(state, environment.realm)
+                    .and_then(|client| client.reporting().1)
+                    .map(|reporter| reporter.source),
             );
             Ok(Value::Undefined)
         }
@@ -65722,6 +65804,7 @@ mod tests {
             let mut engine = trust_js::Engine::new();
             state.configure_module_loading(&mut engine);
             state.commit_worker_script_settings(&TrustJsWorkerScript {
+                reporting: None,
                 embedder_policy: EmbedderPolicy::RequireCorp,
                 url: response_url.clone(),
                 source: String::new(),

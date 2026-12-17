@@ -8707,6 +8707,122 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reporting_observer_worker_inheritance_reports_to_the_owner() {
+        // HTML #check-a-global-object's-embedder-policy. Enforcing
+        // and report-only dispositions are independent.
+        for enforce in [false, true] {
+            let page=crate::http::referer_server::Server::start(move |path| {
+                let (mime, headers, body)=match path {
+                    "/root" => ("text/html", if enforce {
+                        "Cross-Origin-Embedder-Policy: require-corp\r\n"
+                    } else {
+                        "Cross-Origin-Embedder-Policy-Report-Only: require-corp\r\n"
+                    },r#"<!doctype html><script>
+                        let report, outcome;
+                        function publish() {
+                            if(report && outcome) fetch("/observed/"+[report.type, report.body.type.replace(" ","-"),
+                                report.body.blockedURL===location.origin+"/child.js",report.body.disposition,outcome].join("-"));
+                        }
+                        new ReportingObserver(([first])=>{report=first;publish()}).observe();
+                        const worker=new Worker("/child.js#fragment");
+                        worker.onmessage=()=>{outcome="started";publish()};
+                        worker.onerror=e=>{e.preventDefault();outcome="blocked";publish()};
+                    </script>"#),
+                    "/child.js" => ("text/javascript","","postMessage(1)"),
+                    _ => ("text/plain","",""),
+                };
+                (format!("{mime};charset=utf-8"),headers.to_string(),body.as_bytes().to_vec())
+            }).await;
+            let mut browser =
+                BrowserController::new(Handle::current(), || {}, CssSize::new(640., 400.));
+            browser.handle_action(UserAction::Navigate(format!("{}/root", page.base)));
+            let result = observe_browser(&mut browser, "worker COEP report", |_| {
+                page.log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(p, _)| p.starts_with("/observed/"))
+                    .map(|(p, _)| p.clone())
+            })
+            .await;
+            let expected = if enforce {
+                "enforce-blocked"
+            } else {
+                "reporting-started"
+            };
+            assert_eq!(
+                result,
+                format!("/observed/coep-worker-initialization-true-{expected}")
+            );
+            browser.close();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reporting_observer_reports_missing_corp_but_not_explicit_denials() {
+        // Fetch #cross-origin-resource-policy-check. A missing header
+        // yields report-only first, enforcement second. An explicit CORP
+        // denial is independent of the embedding policy.
+        let child = crate::http::referer_server::Server::start(|path| {
+            let policy = if path == "/deny" {
+                "Cross-Origin-Resource-Policy: same-origin\r\n"
+            } else {
+                ""
+            };
+            ("text/plain".to_string(), policy.to_string(), b"ok".to_vec())
+        })
+        .await;
+        let remote = child.base.clone();
+        let page=crate::http::referer_server::Server::start(move |path| {
+            let html=if path == "/root" {
+                r#"<!doctype html><script>
+                const seen=[];
+                let finished=false;
+                new ReportingObserver(records=>{
+                    for (const r of records) seen.push([r.url===location.origin+"/root",r.type,
+                        r.body.type,r.body.disposition,r.body.destination==="",
+                        r.body.blockedURL==="REMOTE/allow"].join("-"));
+                    check();
+                },{types:["coep"]}).observe();
+                function check(){
+                    if (finished && seen.length>=2) fetch("/observed/"+seen.join("_"));
+                }
+                (async()=>{
+                    for(const path of ["/deny", "/allow#secret"]){
+                        try {
+                            await fetch("REMOTE"+path,{mode:"no-cors"});
+                            fetch("/observed/unexpected");
+                        } catch(e){}
+                    }
+                    finished=true;
+                    check();
+                })();
+                </script>"#.replace("REMOTE",&remote)
+            } else {String::new()};
+            ("text/html;charset=utf-8".into(),
+             "Cross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Embedder-Policy-Report-Only: require-corp\r\n".into(),
+             html.into_bytes())
+        }).await;
+        let mut browser =
+            BrowserController::new(Handle::current(), || {}, CssSize::new(640., 400.));
+        browser.handle_action(UserAction::Navigate(format!("{}/root#here", page.base)));
+        let result = observe_browser(&mut browser, "COEP reports", |_| {
+            page.log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(p, _)| p.starts_with("/observed/"))
+                .map(|(p, _)| p.clone())
+        })
+        .await;
+        assert_eq!(
+            result,
+            "/observed/true-coep-corp-reporting-true-true_true-coep-corp-enforce-true-true"
+        );
+        browser.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_origin_embedder_policy_follows_worker_sources_and_local_documents() {
         // HTML #initialize-worker-policy-container, #run-a-worker.
         // Constructor URL resolution precedes revocation of a creator's

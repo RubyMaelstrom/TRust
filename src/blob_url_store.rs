@@ -110,10 +110,11 @@ impl BlobUrlEntry {
 /// Atomic lookups keep it paired with the bytes across revocation and
 /// same-profile store membership changes.
 #[derive(Clone, Debug)]
-struct Stored {
-    blob: Arc<BlobUrlEntry>,
-    policies: Arc<[crate::http::embedding::ContentPolicy]>,
-    embedder_policy: crate::http::cross_origin::EmbedderPolicy,
+pub(crate) struct Stored {
+    pub(crate) blob: Arc<BlobUrlEntry>,
+    pub(crate) policies: Arc<[crate::http::embedding::ContentPolicy]>,
+    pub(crate) embedder_policy: crate::http::cross_origin::EmbedderPolicy,
+    pub(crate) reporting: Option<Arc<crate::http::reporting::Source>>,
 }
 
 /// One page's ownership shard of the user agent's blob URL store.
@@ -147,7 +148,7 @@ impl BlobUrlStore {
 
     /// #add-an-entry: `url` is a freshly generated blob URL (#unicodeBlobURL).
     pub fn add(&self, url: String, entry: BlobUrlEntry) {
-        self.add_with_policies(url, entry, Vec::new(), Default::default());
+        self.add_with_policies(url, entry, Vec::new(), Default::default(), None);
     }
 
     pub(crate) fn add_with_policies(
@@ -156,6 +157,7 @@ impl BlobUrlStore {
         entry: BlobUrlEntry,
         policies: Vec<crate::http::embedding::ContentPolicy>,
         embedder_policy: crate::http::cross_origin::EmbedderPolicy,
+        reporting: Option<Arc<crate::http::reporting::Source>>,
     ) {
         self.lock().insert(
             url,
@@ -163,6 +165,7 @@ impl BlobUrlStore {
                 blob: Arc::new(entry),
                 policies: policies.into(),
                 embedder_policy,
+                reporting,
             },
         );
     }
@@ -212,18 +215,9 @@ impl BlobUrlStore {
         self.stored(url).map(|entry| entry.blob)
     }
 
-    pub(crate) fn worker_source(
-        &self,
-        url: &str,
-        key: &str,
-    ) -> Option<(
-        Arc<BlobUrlEntry>,
-        Vec<crate::http::embedding::ContentPolicy>,
-        crate::http::cross_origin::EmbedderPolicy,
-    )> {
+    pub(crate) fn worker_source(&self, url: &str, key: &str) -> Option<Stored> {
         self.stored(url)
             .filter(|entry| entry.blob.storage_key == key)
-            .map(|entry| (entry.blob, entry.policies.to_vec(), entry.embedder_policy))
     }
 
     fn stored(&self, url: &str) -> Option<Stored> {
