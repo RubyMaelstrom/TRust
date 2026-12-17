@@ -1292,6 +1292,13 @@ pub fn render_html_for_environment(
     {
         dom.restore_presentation_policy(&response.url, policies);
     }
+    if response
+        .images
+        .as_ref()
+        .is_some_and(|images| images.standalone.is_some())
+    {
+        dom.restore_navigation_image(&response.url);
+    }
     close_static_dialogs(&mut dom, seed);
     // Graphical frontends present media elements as players (HTML
     // Rendering #embedded-content-rendering-rules), even where no page
@@ -1315,6 +1322,31 @@ pub fn render_html_for_environment(
         seed,
         images,
     ))
+}
+
+/// HTML #read-media. Keep navigation bytes native. Serializing them
+/// through a data URL changes img.src, grows the DOM with the size of
+/// the download and forces a second decode of the transport encoding.
+fn http_image_document(
+    response: &mut Response,
+) -> std::sync::Arc<crate::page_images::FetchedImage> {
+    let src = response
+        .url
+        .as_str()
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;");
+    let image = std::sync::Arc::new(crate::page_images::FetchedImage::new(
+        response.status,
+        std::sync::Arc::from(std::mem::take(&mut response.body)),
+        vec![response.url.clone()],
+        None,
+    ));
+    response.content_type = "text/html; charset=utf-8".into();
+    response.body = format!(
+        "<!doctype html><meta charset=utf-8><style>html,body{{margin:0}}img{{display:block;max-width:100%;height:auto}}</style><img src=\"{src}\">"
+    ).into_bytes();
+    image
 }
 
 /// Turn a supported top-level image response into the same kind of media
@@ -5168,6 +5200,7 @@ mod cookie_policy_tests {
             std::sync::Arc::default(),
             None,
             None,
+            false,
         );
         assert!(
             String::from_utf8(body)
@@ -8280,7 +8313,19 @@ async fn execute_js_with_presentation(
     // parser and script boundary together throughout navigation.
     let xml = crate::js::is_xml_mime_type(&media);
     let text_document = is_text_document_type(&media);
-    if media != "text/html" && !xml && !text_document {
+    let mut navigation_image = None;
+    if !terminal_presentation && media.starts_with("image/") && !xml {
+        if matches!(response.url.scheme(), "http" | "https") {
+            navigation_image = Some(http_image_document(&mut response));
+        } else {
+            response = image_navigation_response(response, &media);
+        }
+    } else if !terminal_presentation
+        && (media.starts_with("video/") || media.starts_with("audio/"))
+        && plays_as_media_document(&response, &media)
+    {
+        response = media_navigation_response(response, &media);
+    } else if media != "text/html" && !xml && !text_document {
         return response;
     }
     let group = if history
@@ -8390,15 +8435,20 @@ async fn execute_js_with_presentation(
     // A response sandbox also affects noscript parsing and a document's
     // origin, even if it contains no author script. Use the same document
     // initialization as for the streaming path.
-    let policy_sensitive = may_have_policy_pragma(&html)
-        || (static_policy.is_some() && discovered_resources.is_none());
+    // A user agent-generated image document has no author markup or
+    // parser scripts. Keep its policy for actor creation and repaint.
+    let policy_sensitive = navigation_image.is_none()
+        && (may_have_policy_pragma(&html)
+            || (static_policy.is_some() && discovered_resources.is_none()));
     let parse_live = xml
         || policy_sensitive
         || contains_start_tag_prefix(&html, b"script")
         || traversable.popup_sandbox.bits() != 0
         || sandbox::Sandbox::headers(&response.headers).bits() != 0;
-    let buffered_parser =
-        group.is_none() && parse_live && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
+    let buffered_parser = (media == "text/html" || xml)
+        && group.is_none()
+        && parse_live
+        && std::env::var_os("TRUST_DIAG_SCROLL_BOXES").is_none();
     let parser_refresh = if buffered_parser {
         Some(ParserRefresh::take_for_traversable(
             &mut response,
@@ -8502,6 +8552,9 @@ async fn execute_js_with_presentation(
             false
         };
         if !needs_live_dom && !frames_need_live_dom {
+            if let Some(image) = navigation_image {
+                response.images = Some(crate::page_images::PageImages::standalone(media, image));
+            }
             if let Some(client) = &response.service_client {
                 client.client().set_execution_ready();
             }
@@ -8802,6 +8855,7 @@ async fn execute_js_with_presentation(
         document_encoding,
         encoding_change: decoded.change,
         content_type: media.clone(),
+        navigation_image: navigation_image.clone(),
         fullscreen_supported,
         traversable,
         #[cfg(test)]
@@ -8868,6 +8922,9 @@ async fn execute_js_with_presentation(
         drop(events);
         if text_document {
             return response;
+        }
+        if let Some(image) = navigation_image {
+            response.images = Some(crate::page_images::PageImages::standalone(media, image));
         }
         return css_only_with_sheets(response, css_presentation, sheets, None, None).await;
     };
@@ -10780,6 +10837,10 @@ async fn css_only_with_sheets(
         );
     }
     let mut font_data = StaticFontData::default();
+    let standalone = response
+        .images
+        .as_ref()
+        .and_then(|store| store.standalone.as_deref());
     let font_demands = std::sync::Arc::new(crate::font_system::FontDemands::default());
     let render = |fonts: &StaticFontData| {
         css_only_render(
@@ -10794,6 +10855,7 @@ async fn css_only_with_sheets(
             font_demands.clone(),
             response.service_client.as_ref(),
             policy.as_deref(),
+            standalone.is_some(),
         )
     };
     // CSS Fonts 4 #font-style-matching: only actual text usage starts a
@@ -10870,6 +10932,10 @@ async fn css_only_with_sheets(
         env.prefetched_frames = frames;
         env.document_encoding = document_encoding;
         env.content_type = response.content_type.clone();
+        if let Some(document) = standalone {
+            env.content_type.clone_from(&document.mime);
+            env.navigation_image = Some(document.image.clone());
+        }
         env.content_policies = embedding::ContentPolicy::headers(&response.headers);
         env.requests_origin_cluster = requests_origin_cluster;
         env.navigation_history = options.history;
@@ -10911,6 +10977,7 @@ fn css_only_render(
     font_demands: std::sync::Arc<crate::font_system::FontDemands>,
     service_client: Option<&crate::js::DocumentClient>,
     policy: Option<&ResourcePolicies>,
+    standalone_image: bool,
 ) -> (
     RenderedPage,
     Vec<u8>,
@@ -10927,6 +10994,9 @@ fn css_only_render(
     dom.set_document_encoding(document, document_encoding);
     if let Some(policy) = policy {
         policy.initialize(&mut dom, page_url);
+    }
+    if standalone_image {
+        dom.restore_navigation_image(page_url);
     }
     // As in a graphical page actor: media elements are players there, an
     // external player's link only in the terminal.
@@ -12578,7 +12648,7 @@ fn collect_image_urls_for_boxes(
         // Retain the request input for the owning document to report a
         // violation, but do not hand a blocked resource to either UI.
         // Inline SVG markup is the renderer's own document serialization.
-        if svg.is_none() && !dom.image_permitted(id, &u) {
+        if svg.is_none() && !dom.permits_img_request(id, &u) {
             if !is_lazy {
                 let initiator = if selected.is_some() {
                     crate::page_images::ImageInitiator::Img
@@ -15995,6 +16065,60 @@ mod tests {
             assert!(image.contains(fill), "{image}");
             assert!(!image.contains("<script"));
         }
+    }
+
+    #[tokio::test]
+    async fn image_document_static_presentation_reuses_the_navigation_payload() {
+        let server = referer_server::Server::start(|_| {
+            (
+                "image/png".into(),
+                "Content-Security-Policy: img-src 'none'\r\n".into(),
+                crate::img::red_png(),
+            )
+        })
+        .await;
+        let url = Url::parse(&format!("{}/red?a=1&copy;=2#part", server.base)).unwrap();
+        let response = fetch(&navigation_request(url.clone(), None, None))
+            .await
+            .unwrap();
+        let response = execute_js_for_window(
+            response,
+            (400, 300),
+            (1, 1),
+            1.,
+            (0, 0),
+            Default::default(),
+            true,
+            crate::js::TraversableState::SHOWN,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let store = response.images.as_ref().unwrap();
+        let source = url.as_str();
+        let rendered = response.rendered.as_deref().unwrap();
+        assert!(
+            rendered.image_sources.iter().any(|item| item.url == source),
+            "{:?}",
+            rendered.image_sources
+        );
+        assert!(!String::from_utf8_lossy(&response.body).contains("base64"));
+        let crate::page_images::Presentation::Image(image) = store.presentation(source).await
+        else {
+            panic!("image document lost its navigation bytes");
+        };
+        assert_eq!(image.body.as_ref(), crate::img::red_png());
+        let resized = render_html_for_environment(
+            &response,
+            crate::layout2::Viewport::new(560., 310.),
+            1.5,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(resized.image_sources.iter().any(|item| item.url == source));
+        assert_eq!(server.log.lock().unwrap().len(), 1);
     }
 
     #[test]

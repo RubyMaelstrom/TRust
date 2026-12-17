@@ -142,6 +142,9 @@ impl Dom {
             .microdata_urls
             .extend(old.properties.microdata_urls.drain());
         self.properties
+            .navigation_images
+            .extend(old.properties.navigation_images.drain());
+        self.properties
             .javascript
             .extend(old.properties.javascript.drain());
         self.properties

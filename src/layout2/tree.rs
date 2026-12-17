@@ -1105,7 +1105,7 @@ impl Builder<'_> {
             return Replaced::Atom(AtomKind::Img {
                 url: selected
                     .as_ref()
-                    .filter(|selected| self.dom.image_permitted(id, &selected.source))
+                    .filter(|selected| self.dom.permits_img_request(id, &selected.source))
                     .map(|selected| selected.source.clone()),
                 density: selected.as_ref().map_or(1.0, |selected| selected.density),
                 dimension_source: selected

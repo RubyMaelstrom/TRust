@@ -340,24 +340,46 @@ pub(super) fn call<'s>(
     let context = node_context(ctx, id);
     let client = super::request_context_url(ctx, context);
     let calling = ctx.host_job_context();
+    // HTML #read-media. A frame supplies its navigation bytes here.
+    // For a top-level HTTP document the parser already attached the
+    // native response to its host. Both supply only the first request.
+    let frame_bytes = args
+        .get(2)
+        .and_then(|value| ctx.buffer_source_bytes(value, true));
     let state = ctx.host_mut::<HostState>().expect("image host");
-    let (selected, cors, referrer_policy) = {
-        let dom = state.dom.borrow();
+    let (selected, cors, referrer_policy, navigation) = {
+        let mut dom = state.dom.borrow_mut();
         if dom.is_valid(id) {
+            let selected = crate::responsive_image::requested_or_select(
+                &dom,
+                id,
+                &client,
+                state.viewport.get(),
+                state.device_pixel_ratio.get(),
+            );
+            let navigation = selected.as_ref().and_then(|selected| {
+                if let Some(bytes) = frame_bytes
+                    && let Ok(url) = url::Url::parse(&selected.source)
+                {
+                    let image = crate::page_images::FetchedImage::new(
+                        200,
+                        Arc::from(bytes),
+                        vec![url],
+                        None,
+                    );
+                    dom.install_navigation_image(id, selected.source.clone(), Arc::new(image));
+                }
+                dom.take_navigation_image(id, &selected.source)
+            });
             (
-                crate::responsive_image::requested_or_select(
-                    &dom,
-                    id,
-                    &client,
-                    state.viewport.get(),
-                    state.device_pixel_ratio.get(),
-                ),
+                selected,
                 dom.attr(id, "crossorigin").map(str::to_string),
                 dom.attr(id, "referrerpolicy")
                     .and_then(crate::referrer_policy::ReferrerPolicy::parse_attribute),
+                navigation,
             )
         } else {
-            (None, None, Default::default())
+            (None, None, Default::default(), None)
         }
     };
     // HTML e5071a20 #updating-the-image-data: while this algorithm runs the node document
@@ -379,12 +401,6 @@ pub(super) fn call<'s>(
     } else {
         1.
     };
-    // HTML #read-media. A navigation already fetched this image. Use
-    // its bytes once for the synthetic img's original request, leaving
-    // the actual resource URL in the DOM and in the image store.
-    let navigation = args
-        .get(2)
-        .and_then(|value| ctx.buffer_source_bytes(value, true));
     // Local scheme fetches never enter the HTTP image pipeline.
     if navigation.is_none()
         && (selected.source.starts_with("data:") || selected.source.starts_with("blob:"))
@@ -398,11 +414,27 @@ pub(super) fn call<'s>(
         return Ok(promise);
     }
     let state = ctx.host_mut::<HostState>().expect("image host");
-    let inline = if let Some(bytes) = navigation {
-        let clean = selected.source.starts_with("data:")
-            || url::Url::parse(&selected.source)
-                .is_ok_and(|url| url.origin() == super::realm_origin(state, context));
-        Some(Some((Arc::from(bytes), clean)))
+    let inline = if let Some(image) = navigation {
+        let origin = super::realm_origin(state, context);
+        let url = image
+            .url_list
+            .last()
+            .expect("image document has a navigation URL");
+        let clean = url.scheme() == "data" || url.origin() == origin;
+        if matches!(url.scheme(), "http" | "https")
+            && let Some(network) = &state.network
+        {
+            let dom = state.dom.borrow();
+            let key = ImageRequestKey {
+                document: dom.owner_document(id).unwrap_or_else(|| dom.document()),
+                url: selected.source.clone(),
+                cors: None,
+                origin,
+                cookie_restricted: dom.resource_cookies_restricted(id),
+            };
+            network.cache.images().embedded(key, context, image.clone());
+        }
+        Some(Some((image.body.clone(), clean)))
     } else if selected.source.starts_with("data:") {
         Some(crate::img::decode_data_url(&selected.source).map(|bytes| (Arc::from(bytes), true)))
     } else if selected.source.starts_with("blob:") {

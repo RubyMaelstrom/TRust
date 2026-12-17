@@ -15,7 +15,70 @@ impl StyleView<'_> {
     }
 }
 
+pub(super) struct NavigationImage {
+    pub(super) source: String,
+    pending: Option<std::sync::Arc<crate::page_images::FetchedImage>>,
+}
+
 impl Dom {
+    /// HTML #read-media. The main resource is the navigation response,
+    /// already fetched. Hand it to this host's first request only. The
+    /// remaining marker lets layout paint that request under the new
+    /// CSP, which still applies to subsequent and author-created images.
+    pub(crate) fn restore_navigation_image(&mut self, url: &url::Url) {
+        let host = self.descendants(self.document()).find(|&id| {
+            self.tag_name(id) == Some("img") && self.attr(id, "src") == Some(url.as_str())
+        });
+        if let Some(node) = host {
+            self.properties.navigation_images.insert(
+                node,
+                NavigationImage {
+                    source: url.to_string(),
+                    pending: None,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn install_navigation_image(
+        &mut self,
+        node: NodeId,
+        source: String,
+        image: std::sync::Arc<crate::page_images::FetchedImage>,
+    ) {
+        self.properties.navigation_images.insert(
+            node,
+            NavigationImage {
+                source,
+                pending: Some(image),
+            },
+        );
+    }
+
+    pub(crate) fn take_navigation_image(
+        &mut self,
+        node: NodeId,
+        source: &str,
+    ) -> Option<std::sync::Arc<crate::page_images::FetchedImage>> {
+        let image = self.properties.navigation_images.get_mut(&node)?;
+        if image.source == source && image.pending.is_some() {
+            return image.pending.take();
+        }
+        // Even assigning the same URL again starts a new request. No
+        // subsequent load is exempt from the document's policy.
+        self.properties.navigation_images.remove(&node);
+        None
+    }
+
+    pub(crate) fn permits_img_request(&self, node: NodeId, source: &str) -> bool {
+        self.image_permitted(node, source)
+            || self
+                .properties
+                .navigation_images
+                .get(&node)
+                .is_some_and(|image| image.source == source)
+    }
+
     pub(crate) fn is_child_viewport(&self, node: NodeId) -> bool {
         self.style_view().is_child_viewport(node)
     }
@@ -77,6 +140,43 @@ impl Dom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_document_supplies_one_request_without_loosening_the_new_policy() {
+        use crate::http::embedding::ContentPolicy;
+        let url = url::Url::parse("https://example.org/photo").unwrap();
+        let mut dom = Dom::parse_document("<img id=host src=photo><img id=other src=photo>");
+        let document = dom.document();
+        dom.update_document_url(document, url.clone());
+        dom.add_content_policies(
+            document,
+            vec![ContentPolicy::meta("img-src 'none'").unwrap()],
+        );
+        let node = dom.get_by_id("host").unwrap();
+        let other = dom.get_by_id("other").unwrap();
+        let image = std::sync::Arc::new(crate::page_images::FetchedImage::new(
+            200,
+            crate::img::red_png().into(),
+            vec![url.clone()],
+            None,
+        ));
+        dom.install_navigation_image(node, url.to_string(), image.clone());
+        assert!(!dom.permits_img_request(other, url.as_str()));
+        assert!(!dom.permits_img_request(node, "https://example.org/different"));
+        assert!(!dom.image_permitted(node, url.as_str()));
+        let supplied = dom.take_navigation_image(node, url.as_str()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&image, &supplied));
+        assert!(dom.permits_img_request(node, url.as_str()));
+        // A new request to the very same URL no longer has an override.
+        assert!(dom.take_navigation_image(node, url.as_str()).is_none());
+        assert!(!dom.permits_img_request(node, url.as_str()));
+        dom.install_navigation_image(node, url.to_string(), image);
+        assert!(
+            dom.take_navigation_image(node, "https://example.org/new")
+                .is_none()
+        );
+        assert!(dom.take_navigation_image(node, url.as_str()).is_none());
+    }
 
     #[test]
     fn embedded_document_survives_fallback_edits_and_is_absent_from_markup() {

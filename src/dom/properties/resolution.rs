@@ -17,6 +17,9 @@ pub(in crate::dom) struct State {
     pub microdata_urls: FxHashMap<NodeId, String>,
     /// The raster resource currently represented by an HTML object or embed.
     pub embedded_images: FxHashMap<NodeId, (String, (u32, u32))>,
+    /// HTML #read-media. Present only on the original image document
+    /// host. A relevant mutation or adoption starts an ordinary request.
+    pub navigation_images: FxHashMap<NodeId, crate::dom::embedded::NavigationImage>,
     /// Browser-owned cookie context of installed frame documents, independent
     /// of author-mutable URL attributes and CSS/document base URLs.
     pub document_cookie_restrictions: FxHashMap<NodeId, bool>,
@@ -98,6 +101,7 @@ impl State {
             sandbox,
             microdata_urls,
             embedded_images,
+            navigation_images,
             document_cookie_restrictions,
             adopted_sources
         );
@@ -129,6 +133,7 @@ impl State {
             sandbox,
             microdata_urls,
             embedded_images,
+            navigation_images,
             document_cookie_restrictions,
             adopted_sources
         );
@@ -226,6 +231,13 @@ impl State {
                 .map(String::capacity)
                 .sum::<usize>()
             + self.embedded_images.capacity() * size_of::<(NodeId, (String, (u32, u32)))>()
+            + self.navigation_images.capacity()
+                * size_of::<(NodeId, crate::dom::embedded::NavigationImage)>()
+            + self
+                .navigation_images
+                .values()
+                .map(|image| image.source.capacity())
+                .sum::<usize>()
             + self
                 .embedded_images
                 .values()

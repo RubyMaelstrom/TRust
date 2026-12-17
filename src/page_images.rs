@@ -240,10 +240,19 @@ impl Inner {
 
 /// Per-page image request store; see the module documentation.
 pub struct PageImages {
+    /// A standalone image document in the static renderer. Its resource
+    /// belongs exclusively to this presentation, never a page cache.
+    pub(crate) standalone: Option<Box<StandaloneImage>>,
     policy: Option<Arc<crate::http::ResourcePolicies>>,
     inner: Arc<Mutex<Inner>>,
     tasks: Arc<PageTaskScope>,
     origins: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct StandaloneImage {
+    pub(crate) mime: String,
+    pub(crate) image: Arc<FetchedImage>,
 }
 
 impl Default for PageImages {
@@ -282,6 +291,7 @@ impl PageImages {
         Self {
             inner: Default::default(),
             policy: None,
+            standalone: None,
             tasks,
             origins: Default::default(),
         }
@@ -376,6 +386,13 @@ impl PageImages {
         // Drive the fetch now; presentation consumers and the page share it.
         self.tasks.spawn(handle, fetch.clone());
         (fetch, ImageJoin::Started)
+    }
+
+    pub(crate) fn standalone(mime: String, image: Arc<FetchedImage>) -> Arc<Self> {
+        Arc::new(Self {
+            standalone: Some(Box::new(StandaloneImage { mime, image })),
+            ..Self::default()
+        })
     }
 
     /// Publish a completed object/embed bitmap to presentation consumers.
@@ -586,6 +603,15 @@ impl PageImages {
     /// A lazy image announced by `expect` is awaited until it resumes. A
     /// successful variant wins over a failed one.
     pub async fn presentation(&self, url: &str) -> Presentation {
+        if let Some(document) = &self.standalone
+            && document
+                .image
+                .url_list
+                .last()
+                .is_some_and(|u| u.as_str() == url)
+        {
+            return Presentation::Image(document.image.clone());
+        }
         let fetches = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(entries) = inner.entries.get(url) {

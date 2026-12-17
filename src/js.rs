@@ -245,6 +245,8 @@ pub struct PageEnv {
     /// The response's MIME type essence: an XML MIME type makes the page an
     /// XML document built by the XML parser (HTML #read-xml).
     pub(crate) content_type: String,
+    /// HTML #read-media. Bytes of the original top-level raster response.
+    pub(crate) navigation_image: Option<std::sync::Arc<crate::page_images::FetchedImage>>,
     /// HTML #policy-container-referrer-policy of the Document's policy container: from
     /// the navigation response's `Referrer-Policy` header, or cloned from the
     /// initiator for a local URL (HTML #determining-navigation-params-policy-container).
@@ -384,6 +386,7 @@ impl PageEnv {
             document_encoding: encoding_rs::UTF_8,
             encoding_change: None,
             content_type: String::from("text/html"),
+            navigation_image: None,
             referrer_policy: Default::default(),
             content_policies: Vec::new(),
             requests_origin_cluster: false,

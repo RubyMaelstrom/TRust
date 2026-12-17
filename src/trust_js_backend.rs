@@ -4068,6 +4068,7 @@ mod desktop {
             document_encoding: env.document_encoding,
             encoding_change: env.encoding_change.clone(),
             content_type: env.content_type.clone(),
+            navigation_image: env.navigation_image.clone(),
             fullscreen_supported: env.fullscreen_supported,
             traversable: env.traversable,
             referrer_policy: env.referrer_policy,
@@ -5234,12 +5235,7 @@ mod desktop {
                 id.0,
                 env.requests_origin_cluster,
             );
-            if crate::http::is_text_document_type(&env.content_type) {
-                config.push_str(&format!(
-                    "globalThis.__trust_cfg.documentContentType = {};",
-                    json_string(&env.content_type)
-                ));
-            }
+            append_document_type(&mut config, &env.content_type);
             if let Some(blank) = env
                 .navigation_history
                 .as_ref()
@@ -7104,6 +7100,7 @@ mod desktop {
             env.service_client.as_ref(),
             sandbox,
         );
+        append_document_type(&mut config, &env.content_type);
         if let Some(blank) = env
             .navigation_history
             .as_ref()
@@ -7472,6 +7469,11 @@ mod desktop {
             images.sort_unstable();
             (links.into(), images.into())
         };
+        if let (Some(image), Some(&node)) = (&env.navigation_image, parser_images.front()) {
+            page.dom
+                .borrow_mut()
+                .install_navigation_image(node, env.url.clone(), image.clone());
+        }
         // HTML #blocked-on-parser: the parser creates each media element
         // blocked on the parser; it honors user preferences for automatic
         // text track selection when the element is popped off the stack of
@@ -27328,6 +27330,15 @@ impl MainWindowTraces {
 
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| String::from("\"\""))
+}
+
+fn append_document_type(config: &mut String, content_type: &str) {
+    if content_type != "text/html" && !crate::js::is_xml_mime_type(content_type) {
+        config.push_str(&format!(
+            "globalThis.__trust_cfg.documentContentType = {};",
+            json_string(content_type)
+        ));
+    }
 }
 
 fn append_blank_settings(config: &mut String, source: &crate::http::BlankDocument) {

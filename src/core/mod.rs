@@ -6100,9 +6100,7 @@ async fn fetch_protocol_interactive(
         // Media plays inline in graphical frontends: a media document
         // rather than the Save/Open offer.
         let media_document = crate::http::plays_as_media_document(&response, &computed_type);
-        if media_document {
-            response = crate::http::media_navigation_response(response, &computed_type);
-        } else if crate::download::response_needs_download(&response, true) {
+        if !media_document && crate::download::response_needs_download(&response, true) {
             return Ok(InteractiveFetch::Download(Box::new(
                 crate::download::NavigationDownload::new(response, initiator),
             )));
@@ -6112,17 +6110,9 @@ async fn fetch_protocol_interactive(
                 crate::rdap::Page::from_response(response),
             )));
         }
-        if media_document {
-            // Already an HTML document.
-        } else if computed_type
-            .split(';')
-            .next()
-            .is_some_and(|mime| mime.trim().starts_with("image/"))
-        {
-            response = crate::http::image_navigation_response(response, &computed_type);
-        } else {
-            response.content_type = computed_type;
-        }
+        // Preserve the computed type for the Document. HTML #read-media
+        // constructs a host element during document creation.
+        response.content_type = computed_type;
         // The legacy API accepts a terminal viewport and cell size. A one-pixel
         // cell is the explicit desktop adapter, so the actor's CSSOM viewport
         // is exactly the desktop's CSS-pixel viewport and never device pixels.
@@ -7212,6 +7202,62 @@ mod tests {
         popup.close();
         main.close();
         (result, address)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn image_document_uses_the_original_url_and_response_only_for_its_own_request() {
+        // HTML #read-media. The supplied bytes do not authorize a
+        // different request under the newly installed CSP.
+        let server = crate::http::referer_server::Server::start(|path| {
+            match path {
+                "/opener" => (
+                    "text/html;charset=utf-8".into(),
+                    String::new(),
+                    br#"<!doctype html><script>
+                        const w = open("/raster?a=1&copy;=2#target", "image");
+                        w.onload = () => {
+                            const d = w.document;
+                            const img = d.images[0];
+                            const result = [d.contentType, d.compatMode, img.src === w.location.href,
+                                img.currentSrc === w.location.href, img.complete, img.naturalWidth,
+                                d.createElement("IMG").localName];
+                            const next = d.createElement("img");
+                            next.onload = () => fetch("/observed/unexpected");
+                            next.onerror = () => {
+                                img.onerror = () => fetch("/observed/" + result.join("-"));
+                                img.src = "/second";
+                            };
+                            next.src = "/other";
+                            d.body.append(next);
+                        };
+                    </script>"#.to_vec(),
+                ),
+                "/raster?a=1&copy;=2" => (
+                    "image/png".into(),
+                    "Content-Security-Policy: img-src 'none'\r\n".into(),
+                    crate::img::red_png(),
+                ),
+                _ => ("text/plain".into(), String::new(), Vec::new()),
+            }
+        }).await;
+        let (result, url) = observe_popup_result(&server, "image document").await;
+        assert_eq!(url, format!("{}/raster?a=1&copy;=2#target", server.base));
+        assert_eq!(
+            result,
+            "/observed/image/png-CSS1Compat-true-true-true-4-img"
+        );
+        let log = server.log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|(url, _)| url.starts_with("/raster"))
+                .count(),
+            1,
+            "{log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|(url, _)| matches!(url.as_str(), "/other" | "/second"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

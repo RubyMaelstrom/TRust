@@ -5098,6 +5098,9 @@ impl Dom {
     /// relevant mutation. A freshly created image still awaiting its first
     /// update already updates in its new document.
     fn note_adopted_image(&mut self, id: NodeId) {
+        if !self.properties.navigation_images.is_empty() {
+            self.properties.navigation_images.remove(&id);
+        }
         if let NodeData::Element { name, .. } = &self.nodes[id].data
             && name.ns == ns!(html)
             && &*name.local == "img"
@@ -15633,6 +15636,9 @@ impl Dom {
     /// the image data" (see `created_images`). A creation or adoption already
     /// queued for it runs the same update.
     fn note_relevant_image_mutation(&mut self, id: NodeId) {
+        if !self.properties.navigation_images.is_empty() {
+            self.properties.navigation_images.remove(&id);
+        }
         if !self.created_images.iter().any(|&(queued, _)| queued == id) {
             self.created_images.push((id, true));
             self.created_images_generation = self.created_images_generation.wrapping_add(1);
