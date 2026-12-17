@@ -2,9 +2,8 @@
 
 You'll need Rust, a C compiler, and the matching [TRust JS checkout](https://github.com/RubyMaelstrom/trust-js)
 next to TRust at `../trust-js`. The engine checkout must provide
-`crates/trust-js`; Cargo loads this package directly. TRust 0.3 uses TRust JS
-`main` revision `e33109935c25e291da71c082cfd03d2f24c12a12`; later TRust needs
-`main` at `15933355beeb22cbc9304581b105499f2ae60942` or newer.
+`crates/trust-js`; Cargo loads this package directly. TRust 0.4 uses TRust JS
+`main` revision `05c60a691d146f3efeb8f94f4b26fcff67b9e59f`.
 
 From the TRust directory:
 
@@ -65,7 +64,7 @@ cargo xwin build --release --locked --target x86_64-pc-windows-msvc
 The executables land in `target/x86_64-pc-windows-msvc/release/`.
 Windows WebGL needs a driver providing `libEGL.dll`.
 
-For the public 0.3 release builds, use the pinned TRust JS revision above and
+For the public 0.4 release builds, use the pinned TRust JS revision above and
 the `numbered-release` profile (Fat-LTO, one codegen unit, stripped symbols).
 Build Linux ARM64 and Linux x86-64 natively on the matching architecture:
 
